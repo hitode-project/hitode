@@ -416,6 +416,11 @@ Some moves between device resources or windows repeat the last move into their d
 
 `set_text_probes` names each probe by image file name, RVA and expected bytes, and binds it in the image mapped under that name. A probe stays unbound outside the image, off executable pages and on other bytes. It also stays unbound where the machine runs something else: a redirected entry, a direct body or a host thunk. When the mapped images change, the session binds the probes again before the next slice. An image is probed from the slice after the one that mapped it. Turning records off removes the probes.
 
+### WINE-UNIX-9 Exact pixel evidence
+
+**Rule**: Template learning and matching MUST establish image equality using all bytes of the immutable template. A cached result MUST require equal region bytes and the same template generation. Hashes MAY select candidates for these comparisons.
+**Verification**: Test
+
 ## Threads
 
 ### WINE-THR-1 One scheduling authority

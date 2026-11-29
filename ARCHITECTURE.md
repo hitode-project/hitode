@@ -209,6 +209,9 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`text_records`](crates/adv-machine/src/text_records.rs) | Text records (WINE-UNIX-8): where host fonts draw text, where host devices move its pixels, and probe hits, shared with direct bodies | Finding text that guest code draws; turning records into extracted text |
 | [`probes`](crates/adv-machine/src/probes.rs) | Binding probes named by image instance and RVA to guest instructions, and installing them in the CPU with their hits going to the text records (EXEC-PROBE-1) | Naming images, which the OS layer does; choosing what to probe |
 
+Text template matching uses hashes to find candidates and compares their immutable pixels for equality (WINE-UNIX-9).
+Its counters separate bytes read during learning and searching from bytes compared and retained.
+
 ### adv-nt
 
 | Modules | Responsible for | Not responsible for |
