@@ -437,6 +437,17 @@ An exact pixel match returns every code with the same immutable template. A writ
 
 A stored constant can depend on control flow. An indexed load identifies a data dependency, while assigning it text semantics requires a typed source and a presented use.
 
+### WINE-UNIX-12 Selection and visibility evidence
+
+**Rule**: The session MUST validate a learned dependency before installing its selection probe. A captured selection without a typed source MUST retain its number. A typed submission MUST keep its complete string distinct from the visible clusters.
+**Verification**: Test
+
+An automatic selection uses the committed writer when its registers still hold the selector. A read can retain the selector before it changes. A clip changes which clusters are visible without changing their submission.
+
+The session can propose an immutable submission at a pointer choice when the host used those bytes in text layout. It can propose a reveal limit at the register comparison that guards the source read. It installs compatible proposals together. Complete host coverage can replace the probes for that exact source version and rectangle. Visible coverage alone retains the submission probe.
+
+A reverse cmap can have several character candidates for one glyph index. The recorded glyph index retains that ambiguity unless the producing operation also establishes its character.
+
 ## Threads
 
 ### WINE-THR-1 One scheduling authority

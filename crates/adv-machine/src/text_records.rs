@@ -26,7 +26,7 @@ pub mod evidence;
 mod publication;
 mod templates;
 pub use evidence::Read;
-pub use publication::{EvidenceLevel, FrameText, Root, Sample, WindowText};
+pub use publication::{EvidenceLevel, FrameText, Resolved, Root, Sample, WindowText};
 pub use templates::Matching;
 
 use crate::{Env, Ext, Sys};
@@ -286,6 +286,29 @@ pub struct ProbeHit {
     /// EAX, ECX, EDX, EBX, ESP, EBP, ESI and EDI at the probe's timing.
     pub regs: [u32; 8],
     pub spans: [Option<ProbeSpan>; probe::SPANS],
+    /// The number retained by an automatic selection observation.
+    pub selection: Option<(Sample, ObservedValue)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedValue {
+    Number(u32),
+    RevealLimit(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedRegister {
+    Selector(adv_cpu::integer::Reg),
+    RevealLimit(adv_cpu::integer::Reg),
+}
+
+impl ObservedRegister {
+    fn read(self, registers: &[u32; 8]) -> ObservedValue {
+        match self {
+            Self::Selector(reg) => ObservedValue::Number(reg.read(registers)),
+            Self::RevealLimit(reg) => ObservedValue::RevealLimit(reg.read(registers)),
+        }
+    }
 }
 
 /// Guest bytes a hit copied.
@@ -372,6 +395,8 @@ pub struct TextRecords {
     learning_gaps: Vec<Sample>,
     learning_windows: std::collections::HashMap<u64, (u32, u32, Sample)>,
     writers: Vec<(Sample, adv_cpu::memory::WriterCode)>,
+    selectors: std::collections::HashMap<u32, (Sample, ObservedRegister)>,
+    resolved: Vec<Resolved>,
 }
 
 /// A move between device resources or windows, as a repeat must match it.
@@ -691,6 +716,10 @@ impl TextRecords {
                 generation,
                 pc: hit.pc,
                 regs: hit.regs,
+                selection: self
+                    .selectors
+                    .get(&hit.probe)
+                    .map(|&(sample, reg)| (sample, reg.read(&hit.regs))),
                 spans: std::array::from_fn(|span| {
                     hit.spans[span].map(|captured| ProbeSpan {
                         address: captured.address,
@@ -723,6 +752,13 @@ impl TextRecords {
     /// Evaluate the versions of a frame known to have reached a consumer.
     pub fn delivered_frame(&mut self, serial: u64) {
         if let Some(text) = self.publications.delivered(serial) {
+            self.resolved.clear();
+            self.resolved.extend(
+                text.windows
+                    .iter()
+                    .flat_map(|window| &window.resolved)
+                    .copied(),
+            );
             self.learning_gaps
                 .extend(text.windows.iter().flat_map(|window| &window.gaps).copied());
             self.source_requests.clear();
@@ -757,6 +793,20 @@ impl TextRecords {
     /// Take the immutable code for the windows consumed by named writers.
     pub fn take_writers(&mut self) -> Vec<(Sample, adv_cpu::memory::WriterCode)> {
         std::mem::take(&mut self.writers)
+    }
+
+    /// Set the source and register of each admitted automatic observation.
+    pub fn set_selectors(
+        &mut self,
+        selectors: impl Iterator<Item = (u32, (Sample, ObservedRegister))>,
+    ) {
+        self.selectors.clear();
+        self.selectors.extend(selectors);
+    }
+
+    /// Source footprints for which the latest consumer obtained host evidence.
+    pub fn take_resolved_sources(&mut self) -> Vec<Resolved> {
+        std::mem::take(&mut self.resolved)
     }
 }
 

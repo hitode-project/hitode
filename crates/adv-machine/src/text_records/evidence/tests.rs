@@ -92,13 +92,22 @@ fn shown(evidence: &Evidence, store: Store, rect: [i32; 4]) -> Vec<(String, bool
 
 const ALL: [i32; 4] = [0, 0, 1000, 1000];
 
-// spec: WINE-UNIX-8
+// spec: WINE-UNIX-8 WINE-UNIX-12
 #[test]
 fn a_drawn_line_is_shown_where_it_was_drawn() {
     let dib = Store::Memory(plane(0x10000, 1024));
     let mut evidence = Evidence::default();
     evidence.follow(&line(1, plane(0x10000, 1024), 4, "A B"));
     assert_eq!(shown(&evidence, dib, ALL), [("A B".into(), true, [4, 20])]);
+    let clipped = &evidence.runs(dib, [6, 0, 100, 100])[0];
+    assert_eq!(
+        clipped.statement.as_deref(),
+        Some(&[Code::Unicode(65), Code::Unicode(32), Code::Unicode(66)][..])
+    );
+    assert_eq!(
+        clipped.glyphs.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        [1, 2]
+    );
     // A query that cuts the first glyph holds only the rest.
     assert_eq!(
         shown(&evidence, dib, [6, 0, 100, 100]),

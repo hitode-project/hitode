@@ -1,4 +1,4 @@
-"""Author the CFF Japanese font fixture: 'あ' maps to a ring of cubic arcs.
+"""Author a CFF Japanese font with two characters sharing a ring glyph.
 
 Run: python3 tools/fixtures/cff_font.py
 Writes crates/adv-device/tests/fixtures/font-resource-japanese-cff.otf.
@@ -35,7 +35,7 @@ def circle(pen, cx, cy, r, clockwise):
 def main():
     builder = FontBuilder(1000, isTTF=False)
     builder.setupGlyphOrder([".notdef", "space", "ring"])
-    builder.setupCharacterMap({0x20: "space", 0x3042: "ring"})
+    builder.setupCharacterMap({0x20: "space", 0x3042: "ring", 0x3043: "ring"})
     blank = T2CharStringPen(500, None)
     ring = T2CharStringPen(1000, None)
     circle(ring, 500, 380, 420, False)

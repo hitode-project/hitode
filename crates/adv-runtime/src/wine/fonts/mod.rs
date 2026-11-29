@@ -604,23 +604,19 @@ fn extent(
         set_last_error(env, 87);
         return Outcome::Return(0);
     }
+    let address = input;
     let request = font_request(env, dc);
     let ansi = ansi.then(|| ansi_text(env, &request, &bytes));
-    let units;
-    let input = if let Some(converted) = &ansi {
-        match converted {
-            Some(units) => text::TextInput::Unicode(units),
-            None => text::TextInput::Encoded(&bytes),
-        }
-    } else {
-        units = bytes
+    let wide = ansi.is_none().then(|| {
+        bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|unit| u16::from_le_bytes(*unit))
-            .collect::<Vec<_>>();
-        text::TextInput::Unicode(&units)
-    };
+            .collect::<Vec<_>>()
+    });
+    let unicode = ansi.as_ref().and_then(Option::as_deref).or(wide.as_deref());
+    let input = unicode.map_or(text::TextInput::Encoded(&bytes), text::TextInput::Unicode);
     let measured = env.ext.get_mut::<Fonts>().text.extent(&request, input);
     let measured = measured.and_then(|mut size| {
         let dc = dc_pointer(env, dc).unwrap();
@@ -638,7 +634,12 @@ fn extent(
         Ok(size)
     });
     match measured {
-        Ok(size) if output.write(env.cpu, [size.width, size.height]).is_ok() => Outcome::Return(1),
+        Ok(size) if output.write(env.cpu, [size.width, size.height]).is_ok() => {
+            if let Some(units) = unicode {
+                super::text_sources::record(env, address, bytes, units);
+            }
+            Outcome::Return(1)
+        }
         Err(TextError::Unavailable) => unavailable_font(env, 0),
         _ => {
             set_last_error(env, 87);

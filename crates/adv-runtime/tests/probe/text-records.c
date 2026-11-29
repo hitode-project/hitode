@@ -101,9 +101,13 @@ int main(void)
     RECT rect = {2, 38, 158, 94};
     if (!DrawTextW(dc, L"C\r\nD", -1, &rect, 0)) ExitProcess(1);
     WORD indices[2];
-    /* The CFF fixture's own glyphs, so each index maps back to one character. */
+    /* The two characters share a glyph in the fixture's cmap. */
+    WORD aliases[2];
+    if (GetGlyphIndicesW(dc, L"\x3042\x3043", 2, aliases, GGI_MARK_NONEXISTING_GLYPHS) != 2 ||
+        aliases[0] == 0xffff || aliases[0] != aliases[1])
+        ExitProcess(1);
     if (GetGlyphIndicesW(dc, L"\x3042 ", 2, indices, GGI_MARK_NONEXISTING_GLYPHS) != 2 ||
-        indices[0] == 0xffff || indices[1] == 0xffff)
+        indices[0] != aliases[0] || indices[1] == 0xffff)
         ExitProcess(1);
     if (!ExtTextOutW(dc, 80, 2, ETO_GLYPH_INDEX, 0, (LPCWSTR)indices, 2, 0)) ExitProcess(1);
     GLYPHMETRICS metrics;

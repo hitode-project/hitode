@@ -44,7 +44,7 @@ fn in_child(child: &str) {
     assert!(status.success(), "{child}");
 }
 
-// spec: WINE-UNIX-8
+// spec: WINE-UNIX-8 WINE-UNIX-12
 #[test]
 fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied() {
     in_child("drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child");
@@ -128,7 +128,7 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
     };
     let batch = session.take_text_records();
     let windows = session.window_planes();
-    // Glyph indices turn back into characters through the recorded fonts.
+    // The recorded face supplies every cmap candidate for a raw glyph index.
     let mut characters = |font, code| match code {
         Code::Index(glyph) => session.glyph_characters(font, glyph),
         other => panic!("{other:?}"),
@@ -150,9 +150,11 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
         })
         .collect();
     drop(session);
-    assert_eq!(indexed[0], [[0x3042], [0x20]]);
+    assert_eq!(indexed[0], [vec![0x3042, 0x3043], vec![0x20]]);
     assert!(
-        indexed[1..].iter().all(|glyphs| glyphs == &[[0x3042]]),
+        indexed[1..]
+            .iter()
+            .all(|glyphs| glyphs == &[[0x3042, 0x3043]]),
         "{indexed:?}"
     );
     assert!(indexed.len() > 1, "{indexed:?}");

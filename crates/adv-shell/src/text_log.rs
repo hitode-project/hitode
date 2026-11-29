@@ -5,7 +5,8 @@ use adv_machine::probes::{Binding, End, Unbound};
 use adv_runtime::wine::session::WindowPlane;
 use adv_runtime::wine::text_records::evidence::{Evidence, Run};
 use adv_runtime::wine::text_records::{
-    Code, FrameText, Map, Plane, ProbeSpan, Sample, Store, TextBatch, TextRecord, WatchEnd,
+    Code, FrameText, Map, ObservedValue, Plane, ProbeSpan, Sample, Store, TextBatch, TextRecord,
+    WatchEnd,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -40,33 +41,53 @@ impl TextLog {
             for window in frame.windows {
                 let samples = |samples: Vec<Sample>| {
                     samples
-                        .iter()
-                        .map(|sample| {
-                            format!(
-                                "{{\"store\": {}, \"version\": {}, \"rect\": {}}}",
-                                store(sample.store),
-                                sample.version,
-                                sample
-                                    .rect
-                                    .map_or_else(|| "null".into(), |rect| format!("{rect:?}")),
-                            )
-                        })
+                        .into_iter()
+                        .map(sample)
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
                 let fields = window.runs.iter().flat_map(|run| {
                     run.glyphs.iter().zip(&run.levels).zip(&run.candidates).map(|((&(index, character), level), candidates)| {
-                        let codes = candidates.iter().map(|&candidate| code(candidate)).collect::<Vec<_>>().join(", ");
+                        let value = if candidates.len() > 1 && *level == adv_machine::text_records::EvidenceLevel::Content {
+                            "null".into()
+                        } else {
+                            code(character)
+                        };
+                        let codes = candidates.iter().copied().map(code).collect::<Vec<_>>().join(", ");
                         format!(
                             "{{\"line\": {}, \"index\": {index}, \"code\": {}, \"level\": \"{level:?}\", \"codes\": [{codes}]}}",
                             run.line,
-                            code(character),
+                            value,
                         )
                     })
                 }).collect::<Vec<_>>().join(", ");
+                let statements = window
+                    .runs
+                    .iter()
+                    .filter_map(|run| {
+                        let codes = run
+                            .statement
+                            .as_ref()?
+                            .iter()
+                            .copied()
+                            .map(code)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let visible = run
+                            .glyphs
+                            .iter()
+                            .map(|&(index, _)| index)
+                            .collect::<Vec<_>>();
+                        Some(format!(
+                            "{{\"line\": {}, \"codes\": [{codes}], \"visible\": {visible:?}}}",
+                            run.line
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 if let Err(error) = writeln!(
                     this.out,
-                    "{{\"kind\": \"publication\", \"serial\": {}, \"hwnd\": {}, \"fields\": [{fields}], \"selections\": [{}], \"gaps\": [{}]}}",
+                    "{{\"kind\": \"publication\", \"serial\": {}, \"hwnd\": {}, \"fields\": [{fields}], \"statements\": [{statements}], \"selections\": [{}], \"gaps\": [{}]}}",
                     frame.serial,
                     window.root.window,
                     samples(window.selections),
@@ -394,7 +415,7 @@ fn line(record: &TextRecord) -> String {
         ),
         TextRecord::Probe(hit) => format!(
             "{{\"sequence\": {}, \"kind\": \"probe\", \"thread\": {}, \"probe\": {}, \
-             \"generation\": {}, \"pc\": {}, \"regs\": {:?}, \"spans\": [{}]}}",
+             \"generation\": {}, \"pc\": {}, \"regs\": {:?}, \"spans\": [{}]{}}}",
             hit.sequence,
             hit.thread,
             hit.probe,
@@ -405,13 +426,32 @@ fn line(record: &TextRecord) -> String {
                 .iter()
                 .map(|s| span(s.as_ref()))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            hit.selection
+                .map_or_else(String::new, |(source, observed)| {
+                    let (field, value) = match observed {
+                        ObservedValue::Number(number) => ("number", number),
+                        ObservedValue::RevealLimit(limit) => ("reveal_limit", limit),
+                    };
+                    format!(", \"{field}\": {value}, \"source\": {}", sample(source))
+                }),
         ),
         TextRecord::Stale(stale) => format!(
             "{{\"sequence\": {}, \"kind\": \"stale\", \"thread\": {}, \"probe\": {}, \"generation\": {}}}",
             stale.sequence, stale.thread, stale.probe, stale.generation
         ),
     }
+}
+
+fn sample(sample: Sample) -> String {
+    format!(
+        "{{\"store\": {}, \"version\": {}, \"rect\": {}}}",
+        store(sample.store),
+        sample.version,
+        sample
+            .rect
+            .map_or_else(|| "null".into(), |rect| format!("{rect:?}")),
+    )
 }
 
 #[cfg(test)]
@@ -595,6 +635,7 @@ mod tests {
             generation: 2,
             pc: 4096,
             regs: [1, 2, 3, 4, 5, 6, 7, 8],
+            selection: None,
             spans: [
                 Some(ProbeSpan {
                     address: 32,

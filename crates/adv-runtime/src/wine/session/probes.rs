@@ -3,6 +3,7 @@
 //! before a slice when an image they name was mapped or unmapped. An image
 //! loaded later is probed from the slice after the one that mapped it.
 use adv_machine::probes::{self, Request, SPANS, Span, Timing};
+use adv_machine::text_records::{self, ObservedRegister, Sample};
 use adv_machine::{Ext, Machine};
 
 /// A probe on an instruction of an image.
@@ -26,6 +27,14 @@ pub(super) struct TextProbes {
     probes: Vec<TextProbe>,
     images: Vec<(u32, u32)>,
     named: Vec<Option<(u32, u32)>>,
+    automatic: Vec<Automatic>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Automatic {
+    pub request: Request,
+    pub sample: Sample,
+    pub selector: Option<ObservedRegister>,
 }
 
 /// Mapped images as base, size and lowercase file name.
@@ -58,13 +67,57 @@ pub(super) fn set<B: adv_cpu::backend::Backend>(
     machine: &mut Machine<B>,
     asked: Vec<TextProbe>,
 ) -> Vec<probes::Binding> {
+    let automatic = machine
+        .ext
+        .try_get::<TextProbes>()
+        .map_or_else(Vec::new, |installed| installed.automatic.clone());
+    let count = asked.len();
+    let mut bindings = replace(machine, asked, automatic);
+    bindings.truncate(count);
+    bindings
+}
+
+pub(super) fn diagnostic_ids(ext: &Ext) -> impl Iterator<Item = u32> + '_ {
+    ext.try_get::<TextProbes>()
+        .into_iter()
+        .flat_map(|installed| installed.probes.iter().map(|probe| probe.id))
+}
+
+/// Replace the machine-owned probes while preserving diagnostic probes.
+pub(super) fn automatic<B: adv_cpu::backend::Backend>(
+    machine: &mut Machine<B>,
+    requested: Vec<Automatic>,
+) -> Vec<probes::Binding> {
     let installed = machine.ext.try_get::<TextProbes>();
-    if asked.is_empty() && installed.is_none_or(|text| text.probes.is_empty()) {
+    if installed.map_or(requested.is_empty(), |installed| {
+        installed.automatic == requested
+    }) {
+        return Vec::new();
+    }
+    let asked = installed.map_or_else(Vec::new, |installed| installed.probes.clone());
+    let first = asked.len();
+    replace(machine, asked, requested).split_off(first)
+}
+
+pub(super) fn clear<B: adv_cpu::backend::Backend>(machine: &mut Machine<B>) {
+    replace(machine, Vec::new(), Vec::new());
+}
+
+fn replace<B: adv_cpu::backend::Backend>(
+    machine: &mut Machine<B>,
+    asked: Vec<TextProbe>,
+    automatic: Vec<Automatic>,
+) -> Vec<probes::Binding> {
+    let installed = machine.ext.try_get::<TextProbes>();
+    if asked.is_empty()
+        && automatic.is_empty()
+        && installed.is_none_or(|text| text.probes.is_empty() && text.automatic.is_empty())
+    {
         return Vec::new();
     }
     let mapped = images(&machine.ext);
     let named = named(&asked, &mapped);
-    let requests: Vec<Request> = asked
+    let mut requests: Vec<Request> = asked
         .iter()
         .zip(&named)
         .map(|(probe, &image)| Request {
@@ -76,11 +129,24 @@ pub(super) fn set<B: adv_cpu::backend::Backend>(
             spans: probe.spans,
         })
         .collect();
+    requests.extend(automatic.iter().map(|probe| probe.request.clone()));
     let bindings = probes::install(machine, &requests);
+    if let Some(mut records) = text_records::records(&machine.ext) {
+        records.set_selectors(automatic.iter().zip(&bindings[asked.len()..]).filter_map(
+            |(probe, binding)| {
+                let reg = probe.selector?;
+                binding
+                    .at
+                    .is_ok()
+                    .then_some((probe.request.id, (probe.sample, reg)))
+            },
+        ));
+    }
     *machine.ext.get_or_default::<TextProbes>() = TextProbes {
         probes: asked,
         images: mapped.iter().map(|image| (image.0, image.1)).collect(),
         named,
+        automatic,
     };
     bindings
 }

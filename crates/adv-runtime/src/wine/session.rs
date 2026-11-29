@@ -14,6 +14,7 @@ mod host;
 mod installed;
 mod probes;
 mod registry;
+mod text_assembly;
 mod text_learning;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
@@ -1010,6 +1011,7 @@ impl Session {
             let before = self.presented_frames();
             // Images mapped in the last slice take their text probes now.
             probes::refresh(&mut self.machine);
+            text_assembly::install(&mut self.machine);
             let started = Instant::now();
             let result =
                 if let Some(code) = self.machine.sys.process_identity.completion.exit_code() {
@@ -1623,7 +1625,8 @@ impl Session {
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
         if !enabled {
-            probes::set(&mut self.machine, Vec::new());
+            probes::clear(&mut self.machine);
+            text_assembly::clear(&mut self.machine.ext);
             super::text_records::cancel_source_witnesses(&self.machine.ext, &mut self.machine.cpu);
         }
         let machine = &mut self.machine;

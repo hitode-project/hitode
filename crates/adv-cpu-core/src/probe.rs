@@ -165,8 +165,8 @@ impl Hit {
                     Some(address) if span.operand => address,
                     _ => span.address.resolve_regs(&state.regs, state.fs_base),
                 };
-                let captured = read(span, address, state, memory, &mut self.bytes[index]);
-                counts.bytes += u64::from(captured.len);
+                let (captured, read) = read(span, address, state, memory, &mut self.bytes[index]);
+                counts.bytes += read as u64;
                 match captured.end {
                     End::Truncated => counts.truncated += 1,
                     End::Unreadable | End::NotReady => counts.unreadable += 1,
@@ -184,7 +184,7 @@ fn read(
     state: &CpuState,
     memory: &Memory,
     out: &mut [u8; SPAN_BYTES],
-) -> Captured {
+) -> (Captured, usize) {
     let (want, unit) = match span.length {
         Length::Bytes(len) => (usize::from(len), 0),
         Length::Register { reg, unit } => {
@@ -193,14 +193,14 @@ fn read(
         }
         Length::Terminated { unit } => (usize::MAX, usize::from(unit.max(1))),
     };
-    let (len, stop) = memory.peek(address, &mut out[..want.min(SPAN_BYTES)]);
+    let (read, stop) = memory.peek(address, &mut out[..want.min(SPAN_BYTES)]);
     let mut end = match stop {
         Some(crate::memory::Unready::Unreadable) => End::Unreadable,
         Some(crate::memory::Unready::NotRead) => End::NotReady,
         None if want > SPAN_BYTES => End::Truncated,
         None => End::Complete,
     };
-    let mut len = len;
+    let mut len = read;
     if unit != 0 {
         let whole = len - len % unit;
         if let Some(at) = out[..whole]
@@ -213,11 +213,14 @@ fn read(
             len = whole;
         }
     }
-    Captured {
-        address,
-        len: len as u16,
-        end,
-    }
+    (
+        Captured {
+            address,
+            len: len as u16,
+            end,
+        },
+        read,
+    )
 }
 
 /// What the execution owner reports to its sink.
@@ -269,6 +272,7 @@ pub struct Counts {
     /// Started REP instructions the thread left before they completed.
     pub abandoned: u64,
     pub stale: u64,
+    /// Bytes read, including those after a found terminator in a sampled span.
     pub bytes: u64,
     pub truncated: u64,
     pub unreadable: u64,

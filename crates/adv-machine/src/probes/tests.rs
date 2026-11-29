@@ -194,6 +194,57 @@ fn hits_join_host_records_in_commit_order() {
     }
 }
 
+// spec: WINE-UNIX-12 EXEC-PROBE-1
+#[test]
+fn an_automatic_selection_retains_the_number_from_the_committed_hit() {
+    use crate::text_records::{ObservedRegister, ObservedValue, Resource, Sample, Store};
+    let mut machine = machine(true);
+    let sample = Sample {
+        store: Store::Resource(Resource {
+            allocation: (1, 0),
+            subresource: 0,
+        }),
+        version: 1,
+        rect: Some([0, 0, 4, 4]),
+    };
+    let mut recipe = request(9, LOAD, &[0x8b, 0x06]);
+    recipe.timing = Timing::Outputs;
+    recipe.spans = [None; SPANS];
+    install(&mut machine, &[recipe]);
+    text_records::records(&machine.ext).unwrap().set_selectors(
+        [(
+            9,
+            (
+                sample,
+                ObservedRegister::Selector(Register {
+                    index: 0,
+                    shift: 0,
+                    width: 2,
+                }),
+            ),
+        )]
+        .into_iter(),
+    );
+    run(&mut machine);
+    let batch = text_records::take(&mut machine.ext);
+    let selected: Vec<_> = batch
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TextRecord::Probe(hit) => hit.selection,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        selected,
+        [(
+            sample,
+            ObservedValue::Number(u32::from(u16::from_le_bytes(*b"Hi")))
+        )]
+    );
+    assert_eq!(machine.cpu.executor().probe_counts().bytes, 0);
+}
+
 // spec: EXEC-PROBE-1
 #[test]
 fn probes_are_bound_only_where_the_guest_runs_their_bytes() {

@@ -42,6 +42,14 @@ pub struct WindowText {
     pub runs: Vec<evidence::Run>,
     pub selections: Vec<Sample>,
     pub gaps: Vec<Sample>,
+    pub(super) resolved: Vec<Resolved>,
+}
+
+/// Host evidence for the visible field of a particular source version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub sample: Sample,
+    pub statement: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -153,6 +161,7 @@ impl Publications {
                 for run in &mut runs {
                     run.levels.fill(EvidenceLevel::Prediction);
                     run.candidates.iter_mut().for_each(Vec::clear);
+                    run.statement = None;
                 }
             }
             frame.push(FrameRoot {
@@ -245,10 +254,10 @@ impl Publications {
                 }
             }
         }
-        if !frame.runs.is_empty()
+        let explained = !frame.runs.is_empty()
             && selections.is_empty()
             && frame.runs.iter().all(|run| {
-                run.complete
+                (run.complete || run.statement.is_some())
                     && run
                         .levels
                         .iter()
@@ -257,15 +266,21 @@ impl Publications {
                             level == EvidenceLevel::Source
                                 || (level == EvidenceLevel::Content && codes.len() == 1)
                         })
-            })
-        {
-            gaps.clear();
-        }
+            });
+        let resolved = if explained {
+            let statement = frame.runs.iter().all(|run| run.statement.is_some());
+            gaps.drain(..)
+                .map(|sample| Resolved { sample, statement })
+                .collect()
+        } else {
+            Vec::new()
+        };
         WindowText {
             root: frame.root,
             runs: frame.runs,
             selections,
             gaps,
+            resolved,
         }
     }
 }

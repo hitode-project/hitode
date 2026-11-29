@@ -73,7 +73,7 @@ fn spans_follow_their_recipes_within_their_bounds() {
     assert_eq!(hit.spans[0].unwrap().end, End::Terminated);
     assert_eq!(hit.bytes(1), b"tail");
     assert_eq!(hit.spans[1].unwrap().end, End::Complete);
-    assert_eq!(counts.bytes, 8);
+    assert_eq!(counts.bytes, 260);
 
     // A count past the bound and a span past readable memory both stop short.
     state.regs[1] = 1000;

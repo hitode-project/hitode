@@ -159,6 +159,118 @@ fn probed_instructions_record_each_commit_in_order_with_host_calls() {
     assert_eq!((regs[0].1[0], regs[1].1[1], regs[3].1[1]), (0, 1, 2));
     assert_eq!(regs[2].1[0], u32::from_le_bytes(*b"Hi\0\0"));
     assert_eq!(cpu.probe_counts().published, 4);
+    assert_eq!(cpu.probe_counts().bytes, 512);
+}
+
+// spec: EXEC-PROBE-1 WINE-UNIX-12
+#[test]
+fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
+    let mut code = vec![0xbe];
+    code.extend(DATA.to_le_bytes());
+    code.extend([0xb9, 12, 0, 0, 0]);
+    let selection = CODE + code.len() as u32;
+    code.extend([0x8b, 0x06, 0x49, 0x75, 0xfb]);
+    let stop = CODE + code.len() as u32;
+    let code = code.as_slice();
+    for whole in [false, true] {
+        #[cfg(not(native))]
+        let mut cpu = executor(code);
+        #[cfg(native)]
+        let mut cpu = translating(code);
+        cpu.memory.protect(DATA, 4096, READ).unwrap();
+        let log = Rc::default();
+        let mut recorder = Recorder(Rc::clone(&log));
+        for _ in 0..2 {
+            cpu.state.eip = CODE;
+            #[cfg(native)]
+            run_to(&mut cpu, &mut recorder, stop);
+            #[cfg(not(native))]
+            assert_eq!(
+                run(&mut cpu, &mut recorder, stop, 100),
+                RunOutcome::ReachedStop
+            );
+        }
+        let epochs = cpu.memory.epoch;
+        let windows = cpu.memory.learning_writes();
+        let recipe = if whole {
+            probe(
+                1,
+                CODE,
+                &code[..5],
+                Timing::Outputs,
+                at(Some(ESI), 0, Length::Bytes(2)),
+            )
+        } else {
+            probe(1, selection, &[0x8b, 0x06], Timing::Outputs, None)
+        };
+        assert_eq!(cpu.set_probes(vec![recipe]), []);
+        let compilations = cpu.stats.compilations;
+        #[cfg(native)]
+        let learning_calls = cpu.native.as_ref().unwrap().diagnostics.probe_calls;
+        let (hits, bytes) = if whole { (1, 2) } else { (12, 0) };
+        for _ in 0..4 {
+            log.borrow_mut().clear();
+            cpu.state.eip = CODE;
+            #[cfg(native)]
+            run_to(&mut cpu, &mut recorder, stop);
+            #[cfg(not(native))]
+            assert_eq!(
+                run(&mut cpu, &mut recorder, stop, 100),
+                RunOutcome::ReachedStop
+            );
+        }
+        let counts = cpu.probe_counts();
+        assert_eq!((counts.published, counts.bytes), (4 * hits, 4 * bytes));
+        if whole {
+            let log = log.borrow();
+            let [Event::Hit(hit)] = log.as_slice() else {
+                panic!("{log:?}");
+            };
+            assert_eq!(hit.bytes(0), b"Hi");
+            assert_eq!(hit.spans[0].unwrap().end, End::Complete);
+        }
+        #[cfg(native)]
+        {
+            assert_eq!(
+                cpu.stats.compilations - compilations,
+                if whole { 3 } else { 1 }
+            );
+            assert_eq!(
+                cpu.native.as_ref().unwrap().diagnostics.probe_calls - learning_calls,
+                4 * hits
+            );
+        }
+        #[cfg(not(native))]
+        assert_eq!(cpu.stats.compilations, compilations);
+        let compilations = cpu.stats.compilations;
+        #[cfg(native)]
+        let calls = cpu.native.as_ref().unwrap().diagnostics.probe_calls;
+        cpu.state.eip = CODE;
+        log.borrow_mut().clear();
+        #[cfg(native)]
+        run_to(&mut cpu, &mut recorder, stop);
+        #[cfg(not(native))]
+        assert_eq!(
+            run(&mut cpu, &mut recorder, stop, 100),
+            RunOutcome::ReachedStop
+        );
+        let after = cpu.probe_counts();
+        assert_eq!(
+            (
+                after.published - counts.published,
+                after.bytes - counts.bytes
+            ),
+            (hits, bytes)
+        );
+        #[cfg(native)]
+        assert_eq!(
+            cpu.native.as_ref().unwrap().diagnostics.probe_calls - calls,
+            hits
+        );
+        assert_eq!(cpu.stats.compilations, compilations);
+        assert_eq!(cpu.memory.epoch, epochs);
+        assert_eq!(cpu.memory.learning_writes(), windows);
+    }
 }
 
 // spec: EXEC-PROBE-1

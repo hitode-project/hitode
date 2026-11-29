@@ -33,6 +33,7 @@ pub mod session;
 pub use adv_drv::codec;
 pub use adv_machine::text_records;
 mod sound;
+mod text_sources;
 mod video;
 pub mod winmm;
 mod xaudio2;

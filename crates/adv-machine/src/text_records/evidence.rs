@@ -80,6 +80,8 @@ pub struct Run {
     pub levels: Vec<EvidenceLevel>,
     /// Every matching code for each glyph with content evidence.
     pub candidates: Vec<Vec<Code>>,
+    /// The submitted line when source evidence ties it to the visible cells.
+    pub statement: Option<Rc<[Code]>>,
     /// Whether the store holds every glyph of the line.
     pub complete: bool,
     /// The line's first glyph origin, in the device coordinates of the
@@ -94,8 +96,14 @@ pub struct Evidence {
     cells: HashMap<Space, Vec<Cell>>,
     /// The glyph count of each drawn line that still has cells, and how
     /// many cells it has.
-    lines: HashMap<u64, (usize, usize)>,
+    lines: HashMap<u64, Line>,
     pixel_bytes: usize,
+}
+
+struct Line {
+    length: usize,
+    cells: usize,
+    statement: Option<Rc<[Code]>>,
 }
 
 impl Evidence {
@@ -174,15 +182,20 @@ impl Evidence {
             .map(|(line, anchor, mut held)| {
                 held.sort_by_key(|cell| cell.index);
                 let at = device(store, anchor);
+                let described = self.lines.get(&line);
+                let statement = described.and_then(|line| {
+                    held.iter()
+                        .all(|cell| cell.level == EvidenceLevel::Source)
+                        .then(|| line.statement.clone())
+                        .flatten()
+                });
                 Run {
                     line,
-                    complete: self
-                        .lines
-                        .get(&line)
-                        .is_some_and(|&(len, _)| held.len() == len),
+                    complete: described.is_some_and(|line| held.len() == line.length),
                     glyphs: held.iter().map(|cell| (cell.index, cell.code)).collect(),
                     levels: held.iter().map(|cell| cell.level).collect(),
                     candidates: held.iter().map(|cell| cell.candidates.clone()).collect(),
+                    statement,
                     at: [at[0], at[1]],
                 }
             })
@@ -229,7 +242,19 @@ impl Evidence {
             cells.iter().any(|new| overlaps(space, old.ink, new.ink))
         });
         if !cells.is_empty() {
-            self.lines.insert(line.sequence, (line.glyphs.len(), 0));
+            let statement = line
+                .glyphs
+                .iter()
+                .all(|glyph| matches!(glyph.code, Code::Unicode(_)))
+                .then(|| line.glyphs.iter().map(|glyph| glyph.code).collect());
+            self.lines.insert(
+                line.sequence,
+                Line {
+                    length: line.glyphs.len(),
+                    cells: 0,
+                    statement,
+                },
+            );
             self.add(space, cells);
         }
     }
@@ -257,7 +282,11 @@ impl Evidence {
                 print: None,
             })
             .collect();
-        self.lines.entry(found.line).or_insert((found.length, 0));
+        self.lines.entry(found.line).or_insert(Line {
+            length: found.length,
+            cells: 0,
+            statement: None,
+        });
         self.add(space(found.store), cells);
     }
 
@@ -288,7 +317,14 @@ impl Evidence {
             cell.candidates = matched.codes;
             return;
         }
-        self.lines.insert(line, (1, 0));
+        self.lines.insert(
+            line,
+            Line {
+                length: 1,
+                cells: 0,
+                statement: None,
+            },
+        );
         self.add(
             space,
             vec![Cell {
@@ -457,8 +493,8 @@ impl Evidence {
             return;
         }
         for cell in &cells {
-            if let Some((_, count)) = self.lines.get_mut(&cell.line) {
-                *count += 1;
+            if let Some(line) = self.lines.get_mut(&cell.line) {
+                line.cells += 1;
             }
         }
         self.cells.entry(space).or_default().extend(cells);
@@ -476,9 +512,9 @@ impl Evidence {
                 return true;
             }
             self.pixel_bytes -= retained(&cell.print);
-            if let Some((_, count)) = lines.get_mut(&cell.line) {
-                *count -= 1;
-                if *count == 0 {
+            if let Some(line) = lines.get_mut(&cell.line) {
+                line.cells -= 1;
+                if line.cells == 0 {
                     lines.remove(&cell.line);
                 }
             }
