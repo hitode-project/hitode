@@ -655,14 +655,33 @@ impl probe::Publish for Shared {
 
 fn probe_line(memory: &adv_cpu::memory::Memory, hit: &probe::Hit) -> Option<String> {
     let pointer = u32::from_le_bytes(hit.bytes(0).try_into().ok()?);
+    peek_line(pointer, |at, bytes| memory.peek(at, bytes).0)
+}
+
+/// Peek a complete UTF-16 string without affecting guest memory state.
+pub fn peek_line(
+    mut pointer: u32,
+    mut peek: impl FnMut(u32, &mut [u8]) -> usize,
+) -> Option<String> {
+    const MAX_BYTES: usize = 1024 * 1024;
     let mut bytes = [0; probe::SPAN_BYTES];
-    let (len, _) = memory.peek(pointer, &mut bytes);
-    let units = bytes[..len].as_chunks::<2>().0;
-    let end = units.iter().position(|&unit| unit == [0; 2])?;
-    let units = units[..end].iter().map(|&unit| u16::from_le_bytes(unit));
-    char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .ok()
+    let mut prefix = Vec::new();
+    for _ in (0..MAX_BYTES).step_by(probe::SPAN_BYTES) {
+        let len = peek(pointer, &mut bytes);
+        let units = bytes[..len].as_chunks::<2>().0;
+        if let Some(end) = units.iter().position(|&unit| unit == [0; 2]) {
+            let tail = units[..end].iter().copied().map(u16::from_le_bytes);
+            return char::decode_utf16(prefix.into_iter().chain(tail))
+                .collect::<Result<String, _>>()
+                .ok();
+        }
+        if len < bytes.len() {
+            return None;
+        }
+        prefix.extend(units.iter().copied().map(u16::from_le_bytes));
+        pointer = pointer.checked_add(len as u32)?;
+    }
+    None
 }
 
 /// The calling guest thread's ID, from its TEB client ID.

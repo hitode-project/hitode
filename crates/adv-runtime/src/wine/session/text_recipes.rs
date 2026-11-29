@@ -252,6 +252,10 @@ mod tests {
         }
     }
 
+    fn original() -> String {
+        format!("{}い。", "あ".repeat(130))
+    }
+
     fn image(prefix: &Path, shifted: bool) -> (Machine<adv_cpu::Cpu>, u32, u32) {
         let mut machine = Machine::new(
             adv_cpu::Cpu::new(PARK_ADDR, true).unwrap(),
@@ -268,7 +272,7 @@ mod tests {
         let text = vm.alloc(cpu, 4096, Prot::RW).unwrap();
         cpu.write(
             text,
-            &"あい。"
+            &original()
                 .encode_utf16()
                 .chain([0])
                 .flat_map(u16::to_le_bytes)
@@ -333,7 +337,8 @@ mod tests {
         let [text_records::TextRecord::Probe(hit)] = batch.records.as_slice() else {
             panic!("{batch:?}");
         };
-        assert_eq!(hit.text.as_deref(), Some("あい。"));
+        assert_eq!(hit.spans[0].as_ref().unwrap().bytes.len(), 4);
+        assert_eq!(hit.text.as_deref(), Some(original().as_str()));
         assert_eq!(second.cpu.read_u16(text).unwrap(), 0x3044);
         assert_eq!(second.cpu.executor().probe_counts().published, 1);
         assert_eq!(second.cpu.executor().memory().learning_writes().opened, 0);

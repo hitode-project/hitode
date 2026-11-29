@@ -857,7 +857,11 @@ fn text_at(cpu: &dyn Guest, ptr: u32, element: impl Fn(u32, u16) -> bool) -> Opt
     if !matched {
         return None;
     }
-    String::from_utf16(&utf16[..end?]).ok()
+    if let Some(end) = end {
+        String::from_utf16(&utf16[..end]).ok()
+    } else {
+        super::text_records::peek_line(ptr, |at, bytes| cpu.peek(at, bytes))
+    }
 }
 
 fn japanese(code: u32) -> bool {
