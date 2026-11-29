@@ -173,6 +173,10 @@ fn accessible(memory: &Memory, addr: u32, len: u32, prot: Prot) -> bool {
 }
 
 impl Guest for View<'_> {
+    fn peek(&self, addr: u32, buf: &mut [u8]) -> usize {
+        self.memory.peek(addr, buf).0
+    }
+
     fn take_writer_code(&mut self, watch: u64) -> Option<adv_cpu_core::memory::WriterCode> {
         let writer = self.memory.learning_writer(watch)?;
         Some(self.memory.sample_writer(writer, 15))
@@ -448,6 +452,10 @@ macro_rules! forward {
 }
 
 impl Guest for Cpu {
+    fn peek(&self, addr: u32, buf: &mut [u8]) -> usize {
+        self.inner.memory.peek(addr, buf).0
+    }
+
     fn take_writer_code(&mut self, watch: u64) -> Option<adv_cpu_core::memory::WriterCode> {
         self.inner.take_writer_code(watch)
     }

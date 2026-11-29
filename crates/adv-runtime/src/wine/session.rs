@@ -18,6 +18,7 @@ mod text_assembly;
 mod text_candidates;
 mod text_early;
 mod text_learning;
+pub use super::text_hooks::LayoutCapture;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
@@ -1626,6 +1627,7 @@ impl Session {
     /// Starts or stops keeping text records (WINE-UNIX-8). Stopping discards
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
+        super::text_hooks::enable(&mut self.machine.ext, &mut self.machine.cpu, enabled);
         if enabled {
             self.machine
                 .ext
@@ -1675,6 +1677,11 @@ impl Session {
     /// Text records kept since the last call; empty while records are off.
     pub fn take_text_records(&mut self) -> super::text_records::TextBatch {
         super::text_records::take(&mut self.machine.ext)
+    }
+
+    /// Take text found at guest font lookups before the lookup completed.
+    pub fn take_layout_captures(&mut self) -> Vec<LayoutCapture> {
+        super::text_hooks::take(&mut self.machine.ext)
     }
 
     /// Confirm delivery of the frame with this presentation serial.

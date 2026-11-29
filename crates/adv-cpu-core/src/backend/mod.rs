@@ -298,6 +298,10 @@ pub trait Guest {
     fn reg(&self, r: Reg) -> u32;
     fn set_reg(&mut self, r: Reg, v: u32);
     fn read(&self, addr: u32, buf: &mut [u8]) -> Result<(), MemFault>;
+    /// Copy readable bytes already resident in this address space.
+    fn peek(&self, _addr: u32, _buf: &mut [u8]) -> usize {
+        0
+    }
     fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), MemFault>;
     /// Map a dedicated zeroed PCM allocation and return an independently owned
     /// read-only alias. Unsupported backends reject this explicitly. Guest

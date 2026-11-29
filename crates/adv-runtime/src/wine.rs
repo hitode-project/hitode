@@ -33,6 +33,8 @@ pub mod session;
 pub use adv_drv::codec;
 pub use adv_machine::text_records;
 mod sound;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+mod text_hooks;
 mod text_sources;
 mod video;
 pub mod winmm;

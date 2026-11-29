@@ -115,6 +115,8 @@ pub(super) fn add_memory(
     fonts.next_memory = handle;
     fonts.memory.insert(handle, id);
     let _ = env.cpu.write(count.addr(), &faces.to_le_bytes());
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    super::super::text_hooks::font_ready(env, font.addr(), &bytes);
     Handle(handle)
 }
 #[win32(gdi32, name = "RemoveFontMemResourceEx", level = implement)]

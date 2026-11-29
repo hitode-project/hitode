@@ -2131,6 +2131,12 @@ impl Dispatch<'_> {
 }
 
 impl TrapHandler for Dispatch<'_> {
+    fn on_read_watch(&mut self, cpu: &mut dyn Guest, read: adv_cpu::memory::ReadObservation) {
+        if let Some(observer) = self.ext.try_get::<probes::ReadObserver>() {
+            (observer.0)(cpu, self.ext, self.sys.current, read);
+        }
+    }
+
     fn probe_sink(&self) -> Option<adv_cpu::probe::Sink> {
         text_records::probe_sink(self.sys, self.ext)
     }

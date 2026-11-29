@@ -10,11 +10,15 @@
 //!
 //! Each installation replaces the one before and is recorded with its
 //! bindings under a new generation, which its hits and stale reports carry.
-use crate::{Machine, text_records};
-use adv_cpu::backend::{Backend, Prot};
+use crate::{CtxId, Ext, Machine, text_records};
+use adv_cpu::backend::{Backend, Guest, Prot};
 pub use adv_cpu::integer::{Address, Reg};
+use adv_cpu::memory::ReadObservation;
 use adv_cpu::probe::Probe;
 pub use adv_cpu::probe::{Dependency, End, Length, SPANS, Span, Timing, operand_address};
+
+/// Owner callback for an installed data observation.
+pub struct ReadObserver(pub fn(&mut dyn Guest, &mut Ext, CtxId, ReadObservation));
 
 /// A probe to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
