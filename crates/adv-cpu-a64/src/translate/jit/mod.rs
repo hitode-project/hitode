@@ -960,24 +960,10 @@ impl Translator<'_> {
                 self.x87_integer();
             }
         }
-        // A probed instruction is its trace's only one (EXEC-PROBE-1). Its
-        // hit is published where it commits: before the owner handles an
-        // interrupt, before a branch that cannot fault, or else after its
-        // operation and before its edge. An exception it raises leaves
-        // the owner to end the attempt.
-        let probe = (self.trace.probe && index == 0).then(|| {
-            use crate::runtime::{PROBE_BEGIN, PROBE_END};
-            let early = matches!(inst.op, decode::Op::Syscall | decode::Op::Jcc(..))
-                || inst.taken.is_some();
-            let late = !early && !matches!(inst.op, decode::Op::Event(_));
-            let what = if early {
-                PROBE_BEGIN | PROBE_END
-            } else {
-                PROBE_BEGIN
-            };
-            self.probe_call(inst.pc, what);
-            late
-        });
+        let (before, commit) = self.probe_calls(index);
+        if before != 0 {
+            self.probe_call(inst.pc, before);
+        }
         self.op(inst);
         if matches!(
             inst.op,
@@ -1002,14 +988,44 @@ impl Translator<'_> {
         {
             super::lower::access::scope_written(self.asm, RUNTIME, X16, X17, mask);
         }
-        if probe == Some(true) {
-            self.probe_call(inst.pc, crate::runtime::PROBE_END);
+        if commit != 0 {
+            self.probe_call(inst.pc, commit);
         }
         if let Next::Edge(edge) = inst.next {
             self.x87_before_edge();
             self.follow(edge);
         }
         self.x87_end_integer();
+    }
+
+    /// The probe calls instruction `index` makes before its operation and at
+    /// its commit (A64-CTL-16); zero for none. A probed instruction is its
+    /// trace's only one. A branch that cannot fault publishes before it
+    /// runs. The owner publishes an interrupt where it commits it, and the
+    /// interpreter ends an exception. Anything else publishes after its
+    /// operation and before its edge. An attempt begins before the
+    /// operation only when it needs the state there.
+    pub(super) fn probe_calls(&self, index: usize) -> (u8, u8) {
+        use crate::runtime::{PROBE_BEGIN, PROBE_END};
+        let Some(begin) = self.trace.probe.filter(|_| index == 0) else {
+            return (0, 0);
+        };
+        let inst = self.trace.insts[index];
+        let before = match begin {
+            adv_cpu_core::probe::Begin::Before => PROBE_BEGIN,
+            adv_cpu_core::probe::Begin::AtCommit => 0,
+        };
+        let commit = if before == 0 {
+            PROBE_BEGIN | PROBE_END
+        } else {
+            PROBE_END
+        };
+        match inst.op {
+            decode::Op::Jcc(..) => (PROBE_BEGIN | PROBE_END, 0),
+            _ if inst.taken.is_some() => (PROBE_BEGIN | PROBE_END, 0),
+            decode::Op::Syscall | decode::Op::Event(_) => (before, 0),
+            _ => (before, commit),
+        }
     }
 
     /// Detects a short straight-line MMX loop whose peeled first iteration

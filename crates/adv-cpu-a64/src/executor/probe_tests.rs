@@ -4,7 +4,7 @@
 use super::*;
 use adv_cpu_core::integer::{Address, Reg};
 use adv_cpu_core::memory::{EXEC, READ, WRITE};
-use adv_cpu_core::probe::{End, Hit, Length, Probe, Report, Sink, Span, Timing};
+use adv_cpu_core::probe::{End, Hit, Length, Probe, Publish, Report, Sink, Span, Timing};
 use std::{cell::RefCell, rc::Rc};
 
 const CODE: u32 = 0x400000;
@@ -26,23 +26,25 @@ enum Event {
 /// A handler whose sink and host calls write one log.
 struct Recorder(Rc<RefCell<Vec<Event>>>);
 
-unsafe fn publish(state: *const std::ffi::c_void, thread: u32, report: Report<'_>) -> bool {
-    assert_eq!(thread, 7);
-    // SAFETY: the recorder's log outlives every run it is the handler of.
-    let log = unsafe { &*state.cast::<RefCell<Vec<Event>>>() };
-    log.borrow_mut().push(match report {
-        Report::Hit(hit) => Event::Hit(Box::new(hit.clone())),
-        Report::Stale(id) => Event::Stale(id),
-    });
-    true
+/// The recorder's log, as the sink sees it.
+struct Log(Rc<RefCell<Vec<Event>>>);
+
+impl Publish for Log {
+    fn publish(&self, thread: u32, report: Report<'_>) -> bool {
+        assert_eq!(thread, 7);
+        self.0.borrow_mut().push(match report {
+            Report::Hit(hit) => Event::Hit(Box::new(hit.clone())),
+            Report::Stale(id) => Event::Stale(id),
+        });
+        true
+    }
 }
 
 impl ExecutionTrap for Recorder {
     fn probe_sink(&self) -> Option<Sink> {
         Some(Sink {
-            state: Rc::as_ptr(&self.0).cast(),
+            to: Rc::new(Log(Rc::clone(&self.0))),
             thread: 7,
-            publish,
         })
     }
 
@@ -83,6 +85,7 @@ fn at(base: Option<Reg>, displacement: u32, length: Length) -> Option<Span> {
             word: false,
             fs: false,
         },
+        operand: false,
         length,
     })
 }
@@ -441,4 +444,180 @@ fn translating_executors_refuse_what_they_cannot_see_commit() {
     let branch = |timing| vec![probe(1, CODE, &[0x75, 0x00], timing, None)];
     assert_eq!(cpu.set_probes(branch(Timing::Outputs)).len(), 1);
     assert_eq!(cpu.set_probes(branch(Timing::Inputs)), []);
+}
+
+/// A recorder whose sink raises pending work when probe `trigger` hits, as
+/// another thread could at any instruction, and which takes single steps.
+#[cfg(native)]
+struct Interrupting {
+    recorder: Recorder,
+    flag: Arc<AtomicU32>,
+    trigger: u32,
+}
+
+#[cfg(native)]
+struct Raise(Log, Arc<AtomicU32>, u32);
+
+#[cfg(native)]
+impl Publish for Raise {
+    fn publish(&self, thread: u32, report: Report<'_>) -> bool {
+        if matches!(report, Report::Hit(hit) if hit.probe == self.2) {
+            self.1.fetch_or(adv_sync::pending::WORK, Ordering::Release);
+        }
+        self.0.publish(thread, report)
+    }
+}
+
+#[cfg(native)]
+impl ExecutionTrap for Interrupting {
+    fn probe_sink(&self) -> Option<Sink> {
+        let log = Log(Rc::clone(&self.recorder.0));
+        Some(Sink {
+            to: Rc::new(Raise(log, Arc::clone(&self.flag), self.trigger)),
+            thread: 7,
+        })
+    }
+
+    /// Takes single-step traps by clearing TF.
+    fn call(
+        &mut self,
+        state: &mut CpuState,
+        memory: &mut Memory,
+        vector: u32,
+    ) -> Result<bool, String> {
+        if vector == 1 {
+            state.eflags &= !0x100;
+        }
+        self.recorder.call(state, memory, vector)
+    }
+}
+
+/// Run until `end`, clearing TF wherever a run stops short of it.
+#[cfg(native)]
+fn run_to(cpu: &mut Executor, handler: &mut dyn ExecutionTrap, end: u32) {
+    for _ in 0..1000 {
+        match cpu.run_with_traps(end, 1 << 20, handler, false).unwrap() {
+            RunOutcome::ReachedStop => return,
+            _ => cpu.state.eflags &= !0x100,
+        }
+    }
+    panic!("no progress at {:#x}", cpu.state.eip);
+}
+
+#[cfg(native)]
+fn ids(log: &[Event]) -> Vec<u32> {
+    log.iter()
+        .map(|event| match event {
+            Event::Hit(hit) => hit.probe,
+            Event::Host(vector) => *vector + 100,
+            Event::Stale(_) => unreachable!(),
+        })
+        .collect()
+}
+
+#[cfg(native)]
+// spec: EXEC-PROBE-1 A64-CTL-16
+#[test]
+fn translated_probes_leave_calls_interrupts_and_flags_to_the_guest() {
+    // A probed call reaches its callee, translated or probed itself.
+    // mov ebx, 40; again: call f (probe 1); dec ebx; jnz again; end:
+    // ... f: inc edi (probe 2); ret
+    let mut code = vec![0xbb, 40, 0, 0, 0];
+    let again = CODE + code.len() as u32;
+    code.extend([0xe8, 0, 0, 0, 0, 0x4b, 0x75, 0xf8]);
+    let end = CODE + code.len() as u32;
+    let f = end + 16;
+    code.resize((f - CODE) as usize, 0x90);
+    code.extend([0x47, 0xc3]);
+    code[6..10].copy_from_slice(&f.wrapping_sub(again + 5).to_le_bytes());
+    let call = code[5..10].to_vec();
+    for callee in [false, true] {
+        let mut cpu = translating(&code);
+        let mut probes = vec![probe(1, again, &call, Timing::Outputs, None)];
+        if callee {
+            probes.push(probe(2, f, &[0x47], Timing::Outputs, None));
+        }
+        assert_eq!(cpu.set_probes(probes), []);
+        let log = Rc::default();
+        let mut recorder = Recorder(Rc::clone(&log));
+        for _ in 0..2 {
+            cpu.state.eip = CODE;
+            cpu.state.regs[7] = 0;
+            log.borrow_mut().clear();
+            run_to(&mut cpu, &mut recorder, end);
+            assert_eq!(cpu.state.regs[7], 40, "every call ran its callee");
+            assert_eq!(cpu.state.regs[4], SPARE + 0x1ff0);
+            let each: &[u32] = if callee { &[1, 2] } else { &[1] };
+            assert_eq!(ids(&log.borrow()), each.repeat(40));
+        }
+        let hits = hits(&log.borrow());
+        assert_eq!(hits[0].1[4], SPARE + 0x1ff0 - 4, "the call's outputs");
+    }
+
+    // Pending work at a probed INT leaves before it commits: one hit when
+    // it runs again. Single-stepping set by POPF leaves after it commits.
+    // mov ebx, 30; again: inc esi (probe 3); int 0x2e (probe 4);
+    // push 0x302; popfd (probe 5); inc eax; dec ebx; jnz again; end:
+    let mut code = vec![0xbb, 30, 0, 0, 0];
+    let again = CODE + code.len() as u32;
+    code.extend([0x46, 0xcd, 0x2e, 0x68, 0x02, 0x03, 0, 0, 0x9d, 0x40, 0x4b]);
+    code.extend([0x75, 0xf3]);
+    let end = CODE + code.len() as u32;
+    let mut cpu = translating(&code);
+    let flag = Arc::new(AtomicU32::new(0));
+    cpu.set_host_interrupt_flag(Arc::clone(&flag));
+    assert_eq!(
+        cpu.set_probes(vec![
+            probe(3, again, &[0x46], Timing::Outputs, None),
+            probe(4, again + 1, &[0xcd, 0x2e], Timing::Outputs, None),
+            probe(5, again + 8, &[0x9d], Timing::Outputs, None),
+        ]),
+        []
+    );
+    let log = Rc::default();
+    let mut handler = Interrupting {
+        recorder: Recorder(Rc::clone(&log)),
+        flag,
+        trigger: 3,
+    };
+    for _ in 0..2 {
+        cpu.state.eip = CODE;
+        cpu.state.regs[0] = 0;
+        log.borrow_mut().clear();
+        run_to(&mut cpu, &mut handler, end);
+        assert_eq!(cpu.state.regs[0], 30);
+        assert_eq!(ids(&log.borrow()), [3, 4, 146, 5, 101].repeat(30));
+    }
+    let counts = cpu.probe_counts();
+    assert_eq!((counts.lost, counts.abandoned), (0, 0));
+}
+
+#[cfg(native)]
+// spec: A64-CTL-16
+#[test]
+fn translated_code_calls_the_owner_once_for_outputs() {
+    // mov ebx, 50; again: inc ecx (probe 1); inc edx (probe 2); dec ebx;
+    // jnz again; end:
+    let code = [0xbb, 50, 0, 0, 0, 0x41, 0x42, 0x4b, 0x75, 0xfb];
+    let end = CODE + code.len() as u32;
+    let mut cpu = translating(&code);
+    assert_eq!(
+        cpu.set_probes(vec![
+            probe(1, CODE + 5, &[0x41], Timing::Outputs, None),
+            probe(2, CODE + 6, &[0x42], Timing::Inputs, None),
+        ]),
+        []
+    );
+    let log = Rc::default();
+    let mut recorder = Recorder(Rc::clone(&log));
+    run_to(&mut cpu, &mut recorder, end);
+    // Steady state: one call for outputs, two for inputs, per iteration.
+    cpu.state.eip = CODE;
+    log.borrow_mut().clear();
+    let calls = |cpu: &Executor| cpu.native.as_ref().unwrap().diagnostics.probe_calls;
+    let (before, interpreted) = (calls(&cpu), cpu.stats.interpreter_entries);
+    run_to(&mut cpu, &mut recorder, end);
+    assert_eq!(ids(&log.borrow()), [1, 2].repeat(50));
+    assert_eq!(cpu.stats.interpreter_entries, interpreted);
+    assert_eq!(calls(&cpu) - before, 3 * 50);
 }

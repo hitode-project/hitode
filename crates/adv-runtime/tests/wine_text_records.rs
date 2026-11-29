@@ -651,6 +651,7 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
             word: false,
             fs: false,
         },
+        operand: false,
         length: Length::Terminated { unit: 1 },
     };
     let probe = |id, image: &str| TextProbe {

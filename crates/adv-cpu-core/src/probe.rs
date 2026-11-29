@@ -11,12 +11,18 @@
 //! the inputs of its first element. Capture reads only guest memory that is
 //! ready, so a probe never faults the guest or starts I/O.
 //!
+//! A span names its address by registers, read at the probe's timing, or
+//! as the instruction's memory operand, resolved before the instruction
+//! runs. An attempt holds the installation it began under: a thread that
+//! carries one across a new installation drops it.
+//!
 //! Hits go to the [`Sink`] the execution owner's handler supplies for each
 //! run, in commit order with what host handlers record on the same owner.
 use crate::integer::{Address, Reg};
 use crate::interpreter::{Execution, Step};
 use crate::{CpuState, Memory};
 use rustc_hash::FxHashMap;
+use std::rc::Rc;
 
 /// Spans one hit may hold.
 pub const SPANS: usize = 2;
@@ -50,7 +56,21 @@ pub enum Length {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub address: Address,
+    /// The span reads at the instruction's memory operand, resolved before
+    /// the instruction runs whatever the probe's timing. Installing decodes
+    /// `address` from the instruction.
+    pub operand: bool,
     pub length: Length,
+}
+
+/// Where an engine that sees a probed instruction commit begins its attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begin {
+    /// Before the instruction runs, to read its inputs or resolve its
+    /// memory operand.
+    Before,
+    /// At its commit, together with the end.
+    AtCommit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +82,18 @@ pub struct Probe {
     pub bytes: Box<[u8]>,
     pub timing: Timing,
     pub spans: [Option<Span>; SPANS],
+}
+
+impl Probe {
+    /// Where an engine that sees the instruction commit begins attempts.
+    pub fn begin(&self) -> Begin {
+        let operand = self.spans.iter().flatten().any(|span| span.operand);
+        if self.timing == Timing::Inputs || operand {
+            Begin::Before
+        } else {
+            Begin::AtCommit
+        }
+    }
 }
 
 /// Why a captured span ends where it does.
@@ -116,11 +148,24 @@ impl Hit {
         &self.bytes[span][..len]
     }
 
-    fn capture(&mut self, probe: &Probe, state: &CpuState, memory: &Memory, counts: &mut Counts) {
+    /// Read `probe`'s registers and spans from `state`, its memory operand
+    /// at `operand`.
+    fn capture(
+        &mut self,
+        probe: &Probe,
+        operand: Option<u32>,
+        state: &CpuState,
+        memory: &Memory,
+        counts: &mut Counts,
+    ) {
         self.regs = state.regs;
         for (index, span) in probe.spans.iter().enumerate() {
             self.spans[index] = span.map(|span| {
-                let captured = read(span, state, memory, &mut self.bytes[index]);
+                let address = match operand {
+                    Some(address) if span.operand => address,
+                    _ => span.address.resolve_regs(&state.regs, state.fs_base),
+                };
+                let captured = read(span, address, state, memory, &mut self.bytes[index]);
                 counts.bytes += u64::from(captured.len);
                 match captured.end {
                     End::Truncated => counts.truncated += 1,
@@ -133,8 +178,13 @@ impl Hit {
     }
 }
 
-fn read(span: Span, state: &CpuState, memory: &Memory, out: &mut [u8; SPAN_BYTES]) -> Captured {
-    let address = span.address.resolve_regs(&state.regs, state.fs_base);
+fn read(
+    span: Span,
+    address: u32,
+    state: &CpuState,
+    memory: &Memory,
+    out: &mut [u8; SPAN_BYTES],
+) -> Captured {
     let (want, unit) = match span.length {
         Length::Bytes(len) => (usize::from(len), 0),
         Length::Register { reg, unit } => {
@@ -179,21 +229,32 @@ pub enum Report<'a> {
     Stale(u32),
 }
 
+/// What takes a run's reports.
+pub trait Publish {
+    /// Take one report from guest thread `thread`; false when it could not
+    /// keep it.
+    fn publish(&self, thread: u32, report: Report<'_>) -> bool;
+}
+
 /// Where hits go: the execution owner's handler supplies it for each run.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Sink {
-    pub state: *const std::ffi::c_void,
+    pub to: Rc<dyn Publish>,
     /// The running guest thread's ID.
     pub thread: u32,
-    /// Takes one report; false when it could not keep it.
-    pub publish: unsafe fn(*const std::ffi::c_void, u32, Report<'_>) -> bool,
 }
 
 impl Sink {
     fn publish(&self, report: Report<'_>) -> bool {
-        // SAFETY: the handler that supplied the sink keeps its state alive
-        // for the run and owns it on this thread.
-        unsafe { (self.publish)(self.state, self.thread, report) }
+        self.to.publish(self.thread, report)
+    }
+}
+
+impl std::fmt::Debug for Sink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sink")
+            .field("thread", &self.thread)
+            .finish()
     }
 }
 
@@ -219,6 +280,10 @@ pub struct Counts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pc: u32,
+    /// The installation the attempt began under.
+    generation: u64,
+    /// Where the memory operand was before the instruction ran.
+    operand: Option<u32>,
     hit: Hit,
 }
 
@@ -237,18 +302,24 @@ impl Attempt {
     pub fn of(execution: Execution, pc: u32, state: &CpuState, repeating: bool) -> Self {
         let moved = state.eip != pc;
         match execution.step {
-            Step::Executed | Step::SpinBackedge | Step::ReadTimestamp { .. } => {
+            // A single-step trap follows a committed instruction or, within
+            // a REP, an element.
+            Step::Executed
+            | Step::SpinBackedge
+            | Step::ReadTimestamp { .. }
+            | Step::Trap { vector: 1, .. } => {
                 if repeating && !moved {
                     Self::Partial
                 } else {
                     Self::Committed
                 }
             }
-            // Single-step traps follow a committed instruction, and software
-            // interrupts commit the next EIP; faults keep the faulting EIP.
-            Step::Trap { vector: 1, .. } => Self::Committed,
+            // Software interrupts commit the next EIP; faults keep the
+            // faulting EIP.
             Step::Trap { .. } if moved => Self::Committed,
-            _ if repeating && execution.units != 0 => Self::Partial,
+            // A REP that faults resumes its remaining elements if the thread
+            // comes back to it, whether or not this run completed any.
+            _ if repeating => Self::Partial,
             _ => Self::Failed,
         }
     }
@@ -259,6 +330,8 @@ impl Attempt {
 pub struct Probes {
     by_pc: FxHashMap<u32, Probe>,
     current: Option<Pending>,
+    /// Which installation these are, counted by the owner.
+    generation: u64,
     pub counts: Counts,
 }
 
@@ -278,12 +351,20 @@ impl Refusal {
     }
 }
 
-/// Why `probe` cannot be installed: its bytes are not one instruction, or
-/// a span asks for more than a hit holds.
-fn refusal(probe: &Probe) -> Option<String> {
+/// Why `probe` cannot be installed: its bytes are not one instruction, a
+/// span names a memory operand the instruction lacks, or a span asks for
+/// more than a hit holds. Fills in the address of operand spans.
+fn refusal(probe: &mut Probe) -> Option<String> {
     let len = probe.bytes.len();
     if instruction_len(&probe.bytes, probe.pc) != Some(len) {
         return Some(format!("{len} bytes are not one instruction"));
+    }
+    let operand = operand_address(&probe.bytes, probe.pc);
+    for span in probe.spans.iter_mut().flatten().filter(|span| span.operand) {
+        let Some(address) = operand else {
+            return Some("the instruction has no memory operand".into());
+        };
+        span.address = address;
     }
     probe.spans.iter().flatten().find_map(|span| {
         let unit = match span.length {
@@ -300,8 +381,8 @@ impl Probes {
     pub fn new(probes: Vec<Probe>) -> (Self, Vec<Refusal>) {
         let mut by_pc = FxHashMap::default();
         let mut refused = Vec::new();
-        for probe in probes {
-            if let Some(reason) = refusal(&probe) {
+        for mut probe in probes {
+            if let Some(reason) = refusal(&mut probe) {
                 refused.push(Refusal::new(&probe, reason));
                 continue;
             }
@@ -335,8 +416,14 @@ impl Probes {
         self.by_pc.get(&pc)
     }
 
-    pub fn addresses(&self) -> impl Iterator<Item = u32> + '_ {
-        self.by_pc.keys().copied()
+    /// Each probed address and where its attempts begin.
+    pub fn sites(&self) -> impl Iterator<Item = (u32, Begin)> + '_ {
+        self.by_pc.iter().map(|(&pc, probe)| (pc, probe.begin()))
+    }
+
+    /// Take over from `previous` as the next installation.
+    pub fn succeed(&mut self, previous: &Self) {
+        self.generation = previous.generation.wrapping_add(1);
     }
 
     /// Whether an attempt at `pc` is in progress.
@@ -356,8 +443,11 @@ impl Probes {
         }
         self.left(state);
         if let Some(parked) = state.probe.take() {
-            self.current = Some(*parked);
-            return true;
+            if parked.generation == self.generation {
+                self.current = Some(*parked);
+                return true;
+            }
+            self.counts.abandoned += 1;
         }
         let Some(probe) = self.by_pc.get(&pc) else {
             return false;
@@ -370,11 +460,18 @@ impl Probes {
             }
             return false;
         }
+        let operand = probe.spans.iter().flatten().find(|span| span.operand);
+        let operand = operand.map(|span| span.address.resolve_regs(&state.regs, state.fs_base));
         let mut hit = Hit::new(probe);
         if probe.timing == Timing::Inputs {
-            hit.capture(probe, state, memory, &mut self.counts);
+            hit.capture(probe, operand, state, memory, &mut self.counts);
         }
-        self.current = Some(Pending { pc, hit });
+        self.current = Some(Pending {
+            pc,
+            generation: self.generation,
+            operand,
+            hit,
+        });
         true
     }
 
@@ -397,7 +494,10 @@ impl Probes {
                 if let Some(probe) = self.by_pc.get(&pending.pc)
                     && probe.timing == Timing::Outputs
                 {
-                    pending.hit.capture(probe, state, memory, &mut self.counts);
+                    let operand = pending.operand;
+                    pending
+                        .hit
+                        .capture(probe, operand, state, memory, &mut self.counts);
                 }
                 if sink.is_some_and(|sink| sink.publish(Report::Hit(&pending.hit))) {
                     self.counts.published += 1;
@@ -482,15 +582,20 @@ pub fn floating(bytes: &[u8]) -> bool {
 
 /// The address of the memory operand of the instruction `bytes` at `pc`.
 pub fn operand_address(bytes: &[u8], pc: u32) -> Option<Address> {
-    use iced_x86::{Decoder, DecoderOptions, OpKind};
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
     let instruction = Decoder::with_ip(32, bytes, u64::from(pc), DecoderOptions::NONE).decode();
-    if instruction.is_invalid() {
+    if instruction.is_invalid()
+        || !(0..instruction.op_count()).any(|n| instruction.op_kind(n) == OpKind::Memory)
+    {
         return None;
     }
-    (0..instruction.op_count())
-        .any(|n| instruction.op_kind(n) == OpKind::Memory)
-        .then(|| Address::decode(&instruction, false))
-        .flatten()
+    let mut address = Address::decode(&instruction, false)?;
+    // A pop addresses its destination with ESP after the pop.
+    if instruction.mnemonic() == Mnemonic::Pop && address.base.is_some_and(|base| base.index == 4) {
+        let size = instruction.memory_size().size() as u32;
+        address.displacement = address.displacement.wrapping_add(size);
+    }
+    Some(address)
 }
 
 #[cfg(test)]

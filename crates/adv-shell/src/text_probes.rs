@@ -9,10 +9,10 @@
 //! ```
 //!
 //! BYTES is the instruction in hex and TIMING is `inputs` or `outputs`. A
-//! span reads from an address, `[base+index*scale+disp]` or `operand` for
-//! the instruction's memory operand, for a length: a byte count, a register
-//! times a unit, such as `ecx*2`, or `z` and a unit for a zero-terminated
-//! run.
+//! span reads from an address, `[base+index*scale+disp]` with its registers
+//! read at TIMING, or `operand` for the instruction's memory operand as it
+//! runs. Its length is a byte count, a register times a unit, such as
+//! `ecx*2`, or `z` and a unit for a zero-terminated run.
 use adv_machine::probes::{Address, Length, Reg, SPANS, Span, Timing, operand_address};
 use adv_runtime::wine::session::TextProbe;
 
@@ -73,7 +73,10 @@ fn number(text: &str) -> Result<u32, String> {
 }
 
 fn hex(text: &str) -> Result<Vec<u8>, String> {
-    if !text.len().is_multiple_of(2) || text.is_empty() {
+    if !text.len().is_multiple_of(2)
+        || text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err(format!("{text:?} is not hex bytes"));
     }
     (0..text.len())
@@ -89,7 +92,8 @@ fn span(text: &str, instruction: &[u8]) -> Result<Span, String> {
     let (address, length) = text
         .rsplit_once(':')
         .ok_or_else(|| format!("span {text:?} is not ADDRESS:LENGTH"))?;
-    let address = if address == "operand" {
+    let operand = address == "operand";
+    let address = if operand {
         operand_address(instruction, 0).ok_or("the instruction has no memory operand")?
     } else {
         memory(address)?
@@ -107,7 +111,11 @@ fn span(text: &str, instruction: &[u8]) -> Result<Span, String> {
     } else {
         Length::Bytes(length.parse().map_err(|_| format!("length {length:?}"))?)
     };
-    Ok(Span { address, length })
+    Ok(Span {
+        address,
+        operand,
+        length,
+    })
 }
 
 /// `[base+index*scale+disp]`, each part optional.
@@ -124,15 +132,26 @@ fn memory(text: &str) -> Result<Address, String> {
         word: false,
         fs: false,
     };
+    let scaled = |term: &str| term.contains('*') || register(term).is_ok();
+    // A scaled register is the index; a lone one is the base, or the index
+    // once the base is taken.
     for (negative, term) in terms(inner) {
+        if negative && scaled(term) {
+            return Err(format!("{text:?} subtracts a register"));
+        }
         if let Some((reg, scale)) = term.split_once('*') {
+            if address.index.is_some() {
+                return Err(format!("{text:?} has two index registers"));
+            }
             address.index = Some(register(reg)?);
             address.scale = scale.parse().map_err(|_| format!("scale {scale:?}"))?;
         } else if let Ok(reg) = register(term) {
             if address.base.is_none() {
                 address.base = Some(reg);
-            } else {
+            } else if address.index.is_none() {
                 address.index = Some(reg);
+            } else {
+                return Err(format!("{text:?} has more than two registers"));
             }
         } else {
             let value = number(term)?;
@@ -225,6 +244,7 @@ mod tests {
             (operand.address.base, operand.address.displacement),
             (Some(esi), 4)
         );
+        assert!(operand.operand && !text.operand);
         let cx = register("cx").unwrap();
         assert_eq!(operand.length, Length::Register { reg: cx, unit: 2 });
         assert_eq!(
@@ -249,6 +269,16 @@ mod tests {
             ("1 a.exe 0 90 inputs operand:4", "no memory operand"),
             ("1 a.exe 0 8b06 later", "timing"),
             ("1 a.exe 0 8b06 inputs [esi*3]:4", "scale 3"),
+            ("1 a.exe 0 8b06 inputs [ebx-esi]:4", "subtracts a register"),
+            (
+                "1 a.exe 0 8b06 inputs [ebx+esi+edi]:4",
+                "more than two registers",
+            ),
+            (
+                "1 a.exe 0 8b06 inputs [ebx*2+esi*4]:4",
+                "two index registers",
+            ),
+            ("1 a.exe 0 8é6 inputs", "is not hex"),
         ] {
             let message = parse(text).unwrap_err();
             assert!(message.contains(error), "{text:?}: {message}");

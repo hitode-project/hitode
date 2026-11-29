@@ -238,6 +238,8 @@ pub(crate) struct Diagnostics {
     pub helper_exits: u64,
     /// Clean host calls that left translated code only due to a deadline or pending work.
     pub helper_preemptions: u64,
+    /// Calls translated code made to begin or end probe attempts (A64-CTL-16).
+    pub probe_calls: u64,
     /// Generated exits by raw reason when the JIT map is enabled.
     pub exit_counts: std::collections::BTreeMap<u16, u64>,
     pub x87_value_completions: u64,
@@ -565,6 +567,7 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
     let cpu = unsafe { &mut *(*runtime).cpu };
     let pc = site as u32;
     if site >> 62 & 1 != 0 {
+        native.diagnostics.probe_calls += 1;
         probe(native, memory, cpu, pc, (site >> 60 & 3) as u8);
         return 0;
     }
@@ -579,7 +582,11 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
     }
     // SAFETY: as in `dispatch`.
     let bridge = unsafe { &mut *owner.bridge.cast::<Bridge<'_>>() };
-    // The INT has committed its next PC.
+    // The INT has committed its next PC, before anything its handler does.
+    if native.probed(pc) {
+        use runtime::{PROBE_BEGIN, PROBE_END};
+        probe(native, memory, cpu, pc, PROBE_BEGIN | PROBE_END);
+    }
     let next = pc.wrapping_add(u32::from(len));
     cpu.eip = next;
     let before = (memory.epoch, memory.dirty_pages.len());
@@ -613,10 +620,9 @@ fn probe(native: &mut Native, memory: &Memory, cpu: &mut CpuState, pc: u32, what
     if native.probe_state.is_null() {
         return;
     }
-    // SAFETY: the executor points this at its probes for the run, and
-    // nothing else uses them while translated code runs.
-    let probes = unsafe { &mut *native.probe_state };
-    let sink = native.probe_sink.as_ref();
+    // SAFETY: the executor points these at its probes and sink for the
+    // run, and nothing else uses them while translated code runs.
+    let (probes, sink) = unsafe { (&mut *native.probe_state, (*native.probe_sink).as_ref()) };
     if what & runtime::PROBE_BEGIN != 0 {
         let eip = std::mem::replace(&mut cpu.eip, pc);
         probes.begin(cpu, memory, sink);
@@ -732,12 +738,13 @@ pub(crate) struct Native {
     front_units: u64,
     /// Stop addresses seen so far; units end before all of them.
     stops: Vec<u32>,
-    /// Probed addresses, sorted (EXEC-PROBE-1): units end before each, and
-    /// the unit at one holds only it.
-    probes: Vec<u32>,
+    /// Probed addresses, sorted, and where their attempts begin
+    /// (EXEC-PROBE-1): units end before each, and the unit at one holds
+    /// only it.
+    probes: Vec<(u32, adv_cpu_core::probe::Begin)>,
     /// The executor's probes and sink while it runs translated code.
     pub(crate) probe_state: *mut adv_cpu_core::probe::Probes,
-    pub(crate) probe_sink: Option<adv_cpu_core::probe::Sink>,
+    pub(crate) probe_sink: *const Option<adv_cpu_core::probe::Sink>,
     /// Budget exits an entry needs before it is promoted; zero translates
     /// every entry with loop traces.
     pub(crate) promotion: u8,
@@ -1153,7 +1160,7 @@ impl Native {
             stops: Vec::new(),
             probes: Vec::new(),
             probe_state: std::ptr::null_mut(),
-            probe_sink: None,
+            probe_sink: std::ptr::null(),
             promotion: PROMOTION,
             count_resident_entries: crate::jit_map::enabled(),
             pace: std::cell::Cell::new(None),
@@ -1258,24 +1265,21 @@ impl Native {
 
     /// Whether the instruction at `eip` is probed.
     pub(super) fn probed(&self, eip: u32) -> bool {
-        self.probes.binary_search(&eip).is_ok()
+        self.probes
+            .binary_search_by_key(&eip, |&(pc, _)| pc)
+            .is_ok()
     }
 
     /// Probe `probes` from now on, dropping the units decoded from the
-    /// pages of every address that gains or loses a probe.
-    pub(crate) fn set_probes(&mut self, mut probes: Vec<u32>) {
-        probes.sort_unstable();
-        probes.dedup();
+    /// pages of every address that gains, loses or changes a probe.
+    pub(crate) fn set_probes(&mut self, mut probes: Vec<(u32, adv_cpu_core::probe::Begin)>) {
+        probes.sort_unstable_by_key(|&(pc, _)| pc);
+        probes.dedup_by_key(|&mut (pc, _)| pc);
         let old = std::mem::replace(&mut self.probes, probes);
-        let changed: Vec<u32> = old
-            .iter()
-            .filter(|pc| self.probes.binary_search(pc).is_err())
-            .chain(
-                self.probes
-                    .iter()
-                    .filter(|pc| old.binary_search(pc).is_err()),
-            )
-            .copied()
+        let gone = |from: &[_], site| !from.contains(site);
+        let changed: Vec<u32> = (old.iter().filter(|site| gone(&self.probes, site)))
+            .chain(self.probes.iter().filter(|site| gone(&old, site)))
+            .map(|&(pc, _)| pc)
             .collect();
         for pc in changed {
             self.cut(pc, pc.saturating_add(1));

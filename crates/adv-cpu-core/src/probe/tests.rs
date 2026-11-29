@@ -44,7 +44,7 @@ fn probe(spans: [Option<Span>; SPANS]) -> Probe {
 fn captured(probe: &Probe, state: &CpuState, memory: &Memory) -> (Hit, Counts) {
     let mut hit = Hit::new(probe);
     let mut counts = Counts::default();
-    hit.capture(probe, state, memory, &mut counts);
+    hit.capture(probe, None, state, memory, &mut counts);
     (hit, counts)
 }
 
@@ -59,6 +59,7 @@ fn spans_follow_their_recipes_within_their_bounds() {
     let span = |displacement, length| {
         Some(Span {
             address: at_esi(displacement),
+            operand: false,
             length,
         })
     };
@@ -138,7 +139,9 @@ fn attempts_commit_once_per_instruction() {
         units: 0,
     };
     assert_eq!(Attempt::of(fault, 0x1000, &state, false), Attempt::Failed);
-    assert_eq!(Attempt::of(fault, 0x1000, &state, true), Attempt::Failed);
+    // A REP that faults keeps its attempt for the thread to resume, with
+    // or without elements done in this run.
+    assert_eq!(Attempt::of(fault, 0x1000, &state, true), Attempt::Partial);
     let after_elements = Execution { units: 3, ..fault };
     assert_eq!(
         Attempt::of(after_elements, 0x1000, &state, true),
@@ -153,7 +156,13 @@ fn attempts_commit_once_per_instruction() {
         Attempt::of(trap(1), 0x1000, &state, false),
         Attempt::Committed
     );
+    // Single-stepping a REP traps after each element, then after the last.
+    assert_eq!(Attempt::of(trap(1), 0x1000, &state, true), Attempt::Partial);
     state.eip = 0x1002;
+    assert_eq!(
+        Attempt::of(trap(1), 0x1000, &state, true),
+        Attempt::Committed
+    );
     assert_eq!(
         Attempt::of(trap(0x2e), 0x1000, &state, false),
         Attempt::Committed
@@ -164,6 +173,7 @@ fn attempts_commit_once_per_instruction() {
 fn installed_probes_are_checked() {
     let span = Span {
         address: at_esi(0),
+        operand: false,
         length: Length::Bytes(SPAN_BYTES as u16 + 1),
     };
     let refused = |probes| Probes::new(probes).1.len();
@@ -173,6 +183,13 @@ fn installed_probes_are_checked() {
         ..span
     };
     assert_eq!(refused(vec![probe([Some(span), None])]), 1);
+    // An operand span needs a memory operand.
+    let operand = Span {
+        operand: true,
+        length: Length::Bytes(4),
+        ..span
+    };
+    assert_eq!(refused(vec![probe([Some(operand), None])]), 1);
     // The second probe at an address is refused, the first installed.
     let (probes, refused) = Probes::new(vec![probe([None; SPANS]), probe([None; SPANS])]);
     assert_eq!(refused.len(), 1);
@@ -189,4 +206,82 @@ fn operand_addresses_come_from_the_instruction() {
     let fs = operand_address(&[0x64, 0xa1, 0x18, 0, 0, 0], 0x1000).unwrap();
     assert!(fs.fs && fs.base.is_none() && fs.displacement == 0x18);
     assert_eq!(operand_address(&[0x90], 0x1000), None);
+    // pop dword [esp + 4] stores past the popped word.
+    assert_eq!(
+        operand_address(&[0x8f, 0x44, 0x24, 0x04], 0x1000).map(|a| a.displacement),
+        Some(8)
+    );
+}
+
+#[derive(Default)]
+struct Collect(std::cell::RefCell<Vec<Hit>>);
+
+impl Publish for Collect {
+    fn publish(&self, _: u32, report: Report<'_>) -> bool {
+        if let Report::Hit(hit) = report {
+            self.0.borrow_mut().push(hit.clone());
+        }
+        true
+    }
+}
+
+// spec: EXEC-PROBE-1
+#[test]
+fn attempts_hold_their_operand_and_installation() {
+    const PC: u32 = DATA + 0x800;
+    let mut memory = memory();
+    // mov esi, [esi + 4]
+    memory.write(PC, &[0x8b, 0x76, 0x04]).unwrap();
+    memory.write(DATA + 4, b"ok").unwrap();
+    let collect = Rc::new(Collect::default());
+    let sink = Sink {
+        to: collect.clone(),
+        thread: 1,
+    };
+    let load = Probe {
+        id: 7,
+        pc: PC,
+        bytes: Box::new([0x8b, 0x76, 0x04]),
+        timing: Timing::Outputs,
+        spans: [
+            Some(Span {
+                address: at_esi(0x40),
+                operand: true,
+                length: Length::Bytes(2),
+            }),
+            None,
+        ],
+    };
+    assert_eq!(load.begin(), Begin::Before);
+    let (mut probes, refused) = Probes::new(vec![load.clone()]);
+    assert!(refused.is_empty());
+    let mut state = CpuState {
+        eip: PC,
+        ..CpuState::default()
+    };
+    state.regs[6] = DATA;
+    assert!(probes.begin(&mut state, &memory, Some(&sink)));
+    // The load replaces its own base: the span reads where it loaded from.
+    state.regs[6] = 0x4141_4141;
+    state.eip = PC + 3;
+    probes.end(Attempt::Committed, &state, &memory, Some(&sink));
+    let hits = collect.0.take();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].spans[0].unwrap().address, DATA + 4);
+    assert_eq!(hits[0].bytes(0), b"ok");
+    assert_eq!(hits[0].regs[6], 0x4141_4141);
+
+    // An attempt the thread carries across a new installation is dropped.
+    state.eip = PC;
+    state.regs[6] = DATA;
+    assert!(probes.begin(&mut state, &memory, Some(&sink)));
+    probes.park(&mut state);
+    let (mut next, _) = Probes::new(vec![load]);
+    next.succeed(&probes);
+    assert!(next.begin(&mut state, &memory, Some(&sink)));
+    assert_eq!(next.counts.abandoned, 1);
+    state.regs[6] = 0;
+    state.eip = PC + 3;
+    next.end(Attempt::Committed, &state, &memory, Some(&sink));
+    assert_eq!(collect.0.take().len(), 1);
 }

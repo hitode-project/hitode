@@ -21,6 +21,7 @@
 
 use adv_cpu_core::floating::fast::Fast;
 use adv_cpu_core::memory::{Memory, WRITE};
+use adv_cpu_core::probe::Begin;
 
 use super::decode::{Decodes, Effects, Fetcher, Helper, Op, Src};
 use super::forms::X87;
@@ -130,9 +131,10 @@ pub struct Trace {
     /// What each `Op::Body` calls.
     pub bodies: Vec<Bound>,
     pub memory_pages: (u32, u32),
-    /// The first instruction is probed (EXEC-PROBE-1): it is the trace's
-    /// only instruction, and lowering publishes its hits.
-    pub probe: bool,
+    /// The first instruction is probed (EXEC-PROBE-1), with its attempts
+    /// beginning there: it is the trace's only instruction, and lowering
+    /// publishes its hits.
+    pub probe: Option<Begin>,
 }
 
 /// Where traces end: before an owner stop or a probed instruction, except
@@ -140,7 +142,8 @@ pub struct Trace {
 #[derive(Clone, Copy, Default)]
 pub struct Boundaries<'a> {
     pub stops: &'a [u32],
-    pub probes: &'a [u32],
+    /// Probed addresses, sorted, and where their attempts begin.
+    pub probes: &'a [(u32, Begin)],
 }
 
 /// Where a function entry's calls go instead (A64-CTL-14): `target` while
@@ -174,7 +177,7 @@ impl<'s> Stops<'s> {
         let filter = bounds
             .stops
             .iter()
-            .chain(bounds.probes)
+            .chain(bounds.probes.iter().map(|(pc, _)| pc))
             .fold(0, |filter, &stop| filter | 1 << (stop & 63));
         Self { bounds, filter }
     }
@@ -182,11 +185,16 @@ impl<'s> Stops<'s> {
     /// Whether traces end before `pc`.
     fn contains(&self, pc: u32) -> bool {
         self.filter >> (pc & 63) & 1 != 0
-            && (self.bounds.stops.contains(&pc) || self.bounds.probes.contains(&pc))
+            && (self.bounds.stops.contains(&pc) || self.probe(pc).is_some())
     }
 
-    fn probe(&self, pc: u32) -> bool {
-        self.filter >> (pc & 63) & 1 != 0 && self.bounds.probes.contains(&pc)
+    fn probe(&self, pc: u32) -> Option<Begin> {
+        if self.filter >> (pc & 63) & 1 == 0 {
+            return None;
+        }
+        let probes = self.bounds.probes;
+        let at = probes.binary_search_by_key(&pc, |&(pc, _)| pc).ok()?;
+        Some(probes[at].1)
     }
 }
 
@@ -622,7 +630,7 @@ impl Trace {
     ) -> Option<(u32, u16)> {
         let (limit, end, observed) = bounds;
         self.memory_pages = (memory.base >> 12, (memory.len >> 12) as u32);
-        self.probe = false;
+        self.probe = None;
         self.insts.clear();
         self.x86.clear();
         self.code.clear();
@@ -754,7 +762,9 @@ impl Trace {
             let helpers = fetcher.helpers.as_ref().unwrap().len();
             let redirected = intact(pc);
             // A probed instruction runs as itself, alone in its trace.
-            let probe = len == 0 && redirected.is_none() && stops.probe(pc);
+            let probe = (len == 0 && redirected.is_none())
+                .then(|| stops.probe(pc))
+                .flatten();
             let fetched = match redirected {
                 Some(redirect) => {
                     self.code.push((pc, redirect.original.len() as u32));
@@ -856,7 +866,7 @@ impl Trace {
             let op = match op {
                 Op::Call(target)
                     if guarded_slot.is_none()
-                        && !probe
+                        && probe.is_none()
                         && target != next_pc
                         && self.bodies.len() <= usize::from(u8::MAX) =>
                 {
@@ -997,11 +1007,13 @@ impl Trace {
                 }
                 _ => Some((next_pc, frame)),
             };
-            if probe {
-                self.probe = true;
+            if probe.is_some() {
+                self.probe = probe;
                 inst.mode = Mode::Plain;
                 inst.next = match (op, then) {
                     (Op::CallIndirect(_), _) => Next::Dynamic,
+                    // A plain call only pushes: it leaves for its target.
+                    (Op::Call(target), _) => Next::Edge(Edge::Exit(target)),
                     (_, Some((to, _))) => Next::Edge(Edge::Exit(to)),
                     (_, None) => inst.next,
                 };

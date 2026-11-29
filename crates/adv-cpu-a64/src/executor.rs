@@ -225,7 +225,7 @@ impl Executor {
         refused.extend(invalid);
         #[cfg(native)]
         if let Some(native) = &mut self.native {
-            native.set_probes(probes.addresses().collect());
+            native.set_probes(probes.sites().collect());
         }
         self.state.probe = None;
         self.interpreter.set_probes(probes);
@@ -617,7 +617,7 @@ impl Executor {
         let fuel = self.state.fuel;
         native.clock = (bridge as *mut Bridge<'_>).cast();
         native.probe_state = self.interpreter.probes_mut();
-        native.probe_sink = self.probe_sink;
+        native.probe_sink = &self.probe_sink;
         // Host calls run in place only with a handler to take them.
         let traps = if bridge.handler.is_some() {
             bridge.memory = &mut self.memory;

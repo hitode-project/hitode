@@ -277,7 +277,8 @@ impl Interpreter {
 
     /// Install `probes` in place of the installed ones. Cached blocks end
     /// before every probed instruction, so the owner runs each one alone.
-    pub fn set_probes(&mut self, probes: Probes) {
+    pub fn set_probes(&mut self, mut probes: Probes) {
+        probes.succeed(&self.probes);
         self.probes = probes;
         self.clear_cache();
     }

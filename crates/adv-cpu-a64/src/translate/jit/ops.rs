@@ -430,6 +430,11 @@ impl Translator<'_> {
         self.asm.b(done);
         self.asm.bind(slow);
         let inst = self.trace.insts[self.index];
+        // Setting TF leaves from inside the instruction, after it commits.
+        let (_, commit) = self.probe_calls(self.index);
+        if commit != 0 {
+            self.probe_call(inst.pc, commit);
+        }
         self.follow_exit(
             Exit::Dispatch,
             inst.next_pc,

@@ -107,6 +107,7 @@ fn request(id: u32, rva: u32, bytes: &[u8]) -> Request {
             word: false,
             fs: false,
         },
+        operand: false,
         length: Length::Terminated { unit: 1 },
     };
     Request {

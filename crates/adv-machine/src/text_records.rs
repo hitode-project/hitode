@@ -401,7 +401,19 @@ impl TextRecords {
 
 /// The shared store while records are on.
 #[derive(Default)]
-pub struct TextServices(Option<Rc<RefCell<TextRecords>>>);
+pub struct TextServices(Option<Rc<Shared>>);
+
+/// The records, shared by the bodies and each run's probe sink.
+#[derive(Default)]
+struct Shared(RefCell<TextRecords>);
+
+impl std::ops::Deref for Shared {
+    type Target = RefCell<TextRecords>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 fn services(_: &Sys, ext: &Ext, services: &mut adv_cpu::body::Services) {
     services.text_state = ext
@@ -439,29 +451,27 @@ pub fn records(ext: &Ext) -> Option<std::cell::RefMut<'_, TextRecords>> {
 }
 
 /// Where a run on the current context publishes probe hits: these records,
-/// while they are on and probes are installed.
+/// while they are on and probes are installed. The run holds the store, so
+/// records turned off during it only stop taking what it publishes.
 pub(crate) fn probe_sink(sys: &Sys, ext: &Ext) -> Option<probe::Sink> {
     if !crate::probes::installed(ext) {
         return None;
     }
     let store = ext.try_get::<TextServices>()?.0.as_ref()?;
     Some(probe::Sink {
-        state: Rc::as_ptr(store).cast(),
+        to: store.clone(),
         thread: sys.contexts.get(sys.current as usize).map_or(0, |c| c.tid),
-        publish,
     })
 }
 
-/// A probe sink's publish: `state` is the store `probe_sink` named.
-unsafe fn publish(state: *const std::ffi::c_void, thread: u32, report: probe::Report<'_>) -> bool {
-    // SAFETY: the store stays in the extension for the run the sink was
-    // made for: records turn on and off only between runs.
-    let store = unsafe { &*state.cast::<RefCell<TextRecords>>() };
-    let Ok(mut records) = store.try_borrow_mut() else {
-        return false;
-    };
-    records.probed(thread, report);
-    true
+impl probe::Publish for Shared {
+    fn publish(&self, thread: u32, report: probe::Report<'_>) -> bool {
+        let Ok(mut records) = self.try_borrow_mut() else {
+            return false;
+        };
+        records.probed(thread, report);
+        true
+    }
 }
 
 /// The calling guest thread's ID, from its TEB client ID.
@@ -493,7 +503,7 @@ pub fn copied(
     source: Plane,
     offset: [i32; 2],
 ) {
-    let pointer = services.text_state.cast::<RefCell<TextRecords>>();
+    let pointer = services.text_state.cast::<Shared>();
     if pointer.is_null() {
         return;
     }

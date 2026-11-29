@@ -94,7 +94,9 @@ A product that rounds up to the smallest normal number therefore raises underflo
 **Rule**: While its bytes are in place, a probe MUST publish one hit per committed execution, before the owner handles what that execution causes. A faulting attempt MUST publish nothing, and a REP string instruction MUST publish once, on completion, with its first element's inputs. A hit MUST read at most 256 bytes per span, only from readable, ready guest memory, without faulting the guest or starting file reads.
 **Verification**: Test
 
-A hit holds the general registers and each span its probe's recipe names. They are read before the instruction runs or after it commits, as the probe asks. Each span records why it ends: complete, at its terminator, truncated at the bound, unreadable, or at an unread file page. A thread that leaves a started REP abandons it. When the bytes at a probe's address change, the probe reports once that it went stale and then records nothing.
+A hit holds the general registers and each span its probe's recipe names. They are read before the instruction runs or after it commits, as the probe asks. A span at the instruction's memory operand uses the address the instruction used. Each span records why it ends: complete, at its terminator, truncated at the bound, unreadable, or at an unread file page.
+
+A REP that faults or single-steps between elements keeps its attempt. A thread that leaves a started REP abandons it, and so does one that carries it across a new installation. When the bytes at a probe's address change, the probe reports once that it went stale and then records nothing.
 
 Counts separate published, lost, failed, abandoned and stale hits, and the bytes copied. The interpreter ends cached blocks and first visits before each probed instruction, so the owner runs that instruction alone. An engine that cannot run probes on every path refuses to install them. Translated code publishes its own hits under A64-CTL-16.
 
