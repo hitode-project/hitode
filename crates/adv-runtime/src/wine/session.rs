@@ -1010,8 +1010,8 @@ impl Session {
             }
             let before = self.presented_frames();
             // Images mapped in the last slice take their text probes now.
-            probes::refresh(&mut self.machine);
             text_assembly::install(&mut self.machine);
+            probes::refresh(&mut self.machine);
             let started = Instant::now();
             let result =
                 if let Some(code) = self.machine.sys.process_identity.completion.exit_code() {

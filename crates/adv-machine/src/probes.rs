@@ -14,7 +14,7 @@ use crate::{Machine, text_records};
 use adv_cpu::backend::{Backend, Prot};
 pub use adv_cpu::integer::{Address, Reg};
 use adv_cpu::probe::Probe;
-pub use adv_cpu::probe::{End, Length, SPANS, Span, Timing, operand_address};
+pub use adv_cpu::probe::{Dependency, End, Length, SPANS, Span, Timing, operand_address};
 
 /// A probe to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +27,7 @@ pub struct Request {
     pub rva: u32,
     /// The instruction's bytes, as relocated in this image instance.
     pub bytes: Vec<u8>,
+    pub dependency: Option<Dependency>,
     pub timing: Timing,
     pub spans: [Option<Span>; SPANS],
 }
@@ -80,6 +81,7 @@ pub fn install<B: Backend>(machine: &mut Machine<B>, requests: &[Request]) -> Ve
                 id: request.id,
                 pc,
                 bytes: request.bytes.clone().into(),
+                dependency: request.dependency.clone(),
                 timing: request.timing,
                 spans: request.spans,
             });

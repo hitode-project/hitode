@@ -101,6 +101,7 @@ fn load(path: &Path) -> Option<Arc<Table>> {
 pub struct Module {
     pub base: u32,
     pub size: u32,
+    pub instance: u64,
     /// The image file's name, lowercase.
     pub name: String,
     header: u64,
@@ -122,9 +123,13 @@ impl Module {
 
 /// The process's mapped images, by base.
 #[derive(Default)]
-pub struct Images(pub BTreeMap<u32, Module>);
+pub struct Images(pub BTreeMap<u32, Module>, u64);
 
 impl Images {
+    pub fn revision(&self) -> u64 {
+        self.1
+    }
+
     pub fn containing(&self, address: u32) -> Option<&Module> {
         let (_, module) = self.0.range(..=address).next_back()?;
         (address - module.base < module.size).then_some(module)
@@ -160,11 +165,13 @@ pub(crate) fn note_image(ext: &mut Ext, base: u32, size: u32, dll: Option<&Path>
         || (String::new(), None),
         |(name, table)| (name, Some(table)),
     );
+    images.1 += 1;
     images.0.insert(
         base,
         Module {
             base,
             size,
+            instance: images.1,
             name,
             header,
             table,
@@ -211,7 +218,10 @@ pub fn note_unix(
 }
 
 pub(crate) fn forget_image(ext: &mut Ext, base: u32) {
-    ext.get_or_default::<Images>().0.remove(&base);
+    let images = ext.get_or_default::<Images>();
+    if images.0.remove(&base).is_some() {
+        images.1 += 1;
+    }
 }
 
 /// `module!function+offset` for an address in a known function.
@@ -389,6 +399,20 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
+    // spec: NAT-ID-1 WINE-UNIX-13
+    #[test]
+    fn the_same_address_can_hold_a_new_image_instance() {
+        let mut ext = Ext::default();
+        note_image(&mut ext, 0x10_0000, 4096, None, b"MZ");
+        let first = ext.get::<Images>().containing(0x10_0010).unwrap().instance;
+        forget_image(&mut ext, 0x10_0000);
+        assert!(ext.get::<Images>().containing(0x10_0010).is_none());
+        note_image(&mut ext, 0x10_0000, 4096, None, b"MZ");
+        let images = ext.get::<Images>();
+        assert_eq!(images.revision(), 3);
+        assert_ne!(images.containing(0x10_0010).unwrap().instance, first);
+    }
+
     // spec: NAT-ID-1
     #[test]
     fn tables_name_addresses_inside_functions() {
@@ -437,6 +461,7 @@ mod tests {
         let module = |headers: &[u8]| Module {
             base: 0x40_0000,
             size: 0x2000,
+            instance: 0,
             name: "x.dll".into(),
             header: fnv1a64(headers),
             path: None,
@@ -463,6 +488,7 @@ mod tests {
         let module = Module {
             base: BASE,
             size: 0x2000,
+            instance: 0,
             name: "ntdll.dll".into(),
             header: fnv1a64(b"MZ"),
             path: None,

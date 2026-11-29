@@ -3,7 +3,7 @@
 //! before a slice when an image they name was mapped or unmapped. An image
 //! loaded later is probed from the slice after the one that mapped it.
 use adv_machine::probes::{self, Request, SPANS, Span, Timing};
-use adv_machine::text_records::{self, ObservedRegister, Sample};
+use adv_machine::text_records;
 use adv_machine::{Ext, Machine};
 
 /// A probe on an instruction of an image.
@@ -33,8 +33,8 @@ pub(super) struct TextProbes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Automatic {
     pub request: Request,
-    pub sample: Sample,
-    pub selector: Option<ObservedRegister>,
+    pub image_instance: u64,
+    pub selector: Option<text_records::SelectionProbe>,
 }
 
 /// Mapped images as base, size and lowercase file name.
@@ -125,20 +125,31 @@ fn replace<B: adv_cpu::backend::Backend>(
             image,
             rva: probe.rva,
             bytes: probe.bytes.clone(),
+            dependency: None,
             timing: probe.timing,
             spans: probe.spans,
         })
         .collect();
-    requests.extend(automatic.iter().map(|probe| probe.request.clone()));
+    let loaded = machine.ext.try_get::<adv_nt::identity::Images>();
+    requests.extend(automatic.iter().map(|probe| {
+        let mut request = probe.request.clone();
+        let instance = request
+            .image
+            .and_then(|(base, _)| loaded?.0.get(&base))
+            .map(|image| image.instance);
+        if instance != Some(probe.image_instance) {
+            request.image = None;
+        }
+        request
+    }));
     let bindings = probes::install(machine, &requests);
     if let Some(mut records) = text_records::records(&machine.ext) {
         records.set_selectors(automatic.iter().zip(&bindings[asked.len()..]).filter_map(
             |(probe, binding)| {
-                let reg = probe.selector?;
                 binding
                     .at
                     .is_ok()
-                    .then_some((probe.request.id, (probe.sample, reg)))
+                    .then_some((probe.request.id, probe.selector))
             },
         ));
     }

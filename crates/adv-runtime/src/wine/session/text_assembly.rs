@@ -1,13 +1,14 @@
 //! Assemble the observation that an admitted dependency can support.
 use adv_cpu::backend::{Guest, Prot};
 use adv_cpu::integer::{self, Address, Operand, Operation};
-use adv_machine::text_records::{ObservedRegister, Resolved};
+use adv_cpu::probe::Dependency;
+use adv_machine::text_records::{ObservedRegister, Resolved, Sample, SelectionProbe};
 use adv_machine::{
     Machine,
     probes::{Binding, Length, Request, Span, Timing},
 };
 use iced_x86::{ConditionCode, Decoder, DecoderOptions, Mnemonic};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{
     probes,
@@ -18,11 +19,14 @@ use super::{
 struct Observations {
     by_pc: BTreeMap<u32, Observation>,
     next: u32,
+    image_revision: u64,
+    scopes: Option<HashSet<Sample>>,
     retry_reads: Vec<Slice>,
 }
 
 struct Observation {
     request: Request,
+    instance: u64,
     /// The actual selector, before a load that overwrites it.
     selector: Option<ObservedRegister>,
     dependency: Slice,
@@ -38,7 +42,7 @@ fn request(
         reader,
         value,
         source,
-        ..
+        destination,
     } = slice.edge
     else {
         return None;
@@ -69,6 +73,14 @@ fn request(
     } else {
         (code.writer, Timing::Outputs)
     };
+    if timing == Timing::Inputs
+        && [destination.base, destination.index]
+            .into_iter()
+            .flatten()
+            .any(|reg| reg.index == value.index)
+    {
+        return None;
+    }
     let offset = site.checked_sub(code.base)? as usize;
     let bytes = actual.get(offset..)?;
     let instruction = Decoder::with_ip(32, bytes, u64::from(site), DecoderOptions::NONE).decode();
@@ -80,6 +92,11 @@ fn request(
         image: Some((image.base, image.size)),
         rva: site - image.base,
         bytes: bytes[..instruction.len()].to_vec(),
+        dependency: Some(Dependency {
+            address: code.base,
+            bytes: code.bytes.clone().into(),
+            backing: slice.sample.bytes(),
+        }),
         timing,
         spans: [None; 2],
     };
@@ -87,6 +104,7 @@ fn request(
         site,
         Observation {
             request,
+            instance: image.instance,
             selector: Some(ObservedRegister::Selector(selector)),
             dependency: slice,
         },
@@ -168,9 +186,11 @@ fn submission(
                 image: observation.request.image,
                 rva: site - image,
                 bytes: code.bytes[offset..offset + instruction.len()].to_vec(),
+                dependency: observation.request.dependency.clone(),
                 timing: Timing::Outputs,
                 spans: [span, None],
             },
+            instance: observation.instance,
             selector: None,
             dependency: observation.dependency.clone(),
         },
@@ -227,9 +247,11 @@ fn reveal(
                 image: observation.request.image,
                 rva: site - image,
                 bytes: code.bytes[offset..offset + instruction.len()].to_vec(),
+                dependency: observation.request.dependency.clone(),
                 timing: Timing::Outputs,
                 spans: [None, None],
             },
+            instance: observation.instance,
             selector: Some(ObservedRegister::RevealLimit(bound)),
             dependency: observation.dependency.clone(),
         },
@@ -243,18 +265,62 @@ pub(super) fn install(machine: &mut Machine<adv_cpu::Cpu>) {
         .try_get::<Learning>()
         .map(|learning| std::mem::take(&mut *learning.slices.lock().unwrap()))
         .unwrap_or_default();
-    let resolved = adv_machine::text_records::records(&machine.ext)
-        .map(|mut records| records.take_resolved_sources())
+    let (resolved, retired, scopes) = adv_machine::text_records::records(&machine.ext)
+        .map(|mut records| {
+            (
+                records.take_resolved_sources(),
+                records.take_retired_observations(),
+                records.take_scopes(),
+            )
+        })
         .unwrap_or_default();
     let retried = machine
         .ext
         .try_get::<Observations>()
         .is_some_and(|state| !state.retry_reads.is_empty());
-    if slices.is_empty() && resolved.is_empty() && !retried {
+    let images = machine.ext.try_get::<adv_nt::identity::Images>();
+    let revision = images.map_or(0, |images| images.revision());
+    let remapped = machine
+        .ext
+        .try_get::<Observations>()
+        .is_some_and(|state| state.image_revision != revision && !state.by_pc.is_empty());
+    if slices.is_empty()
+        && resolved.is_empty()
+        && retired.is_empty()
+        && !retried
+        && !remapped
+        && scopes.is_none()
+    {
         return;
     }
     let mut state = std::mem::take(machine.ext.get_or_default::<Observations>());
+    let damaged: Vec<_> = state
+        .by_pc
+        .values()
+        .filter(|observation| retired.contains(&observation.request.id))
+        .map(|observation| observation.dependency.clone())
+        .collect();
     let before = state.by_pc.len();
+    if remapped {
+        let images = machine.ext.try_get::<adv_nt::identity::Images>();
+        state.by_pc.retain(|&pc, observation| {
+            images
+                .and_then(|images| images.containing(pc))
+                .is_some_and(|image| image.instance == observation.instance)
+        });
+    }
+    state.image_revision = revision;
+    if scopes.is_some() {
+        state.scopes = scopes;
+    }
+    if let Some(scopes) = &state.scopes {
+        state
+            .by_pc
+            .retain(|_, observation| scopes.contains(&observation.dependency.sample));
+    }
+    state
+        .by_pc
+        .retain(|_, observation| !damaged.contains(&observation.dependency));
     state
         .by_pc
         .retain(|_, observation| !resolved.iter().any(|known| covers(*known, observation)));
@@ -266,7 +332,13 @@ pub(super) fn install(machine: &mut Machine<adv_cpu::Cpu>) {
         .map(|slice| (slice, false))
         .chain(retry.into_iter().map(|slice| (slice, true)))
     {
-        if resolved.iter().any(|known| known.sample == slice.sample) {
+        if state
+            .scopes
+            .as_ref()
+            .is_some_and(|scopes| !scopes.contains(&slice.sample))
+            || damaged.contains(&slice)
+            || resolved.iter().any(|known| known.sample == slice.sample)
+        {
             continue;
         }
         while names.contains(&(u32::MAX - state.next)) {
@@ -301,8 +373,20 @@ pub(super) fn install(machine: &mut Machine<adv_cpu::Cpu>) {
             .values()
             .map(|observation| probes::Automatic {
                 request: observation.request.clone(),
-                sample: observation.dependency.sample,
-                selector: observation.selector,
+                image_instance: observation.instance,
+                selector: observation.selector.map(|register| SelectionProbe {
+                    sample: observation.dependency.sample,
+                    register,
+                    destination: match (register, observation.dependency.edge) {
+                        (
+                            ObservedRegister::Selector(_),
+                            Edge::Output {
+                                destination, value, ..
+                            },
+                        ) => Some((destination, value.width)),
+                        _ => None,
+                    },
+                }),
             })
             .collect();
         let bindings = probes::automatic(machine, requested);
@@ -349,7 +433,7 @@ mod tests {
     use super::super::super::text_sources::{Inputs, LayoutInput};
     use super::*;
     use adv_cpu::{Cpu, integer::Reg, memory::WriterCode};
-    use adv_machine::text_records::{Sample, Store};
+    use adv_machine::text_records::Store;
     use adv_machine::{Clock, HostFn, Resolver, layout::PARK_ADDR};
 
     struct Empty;
@@ -411,9 +495,11 @@ mod tests {
                 image: Some((code, 4096)),
                 rva: 12,
                 bytes: bytes[12..].to_vec(),
+                dependency: None,
                 timing: Timing::Outputs,
                 spans: [None; 2],
             },
+            instance: 0,
             selector: Some(ObservedRegister::Selector(index)),
             dependency: Slice {
                 sample,

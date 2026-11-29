@@ -151,6 +151,7 @@ fn request(id: u32, rva: u32, bytes: &[u8]) -> Request {
         image: Some((CODE, 0x4000)),
         rva,
         bytes: bytes.to_vec(),
+        dependency: None,
         timing: Timing::Inputs,
         spans: [Some(span), None],
     }
@@ -214,14 +215,15 @@ fn an_automatic_selection_retains_the_number_from_the_committed_hit() {
     text_records::records(&machine.ext).unwrap().set_selectors(
         [(
             9,
-            (
+            Some(crate::text_records::SelectionProbe {
                 sample,
-                ObservedRegister::Selector(Register {
+                register: ObservedRegister::Selector(Register {
                     index: 0,
                     shift: 0,
                     width: 2,
                 }),
-            ),
+                destination: None,
+            }),
         )]
         .into_iter(),
     );

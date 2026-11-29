@@ -319,7 +319,7 @@ pub struct ProbeSpan {
     pub end: probe::End,
 }
 
-/// A probe whose instruction bytes changed; it records nothing more.
+/// A probe whose instruction or admitted code dependency went stale.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StaleProbe {
     pub sequence: u64,
@@ -395,7 +395,12 @@ pub struct TextRecords {
     learning_gaps: Vec<Sample>,
     learning_windows: std::collections::HashMap<u64, (u32, u32, Sample)>,
     writers: Vec<(Sample, adv_cpu::memory::WriterCode)>,
-    selectors: std::collections::HashMap<u32, (Sample, ObservedRegister)>,
+    selectors: std::collections::HashMap<u32, SelectionProbe>,
+    automatic: HashSet<u32>,
+    retired: HashSet<u32>,
+    scopes: Option<HashSet<Sample>>,
+    cancel_learning: Vec<u64>,
+    attempted: std::collections::HashMap<(u32, u32), u64>,
     resolved: Vec<Resolved>,
 }
 
@@ -448,6 +453,28 @@ impl Holdings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionProbe {
+    pub sample: Sample,
+    pub register: ObservedRegister,
+    pub destination: Option<(adv_cpu::integer::Address, u8)>,
+}
+
+impl SelectionProbe {
+    fn observe(self, regs: &[u32; 8]) -> Option<(Sample, ObservedValue)> {
+        if let Some((destination, width)) = self.destination {
+            let (start, len) = self.sample.bytes()?;
+            let at = destination.resolve_regs(regs, 0);
+            if u64::from(at) + u64::from(width) <= u64::from(start)
+                || u64::from(at) >= u64::from(start) + u64::from(len)
+            {
+                return None;
+            }
+        }
+        Some((self.sample, self.register.read(regs)))
+    }
+}
+
 impl TextRecords {
     const CAPACITY: usize = 4096;
 
@@ -478,7 +505,11 @@ impl TextRecords {
             self.versions.insert(store, record.sequence());
         }
         if self.records.len() == Self::CAPACITY {
-            self.records.pop_front();
+            if let Some(TextRecord::Probe(hit)) = self.records.pop_front()
+                && self.automatic.contains(&hit.probe)
+            {
+                self.retired.insert(hit.probe);
+            }
             self.dropped += 1;
             // A reader that lost records needs every move again.
             self.repeats.clear();
@@ -707,6 +738,11 @@ impl TextRecords {
 
     /// Record what an installed probe reports on `thread`.
     fn probed(&mut self, thread: u32, report: probe::Report<'_>) {
+        if let probe::Report::Stale(id) = report
+            && self.automatic.contains(&id)
+        {
+            self.retired.insert(id);
+        }
         let (sequence, generation) = (self.sequence(), self.generation);
         self.push(match report {
             probe::Report::Hit(hit) => TextRecord::Probe(ProbeHit {
@@ -719,7 +755,7 @@ impl TextRecords {
                 selection: self
                     .selectors
                     .get(&hit.probe)
-                    .map(|&(sample, reg)| (sample, reg.read(&hit.regs))),
+                    .and_then(|observation| observation.observe(&hit.regs)),
                 spans: std::array::from_fn(|span| {
                     hit.spans[span].map(|captured| ProbeSpan {
                         address: captured.address,
@@ -759,8 +795,25 @@ impl TextRecords {
                     .flat_map(|window| &window.resolved)
                     .copied(),
             );
-            self.learning_gaps
-                .extend(text.windows.iter().flat_map(|window| &window.gaps).copied());
+            let gaps = text.windows.iter().flat_map(|window| &window.gaps).copied();
+            let unresolved: HashSet<_> = gaps.clone().collect();
+            self.resolved
+                .retain(|known| !unresolved.contains(&known.sample));
+            self.cancel_learning.clear();
+            self.cancel_learning.extend(
+                self.learning_windows
+                    .iter()
+                    .filter(|(_, (_, _, sample))| !unresolved.contains(sample))
+                    .map(|(&watch, _)| watch),
+            );
+            self.learning_gaps.clear();
+            self.scopes = Some(
+                unresolved
+                    .into_iter()
+                    .chain(self.resolved.iter().map(|known| known.sample))
+                    .collect(),
+            );
+            self.learning_gaps.extend(gaps);
             self.source_requests.clear();
             self.source_requests.extend(
                 text.windows
@@ -798,10 +851,26 @@ impl TextRecords {
     /// Set the source and register of each admitted automatic observation.
     pub fn set_selectors(
         &mut self,
-        selectors: impl Iterator<Item = (u32, (Sample, ObservedRegister))>,
+        selectors: impl Iterator<Item = (u32, Option<SelectionProbe>)>,
     ) {
+        self.automatic.clear();
         self.selectors.clear();
-        self.selectors.extend(selectors);
+        for (id, selector) in selectors {
+            self.automatic.insert(id);
+            if let Some(selector) = selector {
+                self.selectors.insert(id, selector);
+            }
+        }
+    }
+
+    /// Source versions encountered at the latest delivery.
+    pub fn take_scopes(&mut self) -> Option<HashSet<Sample>> {
+        self.scopes.take()
+    }
+
+    /// Observations whose code or execution evidence was lost.
+    pub fn take_retired_observations(&mut self) -> HashSet<u32> {
+        std::mem::take(&mut self.retired)
     }
 
     /// Source footprints for which the latest consumer obtained host evidence.
@@ -939,13 +1008,27 @@ pub fn learn_writes(ext: &Ext, cpu: &mut dyn adv_cpu::backend::Guest) {
     let Some(mut records) = records(ext) else {
         return;
     };
+    for watch in std::mem::take(&mut records.cancel_learning) {
+        if records.learning_windows.remove(&watch).is_some() {
+            cpu.unwatch_writes(watch);
+        }
+    }
     for gap in std::mem::take(&mut records.learning_gaps) {
-        let (Store::Memory(plane), Some(rect)) = (gap.store, gap.rect) else {
+        let Some((address, len)) = gap.bytes() else {
             continue;
         };
-        let Some((address, len)) = evidence::byte_span(plane, rect) else {
+        let key = (address, len);
+        if records
+            .attempted
+            .get(&key)
+            .is_some_and(|&latest| gap.version <= latest)
+        {
             continue;
-        };
+        }
+        if records.attempted.len() == TextRecords::CAPACITY && !records.attempted.contains_key(&key)
+        {
+            continue;
+        }
         if records
             .learning_windows
             .values()
@@ -953,6 +1036,7 @@ pub fn learn_writes(ext: &Ext, cpu: &mut dyn adv_cpu::backend::Guest) {
         {
             continue;
         }
+        records.attempted.insert(key, gap.version);
         records.watches += 1;
         let watch = records.watches;
         if cpu.watch_learning_writes(watch, address, len, Vec::new()) {
@@ -1223,6 +1307,125 @@ mod tests {
                 (MoveKind::Present, texture, Store::Window(9)),
             ]
         );
+    }
+
+    // spec: WINE-UNIX-13
+    #[test]
+    fn losing_an_automatic_observation_retires_its_dependency() {
+        let mut records = TextRecords::default();
+        records.set_selectors([(3, None), (4, None)].into_iter());
+        let sequence = records.sequence();
+        records.push(TextRecord::Probe(ProbeHit {
+            sequence,
+            thread: 1,
+            probe: 3,
+            generation: 1,
+            pc: 0,
+            regs: [0; 8],
+            spans: [None, None],
+            selection: None,
+        }));
+        for _ in 0..TextRecords::CAPACITY {
+            records.installed(Vec::new());
+        }
+        assert_eq!(records.take_retired_observations(), HashSet::from([3]));
+        assert!(records.take_retired_observations().is_empty());
+        assert_eq!(records.take().dropped, 1);
+    }
+
+    // spec: WINE-UNIX-13
+    #[test]
+    fn exhausted_gaps_wait_for_a_new_version_and_selection_stays_in_its_footprint() {
+        use adv_cpu::backend::{Guest, Prot};
+        let mut ext = Ext::default();
+        ext.insert(TextServices(Some(Default::default())));
+        let mut cpu = adv_cpu::Cpu::new(0x1000, false).unwrap();
+        let address = 0x400000;
+        cpu.map(address, 4096, Prot::RW).unwrap();
+        let sample = Sample {
+            store: Store::Memory(Plane {
+                bits: address,
+                bpp: 32,
+                stride: 16,
+                origin: [0, 0],
+                size: [4, 1],
+            }),
+            version: 1,
+            rect: Some([0, 0, 4, 1]),
+        };
+        let queue = |sample| records(&ext).unwrap().learning_gaps.push(sample);
+        queue(sample);
+        queue(sample);
+        learn_writes(&ext, &mut cpu);
+        let stats = cpu.executor().memory().learning_writes();
+        assert_eq!(
+            (stats.opened, stats.consumed, stats.protection_switches),
+            (1, 0, 1)
+        );
+        cpu.write(address, &[1]).unwrap();
+        let watch = match cpu.take_write_events().as_slice() {
+            [adv_cpu::memory::WriteEvent::Wrote { watch, .. }] => *watch,
+            events => panic!("{events:?}"),
+        };
+        records(&ext)
+            .unwrap()
+            .learning_windows
+            .remove(&watch)
+            .unwrap();
+
+        let stats = cpu.executor().memory().learning_writes();
+        let probes = cpu.executor().probe_counts();
+        assert_eq!(
+            (stats.opened, stats.consumed, stats.protection_switches),
+            (1, 1, 2)
+        );
+        for _ in 0..4 {
+            queue(sample);
+            learn_writes(&ext, &mut cpu);
+        }
+        assert_eq!(cpu.executor().memory().learning_writes(), stats);
+        assert_eq!(cpu.executor().probe_counts().published, probes.published);
+        assert_eq!(cpu.executor().probe_counts().bytes, probes.bytes);
+        assert!(cpu.take_write_events().is_empty());
+        queue(Sample {
+            version: 2,
+            ..sample
+        });
+        learn_writes(&ext, &mut cpu);
+        assert_eq!(cpu.executor().memory().learning_writes().opened, 2);
+
+        let register = adv_cpu::integer::Reg {
+            index: 0,
+            width: 4,
+            shift: 0,
+        };
+        let observation = SelectionProbe {
+            sample,
+            register: ObservedRegister::Selector(register),
+            destination: Some((
+                adv_cpu::integer::Address {
+                    base: Some(adv_cpu::integer::Reg {
+                        index: 1,
+                        ..register
+                    }),
+                    index: None,
+                    scale: 1,
+                    displacement: 0,
+                    word: false,
+                    fs: false,
+                },
+                4,
+            )),
+        };
+        let mut regs = [0; 8];
+        regs[0] = 7;
+        regs[1] = address;
+        assert_eq!(
+            observation.observe(&regs),
+            Some((sample, ObservedValue::Number(7)))
+        );
+        regs[1] = address + 16;
+        assert_eq!(observation.observe(&regs), None);
     }
 
     fn line(records: &mut TextRecords, plane: Plane) {

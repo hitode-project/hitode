@@ -104,7 +104,12 @@ pub(super) fn observe(machine: &mut adv_machine::Machine<adv_cpu::Cpu>) {
         return;
     };
     let output = machine.ext.get_or_default::<Learning>().slices.clone();
-    let work = Task::new(move || {
+    let work = slice_task(writers, output);
+    let _ = sender.borrow_mut().try_submit(Priority::Background, work);
+}
+
+fn slice_task(writers: Vec<(Sample, WriterCode)>, output: Arc<Mutex<Vec<Slice>>>) -> Task {
+    Task::new(move || {
         let slices = writers
             .into_iter()
             .map(|(sample, code)| {
@@ -114,13 +119,54 @@ pub(super) fn observe(machine: &mut adv_machine::Machine<adv_cpu::Cpu>) {
             .collect::<Vec<_>>();
         output.lock().unwrap().extend(slices);
     })
-    .without_wake();
-    let _ = sender.borrow_mut().try_submit(Priority::Background, work);
+    .without_wake()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-UNIX-13
+    #[test]
+    fn completed_learning_does_not_wake_an_idle_execution_owner() {
+        use adv_machine::text_records::Store;
+        use adv_sync::{
+            WakeEvent,
+            background::{Builder, Status},
+        };
+        use std::time::{Duration, Instant};
+
+        let wake = WakeEvent::new().unwrap();
+        let mut builder = Builder::new(wake.clone()).unwrap();
+        let mut sender = builder.sender(2, 2).unwrap();
+        let _worker = builder.start().unwrap();
+        let generation = wake.generation();
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let writers = vec![(
+            Sample {
+                store: Store::Window(1),
+                version: 1,
+                rect: None,
+            },
+            WriterCode {
+                base: 0,
+                writer: 3,
+                bytes: vec![0x8b, 0x04, 0x8e, 0x89, 0x07],
+            },
+        )];
+        let ticket = sender
+            .try_submit(Priority::Background, slice_task(writers, pending.clone()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(ticket.status(), Status::Queued | Status::Running) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(ticket.status(), Status::Completed);
+        assert_eq!(pending.lock().unwrap().len(), 1);
+        assert_eq!(wake.generation(), generation);
+        assert!(!wake.take_interrupt());
+    }
 
     // spec: WINE-UNIX-11
     #[test]

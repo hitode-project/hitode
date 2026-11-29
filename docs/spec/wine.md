@@ -448,6 +448,13 @@ The session can propose an immutable submission at a pointer choice when the hos
 
 A reverse cmap can have several character candidates for one glyph index. The recorded glyph index retains that ambiguity unless the producing operation also establishes its character.
 
+### WINE-UNIX-13 Learning lifetime
+
+**Rule**: A learned observation MUST retain its mapped image instance and delivered source footprint. Lost observation records MUST retire the affected dependency. Learning MUST stop opening windows for an unchanged footprint after its budget is spent.
+**Verification**: Test
+
+An automatic selector observes a store only inside the footprint that requested it. A new source version can fund another attempt. Idle sessions have no learning wakeups. Verified host evidence survives exhausted learning.
+
 ## Threads
 
 ### WINE-THR-1 One scheduling authority

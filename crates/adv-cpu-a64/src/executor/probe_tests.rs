@@ -70,6 +70,7 @@ fn probe(id: u32, pc: u32, bytes: &[u8], timing: Timing, span: Option<Span>) -> 
         id,
         pc,
         bytes: bytes.into(),
+        dependency: None,
         timing,
         spans: [span, None],
     }
@@ -271,6 +272,96 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
         assert_eq!(cpu.memory.epoch, epochs);
         assert_eq!(cpu.memory.learning_writes(), windows);
     }
+}
+
+// spec: EXEC-PROBE-2 WINE-UNIX-13
+#[test]
+fn changing_only_the_upstream_branch_retires_a_learned_site() {
+    // test ecx, ecx; je stop; inc eax; stop:
+    let code = [0x85, 0xc9, 0x74, 1, 0x40];
+    let stop = CODE + code.len() as u32;
+    #[cfg(native)]
+    let mut cpu = translating(&code);
+    #[cfg(not(native))]
+    let mut cpu = executor(&code);
+    let log = Rc::default();
+    let mut recorder = Recorder(Rc::clone(&log));
+    let mut recipe = probe(1, CODE + 4, &[0x40], Timing::Outputs, None);
+    recipe.dependency = Some(adv_cpu_core::probe::Dependency {
+        address: CODE,
+        bytes: code.into(),
+        backing: None,
+    });
+    assert!(cpu.set_probes(vec![recipe]).is_empty());
+    assert_eq!(cpu.probe_counts().dependency_bytes, code.len() as u64);
+    cpu.state.regs[1] = 1;
+    assert_eq!(
+        run(&mut cpu, &mut recorder, stop, 100),
+        RunOutcome::ReachedStop
+    );
+    assert_eq!(cpu.probe_counts().published, 1);
+    log.borrow_mut().clear();
+    #[cfg(native)]
+    let learning = (
+        cpu.native.as_ref().unwrap().diagnostics.probe_calls,
+        cpu.stats.compilations,
+    );
+
+    let windows = cpu.memory.learning_writes();
+    // Invert the branch and choose the same successor with different inputs.
+    cpu.memory.write(CODE + 2, &[0x75]).unwrap();
+    assert!(cpu.memory.matches(CODE + 4, &[0x40]));
+    cpu.state.eip = CODE;
+    cpu.state.regs[1] = 0;
+    assert_eq!(
+        run(&mut cpu, &mut recorder, stop, 100),
+        RunOutcome::ReachedStop
+    );
+    assert_eq!(&*log.borrow(), &[Event::Stale(1)]);
+    assert_eq!(cpu.state.regs[0], 2);
+    assert_eq!(cpu.probe_counts().published, 1);
+    assert_eq!(cpu.probe_counts().stale, 1);
+    assert_eq!(cpu.probe_counts().bytes, 0);
+    assert_eq!(cpu.probe_counts().dependency_bytes, code.len() as u64);
+    assert_eq!(cpu.memory.learning_writes(), windows);
+    #[cfg(native)]
+    {
+        assert_eq!(learning, (0, 0));
+        assert_eq!(
+            cpu.native.as_ref().unwrap().diagnostics.probe_calls - learning.0,
+            1
+        );
+        assert_eq!(cpu.stats.compilations - learning.1, 1);
+    }
+}
+
+// spec: EXEC-PROBE-2 WINE-UNIX-13
+#[test]
+fn replacing_a_backing_with_identical_bytes_retires_the_old_observation() {
+    let code = [0x40];
+    let mut cpu = executor(&code);
+    let log = Rc::default();
+    let mut recorder = Recorder(Rc::clone(&log));
+    let mut recipe = probe(1, CODE, &code, Timing::Outputs, None);
+    recipe.dependency = Some(adv_cpu_core::probe::Dependency {
+        address: CODE,
+        bytes: code.into(),
+        backing: Some((DATA, 2)),
+    });
+    let windows = cpu.memory.learning_writes();
+    assert!(cpu.set_probes(vec![recipe]).is_empty());
+    cpu.memory.unmap(DATA, 4096).unwrap();
+    cpu.memory.map(DATA, 4096, READ | WRITE).unwrap();
+    cpu.memory.write(DATA, b"Hi\0").unwrap();
+    assert!(cpu.memory.matches(DATA, b"Hi\0"));
+    assert_eq!(
+        run(&mut cpu, &mut recorder, CODE + 1, 100),
+        RunOutcome::ReachedStop
+    );
+    assert_eq!(&*log.borrow(), &[Event::Stale(1)]);
+    assert_eq!(cpu.probe_counts().published, 0);
+    assert_eq!(cpu.probe_counts().bytes, 0);
+    assert_eq!(cpu.memory.learning_writes(), windows);
 }
 
 // spec: EXEC-PROBE-1

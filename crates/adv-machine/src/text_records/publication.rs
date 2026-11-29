@@ -30,6 +30,15 @@ pub struct Sample {
     pub rect: Option<Rect>,
 }
 
+impl Sample {
+    pub fn bytes(self) -> Option<(u32, u32)> {
+        let Store::Memory(plane) = self.store else {
+            return None;
+        };
+        evidence::byte_span(plane, self.rect?)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameText {
     pub serial: u64,

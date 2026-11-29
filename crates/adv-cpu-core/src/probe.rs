@@ -22,7 +22,7 @@ use crate::integer::{Address, Reg};
 use crate::interpreter::{Execution, Step};
 use crate::{CpuState, Memory};
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 /// Spans one hit may hold.
 pub const SPANS: usize = 2;
@@ -73,6 +73,15 @@ pub enum Begin {
     AtCommit,
 }
 
+/// Code that justifies a learned probe at another instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub address: u32,
+    pub bytes: Arc<[u8]>,
+    /// The guest backing whose current mapping requested this observation.
+    pub backing: Option<(u32, u32)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Probe {
     /// The installer's name for the probe, carried by its hits.
@@ -80,6 +89,7 @@ pub struct Probe {
     pub pc: u32,
     /// The instruction's bytes; the probe holds only while they are at `pc`.
     pub bytes: Box<[u8]>,
+    pub dependency: Option<Dependency>,
     pub timing: Timing,
     pub spans: [Option<Span>; SPANS],
 }
@@ -274,6 +284,8 @@ pub struct Counts {
     pub stale: u64,
     /// Bytes read, including those after a found terminator in a sampled span.
     pub bytes: u64,
+    /// Bytes verified when admitting learned code dependencies.
+    pub dependency_bytes: u64,
     pub truncated: u64,
     pub unreadable: u64,
 }
@@ -333,10 +345,40 @@ impl Attempt {
 #[derive(Clone, Debug, Default)]
 pub struct Probes {
     by_pc: FxHashMap<u32, Probe>,
+    guards: FxHashMap<u32, Guard>,
     current: Option<Pending>,
     /// Which installation these are, counted by the owner.
     generation: u64,
     pub counts: Counts,
+}
+
+#[derive(Clone, Debug)]
+struct Guard {
+    code: PageVersions,
+    backing: Option<PageVersions>,
+    checked: u64,
+}
+
+#[derive(Clone, Debug)]
+struct PageVersions {
+    pages: std::ops::Range<usize>,
+    versions: Box<[u64]>,
+}
+
+impl PageVersions {
+    fn of(memory: &Memory, at: u32, len: usize) -> Self {
+        use crate::memory::PAGE_SIZE;
+        let start = (at - memory.base) as usize;
+        let pages = start / PAGE_SIZE..(start + len).div_ceil(PAGE_SIZE);
+        Self {
+            versions: memory.versions[pages.clone()].into(),
+            pages,
+        }
+    }
+
+    fn current(&self, memory: &Memory) -> bool {
+        memory.versions[self.pages.clone()] == *self.versions
+    }
 }
 
 /// A probe an engine would not install, and why.
@@ -406,6 +448,73 @@ impl Probes {
         (probes, refused)
     }
 
+    /// Validate and observe dependency pages before teaching an engine its sites.
+    pub fn observe_dependencies(&mut self, memory: &mut Memory) -> Vec<Refusal> {
+        let mut refused = Vec::new();
+        self.by_pc.retain(|&pc, probe| {
+            let Some(dependency) = &probe.dependency else {
+                return true;
+            };
+            let len = dependency.bytes.len();
+            if len == 0
+                || !memory.accessible(dependency.address, len, crate::memory::EXEC)
+                || !memory.matches(dependency.address, &dependency.bytes)
+            {
+                refused.push(Refusal::new(probe, "its code dependency changed"));
+                return false;
+            }
+            let backing = if let Some((address, len)) = dependency.backing {
+                let len = len as usize;
+                if len == 0 || !memory.accessible(address, len, 0) {
+                    refused.push(Refusal::new(probe, "its backing was unmapped"));
+                    return false;
+                }
+                Some(PageVersions::of(memory, address, len))
+            } else {
+                None
+            };
+            memory.watch_code(dependency.address, len);
+            self.counts.dependency_bytes += len as u64;
+            self.guards.insert(
+                pc,
+                Guard {
+                    code: PageVersions::of(memory, dependency.address, len),
+                    backing,
+                    checked: memory.code_generation,
+                },
+            );
+            true
+        });
+        refused
+    }
+
+    fn valid(&mut self, pc: u32, memory: &Memory, sink: Option<&Sink>, entry: bool) -> bool {
+        let Some(probe) = self.by_pc.get(&pc) else {
+            return false;
+        };
+        let dependency = self.guards.get_mut(&pc).is_none_or(|guard| {
+            if guard.checked == memory.code_generation {
+                return true;
+            }
+            guard.checked = memory.code_generation;
+            guard.code.current(memory)
+                && guard
+                    .backing
+                    .as_ref()
+                    .is_none_or(|backing| backing.current(memory))
+        });
+        if dependency && (!entry || memory.matches(pc, &probe.bytes)) {
+            return true;
+        }
+        let probe = self.by_pc.remove(&pc).unwrap();
+        self.guards.remove(&pc);
+        self.counts.stale += 1;
+        if let Some(sink) = sink {
+            sink.publish(Report::Stale(probe.id));
+        }
+        false
+    }
+
     pub fn is_empty(&self) -> bool {
         self.by_pc.is_empty()
     }
@@ -453,17 +562,10 @@ impl Probes {
             }
             self.counts.abandoned += 1;
         }
-        let Some(probe) = self.by_pc.get(&pc) else {
-            return false;
-        };
-        if !memory.matches(pc, &probe.bytes) {
-            let probe = self.by_pc.remove(&pc).unwrap();
-            self.counts.stale += 1;
-            if let Some(sink) = sink {
-                sink.publish(Report::Stale(probe.id));
-            }
+        if !self.valid(pc, memory, sink, true) {
             return false;
         }
+        let probe = &self.by_pc[&pc];
         let operand = probe.spans.iter().flatten().find(|span| span.operand);
         let operand = operand.map(|span| span.address.resolve_regs(&state.regs, state.fs_base));
         let mut hit = Hit::new(probe);
@@ -495,9 +597,15 @@ impl Probes {
             Attempt::Partial => self.current = Some(pending),
             Attempt::Failed => self.counts.failed += 1,
             Attempt::Committed => {
-                if let Some(probe) = self.by_pc.get(&pending.pc)
-                    && probe.timing == Timing::Outputs
+                if self.guards.contains_key(&pending.pc)
+                    && !self.valid(pending.pc, memory, sink, false)
                 {
+                    return;
+                }
+                let Some(probe) = self.by_pc.get(&pending.pc) else {
+                    return;
+                };
+                if probe.timing == Timing::Outputs {
                     let operand = pending.operand;
                     pending
                         .hit

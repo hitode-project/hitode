@@ -240,8 +240,9 @@ impl Executor {
                 reason.is_none()
             });
         }
-        let (probes, invalid) = adv_cpu_core::probe::Probes::new(probes);
+        let (mut probes, invalid) = adv_cpu_core::probe::Probes::new(probes);
         refused.extend(invalid);
+        refused.extend(probes.observe_dependencies(&mut self.memory));
         #[cfg(native)]
         if let Some(native) = &mut self.native {
             native.set_probes(probes.sites().collect());

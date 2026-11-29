@@ -100,6 +100,14 @@ A REP that faults or single-steps between elements keeps its attempt. A thread t
 
 Counts separate published, lost, failed, abandoned and stale hits, and bytes read. A terminated span counts every byte peeked, including those past the terminator. The interpreter ends cached blocks and first visits before each probed instruction, so the owner runs that instruction alone. An engine that cannot run probes on every path refuses to install them. Translated code publishes its own hits under A64-CTL-16.
 
+### EXEC-PROBE-2 Learned probe dependencies
+
+**Rule**: A learned probe MUST validate the executable bytes that justify its placement before binding. It MUST retire when those bytes lose their observed generation. A retired dependency MUST publish no further hits.
+**Verification**: Test
+
+The dependency includes upstream instructions, even when the probed instruction is unchanged. The CPU reuses its code observers and page versions. It sends a stale report on the first attempted use.
+If the dependency names a guest backing, the CPU also checks its mapping generation. Tracking the mapping needs no store barrier on that backing.
+
 ## Write watches
 
 ### EXEC-WATCH-1 Write watches

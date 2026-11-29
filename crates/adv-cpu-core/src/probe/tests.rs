@@ -36,6 +36,7 @@ fn probe(spans: [Option<Span>; SPANS]) -> Probe {
         id: 3,
         pc: 0x1000,
         bytes: Box::new([0x90]),
+        dependency: None,
         timing: Timing::Inputs,
         spans,
     }
@@ -242,6 +243,7 @@ fn attempts_hold_their_operand_and_installation() {
         id: 7,
         pc: PC,
         bytes: Box::new([0x8b, 0x76, 0x04]),
+        dependency: None,
         timing: Timing::Outputs,
         spans: [
             Some(Span {
