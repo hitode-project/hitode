@@ -149,12 +149,17 @@ fn a_read_watch_observes_input_before_replay_and_releases_the_native_read() {
         let mut observer = Observer::default();
         run(&mut cpu, &mut observer);
         let code_bytes = cpu.stats.native_code_bytes;
+        let compilations = cpu.stats.compilations;
+        let protection = cpu.memory.epoch;
         let interpreted = cpu.stats.interpreter_instructions;
         let reads = cpu.faults.values().sum::<u64>();
         assert!(cpu.memory.watch_reads(7, DATA + 2, 1));
         assert_eq!(cpu.memory.read(DATA, 4).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(cpu.memory.epoch - protection, 1);
         run(&mut cpu, &mut observer);
+        assert_eq!(cpu.memory.epoch - protection, 2);
         run(&mut cpu, &mut observer);
+        assert_eq!(cpu.memory.epoch - protection, 2);
         assert_eq!(
             observer.0,
             [ReadObservation {
@@ -165,6 +170,7 @@ fn a_read_watch_observes_input_before_replay_and_releases_the_native_read() {
             }]
         );
         assert_eq!(cpu.stats.native_code_bytes, code_bytes);
+        assert_eq!(cpu.stats.compilations, compilations);
         assert_eq!(cpu.stats.interpreter_instructions - interpreted, 1);
         assert_eq!(cpu.faults.values().sum::<u64>() - reads, 1);
     }
