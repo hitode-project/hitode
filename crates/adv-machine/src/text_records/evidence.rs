@@ -88,6 +88,8 @@ pub struct Run {
     /// query. In memory, a point left of a plane's rows is the end of the
     /// row above, as the bytes lie.
     pub at: [i64; 2],
+    /// Bounds of the mapped ink in the query's device coordinates.
+    pub rect: [i64; 4],
 }
 
 /// The cells each store holds.
@@ -182,6 +184,19 @@ impl Evidence {
             .map(|(line, anchor, mut held)| {
                 held.sort_by_key(|cell| cell.index);
                 let at = device(store, anchor);
+                let rect = held
+                    .iter()
+                    .filter(|cell| !cell.blank)
+                    .map(|cell| device(store, cell.ink))
+                    .reduce(|a, b| {
+                        [
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[2].max(b[2]),
+                            a[3].max(b[3]),
+                        ]
+                    })
+                    .unwrap();
                 let described = self.lines.get(&line);
                 let statement = described.and_then(|line| {
                     held.iter()
@@ -197,6 +212,7 @@ impl Evidence {
                     candidates: held.iter().map(|cell| cell.candidates.clone()).collect(),
                     statement,
                     at: [at[0], at[1]],
+                    rect,
                 }
             })
             .collect();

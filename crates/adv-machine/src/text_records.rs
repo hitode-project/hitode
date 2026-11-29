@@ -485,7 +485,7 @@ impl SelectionProbe {
 }
 
 impl TextRecords {
-    const CAPACITY: usize = 4096;
+    pub const CAPACITY: usize = 4096;
 
     /// The sequence number the next record carries.
     pub fn sequence(&mut self) -> u64 {

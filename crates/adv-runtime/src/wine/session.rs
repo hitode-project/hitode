@@ -18,6 +18,7 @@ mod text_assembly;
 mod text_candidates;
 mod text_early;
 mod text_learning;
+mod text_output;
 mod text_recipes;
 pub use super::text_hooks::{LayoutCapture, LayoutSource};
 pub use super::text_lines::{Role, Ruby, Sentence, Signals, role};
@@ -36,6 +37,7 @@ pub use host::Host;
 pub use installed::Installed;
 pub use probes::TextProbe;
 pub use registry::{RegistryReport, RegistryWatch};
+pub use text_output::{TextDebug, TextDelivery, TextSource, TextStream};
 
 /// Whether the in-process Wine server has been started in this process.
 pub fn server_started() -> bool {
@@ -187,6 +189,7 @@ pub struct Session {
     delivered: u64,
     retired_debug: [u64; 8],
     retired_boundaries: adv_nt::counters::Boundaries,
+    text_output: Option<Box<text_output::Output>>,
 }
 
 impl Drop for Session {
@@ -915,6 +918,7 @@ impl Session {
             delivered: 0,
             retired_debug: [0; 8],
             retired_boundaries: Default::default(),
+            text_output: None,
             shared,
             finished: None,
             idle: BTreeMap::new(),
@@ -1027,6 +1031,9 @@ impl Session {
                 };
             self.metrics.run_time += started.elapsed();
             text_learning::observe(&mut self.machine);
+            if let Some(output) = &mut self.text_output {
+                output.ingest(&mut self.machine.ext, self.settings.height);
+            }
             // Finished host work can wake a waiting guest; it must run now,
             // not after the next unrelated wake or deadline. A context that is
             // merely ready, such as a proven-idle poll, does not count.
@@ -1472,6 +1479,11 @@ impl Session {
         wparam: u32,
         lparam: u32,
     ) -> Result<(), String> {
+        if let Some(output) = &mut self.text_output {
+            let point = matches!(message, 0x200..=0x20e)
+                .then_some([lparam as i16 as i32, (lparam >> 16) as i16 as i32]);
+            output.input(message, wparam, point);
+        }
         self.machine.sys.schedule_trace.event(
             "input",
             0,
@@ -1682,6 +1694,41 @@ impl Session {
                 .recorded
                 .clear();
         }
+    }
+
+    /// Enable local stream capture and history for this session.
+    pub fn set_text_capture(&mut self, enabled: bool) {
+        self.set_text_records(enabled);
+        if enabled {
+            self.text_output.get_or_insert_with(Box::default);
+        } else {
+            self.text_output = None;
+        }
+    }
+
+    pub fn text_streams(&self) -> Vec<TextStream> {
+        self.text_output
+            .as_ref()
+            .map_or_else(Vec::new, |output| output.streams())
+    }
+
+    pub fn text_history(&self, stream: u64) -> &[TextDelivery] {
+        self.text_output
+            .as_ref()
+            .map_or(&[], |output| output.history(stream))
+    }
+
+    /// Change the export of one stream while keeping its capture and history.
+    pub fn set_text_export(&mut self, stream: u64, enabled: bool) -> bool {
+        self.text_output
+            .as_mut()
+            .is_some_and(|output| output.export(stream, enabled))
+    }
+
+    pub fn take_text_output(&mut self) -> Vec<TextDelivery> {
+        self.text_output
+            .as_mut()
+            .map_or_else(Vec::new, |output| output.take())
     }
 
     /// The characters glyph index `glyph` stands for in a text record's

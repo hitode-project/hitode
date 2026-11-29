@@ -478,7 +478,7 @@ A delivered source that the host already explains releases the corresponding sta
 **Rule**: Text extraction fixtures MUST count operations before the first sentence and identify that sentence. They MUST count selected dialogue streams, selected name streams, missed sentences, unexpected deliveries, and frame lag.
 **Verification**: Test
 
-The default hit rate divides selected dialogue and name streams by all default selections. A duplicate delivery counts as unexpected. Frame lag is the maximum delay from first display to capture. Capture before first display adds no lag. Sentence assembly keeps submission order across rendered wraps. Visible characters can teach the assembler to strip control tags. Private-use characters become replacement marks. Interlinear annotations remain separate from the body.
+The default hit rate divides selected dialogue and name streams by all default selections. A duplicate delivery counts as unexpected. Frame lag is the maximum delay from first display to capture. Capture before first display adds no lag. Sentence assembly keeps submission order across rendered wraps. Visible characters can teach the assembler to strip control tags. Private-use characters become replacement marks. Interlinear annotations remain separate from the body. Export changes affect deliveries only. History retains every captured sentence by stream.
 
 ## Threads
 

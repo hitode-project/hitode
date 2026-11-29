@@ -1,0 +1,401 @@
+//! Local stream history and the export queue.
+
+use super::super::text_hooks::{self, LayoutSource};
+use super::super::text_lines::{Assembly, Role, Ruby, Signals, role};
+use adv_machine::Ext;
+use adv_machine::text_records::{
+    self, Code, DrawnLine, Plane, Store, TextRecord, evidence::Evidence,
+};
+use adv_nt::identity::{Images, fnv1a64};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSource {
+    Host,
+    Guest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextStream {
+    pub id: u64,
+    pub role: Role,
+    pub source: TextSource,
+    pub exporting: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextDebug {
+    pub source_chain: &'static [&'static str],
+    pub learning_stops: u32,
+    pub learning_faults: u32,
+    pub steady_hits: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextDelivery {
+    pub stream: u64,
+    pub role: Role,
+    pub speaker: Option<String>,
+    pub text: String,
+    pub ruby: Vec<Ruby>,
+    pub choices: Vec<String>,
+    pub rect: Option<[i64; 4]>,
+    pub debug: TextDebug,
+}
+
+struct Stream {
+    info: TextStream,
+    assembly: Assembly,
+    history: Vec<TextDelivery>,
+    steady_hits: u64,
+    explicitly_selected: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Output {
+    streams: BTreeMap<u64, Stream>,
+    ready: Vec<TextDelivery>,
+    drawn: BTreeMap<u64, DrawnLine>,
+    geometry: Evidence,
+    page: u64,
+    pointer: Option<[i32; 2]>,
+    speaker: Option<String>,
+}
+
+struct Entry {
+    stream: u64,
+    source: TextSource,
+    role: Role,
+    text: String,
+    ruby: Vec<Ruby>,
+    choices: Vec<String>,
+    rect: Option<[i64; 4]>,
+    debug: TextDebug,
+}
+
+impl Output {
+    pub fn streams(&self) -> Vec<TextStream> {
+        self.streams.values().map(|stream| stream.info).collect()
+    }
+
+    pub fn history(&self, id: u64) -> &[TextDelivery] {
+        self.streams
+            .get(&id)
+            .map_or(&[], |stream| stream.history.as_slice())
+    }
+
+    pub fn export(&mut self, id: u64, enabled: bool) -> bool {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return false;
+        };
+        stream.info.exporting = enabled;
+        stream.explicitly_selected = true;
+        if !enabled {
+            self.ready.retain(|entry| entry.stream != id);
+        }
+        true
+    }
+
+    pub fn take(&mut self) -> Vec<TextDelivery> {
+        std::mem::take(&mut self.ready)
+    }
+
+    pub fn input(&mut self, message: u32, key: u32, pointer: Option<[i32; 2]>) {
+        self.pointer = pointer.or(self.pointer);
+        if message == 0x201 || message == 0x100 && matches!(key, 0x0d | 0x20 | 0x22) {
+            self.page = self.page.wrapping_add(1);
+        }
+    }
+
+    fn deliver(&mut self, input: Entry) {
+        let stream = self.streams.entry(input.stream).or_insert_with(|| Stream {
+            info: TextStream {
+                id: input.stream,
+                role: input.role,
+                source: input.source,
+                exporting: default_export(input.role),
+            },
+            assembly: Assembly::default(),
+            history: Vec::new(),
+            steady_hits: 0,
+            explicitly_selected: false,
+        });
+        stream.steady_hits += input.debug.steady_hits;
+        if input.role != Role::Unknown {
+            stream.info.role = input.role;
+            if !stream.explicitly_selected {
+                stream.info.exporting = default_export(input.role);
+            }
+        }
+        let Some(mut sentence) = stream.assembly.submit(&input.text, None, self.page) else {
+            return;
+        };
+        if !input.ruby.is_empty() {
+            sentence.ruby = input.ruby;
+        }
+        if stream.info.role == Role::Name {
+            self.speaker = Some(sentence.text.clone());
+        }
+        let entry = TextDelivery {
+            stream: input.stream,
+            role: stream.info.role,
+            speaker: (stream.info.role == Role::Dialogue)
+                .then(|| self.speaker.clone())
+                .flatten(),
+            text: sentence.text,
+            ruby: sentence.ruby,
+            choices: input.choices,
+            rect: input.rect,
+            debug: TextDebug {
+                steady_hits: stream.steady_hits,
+                ..input.debug
+            },
+        };
+        if stream.info.exporting {
+            self.ready.push(entry.clone());
+        }
+        stream.history.push(entry);
+    }
+
+    pub fn ingest(&mut self, ext: &mut Ext, height: u32) {
+        let captures = text_hooks::take(ext);
+        let batch = text_records::take(ext);
+        if batch.records.is_empty() && captures.is_empty() {
+            return;
+        }
+        let images = ext.try_get::<Images>();
+        let mut changed_geometry = batch.dropped != 0;
+        for record in &batch.records {
+            match record {
+                TextRecord::Line(line) => {
+                    self.drawn.insert(line.sequence, line.clone());
+                    changed_geometry = true;
+                }
+                TextRecord::Move(_) | TextRecord::Overwrite(_) => changed_geometry = true,
+                _ => {}
+            }
+        }
+        while self.drawn.len() > text_records::TextRecords::CAPACITY {
+            self.drawn.pop_first();
+        }
+        self.geometry.take(&batch);
+        let mut host = Vec::new();
+        if changed_geometry {
+            for window in adv_drv::user::window_planes(ext) {
+                let Some([x, y, width, height]) = window.client else {
+                    continue;
+                };
+                let plane = Plane {
+                    bits: window.bits,
+                    stride: window.stride as i32,
+                    bpp: 32,
+                    origin: [0, 0],
+                    size: window.size.map(|value| value as i32),
+                };
+                let clip = [x, y, x + width, y + height].map(|value| value as i32);
+                for run in self.geometry.runs(Store::Memory(plane), clip) {
+                    let [l, t, r, b] = run.rect;
+                    let (x, y) = (i64::from(x), i64::from(y));
+                    host.push((run.line, [l - x, t - y, r - x, b - y]));
+                }
+            }
+            for window in self.geometry.windows() {
+                for run in self.geometry.runs(
+                    Store::Window(window),
+                    [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
+                ) {
+                    host.push((run.line, run.rect));
+                }
+            }
+        }
+        host.sort_unstable();
+        host.dedup();
+        let placed: Vec<_> = host
+            .into_iter()
+            .filter_map(|(seq, rect)| {
+                let line = self.drawn.get(&seq)?;
+                let text: String = line
+                    .glyphs
+                    .iter()
+                    .filter_map(|glyph| match glyph.code {
+                        Code::Unicode(n) => char::from_u32(n),
+                        _ => None,
+                    })
+                    .collect();
+                (!text.is_empty()).then_some((line.caller, rect, text))
+            })
+            .collect();
+        let dialogue = placed
+            .iter()
+            .filter(|(_, rect, text)| rect[1] > i64::from(height) / 2 && text.chars().count() > 3)
+            .max_by_key(|(_, _, text)| text.len())
+            .map(|(_, rect, _)| *rect);
+        for (caller, rect, text) in &placed {
+            let group: Vec<_> = placed
+                .iter()
+                .filter(|(other, other_rect, _)| other == caller && other_rect[0] == rect[0])
+                .collect();
+            if group.len() > 1 && group.iter().any(|(_, other, _)| other[1] < rect[1]) {
+                continue;
+            }
+            let assigned = role(Signals {
+                group: group.len(),
+                page: dialogue == Some(*rect),
+                beside_dialogue: dialogue.is_some_and(|bounds| {
+                    bounds[0].abs_diff(rect[0]) < 32 && bounds[1].abs_diff(rect[3]) < 24
+                }),
+                above_dialogue: dialogue.is_some_and(|bounds| rect[3] < bounds[1]),
+                near_pointer: self.pointer.is_some_and(|[x, y]| {
+                    rect[0].abs_diff(i64::from(x)) < 48 && rect[1].abs_diff(i64::from(y)) < 48
+                }),
+                length: text.chars().count(),
+                ..Signals::default()
+            });
+            self.deliver(Entry {
+                stream: key(images, *caller, TextSource::Host),
+                source: TextSource::Host,
+                role: assigned,
+                text: text.clone(),
+                ruby: Vec::new(),
+                choices: if assigned == Role::Choice {
+                    group.into_iter().map(|(_, _, text)| text.clone()).collect()
+                } else {
+                    Vec::new()
+                },
+                rect: Some(*rect),
+                debug: TextDebug {
+                    source_chain: &["host font", "drawing coordinates"],
+                    ..TextDebug::default()
+                },
+            });
+        }
+        for capture in captures {
+            let chain: &'static [&'static str] = match capture.source {
+                LayoutSource::Cmap => &["font character map", "guest layout"],
+                LayoutSource::Glyph => &["host glyph", "guest layout"],
+                LayoutSource::GlyphCopy => &["host glyph", "guest copy", "guest layout"],
+                LayoutSource::TextChange => &["guest text field", "guest store"],
+                LayoutSource::Queue => &["command slot", "producer store"],
+                LayoutSource::Buffer => &["drawing buffer", "guest store"],
+            };
+            let rect = placed
+                .iter()
+                .find(|(_, _, text)| text == &capture.text)
+                .map(|(_, rect, _)| *rect);
+            self.deliver(Entry {
+                stream: key(images, capture.entry, TextSource::Guest),
+                source: TextSource::Guest,
+                role: if rect.is_some() && rect == dialogue {
+                    Role::Dialogue
+                } else {
+                    Role::Unknown
+                },
+                text: capture.text,
+                ruby: capture.ruby,
+                choices: Vec::new(),
+                rect,
+                debug: TextDebug {
+                    source_chain: chain,
+                    learning_stops: capture.learning_stops,
+                    learning_faults: capture.prior_faults,
+                    steady_hits: 0,
+                },
+            });
+        }
+        for record in batch.records {
+            if let TextRecord::Probe(hit) = record
+                && let Some(text) = hit.text
+            {
+                let rect = placed
+                    .iter()
+                    .find(|(_, _, line)| line == &text)
+                    .map(|(_, rect, _)| *rect);
+                self.deliver(Entry {
+                    stream: key(images, hit.pc, TextSource::Guest),
+                    source: TextSource::Guest,
+                    role: if rect.is_some() && rect == dialogue {
+                        Role::Dialogue
+                    } else {
+                        Role::Unknown
+                    },
+                    text,
+                    ruby: Vec::new(),
+                    choices: Vec::new(),
+                    rect,
+                    debug: TextDebug {
+                        source_chain: &["saved stack slot", "guest probe"],
+                        steady_hits: 1,
+                        ..TextDebug::default()
+                    },
+                });
+            }
+        }
+    }
+}
+
+fn default_export(role: Role) -> bool {
+    matches!(role, Role::Dialogue | Role::Name)
+}
+
+fn key(images: Option<&Images>, caller: u32, source: TextSource) -> u64 {
+    let (image, offset) = images
+        .and_then(|images| images.containing(caller))
+        .map_or((0, caller), |image| {
+            (image.candidate_key(), caller - image.base)
+        });
+    let mut bytes = [0; 13];
+    bytes[..8].copy_from_slice(&image.to_le_bytes());
+    bytes[8..12].copy_from_slice(&offset.to_le_bytes());
+    bytes[12] = u8::from(source == TextSource::Guest);
+    fnv1a64(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-UNIX-15
+    #[test]
+    fn export_switches_keep_all_captures_and_do_not_change_the_probe_counts() {
+        let mut output = Output::default();
+        let id = key(None, 7, TextSource::Guest);
+        let capture = |output: &mut Output, text: &str| {
+            output.deliver(Entry {
+                stream: id,
+                source: TextSource::Guest,
+                role: Role::Dialogue,
+                text: text.into(),
+                ruby: Vec::new(),
+                choices: Vec::new(),
+                rect: Some([4, 8, 24, 16]),
+                debug: TextDebug {
+                    steady_hits: 1,
+                    ..TextDebug::default()
+                },
+            });
+        };
+        capture(&mut output, "一。");
+        assert_eq!(output.take()[0].text, "一。");
+        let counts = output.streams[&id].steady_hits;
+        assert!(output.export(id, false));
+        assert_eq!(output.streams[&id].steady_hits, counts);
+        capture(&mut output, "二。");
+        assert!(output.take().is_empty());
+        assert_eq!(output.history(id).len(), 2);
+        assert!(output.export(id, true));
+        assert_eq!(output.streams[&id].steady_hits, counts + 1);
+        assert!(output.take().is_empty());
+        capture(&mut output, "三。");
+        let [entry] = output.take().try_into().unwrap();
+        assert_eq!(entry.text, "三。");
+        assert_eq!(entry.debug.steady_hits, 3);
+        assert_eq!(
+            output
+                .history(id)
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            ["一。", "二。", "三。"]
+        );
+    }
+}

@@ -2,7 +2,7 @@
 //! checking text extraction locally, and after each batch the text each
 //! window shows when it changed. The file holds game text, so it stays local.
 use adv_machine::probes::{Binding, End, Unbound};
-use adv_runtime::wine::session::WindowPlane;
+use adv_runtime::wine::session::{TextDelivery, WindowPlane};
 use adv_runtime::wine::text_records::evidence::{Evidence, Run};
 use adv_runtime::wine::text_records::{
     Code, FrameText, Map, ObservedValue, Plane, ProbeSpan, Sample, Store, TextBatch, TextRecord,
@@ -23,6 +23,58 @@ pub(crate) struct TextLog {
 }
 
 impl TextLog {
+    pub(crate) fn deliveries(log: &mut Option<Self>, entries: Vec<TextDelivery>) {
+        let Some(this) = log else { return };
+        let json = super::json;
+        for entry in entries {
+            let speaker = entry.speaker.as_deref().map_or_else(|| "null".into(), json);
+            let ruby = entry
+                .ruby
+                .iter()
+                .map(|ruby| {
+                    format!(
+                        "{{\"start\":{},\"end\":{},\"text\":{}}}",
+                        ruby.start,
+                        ruby.end,
+                        json(&ruby.text)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let choices = entry
+                .choices
+                .iter()
+                .map(|choice| json(choice))
+                .collect::<Vec<_>>()
+                .join(",");
+            let rect = entry
+                .rect
+                .map_or_else(|| "null".into(), |rect| format!("{rect:?}"));
+            let source = entry
+                .debug
+                .source_chain
+                .iter()
+                .map(|name| json(name))
+                .collect::<Vec<_>>()
+                .join(",");
+            let role = format!("{:?}", entry.role).to_ascii_lowercase();
+            if let Err(error) = writeln!(
+                this.out,
+                "{{\"stream\":{},\"role\":{},\"speaker\":{speaker},\"text\":{},\"ruby\":[{ruby}],\"choices\":[{choices}],\"rect\":{rect},\"debug\":{{\"source_chain\":[{source}],\"learning_stops\":{},\"learning_faults\":{},\"steady_hits\":{}}}}}",
+                entry.stream,
+                json(&role),
+                json(&entry.text),
+                entry.debug.learning_stops,
+                entry.debug.learning_faults,
+                entry.debug.steady_hits
+            ) {
+                eprintln!("text log: {error}; logging stopped");
+                *log = None;
+                return;
+            }
+        }
+    }
+
     pub(crate) fn open(path: Option<&Path>) -> Result<Option<Self>, String> {
         let Some(path) = path else { return Ok(None) };
         let file = std::fs::File::create(path)

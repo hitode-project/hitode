@@ -173,7 +173,7 @@ device loss; builds without it omit the executor hooks.
 | `--frame-budget` | Diagnostic | Off; headless with one guest worker only |
 | `--control-stdin` | Diagnostic | Off |
 | `--record-input` | Diagnostic | No recording; also `ADV_RECORD_INPUT=PATH` |
-| `--text-log` | Diagnostic | No output; writes the session's text records (WINE-UNIX-8) as JSON lines, and the text each window shows whenever it changes. The file holds game text and stays local |
+| `--text-log` | Diagnostic | Writes each exported sentence and its debug fields as a JSON line (WINE-UNIX-8). The file holds game text and stays local |
 | `--text-probes` | Diagnostic | No probes; adds hits of the probes a local file lists to `--text-log` (EXEC-PROBE-1), one `ID IMAGE RVA BYTES TIMING [SPAN [SPAN]]` per line |
 | `--help`, `-h` | Diagnostic | Help not shown |
 
