@@ -625,6 +625,11 @@ impl Memory {
         true
     }
 
+    /// Whether a previously armed write witness still protects its bytes.
+    pub fn write_watch_active(&self, watch: u64) -> bool {
+        self.write_watches.iter().any(|entry| entry.watch == watch)
+    }
+
     /// Stop watching for `watch`, which leaves no event.
     pub fn unwatch_writes(&mut self, watch: u64) {
         if let Some(at) = self.write_watches.iter().position(|old| old.watch == watch) {

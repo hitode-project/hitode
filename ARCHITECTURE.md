@@ -215,6 +215,7 @@ Text requests begin at delivered frames and follow host write versions to their 
 Learning windows observe unexplained writes to those backings. The session analyzes immutable writer code away from execution (WINE-UNIX-11).
 Automatic selection probes keep numbers from validated use sites. Host submissions pair a complete statement with the visible clusters of its presented instance (WINE-UNIX-12).
 Learning tracks executable dependencies, image instances, delivered versions and finite windows (EXEC-PROBE-2, WINE-UNIX-13).
+The prefix can retain local candidates. Reloading uses the same dependency and probe checks (WINE-UNIX-14).
 
 ### adv-nt
 

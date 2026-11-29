@@ -110,6 +110,13 @@ pub struct Module {
 }
 
 impl Module {
+    /// A build hint for local candidates. Every proposed dependency is checked again.
+    pub fn candidate_key(&self) -> u64 {
+        let filename = self.path.as_deref().and_then(Path::file_name);
+        let name = filename.map_or(0, |name| fnv1a64(name.as_encoded_bytes()));
+        self.header.rotate_left(17) ^ name
+    }
+
     /// Whether its source path belongs to a distribution module.
     pub fn is_distribution(&self) -> bool {
         self.table.is_some()
@@ -124,6 +131,21 @@ impl Module {
 /// The process's mapped images, by base.
 #[derive(Default)]
 pub struct Images(pub BTreeMap<u32, Module>, u64);
+
+/// An owner decision that must run after mapping, before the guest can continue.
+pub struct ImageOwnerBoundary(pub fn(&Ext, &Module) -> bool);
+
+pub(crate) fn return_for_image(env: &adv_machine::Env<'_>, base: u32) {
+    let Some(boundary) = env.ext.try_get::<ImageOwnerBoundary>() else {
+        return;
+    };
+    if let Some(image) = env.ext.get::<Images>().0.get(&base)
+        && (boundary.0)(env.ext, image)
+        && let Some(wake) = &env.sys.poll_wake
+    {
+        wake.signal();
+    }
+}
 
 impl Images {
     pub fn revision(&self) -> u64 {
@@ -156,11 +178,7 @@ fn table_of(dll: &Path) -> Option<(String, PathBuf)> {
 pub(crate) fn note_image(ext: &mut Ext, base: u32, size: u32, dll: Option<&Path>, headers: &[u8]) {
     let images = ext.get_or_default::<Images>();
     let distribution = dll.and_then(table_of);
-    let header = if distribution.is_some() {
-        fnv1a64(headers)
-    } else {
-        0
-    };
+    let header = fnv1a64(headers);
     let (name, table) = distribution.map_or_else(
         || (String::new(), None),
         |(name, table)| (name, Some(table)),
@@ -215,6 +233,7 @@ pub fn note_unix(
         &image[..52.max(phoff + phsize * phnum)],
     );
     crate::native::bind_relocated(env.cpu, env.sys, env.ext, base, relocations);
+    return_for_image(env, base);
 }
 
 pub(crate) fn forget_image(ext: &mut Ext, base: u32) {

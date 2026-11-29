@@ -223,6 +223,9 @@ pub trait Guest {
     }
     /// Stop a write watch without an event.
     fn unwatch_writes(&mut self, _watch: u64) {}
+    fn write_watch_active(&mut self, _watch: u64) -> bool {
+        false
+    }
     /// Take what ended write watches since the last take, in commit order.
     fn take_write_events(&mut self) -> Vec<crate::memory::WriteEvent> {
         Vec::new()

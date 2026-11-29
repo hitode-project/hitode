@@ -85,9 +85,21 @@ impl TextLog {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
+                let numbers = window
+                    .numbers
+                    .iter()
+                    .map(|number| {
+                        format!(
+                            "{{\"number\": {}, \"source\": {}}}",
+                            number.number,
+                            sample(number.source)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 if let Err(error) = writeln!(
                     this.out,
-                    "{{\"kind\": \"publication\", \"serial\": {}, \"hwnd\": {}, \"fields\": [{fields}], \"statements\": [{statements}], \"selections\": [{}], \"gaps\": [{}]}}",
+                    "{{\"kind\": \"publication\", \"serial\": {}, \"hwnd\": {}, \"fields\": [{fields}], \"statements\": [{statements}], \"numbers\": [{numbers}], \"selections\": [{}], \"gaps\": [{}]}}",
                     frame.serial,
                     window.root.window,
                     samples(window.selections),

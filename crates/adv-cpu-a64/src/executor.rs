@@ -985,7 +985,7 @@ impl Executor {
             if probed && self.interpreter.probes().attempting(pc) {
                 let attempt = Attempt::of(execution, pc, &self.state, repeating);
                 let sink = self.probe_sink.as_ref();
-                (self.interpreter.probes_mut()).end(attempt, &self.state, &self.memory, sink);
+                (self.interpreter.probes_mut()).end(attempt, &self.state, &mut self.memory, sink);
             }
             if let Some(observed) = observed {
                 trace.as_deref_mut().unwrap().complete(

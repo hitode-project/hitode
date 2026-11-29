@@ -24,9 +24,11 @@
 //! which is null while records are off.
 pub mod evidence;
 mod publication;
+mod startup;
 mod templates;
 pub use evidence::Read;
 pub use publication::{EvidenceLevel, FrameText, Resolved, Root, Sample, WindowText};
+pub use startup::{Counts as StartupCounts, Number as StartupNumber, StartupProbe};
 pub use templates::Matching;
 
 use crate::{Env, Ext, Sys};
@@ -400,6 +402,7 @@ pub struct TextRecords {
     retired: HashSet<u32>,
     scopes: Option<HashSet<Sample>>,
     cancel_learning: Vec<u64>,
+    startup: startup::Startup,
     attempted: std::collections::HashMap<(u32, u32), u64>,
     resolved: Vec<Resolved>,
 }
@@ -591,7 +594,8 @@ impl TextRecords {
         if empty(rect) {
             return;
         }
-        self.publications.moved(kind, destination, rect, sources);
+        self.publications
+            .moved(kind, destination, rect, sources, self.next);
         let memory = |store: Store| matches!(store, Store::Memory(_));
         // A frame presented again from a back buffer nothing wrote since is
         // the same move again; guest memory can change unseen, so a move
@@ -707,7 +711,7 @@ impl TextRecords {
     /// Keep a host write of other pixels over `rect` of `store` when the
     /// store holds text.
     pub fn overwrote(&mut self, thread: u32, store: Store, rect: [i32; 4], effect: Effect) {
-        self.publications.overwrote(store, rect, effect);
+        self.publications.overwrote(store, rect, effect, self.next);
         self.note_overwrite(thread, store, rect, effect);
     }
 
@@ -738,6 +742,11 @@ impl TextRecords {
 
     /// Record what an installed probe reports on `thread`.
     fn probed(&mut self, thread: u32, report: probe::Report<'_>) {
+        if let probe::Report::Stale(id) = report
+            && self.startup.recipes.contains_key(&id)
+        {
+            self.startup.refused.insert(id);
+        }
         if let probe::Report::Stale(id) = report
             && self.automatic.contains(&id)
         {
@@ -782,7 +791,8 @@ impl TextRecords {
 
     /// Keep the versions this accepted frame could deliver.
     pub fn stage_frame(&mut self, serial: u64, roots: &[Root]) {
-        self.publications.stage(serial, roots, &self.guard);
+        self.publications
+            .stage(serial, roots, &self.guard, self.next);
     }
 
     /// Evaluate the versions of a frame known to have reached a consumer.
@@ -837,6 +847,66 @@ impl TextRecords {
             }
             self.delivered.push_back(text);
         }
+    }
+
+    /// Attach startup observations to the source versions that reached a consumer.
+    pub fn reconcile_startup(&mut self, serial: u64, cpu: &mut dyn adv_cpu::backend::Guest) {
+        if self.startup.recipes.is_empty() {
+            return;
+        }
+        let Some(frame) = self
+            .delivered
+            .back_mut()
+            .filter(|frame| frame.serial == serial)
+        else {
+            return;
+        };
+        let pending: Vec<_> = frame
+            .windows
+            .iter()
+            .flat_map(|window| &window.gaps)
+            .map(|&sample| (sample, true))
+            .chain(self.resolved.iter().map(|known| (known.sample, false)))
+            .filter_map(|(sample, gap)| {
+                Some((
+                    sample,
+                    self.publications.source_cut(sample, frame.cut)?,
+                    gap,
+                ))
+            })
+            .collect();
+        let numbers = self.startup.reconcile(&pending, cpu);
+        for window in &mut frame.windows {
+            window.numbers.extend(
+                numbers
+                    .iter()
+                    .filter(|number| window.gaps.contains(&number.source))
+                    .copied(),
+            );
+        }
+        self.learning_gaps
+            .retain(|gap| !numbers.iter().any(|number| number.source == *gap));
+    }
+
+    pub fn set_startup_probes(
+        &mut self,
+        probes: impl Iterator<Item = (u32, StartupProbe)>,
+        cpu: &mut dyn adv_cpu::backend::Guest,
+    ) {
+        self.startup.recipes.clear();
+        self.startup.recipes.extend(probes);
+        self.startup.release(cpu);
+    }
+
+    pub fn take_startup_results(&mut self) -> (Vec<(u32, Sample)>, HashSet<u32>) {
+        (
+            std::mem::take(&mut self.startup.joined),
+            std::mem::take(&mut self.startup.refused),
+        )
+    }
+
+    pub fn startup_counts(&self) -> StartupCounts {
+        self.startup.counts
     }
 
     pub fn take_delivered_frames(&mut self) -> Vec<FrameText> {
@@ -956,6 +1026,24 @@ impl probe::Publish for Shared {
         records.probed(thread, report);
         true
     }
+
+    fn committed(
+        &self,
+        thread: u32,
+        hit: &probe::Hit,
+        memory: &mut adv_cpu::memory::Memory,
+    ) -> bool {
+        let Ok(mut records) = self.try_borrow_mut() else {
+            return false;
+        };
+        let next = records.next;
+        let TextRecords {
+            startup, watches, ..
+        } = &mut *records;
+        startup.captured(hit, next, watches, memory);
+        records.probed(thread, probe::Report::Hit(hit));
+        true
+    }
 }
 
 /// The calling guest thread's ID, from its TEB client ID.
@@ -994,6 +1082,8 @@ pub fn witness_sources(env: &mut Env<'_>, plane: Plane, glyphs: &[[i32; 4]]) {
 /// Release source witnesses before discarding the records.
 pub fn cancel_source_witnesses(ext: &Ext, cpu: &mut dyn adv_cpu::backend::Guest) {
     if let Some(mut records) = records(ext) {
+        records.startup.recipes.clear();
+        records.startup.release(cpu);
         for watch in records.witnesses.drain() {
             cpu.unwatch_writes(watch);
         }
@@ -1074,6 +1164,7 @@ pub(crate) fn took_writes(sys: &Sys, ext: &Ext, cpu: &mut dyn adv_cpu::backend::
             ),
             adv_cpu::memory::WriteEvent::Ended { watch } => (watch, WatchEnd::Unmapped),
         };
+        records.startup.ended(watch);
         if records.witnesses.remove(&watch) {
             records.guard.end_witness(watch);
         }

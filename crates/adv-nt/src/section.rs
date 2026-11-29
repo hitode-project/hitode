@@ -804,6 +804,7 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
         (binding.mapped)(env, base, &pe, path.as_deref());
     }
     unixlib::note_image(env, base, path);
+    crate::identity::return_for_image(env, base);
     Ok(View {
         base,
         size: align_up(info.map_size, PAGE),

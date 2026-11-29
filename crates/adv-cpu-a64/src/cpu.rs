@@ -197,6 +197,9 @@ impl Guest for View<'_> {
         self.memory
             .watch_learning_writes(watch, address, len as usize, exempt)
     }
+    fn write_watch_active(&mut self, watch: u64) -> bool {
+        self.memory.write_watch_active(watch)
+    }
     fn unwatch_writes(&mut self, watch: u64) {
         self.memory.unwatch_writes(watch);
     }
@@ -471,6 +474,7 @@ impl Guest for Cpu {
         fn watch_writes(&mut self, watch: u64, address: u32, len: u32) -> bool;
         fn watch_learning_writes(&mut self, watch: u64, address: u32, len: u32, exempt: Vec<adv_cpu_core::memory::WriteExemption>) -> bool;
         fn unwatch_writes(&mut self, watch: u64) -> ();
+        fn write_watch_active(&mut self, watch: u64) -> bool;
         fn take_write_events(&mut self) -> Vec<adv_cpu_core::memory::WriteEvent>;
         fn lock_pages(&mut self, addr: u32, len: u32) -> Result<(), PageLockError>;
         fn unlock_pages(&mut self, addr: u32, len: u32) -> Result<(), PageLockError>;

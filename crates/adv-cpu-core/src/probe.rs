@@ -247,6 +247,11 @@ pub trait Publish {
     /// Take one report from guest thread `thread`; false when it could not
     /// keep it.
     fn publish(&self, thread: u32, report: Report<'_>) -> bool;
+
+    /// Publish a committed hit, with access to its backing on the same owner.
+    fn committed(&self, thread: u32, hit: &Hit, _: &mut Memory) -> bool {
+        self.publish(thread, Report::Hit(hit))
+    }
 }
 
 /// Where hits go: the execution owner's handler supplies it for each run.
@@ -587,7 +592,7 @@ impl Probes {
         &mut self,
         attempt: Attempt,
         state: &CpuState,
-        memory: &Memory,
+        memory: &mut Memory,
         sink: Option<&Sink>,
     ) {
         let Some(mut pending) = self.current.take() else {
@@ -611,7 +616,7 @@ impl Probes {
                         .hit
                         .capture(probe, operand, state, memory, &mut self.counts);
                 }
-                if sink.is_some_and(|sink| sink.publish(Report::Hit(&pending.hit))) {
+                if sink.is_some_and(|sink| sink.to.committed(sink.thread, &pending.hit, memory)) {
                     self.counts.published += 1;
                 } else {
                     self.counts.lost += 1;

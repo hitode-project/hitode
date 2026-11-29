@@ -585,8 +585,11 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
     let pc = site as u32;
     if site >> 62 & 1 != 0 {
         native.diagnostics.probe_calls += 1;
-        probe(native, memory, cpu, pc, (site >> 60 & 3) as u8);
-        return 0;
+        return if probe(native, memory, cpu, pc, (site >> 60 & 3) as u8) {
+            u64::from(LEAVE)
+        } else {
+            0
+        };
     }
     let len = (site >> 48 & 15) as u8;
     if owner.bridge.is_null() {
@@ -633,9 +636,9 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
 /// Begins and ends attempts at a probed instruction for translated code,
 /// which has stored the guest in `cpu`: its hit is published at the
 /// instruction's commit, before anything it causes.
-fn probe(native: &mut Native, memory: &Memory, cpu: &mut CpuState, pc: u32, what: u8) {
+fn probe(native: &mut Native, memory: &mut Memory, cpu: &mut CpuState, pc: u32, what: u8) -> bool {
     if native.probe_state.is_null() {
-        return;
+        return false;
     }
     // SAFETY: the executor points these at its probes and sink for the
     // run, and nothing else uses them while translated code runs.
@@ -646,8 +649,17 @@ fn probe(native: &mut Native, memory: &Memory, cpu: &mut CpuState, pc: u32, what
         cpu.eip = eip;
     }
     if what & runtime::PROBE_END != 0 && probes.attempting(pc) {
+        let next = probes.get(pc).map(|probe| pc + probe.bytes.len() as u32);
+        let epoch = memory.epoch;
         probes.end(adv_cpu_core::probe::Attempt::Committed, cpu, memory, sink);
+        if memory.epoch != epoch
+            && let Some(next) = next
+        {
+            cpu.eip = next;
+            return true;
+        }
     }
+    false
 }
 
 enum HostOutcome {

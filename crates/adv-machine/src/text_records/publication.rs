@@ -42,6 +42,7 @@ impl Sample {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameText {
     pub serial: u64,
+    pub(super) cut: u64,
     pub windows: Vec<WindowText>,
 }
 
@@ -51,6 +52,7 @@ pub struct WindowText {
     pub runs: Vec<evidence::Run>,
     pub selections: Vec<Sample>,
     pub gaps: Vec<Sample>,
+    pub numbers: Vec<super::StartupNumber>,
     pub(super) resolved: Vec<Resolved>,
 }
 
@@ -75,6 +77,7 @@ struct Write {
     reads: Vec<Read>,
     kind: MoveKind,
     cleared: bool,
+    cut: u64,
 }
 
 struct FrameRoot {
@@ -85,7 +88,7 @@ struct FrameRoot {
 
 #[derive(Default)]
 pub(super) struct Publications {
-    serials: BTreeMap<u64, Vec<FrameRoot>>,
+    serials: BTreeMap<u64, (u64, Vec<FrameRoot>)>,
     versions: HashMap<Store, u64>,
     writes: BTreeMap<u64, Write>,
     next: u64,
@@ -98,6 +101,7 @@ impl Publications {
         store: Store,
         rect: Rect,
         sources: &[(Store, Option<super::Map>)],
+        cut: u64,
     ) {
         if !matches!(
             kind,
@@ -129,10 +133,11 @@ impl Publications {
             reads,
             kind,
             cleared: false,
+            cut,
         });
     }
 
-    pub(super) fn overwrote(&mut self, store: Store, rect: Rect, effect: Effect) {
+    pub(super) fn overwrote(&mut self, store: Store, rect: Rect, effect: Effect, cut: u64) {
         if empty(rect) || matches!(store, Store::Memory(_)) {
             return;
         }
@@ -143,6 +148,7 @@ impl Publications {
             reads: Vec::new(),
             kind: MoveKind::Copy,
             cleared: effect == Effect::Cleared,
+            cut,
         });
     }
 
@@ -162,8 +168,11 @@ impl Publications {
         }
     }
 
-    pub(super) fn stage(&mut self, serial: u64, roots: &[Root], evidence: &Evidence) {
-        let frame = self.serials.entry(serial).or_default();
+    pub(super) fn stage(&mut self, serial: u64, roots: &[Root], evidence: &Evidence, cut: u64) {
+        let (_, frame) = self
+            .serials
+            .entry(serial)
+            .or_insert_with(|| (cut, Vec::new()));
         for &root in roots {
             let mut runs = evidence.runs(root.store, root.rect);
             if matches!(root.store, Store::Memory(_)) {
@@ -188,13 +197,23 @@ impl Publications {
         let mut newer = self.serials.split_off(&serial);
         let frame = newer.remove(&serial);
         self.serials = newer;
+        let (cut, windows) = frame?;
         Some(FrameText {
             serial,
-            windows: frame?
+            cut,
+            windows: windows
                 .into_iter()
                 .map(|frame| self.evaluate(frame))
                 .collect(),
         })
+    }
+
+    pub(super) fn source_cut(&self, sample: Sample, frame: u64) -> Option<u64> {
+        if sample.version == 0 {
+            Some(frame)
+        } else {
+            self.writes.get(&sample.version).map(|write| write.cut)
+        }
     }
 
     fn evaluate(&self, frame: FrameRoot) -> WindowText {
@@ -289,6 +308,7 @@ impl Publications {
             runs: frame.runs,
             selections,
             gaps,
+            numbers: Vec::new(),
             resolved,
         }
     }

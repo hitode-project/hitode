@@ -35,6 +35,7 @@ pub(super) struct Automatic {
     pub request: Request,
     pub image_instance: u64,
     pub selector: Option<text_records::SelectionProbe>,
+    pub startup: Option<text_records::StartupProbe>,
 }
 
 /// Mapped images as base, size and lowercase file name.
@@ -152,6 +153,18 @@ fn replace<B: adv_cpu::backend::Backend>(
                     .then_some((probe.request.id, probe.selector))
             },
         ));
+    }
+    if let Some(mut records) = text_records::records(&machine.ext) {
+        let sites = automatic
+            .iter()
+            .zip(&bindings[asked.len()..])
+            .filter_map(|(site, binding)| {
+                binding
+                    .at
+                    .is_ok()
+                    .then_some((site.request.id, site.startup?))
+            });
+        records.set_startup_probes(sites, &mut machine.cpu);
     }
     *machine.ext.get_or_default::<TextProbes>() = TextProbes {
         probes: asked,

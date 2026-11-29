@@ -177,6 +177,9 @@ device loss; builds without it omit the executor hooks.
 | `--text-probes` | Diagnostic | No probes; adds hits of the probes a local file lists to `--text-log` (EXEC-PROBE-1), one `ID IMAGE RVA BYTES TIMING [SPAN [SPAN]]` per line |
 | `--help`, `-h` | Diagnostic | Help not shown |
 
+With text records enabled, Wine can keep learning candidates in the prefix's `hitode-text-candidates` directory (WINE-UNIX-14).
+Each session verifies the current code before installing a candidate's probe. Startup hits must still match a delivered source version.
+
 The default-off features above conflict with the default-on rule; each must become default or be removed.
 
 Wine sessions apply the shared engine and diagnostic settings, shader capabilities and cache location,

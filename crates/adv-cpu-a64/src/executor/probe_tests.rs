@@ -364,6 +364,79 @@ fn replacing_a_backing_with_identical_bytes_retires_the_old_observation() {
     assert_eq!(cpu.memory.learning_writes(), windows);
 }
 
+#[cfg(native)]
+// spec: EXEC-PROBE-2 EXEC-WATCH-1 WINE-UNIX-14
+#[test]
+fn a_native_startup_witness_catches_the_next_store_in_the_same_run() {
+    struct Witness;
+
+    impl Publish for Witness {
+        fn publish(&self, _: u32, _: Report<'_>) -> bool {
+            true
+        }
+
+        fn committed(&self, _: u32, _: &Hit, memory: &mut Memory) -> bool {
+            assert!(memory.watch_writes(9, DATA, 4));
+            true
+        }
+    }
+
+    impl ExecutionTrap for Witness {
+        fn probe_sink(&self) -> Option<Sink> {
+            Some(Sink {
+                to: Rc::new(Self),
+                thread: 7,
+            })
+        }
+
+        fn call(&mut self, _: &mut CpuState, _: &mut Memory, _: u32) -> Result<bool, String> {
+            unreachable!()
+        }
+    }
+
+    let mut code = vec![0xbf];
+    code.extend(DATA.to_le_bytes());
+    code.extend([
+        0xb9, 12, 0, 0, 0, 0x89, 0x07, 0xc6, 0x07, 0x12, 0x49, 0x75, 0xf8,
+    ]);
+    let end = CODE + code.len() as u32;
+    let mut cpu = translating(&code);
+    for _ in 0..2 {
+        cpu.state.eip = CODE;
+        run_to(&mut cpu, &mut Witness, end);
+    }
+    assert!(
+        cpu.set_probes(vec![probe(
+            1,
+            CODE + 10,
+            &[0x89, 0x07],
+            Timing::Outputs,
+            None
+        )])
+        .is_empty()
+    );
+    for _ in 0..2 {
+        cpu.state.eip = CODE;
+        let before = cpu.memory.epoch;
+        run_to(&mut cpu, &mut Witness, end);
+        assert_eq!(cpu.memory.epoch - before, 24);
+        assert_eq!(
+            cpu.memory.take_write_events(),
+            vec![
+                adv_cpu_core::memory::WriteEvent::Wrote {
+                    watch: 9,
+                    address: DATA,
+                    len: 1,
+                    writer: Some(CODE + 12),
+                };
+                12
+            ]
+        );
+    }
+    assert_eq!(cpu.probe_counts().published, 24);
+    assert!(cpu.native.as_ref().unwrap().diagnostics.probe_calls > 0);
+}
+
 // spec: EXEC-PROBE-1
 #[test]
 fn a_rep_records_once_across_slices_and_saved_contexts() {

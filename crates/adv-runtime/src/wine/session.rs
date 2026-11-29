@@ -15,6 +15,8 @@ mod installed;
 mod probes;
 mod registry;
 mod text_assembly;
+mod text_candidates;
+mod text_early;
 mod text_learning;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
@@ -1624,7 +1626,23 @@ impl Session {
     /// Starts or stops keeping text records (WINE-UNIX-8). Stopping discards
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
-        if !enabled {
+        if enabled {
+            self.machine
+                .ext
+                .get_or_default::<Option<text_candidates::Directory>>()
+                .get_or_insert_with(|| text_candidates::Directory::new(&self.settings.prefix));
+            self.machine
+                .ext
+                .insert(adv_nt::identity::ImageOwnerBoundary(|ext, module| {
+                    ext.try_get::<Option<text_candidates::Directory>>()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|directory| directory.names_image(module.candidate_key()))
+                }));
+        } else {
+            *self
+                .machine
+                .ext
+                .get_or_default::<Option<text_candidates::Directory>>() = None;
             probes::clear(&mut self.machine);
             text_assembly::clear(&mut self.machine.ext);
             super::text_records::cancel_source_witnesses(&self.machine.ext, &mut self.machine.cpu);
@@ -1661,8 +1679,10 @@ impl Session {
 
     /// Confirm delivery of the frame with this presentation serial.
     pub fn text_frame_delivered(&mut self, serial: u64) {
+        text_assembly::install(&mut self.machine);
         if let Some(mut records) = super::text_records::records(&self.machine.ext) {
             records.delivered_frame(serial);
+            records.reconcile_startup(serial, &mut self.machine.cpu);
         }
         super::text_records::learn_writes(&self.machine.ext, &mut self.machine.cpu);
     }

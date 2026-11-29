@@ -157,6 +157,126 @@ fn request(id: u32, rva: u32, bytes: &[u8]) -> Request {
     }
 }
 
+// spec: WINE-UNIX-14 EXEC-WATCH-1
+#[test]
+fn a_first_production_can_be_joined_only_to_its_unchanged_delivered_source() {
+    use crate::text_records::{Map, MoveKind, Plane, Resource, Root, StartupProbe, Store};
+    for native in [false, true] {
+        for (overwritten, unloaded) in [(false, false), (true, false), (false, true)] {
+            let mut machine = machine(native);
+            machine.cpu.write(CODE + LOAD, &[0x89, 0x06]).unwrap();
+            let mut recipe = request(7, LOAD, &[0x89, 0x06]);
+            recipe.timing = Timing::Outputs;
+            recipe.spans = [None; SPANS];
+            assert_eq!(install(&mut machine, &[recipe])[0].at, Ok(CODE + LOAD));
+            let register = Register {
+                index: 1,
+                shift: 0,
+                width: 4,
+            };
+            let startup = StartupProbe {
+                register,
+                destination: Address {
+                    base: Some(Register {
+                        index: 6,
+                        ..register
+                    }),
+                    index: None,
+                    scale: 1,
+                    displacement: 0,
+                    word: false,
+                    fs: false,
+                },
+                width: 4,
+            };
+            text_records::records(&machine.ext)
+                .unwrap()
+                .set_startup_probes([(7, startup)].into_iter(), &mut machine.cpu);
+            machine.cpu.set_reg(Reg::Ecx, 41);
+            run(&mut machine);
+            if unloaded {
+                machine.cpu.unmap(CODE, 0x4000).unwrap();
+                let mut records = text_records::records(&machine.ext).unwrap();
+                records.set_startup_probes(std::iter::empty(), &mut machine.cpu);
+                assert_eq!(
+                    (
+                        records.startup_counts().discarded,
+                        records.startup_counts().discarded_bytes
+                    ),
+                    (1, 4)
+                );
+                assert!(!machine.cpu.write_watch_active(1));
+                continue;
+            }
+            let store = Store::Memory(Plane {
+                bits: DATA + 32,
+                bpp: 32,
+                stride: 4,
+                origin: [0, 0],
+                size: [1, 1],
+            });
+            let rect = [0, 0, 1, 1];
+
+            if overwritten {
+                machine.cpu.write(DATA + 32, &[0]).unwrap();
+            }
+            let target = Store::Resource(Resource {
+                allocation: (2, 0),
+                subresource: 0,
+            });
+            let root = Root {
+                window: 1,
+                store: target,
+                rect,
+            };
+            {
+                let mut records = text_records::records(&machine.ext).unwrap();
+                records.moved(
+                    7,
+                    MoveKind::Upload,
+                    target,
+                    rect,
+                    store,
+                    Some(Map::offset(0, 0)),
+                    None,
+                );
+                records.stage_frame(1, &[root]);
+                let before = records.startup_counts();
+                assert_eq!(
+                    (before.hits, before.retained, before.retained_bytes),
+                    (1, 1, 4)
+                );
+                assert!(records.take_delivered_frames().is_empty());
+                records.delivered_frame(1);
+                records.reconcile_startup(1, &mut machine.cpu);
+                let frame = records.take_delivered_frames().remove(0);
+                let (joined, refused) = records.take_startup_results();
+                let counts = records.startup_counts();
+                if overwritten {
+                    assert!(frame.windows[0].numbers.is_empty());
+                    assert_eq!(counts.refused, 1);
+                    assert_eq!(refused.into_iter().collect::<Vec<_>>(), [7]);
+                    assert!(joined.is_empty());
+                } else {
+                    let [number] = frame.windows[0].numbers.as_slice() else {
+                        panic!("{frame:?}")
+                    };
+                    assert_eq!(number.source.store, store);
+                    assert_eq!(number.number, 41);
+                    assert_eq!(joined, [(7, number.source)]);
+                    assert!(refused.is_empty());
+                    assert_eq!((counts.joined, counts.saved_windows), (1, 1));
+                }
+            }
+            text_records::learn_writes(&machine.ext, &mut machine.cpu);
+            assert_eq!(
+                machine.cpu.executor().memory().learning_writes().opened,
+                u64::from(overwritten)
+            );
+        }
+    }
+}
+
 // spec: EXEC-PROBE-1 WINE-UNIX-8
 #[test]
 fn hits_join_host_records_in_commit_order() {

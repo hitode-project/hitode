@@ -455,6 +455,19 @@ A reverse cmap can have several character candidates for one glyph index. The re
 
 An automatic selector observes a store only inside the footprint that requested it. A new source version can fund another attempt. Idle sessions have no learning wakeups. Verified host evidence survives exhausted learning.
 
+### WINE-UNIX-14 Local learning candidates
+
+**Rule**: A reloaded candidate MUST pass dependency and probe admission checks before it supplies startup hits. A startup hit MUST keep its raw number until the delivered source and production witness agree.
+**Verification**: Test
+
+The candidate key uses an image build hint and a writer offset. The candidate keeps relative instruction offsets and a fingerprint. A matching fingerprint still requires current decoded boundaries and a valid dependency.
+Mapping an image named in the cache returns to the owner before guest execution resumes.
+The cache admits integer stores whose committed registers retain the selector.
+The bounded startup buffer keeps a write witness on each admitted output. A later write or unmap ends the witness.
+Delivery can join a number only when a live witness covers that exact source footprint and the hit predates the read.
+A failed join withdraws the candidate. A successful join can skip the learning window for that footprint. The cache keeps no captured text or address from an active session.
+A delivered source that the host already explains releases the corresponding startup observation.
+
 ## Threads
 
 ### WINE-THR-1 One scheduling authority
