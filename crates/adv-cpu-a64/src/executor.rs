@@ -741,6 +741,26 @@ impl Executor {
         execution
     }
 
+    fn replay_observed(
+        &mut self,
+        bridge: &mut Bridge<'_>,
+        probed: bool,
+        repeating: &mut bool,
+    ) -> Execution {
+        if let Some(handler) = bridge.handler.as_mut() {
+            for read in self.memory.read_observations(&self.state) {
+                self.state.commit_mmx();
+                handler.read_watch(&mut self.state, &mut self.memory, read);
+            }
+        }
+        if probed {
+            self.run_probed(1, repeating)
+        } else {
+            self.interpreter
+                .run_chunk(&mut self.state, &mut self.memory, 1)
+        }
+    }
+
     fn run_inner(
         &mut self,
         stop: u32,
@@ -821,12 +841,7 @@ impl Executor {
             let mut probed = self.interpreter.probes().at(pc);
             let mut repeating = false;
             let (execution, last_units) = if observed.is_some() {
-                let execution = if probed {
-                    self.run_probed(1, &mut repeating)
-                } else {
-                    self.interpreter
-                        .run_chunk(&mut self.state, &mut self.memory, 1)
-                };
+                let execution = self.replay_observed(bridge, probed, &mut repeating);
                 (execution, execution.units)
             } else if let Some(exit) = match resume {
                 _ if precise_flags => Some(Exit::Event(Event::DebugFlags)),
@@ -840,6 +855,10 @@ impl Executor {
                 }
             } {
                 match exit {
+                    Exit::FirstVisit | Exit::Untracked if self.memory.has_read_watches() => {
+                        let execution = self.replay_observed(bridge, probed, &mut repeating);
+                        (execution, execution.units)
+                    }
                     Exit::Dispatch | Exit::Budget => continue,
                     #[cfg(native)]
                     Exit::FirstVisit if probed => {
@@ -927,12 +946,7 @@ impl Executor {
                             Event::DebugFlags => (),
                             _ => *self.histogram.entry(pc).or_default() += 1,
                         }
-                        let execution = if probed {
-                            self.run_probed(1, &mut repeating)
-                        } else {
-                            self.interpreter
-                                .run_chunk(&mut self.state, &mut self.memory, 1)
-                        };
+                        let execution = self.replay_observed(bridge, probed, &mut repeating);
                         #[cfg(native)]
                         if let Some(native) = &mut self.native {
                             native.note_interpretation(
@@ -944,6 +958,9 @@ impl Executor {
                         (execution, execution.units)
                     }
                 }
+            } else if self.memory.has_read_watches() {
+                let execution = self.replay_observed(bridge, probed, &mut repeating);
+                (execution, execution.units)
             } else if probed {
                 let execution = self.run_probed(units, &mut repeating);
                 (execution, execution.units)

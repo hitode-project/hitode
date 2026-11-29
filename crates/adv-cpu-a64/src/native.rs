@@ -387,6 +387,8 @@ unsafe extern "C" fn access(
                 })
                 .is_ok();
         stored.then_some(0)
+    } else if memory.read_watch_meets(address, width) {
+        None
     } else if width > 4 {
         (accessible(memory, address, width as u8, READ)
             && memory.read_into(address, &mut vector[..width]).is_ok())
@@ -537,6 +539,7 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
     let ready = match phase {
         0 => {
             adv_cpu_core::floating::check_access(memory, 0, at, bytes.len(), false).is_ok()
+                && !memory.read_watch_meets(at, bytes.len())
                 && memory.read_into(at, bytes).is_ok()
         }
         1 => {

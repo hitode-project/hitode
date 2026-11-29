@@ -5,6 +5,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 /// A caller-owned trap receiver. API decoding and all host continuation state
 /// belong to the machine and ABI layers, outside the execution layer.
 pub trait ExecutionTrap {
+    /// See [`crate::backend::TrapHandler::on_read_watch`].
+    fn read_watch(
+        &mut self,
+        _state: &mut CpuState,
+        _memory: &mut Memory,
+        _read: crate::memory::ReadObservation,
+    ) {
+    }
+
     /// The current context reached a prepared computation: whether to
     /// offer it to the scheduler instead of running it in place.
     fn allow_computation(&mut self) -> bool {

@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod fast;
 mod locks;
 mod page_map;
+mod read_watch;
 mod spans;
 
 pub use fast::FastPermissions;
+pub use read_watch::ReadObservation;
 pub use spans::WINDOW_SPAN_WORDS;
 
 pub const PAGE_SIZE: usize = 4096;
@@ -258,6 +260,7 @@ pub struct Memory {
     code_lines: Vec<u64>,
     /// Live write watches (EXEC-WATCH-1), few at a time.
     write_watches: Vec<WriteWatch>,
+    read_watches: Vec<read_watch::Watch>,
     learning_writes: LearningWrites,
     learning_sites: Vec<(u64, u32, u64)>,
     /// What ended write watches, oldest first, until the owner takes them.
@@ -439,6 +442,9 @@ impl Memory {
         let watched = self
             .selective_code_writes()
             .then_some(self.watched.as_slice());
+        let watches = &self.read_watches;
+        let read_barred = |page| watches.iter().any(|watch| watch.pages().contains(&page));
+        let reads = (!watches.is_empty()).then_some(&read_barred as &dyn Fn(usize) -> bool);
         // Where a host page holds several guest pages, the window protects
         // each with the intersection of their permissions (A64-MEM-4).
         #[cfg(unix)]
@@ -458,11 +464,12 @@ impl Memory {
                     watched,
                     &self.private_copy_pages,
                     Some((span, &allows)),
+                    reads,
                 );
             }
         }
         self.fast
-            .snapshot(&self.perms, watched, &self.private_copy_pages, None)
+            .snapshot(&self.perms, watched, &self.private_copy_pages, None, reads)
     }
 
     /// Register sampled code bytes before reading or reusing them. This is
@@ -906,6 +913,7 @@ impl Memory {
             watched: vec![false; len / PAGE_SIZE],
             code_lines: vec![0; len / PAGE_SIZE],
             write_watches: Vec::new(),
+            read_watches: Vec::new(),
             learning_writes: Default::default(),
             learning_sites: Vec::new(),
             write_events: Vec::new(),
@@ -964,6 +972,7 @@ impl Memory {
             watched: vec![false; len / PAGE_SIZE],
             code_lines: vec![0; len / PAGE_SIZE],
             write_watches: Vec::new(),
+            read_watches: Vec::new(),
             learning_writes: Default::default(),
             learning_sites: Vec::new(),
             write_events: Vec::new(),
@@ -1145,7 +1154,14 @@ impl Memory {
             // Owned private copies read linearly, as the native permission
             // snapshot says; stores still trap so the first one retires COPY.
             let protection = |page: usize| {
-                let perms = self.perms[page];
+                let mut perms = self.perms[page];
+                if self
+                    .read_watches
+                    .iter()
+                    .any(|watch| watch.pages().contains(&page))
+                {
+                    perms &= !READ;
+                }
                 if perms & (SHARED | LINEAR) != SHARED {
                     GuestPageProtection::new(perms & 7, self.watched[page])
                 } else if self.private_copy_pages.get(page) == Some(&Some(true)) {
@@ -1215,6 +1231,7 @@ impl Memory {
         !range.is_empty()
             && self.computation_permissions(self.host_range(&range)) & permission != 0
             && (!write || !(self.writes_code(&range) || self.watches_writes(&range)))
+            && (write || !self.read_watches.iter().any(|watch| watch.meets(&range)))
     }
 
     #[cfg(unix)]
@@ -1364,6 +1381,7 @@ impl Memory {
         self.update_plain_pages(pages.clone());
         let bytes = pages.start * PAGE_SIZE..pages.end * PAGE_SIZE;
         self.end_watches(&bytes, || None, |watch, _, _| WriteEvent::Ended { watch });
+        self.unwatch_unmapped_reads(&bytes);
         self.touch(addr, len);
         Ok(())
     }
@@ -2401,7 +2419,10 @@ impl Memory {
     ) -> Result<(), String> {
         let range = self.committed(addr, width)?;
         let info = self.host_range(&range);
-        if info.protection & (READ | WRITE) != READ | WRITE || self.stores_code(addr, width) {
+        if info.protection & (READ | WRITE) != READ | WRITE
+            || self.stores_code(addr, width)
+            || self.read_watch_meets(addr, width)
+        {
             return Err("locked guest access requires owner replay".into());
         }
         if info.flags & SHARED != 0 && range.start % 4 + width <= 4 {

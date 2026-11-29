@@ -105,6 +105,70 @@ fn hits(log: &[Event]) -> Vec<(u32, [u32; 8])> {
         .collect()
 }
 
+// spec: EXEC-WATCH-3, A64-MEM-7
+#[cfg(native)]
+#[test]
+fn a_read_watch_observes_input_before_replay_and_releases_the_native_read() {
+    use adv_cpu_core::memory::ReadObservation;
+
+    #[derive(Default)]
+    struct Observer(Vec<ReadObservation>);
+
+    impl ExecutionTrap for Observer {
+        fn read_watch(&mut self, state: &mut CpuState, memory: &mut Memory, read: ReadObservation) {
+            assert_eq!((state.eip, state.regs[0], state.regs[6]), (CODE, 0, DATA));
+            memory.unwatch_reads(read.watch);
+            self.0.push(read);
+        }
+
+        fn call(&mut self, _: &mut CpuState, _: &mut Memory, vector: u32) -> Result<bool, String> {
+            panic!("unexpected trap {vector}");
+        }
+    }
+
+    for checks in [crate::native::Checks::Adaptive, crate::native::Checks::All] {
+        let mut cpu = Executor::address_space().unwrap();
+        cpu.map(CODE, 0x4000, READ | WRITE | EXEC).unwrap();
+        cpu.map(DATA, 0x4000, READ | WRITE).unwrap();
+        // mov eax, [esi]
+        cpu.write(CODE, &[0x8b, 0x06]).unwrap();
+        cpu.write(DATA, &[1, 2, 3, 4]).unwrap();
+        let native = cpu.native.as_mut().unwrap();
+        native.first_visits = false;
+        native.checks = checks;
+        let run = |cpu: &mut Executor, observer: &mut Observer| {
+            cpu.state.eip = CODE;
+            cpu.state.regs[0] = 0;
+            cpu.state.regs[6] = DATA;
+            assert_eq!(
+                cpu.run_with_traps(CODE + 2, 10, observer, false).unwrap(),
+                RunOutcome::ReachedStop
+            );
+            assert_eq!(cpu.state.regs[0], 0x0403_0201);
+        };
+        let mut observer = Observer::default();
+        run(&mut cpu, &mut observer);
+        let code_bytes = cpu.stats.native_code_bytes;
+        let interpreted = cpu.stats.interpreter_instructions;
+        let reads = cpu.faults.values().sum::<u64>();
+        assert!(cpu.memory.watch_reads(7, DATA + 2, 1));
+        assert_eq!(cpu.memory.read(DATA, 4).unwrap(), [1, 2, 3, 4]);
+        run(&mut cpu, &mut observer);
+        run(&mut cpu, &mut observer);
+        assert_eq!(
+            observer.0,
+            [ReadObservation {
+                watch: 7,
+                address: DATA,
+                len: 4
+            }]
+        );
+        assert_eq!(cpu.stats.native_code_bytes, code_bytes);
+        assert_eq!(cpu.stats.interpreter_instructions - interpreted, 1);
+        assert_eq!(cpu.faults.values().sum::<u64>() - reads, 1);
+    }
+}
+
 // spec: EXEC-PROBE-1
 #[test]
 fn probed_instructions_record_each_commit_in_order_with_host_calls() {

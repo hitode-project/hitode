@@ -187,6 +187,12 @@ impl Guest for View<'_> {
     fn watch_writes(&mut self, watch: u64, address: u32, len: u32) -> bool {
         self.memory.watch_writes(watch, address, len as usize)
     }
+    fn watch_reads(&mut self, watch: u64, address: u32, len: u32) -> bool {
+        self.memory.watch_reads(watch, address, len as usize)
+    }
+    fn unwatch_reads(&mut self, watch: u64) {
+        self.memory.unwatch_reads(watch);
+    }
     fn watch_learning_writes(
         &mut self,
         watch: u64,
@@ -472,6 +478,8 @@ impl Guest for Cpu {
     forward! {
         fn register_code_image(&mut self, image: adv_cpu_core::AotImage) -> ();
         fn watch_writes(&mut self, watch: u64, address: u32, len: u32) -> bool;
+        fn watch_reads(&mut self, watch: u64, address: u32, len: u32) -> bool;
+        fn unwatch_reads(&mut self, watch: u64) -> ();
         fn watch_learning_writes(&mut self, watch: u64, address: u32, len: u32, exempt: Vec<adv_cpu_core::memory::WriteExemption>) -> bool;
         fn unwatch_writes(&mut self, watch: u64) -> ();
         fn write_watch_active(&mut self, watch: u64) -> bool;
@@ -571,6 +579,22 @@ struct Raw<'a> {
 }
 
 impl ExecutionTrap for Raw<'_> {
+    fn read_watch(
+        &mut self,
+        state: &mut CpuState,
+        memory: &mut Memory,
+        read: adv_cpu_core::memory::ReadObservation,
+    ) {
+        self.handler.on_read_watch(
+            &mut View {
+                state,
+                memory,
+                images: self.images,
+            },
+            read,
+        );
+    }
+
     fn allow_computation(&mut self) -> bool {
         self.handler.allow_computation()
     }

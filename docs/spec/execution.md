@@ -131,6 +131,13 @@ The machine owner takes the events whenever it regains control from guest code, 
 
 Exemptions apply only to the specified window, writer, and footprint. The ordinary write watch ignores them. Consumption removes the window before the next guest store. Unmapping ends the window regardless of exemptions.
 
+### EXEC-WATCH-3 Read observations
+
+**Rule**: A read watch MUST notify the owner before a guest instruction reads an intersecting operand. Observation MUST leave the underlying read and its architectural effects intact.
+**Verification**: Test
+
+The owner can remove a watch while handling the observation. Unmapping removes intersecting watches. Host reads through the private alias do not notify the owner.
+
 ## Native computation admission
 
 ### EXEC-NATIVE-1 Verified bindings

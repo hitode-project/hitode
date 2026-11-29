@@ -207,6 +207,11 @@ pub trait Guest {
     fn watch_writes(&mut self, _watch: u64, _address: u32, _len: u32) -> bool {
         false
     }
+    /// Observe guest reads in a private byte range until removed or unmapped.
+    fn watch_reads(&mut self, _watch: u64, _address: u32, _len: u32) -> bool {
+        false
+    }
+    fn unwatch_reads(&mut self, _watch: u64) {}
     /// Observe the next unexplained committed write to a learning window.
     fn watch_learning_writes(
         &mut self,
@@ -568,6 +573,9 @@ pub fn host_tick_hz() -> u64 {
 }
 
 pub trait TrapHandler {
+    /// Handle a data observation before replaying the guest instruction.
+    fn on_read_watch(&mut self, _cpu: &mut dyn Guest, _read: crate::memory::ReadObservation) {}
+
     /// The current context reached a prepared computation: whether it
     /// should return to the scheduler, for a peer to run beside it.
     /// Instruction debugging and host-call tracing keep execution on the owner.
