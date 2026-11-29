@@ -35,6 +35,8 @@ pub use adv_machine::text_records;
 mod sound;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod text_hooks;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+mod text_lines;
 mod text_sources;
 mod video;
 pub mod winmm;

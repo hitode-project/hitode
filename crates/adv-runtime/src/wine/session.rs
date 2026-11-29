@@ -20,6 +20,7 @@ mod text_early;
 mod text_learning;
 mod text_recipes;
 pub use super::text_hooks::{LayoutCapture, LayoutSource};
+pub use super::text_lines::{Role, Ruby, Sentence, Signals, role};
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;

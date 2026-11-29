@@ -801,6 +801,11 @@ impl TextRecords {
         }
     }
 
+    /// Records retained since the consumer's last take.
+    pub fn pending(&self) -> impl Iterator<Item = &TextRecord> {
+        self.records.iter()
+    }
+
     /// Keep the versions this accepted frame could deliver.
     pub fn stage_frame(&mut self, serial: u64, roots: &[Root]) {
         self.publications

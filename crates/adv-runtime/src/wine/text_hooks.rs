@@ -1,5 +1,6 @@
 //! Learn layout at a character map lookup or a glyph buffer read.
 
+use super::text_lines::{Assembly, Ruby};
 use adv_cpu::backend::{Guest, GuestExt, Prot, Reg};
 use adv_cpu::memory::{ReadObservation, WriteStop};
 use adv_machine::probes::{BufferObserver, ReadObserver, WriteObserver};
@@ -26,6 +27,7 @@ pub(super) struct Learning {
     buffer_sites: BTreeSet<u32>,
     learned: Vec<(u32, u32)>,
     wake: Option<adv_sync::WakeEvent>,
+    lines: BTreeMap<(u32, u32), Assembly>,
 }
 
 enum Source {
@@ -77,6 +79,7 @@ pub struct LayoutCapture {
     pub entry: u32,
     pub text_slot: u32,
     pub text: String,
+    pub ruby: Vec<Ruby>,
     pub source: LayoutSource,
     pub learning_stops: u32,
     pub prior_faults: u32,
@@ -207,9 +210,64 @@ fn read_cmap(
 }
 
 pub(super) fn take(ext: &mut Ext) -> Vec<LayoutCapture> {
-    ext.try_get_mut::<Option<Learning>>()
+    let Some(learning) = ext
+        .try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
-        .map_or_else(Vec::new, |learning| std::mem::take(&mut learning.ready))
+    else {
+        return Vec::new();
+    };
+    let ready = std::mem::take(&mut learning.ready);
+    if ready.is_empty() {
+        return ready;
+    }
+    let visible: Vec<String> = {
+        let records = super::text_records::records(ext);
+        ready
+            .iter()
+            .enumerate()
+            .map(|(index, capture)| {
+                let next = ready.get(index + 1).map_or(u64::MAX, |next| next.sequence);
+                records
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|records| records.pending())
+                    .filter_map(|record| {
+                        let super::text_records::TextRecord::Line(line) = record else {
+                            return None;
+                        };
+                        (line.thread == capture.thread
+                            && (capture.sequence..next).contains(&line.sequence))
+                        .then_some(line)
+                    })
+                    .flat_map(|line| {
+                        line.glyphs.iter().filter_map(|glyph| match glyph.code {
+                            super::text_records::Code::Unicode(scalar) => char::from_u32(scalar),
+                            _ => None,
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let learning = ext.get_mut::<Option<Learning>>().as_mut().unwrap();
+    ready
+        .into_iter()
+        .zip(visible)
+        .filter_map(|(mut capture, visible)| {
+            let assembly = learning
+                .lines
+                .entry((capture.caller, capture.entry))
+                .or_default();
+            let sentence = assembly.submit(
+                &capture.text,
+                (!visible.is_empty()).then_some(visible.as_str()),
+                capture.sequence,
+            )?;
+            capture.text = sentence.text;
+            capture.ruby = sentence.ruby;
+            Some(capture)
+        })
+        .collect()
 }
 
 pub(super) fn take_sites(ext: &mut Ext) -> Vec<(u32, u32)> {
@@ -464,6 +522,7 @@ impl Learning {
                     entry: write.writer,
                     text_slot: (slot + arg + 1) as u32 * 4,
                     text,
+                    ruby: Vec::new(),
                     source,
                     learning_stops: 1,
                     prior_faults: 0,
@@ -719,6 +778,7 @@ fn layout(
                     entry,
                     text_slot: (arg as u32 + 1) * 4,
                     text,
+                    ruby: Vec::new(),
                     source,
                     learning_stops: watch.stops,
                     prior_faults: watch.faults - u32::from(read.fault),
@@ -797,10 +857,7 @@ fn text_at(cpu: &dyn Guest, ptr: u32, element: impl Fn(u32, u16) -> bool) -> Opt
     if !matched {
         return None;
     }
-    let text = String::from_utf16(&utf16[..end?]).ok()?;
-    text.chars()
-        .all(|ch| !ch.is_control() || matches!(ch, '\r' | '\n' | '\t'))
-        .then_some(text)
+    String::from_utf16(&utf16[..end?]).ok()
 }
 
 fn japanese(code: u32) -> bool {
@@ -949,6 +1006,7 @@ mod tests {
                 entry,
                 text_slot: 4,
                 text: text.into(),
+                ruby: Vec::new(),
                 source: LayoutSource::Cmap,
                 learning_stops: 2,
                 prior_faults: 0,
