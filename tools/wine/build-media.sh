@@ -11,7 +11,7 @@ build=$(cd "$2" && pwd)
 dist=$(cd "$3" && pwd)
 stripped=$(cd "$4" && pwd)
 # The graphics build updates only the two PE modules in an existing pair.
-modules="winegstreamer kernel32 dwrite ntdll dinput dinput8 d3d10 d3d10_1"
+modules="winegstreamer kernel32 dwrite ntdll dinput dinput8 d3d10 d3d10_1 wined3d"
 if [ "${5-}" = d3d10 ]; then
     modules="d3d10 d3d10_1"
 fi
