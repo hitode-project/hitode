@@ -266,7 +266,7 @@ fn attempts_hold_their_operand_and_installation() {
     // The load replaces its own base: the span reads where it loaded from.
     state.regs[6] = 0x4141_4141;
     state.eip = PC + 3;
-    probes.end(Attempt::Committed, &state, &mut memory, Some(&sink));
+    probes.end(Attempt::Committed, &state, &memory, Some(&sink));
     let hits = collect.0.take();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].spans[0].unwrap().address, DATA + 4);
@@ -284,6 +284,6 @@ fn attempts_hold_their_operand_and_installation() {
     assert_eq!(next.counts.abandoned, 1);
     state.regs[6] = 0;
     state.eip = PC + 3;
-    next.end(Attempt::Committed, &state, &mut memory, Some(&sink));
+    next.end(Attempt::Committed, &state, &memory, Some(&sink));
     assert_eq!(collect.0.take().len(), 1);
 }

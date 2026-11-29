@@ -634,12 +634,7 @@ impl probe::Publish for Shared {
         true
     }
 
-    fn committed(
-        &self,
-        thread: u32,
-        hit: &probe::Hit,
-        memory: &mut adv_cpu::memory::Memory,
-    ) -> bool {
+    fn committed(&self, thread: u32, hit: &probe::Hit, memory: &adv_cpu::memory::Memory) -> bool {
         let Ok(mut records) = self.try_borrow_mut() else {
             return false;
         };

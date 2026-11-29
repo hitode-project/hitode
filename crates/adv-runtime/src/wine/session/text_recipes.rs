@@ -87,7 +87,6 @@ impl Recipe {
             dependency: Some(Dependency {
                 address: pc,
                 bytes: code.as_slice().into(),
-                backing: None,
             }),
             timing: self.timing,
             spans: [

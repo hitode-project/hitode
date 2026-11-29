@@ -106,8 +106,6 @@ Counts separate published, lost, failed, abandoned and stale hits, and bytes rea
 **Verification**: Test
 
 The dependency includes upstream instructions, even when the probed instruction is unchanged. The CPU reuses its code observers and page versions. It sends a stale report on the first attempted use.
-If the dependency names a guest backing, the CPU also checks its mapping generation. Tracking the mapping needs no store barrier on that backing.
-A startup probe can arm a write witness when its store commits. If that changes native permissions, execution resumes at the next instruction with the new permissions.
 
 ## Write watches
 

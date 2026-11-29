@@ -78,8 +78,6 @@ pub enum Begin {
 pub struct Dependency {
     pub address: u32,
     pub bytes: Arc<[u8]>,
-    /// The guest backing whose current mapping requested this observation.
-    pub backing: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,8 +246,8 @@ pub trait Publish {
     /// keep it.
     fn publish(&self, thread: u32, report: Report<'_>) -> bool;
 
-    /// Publish a committed hit, with access to its backing on the same owner.
-    fn committed(&self, thread: u32, hit: &Hit, _: &mut Memory) -> bool {
+    /// Publish a committed hit with read access to guest memory.
+    fn committed(&self, thread: u32, hit: &Hit, _: &Memory) -> bool {
         self.publish(thread, Report::Hit(hit))
     }
 }
@@ -360,7 +358,6 @@ pub struct Probes {
 #[derive(Clone, Debug)]
 struct Guard {
     code: PageVersions,
-    backing: Option<PageVersions>,
     checked: u64,
 }
 
@@ -468,23 +465,12 @@ impl Probes {
                 refused.push(Refusal::new(probe, "its code dependency changed"));
                 return false;
             }
-            let backing = if let Some((address, len)) = dependency.backing {
-                let len = len as usize;
-                if len == 0 || !memory.accessible(address, len, 0) {
-                    refused.push(Refusal::new(probe, "its backing was unmapped"));
-                    return false;
-                }
-                Some(PageVersions::of(memory, address, len))
-            } else {
-                None
-            };
             memory.watch_code(dependency.address, len);
             self.counts.dependency_bytes += len as u64;
             self.guards.insert(
                 pc,
                 Guard {
                     code: PageVersions::of(memory, dependency.address, len),
-                    backing,
                     checked: memory.code_generation,
                 },
             );
@@ -503,10 +489,6 @@ impl Probes {
             }
             guard.checked = memory.code_generation;
             guard.code.current(memory)
-                && guard
-                    .backing
-                    .as_ref()
-                    .is_none_or(|backing| backing.current(memory))
         });
         if dependency && (!entry || memory.matches(pc, &probe.bytes)) {
             return true;
@@ -592,7 +574,7 @@ impl Probes {
         &mut self,
         attempt: Attempt,
         state: &CpuState,
-        memory: &mut Memory,
+        memory: &Memory,
         sink: Option<&Sink>,
     ) {
         let Some(mut pending) = self.current.take() else {
