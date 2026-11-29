@@ -597,6 +597,7 @@ mod tests {
         let line = |sequence, code| DrawnLine {
             sequence,
             thread: 1,
+            caller: 0,
             dc: 1,
             plane: Some(plane),
             font: 1,

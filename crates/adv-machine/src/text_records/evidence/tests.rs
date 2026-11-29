@@ -33,6 +33,7 @@ fn line(sequence: u64, plane: Plane, x: i32, text: &str) -> TextRecord {
     TextRecord::Line(DrawnLine {
         sequence,
         thread: 1,
+        caller: 0,
         dc: 1,
         plane: Some(plane),
         font: 0,

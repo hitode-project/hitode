@@ -21,6 +21,7 @@ fn note(env: &mut Env<'_>) -> Outcome {
         records.push(TextRecord::Glyph(ProducedGlyph {
             sequence,
             thread,
+            caller: 0,
             dc: None,
             font: 0,
             face: String::new(),

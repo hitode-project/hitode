@@ -276,13 +276,7 @@ pub(super) fn render(
             i += c.len_utf16();
         }
     }
-    let mut drawn = Vec::with_capacity(codes.len());
-    for (i, unit) in codes {
-        drawn.push(if indices {
-            Code::Index(unit)
-        } else {
-            Code::Unicode(unit)
-        });
+    for &(i, unit) in &codes {
         let glyph = match env.ext.get_mut::<Fonts>().text.glyph(
             &request,
             GlyphRequest {
@@ -312,7 +306,14 @@ pub(super) fn render(
     let dib = env.cpu.read_u32(dev).unwrap() == data(env, |l| l.dib_driver).unwrap();
     let recorded = if text_records::records(env.ext).is_some() {
         let plane = dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib));
-        record_line(env, hdc, &request, plane, &run, opaque, &drawn);
+        let codes = codes.into_iter().map(|(_, unit)| {
+            if indices {
+                Code::Index(unit)
+            } else {
+                Code::Unicode(unit)
+            }
+        });
+        record_line(env, hdc, &request, plane, &run, opaque, codes);
         plane
     } else {
         None
@@ -384,9 +385,10 @@ fn record_line(
     plane: Option<Plane>,
     run: &Run,
     opaque: usize,
-    codes: &[Code],
+    codes: impl Iterator<Item = Code>,
 ) {
     let thread = text_records::thread(env);
+    let caller = env.caller();
     let font = super::recorded_font(env, request);
     let mut records = text_records::records(env.ext).unwrap();
     if let Some(plane) = plane {
@@ -412,6 +414,7 @@ fn record_line(
     records.push(TextRecord::Line(DrawnLine {
         sequence,
         thread,
+        caller,
         dc: hdc,
         plane,
         font,
@@ -419,9 +422,8 @@ fn record_line(
         height: request.height,
         clip: run.clip,
         glyphs: codes
-            .iter()
             .zip(&run.glyphs)
-            .map(|(&code, (glyph, origin))| DrawnGlyph {
+            .map(|(code, (glyph, origin))| DrawnGlyph {
                 code,
                 origin: *origin,
                 ink: ink(glyph, *origin),

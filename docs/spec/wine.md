@@ -394,8 +394,8 @@ The pinned Wine source carries both through `tools/wine/patches`.
 **Rule**: While text records are on, the host font, DIB and DirectX paths and text probes MUST keep exactly the records listed below, in one sequence. While records are off, they MUST NOT keep any. Records beyond capacity MUST be counted as dropped.
 **Verification**: Test
 
-- Each drawn line, before composition: its thread, DC, font, clip, target DIB, and each glyph's code, device origin and ink rectangle. A glyph without ink has an empty one. The target is also found beneath a forwarding driver, such as a window's. Glyph-index text keeps its indices. The line's opaque background comes first, as an overwrite.
-- Each GetGlyphOutline or DirectWrite glyph bitmap that writes glyph bytes: its character or glyph index, font and written guest range.
+- Each drawn line before composition. It records the thread, caller, DC, font, clip, target DIB, and each glyph's code, device origin and ink rectangle. A glyph without ink has an empty one. The target is also found beneath a forwarding driver, such as a window's. Glyph-index text keeps its indices. The line's opaque background comes first, as an overwrite.
+- Each GetGlyphOutline or DirectWrite glyph bitmap that writes glyph bytes. It records the caller, character or glyph index, font and written guest range.
 - Each completed copy_rect, blend_rects or convert_to whose source holds text: both DIBs, the destination rectangle and the source map. Its destination then holds text too.
 - Each Direct3D 9 or 11 upload, draw, device copy, present or readback whose source holds text. It names both stores, the destination rectangle and any affine source map. A draw keeps one for each source that holds text. Its destination then holds text too.
 - Each DirectDraw blit, Direct3D 7 draw and primary present whose source holds text. DirectDraw surfaces are guest memory, so they are named as memory, and the screen as the window that shows the primary.

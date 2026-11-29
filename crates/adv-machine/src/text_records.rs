@@ -109,6 +109,8 @@ pub struct DrawnLine {
     pub sequence: u64,
     /// The drawing guest thread's ID.
     pub thread: u32,
+    /// Return address at the host text call.
+    pub caller: u32,
     pub dc: u32,
     /// The DIB the line was composed into; `None` for metafile, path and
     /// other drivers, which receive the run instead.
@@ -127,6 +129,7 @@ pub struct DrawnLine {
 pub struct ProducedGlyph {
     pub sequence: u64,
     pub thread: u32,
+    pub caller: u32,
     /// The DC GetGlyphOutline used; DirectWrite has none.
     pub dc: Option<u32>,
     /// The session's key for the font, as `Session::glyph_characters` takes it.
@@ -1285,6 +1288,7 @@ mod tests {
             records.push(TextRecord::Glyph(ProducedGlyph {
                 sequence,
                 thread: 1,
+                caller: 0,
                 dc: Some(2),
                 font: 0,
                 face: String::new(),
@@ -1331,6 +1335,7 @@ mod tests {
         records.push(TextRecord::Line(DrawnLine {
             sequence,
             thread: 7,
+            caller: 0,
             dc: 1,
             plane: Some(plane(0x1000)),
             font: 0,
@@ -1522,6 +1527,7 @@ mod tests {
         records.push(TextRecord::Line(DrawnLine {
             sequence,
             thread: 7,
+            caller: 0,
             dc: 1,
             plane: Some(plane),
             font: 0,
@@ -1646,6 +1652,7 @@ mod tests {
         records.push(TextRecord::Line(DrawnLine {
             sequence,
             thread: 7,
+            caller: 0,
             dc: 1,
             plane: Some(dib),
             font: 0,
@@ -1730,6 +1737,7 @@ mod tests {
         records.push(TextRecord::Line(DrawnLine {
             sequence,
             thread: 7,
+            caller: 0,
             dc: 1,
             plane: Some(plane),
             font: 0,

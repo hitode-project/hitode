@@ -327,11 +327,12 @@ fn line(record: &TextRecord) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "{{\"sequence\": {}, \"kind\": \"line\", \"thread\": {}, \"dc\": {}, \
+                "{{\"sequence\": {}, \"kind\": \"line\", \"thread\": {}, \"caller\": {}, \"dc\": {}, \
                  \"plane\": {}, \"font\": {}, \"face\": {}, \"height\": {}, \"clip\": {}, \
                  \"text\": {}, \"glyphs\": [{glyphs}]}}",
                 line.sequence,
                 line.thread,
+                line.caller,
                 line.dc,
                 plane(line.plane),
                 line.font,
@@ -342,10 +343,11 @@ fn line(record: &TextRecord) -> String {
             )
         }
         TextRecord::Glyph(glyph) => format!(
-            "{{\"sequence\": {}, \"kind\": \"glyph\", \"thread\": {}, \"dc\": {}, \
+            "{{\"sequence\": {}, \"kind\": \"glyph\", \"thread\": {}, \"caller\": {}, \"dc\": {}, \
              \"font\": {}, \"face\": {}, \"height\": {}, \"code\": {}, \"buffer\": {}, \"len\": {}}}",
             glyph.sequence,
             glyph.thread,
+            glyph.caller,
             glyph.dc.map_or("null".into(), |dc| dc.to_string()),
             glyph.font,
             super::json(&glyph.face),
@@ -497,6 +499,7 @@ mod tests {
                     TextRecord::Line(DrawnLine {
                         sequence: 4,
                         thread: 9,
+                        caller: 0,
                         dc: 16,
                         plane: Some(surface),
                         font: 0,
@@ -508,6 +511,7 @@ mod tests {
                     TextRecord::Glyph(ProducedGlyph {
                         sequence: 5,
                         thread: 9,
+                        caller: 0,
                         dc: None,
                         font: 1,
                         face: "Face".into(),
@@ -599,6 +603,7 @@ mod tests {
         let drawn = TextRecord::Line(DrawnLine {
             sequence: 1,
             thread: 9,
+            caller: 0,
             dc: 16,
             plane: Some(surface),
             font: 0,

@@ -843,6 +843,7 @@ fn record_glyph(
         return;
     }
     let thread = super::text_records::thread(env);
+    let caller = env.caller();
     let key = recorded_font(env, font);
     let mut records = super::text_records::records(env.ext).unwrap();
     let sequence = records.sequence();
@@ -850,6 +851,7 @@ fn record_glyph(
         super::text_records::ProducedGlyph {
             sequence,
             thread,
+            caller,
             dc,
             font: key,
             face: font.face.clone(),

@@ -174,6 +174,8 @@ fn produced_glyph_bytes_are_recorded_only_while_records_are_on() {
     assert!(text_records::records(&machine.ext).is_none());
 
     text_records::set(&mut machine.sys, &mut machine.ext, true);
+    let call_return = data + 512;
+    machine.cpu.write_u32(data + 2048, call_return).unwrap();
     let written = gray(&mut machine, "GetGlyphOutlineW");
     // Metrics alone and a size query hand the guest no glyph bytes.
     invoke(
@@ -207,6 +209,7 @@ fn produced_glyph_bytes_are_recorded_only_while_records_are_on() {
     assert_eq!(glyphs.len(), 2);
     let ProducedGlyph {
         sequence,
+        caller,
         dc: recorded,
         code,
         buffer: at,
@@ -215,6 +218,7 @@ fn produced_glyph_bytes_are_recorded_only_while_records_are_on() {
         height,
         ..
     } = glyphs[0];
+    assert_eq!(caller, call_return);
     assert_eq!(
         (sequence, recorded, code, at, len),
         (0, Some(dc), Code::Unicode(65), buffer, written)
