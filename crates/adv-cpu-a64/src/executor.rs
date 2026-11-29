@@ -755,7 +755,7 @@ impl Executor {
                 handler.read_watch(&mut self.state, &mut self.memory, read);
             }
         }
-        let inputs = self.memory.has_write_context().then(|| self.state.regs);
+        let inputs = self.memory.has_write_context().then_some(self.state.regs);
         if inputs.is_some() {
             self.memory
                 .sample_write_callers(self.state.eip, self.state.regs[4]);
