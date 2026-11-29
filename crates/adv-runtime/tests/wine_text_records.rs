@@ -805,7 +805,9 @@ struct Sentence<'a> {
 #[derive(Debug, PartialEq, Eq)]
 struct TextMetrics {
     first_operations: Option<u64>,
-    dialogue_defaults: (usize, usize),
+    dialogue_defaults: usize,
+    name_defaults: usize,
+    defaults: usize,
     missed: usize,
     garbage: usize,
     lag_frames: u64,
@@ -815,15 +817,15 @@ fn text_metrics(
     expected: &[Sentence<'_>],
     captures: &[(Sentence<'_>, u64)],
     dialogue: &[u32],
+    names: &[u32],
     defaults: &[u32],
 ) -> TextMetrics {
     let mut seen = vec![false; expected.len()];
     let mut metrics = TextMetrics {
         first_operations: None,
-        dialogue_defaults: (
-            defaults.iter().filter(|id| dialogue.contains(id)).count(),
-            defaults.len(),
-        ),
+        dialogue_defaults: defaults.iter().filter(|id| dialogue.contains(id)).count(),
+        name_defaults: defaults.iter().filter(|id| names.contains(id)).count(),
+        defaults: defaults.len(),
         missed: expected.len(),
         garbage: 0,
         lag_frames: 0,
@@ -886,6 +888,7 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
         offset - section.raw_offset + section.virtual_address
     };
     let show = rva(&[0xb9, 0x5a, 0xa5, 0xa5, 0x5a, 0x8b, 0x44, 0x24, 0x04], 5);
+    let show_name = rva(&[0xb9, 0x5c, 0xa5, 0xa5, 0x5a, 0x8b, 0x44, 0x24, 0x04], 5);
     let present = rva(&[0xb9, 0x5b, 0xa5, 0xa5, 0x5a, 0xc3], 0);
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
@@ -946,6 +949,10 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
             spans: [None; 2],
             ..probe(3, "text-probes.exe")
         },
+        TextProbe {
+            rva: show_name,
+            ..probe(4, "text-probes.exe")
+        },
     ]);
     let deadline = Instant::now() + Duration::from_secs(40);
     let code = loop {
@@ -975,7 +982,8 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
                     frame += 1;
                 } else {
                     let span = hit.spans[0].as_ref().unwrap();
-                    assert_eq!((hit.probe, span.end), (1, End::Terminated));
+                    assert!(matches!(hit.probe, 1 | 4));
+                    assert_eq!(span.end, End::Terminated);
                     captured.push((
                         Sentence {
                             stream: hit.probe,
@@ -1003,6 +1011,11 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
             frame: 0,
         },
         Sentence {
+            stream: 4,
+            text: "Aki",
+            frame: 0,
+        },
+        Sentence {
             stream: 1,
             text: "there",
             frame: 1,
@@ -1010,10 +1023,12 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
     ];
     assert_eq!(frame, 2);
     assert_eq!(
-        text_metrics(&expected, &captured, &[1], &[1]),
+        text_metrics(&expected, &captured, &[1], &[4], &[1, 4]),
         TextMetrics {
             first_operations: Some(0),
-            dialogue_defaults: (1, 1),
+            dialogue_defaults: 1,
+            name_defaults: 1,
+            defaults: 2,
             missed: 0,
             garbage: 0,
             lag_frames: 0,

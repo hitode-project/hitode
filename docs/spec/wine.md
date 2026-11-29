@@ -475,10 +475,10 @@ A delivered source that the host already explains releases the corresponding sta
 
 ### WINE-UNIX-15 Text extraction measurements
 
-**Rule**: Text extraction fixtures MUST count operations before the first sentence and identify that sentence. They MUST count selected dialogue streams, missed sentences, unexpected deliveries, and frame lag.
+**Rule**: Text extraction fixtures MUST count operations before the first sentence and identify that sentence. They MUST count selected dialogue streams, selected name streams, missed sentences, unexpected deliveries, and frame lag.
 **Verification**: Test
 
-Selected dialogue streams are counted against all default selections. A duplicate delivery counts as unexpected. Frame lag is the maximum delay from first display to capture. Capture before first display adds no lag.
+The default hit rate divides selected dialogue and name streams by all default selections. A duplicate delivery counts as unexpected. Frame lag is the maximum delay from first display to capture. Capture before first display adds no lag.
 
 ## Threads
 

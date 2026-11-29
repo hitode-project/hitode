@@ -12,6 +12,11 @@ __asm__(".text\n"
         "  movl $0x5aa5a55a, %ecx\n"
         "  movl 4(%esp), %eax\n"
         "  ret\n"
+        ".globl _show_name\n"
+        "_show_name:\n"
+        "  movl $0x5aa5a55c, %ecx\n"
+        "  movl 4(%esp), %eax\n"
+        "  ret\n"
         ".globl _present\n"
         "_present:\n"
         "  movl $0x5aa5a55b, %ecx\n"
@@ -30,6 +35,7 @@ __asm__(".text\n"
         "  popl %esi\n"
         "  ret\n");
 int show(const char *text);
+int show_name(const char *text);
 void present(void);
 int layout_lookup(const WCHAR *text, const BYTE *end_code);
 
@@ -72,6 +78,7 @@ int main(void)
     if (font != INVALID_HANDLE_VALUE) return font_case(font);
     Sleep(1);
     show("Hi");
+    show_name("Aki");
     present();
     show("there");
     present();
