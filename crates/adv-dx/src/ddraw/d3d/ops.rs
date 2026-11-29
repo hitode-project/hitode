@@ -563,7 +563,7 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
         .call(face, method, args);
         (result, std::mem::take(&mut state.draw.text))
     };
-    moves.end(env, front::State::screen_window(env.ext));
+    moves.end(env, front::State::screen_window(env.ext), None);
     let outcome = match result {
         Ok(hr) => Outcome::Return(hr),
         Err(error) => error.outcome(env),

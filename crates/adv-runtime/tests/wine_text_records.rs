@@ -429,6 +429,14 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
 /// Run the authored probe `exe` to its exit in a session with text records
 /// on, with a GPU when `gpu`, and return the records it left.
 fn recorded(exe: &str, gpu: bool) -> TextBatch {
+    recorded_with(exe, gpu, |_| {})
+}
+
+fn recorded_with(
+    exe: &str,
+    gpu: bool,
+    inspect: impl FnOnce(&mut adv_runtime::wine::session::Session),
+) -> TextBatch {
     use adv_runtime::wine::session::Session;
     let wine::Wine { dist, probes } = wine::wine().unwrap();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -477,6 +485,7 @@ fn recorded(exe: &str, gpu: bool) -> TextBatch {
     .unwrap();
     session.set_text_records(true);
     let stop = session.run(Instant::now() + Duration::from_secs(60));
+    inspect(&mut session);
     let batch = session.take_text_records();
     drop(session);
     drop(stdout);
@@ -629,7 +638,7 @@ fn text_drawn_on_a_d3d9_surface_is_recorded_up_to_the_window_child() {
     }));
 }
 
-// spec: WINE-UNIX-8
+// spec: WINE-UNIX-8 WINE-UNIX-10
 #[cfg(feature = "gpu")]
 #[test]
 fn a_d3d9_draw_that_samples_a_text_texture_is_recorded_with_its_map() {
@@ -640,7 +649,15 @@ fn a_d3d9_draw_that_samples_a_text_texture_is_recorded_with_its_map() {
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn a_d3d9_draw_that_samples_a_text_texture_is_recorded_with_its_map_child() {
-    let batch = recorded("text-records-d3d9.exe", true);
+    let batch = recorded_with("text-records-d3d9.exe", true, |session| {
+        let serial = session.presented_frames();
+        assert!(session.take_text_frames().is_empty());
+        session.text_frame_delivered(serial);
+        let frames = session.take_text_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].serial, serial);
+        assert_eq!(frames[0].windows[0].selections.len(), 1);
+    });
     let moves = moves(&batch);
     let kinds: Vec<_> = moves.iter().map(|moved| moved.kind).collect();
     assert_eq!(

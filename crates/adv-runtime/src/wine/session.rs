@@ -1622,6 +1622,7 @@ impl Session {
     pub fn set_text_records(&mut self, enabled: bool) {
         if !enabled {
             probes::set(&mut self.machine, Vec::new());
+            super::text_records::cancel_source_witnesses(&self.machine.ext, &mut self.machine.cpu);
         }
         let machine = &mut self.machine;
         super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
@@ -1651,6 +1652,20 @@ impl Session {
     /// Text records kept since the last call; empty while records are off.
     pub fn take_text_records(&mut self) -> super::text_records::TextBatch {
         super::text_records::take(&mut self.machine.ext)
+    }
+
+    /// Confirm delivery of the frame with this presentation serial.
+    pub fn text_frame_delivered(&self, serial: u64) {
+        if let Some(mut records) = super::text_records::records(&self.machine.ext) {
+            records.delivered_frame(serial);
+        }
+    }
+
+    /// Text evidence from frames since the preceding take.
+    pub fn take_text_frames(&mut self) -> Vec<super::text_records::FrameText> {
+        super::text_records::records(&self.machine.ext)
+            .map(|mut records| records.take_delivered_frames())
+            .unwrap_or_default()
     }
 
     /// The window surfaces text records can land in, by their pixels' address.
@@ -1695,10 +1710,15 @@ impl Session {
                     serial: frame.serial,
                 },
             )?;
+            self.text_frame_delivered(frame.serial);
             Ok(())
         }
         #[cfg(not(feature = "gpu"))]
-        self.capture_surface()
+        {
+            self.capture_surface()?;
+            self.text_frame_delivered(self.frame().frames);
+            Ok(())
+        }
     }
     #[cfg(not(feature = "gpu"))]
     fn capture_surface(&mut self) -> Result<(), String> {

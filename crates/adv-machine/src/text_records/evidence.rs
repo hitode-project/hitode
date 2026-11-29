@@ -18,8 +18,10 @@
 //! the same evidence with a print of each memory cell's bytes, check the
 //! prints whenever a host move reads them, and record an overwrite of each
 //! cell whose bytes changed before the move carries it.
-use super::{Code, DrawnLine, FoundLine, Map, MoveKind, Plane, Store, TextBatch, TextRecord};
-use std::collections::HashMap;
+use super::{
+    Code, DrawnLine, EvidenceLevel, FoundLine, Map, MoveKind, Plane, Store, TextBatch, TextRecord,
+};
+use std::{collections::HashMap, rc::Rc};
 
 /// Reads guest bytes at an address into a buffer, or fails.
 pub type Read<'a> = &'a mut dyn FnMut(u32, &mut [u8]) -> bool;
@@ -49,15 +51,22 @@ struct Cell {
     line: u64,
     index: usize,
     code: Code,
+    level: EvidenceLevel,
+    candidates: Vec<Code>,
+    witness: Option<u64>,
     /// A glyph without ink, kept for the spacing it gives its line.
     blank: bool,
     ink: Area,
     /// Where the line's first glyph origin is in this space, which tells
     /// copies of one line apart.
     anchor: Area,
-    /// A hash of a memory cell's bytes once the host wrote them; only the
-    /// records keep one.
-    print: Option<u64>,
+    print: Option<Print>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Print {
+    Hash(u64),
+    Pixels(Rc<[u8]>),
 }
 
 /// The glyphs of one drawn line a store holds at one place, in line order.
@@ -67,6 +76,10 @@ pub struct Run {
     pub line: u64,
     /// Each held glyph's index in the line and its code.
     pub glyphs: Vec<(usize, Code)>,
+    /// The evidence for each glyph, in the same order as `glyphs`.
+    pub levels: Vec<EvidenceLevel>,
+    /// Every matching code for each glyph with content evidence.
+    pub candidates: Vec<Vec<Code>>,
     /// Whether the store holds every glyph of the line.
     pub complete: bool,
     /// The line's first glyph origin, in the device coordinates of the
@@ -82,6 +95,7 @@ pub struct Evidence {
     /// The glyph count of each drawn line that still has cells, and how
     /// many cells it has.
     lines: HashMap<u64, (usize, usize)>,
+    pixel_bytes: usize,
 }
 
 impl Evidence {
@@ -167,6 +181,8 @@ impl Evidence {
                         .get(&line)
                         .is_some_and(|&(len, _)| held.len() == len),
                     glyphs: held.iter().map(|cell| (cell.index, cell.code)).collect(),
+                    levels: held.iter().map(|cell| cell.level).collect(),
+                    candidates: held.iter().map(|cell| cell.candidates.clone()).collect(),
                     at: [at[0], at[1]],
                 }
             })
@@ -194,6 +210,13 @@ impl Evidence {
                 line: line.sequence,
                 index,
                 code: glyph.code,
+                level: if matches!(glyph.code, Code::Unicode(_)) {
+                    EvidenceLevel::Source
+                } else {
+                    EvidenceLevel::Prediction
+                },
+                candidates: Vec::new(),
+                witness: None,
                 blank,
                 ink: area(store, ink).1,
                 anchor,
@@ -221,6 +244,13 @@ impl Evidence {
                 line: found.line,
                 index: glyph.index,
                 code: glyph.code,
+                level: if glyph.blank {
+                    EvidenceLevel::Prediction
+                } else {
+                    EvidenceLevel::Content
+                },
+                candidates: Vec::new(),
+                witness: None,
                 blank: glyph.blank,
                 ink: area(found.store, glyph.rect).1,
                 anchor,
@@ -229,6 +259,80 @@ impl Evidence {
             .collect();
         self.lines.entry(found.line).or_insert((found.length, 0));
         self.add(space(found.store), cells);
+    }
+
+    pub(super) fn matched(
+        &mut self,
+        store: Store,
+        line: u64,
+        matched: super::templates::PixelMatch,
+    ) {
+        let (space, ink) = area(store, matched.rect);
+        let cell = self.cells.get_mut(&space).and_then(|cells| {
+            cells
+                .iter_mut()
+                .find(|cell| cell.ink == ink && matched.codes.contains(&cell.code))
+        });
+        let old = cell.as_ref().map_or(0, |cell| retained(&cell.print));
+        let bytes = self.pixel_bytes - old + matched.pixels.len();
+        if bytes > PIXEL_LIMIT {
+            return;
+        }
+        self.pixel_bytes = bytes;
+        let print = Some(Print::Pixels(matched.pixels));
+        if let Some(cell) = cell {
+            cell.print = print;
+            if cell.witness.is_none() {
+                cell.level = EvidenceLevel::Content;
+            }
+            cell.candidates = matched.codes;
+            return;
+        }
+        self.lines.insert(line, (1, 0));
+        self.add(
+            space,
+            vec![Cell {
+                line,
+                index: 0,
+                code: matched.codes[0],
+                candidates: matched.codes,
+                witness: None,
+                level: EvidenceLevel::Content,
+                blank: false,
+                ink,
+                anchor: ink,
+                print,
+            }],
+        );
+    }
+
+    pub(super) fn witness(&mut self, plane: Plane, rect: [i32; 4], watch: u64) {
+        let (space, ink) = area(Store::Memory(plane), rect);
+        if let Some(cell) = self
+            .cells
+            .get_mut(&space)
+            .into_iter()
+            .flatten()
+            .find(|cell| cell.ink == ink)
+        {
+            cell.witness = Some(watch);
+        }
+    }
+
+    pub(super) fn end_witness(&mut self, watch: u64) {
+        for cell in self
+            .cells
+            .values_mut()
+            .flatten()
+            .filter(|cell| cell.witness == Some(watch))
+        {
+            cell.witness = None;
+            cell.level = if cell.candidates.is_empty() {
+                EvidenceLevel::Prediction
+            } else {
+                EvidenceLevel::Content
+            };
+        }
     }
 
     /// Whether `store` holds a cell of `code` exactly over `rect`.
@@ -265,12 +369,20 @@ impl Evidence {
                 let ink = carry(source, destination, cell.ink, map);
                 if inside(target, ink, written) {
                     let anchor = carry(source, destination, cell.anchor, map);
-                    carried.push(Cell {
-                        ink,
-                        anchor,
-                        print: None,
-                        ..cell.clone()
-                    });
+                    let unproven = kind == MoveKind::Draw
+                        || (matches!(source, Store::Memory(_))
+                            && cell.level != EvidenceLevel::Content
+                            && cell.witness.is_none());
+                    let mut cell = cell.clone();
+                    cell.ink = ink;
+                    cell.anchor = anchor;
+                    cell.print = None;
+                    cell.witness = None;
+                    if unproven {
+                        cell.level = EvidenceLevel::Prediction;
+                        cell.candidates.clear();
+                    }
+                    carried.push(cell);
                 }
             }
         }
@@ -295,7 +407,10 @@ impl Evidence {
         let mut bytes = Vec::new();
         for cell in self.cells.get(&Space::Memory(pitch)).into_iter().flatten() {
             if inside(Space::Memory(pitch), cell.ink, query)
-                && (cell.print.is_none() || hash(pitch, cell.ink, &mut bytes, read) != cell.print)
+                && cell.print.as_ref().is_none_or(|print| {
+                    let exact = matches!(print, Print::Pixels(_));
+                    fingerprint(pitch, cell.ink, exact, &mut bytes, read).as_ref() != Some(print)
+                })
             {
                 changed.push(device(store, cell.ink).map(|v| v as i32));
             }
@@ -319,7 +434,16 @@ impl Evidence {
             .flatten()
         {
             if cell.print.is_none() && overlaps(Space::Memory(pitch), cell.ink, written) {
-                cell.print = hash(pitch, cell.ink, &mut bytes, read);
+                let exact = cell.level == EvidenceLevel::Content;
+                cell.print = fingerprint(pitch, cell.ink, exact, &mut bytes, read);
+                let retained = retained(&cell.print);
+                if self.pixel_bytes + retained > PIXEL_LIMIT {
+                    cell.level = EvidenceLevel::Prediction;
+                    cell.candidates.clear();
+                    cell.print = None;
+                } else {
+                    self.pixel_bytes += retained;
+                }
                 if cell.print.is_none() {
                     unread.push(device(store, cell.ink).map(|v| v as i32));
                 }
@@ -351,6 +475,7 @@ impl Evidence {
             if !gone(cell) {
                 return true;
             }
+            self.pixel_bytes -= retained(&cell.print);
             if let Some((_, count)) = lines.get_mut(&cell.line) {
                 *count -= 1;
                 if *count == 0 {
@@ -362,6 +487,15 @@ impl Evidence {
         if cells.is_empty() {
             self.cells.remove(&space);
         }
+    }
+}
+
+const PIXEL_LIMIT: usize = 64 << 20;
+
+fn retained(print: &Option<Print>) -> usize {
+    match print {
+        Some(Print::Pixels(pixels)) => pixels.len(),
+        _ => 0,
     }
 }
 
@@ -393,13 +527,19 @@ pub(super) fn cells_of(line: &DrawnLine) -> Vec<([i32; 4], bool)> {
         .collect()
 }
 
-/// A hash of the bytes `area` covers in rows `pitch` bytes apart, read
-/// through `bytes`; `None` when they cannot be read.
-fn hash(pitch: u32, area: Area, bytes: &mut Vec<u8>, read: Read<'_>) -> Option<u64> {
+/// The bytes of certified content, or a print for predicting other cells.
+fn fingerprint(
+    pitch: u32,
+    area: Area,
+    exact: bool,
+    bytes: &mut Vec<u8>,
+    read: Read<'_>,
+) -> Option<Print> {
     let Area::Bits { start, width, rows } = area else {
         return None;
     };
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut pixels = Vec::new();
     for row in 0..rows {
         let bit = start + row * i64::from(pitch) * 8;
         let (first, end) = (bit.div_euclid(8), (bit + width + 7).div_euclid(8));
@@ -409,11 +549,19 @@ fn hash(pitch: u32, area: Area, bytes: &mut Vec<u8>, read: Read<'_>) -> Option<u
         if !read(at, bytes) {
             return None;
         }
-        for &byte in bytes.iter() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        if exact {
+            pixels.extend_from_slice(bytes);
+        } else {
+            for &byte in bytes.iter() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
         }
     }
-    Some(hash)
+    Some(if exact {
+        Print::Pixels(pixels.into())
+    } else {
+        Print::Hash(hash)
+    })
 }
 
 fn space(store: Store) -> Space {
@@ -429,6 +577,18 @@ fn bit(plane: Plane, x: i64, y: i64) -> i64 {
     let row = i64::from(plane.origin[1]) + y;
     let column = i64::from(plane.origin[0]) + x;
     i64::from(plane.bits) * 8 + row * i64::from(plane.stride) * 8 + column * i64::from(plane.bpp)
+}
+
+pub(super) fn byte_span(plane: Plane, rect: [i32; 4]) -> Option<(u32, u32)> {
+    let (_, Area::Bits { start, width, rows }) = area(Store::Memory(plane), rect) else {
+        return None;
+    };
+    let first = start.div_euclid(8);
+    let end = start + (rows - 1) * i64::from(plane.stride.unsigned_abs()) * 8 + width;
+    Some((
+        u32::try_from(first).ok()?,
+        u32::try_from((end + 7).div_euclid(8) - first).ok()?,
+    ))
 }
 
 /// The space `store` is in, and device rectangle `rect` of it there.

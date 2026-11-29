@@ -5,7 +5,7 @@ use adv_machine::probes::{Binding, End, Unbound};
 use adv_runtime::wine::session::WindowPlane;
 use adv_runtime::wine::text_records::evidence::{Evidence, Run};
 use adv_runtime::wine::text_records::{
-    Code, Map, Plane, ProbeSpan, Store, TextBatch, TextRecord, WatchEnd,
+    Code, FrameText, Map, Plane, ProbeSpan, Sample, Store, TextBatch, TextRecord, WatchEnd,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -32,6 +32,52 @@ impl TextLog {
             evidence: Evidence::default(),
             shown: BTreeMap::new(),
         }))
+    }
+
+    pub(crate) fn publications(log: &mut Option<Self>, frames: Vec<FrameText>) {
+        let Some(this) = log else { return };
+        for frame in frames {
+            for window in frame.windows {
+                let samples = |samples: Vec<Sample>| {
+                    samples
+                        .iter()
+                        .map(|sample| {
+                            format!(
+                                "{{\"store\": {}, \"version\": {}, \"rect\": {}}}",
+                                store(sample.store),
+                                sample.version,
+                                sample
+                                    .rect
+                                    .map_or_else(|| "null".into(), |rect| format!("{rect:?}")),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let fields = window.runs.iter().flat_map(|run| {
+                    run.glyphs.iter().zip(&run.levels).zip(&run.candidates).map(|((&(index, character), level), candidates)| {
+                        let codes = candidates.iter().map(|&candidate| code(candidate)).collect::<Vec<_>>().join(", ");
+                        format!(
+                            "{{\"line\": {}, \"index\": {index}, \"code\": {}, \"level\": \"{level:?}\", \"codes\": [{codes}]}}",
+                            run.line,
+                            code(character),
+                        )
+                    })
+                }).collect::<Vec<_>>().join(", ");
+                if let Err(error) = writeln!(
+                    this.out,
+                    "{{\"kind\": \"publication\", \"serial\": {}, \"hwnd\": {}, \"fields\": [{fields}], \"selections\": [{}], \"gaps\": [{}]}}",
+                    frame.serial,
+                    window.root.window,
+                    samples(window.selections),
+                    samples(window.gaps),
+                ) {
+                    eprintln!("text log: {error}; logging stopped");
+                    *log = None;
+                    return;
+                }
+            }
+        }
     }
 
     /// Append `batch`, after `windows` when they changed; a failed write

@@ -557,6 +557,27 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
     if let Some((sid, damage)) = view {
         let before = store.stats.presentations;
         store.present_from(env.context, sid, &memory, damage)?;
+        if store.stats.presentations != before {
+            use adv_machine::text_records::{self, Plane, Root, Store};
+            let serial = store.stats.presentations;
+            let surface = &store[sid];
+            let size = [surface.width as i32, surface.height as i32];
+            let root = Root {
+                window: base,
+                store: Store::Memory(Plane {
+                    bits: surface.pixels,
+                    stride: surface.pitch as i32,
+                    bpp: 32,
+                    origin: [0; 2],
+                    size,
+                }),
+                rect: [0, 0, size[0], size[1]],
+            };
+            if let Some(mut records) = text_records::records(env.ext) {
+                records.stage_frame(serial, &[root]);
+            }
+        }
+        let store = env.ext.get::<SurfaceStore>();
         if store.stats.presentations != before || Some(base) == current {
             super::input::presented(env.ext);
         }

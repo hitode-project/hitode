@@ -8,11 +8,11 @@
 //! share shows no one glyph, and one with no two differing pixels side by
 //! side cannot be told from a fill; neither is ever found. A search looks
 //! for a short strip of differing pixels from each template. Hashes select
-//! candidates, and immutable pixels decide equality. An exact repeat of a
-//! region with the same templates skips the search.
+//! candidates, and immutable pixels decide equality. The region hash can
+//! skip a search without supplying any new evidence.
 use super::evidence::{self, Evidence, Read};
 use super::{Code, DrawnLine, FoundGlyph, Plane, Store};
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 /// The work template searches did, as counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,11 +28,10 @@ pub struct Matching {
     pub learned_bytes: u64,
     /// Bytes passed to exact comparisons while learning templates.
     pub learn_compared_bytes: u64,
-    /// Bytes passed to exact comparisons of search candidates and regions.
+    /// Bytes passed to exact comparisons of search candidates.
     pub compared_bytes: u64,
-    /// Pixel bytes retained in templates and in the region cache.
+    /// Pixel bytes retained in templates.
     pub template_bytes: usize,
-    pub region_bytes: usize,
     /// Strips found, each of which had its rectangle checked.
     pub candidates: u64,
     /// Rectangles equal to a template.
@@ -49,7 +48,7 @@ const IMAGES: usize = 8192;
 const OCCURRENCES: usize = 16;
 /// Regions whose last search is remembered.
 const REGIONS: usize = 256;
-/// The byte limit for one search and for each retained pixel cache.
+/// The byte limit for one search and for retained template pixels.
 const LIMIT: usize = 64 << 20;
 
 /// A template's pixels: their depth, width and height, and hash.
@@ -61,9 +60,8 @@ struct Image {
 }
 
 struct Template {
-    pixels: Box<[u8]>,
-    /// `None` once two codes share the image.
-    code: Option<Code>,
+    pixels: Rc<[u8]>,
+    codes: Vec<Code>,
     /// Where the strip starts in the image, and its width in pixels.
     strip: [i32; 2],
     width: i32,
@@ -93,6 +91,12 @@ pub(super) struct Found {
     pub glyphs: Vec<FoundGlyph>,
 }
 
+pub(super) struct PixelMatch {
+    pub rect: [i32; 4],
+    pub codes: Vec<Code>,
+    pub pixels: Rc<[u8]>,
+}
+
 #[derive(Default)]
 pub(super) struct Templates {
     templates: HashMap<Image, Vec<Template>>,
@@ -102,18 +106,12 @@ pub(super) struct Templates {
     /// strips of some template can hit.
     filters: HashMap<(u32, i32), Vec<u64>>,
     lines: HashMap<u64, Shape>,
-    /// Each region's bytes and the template generation at its last search.
-    regions: HashMap<(Plane, [i32; 4]), Region>,
+    /// Each region's hash and the template generation at its last search.
+    regions: HashMap<(Plane, [i32; 4]), (u64, u64)>,
     count: usize,
     generation: u64,
     clock: u64,
     pub(super) matching: Matching,
-}
-
-struct Region {
-    hash: u64,
-    generation: u64,
-    pixels: Vec<u8>,
 }
 
 impl Templates {
@@ -122,17 +120,23 @@ impl Templates {
     }
 
     /// Keep a template of each glyph `line` composed into `plane`.
-    pub(super) fn learn(&mut self, line: &DrawnLine, plane: Plane, read: Read<'_>) {
+    pub(super) fn learn(
+        &mut self,
+        line: &DrawnLine,
+        plane: Plane,
+        read: Read<'_>,
+    ) -> Vec<[i32; 4]> {
         let Some(depth) = depth(plane) else {
-            return;
+            return Vec::new();
         };
         let Some(first) = line.glyphs.first() else {
-            return;
+            return Vec::new();
         };
         let anchor = first.origin;
         let cells = evidence::cells_of(line);
         self.clock += 1;
         let mut learned = false;
+        let mut ambiguous = Vec::new();
         for (index, (glyph, &(rect, blank))) in line.glyphs.iter().zip(&cells).enumerate() {
             let cut = line.clip.is_some_and(|clip| !within(rect, clip));
             if blank || cut || !within(rect, [0, 0, plane.size[0], plane.size[1]]) {
@@ -162,8 +166,11 @@ impl Templates {
                     *template.pixels == pixels
                 });
             if let Some(template) = exact {
-                if template.code != Some(glyph.code) {
-                    template.code = None;
+                if !template.codes.contains(&glyph.code) {
+                    template.codes.push(glyph.code);
+                }
+                if template.codes.len() > 1 && matches!(glyph.code, Code::Unicode(_)) {
+                    ambiguous.push(rect);
                 }
                 if template.occurrences.len() == OCCURRENCES {
                     template.occurrences.remove(0);
@@ -183,8 +190,8 @@ impl Templates {
             let bucket = self.templates.entry(image).or_default();
             let index = bucket.len();
             bucket.push(Template {
-                pixels: pixels.into_boxed_slice(),
-                code: Some(glyph.code),
+                pixels: pixels.into(),
+                codes: vec![glyph.code],
                 strip,
                 width,
                 key,
@@ -213,6 +220,7 @@ impl Templates {
                 self.forget();
             }
         }
+        ambiguous
     }
 
     /// The glyphs `rect` of memory `store` holds byte for byte, by line,
@@ -223,6 +231,7 @@ impl Templates {
         rect: [i32; 4],
         read: Read<'_>,
         held: &Evidence,
+        proofs: &mut Vec<PixelMatch>,
     ) -> Vec<Found> {
         let Store::Memory(plane) = store else {
             return Vec::new();
@@ -247,18 +256,15 @@ impl Templates {
         let Some(pixels) = pixels(plane, rect, read, &mut self.matching.bytes) else {
             return Vec::new();
         };
-        let hash = fast_hash(&pixels);
-        if let Some(previous) = self.regions.remove(&(plane, rect)) {
-            if previous.hash == hash && previous.generation == self.generation {
-                self.matching.compared_bytes += pixels.len() as u64;
-                if previous.pixels == pixels {
-                    self.regions.insert((plane, rect), previous);
-                    self.matching.unchanged += 1;
-                    return Vec::new();
-                }
-            }
-            self.matching.region_bytes -= previous.pixels.len();
+        let content = (fast_hash(&pixels), self.generation);
+        if self.regions.get(&(plane, rect)) == Some(&content) {
+            self.matching.unchanged += 1;
+            return Vec::new();
         }
+        if self.regions.len() == REGIONS {
+            self.regions.clear();
+        }
+        self.regions.insert((plane, rect), content);
         self.matching.searches += 1;
         self.clock += 1;
         let pitch = size[0] as usize * depth;
@@ -312,35 +318,27 @@ impl Templates {
                 }
             }
         }
-        if self.regions.len() == REGIONS || self.matching.region_bytes + pixels.len() > LIMIT {
-            self.regions.clear();
-            self.matching.region_bytes = 0;
-        }
-        self.matching.region_bytes += pixels.len();
-        self.regions.insert(
-            (plane, rect),
-            Region {
-                hash,
-                generation: self.generation,
-                pixels,
-            },
-        );
         self.matching.matches += matched.len() as u64;
         // Each match is a glyph of some line it was drawn in; the line whose
         // glyphs agree on one place for it most is the one shown.
         let mut kept = Vec::new();
         for ((image, index), corner) in matched {
             let template = &mut self.templates.get_mut(&image).expect("matched")[index];
-            let Some(code) = template.code else {
-                self.matching.ambiguous += 1;
-                continue;
-            };
             let cell = [
                 corner[0],
                 corner[1],
                 corner[0] + image.size[0],
                 corner[1] + image.size[1],
             ];
+            proofs.push(PixelMatch {
+                rect: cell,
+                codes: template.codes.clone(),
+                pixels: template.pixels.clone(),
+            });
+            let &[code] = template.codes.as_slice() else {
+                self.matching.ambiguous += 1;
+                continue;
+            };
             if held.has(store, cell, code) {
                 continue;
             }
@@ -480,7 +478,6 @@ impl Templates {
             .collect();
         self.lines.retain(|line, _| live.contains(line));
         self.regions.clear();
-        self.matching.region_bytes = 0;
         self.generation += 1;
     }
 }
@@ -631,7 +628,13 @@ mod tests {
         }
         templates.templates.insert(collision, bucket);
         let find = |templates: &mut Templates, bytes| {
-            templates.find(Store::Memory(plane), rect, &mut read(bytes), &held)
+            templates.find(
+                Store::Memory(plane),
+                rect,
+                &mut read(bytes),
+                &held,
+                &mut Vec::new(),
+            )
         };
         assert!(find(&mut templates, b).is_empty());
         assert_eq!(templates.matching.candidates, 1);
@@ -648,12 +651,13 @@ mod tests {
 
         assert!(find(&mut templates, b).is_empty());
         assert_eq!(templates.matching.unchanged, 1);
-        templates.regions.get_mut(&(plane, rect)).unwrap().hash = fast_hash(&a);
         assert!(find(&mut templates, a).is_empty());
+        let cached = templates.regions.get_mut(&(plane, rect)).unwrap();
+        cached.0 = fast_hash(&b);
+        assert!(find(&mut templates, b).is_empty());
         assert_eq!(templates.matching.searches, 3);
-        assert_eq!(templates.matching.unchanged, 1);
-        assert_eq!(templates.matching.bytes, 32);
-        assert_eq!(templates.matching.compared_bytes, 40);
-        assert_eq!(templates.matching.region_bytes, 8);
+        assert_eq!(templates.matching.unchanged, 2);
+        assert_eq!(templates.matching.bytes, 40);
+        assert_eq!(templates.matching.compared_bytes, 24);
     }
 }

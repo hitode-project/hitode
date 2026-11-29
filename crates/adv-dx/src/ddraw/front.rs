@@ -397,7 +397,11 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
             std::mem::take(&mut state.draw.text),
         )
     };
-    moves.end(env, State::screen_window(env.ext));
+    moves.end(
+        env,
+        State::screen_window(env.ext),
+        (changed && result.is_ok()).then_some(presented),
+    );
     if let Some(surface) = release_front {
         (provider.released)(env.ext, surface);
     }
@@ -1187,6 +1191,10 @@ fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
                             return Outcome::Fail(format!("DirectDraw: {error}"));
                         }
                         let serial = store.stats.presentations;
+                        let rect = store[sid].rect();
+                        if let Some(window) = State::screen_window(env.ext) {
+                            crate::text::stage_frame(env, serial, window, rect);
+                        }
                         State::submitted(env.ext, sid);
                         if let Some(outcome) = (provider.completed)(env, serial) {
                             return outcome;

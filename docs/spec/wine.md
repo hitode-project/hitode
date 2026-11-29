@@ -418,8 +418,17 @@ Some moves between device resources or windows repeat the last move into their d
 
 ### WINE-UNIX-9 Exact pixel evidence
 
-**Rule**: Template learning and matching MUST establish image equality using all bytes of the immutable template. A cached result MUST require equal region bytes and the same template generation. Hashes MAY select candidates for these comparisons.
+**Rule**: Template learning and matching MUST establish image equality using all bytes of the immutable template. A region hash MAY skip a search within the same template generation. Skipping a search MUST NOT issue pixel evidence.
 **Verification**: Test
+
+### WINE-UNIX-10 Text roots at frame delivery
+
+**Rule**: A text request MUST derive from a frame delivered to a consumer. Each request MUST refer to the source versions and footprints used by that frame. The evidence MUST distinguish raw selections, exact pixel candidates, verified sources, and predictions.
+**Verification**: Test
+
+Submitting a frame stages its roots. The compositor latch or a capture confirms delivery. Unconsumed frames produce no requests. An unknown first frame can make a request even when no host font record identifies its pixels.
+
+An exact pixel match returns every code with the same immutable template. A write witness can preserve source evidence through guest storage until a modification or unmapping. An unchecked memory interval or an unproved draw can supply predictions.
 
 ## Threads
 

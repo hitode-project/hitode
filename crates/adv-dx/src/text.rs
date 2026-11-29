@@ -154,6 +154,19 @@ pub(crate) fn presented(env: &Env<'_>, source: Store, window: u32, rect: Rect, m
     text_records::moved(env, MoveKind::Present, destination, rect, source, Some(map));
 }
 
+pub(crate) fn stage_frame(env: &Env<'_>, serial: u64, window: u32, rect: Rect) {
+    if let Some(mut records) = text_records::records(env.ext) {
+        records.stage_frame(
+            serial,
+            &[text_records::Root {
+                window,
+                store: Store::Window(window),
+                rect: corners(rect),
+            }],
+        );
+    }
+}
+
 /// Text records' handle where a handler has split its `Env`: the calling
 /// guest thread, taken only while records are on.
 #[cfg(feature = "gpu")]
@@ -315,10 +328,17 @@ impl SurfaceMoves {
     }
 
     /// End the call: note its writes, naming the screen by `window`.
-    pub(crate) fn end(&mut self, env: &Env<'_>, window: Option<u32>) {
+    pub(crate) fn end(&mut self, env: &Env<'_>, window: Option<u32>, serial: Option<u64>) {
         for write in self.0.take().into_iter().flatten() {
             match write {
-                SurfaceWrite::Move(moved) => moved.note(env, window),
+                SurfaceWrite::Move(moved) => {
+                    moved.note(env, window);
+                    if moved.kind == MoveKind::Present
+                        && let Some((window, serial)) = window.zip(serial)
+                    {
+                        stage_frame(env, serial, window, moved.rect);
+                    }
+                }
                 SurfaceWrite::Fill(store, rect, effect) => {
                     text_records::overwrote(env, store, corners(rect), effect)
                 }

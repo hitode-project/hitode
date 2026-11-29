@@ -23,8 +23,10 @@
 //! The records are shared with the DIB bodies through `Services::text_state`,
 //! which is null while records are off.
 pub mod evidence;
+mod publication;
 mod templates;
 pub use evidence::Read;
+pub use publication::{EvidenceLevel, FrameText, Root, Sample, WindowText};
 pub use templates::Matching;
 
 use crate::{Env, Ext, Sys};
@@ -363,6 +365,10 @@ pub struct TextRecords {
     generation: u32,
     /// The last write watch named.
     watches: u64,
+    publications: publication::Publications,
+    delivered: VecDeque<FrameText>,
+    source_requests: Vec<Sample>,
+    witnesses: HashSet<u64>,
 }
 
 /// A move between device resources or windows, as a repeat must match it.
@@ -455,18 +461,33 @@ impl TextRecords {
     /// Print the cells of the line just drawn on `plane` once its pixels
     /// are written; a cell whose bytes cannot be read is overwritten.
     /// Its glyphs' pixels become templates to find in memory later.
-    pub fn composed(&mut self, thread: u32, plane: Plane, read: Read<'_>) {
+    pub fn composed(&mut self, thread: u32, plane: Plane, read: Read<'_>) -> Vec<[i32; 4]> {
         let whole = [0, 0, plane.size[0], plane.size[1]];
         for unread in self.guard.print(Store::Memory(plane), whole, &mut *read) {
             self.overwrote(thread, Store::Memory(plane), unread, Effect::Unknown);
         }
-        if let Some(line) = self
+        let Some(line) = self
             .composing
             .take()
             .filter(|line| line.plane == Some(plane))
-        {
-            self.templates.learn(&line, plane, read);
-        }
+        else {
+            return Vec::new();
+        };
+        let ambiguous = self.templates.learn(&line, plane, read);
+        ambiguous
+            .into_iter()
+            .filter(|rect| {
+                self.source_requests.iter().any(|request| {
+                    request.store == Store::Memory(plane)
+                        && request.rect.is_some_and(|read| {
+                            rect[0] < read[2]
+                                && read[0] < rect[2]
+                                && rect[1] < read[3]
+                                && read[1] < rect[3]
+                        })
+                })
+            })
+            .collect()
     }
 
     /// The work template searches have done.
@@ -511,6 +532,7 @@ impl TextRecords {
         if empty(rect) {
             return;
         }
+        self.publications.moved(kind, destination, rect, sources);
         let memory = |store: Store| matches!(store, Store::Memory(_));
         // A frame presented again from a back buffer nothing wrote since is
         // the same move again; guest memory can change unseen, so a move
@@ -565,7 +587,7 @@ impl TextRecords {
             moved = true;
         }
         if !moved {
-            self.overwrote(thread, destination, rect, Effect::Unknown);
+            self.note_overwrite(thread, destination, rect, Effect::Unknown);
         }
         if let Some(repeat) = repeat {
             let versions = (version(self, repeat.source), version(self, destination));
@@ -594,8 +616,11 @@ impl TextRecords {
         if self.templates.is_empty() {
             return;
         }
-        let found = self.templates.find(source, rect, &mut *read, &self.guard);
-        if found.is_empty() {
+        let mut proofs = Vec::new();
+        let found = self
+            .templates
+            .find(source, rect, &mut *read, &self.guard, &mut proofs);
+        if found.is_empty() && proofs.is_empty() {
             return;
         }
         for found in found {
@@ -610,6 +635,10 @@ impl TextRecords {
                 glyphs: found.glyphs,
             }));
         }
+        for proof in proofs {
+            let line = self.sequence();
+            self.guard.matched(source, line, proof);
+        }
         self.holdings.mark(source);
         for unread in self.guard.print(source, rect, read) {
             self.overwrote(thread, source, unread, Effect::Unknown);
@@ -619,6 +648,11 @@ impl TextRecords {
     /// Keep a host write of other pixels over `rect` of `store` when the
     /// store holds text.
     pub fn overwrote(&mut self, thread: u32, store: Store, rect: [i32; 4], effect: Effect) {
+        self.publications.overwrote(store, rect, effect);
+        self.note_overwrite(thread, store, rect, effect);
+    }
+
+    fn note_overwrite(&mut self, thread: u32, store: Store, rect: [i32; 4], effect: Effect) {
         if empty(rect) || !self.holdings.holds(&store) {
             return;
         }
@@ -676,6 +710,43 @@ impl TextRecords {
             records: self.records.drain(..).collect(),
             dropped: std::mem::take(&mut self.dropped),
         }
+    }
+
+    /// Keep the versions this accepted frame could deliver.
+    pub fn stage_frame(&mut self, serial: u64, roots: &[Root]) {
+        self.publications.stage(serial, roots, &self.guard);
+    }
+
+    /// Evaluate the versions of a frame known to have reached a consumer.
+    pub fn delivered_frame(&mut self, serial: u64) {
+        if let Some(text) = self.publications.delivered(serial) {
+            self.source_requests.clear();
+            self.source_requests.extend(
+                text.windows
+                    .iter()
+                    .filter(|window| {
+                        window.runs.iter().any(|run| {
+                            run.levels
+                                .iter()
+                                .zip(&run.candidates)
+                                .any(|(&level, codes)| {
+                                    level == EvidenceLevel::Content && codes.len() > 1
+                                })
+                        })
+                    })
+                    .flat_map(|window| window.gaps.iter())
+                    .filter(|gap| matches!(gap.store, Store::Memory(_)))
+                    .copied(),
+            );
+            if self.delivered.len() == 128 {
+                self.delivered.pop_front();
+            }
+            self.delivered.push_back(text);
+        }
+    }
+
+    pub fn take_delivered_frames(&mut self) -> Vec<FrameText> {
+        self.delivered.drain(..).collect()
     }
 }
 
@@ -776,6 +847,30 @@ pub fn watch_writes(env: &mut Env<'_>, address: u32, len: u32) -> Option<u64> {
     env.cpu.watch_writes(watch, address, len).then_some(watch)
 }
 
+/// Observe the lifetime of ambiguous host glyphs requested by a consumer.
+pub fn witness_sources(env: &mut Env<'_>, plane: Plane, glyphs: &[[i32; 4]]) {
+    for &rect in glyphs {
+        let Some((address, len)) = evidence::byte_span(plane, rect) else {
+            continue;
+        };
+        if let Some(watch) = watch_writes(env, address, len)
+            && let Some(mut records) = records(env.ext)
+        {
+            records.witnesses.insert(watch);
+            records.guard.witness(plane, rect, watch);
+        }
+    }
+}
+
+/// Release source witnesses before discarding the records.
+pub fn cancel_source_witnesses(ext: &Ext, cpu: &mut dyn adv_cpu::backend::Guest) {
+    if let Some(mut records) = records(ext) {
+        for watch in records.witnesses.drain() {
+            cpu.unwatch_writes(watch);
+        }
+    }
+}
+
 /// Keep the write watches that ended since the last call, as ended by the
 /// thread that runs on `sys`; the owner calls this whenever it regains
 /// control from guest code and before handlers record anything.
@@ -805,6 +900,9 @@ pub(crate) fn took_writes(sys: &Sys, ext: &Ext, cpu: &mut dyn adv_cpu::backend::
             ),
             adv_cpu::memory::WriteEvent::Ended { watch } => (watch, WatchEnd::Unmapped),
         };
+        if records.witnesses.remove(&watch) {
+            records.guard.end_witness(watch);
+        }
         let sequence = records.sequence();
         records.push(TextRecord::Watch(WatchEnded {
             sequence,
@@ -1374,7 +1472,7 @@ mod tests {
         assert_eq!(records.matching().searches, 2);
     }
 
-    // spec: WINE-UNIX-8
+    // spec: WINE-UNIX-8 WINE-UNIX-10
     #[test]
     fn images_two_codes_share_or_without_differing_pixels_are_not_found() {
         let memory = std::cell::RefCell::new(vec![0u8; 0x10000]);
@@ -1439,6 +1537,85 @@ mod tests {
         );
         let matching = records.matching();
         assert_eq!((matching.matches, matching.ambiguous), (2, 2));
+        let root = Root {
+            window: 1,
+            store: texture,
+            rect: c,
+        };
+        records.stage_frame(1, &[root]);
+        assert!(records.take_delivered_frames().is_empty());
+        records.delivered_frame(1);
+        let frames = records.take_delivered_frames();
+        let field = &frames[0].windows[0].runs[0];
+        assert_eq!(field.levels, [EvidenceLevel::Content]);
+        assert_eq!(
+            field.candidates,
+            [vec![Code::Unicode(67), Code::Unicode(68)]]
+        );
+        assert_eq!(records.matching(), matching);
+
+        // The delivered ambiguous glyph asks for a witness on its next composition.
+        drawn(&mut records, other, &[('C', 0, c)]);
+        assert_eq!(records.composed(7, other, &mut guest(&memory)), [c]);
+        let (address, len) = evidence::byte_span(other, c).unwrap();
+        let mut observed = adv_cpu::memory::Memory::new(other.bits, 4096).unwrap();
+        observed
+            .protect(
+                other.bits,
+                4096,
+                adv_cpu::memory::READ | adv_cpu::memory::WRITE,
+            )
+            .unwrap();
+        let pixels = memory.borrow();
+        let relative = (address - dib.bits) as usize;
+        observed
+            .write(address, &pixels[relative..][..len as usize])
+            .unwrap();
+        let initial_epoch = observed.epoch;
+        assert!(observed.watch_writes(1, address, len as usize));
+        assert_eq!(observed.epoch - initial_epoch, 1);
+        records.guard.witness(other, c, 1);
+        let present = |records: &mut TextRecords, serial| {
+            records.moved(
+                7,
+                MoveKind::Upload,
+                texture,
+                c,
+                Store::Memory(other),
+                map,
+                Some(&mut guest(&memory)),
+            );
+            records.stage_frame(serial, &[root]);
+            records.delivered_frame(serial);
+            records
+                .take_delivered_frames()
+                .remove(0)
+                .windows
+                .remove(0)
+                .runs
+                .remove(0)
+        };
+        let proven = present(&mut records, 2);
+        assert_eq!(proven.levels, [EvidenceLevel::Source]);
+        assert!(observed.take_write_events().is_empty());
+        assert_eq!(observed.epoch - initial_epoch, 1);
+
+        // Writing back the same byte consumes source evidence.
+        observed.write(address, &pixels[relative..][..1]).unwrap();
+        let events = observed.take_write_events();
+        assert_eq!(observed.epoch - initial_epoch, 2);
+        assert!(matches!(
+            events.as_slice(),
+            [adv_cpu::memory::WriteEvent::Wrote {
+                watch: 1,
+                len: 1,
+                ..
+            }]
+        ));
+        records.guard.end_witness(1);
+        let content = present(&mut records, 3);
+        assert_eq!(content.levels, [EvidenceLevel::Content]);
+        assert_eq!(content.candidates, field.candidates);
     }
 
     // spec: WINE-UNIX-8

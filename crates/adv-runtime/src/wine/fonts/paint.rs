@@ -430,15 +430,16 @@ fn record_line(
     }));
 }
 /// Print the recorded cells on `plane` once composition wrote their pixels.
-fn printed(env: &Env<'_>, plane: Plane) {
+fn printed(env: &mut Env<'_>, plane: Plane) {
     if text_records::records(env.ext).is_none() {
         return;
     }
     let thread = text_records::thread(env);
     let mut read = |at, bytes: &mut [u8]| env.cpu.read(at, bytes).is_ok();
-    if let Some(mut records) = text_records::records(env.ext) {
-        records.composed(thread, plane, &mut read);
-    }
+    let sources = text_records::records(env.ext)
+        .map(|mut records| records.composed(thread, plane, &mut read))
+        .unwrap_or_default();
+    text_records::witness_sources(env, plane, &sources);
 }
 /// The device rectangle `glyph`'s bitmap covers when drawn at `origin`.
 fn ink(glyph: &text::Glyph, origin: [i32; 2]) -> [i32; 4] {
@@ -587,7 +588,8 @@ pub(super) fn driver_output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
     }
     let outcome = compose(env, a[0], &run);
     // A forwarding driver's line was recorded before it reached this DIB.
-    printed(env, plane(env, a[0] + layout::dibdev::dib));
+    let plane = plane(env, a[0] + layout::dibdev::dib);
+    printed(env, plane);
     outcome
 }
 pub(super) enum Drawing {

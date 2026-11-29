@@ -422,6 +422,9 @@ fn present_call(env: &mut Env<'_>, this: u32, interval: u32, flags: u32) -> Outc
             let (client, read) = (rect(window.client), rect(source));
             if let Some(map) = crate::text::rect_map(client, read) {
                 crate::text::presented(env, store, hwnd, client, map);
+                if let Some(serial) = completed_serial {
+                    crate::text::stage_frame(env, serial, hwnd, client);
+                }
             }
         }
         let chain = chain_mut(env, this)?;

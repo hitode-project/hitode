@@ -844,6 +844,9 @@ fn drive(
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     if text_log.is_some() {
         session.set_text_records(true);
+        if let Some(worker) = &worker {
+            worker.subscribe_text();
+        }
     }
     if let Some(path) = &options.text_probes {
         let probes = super::text_probes::read(path)
@@ -988,6 +991,14 @@ fn drive(
             }
             if native {
                 session.refresh_ui();
+            }
+            if text_log.is_some()
+                && let Some(worker) = &mut worker
+            {
+                for serial in worker.take_text_latches() {
+                    session.text_frame_delivered(serial);
+                }
+                super::text_log::TextLog::publications(&mut text_log, session.take_text_frames());
             }
             if let Some(controller) = control.as_mut() {
                 let commands = if metrics.gate.frozen() {
@@ -1220,6 +1231,7 @@ fn drive(
     }
     if needs_exit_capture(options, session.presented_frames()) {
         outcome.screenshot_error = session.capture().err();
+        super::text_log::TextLog::publications(&mut text_log, session.take_text_frames());
     }
     if outcome.screenshot_error.is_none() {
         outcome.screenshot_error = options
