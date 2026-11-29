@@ -28,6 +28,7 @@ pub(super) struct TextProbes {
     images: Vec<(u32, u32)>,
     named: Vec<Option<(u32, u32)>>,
     automatic: Vec<Automatic>,
+    learned: Vec<Automatic>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,8 +73,12 @@ pub(super) fn set<B: adv_cpu::backend::Backend>(
         .ext
         .try_get::<TextProbes>()
         .map_or_else(Vec::new, |installed| installed.automatic.clone());
+    let learned = machine
+        .ext
+        .try_get::<TextProbes>()
+        .map_or_else(Vec::new, |installed| installed.learned.clone());
     let count = asked.len();
-    let mut bindings = replace(machine, asked, automatic);
+    let mut bindings = replace(machine, asked, automatic, learned);
     bindings.truncate(count);
     bindings
 }
@@ -97,22 +102,43 @@ pub(super) fn automatic<B: adv_cpu::backend::Backend>(
     }
     let asked = installed.map_or_else(Vec::new, |installed| installed.probes.clone());
     let first = asked.len();
-    replace(machine, asked, requested).split_off(first)
+    let count = requested.len();
+    let learned = installed.map_or_else(Vec::new, |installed| installed.learned.clone());
+    let mut bindings = replace(machine, asked, requested, learned).split_off(first);
+    bindings.truncate(count);
+    bindings
+}
+
+pub(super) fn learned<B: adv_cpu::backend::Backend>(
+    machine: &mut Machine<B>,
+    learned: Vec<Automatic>,
+) {
+    let installed = machine.ext.try_get::<TextProbes>();
+    if installed.map_or(learned.is_empty(), |installed| installed.learned == learned) {
+        return;
+    }
+    let asked = installed.map_or_else(Vec::new, |installed| installed.probes.clone());
+    let automatic = installed.map_or_else(Vec::new, |installed| installed.automatic.clone());
+    replace(machine, asked, automatic, learned);
 }
 
 pub(super) fn clear<B: adv_cpu::backend::Backend>(machine: &mut Machine<B>) {
-    replace(machine, Vec::new(), Vec::new());
+    replace(machine, Vec::new(), Vec::new(), Vec::new());
 }
 
 fn replace<B: adv_cpu::backend::Backend>(
     machine: &mut Machine<B>,
     asked: Vec<TextProbe>,
     automatic: Vec<Automatic>,
+    learned: Vec<Automatic>,
 ) -> Vec<probes::Binding> {
     let installed = machine.ext.try_get::<TextProbes>();
     if asked.is_empty()
         && automatic.is_empty()
-        && installed.is_none_or(|text| text.probes.is_empty() && text.automatic.is_empty())
+        && learned.is_empty()
+        && installed.is_none_or(|text| {
+            text.probes.is_empty() && text.automatic.is_empty() && text.learned.is_empty()
+        })
     {
         return Vec::new();
     }
@@ -132,7 +158,7 @@ fn replace<B: adv_cpu::backend::Backend>(
         })
         .collect();
     let loaded = machine.ext.try_get::<adv_nt::identity::Images>();
-    requests.extend(automatic.iter().map(|probe| {
+    requests.extend(automatic.iter().chain(&learned).map(|probe| {
         let mut request = probe.request.clone();
         let instance = request
             .image
@@ -155,6 +181,12 @@ fn replace<B: adv_cpu::backend::Backend>(
         ));
     }
     if let Some(mut records) = text_records::records(&machine.ext) {
+        records.set_text_probes(
+            bindings[asked.len() + automatic.len()..]
+                .iter()
+                .filter(|binding| binding.at.is_ok())
+                .map(|binding| binding.id),
+        );
         let sites = automatic
             .iter()
             .zip(&bindings[asked.len()..])
@@ -171,6 +203,7 @@ fn replace<B: adv_cpu::backend::Backend>(
         images: mapped.iter().map(|image| (image.0, image.1)).collect(),
         named,
         automatic,
+        learned,
     };
     bindings
 }

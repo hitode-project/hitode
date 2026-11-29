@@ -293,6 +293,8 @@ pub struct ProbeHit {
     pub spans: [Option<ProbeSpan>; probe::SPANS],
     /// The number retained by an automatic selection observation.
     pub selection: Option<(Sample, ObservedValue)>,
+    /// The complete line read from a learned text slot at the commit.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +404,7 @@ pub struct TextRecords {
     writers: Vec<(Sample, adv_cpu::memory::WriterCode)>,
     selectors: std::collections::HashMap<u32, SelectionProbe>,
     automatic: HashSet<u32>,
+    text_probes: HashSet<u32>,
     retired: HashSet<u32>,
     scopes: Option<HashSet<Sample>>,
     cancel_learning: Vec<u64>,
@@ -744,7 +747,7 @@ impl TextRecords {
     }
 
     /// Record what an installed probe reports on `thread`.
-    fn probed(&mut self, thread: u32, report: probe::Report<'_>) {
+    fn probed(&mut self, thread: u32, report: probe::Report<'_>, text: Option<String>) {
         if let probe::Report::Stale(id) = report
             && self.startup.recipes.contains_key(&id)
         {
@@ -764,6 +767,7 @@ impl TextRecords {
                 generation,
                 pc: hit.pc,
                 regs: hit.regs,
+                text,
                 selection: self
                     .selectors
                     .get(&hit.probe)
@@ -783,6 +787,11 @@ impl TextRecords {
                 generation,
             }),
         });
+    }
+
+    pub fn set_text_probes(&mut self, ids: impl Iterator<Item = u32>) {
+        self.text_probes.clear();
+        self.text_probes.extend(ids);
     }
 
     pub fn take(&mut self) -> TextBatch {
@@ -1024,7 +1033,7 @@ impl probe::Publish for Shared {
         let Ok(mut records) = self.try_borrow_mut() else {
             return false;
         };
-        records.probed(thread, report);
+        records.probed(thread, report, None);
         true
     }
 
@@ -1042,9 +1051,26 @@ impl probe::Publish for Shared {
             startup, watches, ..
         } = &mut *records;
         startup.captured(hit, next, watches, memory);
-        records.probed(thread, probe::Report::Hit(hit));
+        let text = records
+            .text_probes
+            .contains(&hit.probe)
+            .then(|| probe_line(memory, hit))
+            .flatten();
+        records.probed(thread, probe::Report::Hit(hit), text);
         true
     }
+}
+
+fn probe_line(memory: &adv_cpu::memory::Memory, hit: &probe::Hit) -> Option<String> {
+    let pointer = u32::from_le_bytes(hit.bytes(0).try_into().ok()?);
+    let mut bytes = [0; probe::SPAN_BYTES];
+    let (len, _) = memory.peek(pointer, &mut bytes);
+    let units = bytes[..len].as_chunks::<2>().0;
+    let end = units.iter().position(|&unit| unit == [0; 2])?;
+    let units = units[..end].iter().map(|&unit| u16::from_le_bytes(unit));
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()
 }
 
 /// The calling guest thread's ID, from its TEB client ID.
@@ -1418,6 +1444,7 @@ mod tests {
             regs: [0; 8],
             spans: [None, None],
             selection: None,
+            text: None,
         }));
         for _ in 0..TextRecords::CAPACITY {
             records.installed(Vec::new());

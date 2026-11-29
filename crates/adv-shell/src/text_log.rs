@@ -429,7 +429,7 @@ fn line(record: &TextRecord) -> String {
         ),
         TextRecord::Probe(hit) => format!(
             "{{\"sequence\": {}, \"kind\": \"probe\", \"thread\": {}, \"probe\": {}, \
-             \"generation\": {}, \"pc\": {}, \"regs\": {:?}, \"spans\": [{}]{}}}",
+             \"generation\": {}, \"pc\": {}, \"regs\": {:?}, \"spans\": [{}], \"text\": {}{}}}",
             hit.sequence,
             hit.thread,
             hit.probe,
@@ -441,6 +441,9 @@ fn line(record: &TextRecord) -> String {
                 .map(|s| span(s.as_ref()))
                 .collect::<Vec<_>>()
                 .join(", "),
+            hit.text
+                .as_deref()
+                .map_or_else(|| "null".into(), super::json),
             hit.selection
                 .map_or_else(String::new, |(source, observed)| {
                     let (field, value) = match observed {
@@ -653,6 +656,7 @@ mod tests {
             pc: 4096,
             regs: [1, 2, 3, 4, 5, 6, 7, 8],
             selection: None,
+            text: None,
             spans: [
                 Some(ProbeSpan {
                     address: 32,

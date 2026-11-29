@@ -111,26 +111,28 @@ impl Directory {
     }
 
     pub fn save(path: &Path, candidate: Candidate) {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = path.parent().unwrap();
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{}-{serial}", std::process::id()));
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => file,
-            Err(_) => return,
-        };
-        if file.write_all(&candidate.encode()).is_err()
-            || std::fs::rename(&temporary, path).is_err()
-        {
-            let _ = std::fs::remove_file(temporary);
-        }
+        write_record(path, &candidate.encode());
+    }
+}
+
+pub(super) fn write_record(path: &Path, record: &[u8]) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap();
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".{}-{serial}", std::process::id()));
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+    {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    if file.write_all(record).is_err() || std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(temporary);
     }
 }
 

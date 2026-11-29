@@ -24,6 +24,8 @@ pub(super) struct Learning {
     exhausted: u64,
     scanned_bytes: Option<u32>,
     buffer_sites: BTreeSet<u32>,
+    learned: Vec<(u32, u32)>,
+    wake: Option<adv_sync::WakeEvent>,
 }
 
 enum Source {
@@ -80,10 +82,18 @@ pub struct LayoutCapture {
     pub prior_faults: u32,
 }
 
-pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
+pub(super) fn enable(
+    ext: &mut Ext,
+    cpu: &mut dyn Guest,
+    wake: &adv_sync::WakeEvent,
+    enabled: bool,
+) {
     let learning = ext.get_or_default::<Option<Learning>>();
     if enabled {
-        learning.get_or_insert_with(Learning::default);
+        learning.get_or_insert_with(|| Learning {
+            wake: Some(wake.clone()),
+            ..Learning::default()
+        });
         ext.insert(ReadObserver(observe));
         ext.insert(WriteObserver(observe_write));
         ext.insert(Some(adv_nt::file::ReadObserver(file_read)));
@@ -200,6 +210,12 @@ pub(super) fn take(ext: &mut Ext) -> Vec<LayoutCapture> {
     ext.try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
         .map_or_else(Vec::new, |learning| std::mem::take(&mut learning.ready))
+}
+
+pub(super) fn take_sites(ext: &mut Ext) -> Vec<(u32, u32)> {
+    ext.try_get_mut::<Option<Learning>>()
+        .and_then(Option::as_mut)
+        .map_or_else(Vec::new, |learning| std::mem::take(&mut learning.learned))
 }
 
 pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
@@ -520,6 +536,15 @@ fn record_capture(ext: &mut Ext, captured: Option<LayoutCapture>) {
             captured.sequence = records.sequence();
         }
         let learning = ext.get_mut::<Option<Learning>>().as_mut().unwrap();
+        if matches!(
+            captured.source,
+            LayoutSource::TextChange | LayoutSource::Queue
+        ) {
+            learning.learned.push((captured.entry, captured.text_slot));
+            if let Some(wake) = &learning.wake {
+                wake.signal();
+            }
+        }
         learning.ready.push(captured);
     }
 }

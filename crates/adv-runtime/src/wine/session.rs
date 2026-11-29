@@ -18,6 +18,7 @@ mod text_assembly;
 mod text_candidates;
 mod text_early;
 mod text_learning;
+mod text_recipes;
 pub use super::text_hooks::{LayoutCapture, LayoutSource};
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
@@ -1013,6 +1014,7 @@ impl Session {
             }
             let before = self.presented_frames();
             // Images mapped in the last slice take their text probes now.
+            text_recipes::refresh(&mut self.machine);
             text_assembly::install(&mut self.machine);
             probes::refresh(&mut self.machine);
             let started = Instant::now();
@@ -1627,8 +1629,17 @@ impl Session {
     /// Starts or stops keeping text records (WINE-UNIX-8). Stopping discards
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
-        super::text_hooks::enable(&mut self.machine.ext, &mut self.machine.cpu, enabled);
+        super::text_hooks::enable(
+            &mut self.machine.ext,
+            &mut self.machine.cpu,
+            &self.wake,
+            enabled,
+        );
         if enabled {
+            self.machine
+                .ext
+                .get_or_default::<Option<text_recipes::Recipes>>()
+                .get_or_insert_with(|| text_recipes::Recipes::new(&self.settings.prefix));
             self.machine
                 .ext
                 .get_or_default::<Option<text_candidates::Directory>>()
@@ -1636,11 +1647,23 @@ impl Session {
             self.machine
                 .ext
                 .insert(adv_nt::identity::ImageOwnerBoundary(|ext, module| {
+                    if text_recipes::configured(ext)
+                        .is_some_and(|recipes| recipes.names_image(module.candidate_key()))
+                    {
+                        return true;
+                    }
                     ext.try_get::<Option<text_candidates::Directory>>()
                         .and_then(Option::as_ref)
                         .is_some_and(|directory| directory.names_image(module.candidate_key()))
                 }));
         } else {
+            if let Some(recipes) = self
+                .machine
+                .ext
+                .try_get_mut::<Option<text_recipes::Recipes>>()
+            {
+                *recipes = None;
+            }
             *self
                 .machine
                 .ext
@@ -1681,6 +1704,7 @@ impl Session {
 
     /// Take text found at guest font lookups before the lookup completed.
     pub fn take_layout_captures(&mut self) -> Vec<LayoutCapture> {
+        text_recipes::refresh(&mut self.machine);
         super::text_hooks::take(&mut self.machine.ext)
     }
 
