@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use adv_cpu_core::instruction_trace::Trace;
 use adv_cpu_core::interpreter::{Execution, Interpreter, Step};
+use adv_cpu_core::probe::Attempt;
 use adv_cpu_core::tier_verify::VerifyStats;
 #[cfg(native)]
 use adv_cpu_core::tier_verify::{self, Check, Verifier};
@@ -69,6 +70,8 @@ pub struct Executor {
     fuel_debt: u64,
     /// `ADV_INTERP_TRACE_*` observations of an interpreter-only executor.
     pub(crate) instruction_trace: Option<Box<Trace>>,
+    /// Where this run's probe hits go (EXEC-PROBE-1).
+    probe_sink: Option<adv_cpu_core::probe::Sink>,
     /// `ADV_JIT_VERIFY` checks, and how often each entry has been checked.
     #[cfg(native)]
     verifier: Option<Box<Verifier>>,
@@ -154,6 +157,7 @@ impl Executor {
             computation_resume: None,
             fuel_debt: 0,
             instruction_trace: (!translate).then(Trace::from_env).flatten(),
+            probe_sink: None,
             #[cfg(native)]
             verifier: translate.then(Verifier::from_env).flatten(),
             #[cfg(native)]
@@ -198,6 +202,24 @@ impl Executor {
         forms[3] += retired;
         forms[4] += self.interpreter.frame_rep_elements;
         Some(forms)
+    }
+
+    /// Install `probes` in place of the installed ones (EXEC-PROBE-1).
+    /// Translated code does not run them yet, so an executor that
+    /// translates takes none.
+    pub fn set_probes(&mut self, probes: Vec<adv_cpu_core::probe::Probe>) -> Result<(), String> {
+        #[cfg(native)]
+        if self.native.is_some() && !probes.is_empty() {
+            return Err("translated code does not run probes".into());
+        }
+        let probes = adv_cpu_core::probe::Probes::new(probes)?;
+        self.state.probe = None;
+        self.interpreter.set_probes(probes);
+        Ok(())
+    }
+
+    pub fn probe_counts(&self) -> adv_cpu_core::probe::Counts {
+        self.interpreter.probes().counts
     }
 
     pub fn memory(&self) -> &Memory {
@@ -534,6 +556,7 @@ impl Executor {
                 Ordering::AcqRel,
             );
         }
+        self.probe_sink = bridge.handler.as_ref().and_then(|h| h.probe_sink());
         // Observations follow only interpreter-only runs, as in the x64 engine.
         let mut trace = self
             .interpreter_only
@@ -552,6 +575,7 @@ impl Executor {
         if trace.is_some() {
             self.instruction_trace = trace;
         }
+        self.probe_sink = None;
         // Export canonical floating state at every public CPU boundary.
         self.state.refresh_mmx();
         self.stats.trap_calls += bridge.calls;
@@ -706,6 +730,9 @@ impl Executor {
             {
                 self.state.rep = None;
             }
+            if self.state.probe.is_some() {
+                self.interpreter.probes_mut().left(&mut self.state);
+            }
             // Interpreted runs reach the owner's target too (A64-CTL-14).
             if let Some(handler) = bridge.handler.as_ref()
                 && let Some((target, original)) = handler
@@ -739,7 +766,23 @@ impl Executor {
                 .take()
                 .filter(|(pc, exit)| *pc == self.state.eip && matches!(exit, Exit::Event(_)));
             let mut interpreted = true;
-            let (execution, last_units) = if observed.is_some() {
+            // A probed instruction runs alone, so it is seen to commit.
+            let pc = self.state.eip;
+            let probed = if self.interpreter.probes().at(pc) {
+                let sink = self.probe_sink.as_ref();
+                (self.interpreter.probes_mut()).begin(&mut self.state, &self.memory, sink)
+            } else {
+                None
+            };
+            let mut repeating = false;
+            let (execution, last_units) = if probed.is_some() {
+                let units = if observed.is_some() { 1 } else { units };
+                let execution;
+                (execution, repeating) =
+                    self.interpreter
+                        .run_instruction(&mut self.state, &mut self.memory, units);
+                (execution, execution.units)
+            } else if observed.is_some() {
                 let execution = self
                     .interpreter
                     .run_chunk(&mut self.state, &mut self.memory, 1);
@@ -877,6 +920,17 @@ impl Executor {
                 }
                 other => other,
             };
+            if let Some(pending) = probed {
+                let attempt = Attempt::of(execution, pc, &self.state, repeating);
+                let sink = self.probe_sink.as_ref();
+                (self.interpreter.probes_mut()).end(
+                    pending,
+                    attempt,
+                    &mut self.state,
+                    &self.memory,
+                    sink,
+                );
+            }
             if let Some(observed) = observed {
                 trace.as_deref_mut().unwrap().complete(
                     observed,
@@ -988,6 +1042,8 @@ mod instruction_trace_tests {
 }
 #[cfg(all(test, native))]
 mod host_call_tests;
+#[cfg(test)]
+mod probe_tests;
 
 #[cfg(all(test, native))]
 mod speed_tests {

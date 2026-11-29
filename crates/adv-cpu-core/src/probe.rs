@@ -1,0 +1,400 @@
+//! Probes (EXEC-PROBE-1): records of guest state at known instructions,
+//! invisible to the guest and published when the instruction commits.
+//!
+//! A probe names an instruction by its address and expected bytes. Each
+//! committed execution of that instruction yields one [`Hit`] that holds the
+//! general registers and up to [`SPANS`] bounded spans of guest memory. They
+//! are read before the instruction runs ([`Timing::Inputs`]) or after it
+//! commits ([`Timing::Outputs`]), and published either way only once it has
+//! committed. An attempt that faults publishes nothing. A REP string
+//! instruction commits once, when its last element completes, and publishes
+//! the inputs of its first element. Capture reads only guest memory that is
+//! ready, so a probe never faults the guest or starts I/O.
+//!
+//! Hits go to the [`Sink`] the execution owner's handler supplies for each
+//! run, in commit order with what host handlers record on the same owner.
+use crate::integer::{Address, Reg};
+use crate::interpreter::{Execution, Step};
+use crate::{CpuState, Memory};
+use rustc_hash::FxHashMap;
+
+/// Spans one hit may hold.
+pub const SPANS: usize = 2;
+/// Bytes one span may hold.
+pub const SPAN_BYTES: usize = 256;
+
+/// When a probe reads guest state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Timing {
+    /// Before the instruction runs.
+    Inputs,
+    /// After it commits.
+    Outputs,
+}
+
+/// How many bytes a span covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Length {
+    Bytes(u16),
+    /// A register's value times `unit` bytes, such as a character count.
+    Register {
+        reg: Reg,
+        unit: u8,
+    },
+    /// Up to and excluding the first zero unit of `unit` bytes.
+    Terminated {
+        unit: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub address: Address,
+    pub length: Length,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    /// The installer's name for the probe, carried by its hits.
+    pub id: u32,
+    pub pc: u32,
+    /// The instruction's bytes; the probe holds only while they are at `pc`.
+    pub bytes: Box<[u8]>,
+    pub timing: Timing,
+    pub spans: [Option<Span>; SPANS],
+}
+
+/// Why a captured span ends where it does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum End {
+    /// It holds the length its recipe asked for.
+    #[default]
+    Complete,
+    /// It stops before the terminator its recipe looks for.
+    Terminated,
+    /// The recipe asked for more than [`SPAN_BYTES`], or no terminator came
+    /// within them.
+    Truncated,
+    /// The next byte is not readable guest memory.
+    Unreadable,
+    /// The next byte is in a file page not read yet.
+    NotReady,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Captured {
+    pub address: u32,
+    pub len: u16,
+    pub end: End,
+}
+
+/// One committed execution of a probed instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub probe: u32,
+    pub pc: u32,
+    /// EAX, ECX, EDX, EBX, ESP, EBP, ESI and EDI at the probe's timing.
+    pub regs: [u32; 8],
+    pub spans: [Option<Captured>; SPANS],
+    bytes: [[u8; SPAN_BYTES]; SPANS],
+}
+
+impl Hit {
+    fn new(probe: &Probe) -> Self {
+        Self {
+            probe: probe.id,
+            pc: probe.pc,
+            regs: [0; 8],
+            spans: [None; SPANS],
+            bytes: [[0; SPAN_BYTES]; SPANS],
+        }
+    }
+
+    /// The bytes of captured span `span`.
+    pub fn bytes(&self, span: usize) -> &[u8] {
+        let len = self.spans[span].map_or(0, |captured| usize::from(captured.len));
+        &self.bytes[span][..len]
+    }
+
+    fn capture(&mut self, probe: &Probe, state: &CpuState, memory: &Memory, counts: &mut Counts) {
+        self.regs = state.regs;
+        for (index, span) in probe.spans.iter().enumerate() {
+            self.spans[index] = span.map(|span| {
+                let captured = read(span, state, memory, &mut self.bytes[index]);
+                counts.bytes += u64::from(captured.len);
+                match captured.end {
+                    End::Truncated => counts.truncated += 1,
+                    End::Unreadable | End::NotReady => counts.unreadable += 1,
+                    End::Complete | End::Terminated => {}
+                }
+                captured
+            });
+        }
+    }
+}
+
+fn read(span: Span, state: &CpuState, memory: &Memory, out: &mut [u8; SPAN_BYTES]) -> Captured {
+    let address = span.address.resolve_regs(&state.regs, state.fs_base);
+    let (want, unit) = match span.length {
+        Length::Bytes(len) => (usize::from(len), 0),
+        Length::Register { reg, unit } => {
+            let len = u64::from(reg.read(&state.regs)) * u64::from(unit);
+            (usize::try_from(len).unwrap_or(usize::MAX), 0)
+        }
+        Length::Terminated { unit } => (usize::MAX, usize::from(unit.max(1))),
+    };
+    let (len, stop) = memory.peek(address, &mut out[..want.min(SPAN_BYTES)]);
+    let mut end = match stop {
+        Some(crate::memory::Unready::Unreadable) => End::Unreadable,
+        Some(crate::memory::Unready::NotRead) => End::NotReady,
+        None if want > SPAN_BYTES => End::Truncated,
+        None => End::Complete,
+    };
+    let mut len = len;
+    if unit != 0 {
+        let whole = len - len % unit;
+        if let Some(at) = out[..whole]
+            .chunks_exact(unit)
+            .position(|chunk| chunk.iter().all(|&byte| byte == 0))
+        {
+            len = at * unit;
+            end = End::Terminated;
+        } else {
+            len = whole;
+        }
+    }
+    Captured {
+        address,
+        len: len as u16,
+        end,
+    }
+}
+
+/// What the execution owner reports to its sink.
+#[derive(Clone, Copy, Debug)]
+pub enum Report<'a> {
+    Hit(&'a Hit),
+    /// The probe's bytes are no longer at its address; it records nothing
+    /// more until it is installed again.
+    Stale(u32),
+}
+
+/// Where hits go: the execution owner's handler supplies it for each run.
+#[derive(Clone, Copy, Debug)]
+pub struct Sink {
+    pub state: *const std::ffi::c_void,
+    /// The running guest thread's ID.
+    pub thread: u32,
+    /// Takes one report; false when it could not keep it.
+    pub publish: unsafe fn(*const std::ffi::c_void, u32, Report<'_>) -> bool,
+}
+
+impl Sink {
+    fn publish(&self, report: Report<'_>) -> bool {
+        // SAFETY: the handler that supplied the sink keeps its state alive
+        // for the run and owns it on this thread.
+        unsafe { (self.publish)(self.state, self.thread, report) }
+    }
+}
+
+/// Probe outcomes since the probes were installed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub published: u64,
+    /// Committed hits no sink kept.
+    pub lost: u64,
+    /// Attempts that faulted before committing.
+    pub failed: u64,
+    /// Started REP instructions the thread left before they completed.
+    pub abandoned: u64,
+    pub stale: u64,
+    pub bytes: u64,
+    pub truncated: u64,
+    pub unreadable: u64,
+}
+
+/// A probed instruction whose attempt has started and not yet committed:
+/// a REP instruction between elements. It travels with the guest thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pc: u32,
+    hit: Hit,
+}
+
+/// How an attempt at a probed instruction ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    Committed,
+    /// A REP instruction stopped between elements.
+    Partial,
+    Failed,
+}
+
+impl Attempt {
+    /// Classify an attempt at `pc` that ended with `execution`; `repeating`
+    /// tells whether the instruction is a REP string instruction.
+    pub fn of(execution: Execution, pc: u32, state: &CpuState, repeating: bool) -> Self {
+        let moved = state.eip != pc;
+        match execution.step {
+            Step::Executed | Step::SpinBackedge | Step::ReadTimestamp { .. } => {
+                if repeating && !moved {
+                    Self::Partial
+                } else {
+                    Self::Committed
+                }
+            }
+            // Single-step traps follow a committed instruction, and software
+            // interrupts commit the next EIP; faults keep the faulting EIP.
+            Step::Trap { vector: 1, .. } => Self::Committed,
+            Step::Trap { .. } if moved => Self::Committed,
+            _ if repeating && execution.units != 0 => Self::Partial,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Installed probes, by address.
+#[derive(Clone, Debug, Default)]
+pub struct Probes {
+    by_pc: FxHashMap<u32, Probe>,
+    pub counts: Counts,
+}
+
+impl Probes {
+    /// Validate `probes`: one per address, with bounded spans.
+    pub fn new(probes: Vec<Probe>) -> Result<Self, String> {
+        let mut by_pc = FxHashMap::default();
+        for probe in probes {
+            if probe.bytes.is_empty() || probe.bytes.len() > 15 {
+                return Err(format!(
+                    "probe {} has {} bytes",
+                    probe.id,
+                    probe.bytes.len()
+                ));
+            }
+            for span in probe.spans.iter().flatten() {
+                let unit = match span.length {
+                    Length::Bytes(len) if usize::from(len) <= SPAN_BYTES => 1,
+                    Length::Bytes(len) => {
+                        return Err(format!("probe {} asks for {len} bytes", probe.id));
+                    }
+                    Length::Register { unit, .. } | Length::Terminated { unit } => unit,
+                };
+                if !matches!(unit, 1 | 2 | 4) {
+                    return Err(format!("probe {} uses {unit}-byte units", probe.id));
+                }
+            }
+            let (id, pc) = (probe.id, probe.pc);
+            if by_pc.insert(pc, probe).is_some() {
+                return Err(format!("two probes at {pc:#x}, the second is {id}"));
+            }
+        }
+        Ok(Self {
+            by_pc,
+            ..Self::default()
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_pc.is_empty()
+    }
+
+    /// Whether a probe is installed at `pc`.
+    #[inline]
+    pub fn at(&self, pc: u32) -> bool {
+        !self.by_pc.is_empty() && self.by_pc.contains_key(&pc)
+    }
+
+    pub fn addresses(&self) -> impl Iterator<Item = u32> + '_ {
+        self.by_pc.keys().copied()
+    }
+
+    /// Begin an attempt at the probed instruction at `state.eip`, or
+    /// continue the thread's pending one there. `None` when the probe went
+    /// stale, which is reported once.
+    pub fn begin(
+        &mut self,
+        state: &mut CpuState,
+        memory: &Memory,
+        sink: Option<&Sink>,
+    ) -> Option<Pending> {
+        let pc = state.eip;
+        if let Some(pending) = state.probe.take() {
+            if pending.pc == pc {
+                return Some(*pending);
+            }
+            self.counts.abandoned += 1;
+        }
+        let probe = self.by_pc.get(&pc)?;
+        if !memory.matches(pc, &probe.bytes) {
+            let probe = self.by_pc.remove(&pc).unwrap();
+            self.counts.stale += 1;
+            if let Some(sink) = sink {
+                sink.publish(Report::Stale(probe.id));
+            }
+            return None;
+        }
+        let mut hit = Hit::new(probe);
+        if probe.timing == Timing::Inputs {
+            hit.capture(probe, state, memory, &mut self.counts);
+        }
+        Some(Pending { pc, hit })
+    }
+
+    /// End an attempt: publish a committed hit, keep a partial one with the
+    /// thread, or drop a failed one.
+    pub fn end(
+        &mut self,
+        mut pending: Pending,
+        attempt: Attempt,
+        state: &mut CpuState,
+        memory: &Memory,
+        sink: Option<&Sink>,
+    ) {
+        match attempt {
+            Attempt::Partial => state.probe = Some(Box::new(pending)),
+            Attempt::Failed => self.counts.failed += 1,
+            Attempt::Committed => {
+                if let Some(probe) = self.by_pc.get(&pending.pc)
+                    && probe.timing == Timing::Outputs
+                {
+                    pending.hit.capture(probe, state, memory, &mut self.counts);
+                }
+                if sink.is_some_and(|sink| sink.publish(Report::Hit(&pending.hit))) {
+                    self.counts.published += 1;
+                } else {
+                    self.counts.lost += 1;
+                }
+            }
+        }
+    }
+
+    /// Drop the thread's pending attempt if it has left that instruction.
+    #[inline]
+    pub fn left(&mut self, state: &mut CpuState) {
+        if state
+            .probe
+            .as_ref()
+            .is_some_and(|pending| pending.pc != state.eip)
+        {
+            state.probe = None;
+            self.counts.abandoned += 1;
+        }
+    }
+}
+
+/// The address of the memory operand of the instruction `bytes` at `pc`.
+pub fn operand_address(bytes: &[u8], pc: u32) -> Option<Address> {
+    use iced_x86::{Decoder, DecoderOptions, OpKind};
+    let instruction = Decoder::with_ip(32, bytes, u64::from(pc), DecoderOptions::NONE).decode();
+    if instruction.is_invalid() {
+        return None;
+    }
+    (0..instruction.op_count())
+        .any(|n| instruction.op_kind(n) == OpKind::Memory)
+        .then(|| Address::decode(&instruction, false))
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests;

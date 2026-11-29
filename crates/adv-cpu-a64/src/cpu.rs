@@ -557,6 +557,10 @@ impl ExecutionTrap for Raw<'_> {
         self.handler.body_services()
     }
 
+    fn probe_sink(&self) -> Option<adv_cpu_core::probe::Sink> {
+        self.handler.probe_sink()
+    }
+
     fn pace(&self) -> Option<adv_cpu_core::backend::Pace> {
         self.handler.pace()
     }
@@ -787,6 +791,14 @@ impl Backend for Cpu {
         if memory.range(addr, len as usize).is_ok() {
             memory.touch(addr, len as usize);
         }
+    }
+
+    fn set_probes(&mut self, probes: Vec<adv_cpu_core::probe::Probe>) -> Result<(), String> {
+        self.inner.set_probes(probes)
+    }
+
+    fn probe_counts(&self) -> adv_cpu_core::probe::Counts {
+        self.inner.probe_counts()
     }
 }
 

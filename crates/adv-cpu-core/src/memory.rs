@@ -18,6 +18,15 @@ pub use spans::WINDOW_SPAN_WORDS;
 
 pub const PAGE_SIZE: usize = 4096;
 
+/// Why [`Memory::peek`] stopped before the bytes it was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unready {
+    /// Unmapped, outside the window, or not readable by the guest.
+    Unreadable,
+    /// A file page whose bytes have not been read yet.
+    NotRead,
+}
+
 /// Each window counts epochs in a private range, so a version stamped in one
 /// window never matches another, even one at a reused host address.
 fn epoch_origin() -> u64 {
@@ -1160,6 +1169,51 @@ impl Memory {
         self.read_overlay(range, info, destination)
     }
 
+    /// Copy the guest bytes at `addr` into `out` while they are readable
+    /// and ready, without faulting, counting a guest read or reading a file
+    /// page for the first time. Returns the bytes copied and, when fewer
+    /// than asked, why the next one was not.
+    pub fn peek(&self, addr: u32, out: &mut [u8]) -> (usize, Option<Unready>) {
+        let mut done = 0;
+        while done < out.len() {
+            let Some(at) = u32::try_from(done)
+                .ok()
+                .and_then(|done| addr.checked_add(done))
+            else {
+                return (done, Some(Unready::Unreadable));
+            };
+            let len = (PAGE_SIZE - at as usize % PAGE_SIZE).min(out.len() - done);
+            let Ok(range) = self.range(at, len) else {
+                return (done, Some(Unready::Unreadable));
+            };
+            let info = self.host_range(&range);
+            if !info.committed || info.protection & READ == 0 {
+                return (done, Some(Unready::Unreadable));
+            }
+            let page = range.start / PAGE_SIZE;
+            if let Some(SharedPage::File { page: file, .. }) = self.shared_pages.get(&page)
+                && !file.initialized()
+            {
+                return (done, Some(Unready::NotRead));
+            }
+            let output = &mut out[done..done + len];
+            if info.flags & SHARED == 0 {
+                // SAFETY: committed ordinary storage and non-aliasing output.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.ptr.as_ptr().add(range.start),
+                        output.as_mut_ptr(),
+                        len,
+                    )
+                };
+            } else if self.read_overlay(range, info, output).is_err() {
+                return (done, Some(Unready::Unreadable));
+            }
+            done += len;
+        }
+        (done, None)
+    }
+
     fn read_overlay(
         &self,
         range: std::ops::Range<usize>,
@@ -2209,6 +2263,45 @@ pub fn accessible(memory: &Memory, address: u32, width: u8, permission: u8) -> b
 mod file_page_tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
+
+    // spec: EXEC-PROBE-1
+    #[test]
+    fn peek_copies_only_readable_ready_bytes() {
+        let mut memory = Memory::reserve(0x10000, 4 * PAGE_SIZE).unwrap();
+        memory.map(0x10000, 2 * PAGE_SIZE, READ | WRITE).unwrap();
+        memory.write(0x10ffe, &[1, 2, 3, 4]).unwrap();
+        memory.protect(0x11000, PAGE_SIZE, 0).unwrap();
+        let mut out = [0; 8];
+        assert_eq!(
+            memory.peek(0x10ffc, &mut out),
+            (4, Some(Unready::Unreadable))
+        );
+        assert_eq!(out[..4], [0, 0, 1, 2]);
+        memory.protect(0x11000, PAGE_SIZE, READ).unwrap();
+        assert_eq!(memory.peek(0x10ffc, &mut out), (8, None));
+        assert_eq!(
+            memory.peek(0x11ffc, &mut out),
+            (4, Some(Unready::Unreadable))
+        );
+        let loads = Rc::new(Cell::new(0));
+        let counted = loads.clone();
+        let lazy = crate::backend::FilePage::lazy(move || {
+            counted.set(counted.get() + 1);
+            Ok([7; PAGE_SIZE])
+        });
+        memory
+            .map_file_pages(0x12000, std::slice::from_ref(&lazy), READ, false)
+            .unwrap();
+        assert_eq!(memory.peek(0x12000, &mut out), (0, Some(Unready::NotRead)));
+        assert_eq!(loads.get(), 0, "a peek reads no file");
+        lazy.prepare().unwrap();
+        assert_eq!(memory.peek(0x12000, &mut out), (8, None));
+        assert_eq!(out, [7; 8]);
+        assert_eq!(
+            memory.peek(u32::MAX, &mut out),
+            (0, Some(Unready::Unreadable))
+        );
+    }
 
     // spec: EXEC-CORE-7, A64-MEM-13
     #[test]

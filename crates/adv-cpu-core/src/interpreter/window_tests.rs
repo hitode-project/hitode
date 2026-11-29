@@ -370,7 +370,7 @@ fn unchanged_generation_skips_stamps_and_changed_generation_restamps() {
     a.ret().unwrap();
     let mut m = memory(&a.assemble(CODE as u64).unwrap());
     let mut decodes = 0;
-    let mut block = DecodedBlock::fetch(&mut m, CODE, None, &mut decodes);
+    let mut block = DecodedBlock::fetch(&mut m, CODE, None, &Probes::default(), &mut decodes);
     assert_eq!(block.generation, Some(m.code_generation));
     // A stale local stamp would trigger the old per-page revalidation. The
     // unchanged owner generation proves that no page stamp needs consulting.

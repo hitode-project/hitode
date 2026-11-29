@@ -32,7 +32,7 @@ impl Interpreter {
             full_decodes: 0,
             slow: false,
         };
-        while visit.execution.units < fuel && state.eip != stop {
+        while visit.execution.units < fuel && state.eip != stop && !self.probes.at(state.eip) {
             let pc = state.eip;
             let (decoded, quick) = match window.fetch(memory, pc) {
                 Ok(bytes) => {
