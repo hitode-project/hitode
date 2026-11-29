@@ -49,6 +49,7 @@ struct Stream {
     history: Vec<TextDelivery>,
     steady_hits: u64,
     explicitly_selected: bool,
+    dialogue_confirmed: bool,
 }
 
 #[derive(Default)]
@@ -60,6 +61,7 @@ pub(super) struct Output {
     page: u64,
     pointer: Option<[i32; 2]>,
     speaker: Option<String>,
+    current_dialogue_candidate: Option<u64>,
 }
 
 struct Entry {
@@ -122,6 +124,28 @@ impl Output {
         self.pointer = pointer.or(self.pointer);
         if message == 0x201 || message == 0x100 && matches!(key, 0x0d | 0x20 | 0x22) {
             self.page = self.page.wrapping_add(1);
+            self.confirm_current_dialogue();
+        }
+    }
+
+    fn confirm_current_dialogue(&mut self) {
+        if let Some(id) = self.current_dialogue_candidate {
+            self.confirm_dialogue(id);
+        }
+    }
+
+    fn confirm_dialogue(&mut self, id: u64) {
+        let stream = self.streams.get_mut(&id).unwrap();
+        stream.dialogue_confirmed = true;
+        stream.info.role = Role::Dialogue;
+        if !stream.explicitly_selected {
+            stream.info.exporting = true;
+        }
+        for entry in &mut stream.history {
+            entry.role = Role::Dialogue;
+        }
+        for entry in self.ready.iter_mut().filter(|entry| entry.stream == id) {
+            entry.role = Role::Dialogue;
         }
     }
 
@@ -137,9 +161,10 @@ impl Output {
             history: Vec::new(),
             steady_hits: 0,
             explicitly_selected: false,
+            dialogue_confirmed: false,
         });
         stream.steady_hits += input.debug.steady_hits;
-        if input.role != Role::Unknown {
+        if input.role != Role::Unknown && !stream.dialogue_confirmed {
             stream.info.role = input.role;
             if !stream.explicitly_selected {
                 stream.info.exporting = default_export(input.role);
@@ -154,6 +179,13 @@ impl Output {
         };
         if !input.ruby.is_empty() {
             sentence.ruby = input.ruby;
+        }
+        if matches!(
+            stream.info.role,
+            Role::Dialogue | Role::Aside | Role::Unknown
+        ) && sentence.text.chars().count() >= 3
+        {
+            self.current_dialogue_candidate = Some(input.stream);
         }
         if stream.info.role == Role::Name {
             self.speaker = Some(sentence.text.clone());
@@ -386,8 +418,15 @@ impl Output {
 
 fn guest_role(text: &str, rect: Option<[i64; 4]>, dialogue: Option<[i64; 4]>) -> Role {
     let length = text.chars().count();
-    let (Some(rect), Some(bounds)) = (rect, dialogue) else {
+    let Some(rect) = rect else {
         return if length >= 3 {
+            Role::Dialogue
+        } else {
+            Role::Unknown
+        };
+    };
+    let Some(bounds) = dialogue else {
+        return if length >= 3 && rect[2] - rect[0] >= rect[3] - rect[1] {
             Role::Dialogue
         } else {
             Role::Unknown
@@ -450,6 +489,50 @@ mod tests {
         assert_eq!(
             guest_role("あい。", Some([10, 10, 40, 20]), Some([10, 25, 40, 40])),
             Role::Name
+        );
+    }
+
+    // spec: WINE-UNIX-15
+    #[test]
+    fn paging_corrects_the_history_role_without_delivering_the_line_again() {
+        let mut output = Output::default();
+        let id = key(None, 7, TextSource::Guest);
+        let first = Entry {
+            stream: id,
+            source: TextSource::Guest,
+            role: guest_role("あい。", Some([10, 0, 50, 10]), Some([10, 40, 50, 50])),
+            text: "あい。".into(),
+            visible: None,
+            ruby: Vec::new(),
+            choices: Vec::new(),
+            rect: Some([10, 0, 50, 10]),
+            debug: TextDebug::default(),
+        };
+        assert_eq!(first.role, Role::Aside);
+        output.deliver(first);
+        assert!(output.export(id, true));
+        output.deliver(Entry {
+            stream: id,
+            source: TextSource::Guest,
+            role: Role::Aside,
+            text: "あう。".into(),
+            visible: None,
+            ruby: Vec::new(),
+            choices: Vec::new(),
+            rect: Some([10, 0, 50, 10]),
+            debug: TextDebug::default(),
+        });
+        let [mut delivered]: [TextDelivery; 1] = output.take().try_into().unwrap();
+        assert_eq!(delivered.role, Role::Aside);
+        output.input(0x100, 0x22, None);
+        assert_eq!(output.streams()[0].role, Role::Dialogue);
+        assert_eq!(output.history(id).len(), 2);
+        delivered.role = Role::Dialogue;
+        assert_eq!(output.history(id)[1], delivered);
+        assert!(output.take().is_empty());
+        assert_eq!(
+            guest_role("あい。", Some([10, 0, 14, 20]), None),
+            Role::Unknown
         );
     }
 
