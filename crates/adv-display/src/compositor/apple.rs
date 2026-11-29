@@ -9,7 +9,7 @@ use crate::Rect;
 use crate::plan::{HostLayer, Layer};
 use adv_gpu::present::Export;
 use adv_gpu::queue::MainNotifier;
-use dispatch2::MainThreadBound;
+use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{MainThreadMarker, msg_send, sel};
@@ -30,11 +30,12 @@ pub struct LayerCompositor {
     /// never dropped off the main thread (which would sync to it).
     tree: ManuallyDrop<Arc<MainThreadBound<RefCell<Tree>>>>,
     shared: Arc<Mutex<Shared>>,
-    /// Each layer's image: the serial that brought it and its size.
-    showing: Vec<(u64, LayerId, (u32, u32))>,
+    /// Each layer's image: the serial that brought it, its size, and its surface.
+    showing: Vec<(u64, LayerId, (u32, u32), Surface)>,
     /// Replaced images: their serial, the serial whose commit replaced them,
-    /// and their layer.
-    retired: Vec<(u64, u64, LayerId)>,
+    /// their layer, and their surface (held until the system compositor drops
+    /// its IOSurface use count).
+    retired: Vec<(u64, u64, LayerId, Surface)>,
     /// The newest acquire token: every commit waits for it, so commits run in
     /// serial order even when a present brings no image.
     last: Token,
@@ -45,6 +46,7 @@ struct Shared {
     committed: u64,
     presented: Vec<Presented>,
     wake: Option<Wake>,
+    recheck_scheduled: bool,
     scale: f64,
 }
 
@@ -75,6 +77,7 @@ struct Commit {
     contents: Vec<(LayerId, Surface)>,
 }
 
+#[derive(Clone)]
 struct Surface(CFRetained<IOSurfaceRef>);
 // SAFETY: IOSurfaces are thread-safe; the reference only travels to the main
 // thread, which hands it to Core Animation.
@@ -174,32 +177,36 @@ impl Compositor for LayerCompositor {
                 unreachable!("Apple presentable buffers are IOSurfaces")
             };
             // SAFETY: the export is a live IOSurfaceRef borrowed from the image.
-            let surface = unsafe { CFRetained::retain(surface.cast::<IOSurfaceRef>()) };
-            contents.push((image.layer, Surface(surface)));
+            let surface = Surface(unsafe { CFRetained::retain(surface.cast::<IOSurfaceRef>()) });
+            contents.push((image.layer, surface.clone()));
             self.last = self.last.max(image.acquire);
             let size = image.image.image().desc().size;
-            let shown = (serial, image.layer, (size.width, size.height));
-            match self.showing.iter_mut().find(|(_, l, _)| *l == image.layer) {
+            let shown = (serial, image.layer, (size.width, size.height), surface);
+            match self
+                .showing
+                .iter_mut()
+                .find(|(_, l, _, _)| *l == image.layer)
+            {
                 Some(old) => {
-                    let (since, layer, _) = std::mem::replace(old, shown);
-                    self.retired.push((since, serial, layer));
+                    let (since, layer, _, surface) = std::mem::replace(old, shown);
+                    self.retired.push((since, serial, layer, surface));
                 }
                 None => self.showing.push(shown),
             }
         }
         // A video or window that left the frame retires with its layer.
-        let gone = self.showing.extract_if(.., |(_, layer, _)| {
+        let gone = self.showing.extract_if(.., |(_, layer, _, _)| {
             matches!(layer, LayerId::Video(v) if !layers.video.iter().any(|(id, _)| id == v))
                 || matches!(layer, LayerId::Window(w) if !layers.windows.iter().any(|(id, _)| id == w))
                 || matches!(layer, LayerId::Host(HostLayer::Damage) if !layers.host.contains(&HostLayer::Damage))
         });
         self.retired
-            .extend(gone.map(|(since, layer, _)| (since, serial, layer)));
+            .extend(gone.map(|(since, layer, _, surface)| (since, serial, layer, surface)));
         let size = |id: LayerId| {
             self.showing
                 .iter()
-                .find(|(_, layer, _)| *layer == id)
-                .map(|(_, _, size)| *size)
+                .find(|(_, layer, _, _)| *layer == id)
+                .map(|(_, _, size, _)| *size)
         };
         let mut placements = Vec::new();
         let mut place = |id: LayerId, layer: &Layer, z: f64| {
@@ -294,12 +301,53 @@ impl Compositor for LayerCompositor {
             presented.append(&mut shared.presented);
             shared.committed
         };
-        let done = self.retired.extract_if(.., |(_, by, _)| *by <= committed);
-        released.extend(done.map(|(serial, _, layer)| Released {
+        // A CATransaction completion block fires when the client commits the
+        // transaction, before WindowServer finishes scanning out the previous
+        // IOSurface. Hold retired surfaces until their system use count drops
+        // to zero so pooled reuse cannot overwrite a buffer still on screen.
+        let done = self.retired.extract_if(.., |(_, by, _, surface)| {
+            *by <= committed && !surface.0.is_in_use()
+        });
+        released.extend(done.map(|(serial, _, layer, _)| Released {
             serial,
             layer,
             fence: None,
         }));
+        // WindowServer provides no push notification when an IOSurface leaves
+        // scanout. While any committed retirement is still in use, schedule
+        // one coalesced wake so a blocked owner re-drains promptly; nothing
+        // runs once retired surfaces are released.
+        if self.retired.iter().any(|(_, by, _, _)| *by <= committed) {
+            self.schedule_recheck();
+        }
+    }
+}
+
+impl LayerCompositor {
+    fn schedule_recheck(&self) {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.recheck_scheduled || shared.wake.is_none() {
+            return;
+        }
+        shared.recheck_scheduled = true;
+        drop(shared);
+        let shared = Arc::downgrade(&self.shared);
+        // 4 ms is short enough to wake within a single 60-120 Hz scanout
+        // interval without spinning, and stops as soon as `is_in_use` clears.
+        let when = DispatchTime::NOW.time(4_000_000);
+        let _ = DispatchQueue::main().after(when, move || {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let wake = {
+                let mut shared = shared.lock().unwrap();
+                shared.recheck_scheduled = false;
+                shared.wake.clone()
+            };
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
     }
 }
 

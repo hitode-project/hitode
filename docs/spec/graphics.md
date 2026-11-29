@@ -735,6 +735,11 @@ A clipped primitive can execute whole or in pieces. Each invocation sees the cov
 **Rule**: Sampled `D3DFMT_L8` textures MUST store one byte per guest texel and sample that byte in all three color channels with opaque alpha.
 **Verification**: Test
 
+### GFX-SAMPLER-6 Compressed textures
+
+**Rule**: Sampled `DXT1` through `DXT5` textures MUST use 4×4 block pitch and length in guest memory and decode block updates to BGRA8 on upload.
+**Verification**: Test
+
 ## Bounded buffers
 
 ### GFX-BUFFER-1 Constant layout

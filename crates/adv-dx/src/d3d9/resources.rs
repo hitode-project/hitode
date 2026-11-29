@@ -63,6 +63,8 @@ impl Level {
         }
     }
     pub(super) fn mark(&mut self, rect: Rect) {
+        let rect =
+            format::align_dirty_rect(self.desc.Format, self.desc.Width, self.desc.Height, rect);
         self.dirty = Some(self.dirty.map_or(rect, |dirty| dirty.union(rect)));
     }
     pub(super) fn mark_all(&mut self) {
@@ -608,18 +610,19 @@ pub(super) fn create_texture(
     // Software vertex processing does not apply to textures; the runtime
     // accepts the flag in every pool.
     let usage = usage & !0x10;
+    let sampled_only = matches!(format, 26 | 28 | format::L8) || format::is_compressed(format);
     if !shared.is_null()
-        || format::bytes(format).is_none()
+        || !format::is_supported_texture(format)
         || !(0..=3).contains(&pool)
         || usage & !(1 | 0x200) != 0
         || (pool != 0 && usage != 0)
         || (usage & 1 != 0 && usage & 0x200 != 0)
-        || (matches!(format, 26 | 28 | format::L8) && usage & 1 != 0)
+        || (sampled_only && usage & 1 != 0)
     {
-        let reason = if format::bytes(format).is_none() {
-            "pixel format is unsupported (supported: 21/22/23/26/28/50)"
-        } else if matches!(format, 26 | 28 | format::L8) && usage & 1 != 0 {
-            "formats 26/28/50 support sampled textures"
+        let reason = if !format::is_supported_texture(format) {
+            "pixel format is unsupported (supported: 21/22/23/26/28/50/DXT1-DXT5)"
+        } else if sampled_only && usage & 1 != 0 {
+            "formats 26/28/50/DXT1-DXT5 support sampled textures"
         } else {
             "usage/pool or shared-handle combination is unsupported"
         };
@@ -914,13 +917,23 @@ pub(super) fn texture_lock(
             h: (rect.bottom - rect.top) as u32,
         }
     };
+    if !format::valid_rect(
+        selected.desc.Format,
+        selected.desc.Width,
+        selected.desc.Height,
+        rect,
+    ) {
+        return INVALID;
+    }
     let Some(pitch) = format::pitch(selected.desc.Format, selected.desc.Width) else {
         return INVALID;
     };
-    let bytes = format::bytes(selected.desc.Format).unwrap();
+    let Some(offset) = format::offset(selected.desc.Format, pitch, rect.x, rect.y) else {
+        return INVALID;
+    };
     let owner = r.device;
     let storage = r.storage + selected.offset;
-    let bits = storage + rect.y * pitch + rect.x * bytes;
+    let bits = storage + offset;
     if output
         .write(
             env.cpu,

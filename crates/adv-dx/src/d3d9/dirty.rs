@@ -113,17 +113,18 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
     // Read only the dirty rows, from the first dirty texel of the first row
     // to the last of the final one.
     let format = selected.desc.Format;
-    let (Some(pitch), Some(row), Some(bytes)) = (
-        format::pitch(format, selected.desc.Width),
-        format::pitch(format, rectangle.w),
-        format::bytes(format),
+    let Some(pitch) = format::pitch(format, selected.desc.Width) else {
+        return Outcome::Return(INVALID);
+    };
+    let (Some(size), Some(offset)) = (
+        format::span(format, pitch, rectangle.w, rectangle.h),
+        format::offset(format, pitch, rectangle.x, rectangle.y),
     ) else {
         return Outcome::Return(INVALID);
     };
-    let size = (rectangle.h - 1) * pitch + row;
     let Some(address) = r
         .storage
-        .checked_add(selected.offset + rectangle.y * pitch + rectangle.x * bytes)
+        .checked_add(selected.offset + offset)
         .filter(|_| r.storage != 0)
     else {
         return Outcome::Return(INVALID);

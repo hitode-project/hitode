@@ -8,6 +8,28 @@ use xxhash_rust::xxh3::Xxh3;
 // https://learn.microsoft.com/en-us/windows/win32/direct3d9/d3dformat
 
 pub(super) const L8: u32 = 50;
+pub(super) const DXT1: u32 = u32::from_le_bytes(*b"DXT1");
+pub(super) const DXT2: u32 = u32::from_le_bytes(*b"DXT2");
+pub(super) const DXT3: u32 = u32::from_le_bytes(*b"DXT3");
+pub(super) const DXT4: u32 = u32::from_le_bytes(*b"DXT4");
+pub(super) const DXT5: u32 = u32::from_le_bytes(*b"DXT5");
+
+pub(super) fn block_format(format: u32) -> Option<(adv_gpu::Format, u32)> {
+    Some(match format {
+        DXT1 => (adv_gpu::Format::Bc1Unorm, 8),
+        DXT2 | DXT3 => (adv_gpu::Format::Bc2Unorm, 16),
+        DXT4 | DXT5 => (adv_gpu::Format::Bc3Unorm, 16),
+        _ => return None,
+    })
+}
+
+pub(super) fn is_compressed(format: u32) -> bool {
+    block_format(format).is_some()
+}
+
+pub(super) fn is_supported_texture(format: u32) -> bool {
+    bytes(format).is_some() || is_compressed(format)
+}
 
 pub(super) fn bytes(format: u32) -> Option<u32> {
     match format {
@@ -19,7 +41,65 @@ pub(super) fn bytes(format: u32) -> Option<u32> {
 }
 
 pub(super) fn pitch(format: u32, width: u32) -> Option<u32> {
-    width.checked_mul(bytes(format)?)
+    if let Some((_, block_bytes)) = block_format(format) {
+        width.div_ceil(4).checked_mul(block_bytes)
+    } else {
+        width.checked_mul(bytes(format)?)
+    }
+}
+
+pub(super) fn row_count(format: u32, height: u32) -> u32 {
+    if is_compressed(format) {
+        height.div_ceil(4)
+    } else {
+        height
+    }
+}
+
+pub(super) fn valid_rect(format: u32, width: u32, height: u32, rect: Rect) -> bool {
+    if !is_compressed(format) {
+        return true;
+    }
+    rect.x.is_multiple_of(4)
+        && rect.y.is_multiple_of(4)
+        && ((rect.x + rect.w).is_multiple_of(4) || rect.x + rect.w == width)
+        && ((rect.y + rect.h).is_multiple_of(4) || rect.y + rect.h == height)
+}
+
+pub(super) fn align_dirty_rect(format: u32, width: u32, height: u32, rect: Rect) -> Rect {
+    if !is_compressed(format) {
+        return rect;
+    }
+    let x = rect.x & !3;
+    let y = rect.y & !3;
+    let right = (rect.x + rect.w).div_ceil(4).saturating_mul(4).min(width);
+    let bottom = (rect.y + rect.h).div_ceil(4).saturating_mul(4).min(height);
+    Rect {
+        x,
+        y,
+        w: right.saturating_sub(x),
+        h: bottom.saturating_sub(y),
+    }
+}
+
+pub(super) fn offset(format: u32, pitch: u32, x: u32, y: u32) -> Option<u32> {
+    if let Some((_, block_bytes)) = block_format(format) {
+        if !x.is_multiple_of(4) || !y.is_multiple_of(4) {
+            return None;
+        }
+        (y / 4)
+            .checked_mul(pitch)?
+            .checked_add((x / 4).checked_mul(block_bytes)?)
+    } else {
+        y.checked_mul(pitch)?
+            .checked_add(x.checked_mul(bytes(format)?)?)
+    }
+}
+
+pub(super) fn span(format: u32, pitch: u32, width: u32, height: u32) -> Option<u32> {
+    let row = self::pitch(format, width)?;
+    let rows = row_count(format, height);
+    rows.checked_sub(1)?.checked_mul(pitch)?.checked_add(row)
 }
 
 /// The guest pixels a `width` × `height` upload of `format` reads from
@@ -41,7 +121,7 @@ pub(super) fn plane(
 
 pub(super) fn length(format: u32, width: u32, height: u32) -> Option<u32> {
     pitch(format, width)?
-        .checked_mul(height)
+        .checked_mul(row_count(format, height))
         .filter(|&n| n > 0 && n <= 64 * 1024 * 1024)
 }
 
@@ -82,15 +162,16 @@ pub(super) fn sample_probe(
     (width, height): (u32, u32),
 ) -> Option<u128> {
     let row_bytes = self::pitch(format, width)?;
-    if row_bytes.checked_mul(height)? <= 4096 || height == 0 {
+    let rows = row_count(format, height);
+    if row_bytes.checked_mul(rows)? <= 4096 || rows == 0 {
         return None;
     }
     let slice_len = row_bytes.min(32);
     let mut hash = Xxh3::new();
     use std::hash::Hash;
-    (format, row_bytes, height).hash(&mut hash);
+    (format, row_bytes, rows).hash(&mut hash);
     for k in 0..8u32 {
-        let y = if height > 1 { k * (height - 1) / 7 } else { 0 };
+        let y = if rows > 1 { k * (rows - 1) / 7 } else { 0 };
         let x = k * row_bytes.saturating_sub(slice_len) / 7;
         let at = address + y * pitch + x;
         let slice = if let Some(slice) = cpu.shared_bytes(at, slice_len as usize) {
@@ -188,8 +269,8 @@ pub(super) fn snapshot_with_hash(
         let pitch = staged.pitch();
         return Some((super::Pixels::Staged(staged, key(hash)), pitch));
     }
-    let row = self::pitch(format, width)?;
-    let mut pixels = vec![0; ((height - 1) * pitch + row) as usize];
+    let required = span(format, pitch, width, height)?;
+    let mut pixels = vec![0; required as usize];
     cpu.read(address, &mut pixels).ok()?;
     let (pixels, pitch) = upload(format, pixels, pitch, width, height)?;
     if let Some(hash) = &mut hash {
@@ -210,12 +291,38 @@ pub(super) fn upload(
     height: u32,
 ) -> Option<(Vec<u8>, u32)> {
     let row = self::pitch(format, width)?;
-    let required = height
-        .checked_sub(1)?
-        .checked_mul(pitch)?
-        .checked_add(row)?;
-    if width == 0 || pitch < row || pixels.len() < required as usize {
+    let required = span(format, pitch, width, height)?;
+    if width == 0 || height == 0 || pitch < row || pixels.len() < required as usize {
         return None;
+    }
+    if let Some((bc, _)) = block_format(format) {
+        let rows = row_count(format, height) as usize;
+        let row_bytes = row as usize;
+        let packed;
+        let source = if pitch as usize == row_bytes {
+            &pixels[..row_bytes * rows]
+        } else {
+            let mut tight = Vec::with_capacity(row_bytes * rows);
+            for y in 0..rows {
+                let start = y * pitch as usize;
+                tight.extend_from_slice(&pixels[start..start + row_bytes]);
+            }
+            packed = tight;
+            packed.as_slice()
+        };
+        let mut output = adv_device::gpu::decode_bc(
+            bc,
+            adv_gpu::Extent {
+                width,
+                height,
+                depth_or_layers: 1,
+            },
+            source,
+        )?;
+        for pixel in output.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        return Some((output, width.checked_mul(4)?));
     }
     if matches!(format, 23 | 26 | 28 | L8) {
         let output_pitch = width.checked_mul(4)?;
@@ -410,5 +517,70 @@ mod tests {
         assert_eq!(expanded, [7, 7, 7, 255, 254, 254, 254, 255]);
         assert_eq!(readback(L8, expanded).unwrap(), [7, 254]);
         assert_eq!(length(L8, 3, 2), Some(6));
+    }
+
+    // spec: GFX-SAMPLER-6
+    #[test]
+    fn dxt_block_layouts_and_bgra8_decoding_match_d3d9_rules() {
+        assert_eq!(pitch(DXT1, 1), Some(8));
+        assert_eq!(pitch(DXT1, 4), Some(8));
+        assert_eq!(pitch(DXT1, 5), Some(16));
+        assert_eq!(length(DXT1, 1, 1), Some(8));
+        assert_eq!(length(DXT1, 8, 8), Some(32));
+        assert_eq!(pitch(DXT5, 1), Some(16));
+        assert_eq!(pitch(DXT5, 8), Some(32));
+        assert_eq!(length(DXT5, 8, 8), Some(64));
+        assert_eq!(offset(DXT1, 16, 4, 4), Some(24));
+        assert_eq!(offset(DXT5, 32, 4, 4), Some(48));
+        assert_eq!(offset(DXT1, 16, 2, 0), None);
+        assert!(valid_rect(
+            DXT5,
+            6,
+            6,
+            Rect {
+                x: 4,
+                y: 0,
+                w: 2,
+                h: 6
+            }
+        ));
+        assert!(!valid_rect(
+            DXT5,
+            8,
+            8,
+            Rect {
+                x: 2,
+                y: 0,
+                w: 4,
+                h: 4
+            }
+        ));
+
+        // DXT1 solid red block: color0 = 0xF800 (R=31, G=0, B=0), color1 = 0x0000, all indices = 0.
+        // Decoded BGRA8 must place red in byte 2 and alpha=255 in byte 3.
+        let red_dxt1 = [0x00, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let (decoded, out_pitch) = upload(DXT1, red_dxt1.to_vec(), 8, 4, 4).unwrap();
+        assert_eq!(out_pitch, 16);
+        assert_eq!(decoded.len(), 64);
+        for pixel in decoded.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[0, 0, 255, 255]);
+        }
+
+        // DXT5 solid green block with alpha = 128, stored with extra guest row pitch (32 bytes).
+        // Two 4x4 block rows -> 4x8 output, skipping the 16-byte row padding on row 0.
+        let green_dxt5: [u8; 16] = [
+            128, 128, 0, 0, 0, 0, 0, 0, // alpha0=128, alpha1=128, indices=0
+            0xe0, 0x07, 0x00, 0x00, 0, 0, 0, 0, // color0=0x07e0 (G=63), color1=0, indices=0
+        ];
+        let mut padded = Vec::new();
+        padded.extend_from_slice(&green_dxt5);
+        padded.extend_from_slice(&[0u8; 16]); // row 0 padding
+        padded.extend_from_slice(&green_dxt5);
+        let (decoded, out_pitch) = upload(DXT5, padded, 32, 4, 8).unwrap();
+        assert_eq!(out_pitch, 16);
+        assert_eq!(decoded.len(), 128);
+        for pixel in decoded.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[0, 255, 0, 128]);
+        }
     }
 }

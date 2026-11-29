@@ -187,8 +187,8 @@ fn prepare(
         };
         let pitch = format::pitch(s.desc.Format, s.desc.Width).ok_or(INVALID)?;
         let row = format::pitch(s.desc.Format, rectangle.w).ok_or(INVALID)?;
-        let length = (rectangle.h - 1) * pitch + row;
-        let at = rectangle.y * pitch + rectangle.x * format::bytes(s.desc.Format).ok_or(INVALID)?;
+        let length = format::span(s.desc.Format, pitch, rectangle.w, rectangle.h).ok_or(INVALID)?;
+        let at = format::offset(s.desc.Format, pitch, rectangle.x, rectangle.y).ok_or(INVALID)?;
         let source = src.storage.checked_add(s.offset + at).ok_or(INVALID)?;
         adv_abi::guest::check_range(env.cpu, source, length, Prot::READ).map_err(|_| INVALID)?;
         let address = if dst.storage != 0 {
@@ -233,7 +233,7 @@ fn prepare(
             commit: Commit {
                 pitch: raw_pitch,
                 row,
-                height: rectangle.h,
+                height: format::row_count(s.desc.Format, rectangle.h),
                 level,
                 address,
                 raw,
