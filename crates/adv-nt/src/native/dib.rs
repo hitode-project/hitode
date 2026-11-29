@@ -708,6 +708,11 @@ fn solid_rects(env: &mut Args<'_, impl Mem>) -> Option<u64> {
     let dib = destination(env)?;
     let rects = rects(&mut env.cpu, env.args[2], env.args[1])?;
     let (and, xor) = (env.args[3], env.args[4]);
+    let services = env.cpu.mem.services();
+    // Text records (WINE-UNIX-8) note the fill once it is committed; an AND
+    // of zero leaves one color, any other mask mixes in the old pixels.
+    let noted = (!services.text_state.is_null() && !(and == u32::MAX && xor == 0))
+        .then(|| rects.iter().collect::<Vec<_>>());
     let mut mem = Memory::new(&mut env.cpu);
     dib.load_rects(&mut mem, true, rects.iter().filter(|r| r[0] < r[2]), 0, 0)?;
     for [l, t, r, b] in rects.iter() {
@@ -716,7 +721,16 @@ fn solid_rects(env: &mut Args<'_, impl Mem>) -> Option<u64> {
             solid_row(mem.get_mut(dib.at(l, y), len)?, dib.size(), and, xor);
         }
     }
-    mem.commit()
+    let done = mem.commit()?;
+    if let Some(rects) = noted {
+        let effect = if and == 0 {
+            text_records::Effect::Cleared
+        } else {
+            text_records::Effect::Unknown
+        };
+        text_records::filled(services, dib.plane(), &rects, effect);
+    }
+    Some(done)
 }
 
 fn solid_line(env: &mut Args<'_, impl Mem>) -> Option<u64> {

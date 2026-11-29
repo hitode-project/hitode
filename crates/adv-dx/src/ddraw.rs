@@ -611,6 +611,11 @@ impl DirectDraw {
     ) -> Result<Result<Rect, u32>, CallError> {
         match surfaces.blt(destination, operation, m) {
             Ok(damage) => {
+                if let Blt::Fill(_) = operation {
+                    let cleared = adv_machine::text_records::Effect::Cleared;
+                    self.text
+                        .fill(&surfaces[destination.id], destination.rect, cleared);
+                }
                 if let Blt::Copy { source, mirror, .. } = operation
                     && self.text.on()
                 {

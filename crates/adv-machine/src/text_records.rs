@@ -10,7 +10,9 @@
 //! the character. A move (a DIB copy, a device upload, draw or copy, or a
 //! present) is kept only when its source holds text, and then marks its
 //! destination as holding text, so records follow drawn text from store to
-//! store and ignore unrelated pixels.
+//! store and ignore unrelated pixels. A host write that puts other pixels
+//! over a store that holds text is kept as an overwrite, so the text it
+//! covered is known to be gone.
 //!
 //! Probes (EXEC-PROBE-1) add records of guest state at known instructions:
 //! each installation with its bindings, each committed execution of a probed
@@ -87,6 +89,9 @@ pub struct DrawnGlyph {
     pub code: Code,
     /// Device coordinates of the glyph origin on the drawing surface.
     pub origin: [i32; 2],
+    /// The device rectangle of the glyph's bitmap, as left, top, right,
+    /// bottom; empty for a glyph without ink, such as a space.
+    pub ink: [i32; 4],
 }
 
 /// One line drawn through the GDI text entry points.
@@ -179,6 +184,27 @@ pub struct MovedPixels {
     pub map: Option<Map>,
 }
 
+/// What a host write left in place of text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// One known color, as a fill or clear writes.
+    Cleared,
+    /// Pixels no record follows, such as a copy from a store without text.
+    Unknown,
+}
+
+/// Pixels a host write put over a store that holds text, from no text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overwrite {
+    pub sequence: u64,
+    pub thread: u32,
+    pub store: Store,
+    /// The rectangle written, as left, top, right, bottom; it may exceed
+    /// the pixels the write covered.
+    pub rect: [i32; 4],
+    pub effect: Effect,
+}
+
 /// Probes installed in place of every earlier installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbesInstalled {
@@ -224,6 +250,7 @@ pub enum TextRecord {
     Line(DrawnLine),
     Glyph(ProducedGlyph),
     Move(MovedPixels),
+    Overwrite(Overwrite),
     Probes(ProbesInstalled),
     Probe(ProbeHit),
     Stale(StaleProbe),
@@ -235,6 +262,7 @@ impl TextRecord {
             TextRecord::Line(line) => line.sequence,
             TextRecord::Glyph(glyph) => glyph.sequence,
             TextRecord::Move(moved) => moved.sequence,
+            TextRecord::Overwrite(overwrite) => overwrite.sequence,
             TextRecord::Probes(installed) => installed.sequence,
             TextRecord::Probe(hit) => hit.sequence,
             TextRecord::Stale(stale) => stale.sequence,
@@ -327,6 +355,7 @@ impl TextRecords {
     }
 
     /// Keep a move when its source holds text; its destination then does.
+    /// A move from a store without text over one with text overwrites it.
     pub fn moved(
         &mut self,
         thread: u32,
@@ -336,20 +365,61 @@ impl TextRecords {
         source: Store,
         map: Option<Map>,
     ) {
-        if rect[0] >= rect[2] || rect[1] >= rect[3] || !self.holdings.holds(&source) {
+        self.drew(thread, kind, destination, rect, &[(source, map)]);
+    }
+
+    /// Keep each move from `sources` that hold text into `rect` of
+    /// `destination`. When none holds text, the write overwrites whatever
+    /// text the destination held there.
+    pub fn drew(
+        &mut self,
+        thread: u32,
+        kind: MoveKind,
+        destination: Store,
+        rect: [i32; 4],
+        sources: &[(Store, Option<Map>)],
+    ) {
+        if empty(rect) {
+            return;
+        }
+        let mut moved = false;
+        for &(source, map) in sources {
+            if !self.holdings.holds(&source) {
+                continue;
+            }
+            let sequence = self.sequence();
+            self.push(TextRecord::Move(MovedPixels {
+                sequence,
+                thread,
+                kind,
+                destination,
+                rect,
+                source,
+                map,
+            }));
+            moved = true;
+        }
+        if moved {
+            self.holdings.mark(destination);
+        } else {
+            self.overwrote(thread, destination, rect, Effect::Unknown);
+        }
+    }
+
+    /// Keep a host write of other pixels over `rect` of `store` when the
+    /// store holds text.
+    pub fn overwrote(&mut self, thread: u32, store: Store, rect: [i32; 4], effect: Effect) {
+        if empty(rect) || !self.holdings.holds(&store) {
             return;
         }
         let sequence = self.sequence();
-        self.push(TextRecord::Move(MovedPixels {
+        self.push(TextRecord::Overwrite(Overwrite {
             sequence,
             thread,
-            kind,
-            destination,
+            store,
             rect,
-            source,
-            map,
+            effect,
         }));
-        self.holdings.mark(destination);
     }
 
     /// Record probes installed in place of the earlier ones.
@@ -397,6 +467,10 @@ impl TextRecords {
             dropped: std::mem::take(&mut self.dropped),
         }
     }
+}
+
+fn empty(rect: [i32; 4]) -> bool {
+    rect[0] >= rect[2] || rect[1] >= rect[3]
 }
 
 /// The shared store while records are on.
@@ -494,6 +568,25 @@ pub fn moved(
     }
 }
 
+/// Note pixels a host handler wrote over a store, while records are on.
+pub fn overwrote(env: &Env<'_>, store: Store, rect: [i32; 4], effect: Effect) {
+    if let Some(mut records) = records(env.ext) {
+        records.overwrote(thread(env), store, rect, effect);
+    }
+}
+
+/// The records a DIB body with `services` notes into, while they are on.
+fn body_records(services: &adv_cpu::body::Services) -> Option<std::cell::RefMut<'_, TextRecords>> {
+    let pointer = services.text_state.cast::<Shared>();
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: `set` keeps this allocation in the extension while the pointer
+    // is published, and body services are captured afresh for each entry.
+    let store = unsafe { &*pointer };
+    store.try_borrow_mut().ok()
+}
+
 /// Note a copy a DIB body completed; `services` are the body's.
 pub fn copied(
     services: adv_cpu::body::Services,
@@ -503,14 +596,7 @@ pub fn copied(
     source: Plane,
     offset: [i32; 2],
 ) {
-    let pointer = services.text_state.cast::<Shared>();
-    if pointer.is_null() {
-        return;
-    }
-    // SAFETY: `set` keeps this allocation in the extension while the pointer
-    // is published, and body services are captured afresh for each entry.
-    let store = unsafe { &*pointer };
-    if let Ok(mut store) = store.try_borrow_mut() {
+    if let Some(mut store) = body_records(&services) {
         store.moved(
             services.thread,
             kind,
@@ -519,6 +605,20 @@ pub fn copied(
             Store::Memory(source),
             Some(Map::offset(offset[0], offset[1])),
         );
+    }
+}
+
+/// Note rectangles a DIB body filled; `services` are the body's.
+pub fn filled(
+    services: adv_cpu::body::Services,
+    destination: Plane,
+    rects: &[[i32; 4]],
+    effect: Effect,
+) {
+    if let Some(mut store) = body_records(&services) {
+        for &rect in rects {
+            store.overwrote(services.thread, Store::Memory(destination), rect, effect);
+        }
     }
 }
 
@@ -617,6 +717,84 @@ mod tests {
             [
                 (MoveKind::Upload, inner, texture),
                 (MoveKind::Present, texture, Store::Window(9)),
+            ]
+        );
+    }
+
+    fn line(records: &mut TextRecords, plane: Plane) {
+        let sequence = records.sequence();
+        records.push(TextRecord::Line(DrawnLine {
+            sequence,
+            thread: 7,
+            dc: 1,
+            plane: Some(plane),
+            font: 0,
+            face: String::new(),
+            height: 0,
+            clip: None,
+            glyphs: Vec::new(),
+        }));
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn writes_without_text_over_text_are_overwrites() {
+        let mut records = TextRecords::default();
+        let rect = [0, 0, 4, 4];
+        let memory = |bits| Store::Memory(plane(bits));
+        let texture = |n| {
+            Store::Resource(Resource {
+                allocation: (n, 0),
+                subresource: 0,
+            })
+        };
+        // Nothing holds text yet: no write is kept.
+        records.overwrote(7, memory(0x1000), rect, Effect::Cleared);
+        records.moved(
+            7,
+            MoveKind::Copy,
+            memory(0x1000),
+            rect,
+            memory(0x5000),
+            None,
+        );
+        line(&mut records, plane(0x1000));
+        records.moved(7, MoveKind::Upload, texture(1), rect, memory(0x1000), None);
+        records.overwrote(7, memory(0x1000), [0, 0, 0, 4], Effect::Cleared);
+        records.overwrote(7, memory(0x1000), rect, Effect::Cleared);
+        records.moved(
+            7,
+            MoveKind::Copy,
+            memory(0x1000),
+            rect,
+            memory(0x5000),
+            None,
+        );
+        // A draw keeps each source that holds text; one with none overwrites.
+        let sources = [(texture(2), None), (texture(1), None)];
+        records.drew(7, MoveKind::Draw, texture(3), rect, &sources);
+        records.drew(7, MoveKind::Draw, texture(3), rect, &[(texture(2), None)]);
+        records.drew(7, MoveKind::Draw, texture(3), rect, &[]);
+        records.drew(7, MoveKind::Draw, texture(4), rect, &[]);
+        let kept: Vec<_> = records
+            .take()
+            .records
+            .into_iter()
+            .filter_map(|record| match record {
+                TextRecord::Move(moved) => Some((moved.destination, Some(moved.source), None)),
+                TextRecord::Overwrite(o) => Some((o.store, None, Some(o.effect))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (texture(1), Some(memory(0x1000)), None),
+                (memory(0x1000), None, Some(Effect::Cleared)),
+                (memory(0x1000), None, Some(Effect::Unknown)),
+                (texture(3), Some(texture(1)), None),
+                (texture(3), None, Some(Effect::Unknown)),
+                (texture(3), None, Some(Effect::Unknown)),
             ]
         );
     }

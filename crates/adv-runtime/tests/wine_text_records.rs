@@ -5,7 +5,7 @@
 
 use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop, TextProbe};
 use adv_runtime::wine::text_records::{
-    Code, DrawnLine, Map, MoveKind, MovedPixels, Store, TextBatch, TextRecord,
+    Code, DrawnLine, Effect, Map, MoveKind, MovedPixels, Store, TextBatch, TextRecord,
 };
 use std::{
     path::PathBuf,
@@ -201,6 +201,17 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
     for line in &lines[..5] {
         assert_eq!((line.dc, line.plane), (lines[0].dc, Some(dib)));
     }
+    // Each glyph's ink lies on its line; the indexed space has none.
+    for glyph in lines.iter().flat_map(|line| &line.glyphs) {
+        let [left, top, right, bottom] = glyph.ink;
+        let blank = glyph.code == Code::Index(second);
+        assert_eq!(left == right, blank, "{glyph:?}");
+        assert!(left <= right && top <= bottom, "{glyph:?}");
+        assert!(
+            blank || (top < glyph.origin[1] && left >= glyph.origin[0] - 2),
+            "{glyph:?}"
+        );
+    }
     assert_eq!((dib.stride, dib.bpp, dib.size), (640, 32, [160, 96]));
     assert_eq!(lines[0].glyphs[0].origin[0], 2);
     assert!(lines[1].glyphs[0].origin[1] > lines[0].glyphs[0].origin[1]);
@@ -284,6 +295,23 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
     assert_ne!(blended.bits, dib.bits);
     assert_eq!((converted_copy.bits, converted_copy.bpp), (converted, 24));
     assert!(moves.iter().all(|moved| moved.thread == thread));
+
+    // A fill and a blit without text over the window's text overwrite it.
+    let overwrites: Vec<_> = batch
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TextRecord::Overwrite(o) if o.store == moves[0].destination => Some((o.rect, o.effect)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        overwrites,
+        [
+            ([10, 4, 40, 20], Effect::Cleared),
+            ([40, 4, 72, 20], Effect::Unknown)
+        ]
+    );
 }
 
 /// Run the authored probe `exe` to its exit in a session with text records

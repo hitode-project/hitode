@@ -154,10 +154,11 @@ fn line(record: &TextRecord) -> String {
                 .iter()
                 .map(|glyph| {
                     format!(
-                        "{{\"code\": {}, \"x\": {}, \"y\": {}}}",
+                        "{{\"code\": {}, \"x\": {}, \"y\": {}, \"ink\": {:?}}}",
                         code(glyph.code),
                         glyph.origin[0],
-                        glyph.origin[1]
+                        glyph.origin[1],
+                        glyph.ink
                     )
                 })
                 .collect::<Vec<_>>()
@@ -201,6 +202,15 @@ fn line(record: &TextRecord) -> String {
             store(moved.source),
             map(moved.map)
         ),
+        TextRecord::Overwrite(overwrite) => format!(
+            "{{\"sequence\": {}, \"kind\": \"overwrite\", \"thread\": {}, \"store\": {}, \
+             \"rect\": {:?}, \"effect\": \"{:?}\"}}",
+            overwrite.sequence,
+            overwrite.thread,
+            store(overwrite.store),
+            overwrite.rect,
+            overwrite.effect
+        ),
         TextRecord::Probes(installed) => format!(
             "{{\"sequence\": {}, \"kind\": \"probes\", \"generation\": {}, \"bindings\": [{}]}}",
             installed.sequence,
@@ -238,7 +248,7 @@ fn line(record: &TextRecord) -> String {
 mod tests {
     use super::*;
     use adv_runtime::wine::text_records::{
-        DrawnGlyph, DrawnLine, MoveKind, MovedPixels, ProducedGlyph, Resource,
+        DrawnGlyph, DrawnLine, Effect, MoveKind, MovedPixels, Overwrite, ProducedGlyph, Resource,
     };
 
     // spec: WINE-UNIX-8
@@ -256,6 +266,7 @@ mod tests {
         let glyph = |code, x| DrawnGlyph {
             code,
             origin: [x, 7],
+            ink: [x, 0, x + 12, 9],
         };
         TextLog::write(
             &mut log,
@@ -295,6 +306,13 @@ mod tests {
                         source: Store::Memory(surface),
                         map: Some(Map::offset(-4, 5)),
                     }),
+                    TextRecord::Overwrite(Overwrite {
+                        sequence: 7,
+                        thread: 9,
+                        store: Store::Window(0x10020),
+                        rect: [0, 0, 4, 4],
+                        effect: Effect::Cleared,
+                    }),
                 ],
                 dropped: 3,
             },
@@ -318,8 +336,8 @@ mod tests {
                 "{\"sequence\": 4, \"kind\": \"line\", \"thread\": 9, \"dc\": 16, \
                  \"plane\": {\"bits\": 32, \"stride\": -64, \"bpp\": 32, \"origin\": [1, 2], \"size\": [16, 8]}, \
                  \"font\": 0, \"face\": \"Face \\\"A\\\"\", \"height\": -16, \"clip\": null, \"text\": \"\u{3042}\", \
-                 \"glyphs\": [{\"code\": {\"unicode\": 12354}, \"x\": 2, \"y\": 7}, \
-                 {\"code\": {\"index\": 5}, \"x\": 18, \"y\": 7}]}",
+                 \"glyphs\": [{\"code\": {\"unicode\": 12354}, \"x\": 2, \"y\": 7, \"ink\": [2, 0, 14, 9]}, \
+                 {\"code\": {\"index\": 5}, \"x\": 18, \"y\": 7, \"ink\": [18, 0, 30, 9]}]}",
                 r#"{"sequence": 5, "kind": "glyph", "thread": 9, "dc": null, "font": 1, "face": "Face", "height": -16, "code": {"encoded": 61505}, "buffer": 4096, "len": 64}"#,
                 concat!(
                     r#"{"sequence": 6, "kind": "move", "thread": 9, "by": "Upload", "#,
@@ -327,6 +345,7 @@ mod tests {
                     r#""source": {"memory": {"bits": 32, "stride": -64, "bpp": 32, "origin": [1, 2], "size": [16, 8]}}, "#,
                     r#""map": {"scale": [1.0, 1.0], "offset": [-4.0, 5.0]}}"#
                 ),
+                r#"{"sequence": 7, "kind": "overwrite", "thread": 9, "store": {"window": 65568}, "rect": [0, 0, 4, 4], "effect": "Cleared"}"#,
             ]
         );
     }

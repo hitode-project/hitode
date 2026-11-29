@@ -52,16 +52,23 @@ pub(crate) fn recorded(env: &Env<'_>, effects: &damage::Input<'_>, origin: Origi
     }
     let kind = match effects.kind {
         Kind::Upload => {
-            if let Some(plane) = origin.upload {
-                for &(target, _) in effects.writes.iter().filter(|(key, _)| key.2 == 0) {
-                    uploaded(env, plane, target, effects.bounds);
+            for &(target, _) in effects.writes.iter().filter(|(key, _)| key.2 == 0) {
+                match origin.upload {
+                    Some(plane) => uploaded(env, plane, target, effects.bounds),
+                    // Host pixels, such as a color fill's.
+                    None => overwrote(env, target, effects.bounds, text_records::Effect::Unknown),
                 }
             }
             return;
         }
         Kind::Draw => MoveKind::Draw,
         Kind::Copy => MoveKind::DeviceCopy,
-        Kind::Clear => return,
+        Kind::Clear => {
+            for &(target, _) in effects.writes.iter().filter(|(key, _)| key.2 == 0) {
+                overwrote(env, target, effects.bounds, text_records::Effect::Cleared);
+            }
+            return;
+        }
     };
     drew(
         env,
@@ -97,8 +104,21 @@ pub(crate) fn uploaded(env: &Env<'_>, plane: Plane, target: ResourceKey, bounds:
     );
 }
 
+/// Note a write of `bounds` of a color resource from no guest pixels.
+#[cfg(feature = "gpu")]
+pub(crate) fn overwrote(
+    env: &Env<'_>,
+    target: ResourceKey,
+    bounds: Rect,
+    effect: text_records::Effect,
+) {
+    text_records::overwrote(env, resource(target), corners(bounds), effect);
+}
+
 /// Note a draw or device copy within `bounds` from each color resource it
-/// reads into each one it writes, through `map` of that source.
+/// reads into each one it writes, through `map` of that source. One that
+/// reads no other color resource overwrites its targets, unless it reads
+/// only the target it blends into, which keeps their text.
 #[cfg(feature = "gpu")]
 pub(crate) fn drew(
     env: &Env<'_>,
@@ -108,16 +128,21 @@ pub(crate) fn drew(
     reads: &[ResourceKey],
     map: impl Fn(ResourceKey) -> Option<Map>,
 ) {
-    if !on(env) {
+    let Some(mut records) = text_records::records(env.ext) else {
         return;
-    }
+    };
+    let thread = text_records::thread(env);
     let rect = corners(bounds);
     for &(target, _) in writes.iter().filter(|(key, _)| key.2 == 0) {
-        // A draw that blends reads its own target; that moves nothing.
-        for &source in reads.iter().filter(|key| key.2 == 0 && **key != target) {
-            let destination = resource(target);
-            text_records::moved(env, kind, destination, rect, resource(source), map(source));
+        let sources: Vec<_> = reads
+            .iter()
+            .filter(|key| key.2 == 0 && **key != target)
+            .map(|&source| (resource(source), map(source)))
+            .collect();
+        if sources.is_empty() && reads.contains(&target) {
+            continue;
         }
+        records.drew(thread, kind, resource(target), rect, &sources);
     }
 }
 
@@ -240,12 +265,20 @@ impl SurfaceMove {
     }
 }
 
-/// The moves of the DirectDraw call in progress, kept only while records are on.
+/// A write a DirectDraw call made, noted once the call returns.
+#[derive(Clone, Copy, Debug)]
+enum SurfaceWrite {
+    Move(SurfaceMove),
+    /// A fill of `rect` of a surface's pixels.
+    Fill(Store, Rect, text_records::Effect),
+}
+
+/// The writes of the DirectDraw call in progress, kept only while records are on.
 #[derive(Default)]
-pub(crate) struct SurfaceMoves(Option<Vec<SurfaceMove>>);
+pub(crate) struct SurfaceMoves(Option<Vec<SurfaceWrite>>);
 
 impl SurfaceMoves {
-    /// Begin a call, keeping its moves only when records are on.
+    /// Begin a call, keeping its writes only when records are on.
     pub(crate) fn begin(&mut self, on: bool) {
         self.0 = on.then(Vec::new);
     }
@@ -255,15 +288,27 @@ impl SurfaceMoves {
     }
 
     pub(crate) fn push(&mut self, moved: SurfaceMove) {
-        if let Some(moves) = &mut self.0 {
-            moves.push(moved);
+        if let Some(writes) = &mut self.0 {
+            writes.push(SurfaceWrite::Move(moved));
         }
     }
 
-    /// End the call: note its moves, naming the screen by `window`.
+    /// Keep a fill of `rect` of `surface`.
+    pub(crate) fn fill(&mut self, surface: &Surface, rect: Rect, effect: text_records::Effect) {
+        if let Some(writes) = &mut self.0 {
+            writes.push(SurfaceWrite::Fill(self::surface(surface), rect, effect));
+        }
+    }
+
+    /// End the call: note its writes, naming the screen by `window`.
     pub(crate) fn end(&mut self, env: &Env<'_>, window: Option<u32>) {
-        for moved in self.0.take().into_iter().flatten() {
-            moved.note(env, window);
+        for write in self.0.take().into_iter().flatten() {
+            match write {
+                SurfaceWrite::Move(moved) => moved.note(env, window),
+                SurfaceWrite::Fill(store, rect, effect) => {
+                    text_records::overwrote(env, store, corners(rect), effect)
+                }
+            }
         }
     }
 }

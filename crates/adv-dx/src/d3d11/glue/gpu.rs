@@ -1518,6 +1518,7 @@ pub(super) fn clear_color(env: &mut Env<'_>) -> Result<(), Error> {
     let (pointer, value) = (env.arg(1), read::<[f32; 4]>(env, env.arg(2))?);
     let (view, key) = image_view(env, pointer, ViewKind::RenderTarget)?;
     let extent = view_rect(&view);
+    crate::text::overwrote(env, key, extent, adv_machine::text_records::Effect::Cleared);
     for view in clear_slices(env, pointer, view)? {
         let command = Command::Transfer(ModernTransfer::ClearColor {
             value: color_clear_value(&view, value.map(f64::from)),

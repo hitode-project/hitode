@@ -1,5 +1,7 @@
 //! Position once in logical coordinates, compose our cached glyphs on DIBs.
-use super::super::text_records::{self, Code, DrawnGlyph, DrawnLine, Plane, TextRecord};
+use super::super::text_records::{
+    self, Code, DrawnGlyph, DrawnLine, Effect, Plane, Store, TextRecord,
+};
 use super::*;
 use std::sync::Arc;
 
@@ -247,6 +249,8 @@ pub(super) fn render(
             background,
         ));
     }
+    // The fills so far paint the background; the rest paint lines.
+    let opaque = run.fills.len();
     let thickness = f64::from((metrics.height / 16).max(1));
     if request.underline {
         run.fills
@@ -308,7 +312,7 @@ pub(super) fn render(
     let dib = env.cpu.read_u32(dev).unwrap() == data(env, |l| l.dib_driver).unwrap();
     if text_records::records(env.ext).is_some() {
         let plane = dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib));
-        record_line(env, hdc, &request, plane, &run, &drawn);
+        record_line(env, hdc, &request, plane, &run, opaque, &drawn);
     }
     if dib {
         return compose(env, dev, &run);
@@ -364,18 +368,39 @@ pub(super) fn render(
         },
     )
 }
-/// One drawn line for text extraction (WINE-UNIX-8), before composition.
+/// One drawn line for text extraction (WINE-UNIX-8), before composition,
+/// after the overwrite of the first `opaque` fills, which paint background.
 fn record_line(
     env: &mut Env<'_>,
     hdc: u32,
     request: &FontRequest,
     plane: Option<Plane>,
     run: &Run,
+    opaque: usize,
     codes: &[Code],
 ) {
     let thread = text_records::thread(env);
     let font = super::recorded_font(env, request);
     let mut records = text_records::records(env.ext).unwrap();
+    if let Some(plane) = plane {
+        for (quad, _) in &run.fills[..opaque] {
+            let mut rect = [
+                quad.iter().map(|p| p[0]).min().unwrap(),
+                quad.iter().map(|p| p[1]).min().unwrap(),
+                quad.iter().map(|p| p[0]).max().unwrap(),
+                quad.iter().map(|p| p[1]).max().unwrap(),
+            ];
+            if let Some(clip) = run.clip {
+                rect = [
+                    rect[0].max(clip[0]),
+                    rect[1].max(clip[1]),
+                    rect[2].min(clip[2]),
+                    rect[3].min(clip[3]),
+                ];
+            }
+            records.overwrote(thread, Store::Memory(plane), rect, Effect::Cleared);
+        }
+    }
     let sequence = records.sequence();
     records.push(TextRecord::Line(DrawnLine {
         sequence,
@@ -389,12 +414,23 @@ fn record_line(
         glyphs: codes
             .iter()
             .zip(&run.glyphs)
-            .map(|(&code, (_, origin))| DrawnGlyph {
+            .map(|(&code, (glyph, origin))| DrawnGlyph {
                 code,
                 origin: *origin,
+                ink: ink(glyph, *origin),
             })
             .collect(),
     }));
+}
+/// The device rectangle `glyph`'s bitmap covers when drawn at `origin`.
+fn ink(glyph: &text::Glyph, origin: [i32; 2]) -> [i32; 4] {
+    let m = glyph.metrics;
+    if !matches!(glyph.data, GlyphData::Bitmap(_)) || m.width == 0 || m.height == 0 {
+        return [origin[0], origin[1], origin[0], origin[1]];
+    }
+    let left = origin[0] + m.origin_x;
+    let top = origin[1] - m.origin_y;
+    [left, top, left + m.width as i32, top + m.height as i32]
 }
 /// The DIB device a line drawn through `dev` lands in: `dev` itself, or the
 /// one beneath a driver that forwards to it, such as a window surface's.
