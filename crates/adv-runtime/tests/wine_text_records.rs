@@ -763,7 +763,59 @@ fn text_moved_through_direct3d11_is_recorded_up_to_the_window_and_back_child() {
     assert_eq!(shown(&batch, read.destination), placed);
 }
 
-// spec: EXEC-PROBE-1 WINE-UNIX-8
+#[derive(Clone, Copy)]
+struct Sentence<'a> {
+    stream: u32,
+    text: &'a str,
+    frame: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TextMetrics {
+    first_operations: Option<u64>,
+    dialogue_defaults: (usize, usize),
+    missed: usize,
+    garbage: usize,
+    lag_frames: u64,
+}
+
+fn text_metrics(
+    expected: &[Sentence<'_>],
+    captures: &[(Sentence<'_>, u64)],
+    dialogue: &[u32],
+    defaults: &[u32],
+) -> TextMetrics {
+    let mut seen = vec![false; expected.len()];
+    let mut metrics = TextMetrics {
+        first_operations: None,
+        dialogue_defaults: (
+            defaults.iter().filter(|id| dialogue.contains(id)).count(),
+            defaults.len(),
+        ),
+        missed: expected.len(),
+        garbage: 0,
+        lag_frames: 0,
+    };
+    for (ordinal, (capture, operations)) in captures.iter().enumerate() {
+        let Some(index) = expected.iter().enumerate().position(|(index, sentence)| {
+            !seen[index] && sentence.stream == capture.stream && sentence.text == capture.text
+        }) else {
+            metrics.garbage += 1;
+            continue;
+        };
+        seen[index] = true;
+        metrics.missed -= 1;
+        if ordinal == 0 && index == 0 {
+            metrics.first_operations = Some(*operations);
+        }
+        metrics.lag_frames = metrics
+            .lag_frames
+            .max(capture.frame.saturating_sub(expected[index].frame));
+    }
+    metrics
+}
+
+// spec: EXEC-PROBE-1 WINE-UNIX-8 WINE-UNIX-15
 #[test]
 fn probes_named_by_image_record_each_commit_with_the_text_records() {
     in_child("probes_named_by_image_record_each_commit_with_the_text_records_child");
@@ -786,21 +838,23 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
     std::fs::create_dir_all(&game).unwrap();
     let exe = game.join("text-probes.exe");
     std::fs::copy(probes.join("text-probes.exe"), &exe).unwrap();
-    // The probed load follows the marker; its RVA comes from the sections.
     let file = std::fs::read(&exe).unwrap();
-    let marker = [0xb9, 0x5a, 0xa5, 0xa5, 0x5a, 0x8b, 0x44, 0x24, 0x04];
-    let offset = file
-        .windows(marker.len())
-        .position(|w| w == marker)
-        .unwrap() as u32
-        + 5;
     let pe = adv_pe::Pe::parse_headers(&file).unwrap();
-    let section = pe
-        .sections
-        .iter()
-        .find(|s| (s.raw_offset..s.raw_offset + s.raw_size).contains(&offset))
-        .unwrap();
-    let rva = offset - section.raw_offset + section.virtual_address;
+    let rva = |marker: &[u8], skip| {
+        let offset = file
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap() as u32
+            + skip;
+        let section = pe
+            .sections
+            .iter()
+            .find(|s| (s.raw_offset..s.raw_offset + s.raw_size).contains(&offset))
+            .unwrap();
+        offset - section.raw_offset + section.virtual_address
+    };
+    let show = rva(&[0xb9, 0x5a, 0xa5, 0xa5, 0x5a, 0x8b, 0x44, 0x24, 0x04], 5);
+    let present = rva(&[0xb9, 0x5b, 0xa5, 0xa5, 0x5a, 0xc3], 0);
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
     let config = Config {
@@ -846,12 +900,21 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
     let probe = |id, image: &str| TextProbe {
         id,
         image: image.into(),
-        rva,
+        rva: show,
         bytes: vec![0x8b, 0x44, 0x24, 0x04],
         timing: Timing::Outputs,
         spans: [Some(text), None],
     };
-    session.set_text_probes(vec![probe(1, "Text-Probes.EXE"), probe(2, "absent.dll")]);
+    session.set_text_probes(vec![
+        probe(1, "Text-Probes.EXE"),
+        probe(2, "absent.dll"),
+        TextProbe {
+            rva: present,
+            bytes: vec![0xb9, 0x5b, 0xa5, 0xa5, 0x5a],
+            spans: [None; 2],
+            ..probe(3, "text-probes.exe")
+        },
+    ]);
     let deadline = Instant::now() + Duration::from_secs(40);
     let code = loop {
         match session.run(Instant::now() + Duration::from_millis(50)) {
@@ -868,16 +931,28 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
     drop(session);
     assert_eq!(batch.dropped, 0);
     let mut installed = Vec::new();
-    let mut shown = Vec::new();
+    let mut captured = Vec::new();
+    let mut frame = 0;
     for record in &batch.records {
         match record {
             TextRecord::Probes(probes) => installed.push(probes.clone()),
             TextRecord::Probe(hit) => {
-                let span = hit.spans[0].as_ref().unwrap();
-                assert_eq!((hit.probe, span.end), (1, End::Terminated));
                 assert_eq!(hit.generation, installed.last().unwrap().generation);
                 assert_ne!(hit.thread, 0);
-                shown.push(String::from_utf8(span.bytes.clone()).unwrap());
+                if hit.probe == 3 {
+                    frame += 1;
+                } else {
+                    let span = hit.spans[0].as_ref().unwrap();
+                    assert_eq!((hit.probe, span.end), (1, End::Terminated));
+                    captured.push((
+                        Sentence {
+                            stream: hit.probe,
+                            text: std::str::from_utf8(&span.bytes).unwrap(),
+                            frame,
+                        },
+                        0,
+                    ));
+                }
             }
             other => panic!("{other:?}"),
         }
@@ -885,9 +960,31 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
     // The last installation bound the image the guest runs, not the absent one.
     let last = installed.last().unwrap();
     assert!(
-        matches!(last.bindings[0].at, Ok(pc) if pc & 0xfff == rva & 0xfff),
+        matches!(last.bindings[0].at, Ok(pc) if pc & 0xfff == show & 0xfff),
         "{installed:?}"
     );
     assert_eq!(last.bindings[1].at, Err(Unbound::NoImage));
-    assert_eq!(shown, ["Hi", "there"]);
+    let expected = [
+        Sentence {
+            stream: 1,
+            text: "Hi",
+            frame: 0,
+        },
+        Sentence {
+            stream: 1,
+            text: "there",
+            frame: 1,
+        },
+    ];
+    assert_eq!(frame, 2);
+    assert_eq!(
+        text_metrics(&expected, &captured, &[1], &[1]),
+        TextMetrics {
+            first_operations: Some(0),
+            dialogue_defaults: (1, 1),
+            missed: 0,
+            garbage: 0,
+            lag_frames: 0,
+        }
+    );
 }

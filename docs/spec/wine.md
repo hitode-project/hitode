@@ -471,6 +471,13 @@ Delivery can join a number only when a live witness covers that exact source foo
 A failed join withdraws the candidate. A successful join can skip the learning window for that footprint. The cache keeps no captured text or address from an active session.
 A delivered source that the host already explains releases the corresponding startup observation.
 
+### WINE-UNIX-15 Text extraction measurements
+
+**Rule**: Text extraction fixtures MUST count operations before the first sentence and identify that sentence. They MUST count selected dialogue streams, missed sentences, unexpected deliveries, and frame lag.
+**Verification**: Test
+
+Selected dialogue streams are counted against all default selections. A duplicate delivery counts as unexpected. Frame lag is the maximum delay from first display to capture. Capture before first display adds no lag.
+
 ## Threads
 
 ### WINE-THR-1 One scheduling authority
