@@ -361,12 +361,13 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
 /// Run the authored probe `exe` to its exit in a session with text records
 /// on, with a GPU when `gpu`, and return the records it left.
 fn recorded(exe: &str, gpu: bool) -> TextBatch {
-    recorded_with(exe, gpu, |_| {})
+    recorded_with(exe, gpu, false, |_| {})
 }
 
 fn recorded_with(
     exe: &str,
     gpu: bool,
+    capture: bool,
     inspect: impl FnOnce(&mut adv_runtime::wine::session::Session),
 ) -> TextBatch {
     use adv_runtime::wine::session::Session;
@@ -422,7 +423,11 @@ fn recorded_with(
         Ok(())
     })
     .unwrap();
-    session.set_text_records(true);
+    if capture {
+        session.set_text_capture(true);
+    } else {
+        session.set_text_records(true);
+    }
     let stop = session.run(Instant::now() + Duration::from_secs(60));
     inspect(&mut session);
     let batch = session.take_text_records();
@@ -478,7 +483,7 @@ fn the_guest_cmap_hook_captures_the_first_line_before_drawing_child() {
     use adv_runtime::wine::session::LayoutSource;
 
     let mut captured = Vec::new();
-    let batch = recorded_with("text-probes.exe", false, |session| {
+    let batch = recorded_with("text-probes.exe", false, false, |session| {
         captured = session.take_layout_captures();
         assert_eq!(session.exhausted_text_observations(), 0);
         let writes = session.machine.cpu.executor().memory().learning_writes();
@@ -518,6 +523,42 @@ fn the_guest_cmap_hook_captures_the_first_line_before_drawing_child() {
             .unwrap();
         assert!(captured < line.sequence);
     }
+}
+
+// spec: WINE-UNIX-15
+#[test]
+fn learned_guest_sentences_reach_the_local_stream_in_order() {
+    in_child("learned_guest_sentences_reach_the_local_stream_in_order_child");
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn learned_guest_sentences_reach_the_local_stream_in_order_child() {
+    use adv_runtime::wine::session::{Role, TextSource};
+
+    recorded_with("text-probes.exe", false, true, |session| {
+        let output = session.take_text_output();
+        let [first, second, third] = output.as_slice() else {
+            panic!("{output:?}");
+        };
+        assert_eq!(
+            [
+                first.text.as_str(),
+                second.text.as_str(),
+                third.text.as_str()
+            ],
+            ["あい。", "あう。", "あえ。"],
+        );
+        for line in &output {
+            assert_eq!((line.stream, line.role), (first.stream, Role::Dialogue));
+        }
+        assert_eq!(session.text_history(first.stream), output);
+        assert_eq!((first.debug.steady_hits, second.debug.steady_hits), (0, 0));
+        assert_eq!(third.debug.steady_hits, 1);
+        assert!(session.text_streams().iter().any(|stream| {
+            (stream.id, stream.source, stream.exporting) == (first.stream, TextSource::Guest, true)
+        }));
+    });
 }
 
 fn moves(batch: &TextBatch) -> Vec<&MovedPixels> {
