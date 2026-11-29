@@ -26,6 +26,7 @@ struct Font {
 /// Text and its call frame at the lookup that exposed the layout.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LayoutCapture {
+    pub sequence: u64,
     pub thread: CtxId,
     pub caller: u32,
     pub entry: u32,
@@ -84,10 +85,13 @@ impl Learning {
         }
     }
 
-    fn read(&mut self, cpu: &mut dyn Guest, thread: CtxId, read: ReadObservation) {
-        let Some(index) = self.fonts.iter().position(|font| font.id == read.watch) else {
-            return;
-        };
+    fn read(
+        &mut self,
+        cpu: &mut dyn Guest,
+        thread: CtxId,
+        read: ReadObservation,
+    ) -> Option<LayoutCapture> {
+        let index = self.fonts.iter().position(|font| font.id == read.watch)?;
         let font = &mut self.fonts[index];
         font.stops += 1;
         let captured = layout(cpu, thread, font, read);
@@ -95,16 +99,21 @@ impl Learning {
             cpu.unwatch_reads(font.id);
             self.fonts.swap_remove(index);
         }
-        self.ready.extend(captured);
+        captured
     }
 }
 
 fn observe(cpu: &mut dyn Guest, ext: &mut Ext, thread: CtxId, read: ReadObservation) {
-    if let Some(learning) = ext
+    let captured = ext
         .try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
-    {
-        learning.read(cpu, thread, read);
+        .and_then(|learning| learning.read(cpu, thread, read));
+    if let Some(mut captured) = captured {
+        if let Some(mut records) = super::text_records::records(ext) {
+            captured.sequence = records.sequence();
+        }
+        let learning = ext.get_mut::<Option<Learning>>().as_mut().unwrap();
+        learning.ready.push(captured);
     }
 }
 
@@ -242,6 +251,7 @@ fn layout(
         for (arg, &ptr) in words[slot + 1..len].iter().take(8).enumerate() {
             if let Some(text) = read_line(cpu, ptr, &codes, &regs) {
                 return Some(LayoutCapture {
+                    sequence: 0,
                     thread,
                     caller,
                     entry,
@@ -382,27 +392,31 @@ mod tests {
             address,
             len: 2,
         };
-        learning.read(
-            cpu,
-            7,
-            ReadObservation {
-                address: address - 2,
-                ..read
-            },
+        assert!(
+            learning
+                .read(
+                    cpu,
+                    7,
+                    ReadObservation {
+                        address: address - 2,
+                        ..read
+                    }
+                )
+                .is_none()
         );
-        assert!(learning.ready.is_empty());
         assert_eq!(learning.fonts[0].stops, 1);
-        learning.read(cpu, 7, read);
+        let captured = learning.read(cpu, 7, read);
         assert!(learning.fonts.is_empty());
         assert_eq!(
-            learning.ready,
-            [LayoutCapture {
+            captured,
+            Some(LayoutCapture {
+                sequence: 0,
                 thread: 7,
                 caller,
                 entry,
                 text_slot: 4,
                 text: text.into()
-            }]
+            })
         );
     }
 }

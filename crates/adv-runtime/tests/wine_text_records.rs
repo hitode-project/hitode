@@ -450,6 +450,13 @@ fn recorded_with(
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
     std::fs::copy(probes.join(exe), game.join(exe)).unwrap();
+    if exe == "text-probes.exe" {
+        std::fs::write(
+            game.join("text-hook-font.otf"),
+            include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf"),
+        )
+        .unwrap();
+    }
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
     let config = Config {
@@ -527,6 +534,31 @@ fn lines(batch: &TextBatch) -> Vec<&DrawnLine> {
             _ => None,
         })
         .collect()
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn the_guest_cmap_hook_captures_the_first_line_before_drawing() {
+    in_child("the_guest_cmap_hook_captures_the_first_line_before_drawing_child");
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn the_guest_cmap_hook_captures_the_first_line_before_drawing_child() {
+    let mut captured = Vec::new();
+    let batch = recorded_with("text-probes.exe", false, |session| {
+        captured = session.take_layout_captures();
+    });
+    let [capture] = captured.as_slice() else {
+        panic!("{captured:?}")
+    };
+    assert_eq!(capture.text, "あい。");
+    assert_eq!(capture.text_slot, 4);
+    let line = lines(&batch)
+        .into_iter()
+        .find(|line| text(line) == "あい。")
+        .unwrap();
+    assert!(capture.sequence < line.sequence);
 }
 
 fn moves(batch: &TextBatch) -> Vec<&MovedPixels> {
