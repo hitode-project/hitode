@@ -18,13 +18,28 @@ pub(super) struct Learning {
     watched: Vec<Watched>,
     next_watch: u64,
     ready: Vec<LayoutCapture>,
-    fields: BTreeMap<u64, u32>,
+    writes: BTreeMap<u64, WriteTarget>,
     exhausted: u64,
 }
 
 enum Source {
     Cmap(Vec<u8>),
     Glyph { code: u32, copied: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteTarget {
+    Field(u32),
+    Queue { address: u32, len: u32, code: u32 },
+}
+
+impl WriteTarget {
+    fn span(self) -> (u32, u32) {
+        match self {
+            Self::Field(address) => (address, 4),
+            Self::Queue { address, len, .. } => (address, len),
+        }
+    }
 }
 
 struct Watched {
@@ -42,6 +57,7 @@ pub enum LayoutSource {
     Glyph,
     GlyphCopy,
     TextChange,
+    Queue,
 }
 
 /// Text and its call frame at the lookup that exposed the layout.
@@ -69,7 +85,7 @@ pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
         for watch in learning.watched {
             cpu.unwatch_reads(watch.id);
         }
-        for watch in learning.fields.into_keys() {
+        for watch in learning.writes.into_keys() {
             cpu.unwatch_writes(watch);
         }
         *ext.get_mut::<Option<adv_nt::file::ReadObserver>>() = None;
@@ -207,12 +223,23 @@ impl Learning {
                 copied: false,
             } = watch.source
         {
-            copied_to(cpu, watch, read).map(|to| (to, watch.len, code))
+            copied_to(cpu, watch, read).map(|(to, len)| (to, len, code))
         } else {
             None
         };
-        if captured.is_some() || copy.is_some() || watch.stops == STOP_LIMIT {
-            if captured.is_none() && copy.is_none() {
+        let queue = if captured.is_none()
+            && let Source::Glyph { code, copied: true } = watch.source
+        {
+            Some(WriteTarget::Queue {
+                address: watch.address,
+                len: watch.len,
+                code,
+            })
+        } else {
+            None
+        };
+        if captured.is_some() || copy.is_some() || queue.is_some() || watch.stops == STOP_LIMIT {
+            if captured.is_none() && copy.is_none() && queue.is_none() {
                 self.exhausted += 1;
             }
             cpu.unwatch_reads(watch.id);
@@ -221,21 +248,30 @@ impl Learning {
         if let Some((to, len, code)) = copy {
             self.watch(cpu, to, len, Source::Glyph { code, copied: true });
         }
+        if let Some(queue) = queue {
+            self.watch_write(cpu, queue);
+        }
         captured.map(|(capture, field)| {
             if let Some(field) = field {
-                self.fields.retain(|id, _| cpu.write_watch_active(*id));
-                if self.fields.len() < WATCH_LIMIT
-                    && !self.fields.values().any(|&address| address == field)
-                {
-                    self.next_watch += 1;
-                    let id = FIELD_WATCH | self.next_watch;
-                    if cpu.watch_write_context(id, field, 4) {
-                        self.fields.insert(id, field);
-                    }
-                }
+                self.watch_write(cpu, WriteTarget::Field(field));
             }
             capture
         })
+    }
+
+    fn watch_write(&mut self, cpu: &mut dyn Guest, target: WriteTarget) {
+        self.writes.retain(|id, _| cpu.write_watch_active(*id));
+        let span = target.span();
+        if self.writes.len() == WATCH_LIMIT
+            || self.writes.values().any(|known| known.span() == span)
+        {
+            return;
+        }
+        self.next_watch += 1;
+        let id = FIELD_WATCH | self.next_watch;
+        if cpu.watch_write_context(id, span.0, span.1) {
+            self.writes.insert(id, target);
+        }
     }
 
     fn write(
@@ -245,12 +281,20 @@ impl Learning {
         write: WriteStop,
         inputs: [u32; 8],
     ) -> Option<LayoutCapture> {
-        let field = self.fields.remove(&write.watch)?;
-        if write.address != field || write.len != 4 {
-            return None;
-        }
-        let value = cpu.read_u32(field).ok()?;
-        let text = text_at(cpu, value, |_, _| true)?;
+        let target = self.writes.remove(&write.watch)?;
+        let (source, pointer, codes) = match target {
+            WriteTarget::Field(field) => {
+                if write.address != field || write.len != 4 {
+                    return None;
+                }
+                (
+                    LayoutSource::TextChange,
+                    Some(cpu.read_u32(field).ok()?),
+                    None,
+                )
+            }
+            WriteTarget::Queue { code, .. } => (LayoutSource::Queue, None, Some(code)),
+        };
         let (words, len) = stack_words(cpu, inputs[4]);
         for (slot, &caller) in words[..len].iter().enumerate() {
             let Some(entry) = direct_call(cpu, caller) else {
@@ -263,11 +307,17 @@ impl Learning {
             {
                 continue;
             }
-            if let Some(arg) = words[slot + 1..len]
-                .iter()
-                .take(8)
-                .position(|&pointer| pointer == value)
-            {
+            for (arg, &candidate) in words[slot + 1..len].iter().take(8).enumerate() {
+                if pointer.is_some_and(|ptr| ptr != candidate) {
+                    continue;
+                }
+                let Some(text) = text_at(cpu, candidate, |offset, unit| {
+                    codes.is_none_or(|code| {
+                        code == u32::from(unit) && inputs.contains(&candidate.wrapping_add(offset))
+                    })
+                }) else {
+                    continue;
+                };
                 return Some(LayoutCapture {
                     sequence: 0,
                     thread,
@@ -275,7 +325,7 @@ impl Learning {
                     entry: write.writer,
                     text_slot: (slot + arg + 1) as u32 * 4,
                     text,
-                    source: LayoutSource::TextChange,
+                    source,
                     learning_stops: 1,
                     prior_faults: 0,
                 });
@@ -285,7 +335,7 @@ impl Learning {
     }
 }
 
-fn copied_to(cpu: &dyn Guest, watch: &Watched, read: ReadObservation) -> Option<u32> {
+fn copied_to(cpu: &dyn Guest, watch: &Watched, read: ReadObservation) -> Option<(u32, u32)> {
     if read.address != watch.address || cpu.reg(Reg::Eflags) & (1 << 10) != 0 {
         return None;
     }
@@ -314,7 +364,7 @@ fn copied_to(cpu: &dyn Guest, watch: &Watched, read: ReadObservation) -> Option<
         && cpu.accessible(to, moved, Prot::RW)
         && cpu.accessible(read.address, moved, Prot::READ)
     {
-        return Some(to);
+        return Some((to, moved));
     }
     None
 }
@@ -893,8 +943,8 @@ mod tests {
         };
         assert_eq!(learning.read(cpu, 7, read).unwrap().text, "あい。");
         assert_eq!(
-            learning.fields.values().copied().collect::<Vec<_>>(),
-            [object + 4]
+            learning.writes.values().copied().collect::<Vec<_>>(),
+            [WriteTarget::Field(object + 4)]
         );
         cpu.write_u32(stack, writer_caller).unwrap();
         cpu.write_u32(stack + 4, second).unwrap();
@@ -916,6 +966,97 @@ mod tests {
             (setter, writer_caller, 4, "いえ。")
         );
         assert_eq!(capture.source, LayoutSource::TextChange);
-        assert!(learning.fields.is_empty());
+        assert!(learning.writes.is_empty());
+    }
+
+    // spec: EXEC-WATCH-2 WINE-UNIX-8
+    #[test]
+    fn a_queue_read_without_text_observes_the_whole_producer_slot() {
+        use adv_cpu::backend::{Backend, Exit, TrapAction, TrapHandler};
+
+        struct Producer<'a>(&'a mut Learning, Option<LayoutCapture>);
+
+        impl TrapHandler for Producer<'_> {
+            fn on_trap(&mut self, _: &mut dyn Guest, vector: u8) -> TrapAction {
+                panic!("unexpected trap {vector}");
+            }
+
+            fn on_write_watch(&mut self, cpu: &mut dyn Guest, write: WriteStop, inputs: [u32; 8]) {
+                assert_eq!(write.address, inputs[3] + 12);
+                self.1 = self.0.write(cpu, 7, write, inputs);
+            }
+        }
+
+        let mut machine = machine(false);
+        let cpu = &mut machine.cpu;
+        let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
+        let queue = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
+        let stack = queue + 512;
+        let pointer = queue + 1024;
+
+        let mut learning = Learning::default();
+        learning.watch(
+            cpu,
+            queue,
+            32,
+            Source::Glyph {
+                code: 0x3042,
+                copied: true,
+            },
+        );
+        let read = ReadObservation {
+            watch: learning.watched[0].id,
+            address: queue,
+            len: 4,
+            fault: false,
+        };
+        assert!(learning.read(cpu, 3, read).is_none());
+        assert!(learning.watched.is_empty());
+        assert_eq!(
+            learning
+                .writes
+                .values()
+                .map(|target| target.span())
+                .collect::<Vec<_>>(),
+            [(queue, 32)]
+        );
+
+        let entry = code + 64;
+        let caller = code + 5;
+        let mut call = [0xe8; 5];
+        call[1..].copy_from_slice(&(entry - caller).to_le_bytes());
+        cpu.write(code, &call).unwrap();
+        let mut store = vec![0x89, 0x43, 12, 0xe9]; // mov [ebx+12], eax; jmp PARK_ADDR
+        store.extend(PARK_ADDR.wrapping_sub(entry + 8).to_le_bytes());
+        cpu.write(entry, &store).unwrap();
+        cpu.write(
+            pointer,
+            &"あい。"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        cpu.write_u32(stack, caller).unwrap();
+        cpu.write_u32(stack + 4, pointer).unwrap();
+        cpu.set_reg(Reg::Eip, entry);
+        cpu.set_reg(Reg::Esp, stack);
+        cpu.set_reg(Reg::Eax, pointer);
+        cpu.set_reg(Reg::Ebx, queue);
+        let mut producer = Producer(&mut learning, None);
+        assert_eq!(cpu.run(&mut producer), Exit::Parked);
+        let capture = producer.1.unwrap();
+        assert_eq!(capture.source, LayoutSource::Queue);
+        assert_eq!(
+            (
+                capture.thread,
+                capture.entry,
+                capture.text_slot,
+                capture.text.as_str()
+            ),
+            (7, entry, 4, "あい。")
+        );
+        assert!(learning.writes.is_empty());
     }
 }
