@@ -142,7 +142,8 @@ pub(crate) fn drew(
         if sources.is_empty() && reads.contains(&target) {
             continue;
         }
-        records.drew(thread, kind, resource(target), rect, &sources);
+        // Device resources only: no guest memory to read.
+        records.drew(thread, kind, resource(target), rect, &sources, None);
     }
 }
 
@@ -169,9 +170,12 @@ impl Noter {
         })
     }
 
+    /// Note a move; `cpu` reads the guest memory it read or wrote.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn moved(
         self,
         ext: &Ext,
+        cpu: &dyn adv_cpu::backend::Guest,
         kind: MoveKind,
         destination: Store,
         rect: Rect,
@@ -179,7 +183,17 @@ impl Noter {
         map: Option<Map>,
     ) {
         if let Some(mut records) = text_records::records(ext) {
-            records.moved(self.thread, kind, destination, corners(rect), source, map);
+            let mut read = |at, bytes: &mut [u8]| cpu.read(at, bytes).is_ok();
+            let rect = corners(rect);
+            records.moved(
+                self.thread,
+                kind,
+                destination,
+                rect,
+                source,
+                map,
+                Some(&mut read),
+            );
         }
     }
 }

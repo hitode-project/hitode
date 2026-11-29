@@ -584,6 +584,7 @@ impl Shadow {
     fn noted(
         &self,
         ext: &Ext,
+        cpu: &dyn Guest,
         resource: Resource,
         subresource: u32,
         parts: &[Rect],
@@ -603,7 +604,8 @@ impl Shadow {
         };
         for &rect in parts {
             let map = Some(Map::offset(0, 0));
-            text.noter.moved(ext, kind, destination, rect, source, map);
+            text.noter
+                .moved(ext, cpu, kind, destination, rect, source, map);
         }
     }
 }
@@ -758,7 +760,7 @@ pub(super) fn download(
             cpu.write(dst, row).map_err(|_| Error::InvalidArgument)?;
         }
     }
-    shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
+    shadow.noted(ext, cpu, resource, subresource, parts, MoveKind::Readback);
     Ok(())
 }
 
@@ -876,7 +878,7 @@ fn upload_shadow(
         };
         execution.gpu.transfer(transfer)?;
     }
-    shadow.noted(ext, resource, subresource, parts, MoveKind::Upload);
+    shadow.noted(ext, cpu, resource, subresource, parts, MoveKind::Upload);
     Ok(())
 }
 

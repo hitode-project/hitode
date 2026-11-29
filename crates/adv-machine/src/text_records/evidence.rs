@@ -13,8 +13,16 @@
 //! them, whatever its origin, orientation or depth. Records the store
 //! dropped leave the evidence unknown, so [`Evidence::take`] then forgets
 //! every cell.
+//!
+//! The guest can rewrite its own memory without a record. The records keep
+//! the same evidence with a print of each memory cell's bytes, check the
+//! prints whenever a host move reads them, and record an overwrite of each
+//! cell whose bytes changed before the move carries it.
 use super::{Code, DrawnLine, Map, MoveKind, Plane, Store, TextBatch, TextRecord};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+/// Reads guest bytes at an address into a buffer, or fails.
+pub type Read<'a> = &'a mut dyn FnMut(u32, &mut [u8]) -> bool;
 
 /// Where cells live: guest memory with one row pitch in bytes, a device
 /// resource, or a window.
@@ -47,6 +55,9 @@ struct Cell {
     /// Where the line's first glyph origin is in this space, which tells
     /// copies of one line apart.
     anchor: Area,
+    /// A hash of a memory cell's bytes once the host wrote them; only the
+    /// records keep one.
+    print: Option<u64>,
 }
 
 /// The glyphs of one drawn line a store holds at one place, in line order.
@@ -68,8 +79,9 @@ pub struct Run {
 #[derive(Default)]
 pub struct Evidence {
     cells: HashMap<Space, Vec<Cell>>,
-    /// The glyph count of each drawn line that still has cells.
-    lengths: HashMap<u64, usize>,
+    /// The glyph count of each drawn line that still has cells, and how
+    /// many cells it has.
+    lines: HashMap<u64, (usize, usize)>,
 }
 
 impl Evidence {
@@ -149,7 +161,10 @@ impl Evidence {
                 let at = device(store, anchor);
                 Run {
                     line,
-                    complete: held.len() == self.lengths.get(&line).copied().unwrap_or(0),
+                    complete: self
+                        .lines
+                        .get(&line)
+                        .is_some_and(|&(len, _)| held.len() == len),
                     glyphs: held.iter().map(|cell| (cell.index, cell.code)).collect(),
                     at: [at[0], at[1]],
                 }
@@ -204,6 +219,7 @@ impl Evidence {
                 blank,
                 ink: area(store, ink).1,
                 anchor,
+                print: None,
             });
         }
         let space = space(store);
@@ -212,8 +228,8 @@ impl Evidence {
             cells.iter().any(|new| overlaps(space, old.ink, new.ink))
         });
         if !cells.is_empty() {
-            self.lengths.insert(line.sequence, line.glyphs.len());
-            self.cells.entry(space).or_default().extend(cells);
+            self.lines.insert(line.sequence, (line.glyphs.len(), 0));
+            self.add(space, cells);
         }
     }
 
@@ -244,6 +260,7 @@ impl Evidence {
                     carried.push(Cell {
                         ink,
                         anchor,
+                        print: None,
                         ..cell.clone()
                     });
                 }
@@ -256,9 +273,63 @@ impl Evidence {
                 carried.iter().any(|new| overlaps(target, old.ink, new.ink))
             });
         }
-        if !carried.is_empty() {
-            self.cells.entry(target).or_default().extend(carried);
+        self.add(target, carried);
+    }
+
+    /// The rectangles, in `store`'s device coordinates, of each cell that
+    /// `rect` of memory `store` holds whole whose bytes no longer match its
+    /// print, or that has none.
+    pub(super) fn verify(&self, store: Store, rect: [i32; 4], read: Read<'_>) -> Vec<[i32; 4]> {
+        let (Space::Memory(pitch), query) = area(store, rect) else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        let mut bytes = Vec::new();
+        for cell in self.cells.get(&Space::Memory(pitch)).into_iter().flatten() {
+            if inside(Space::Memory(pitch), cell.ink, query)
+                && (cell.print.is_none() || hash(pitch, cell.ink, &mut bytes, read) != cell.print)
+            {
+                changed.push(device(store, cell.ink).map(|v| v as i32));
+            }
         }
+        changed
+    }
+
+    /// Print each cell `rect` of memory `store` meets that has no print.
+    /// The rectangles, in `store`'s device coordinates, of those whose
+    /// bytes could not be read.
+    pub(super) fn print(&mut self, store: Store, rect: [i32; 4], read: Read<'_>) -> Vec<[i32; 4]> {
+        let (Space::Memory(pitch), written) = area(store, rect) else {
+            return Vec::new();
+        };
+        let mut unread = Vec::new();
+        let mut bytes = Vec::new();
+        for cell in self
+            .cells
+            .get_mut(&Space::Memory(pitch))
+            .into_iter()
+            .flatten()
+        {
+            if cell.print.is_none() && overlaps(Space::Memory(pitch), cell.ink, written) {
+                cell.print = hash(pitch, cell.ink, &mut bytes, read);
+                if cell.print.is_none() {
+                    unread.push(device(store, cell.ink).map(|v| v as i32));
+                }
+            }
+        }
+        unread
+    }
+
+    fn add(&mut self, space: Space, cells: Vec<Cell>) {
+        if cells.is_empty() {
+            return;
+        }
+        for cell in &cells {
+            if let Some((_, count)) = self.lines.get_mut(&cell.line) {
+                *count += 1;
+            }
+        }
+        self.cells.entry(space).or_default().extend(cells);
     }
 
     /// Remove the cells of `space` that `gone` picks, and forget the lines
@@ -267,22 +338,46 @@ impl Evidence {
         let Some(cells) = self.cells.get_mut(&space) else {
             return;
         };
-        let before = cells.len();
-        cells.retain(|cell| !gone(cell));
-        if cells.len() == before {
-            return;
-        }
+        let lines = &mut self.lines;
+        cells.retain(|cell| {
+            if !gone(cell) {
+                return true;
+            }
+            if let Some((_, count)) = lines.get_mut(&cell.line) {
+                *count -= 1;
+                if *count == 0 {
+                    lines.remove(&cell.line);
+                }
+            }
+            false
+        });
         if cells.is_empty() {
             self.cells.remove(&space);
         }
-        let held: HashSet<u64> = self
-            .cells
-            .values()
-            .flatten()
-            .map(|cell| cell.line)
-            .collect();
-        self.lengths.retain(|line, _| held.contains(line));
     }
+}
+
+/// A hash of the bytes `area` covers in rows `pitch` bytes apart, read
+/// through `bytes`; `None` when they cannot be read.
+fn hash(pitch: u32, area: Area, bytes: &mut Vec<u8>, read: Read<'_>) -> Option<u64> {
+    let Area::Bits { start, width, rows } = area else {
+        return None;
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for row in 0..rows {
+        let bit = start + row * i64::from(pitch) * 8;
+        let (first, end) = (bit.div_euclid(8), (bit + width + 7).div_euclid(8));
+        let at = u32::try_from(first).ok()?;
+        u32::try_from(end).ok()?;
+        bytes.resize((end - first) as usize, 0);
+        if !read(at, bytes) {
+            return None;
+        }
+        for &byte in bytes.iter() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Some(hash)
 }
 
 fn space(store: Store) -> Space {
@@ -343,7 +438,7 @@ fn device(store: Store, area: Area) -> [i64; 4] {
 }
 
 /// The source rectangle a move reads for destination `rect`.
-fn read_rect(rect: [i32; 4], map: Map) -> [i32; 4] {
+pub(super) fn read_rect(rect: [i32; 4], map: Map) -> [i32; 4] {
     let at = |v: i32, axis: usize| f64::from(v) * map.scale[axis] + map.offset[axis];
     [
         at(rect[0], 0).floor() as i32,

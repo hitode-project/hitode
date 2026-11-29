@@ -2,7 +2,8 @@
  * Measures without drawing, then draws known lines into a DIB through
  * TextOutW, Shift_JIS ExtTextOutA, a two-line DrawTextW and glyph indices,
  * and fetches one glyph, then has DirectWrite rasterize one glyph of
- * cff.otf. It then moves that text: BitBlt to a window, after
+ * cff.otf. The guest then paints over the line "D" in the DIB's own pixels,
+ * which no host call sees. It moves that text: BitBlt to a window, after
  * an unrelated blit that holds no text, AlphaBlend to a second DIB and
  * GetDIBits to a 24-bit buffer, and draws one line straight onto the window.
  * Last it fills part of the copied text and blits the plain DIB over another.
@@ -61,7 +62,7 @@ static DWORD dwrite_glyph(void)
     return glyph;
 }
 
-static HDC dib_dc(int width, int height)
+static HDC dib_dc(int width, int height, DWORD **bits)
 {
     BITMAPINFO info = {0};
     void *pixels;
@@ -74,13 +75,15 @@ static HDC dib_dc(int width, int height)
     HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, 0, 0);
     if (!dc || !bitmap) ExitProcess(1);
     SelectObject(dc, bitmap);
+    if (bits) *bits = pixels;
     return dc;
 }
 
 int main(void)
 {
     struct out out;
-    HDC dc = dib_dc(160, 96);
+    DWORD *pixels;
+    HDC dc = dib_dc(160, 96, &pixels);
     HFONT font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, SHIFTJIS_CHARSET, 0, 0,
                              ANTIALIASED_QUALITY, 0, L"MS Gothic");
     if (!font) ExitProcess(1);
@@ -105,6 +108,10 @@ int main(void)
                                    &identity);
     if (bytes == GDI_ERROR || !bytes) ExitProcess(1);
     out.dwrite_glyph = dwrite_glyph();
+    /* "D" is the second line of the DrawText at y 38, so rows 60..62 cross it. */
+    GdiFlush();
+    for (int y = 60; y < 62; y++)
+        for (int x = 0; x < 40; x++) pixels[y * 160 + x] = 0x00ffffff;
 
     WNDCLASSA cls = {0};
     cls.lpfnWndProc = DefWindowProcA;
@@ -115,10 +122,10 @@ int main(void)
                                 200, 120, NULL, NULL, cls.hInstance, NULL);
     if (!hwnd) ExitProcess(3);
     HDC window = GetDC(hwnd);
-    HDC plain = dib_dc(32, 16);
+    HDC plain = dib_dc(32, 16, 0);
     if (!window || !BitBlt(window, 0, 100, 32, 16, plain, 0, 0, SRCCOPY)) ExitProcess(4);
     if (!BitBlt(window, 10, 4, 160, 96, dc, 0, 0, SRCCOPY)) ExitProcess(4);
-    HDC blended = dib_dc(64, 32);
+    HDC blended = dib_dc(64, 32, 0);
     BLENDFUNCTION half = {AC_SRC_OVER, 0, 128, 0};
     if (!GdiAlphaBlend(blended, 0, 0, 64, 32, dc, 2, 2, 64, 32, half)) ExitProcess(5);
     BITMAPINFO info = {0};

@@ -23,6 +23,7 @@
 //! The records are shared with the DIB bodies through `Services::text_state`,
 //! which is null while records are off.
 pub mod evidence;
+pub use evidence::Read;
 
 use crate::{Env, Ext, Sys};
 use adv_cpu::{backend::GuestExt, probe};
@@ -288,6 +289,8 @@ pub struct TextRecords {
     next: u64,
     dropped: u64,
     holdings: Holdings,
+    /// The cells the records show, with prints of guest memory cells.
+    guard: evidence::Evidence,
     /// The installed probes' generation; zero before the first.
     generation: u32,
 }
@@ -349,6 +352,7 @@ impl TextRecords {
         {
             self.holdings.mark(Store::Memory(*plane));
         }
+        self.guard.follow(&record);
         if self.records.len() == Self::CAPACITY {
             self.records.pop_front();
             self.dropped += 1;
@@ -356,8 +360,19 @@ impl TextRecords {
         self.records.push_back(record);
     }
 
+    /// Print the cells of the line just drawn on `plane` once its pixels
+    /// are written; a cell whose bytes cannot be read is overwritten.
+    pub fn composed(&mut self, thread: u32, plane: Plane, read: Read<'_>) {
+        let whole = [0, 0, plane.size[0], plane.size[1]];
+        for unread in self.guard.print(Store::Memory(plane), whole, read) {
+            self.overwrote(thread, Store::Memory(plane), unread, Effect::Unknown);
+        }
+    }
+
     /// Keep a move when its source holds text; its destination then does.
     /// A move from a store without text over one with text overwrites it.
+    /// `read` reads guest memory the move reads or wrote.
+    #[allow(clippy::too_many_arguments)]
     pub fn moved(
         &mut self,
         thread: u32,
@@ -366,13 +381,19 @@ impl TextRecords {
         rect: [i32; 4],
         source: Store,
         map: Option<Map>,
+        read: Option<Read<'_>>,
     ) {
-        self.drew(thread, kind, destination, rect, &[(source, map)]);
+        self.drew(thread, kind, destination, rect, &[(source, map)], read);
     }
 
     /// Keep each move from `sources` that hold text into `rect` of
     /// `destination`. When none holds text, the write overwrites whatever
     /// text the destination held there.
+    ///
+    /// Guest memory the move reads is checked first: each cell whose bytes
+    /// changed since the host wrote them is overwritten. Memory it writes
+    /// is printed. A move through guest memory it cannot `read` carries
+    /// no text.
     pub fn drew(
         &mut self,
         thread: u32,
@@ -380,14 +401,27 @@ impl TextRecords {
         destination: Store,
         rect: [i32; 4],
         sources: &[(Store, Option<Map>)],
+        mut read: Option<Read<'_>>,
     ) {
         if empty(rect) {
             return;
         }
+        let memory = |store: Store| matches!(store, Store::Memory(_));
         let mut moved = false;
         for &(source, map) in sources {
-            if !self.holdings.holds(&source) {
+            if !self.holdings.holds(&source) || (read.is_none() && memory(destination)) {
                 continue;
+            }
+            if memory(source) {
+                let Some(read) = read.as_mut() else {
+                    continue;
+                };
+                if let Some(map) = map {
+                    let from = evidence::read_rect(rect, map);
+                    for changed in self.guard.verify(source, from, &mut **read) {
+                        self.overwrote(thread, source, changed, Effect::Unknown);
+                    }
+                }
             }
             let sequence = self.sequence();
             self.push(TextRecord::Move(MovedPixels {
@@ -401,10 +435,15 @@ impl TextRecords {
             }));
             moved = true;
         }
-        if moved {
-            self.holdings.mark(destination);
-        } else {
+        if !moved {
             self.overwrote(thread, destination, rect, Effect::Unknown);
+            return;
+        }
+        self.holdings.mark(destination);
+        if let Some(read) = read {
+            for unread in self.guard.print(destination, rect, read) {
+                self.overwrote(thread, destination, unread, Effect::Unknown);
+            }
         }
     }
 
@@ -566,7 +605,17 @@ pub fn moved(
     map: Option<Map>,
 ) {
     if let Some(mut records) = records(env.ext) {
-        records.moved(thread(env), kind, destination, rect, source, map);
+        let mut read = |at, bytes: &mut [u8]| env.cpu.read(at, bytes).is_ok();
+        let thread = thread(env);
+        records.moved(
+            thread,
+            kind,
+            destination,
+            rect,
+            source,
+            map,
+            Some(&mut read),
+        );
     }
 }
 
@@ -589,7 +638,8 @@ fn body_records(services: &adv_cpu::body::Services) -> Option<std::cell::RefMut<
     store.try_borrow_mut().ok()
 }
 
-/// Note a copy a DIB body completed; `services` are the body's.
+/// Note a copy a DIB body completed; `services` are the body's, and `read`
+/// reads the memory it read and wrote.
 pub fn copied(
     services: adv_cpu::body::Services,
     kind: MoveKind,
@@ -597,6 +647,7 @@ pub fn copied(
     rect: [i32; 4],
     source: Plane,
     offset: [i32; 2],
+    read: Read<'_>,
 ) {
     if let Some(mut store) = body_records(&services) {
         store.moved(
@@ -606,6 +657,7 @@ pub fn copied(
             rect,
             Store::Memory(source),
             Some(Map::offset(offset[0], offset[1])),
+            Some(read),
         );
     }
 }
@@ -669,6 +721,10 @@ mod tests {
     #[test]
     fn moves_are_kept_only_from_stores_that_hold_text() {
         let mut records = TextRecords::default();
+        let mut read = |_, bytes: &mut [u8]| {
+            bytes.fill(0);
+            true
+        };
         let rect = [0, 0, 4, 4];
         let memory = |bits| Store::Memory(plane(bits));
         let texture = Store::Resource(Resource {
@@ -676,7 +732,15 @@ mod tests {
             subresource: 0,
         });
         let map = Some(Map::offset(1, 2));
-        records.moved(7, MoveKind::Copy, memory(0x2000), rect, memory(0x1000), map);
+        records.moved(
+            7,
+            MoveKind::Copy,
+            memory(0x2000),
+            rect,
+            memory(0x1000),
+            map,
+            Some(&mut read),
+        );
         let sequence = records.sequence();
         records.push(TextRecord::Line(DrawnLine {
             sequence,
@@ -696,15 +760,40 @@ mod tests {
             [0, 0, 0, 4],
             memory(0x1000),
             map,
+            Some(&mut read),
         );
         // A plane inside the text's bytes holds text, one past them does not.
         let inner = Store::Memory(Plane {
             size: [4, 4],
             ..plane(0x1100)
         });
-        records.moved(7, MoveKind::Upload, texture, rect, inner, None);
-        records.moved(7, MoveKind::Copy, memory(0x5000), rect, memory(0x1400), map);
-        records.moved(7, MoveKind::Present, Store::Window(9), rect, texture, map);
+        records.moved(
+            7,
+            MoveKind::Upload,
+            texture,
+            rect,
+            inner,
+            None,
+            Some(&mut read),
+        );
+        records.moved(
+            7,
+            MoveKind::Copy,
+            memory(0x5000),
+            rect,
+            memory(0x1400),
+            map,
+            Some(&mut read),
+        );
+        records.moved(
+            7,
+            MoveKind::Present,
+            Store::Window(9),
+            rect,
+            texture,
+            map,
+            Some(&mut read),
+        );
         let kept: Vec<_> = records
             .take()
             .records
@@ -742,6 +831,10 @@ mod tests {
     #[test]
     fn writes_without_text_over_text_are_overwrites() {
         let mut records = TextRecords::default();
+        let mut read = |_, bytes: &mut [u8]| {
+            bytes.fill(0);
+            true
+        };
         let rect = [0, 0, 4, 4];
         let memory = |bits| Store::Memory(plane(bits));
         let texture = |n| {
@@ -759,9 +852,18 @@ mod tests {
             rect,
             memory(0x5000),
             None,
+            Some(&mut read),
         );
         line(&mut records, plane(0x1000));
-        records.moved(7, MoveKind::Upload, texture(1), rect, memory(0x1000), None);
+        records.moved(
+            7,
+            MoveKind::Upload,
+            texture(1),
+            rect,
+            memory(0x1000),
+            None,
+            Some(&mut read),
+        );
         records.overwrote(7, memory(0x1000), [0, 0, 0, 4], Effect::Cleared);
         records.overwrote(7, memory(0x1000), rect, Effect::Cleared);
         records.moved(
@@ -771,13 +873,21 @@ mod tests {
             rect,
             memory(0x5000),
             None,
+            Some(&mut read),
         );
         // A draw keeps each source that holds text; one with none overwrites.
         let sources = [(texture(2), None), (texture(1), None)];
-        records.drew(7, MoveKind::Draw, texture(3), rect, &sources);
-        records.drew(7, MoveKind::Draw, texture(3), rect, &[(texture(2), None)]);
-        records.drew(7, MoveKind::Draw, texture(3), rect, &[]);
-        records.drew(7, MoveKind::Draw, texture(4), rect, &[]);
+        records.drew(7, MoveKind::Draw, texture(3), rect, &sources, None);
+        records.drew(
+            7,
+            MoveKind::Draw,
+            texture(3),
+            rect,
+            &[(texture(2), None)],
+            None,
+        );
+        records.drew(7, MoveKind::Draw, texture(3), rect, &[], None);
+        records.drew(7, MoveKind::Draw, texture(4), rect, &[], None);
         let kept: Vec<_> = records
             .take()
             .records
@@ -799,6 +909,81 @@ mod tests {
                 (texture(3), None, Some(Effect::Unknown)),
             ]
         );
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn moves_overwrite_memory_cells_the_guest_changed() {
+        let memory = std::cell::RefCell::new(vec![0u8; 0x10000]);
+        let mut read = |at: u32, bytes: &mut [u8]| {
+            let at = at as usize - 0x10000;
+            let memory = memory.borrow();
+            match memory.get(at..at + bytes.len()) {
+                Some(held) => {
+                    bytes.copy_from_slice(held);
+                    true
+                }
+                None => false,
+            }
+        };
+        let dib = plane(0x10000);
+        let window = Plane {
+            bits: 0x14000,
+            ..plane(0x14000)
+        };
+        let glyph = |c: char, x: i32| DrawnGlyph {
+            code: Code::Unicode(u32::from(c)),
+            origin: [x, 10],
+            ink: [x, 2, x + 4, 10],
+        };
+        let mut records = TextRecords::default();
+        let sequence = records.sequence();
+        records.push(TextRecord::Line(DrawnLine {
+            sequence,
+            thread: 7,
+            dc: 1,
+            plane: Some(dib),
+            font: 0,
+            face: String::new(),
+            height: 0,
+            clip: None,
+            glyphs: vec![glyph('A', 0), glyph('B', 8)],
+        }));
+        records.composed(7, dib, &mut read);
+        // The guest writes one byte of B's pixels: row 5, column 9.
+        memory.borrow_mut()[5 * 64 + 9 * 4] = 1;
+        let whole = [0, 0, 16, 16];
+        let map = Some(Map::offset(0, 0));
+        let (from, to) = (Store::Memory(dib), Store::Memory(window));
+        records.moved(7, MoveKind::Copy, to, whole, from, map, Some(&mut read));
+        // A move it cannot read through carries no text.
+        let texture = Store::Resource(Resource {
+            allocation: (1, 0),
+            subresource: 0,
+        });
+        records.moved(7, MoveKind::Upload, texture, whole, from, map, None);
+        let batch = records.take();
+        let mut evidence = evidence::Evidence::default();
+        evidence.take(&batch);
+        let shown = |store| -> Vec<Vec<usize>> {
+            let runs = evidence.runs(store, whole);
+            runs.iter()
+                .map(|run| run.glyphs.iter().map(|glyph| glyph.0).collect())
+                .collect()
+        };
+        assert_eq!(shown(to), [[0]]);
+        assert_eq!(shown(from), [[0]]);
+        assert_eq!(shown(texture), Vec::<Vec<usize>>::new());
+        let overwrites: Vec<_> = batch
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                TextRecord::Overwrite(o) => Some((o.store, o.rect)),
+                _ => None,
+            })
+            .collect();
+        // The texture never held text, so its upload leaves no overwrite.
+        assert_eq!(overwrites, [(from, [8, 2, 12, 10])]);
     }
 
     #[test]

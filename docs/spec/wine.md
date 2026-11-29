@@ -406,6 +406,8 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 
 `text_records::evidence` follows the records to the glyphs each store holds. A line puts one cell per glyph on its plane, without the glyphs its clip cuts. A move carries every cell that lies whole in the source rectangle it reads and whole in the destination rectangle once mapped. A copy replaces the destination's cells it touches; a draw or blend covers only the cells its own cells meet. An overwrite removes every cell it touches. Guest memory cells are kept by the bits they cover, so every plane over those bytes with the same pitch shares them. After dropped records, the evidence starts again empty.
 
+The guest can rewrite its own memory without any record, so the records keep the same evidence with a print of each guest memory cell. A line's cells are printed once composition writes them, and a move's memory cells once the move writes them. Before a move reads guest memory, each cell it would carry is checked against its print; one whose bytes changed, or that has no print, gets an `Unknown` overwrite first. A move through guest memory that its caller cannot read carries no text. The checks read only bytes the move reads or wrote anyway.
+
 `set_text_probes` names each probe by image file name, RVA and expected bytes, and binds it in the image mapped under that name. A probe stays unbound outside the image, off executable pages and on other bytes. It also stays unbound where the machine runs something else: a redirected entry, a direct body or a host thunk. When the mapped images change, the session binds the probes again before the next slice. An image is probed from the slice after the one that mapped it. Turning records off removes the probes.
 
 ## Threads

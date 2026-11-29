@@ -921,8 +921,11 @@ fn note_copy(env: &mut Args<'_, impl Mem>, kind: MoveKind) {
     let noted = copy_extent(env, kind);
     env.cpu.stop = None;
     if let Some((destination, rect, source, offset)) = noted {
-        text_records::copied(services, kind, destination, rect, source, offset);
+        let cpu = &mut env.cpu;
+        let mut read = |at, bytes: &mut [u8]| read_into(cpu, at, bytes).is_some();
+        text_records::copied(services, kind, destination, rect, source, offset, &mut read);
     }
+    env.cpu.stop = None;
 }
 
 /// The destination plane and rectangle a copy wrote, its source plane and

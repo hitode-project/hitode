@@ -297,6 +297,25 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
     assert_eq!((converted_copy.bits, converted_copy.bpp), (converted, 24));
     assert!(moves.iter().all(|moved| moved.thread == thread));
 
+    // The copy found line 3's glyphs changed in the DIB and overwrote them.
+    let changed: Vec<_> = batch
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TextRecord::Overwrite(o) if o.store == Store::Memory(dib) => Some((o.rect, o.effect)),
+            _ => None,
+        })
+        .collect();
+    let crossed = |ink: [i32; 4]| ink[1] < 62 && ink[3] > 60 && ink[0] < 40;
+    let expected: Vec<_> = lines[3]
+        .glyphs
+        .iter()
+        .filter(|glyph| crossed(glyph.ink))
+        .map(|glyph| (glyph.ink, Effect::Unknown))
+        .collect();
+    assert!(!expected.is_empty(), "{:?}", lines[3]);
+    assert_eq!(changed, expected);
+
     // A fill and a blit without text over the window's text overwrite it.
     let overwrites: Vec<_> = batch
         .records
@@ -337,8 +356,12 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
             (line, held, run.complete)
         })
         .collect();
-    assert!(!shown.iter().any(|(line, _, _)| *line == 0), "{shown:?}");
-    for line in [1, 2, 3, 4, 5] {
+    // The fill covered line 0, and the guest's own paint line 3.
+    assert!(
+        !shown.iter().any(|(line, _, _)| [0, 3].contains(line)),
+        "{shown:?}"
+    );
+    for line in [1, 2, 4, 5] {
         let count = lines[line].glyphs.len();
         let whole = (line, (0..count).collect::<Vec<_>>(), true);
         assert!(shown.contains(&whole), "{line}: {shown:?}");

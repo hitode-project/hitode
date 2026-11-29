@@ -310,12 +310,19 @@ pub(super) fn render(
         return Outcome::Return(0);
     };
     let dib = env.cpu.read_u32(dev).unwrap() == data(env, |l| l.dib_driver).unwrap();
-    if text_records::records(env.ext).is_some() {
+    let recorded = if text_records::records(env.ext).is_some() {
         let plane = dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib));
         record_line(env, hdc, &request, plane, &run, opaque, &drawn);
-    }
+        plane
+    } else {
+        None
+    };
     if dib {
-        return compose(env, dev, &run);
+        let outcome = compose(env, dev, &run);
+        if let Some(plane) = recorded {
+            printed(env, plane);
+        }
+        return outcome;
     }
     // Metafile/path/printer drivers receive the positioned glyph run, and obtain
     // contours through our font driver when converting the run into a path.
@@ -421,6 +428,17 @@ fn record_line(
             })
             .collect(),
     }));
+}
+/// Print the recorded cells on `plane` once composition wrote their pixels.
+fn printed(env: &Env<'_>, plane: Plane) {
+    if text_records::records(env.ext).is_none() {
+        return;
+    }
+    let thread = text_records::thread(env);
+    let mut read = |at, bytes: &mut [u8]| env.cpu.read(at, bytes).is_ok();
+    if let Some(mut records) = text_records::records(env.ext) {
+        records.composed(thread, plane, &mut read);
+    }
 }
 /// The device rectangle `glyph`'s bitmap covers when drawn at `origin`.
 fn ink(glyph: &text::Glyph, origin: [i32; 2]) -> [i32; 4] {
@@ -567,7 +585,10 @@ pub(super) fn driver_output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
         point[0] += advance[0];
         point[1] += advance[1];
     }
-    compose(env, a[0], &run)
+    let outcome = compose(env, a[0], &run);
+    // A forwarding driver's line was recorded before it reached this DIB.
+    printed(env, plane(env, a[0] + layout::dibdev::dib));
+    outcome
 }
 pub(super) enum Drawing {
     Text {
