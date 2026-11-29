@@ -103,7 +103,7 @@ struct Stream {
     held: u32,
     written: u64,
     cursor: u32,
-    observed: u64,
+    consumed: u64,
     pending: i32,
     quit: bool,
 }
@@ -304,13 +304,15 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
             let fmt = fmt.unwrap();
             let duration =
                 u64::from(read(env, args + 24)?) | (u64::from(read(env, args + 28)?) << 32);
-            let period = u64::from(read(env, args + 32)?);
+            let period =
+                u64::from(read(env, args + 32)?) | (u64::from(read(env, args + 36)?) << 32);
             let share = read(env, args + 12)?;
             let period_frames = (period * u64::from(fmt.rate) + 5_000_000) / 10_000_000;
             let mut frames = ((duration * u64::from(fmt.rate) + 5_000_000) / 10_000_000) as u32;
-            if share == 1 {
+            if share == 1 && period_frames != 0 {
                 frames -= frames % period_frames as u32;
             }
+            let frames = frames.max(1);
             let native = fmt.tag == 1 && matches!(fmt.bits, 8 | 16);
             let mix_bytes = (frames * fmt.mixer_align()).div_ceil(4096) * 4096;
             let mix = env
@@ -378,7 +380,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                     held: 0,
                     written: 0,
                     cursor: 0,
-                    observed: 0,
+                    consumed: 0,
                     pending: 0,
                     quit: false,
                 },

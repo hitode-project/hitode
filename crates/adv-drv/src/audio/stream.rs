@@ -2,69 +2,64 @@
 use super::*;
 use adv_machine::sched::Wait;
 
-/// Refresh from the mixer's cursor at the playback clock, before exposing space.
+/// Refresh from the mixer's consumed source frontier before exposing ring space.
 fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
-    let audio = env.ext.get::<AudioControl>().clone();
-    let now = audio.playback_clock().now_us(env.sys.clock.now_us());
-    if stream.running {
-        let align = stream.format.mixer_align();
-        if let Some(cursor) = stream.voice.cursor(now, stream.generation) {
-            let cursor = cursor / align;
-            let elapsed =
-                now.saturating_sub(stream.observed) * u64::from(stream.format.rate) / 1_000_000;
-            let frames = if elapsed >= u64::from(stream.frames) {
-                stream.held
-            } else {
-                ((cursor + stream.frames - stream.cursor) % stream.frames).min(stream.held)
-            };
-            let first = frames.min(stream.frames - stream.cursor);
-            let silent = if stream.format.mixer_bits() == 8 {
-                128
-            } else {
-                0
-            };
-            silence(
-                env,
-                stream.mix + stream.cursor * align,
-                first * align,
-                silent,
-            )?;
-            if first != frames {
-                silence(env, stream.mix, (frames - first) * align, silent)?;
-            }
-            stream.held -= frames;
-            stream.cursor = cursor;
-            if stream.held == 0 {
-                if !audio.stop_ring(source_id(env.sys.pid, id))
-                    || !audio.set_position(source_id(env.sys.pid, id), stream.write * align)
-                {
-                    return Err("audio command limit".into());
-                }
-                stream.cursor = stream.write;
-                stream.running = false;
-            }
-        }
+    if !stream.running {
+        return Ok(());
     }
-    stream.observed = now;
+    let align = stream.format.mixer_align();
+    let Some(consumed_bytes) = stream.voice.consumed(stream.generation) else {
+        return Ok(());
+    };
+    let consumed_frames = consumed_bytes / u64::from(align);
+    let delta = consumed_frames.saturating_sub(stream.consumed);
+    let frames = delta.min(u64::from(stream.held)) as u32;
+    if frames != 0 {
+        let first = frames.min(stream.frames - stream.cursor);
+        let silent = if stream.format.mixer_bits() == 8 {
+            128
+        } else {
+            0
+        };
+        silence(
+            env,
+            stream.mix + stream.cursor * align,
+            first * align,
+            silent,
+        )?;
+        if first != frames {
+            silence(env, stream.mix, (frames - first) * align, silent)?;
+        }
+        stream.held -= frames;
+        stream.cursor = (stream.cursor + frames) % stream.frames;
+        stream.consumed += u64::from(frames);
+    }
+    if stream.held == 0 {
+        let audio = env.ext.get::<AudioControl>().clone();
+        if !audio.stop_ring(source_id(env.sys.pid, id)) {
+            return Err("audio command limit".into());
+        }
+        stream.cursor = stream.write;
+        stream.running = false;
+    }
     Ok(())
 }
 
 fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
     if stream.playing && !stream.running && stream.held != 0 {
-        stream.generation += 1;
-        if !env.ext.get::<AudioControl>().play_ring(
+        let generation = stream.generation + 1;
+        let position = stream.cursor * stream.format.mixer_align();
+        if !env.ext.get::<AudioControl>().play_ring_at(
             source_id(env.sys.pid, id),
             true,
-            stream.generation,
+            generation,
+            Some(position),
         ) {
             return Err("audio command limit".into());
         }
+        stream.generation = generation;
+        stream.consumed = u64::from(stream.cursor);
         stream.running = true;
-        stream.observed = env
-            .ext
-            .get::<AudioControl>()
-            .playback_clock()
-            .now_us(env.sys.clock.now_us());
     }
     Ok(())
 }
@@ -96,15 +91,11 @@ pub(super) fn call(
                 hr = 1;
             } else {
                 s.playing = false;
-                if !audio.stop_ring(source_id(env.sys.pid, id)) {
-                    return Err("audio command limit".into());
-                }
-                s.running = false;
-                if !audio.set_position(
-                    source_id(env.sys.pid, id),
-                    s.cursor * s.format.mixer_align(),
-                ) {
-                    return Err("audio command limit".into());
+                if s.running {
+                    if !audio.stop_ring(source_id(env.sys.pid, id)) {
+                        return Err("audio command limit".into());
+                    }
+                    s.running = false;
                 }
             }
         }
@@ -118,6 +109,7 @@ pub(super) fn call(
                 s.written = 0;
                 s.write = 0;
                 s.cursor = 0;
+                s.consumed = 0;
                 silence(
                     env,
                     s.mix,
@@ -202,12 +194,10 @@ pub(super) fn call(
                             (1, 16) => i16::from_le_bytes(sample.try_into().unwrap()),
                             (1, 24) => i16::from_le_bytes([sample[1], sample[2]]),
                             (1, 32) => i16::from_le_bytes([sample[2], sample[3]]),
-                            (3, 32) => {
-                                (f32::from_le_bytes(sample.try_into().unwrap()) * 32768.0) as i16
-                            }
-                            (3, 64) => {
-                                (f64::from_le_bytes(sample.try_into().unwrap()) * 32768.0) as i16
-                            }
+                            (3, 32) => (f32::from_le_bytes(sample.try_into().unwrap()) * 32768.0)
+                                .round() as i16,
+                            (3, 64) => (f64::from_le_bytes(sample.try_into().unwrap()) * 32768.0)
+                                .round() as i16,
                             _ => unreachable!(),
                         };
                         output.extend_from_slice(&value.to_le_bytes());
@@ -315,7 +305,7 @@ pub(super) fn timer(env: &mut Env<'_>, id: u32, next: Option<u64>) -> Outcome {
             return Ok(None);
         }
         advance(env, id, &mut stream)?;
-        let period = stream.period / 10;
+        let period = (stream.period / 10).max(1);
         let event = stream.event;
         env.ext.get_mut::<Streams>().streams.insert(id, stream);
         if event != 0 {
@@ -325,7 +315,7 @@ pub(super) fn timer(env: &mut Env<'_>, id: u32, next: Option<u64>) -> Outcome {
             }
         }
         let now = env.sys.clock.now_us();
-        let target = next.unwrap_or(now);
+        let target = next.unwrap_or(now).max(now.saturating_sub(period / 2));
         let adjust = (i128::from(target) - i128::from(now))
             .clamp(-i128::from(period / 2), i128::from(period / 2));
         Ok(Some((

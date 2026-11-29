@@ -629,7 +629,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-2 Shared mixer
 
-**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow its play cursor and playback clock.
+**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow the mixer's consumed source frontier, including resampler lookahead, rather than trailing downstream playback delay.
 **Verification**: Test
 
 ### WINE-AUD-3 Period waits

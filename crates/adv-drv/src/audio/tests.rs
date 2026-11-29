@@ -194,3 +194,173 @@ fn directsound_queues_three_default_periods_of_sixty_ms() {
     assert_eq!(3 * default, 600_000);
     assert!(minimum <= default);
 }
+
+// spec: WINE-AUD-2, WINE-AUD-3
+#[test]
+fn resampled_wasapi_stream_with_output_delay_has_no_dropouts() {
+    const SRC_RATE: u32 = 44_100;
+    const OUT_RATE: u32 = 48_000;
+    const CALLBACK_FRAMES: usize = 512;
+    const UPDATE_FRAMES: u32 = 882; // 20 ms at 44.1 kHz
+    const BUFFER_LEN: u32 = UPDATE_FRAMES * 3; // 2646 frames (OpenAL Soft 3x20ms)
+    const TONE_HZ: f64 = 440.0;
+
+    for delay_us in [10_666u64, 45_000u64] {
+        let cpu = adv_cpu::Cpu::new(PARK_ADDR, false).unwrap();
+        let mut machine = Machine::new(cpu, Registry::default(), Clock::virtual_time()).unwrap();
+        let audio = AudioControl::new(true);
+        let mut reader = audio.stream().device_reader(OUT_RATE, 2).unwrap();
+        machine.ext.insert(audio);
+        let env = &mut Env {
+            context: 0,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        };
+
+        let args = allocate(env, 4096).unwrap();
+        let fmt = args + 128;
+        // Stereo 32-bit IEEE float at 44.1 kHz, 69.66 ms ring (3072 frames), 20 ms period.
+        crate::write_words(
+            env,
+            fmt,
+            &[3 | (2 << 16), SRC_RATE, SRC_RATE * 8, 8 | (32 << 16), 0],
+        )
+        .unwrap();
+        crate::write_words(
+            env,
+            args,
+            &[
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                696_599,
+                0,
+                200_000,
+                0,
+                fmt,
+                0,
+                args + 256,
+                args + 264,
+            ],
+        )
+        .unwrap();
+        execute(env, 4, args).unwrap();
+        assert_eq!(read(env, args + 44).unwrap(), 0);
+        let id = read(env, args + 264).unwrap();
+
+        let mut source_frame = 0u64;
+        let mut refill = |env: &mut Env<'_>, want: u32| {
+            crate::write_words(env, args, &[id, 0, want, 0, args + 256]).unwrap();
+            execute(env, 10, args).unwrap();
+            assert_eq!(read(env, args + 12).unwrap(), 0);
+            let data = read(env, args + 256).unwrap();
+            let mut pcm = Vec::with_capacity(want as usize * 8);
+            for _ in 0..want {
+                let sample = (0.5
+                    * (2.0 * std::f64::consts::PI * TONE_HZ * source_frame as f64
+                        / f64::from(SRC_RATE))
+                    .sin()) as f32;
+                pcm.extend_from_slice(&sample.to_le_bytes());
+                pcm.extend_from_slice(&sample.to_le_bytes());
+                source_frame += 1;
+            }
+            env.cpu.write(data, &pcm).unwrap();
+            crate::write_words(env, args, &[id, 0, want, 0, 0]).unwrap();
+            execute(env, 11, args).unwrap();
+            assert_eq!(read(env, args + 16).unwrap(), 0);
+        };
+
+        // Pre-fill 3x20ms (2646 frames) and start playback.
+        refill(env, BUFFER_LEN);
+        crate::write_words(env, args, &[id, 0, 0]).unwrap();
+        execute(env, 6, args).unwrap();
+        assert_eq!(read(env, args + 8).unwrap(), 0);
+
+        // Interleave 512-frame 48 kHz callbacks (10.667 ms) with 20 ms WASAPI
+        // event ticks across >3 full 160 ms (7680-frame) beat cycles.
+        let mut captured = Vec::new();
+        let mut cb_buf = vec![0.0f32; CALLBACK_FRAMES * 2];
+        let mut next_cb_ns = 0u64;
+        let mut next_tick_ns = 20_000_000u64;
+        let cb_step_ns = (CALLBACK_FRAMES as u64 * 1_000_000_000) / u64::from(OUT_RATE);
+        let total_callbacks = 60usize; // 640 ms = 4 full 7680-frame cycles
+        let mut done_callbacks = 0usize;
+
+        while done_callbacks < total_callbacks {
+            if next_cb_ns <= next_tick_ns {
+                env.sys.clock.advance_to(next_cb_ns / 1_000);
+                reader.read(&mut cb_buf, delay_us);
+                captured.extend_from_slice(&cb_buf);
+                next_cb_ns += cb_step_ns;
+                done_callbacks += 1;
+            } else {
+                env.sys.clock.advance_to(next_tick_ns / 1_000);
+                crate::write_words(env, args, &[id, 0, 0, args + 256]).unwrap();
+                execute(env, 20, args).unwrap();
+                let padding = read(env, args + 256).unwrap();
+                let avail = BUFFER_LEN.saturating_sub(padding);
+                let write = avail - avail % UPDATE_FRAMES;
+                if write != 0 {
+                    refill(env, write);
+                }
+                next_tick_ns += 20_000_000;
+            }
+        }
+
+        // After SincFixedOut's initial 256-sample filter settle, every output
+        // frame must stay on the continuous 440 Hz sinusoid (zero holes/spikes).
+        let frames: Vec<f32> = captured.as_chunks::<2>().0.iter().map(|c| c[0]).collect();
+        let settle = 512usize;
+        let mut max_err = 0.0f32;
+        let mut max_zero_run = 0usize;
+        let mut zero_run = 0usize;
+        for (i, &sample) in frames.iter().enumerate().skip(settle) {
+            if sample.abs() < 1e-4 {
+                zero_run += 1;
+                max_zero_run = max_zero_run.max(zero_run);
+            } else {
+                zero_run = 0;
+            }
+            // Fit continuous phase against the 440 Hz tone using a 2-sample
+            // discrete oscillator check: y[n-1] + y[n+1] == 2*cos(w)*y[n].
+            if i + 1 < frames.len() {
+                let w = 2.0 * std::f64::consts::PI * TONE_HZ / f64::from(OUT_RATE);
+                let predicted = (2.0 * w.cos()) as f32 * sample - frames[i - 1];
+                let err = (frames[i + 1] - predicted).abs();
+                max_err = max_err.max(err);
+            }
+        }
+        assert!(
+            max_zero_run <= 2,
+            "delay_us={delay_us}: unexpected zero-hole run of {max_zero_run} frames"
+        );
+        assert!(
+            max_err < 0.01,
+            "delay_us={delay_us}: sinusoid discontinuity error {max_err} (expected < 0.01)"
+        );
+
+        // Stopping and restarting mid-stream without reset keeps cursor/consumed intact.
+        crate::write_words(env, args, &[id, 0, 0]).unwrap();
+        execute(env, 7, args).unwrap();
+        assert_eq!(read(env, args + 8).unwrap(), 0);
+        crate::write_words(env, args, &[id, 0, 0, args + 256]).unwrap();
+        execute(env, 20, args).unwrap();
+        let held_at_stop = read(env, args + 256).unwrap();
+        assert!(held_at_stop > 0);
+        execute(env, 6, args).unwrap();
+        assert_eq!(read(env, args + 8).unwrap(), 0);
+        reader.read(&mut cb_buf, delay_us);
+        crate::write_words(env, args, &[id, 0, 0, args + 256]).unwrap();
+        execute(env, 20, args).unwrap();
+        let held_after_resume = read(env, args + 256).unwrap();
+        assert!(
+            held_after_resume < held_at_stop,
+            "delay_us={delay_us}: padding must decrease after resume ({held_at_stop} -> {held_after_resume})"
+        );
+    }
+}
