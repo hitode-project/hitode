@@ -408,6 +408,8 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 
 The guest can rewrite its own memory without any record, so the records keep the same evidence with a print of each guest memory cell. A line's cells are printed once composition writes them, and a move's memory cells once the move writes them. Before a move reads guest memory, each cell it would carry is checked against its print; one whose bytes changed, or that has no print, gets an `Unknown` overwrite first. A move through guest memory that its caller cannot read carries no text. The checks read only bytes the move reads or wrote anyway.
 
+Some moves between device resources or windows repeat the last move into their destination from the same source rectangle. Such a repeat adds no record while no record has written either store since. A frame presented again from an unchanged back buffer adds no record. Moves through guest memory are checked every time, and dropped records make every move new again.
+
 `set_text_probes` names each probe by image file name, RVA and expected bytes, and binds it in the image mapped under that name. A probe stays unbound outside the image, off executable pages and on other bytes. It also stays unbound where the machine runs something else: a redirected entry, a direct body or a host thunk. When the mapped images change, the session binds the probes again before the next slice. An image is probed from the slice after the one that mapped it. Turning records off removes the probes.
 
 ## Threads

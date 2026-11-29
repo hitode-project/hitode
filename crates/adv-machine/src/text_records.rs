@@ -291,8 +291,22 @@ pub struct TextRecords {
     holdings: Holdings,
     /// The cells the records show, with prints of guest memory cells.
     guard: evidence::Evidence,
+    /// For each device resource or window, the record that last wrote it.
+    versions: std::collections::HashMap<Store, u64>,
+    /// The last move kept into each device resource or window, with the
+    /// versions of both stores after it.
+    repeats: std::collections::HashMap<Store, (Repeat, u64, u64)>,
     /// The installed probes' generation; zero before the first.
     generation: u32,
+}
+
+/// A move between device resources or windows, as a repeat must match it.
+#[derive(Clone, Copy, PartialEq)]
+struct Repeat {
+    kind: MoveKind,
+    rect: [i32; 4],
+    source: Store,
+    map: Option<Map>,
 }
 
 /// The stores that have held text since records went on.
@@ -353,9 +367,19 @@ impl TextRecords {
             self.holdings.mark(Store::Memory(*plane));
         }
         self.guard.follow(&record);
+        let written = match &record {
+            TextRecord::Move(moved) => Some(moved.destination),
+            TextRecord::Overwrite(overwrite) => Some(overwrite.store),
+            _ => None,
+        };
+        if let Some(store) = written.filter(|store| !matches!(store, Store::Memory(_))) {
+            self.versions.insert(store, record.sequence());
+        }
         if self.records.len() == Self::CAPACITY {
             self.records.pop_front();
             self.dropped += 1;
+            // A reader that lost records needs every move again.
+            self.repeats.clear();
         }
         self.records.push_back(record);
     }
@@ -407,6 +431,29 @@ impl TextRecords {
             return;
         }
         let memory = |store: Store| matches!(store, Store::Memory(_));
+        // A frame presented again from a back buffer nothing wrote since is
+        // the same move again; guest memory can change unseen, so a move
+        // through it is checked every time.
+        let repeat = match sources {
+            [(source, map)] if !memory(*source) && !memory(destination) => Some(Repeat {
+                kind,
+                rect,
+                source: *source,
+                map: *map,
+            }),
+            _ => None,
+        };
+        let version = |records: &Self, store| records.versions.get(&store).copied().unwrap_or(0);
+        if let Some(repeat) = repeat
+            && self.repeats.get(&destination)
+                == Some(&(
+                    repeat,
+                    version(self, repeat.source),
+                    version(self, destination),
+                ))
+        {
+            return;
+        }
         let mut moved = false;
         for &(source, map) in sources {
             if !self.holdings.holds(&source) || (read.is_none() && memory(destination)) {
@@ -437,6 +484,13 @@ impl TextRecords {
         }
         if !moved {
             self.overwrote(thread, destination, rect, Effect::Unknown);
+        }
+        if let Some(repeat) = repeat {
+            let versions = (version(self, repeat.source), version(self, destination));
+            self.repeats
+                .insert(destination, (repeat, versions.0, versions.1));
+        }
+        if !moved {
             return;
         }
         self.holdings.mark(destination);
@@ -984,6 +1038,73 @@ mod tests {
             .collect();
         // The texture never held text, so its upload leaves no overwrite.
         assert_eq!(overwrites, [(from, [8, 2, 12, 10])]);
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn device_moves_repeated_over_unchanged_stores_are_kept_once() {
+        let mut records = TextRecords::default();
+        let mut read = |_, bytes: &mut [u8]| {
+            bytes.fill(0);
+            true
+        };
+        let resource = |n| {
+            Store::Resource(Resource {
+                allocation: (n, 0),
+                subresource: 0,
+            })
+        };
+        let (back, window) = (resource(1), Store::Window(9));
+        let rect = [0, 0, 4, 4];
+        let map = Some(Map::offset(0, 0));
+        line(&mut records, plane(0x1000));
+        let upload = |records: &mut TextRecords, read: &mut dyn FnMut(u32, &mut [u8]) -> bool| {
+            records.moved(
+                7,
+                MoveKind::Upload,
+                back,
+                rect,
+                Store::Memory(plane(0x1000)),
+                map,
+                Some(read),
+            );
+        };
+        let present = |records: &mut TextRecords| {
+            records.moved(7, MoveKind::Present, window, rect, back, map, None);
+        };
+        upload(&mut records, &mut read);
+        present(&mut records);
+        present(&mut records);
+        // An upload is checked every time; the frame it writes is new.
+        upload(&mut records, &mut read);
+        present(&mut records);
+        present(&mut records);
+        // A present of another buffer, then the first again, are new frames.
+        records.moved(7, MoveKind::Present, window, rect, resource(2), map, None);
+        records.moved(7, MoveKind::Present, window, rect, resource(2), map, None);
+        present(&mut records);
+        let kinds: Vec<_> = records
+            .take()
+            .records
+            .into_iter()
+            .filter_map(|record| match record {
+                TextRecord::Move(moved) => Some(moved.kind),
+                TextRecord::Overwrite(_) => Some(MoveKind::Copy),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                MoveKind::Upload,
+                MoveKind::Present,
+                MoveKind::Upload,
+                MoveKind::Present,
+                // The other buffer holds no text: it overwrites the window once.
+                MoveKind::Copy,
+                MoveKind::Present,
+            ]
+        );
     }
 
     #[test]
