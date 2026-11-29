@@ -250,9 +250,10 @@ impl LockedOperation {
         address: u32,
         regs: &mut [u32; 8],
         flags: &mut u32,
+        pc: u32,
     ) -> Result<(), String> {
         let (mut next_regs, mut next_flags) = (*regs, *flags);
-        memory.update_locked(address, usize::from(self.width), |old| {
+        memory.update_locked(address, usize::from(self.width), pc, |old| {
             (next_regs, next_flags) = (*regs, *flags);
             self.evaluate(old, &mut next_regs, &mut next_flags)
         })?;

@@ -148,6 +148,37 @@ struct WriteWatch {
     watch: u64,
     /// Bytes from the window's base.
     range: std::ops::Range<usize>,
+    learning: Option<LearningWatch>,
+}
+
+struct LearningWatch {
+    generation: u64,
+    exempt: Vec<WriteExemption>,
+}
+
+/// A proved irrelevant store of a learning window at one code version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteExemption {
+    pub writer: u32,
+    pub address: u32,
+    pub len: u32,
+}
+
+/// Committed work on learning windows, independent of ordinary watches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LearningWrites {
+    pub opened: u64,
+    pub consumed: u64,
+    pub exempt: u64,
+    pub protection_switches: u64,
+}
+
+/// A bounded, immutable copy of code at a committed writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterCode {
+    pub base: u32,
+    pub writer: u32,
+    pub bytes: Vec<u8>,
 }
 
 impl WriteWatch {
@@ -231,6 +262,8 @@ pub struct Memory {
     code_only_lines: Vec<u64>,
     /// Live write watches (EXEC-WATCH-1), few at a time.
     write_watches: Vec<WriteWatch>,
+    learning_writes: LearningWrites,
+    learning_sites: Vec<(u64, u32, u64)>,
     /// What ended write watches, oldest first, until the owner takes them.
     write_events: Vec<WriteEvent>,
     plain_pages: Vec<Cell<u64>>,
@@ -506,20 +539,88 @@ impl Memory {
     /// bytes, with [`WriteEvent::Ended`]. False, watching nothing, for bytes
     /// that are not all mapped, private and ordinary, or for a name in use.
     pub fn watch_writes(&mut self, watch: u64, address: u32, len: usize) -> bool {
+        self.watch(watch, address, len, None)
+    }
+
+    /// Watch a missing source while proved irrelevant writes pass through.
+    pub fn watch_learning_writes(
+        &mut self,
+        watch: u64,
+        address: u32,
+        len: usize,
+        exempt: Vec<WriteExemption>,
+    ) -> bool {
+        let learning = LearningWatch {
+            generation: self.code_generation,
+            exempt,
+        };
+        let before = self.epoch;
+        let opened = self.watch(watch, address, len, Some(learning));
+        self.learning_writes.opened += u64::from(opened);
+        self.learning_writes.protection_switches += self.epoch - before;
+        opened
+    }
+
+    pub fn learning_writes(&self) -> LearningWrites {
+        self.learning_writes
+    }
+
+    pub fn learning_writer(&mut self, watch: u64) -> Option<u32> {
+        let at = self
+            .learning_sites
+            .iter()
+            .position(|&(id, _, _)| id == watch)?;
+        let (_, writer, generation) = self.learning_sites.remove(at);
+        (self.code_generation == generation).then_some(writer)
+    }
+
+    /// Sample code beginning at the named instruction, without paging it in.
+    pub fn sample_writer(&self, writer: u32, limit: usize) -> WriterCode {
+        let mut bytes = [0; 15];
+        let (len, _) = self.peek(writer, &mut bytes[..limit.min(15)]);
+        WriterCode {
+            base: writer,
+            writer,
+            bytes: bytes[..len].to_vec(),
+        }
+    }
+
+    /// A bulk stack store needs instruction replay to name its writer.
+    pub fn learning_write_meets(&self, address: u32, len: usize) -> bool {
+        self.range(address, len).is_ok_and(|range| {
+            self.write_watches.iter().any(|watch| {
+                watch.learning.is_some()
+                    && watch.range.start < range.end
+                    && range.start < watch.range.end
+            })
+        })
+    }
+
+    fn watch(
+        &mut self,
+        watch: u64,
+        address: u32,
+        len: usize,
+        learning: Option<LearningWatch>,
+    ) -> bool {
         let Ok(range) = self.committed(address, len) else {
             return false;
         };
+        if range.is_empty() {
+            return false;
+        }
         let pages = range.start / PAGE_SIZE..(range.end - 1) / PAGE_SIZE + 1;
         let ordinary = |page: usize| {
             self.perms[page] & SHARED == 0 && !self.resident_pages[page] && self.mapped[page]
         };
-        if range.is_empty()
-            || !pages.clone().all(ordinary)
-            || self.write_watches.iter().any(|old| old.watch == watch)
-        {
+        if !pages.clone().all(ordinary) || self.write_watches.iter().any(|old| old.watch == watch) {
             return false;
         }
-        self.write_watches.push(WriteWatch { watch, range });
+        self.write_watches.push(WriteWatch {
+            watch,
+            range,
+            learning,
+        });
         self.rewatch(pages);
         true
     }
@@ -528,7 +629,11 @@ impl Memory {
     pub fn unwatch_writes(&mut self, watch: u64) {
         if let Some(at) = self.write_watches.iter().position(|old| old.watch == watch) {
             let gone = self.write_watches.swap_remove(at);
+            let before = self.epoch;
             self.rewatch(gone.pages());
+            if gone.learning.is_some() {
+                self.learning_writes.protection_switches += self.epoch - before;
+            }
         }
     }
 
@@ -575,32 +680,57 @@ impl Memory {
     }
 
     /// End each write watch that a committed store to `range` met.
-    fn wrote(&mut self, range: std::ops::Range<usize>) {
-        self.end_watches(&range, |watch, met| WriteEvent::Wrote {
+    fn wrote(&mut self, range: std::ops::Range<usize>, writer: impl FnOnce() -> Option<u32>) {
+        self.end_watches(&range, writer, |watch, met, writer| WriteEvent::Wrote {
             watch,
             address: met.start as u32,
             len: met.len() as u32,
-            writer: None,
+            writer,
         });
     }
 
     fn end_watches(
         &mut self,
         range: &std::ops::Range<usize>,
-        event: impl Fn(u64, std::ops::Range<usize>) -> WriteEvent,
+        writer: impl FnOnce() -> Option<u32>,
+        event: impl Fn(u64, std::ops::Range<usize>, Option<u32>) -> WriteEvent,
     ) {
-        if !self.watches_writes(range) {
-            return;
-        }
         let mut pages: Option<std::ops::Range<usize>> = None;
         let base = self.base as usize;
         let events = &mut self.write_events;
+        let counts = &mut self.learning_writes;
+        let sites = &mut self.learning_sites;
+        let generation = self.code_generation;
+        let mut resolve = Some(writer);
+        let mut pc = None;
+        let mut learned = false;
         self.write_watches.retain(|watch| {
             let met = watch.range.start.max(range.start)..watch.range.end.min(range.end);
             if met.is_empty() {
                 return true;
             }
-            events.push(event(watch.watch, met.start + base..met.end + base));
+            if let Some(resolve) = resolve.take() {
+                pc = resolve();
+            }
+            if let Some(learning) = &watch.learning {
+                if learning.generation == generation
+                    && learning.exempt.iter().any(|known| {
+                        pc == Some(known.writer)
+                            && range.start + base >= known.address as usize
+                            && (range.end + base) as u64
+                                <= u64::from(known.address) + u64::from(known.len)
+                    })
+                {
+                    counts.exempt += 1;
+                    return true;
+                }
+                counts.consumed += 1;
+                if let Some(pc) = pc {
+                    sites.push((watch.watch, pc, generation));
+                }
+                learned = true;
+            }
+            events.push(event(watch.watch, met.start + base..met.end + base, pc));
             let own = watch.pages();
             pages = Some(pages.as_ref().map_or(own.clone(), |old| {
                 old.start.min(own.start)..old.end.max(own.end)
@@ -608,7 +738,11 @@ impl Memory {
             false
         });
         if let Some(pages) = pages {
+            let before = self.epoch;
             self.rewatch(pages);
+            if learned {
+                self.learning_writes.protection_switches += self.epoch - before;
+            }
         }
     }
 
@@ -756,6 +890,8 @@ impl Memory {
             code_lines: vec![0; len / PAGE_SIZE],
             code_only_lines: vec![0; len / PAGE_SIZE],
             write_watches: Vec::new(),
+            learning_writes: Default::default(),
+            learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * (len / PAGE_SIZE).div_ceil(64)],
             window_spans: None,
@@ -814,6 +950,8 @@ impl Memory {
             code_lines: vec![0; len / PAGE_SIZE],
             code_only_lines: vec![0; len / PAGE_SIZE],
             write_watches: Vec::new(),
+            learning_writes: Default::default(),
+            learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * plain_pages.div_ceil(64)],
             window_spans: None,
@@ -1213,7 +1351,7 @@ impl Memory {
         Arc::make_mut(&mut self.perms)[pages.clone()].fill(0);
         self.update_plain_pages(pages.clone());
         let bytes = pages.start * PAGE_SIZE..pages.end * PAGE_SIZE;
-        self.end_watches(&bytes, |watch, _| WriteEvent::Ended { watch });
+        self.end_watches(&bytes, || None, |watch, _, _| WriteEvent::Ended { watch });
         self.touch(addr, len);
         Ok(())
     }
@@ -2204,7 +2342,7 @@ impl Memory {
                 len,
             )
         };
-        self.wrote(dst);
+        self.wrote(dst, || None);
         Ok(())
     }
 
@@ -2223,7 +2361,7 @@ impl Memory {
             self.count_write(len);
             // SAFETY: a committed ordinary range of exclusively borrowed memory.
             unsafe { std::ptr::write_bytes(self.ptr.as_ptr().add(range.start), byte, len) };
-            self.wrote(range);
+            self.wrote(range, || None);
             return Ok(());
         }
         let mut scratch = [0; PAGE_SIZE];
@@ -2246,6 +2384,7 @@ impl Memory {
         &mut self,
         addr: u32,
         width: usize,
+        pc: u32,
         mut update: impl FnMut(u64) -> u64,
     ) -> Result<(), String> {
         let range = self.committed(addr, width)?;
@@ -2280,17 +2419,27 @@ impl Memory {
         let mut bytes = [0; 8];
         self.read_into(addr, &mut bytes[..width])?;
         let value = update(u64::from_le_bytes(bytes)).to_le_bytes();
-        self.write(addr, &value[..width])
+        self.write_by(addr, &value[..width], || Some(pc))
     }
 
     /// Host-side initialization or patch write. Bypasses guest permissions but
     /// validates mappings and updates executable-page versions. Guest stores
     /// must validate WRITE permission before using this operation.
     pub fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        self.write_by(addr, bytes, || None)
+    }
+
+    /// Publish a committed store using its own writer on an exact intersection.
+    pub fn write_by(
+        &mut self,
+        addr: u32,
+        bytes: &[u8],
+        writer: impl FnOnce() -> Option<u32>,
+    ) -> Result<(), String> {
         self.write_bytes(addr, bytes)?;
         if !self.write_watches.is_empty() {
             let start = (addr - self.base) as usize;
-            self.wrote(start..start + bytes.len());
+            self.wrote(start..start + bytes.len(), writer);
         }
         Ok(())
     }

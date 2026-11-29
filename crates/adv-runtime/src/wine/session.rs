@@ -14,6 +14,7 @@ mod host;
 mod installed;
 mod probes;
 mod registry;
+mod text_learning;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
@@ -1017,6 +1018,7 @@ impl Session {
                     self.machine.run_slice(Duration::from_millis(10))
                 };
             self.metrics.run_time += started.elapsed();
+            text_learning::observe(&mut self.machine);
             // Finished host work can wake a waiting guest; it must run now,
             // not after the next unrelated wake or deadline. A context that is
             // merely ready, such as a proven-idle poll, does not count.
@@ -1655,10 +1657,11 @@ impl Session {
     }
 
     /// Confirm delivery of the frame with this presentation serial.
-    pub fn text_frame_delivered(&self, serial: u64) {
+    pub fn text_frame_delivered(&mut self, serial: u64) {
         if let Some(mut records) = super::text_records::records(&self.machine.ext) {
             records.delivered_frame(serial);
         }
+        super::text_records::learn_writes(&self.machine.ext, &mut self.machine.cpu);
     }
 
     /// Text evidence from frames since the preceding take.

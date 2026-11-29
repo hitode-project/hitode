@@ -202,7 +202,10 @@ impl Plan {
                 if let Err(step) = crate::floating::check_access(memory, pc, address, len, true) {
                     return step;
                 }
-                if memory.write(address, &value[..len]).is_err() {
+                if memory
+                    .write_by(address, &value[..len], || Some(pc))
+                    .is_err()
+                {
                     return Step::WriteFault { pc, address };
                 }
             }

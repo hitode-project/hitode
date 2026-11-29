@@ -649,7 +649,7 @@ impl Decodes {
             .ok()
     }
 
-    pub(super) fn span(&self, pc: u32) -> Option<u32> {
+    pub(crate) fn span(&self, pc: u32) -> Option<u32> {
         Some(self.pages.get(&(pc & !0xfff))?.get(&pc)?.span)
     }
 

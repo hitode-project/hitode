@@ -173,6 +173,11 @@ fn accessible(memory: &Memory, addr: u32, len: u32, prot: Prot) -> bool {
 }
 
 impl Guest for View<'_> {
+    fn take_writer_code(&mut self, watch: u64) -> Option<adv_cpu_core::memory::WriterCode> {
+        let writer = self.memory.learning_writer(watch)?;
+        Some(self.memory.sample_writer(writer, 15))
+    }
+
     fn wants_code_images(&self) -> bool {
         cfg!(native)
     }
@@ -181,6 +186,16 @@ impl Guest for View<'_> {
     }
     fn watch_writes(&mut self, watch: u64, address: u32, len: u32) -> bool {
         self.memory.watch_writes(watch, address, len as usize)
+    }
+    fn watch_learning_writes(
+        &mut self,
+        watch: u64,
+        address: u32,
+        len: u32,
+        exempt: Vec<adv_cpu_core::memory::WriteExemption>,
+    ) -> bool {
+        self.memory
+            .watch_learning_writes(watch, address, len as usize, exempt)
     }
     fn unwatch_writes(&mut self, watch: u64) {
         self.memory.unwatch_writes(watch);
@@ -424,6 +439,10 @@ macro_rules! forward {
 }
 
 impl Guest for Cpu {
+    fn take_writer_code(&mut self, watch: u64) -> Option<adv_cpu_core::memory::WriterCode> {
+        self.inner.take_writer_code(watch)
+    }
+
     fn wants_code_images(&self) -> bool {
         cfg!(native) && self.native
     }
@@ -450,6 +469,7 @@ impl Guest for Cpu {
     forward! {
         fn register_code_image(&mut self, image: adv_cpu_core::AotImage) -> ();
         fn watch_writes(&mut self, watch: u64, address: u32, len: u32) -> bool;
+        fn watch_learning_writes(&mut self, watch: u64, address: u32, len: u32, exempt: Vec<adv_cpu_core::memory::WriteExemption>) -> bool;
         fn unwatch_writes(&mut self, watch: u64) -> ();
         fn take_write_events(&mut self) -> Vec<adv_cpu_core::memory::WriteEvent>;
         fn lock_pages(&mut self, addr: u32, len: u32) -> Result<(), PageLockError>;

@@ -207,6 +207,20 @@ pub trait Guest {
     fn watch_writes(&mut self, _watch: u64, _address: u32, _len: u32) -> bool {
         false
     }
+    /// Observe the next unexplained committed write to a learning window.
+    fn watch_learning_writes(
+        &mut self,
+        _watch: u64,
+        _address: u32,
+        _len: u32,
+        _exempt: Vec<crate::memory::WriteExemption>,
+    ) -> bool {
+        false
+    }
+    /// The immutable code of a writer whose learning window ended.
+    fn take_writer_code(&mut self, _watch: u64) -> Option<crate::memory::WriterCode> {
+        None
+    }
     /// Stop a write watch without an event.
     fn unwatch_writes(&mut self, _watch: u64) {}
     /// Take what ended write watches since the last take, in commit order.

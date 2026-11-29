@@ -212,6 +212,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 Text template matching uses hashes to find candidates and compares their immutable pixels for equality (WINE-UNIX-9).
 Its counters separate bytes read during learning and searching from bytes compared and retained.
 Text requests begin at delivered frames and follow host write versions to their sources (WINE-UNIX-10).
+Learning windows observe unexplained writes to those backings. The session analyzes immutable writer code away from execution (WINE-UNIX-11).
 
 ### adv-nt
 

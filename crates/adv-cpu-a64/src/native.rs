@@ -379,16 +379,13 @@ unsafe extern "C" fn access(
         } else {
             &scalar[..width]
         };
-        let mark = memory.write_event_mark();
         let stored = accessible(memory, address, width as u8, WRITE)
             && !memory.stores_code(address, width)
-            && memory.write(address, bytes).is_ok();
-        // A store that ended a write watch names its instruction (EXEC-WATCH-1).
-        if memory.write_event_mark() != mark
-            && let Some(site) = native.code.faults.site(site)
-        {
-            memory.stamp_write_events(mark, site.eip);
-        }
+            && memory
+                .write_by(address, bytes, || {
+                    native.code.faults.site(site).map(|site| site.eip)
+                })
+                .is_ok();
         stored.then_some(0)
     } else if width > 4 {
         (accessible(memory, address, width as u8, READ)
@@ -498,17 +495,23 @@ unsafe extern "C" fn locked_access(
         | (adjust & 0x10)
         | (direction << 10);
     let memory = unsafe { &mut *owner.memory };
-    let mark = memory.write_event_mark();
     let failed = operation
-        .update(memory, frame.address, &mut frame.regs, &mut frame.eflags)
+        .update(
+            memory,
+            frame.address,
+            &mut frame.regs,
+            &mut frame.eflags,
+            native.value_pc,
+        )
         .is_err();
-    if memory.write_event_mark() != mark {
-        memory.stamp_write_events(mark, native.value_pc);
-    }
     u32::from(failed)
 }
 
 impl Native {
+    pub(crate) fn writer_span(&self, writer: u32) -> Option<usize> {
+        self.decodes.span(writer).map(|span| span as usize)
+    }
+
     fn note_value_call(&mut self, index: u32) {
         self.value_pc = self.code.helpers[index as usize].pc;
         #[cfg(test)]
@@ -531,7 +534,6 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
     let memory = unsafe { &mut *owner.memory };
     let at = runtime.value_frame.address;
     let bytes = &mut runtime.value_frame.operand[..width as usize];
-    let mark = memory.write_event_mark();
     let ready = match phase {
         0 => {
             adv_cpu_core::floating::check_access(memory, 0, at, bytes.len(), false).is_ok()
@@ -541,29 +543,29 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
             adv_cpu_core::floating::check_access(memory, 0, at, bytes.len(), true).is_ok()
                 && !memory.stores_code(at, bytes.len())
         }
-        3 => !memory.stores_code(at, bytes.len()) && memory.write(at, bytes).is_ok(),
+        3 => {
+            !memory.stores_code(at, bytes.len())
+                && !memory.learning_write_meets(at, bytes.len())
+                && memory.write(at, bytes).is_ok()
+        }
         _ => {
-            if memory.write(at, bytes).is_err() {
+            let native = unsafe { &mut *owner.native };
+            if memory
+                .write_by(at, bytes, || Some(native.value_pc))
+                .is_err()
+            {
                 return runtime::VALUE_ACCESS_REFUSED;
             }
             // SAFETY: the write completed before the staged x87 result commits.
             let cpu = unsafe { &mut *runtime.cpu };
             cpu.x87.clone_from(&runtime.value_frame.x87);
             cpu.refresh_mmx();
-            let native = unsafe { &mut *owner.native };
             if native.code.slow_paths.is_some() {
                 native.diagnostics.x87_value_completions += 1;
             }
             true
         }
     };
-    // Only the staged value's own store follows a helper call; a stack
-    // span's store (phase 3) cannot name its instruction.
-    if phase != 3 && memory.write_event_mark() != mark {
-        // SAFETY: the owner's native state outlives its run.
-        let native = unsafe { &*owner.native };
-        memory.stamp_write_events(mark, native.value_pc);
-    }
     if ready {
         0
     } else {

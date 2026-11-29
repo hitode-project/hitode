@@ -305,7 +305,7 @@ pub(super) fn execute<const BATCH: bool>(
         if let Some((address, width, value)) = tx.write {
             // This element's complete range and permissions have been checked.
             memory
-                .write(address, &value.to_le_bytes()[..width as usize])
+                .write_by(address, &value.to_le_bytes()[..width as usize], || Some(pc))
                 .expect("validated REP element write");
         }
         state.regs = tx.regs;

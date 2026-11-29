@@ -221,6 +221,25 @@ impl Default for Interpreter {
 }
 
 impl Interpreter {
+    /// Keep the prefix of the last valid decoded block through this writer.
+    pub fn sample_writer(&self, memory: &Memory, writer: u32) -> Option<crate::memory::WriterCode> {
+        // SAFETY: `previous` is cleared before blocks are freed.
+        let block = unsafe { self.previous?.0.as_ref() };
+        if !block.instructions.iter().any(|&(pc, _)| pc == writer) || !block.revalidate(memory) {
+            return None;
+        }
+        let end = block
+            .instructions
+            .iter()
+            .find(|&&(pc, _)| pc > writer)
+            .map_or(block.bytes.len(), |&(pc, _)| (pc - block.pc) as usize);
+        Some(crate::memory::WriterCode {
+            base: block.pc,
+            writer,
+            bytes: block.bytes[..end].to_vec(),
+        })
+    }
+
     pub fn new() -> Self {
         Self::with_capacity(4096)
     }
@@ -628,7 +647,7 @@ fn execute_decoded(
             // The failed comparison is still a write access. Commit all eight
             // bytes before publishing registers or ZF, including COW failures.
             memory
-                .write(address, &value.to_le_bytes())
+                .write_by(address, &value.to_le_bytes(), || Some(pc))
                 .map_err(|_| Step::WriteFault { pc, address })?;
             (state.regs, state.eflags) = (regs, flags);
             state.eip = instruction.next;
@@ -669,7 +688,7 @@ fn execute_decoded(
         // Permissions, mapping and the complete byte range were validated.
         // The exclusive borrow prevents their changing between check/write.
         if memory
-            .write(address, &value.to_le_bytes()[..width as usize])
+            .write_by(address, &value.to_le_bytes()[..width as usize], || Some(pc))
             .is_err()
         {
             return Execution {

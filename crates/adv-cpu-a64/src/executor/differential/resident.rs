@@ -2015,6 +2015,137 @@ fn a_guest_store_names_only_the_watches_it_ended() {
     }
 }
 
+// spec: EXEC-WATCH-2
+#[test]
+fn a_learning_window_outlives_explained_writes_on_the_same_page() {
+    use adv_cpu_core::memory::{LearningWrites, WriteEvent, WriteExemption};
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(dword_ptr(edi), ecx).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+    });
+    for checks in [Checks::Adaptive, Checks::All] {
+        let mut trial = Trial::new(&image, &initial(5), "learning window", &[], |m| {
+            assert!(m.watch_learning_writes(
+                1,
+                OUTPUT,
+                16,
+                vec![WriteExemption {
+                    writer: image.head,
+                    address: OUTPUT,
+                    len: 12,
+                }]
+            ));
+            assert!(m.watch_writes(2, OUTPUT, 4));
+        });
+        trial.live.native.as_mut().unwrap().checks = checks;
+        trial.compare(256);
+        let learning = trial.live.native.as_ref().unwrap().diagnostics.clone();
+        let units = trial.live.stats.compilations;
+        let owner_calls = (learning.accesses, learning.faults);
+        let expected = if checks == Checks::All {
+            (4, 0)
+        } else {
+            (0, 4)
+        };
+        assert_eq!(owner_calls, expected);
+        for cpu in [&mut trial.live, &mut trial.reference] {
+            let event = |watch, address| WriteEvent::Wrote {
+                watch,
+                address,
+                len: 4,
+                writer: Some(image.head),
+            };
+            assert_eq!(
+                cpu.memory.take_write_events(),
+                [event(2, OUTPUT), event(1, OUTPUT + 12)]
+            );
+            assert_eq!(
+                cpu.memory.learning_writes(),
+                LearningWrites {
+                    opened: 1,
+                    consumed: 1,
+                    exempt: 3,
+                    protection_switches: 2,
+                }
+            );
+        }
+        let code = trial.live.take_writer_code(1).unwrap();
+        assert_eq!(code.writer, image.head);
+        assert!(!code.bytes.is_empty());
+        eprintln!(
+            "learned writer: {} bytes, {} access calls, {} faults, {} invalidated units, {units} compilations",
+            code.bytes.len(),
+            learning.accesses,
+            learning.faults,
+            learning.dropped_units,
+        );
+        trial.live.state = initial(5);
+        trial.reference.state = initial(5);
+        trial.compare(256);
+        let steady = &trial.live.native.as_ref().unwrap().diagnostics;
+        assert_eq!(steady.accesses, learning.accesses);
+        assert_eq!(steady.faults, learning.faults);
+        assert_eq!(steady.dropped_units, learning.dropped_units);
+        assert_eq!(trial.live.stats.compilations, units);
+        assert!(trial.live.memory.take_write_events().is_empty());
+    }
+}
+
+// spec: EXEC-WATCH-2
+#[test]
+fn a_learning_window_names_rep_prefixes_and_stack_spans() {
+    use adv_cpu_core::memory::{WriteEvent, WriteExemption};
+
+    let rep = Image::loop_body(|a, _, stop| {
+        a.rep().movsd().unwrap();
+        a.jmp(stop).unwrap();
+    });
+    let mut state = initial(2);
+    state.regs[6] = DATA;
+    state.regs[7] = DATA + HOST_PAGE as u32 - 4;
+    let first = state.regs[7];
+    let mut trial = Trial::new(&rep, &state, "REP prefix", &[], |m| {
+        assert!(m.watch_learning_writes(1, first, 4, Vec::new()));
+    });
+    for cpu in [&mut trial.live, &mut trial.reference] {
+        assert_ne!(cpu.run(trial.stop, 32).unwrap(), RunOutcome::ReachedStop);
+        assert_eq!(cpu.state.regs[1], 1);
+        assert_eq!(
+            cpu.memory.take_write_events(),
+            [WriteEvent::Wrote {
+                watch: 1,
+                address: first,
+                len: 4,
+                writer: Some(rep.head),
+            }]
+        );
+    }
+
+    let stack = Image::loop_body(|a, head, _| {
+        a.pushad().unwrap();
+        a.popad().unwrap();
+        latch(a, head);
+    });
+    let state = initial(3);
+    let slot = state.regs[4] - 32;
+    let mut trial = Trial::new(&stack, &state, "stack writer", &[], |m| {
+        assert!(m.watch_learning_writes(2, slot, 4, Vec::<WriteExemption>::new()));
+    });
+    for cpu in [&mut trial.live, &mut trial.reference] {
+        assert_eq!(cpu.run(trial.stop, 64).unwrap(), RunOutcome::ReachedStop);
+        assert_eq!(
+            cpu.memory.take_write_events(),
+            [WriteEvent::Wrote {
+                watch: 2,
+                address: slot,
+                len: 4,
+                writer: Some(stack.head),
+            }]
+        );
+    }
+}
+
 // spec: EXEC-WATCH-1, A64-MEM-7
 #[test]
 fn translated_and_string_stores_into_watched_bytes_name_their_instruction() {

@@ -93,7 +93,7 @@ pub fn execute(
                     // Every selected byte was checked before any store. Masked
                     // bytes have no memory access, including across page edges.
                     if memory
-                        .write(write.address + offset as u32, &[*byte])
+                        .write_by(write.address + offset as u32, &[*byte], || Some(pc))
                         .is_err()
                     {
                         snapshot.restore(state);
@@ -104,7 +104,7 @@ pub fn execute(
                     }
                 }
             }
-        } else if memory.write(write.address, bytes).is_err() {
+        } else if memory.write_by(write.address, bytes, || Some(pc)).is_err() {
             snapshot.restore(state);
             return Step::WriteFault {
                 pc,

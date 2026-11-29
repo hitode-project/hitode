@@ -113,6 +113,13 @@ Faults and checks on the watched page are counted as for code observations. The 
 
 The machine owner takes the events whenever it regains control from guest code, before a handler records anything, and keeps them as text records (WINE-UNIX-8).
 
+### EXEC-WATCH-2 Learning windows
+
+**Rule**: A learning window MUST survive a matching, proved irrelevant store from its admitted code generation. The first other intersecting commit MUST consume the window. An anonymous write MUST NOT match an exemption.
+**Verification**: Test
+
+Exemptions apply only to the specified window, writer, and footprint. The ordinary write watch ignores them. Consumption removes the window before the next guest store. Unmapping ends the window regardless of exemptions.
+
 ## Native computation admission
 
 ### EXEC-NATIVE-1 Verified bindings

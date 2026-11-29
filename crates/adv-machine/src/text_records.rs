@@ -369,6 +369,9 @@ pub struct TextRecords {
     delivered: VecDeque<FrameText>,
     source_requests: Vec<Sample>,
     witnesses: HashSet<u64>,
+    learning_gaps: Vec<Sample>,
+    learning_windows: std::collections::HashMap<u64, (u32, u32, Sample)>,
+    writers: Vec<(Sample, adv_cpu::memory::WriterCode)>,
 }
 
 /// A move between device resources or windows, as a repeat must match it.
@@ -720,6 +723,8 @@ impl TextRecords {
     /// Evaluate the versions of a frame known to have reached a consumer.
     pub fn delivered_frame(&mut self, serial: u64) {
         if let Some(text) = self.publications.delivered(serial) {
+            self.learning_gaps
+                .extend(text.windows.iter().flat_map(|window| &window.gaps).copied());
             self.source_requests.clear();
             self.source_requests.extend(
                 text.windows
@@ -747,6 +752,11 @@ impl TextRecords {
 
     pub fn take_delivered_frames(&mut self) -> Vec<FrameText> {
         self.delivered.drain(..).collect()
+    }
+
+    /// Take the immutable code for the windows consumed by named writers.
+    pub fn take_writers(&mut self) -> Vec<(Sample, adv_cpu::memory::WriterCode)> {
+        std::mem::take(&mut self.writers)
     }
 }
 
@@ -868,6 +878,36 @@ pub fn cancel_source_witnesses(ext: &Ext, cpu: &mut dyn adv_cpu::backend::Guest)
         for watch in records.witnesses.drain() {
             cpu.unwatch_writes(watch);
         }
+        for (watch, _) in records.learning_windows.drain() {
+            cpu.unwatch_writes(watch);
+        }
+    }
+}
+
+/// Begin learning at the backing of a delivered unresolved field.
+pub fn learn_writes(ext: &Ext, cpu: &mut dyn adv_cpu::backend::Guest) {
+    let Some(mut records) = records(ext) else {
+        return;
+    };
+    for gap in std::mem::take(&mut records.learning_gaps) {
+        let (Store::Memory(plane), Some(rect)) = (gap.store, gap.rect) else {
+            continue;
+        };
+        let Some((address, len)) = evidence::byte_span(plane, rect) else {
+            continue;
+        };
+        if records
+            .learning_windows
+            .values()
+            .any(|&(at, width, _)| (at, width) == (address, len))
+        {
+            continue;
+        }
+        records.watches += 1;
+        let watch = records.watches;
+        if cpu.watch_learning_writes(watch, address, len, Vec::new()) {
+            records.learning_windows.insert(watch, (address, len, gap));
+        }
     }
 }
 
@@ -902,6 +942,11 @@ pub(crate) fn took_writes(sys: &Sys, ext: &Ext, cpu: &mut dyn adv_cpu::backend::
         };
         if records.witnesses.remove(&watch) {
             records.guard.end_witness(watch);
+        }
+        if let Some((_, _, gap)) = records.learning_windows.remove(&watch)
+            && let Some(code) = cpu.take_writer_code(watch)
+        {
+            records.writers.push((gap, code));
         }
         let sequence = records.sequence();
         records.push(TextRecord::Watch(WatchEnded {

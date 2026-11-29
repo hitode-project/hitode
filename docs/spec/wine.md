@@ -430,6 +430,13 @@ Submitting a frame stages its roots. The compositor latch or a capture confirms 
 
 An exact pixel match returns every code with the same immutable template. A write witness can preserve source evidence through guest storage until a modification or unmapping. An unchecked memory interval or an unproved draw can supply predictions.
 
+### WINE-UNIX-11 Writer dependency discovery
+
+**Rule**: A learning request MUST start from a delivered unresolved field. A writer slice MUST use the committed writer's code generation and verified instruction boundaries. An unresolved dependency MUST remain open.
+**Verification**: Test
+
+A stored constant can depend on control flow. An indexed load identifies a data dependency, while assigning it text semantics requires a typed source and a presented use.
+
 ## Threads
 
 ### WINE-THR-1 One scheduling authority
