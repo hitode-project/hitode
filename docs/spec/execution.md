@@ -98,7 +98,7 @@ A hit holds the general registers and each span its probe's recipe names. They a
 
 A REP that faults or single-steps between elements keeps its attempt. A thread that leaves a started REP abandons it, and so does one that carries it across a new installation. When the bytes at a probe's address change, the probe reports once that it went stale and then records nothing.
 
-Counts separate published, lost, failed, abandoned and stale hits, and bytes read. A terminated span counts every byte peeked, including those past the terminator. The interpreter ends cached blocks and first visits before each probed instruction, so the owner runs that instruction alone. An engine that cannot run probes on every path refuses to install them. Translated code publishes its own hits under A64-CTL-16.
+Counts separate published, lost, failed, abandoned and stale hits, and bytes read. A terminated span stops reading at its terminator and counts the terminator bytes. The interpreter ends cached blocks and first visits before each probed instruction, so the owner runs that instruction alone. An engine that cannot run probes on every path refuses to install them. Translated code publishes its own hits under A64-CTL-16.
 
 ### EXEC-PROBE-2 Learned probe dependencies
 

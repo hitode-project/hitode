@@ -276,7 +276,7 @@ fn probed_instructions_record_each_commit_in_order_with_host_calls() {
     assert_eq!((regs[0].1[0], regs[1].1[1], regs[3].1[1]), (0, 1, 2));
     assert_eq!(regs[2].1[0], u32::from_le_bytes(*b"Hi\0\0"));
     assert_eq!(cpu.probe_counts().published, 4);
-    assert_eq!(cpu.probe_counts().bytes, 512);
+    assert_eq!(cpu.probe_counts().bytes, 6);
 }
 
 // spec: EXEC-WATCH-2

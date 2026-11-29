@@ -682,25 +682,23 @@ pub fn peek_line(
     mut pointer: u32,
     mut peek: impl FnMut(u32, &mut [u8]) -> usize,
 ) -> Option<String> {
-    const MAX_BYTES: usize = 1024 * 1024;
-    let mut bytes = [0; probe::SPAN_BYTES];
-    let mut prefix = Vec::new();
-    for _ in (0..MAX_BYTES).step_by(probe::SPAN_BYTES) {
-        let len = peek(pointer, &mut bytes);
-        let units = bytes[..len].as_chunks::<2>().0;
-        if let Some(end) = units.iter().position(|&unit| unit == [0; 2]) {
-            let tail = units[..end].iter().copied().map(u16::from_le_bytes);
-            return char::decode_utf16(prefix.into_iter().chain(tail))
-                .collect::<Result<String, _>>()
-                .ok();
-        }
-        if len < bytes.len() {
+    const MAX_UNITS: usize = 512 * 1024;
+    let mut ended = false;
+    let units = std::iter::from_fn(|| {
+        let mut bytes = [0; 2];
+        if peek(pointer, &mut bytes) != bytes.len() {
             return None;
         }
-        prefix.extend(units.iter().copied().map(u16::from_le_bytes));
-        pointer = pointer.checked_add(len as u32)?;
-    }
-    None
+        let unit = u16::from_le_bytes(bytes);
+        if unit == 0 {
+            ended = true;
+            return None;
+        }
+        pointer = pointer.checked_add(2)?;
+        Some(unit)
+    });
+    let text = char::decode_utf16(units.take(MAX_UNITS)).collect::<Result<String, _>>();
+    if ended { text.ok() } else { None }
 }
 
 /// The calling guest thread's ID, from its TEB client ID.

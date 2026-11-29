@@ -193,42 +193,80 @@ fn read(
     memory: &Memory,
     out: &mut [u8; SPAN_BYTES],
 ) -> (Captured, usize) {
-    let (want, unit) = match span.length {
-        Length::Bytes(len) => (usize::from(len), 0),
+    let want = match span.length {
+        Length::Bytes(len) => usize::from(len),
         Length::Register { reg, unit } => {
             let len = u64::from(reg.read(&state.regs)) * u64::from(unit);
-            (usize::try_from(len).unwrap_or(usize::MAX), 0)
+            usize::try_from(len).unwrap_or(usize::MAX)
         }
-        Length::Terminated { unit } => (usize::MAX, usize::from(unit.max(1))),
+        Length::Terminated { unit } => {
+            let unit = usize::from(unit);
+            let mut read = 0;
+            for bytes in out.chunks_exact_mut(unit) {
+                let Some(at) = address.checked_add(read as u32) else {
+                    return (
+                        Captured {
+                            address,
+                            len: read as u16,
+                            end: End::Unreadable,
+                        },
+                        read,
+                    );
+                };
+                let (copied, stop) = memory.peek(at, bytes);
+                if let Some(stop) = stop {
+                    return (
+                        Captured {
+                            address,
+                            len: read as u16,
+                            end: unready(stop),
+                        },
+                        read + copied,
+                    );
+                }
+                if bytes.iter().all(|&byte| byte == 0) {
+                    return (
+                        Captured {
+                            address,
+                            len: read as u16,
+                            end: End::Terminated,
+                        },
+                        read + unit,
+                    );
+                }
+                read += unit;
+            }
+            return (
+                Captured {
+                    address,
+                    len: read as u16,
+                    end: End::Truncated,
+                },
+                read,
+            );
+        }
     };
     let (read, stop) = memory.peek(address, &mut out[..want.min(SPAN_BYTES)]);
-    let mut end = match stop {
-        Some(crate::memory::Unready::Unreadable) => End::Unreadable,
-        Some(crate::memory::Unready::NotRead) => End::NotReady,
+    let end = match stop {
+        Some(stop) => unready(stop),
         None if want > SPAN_BYTES => End::Truncated,
         None => End::Complete,
     };
-    let mut len = read;
-    if unit != 0 {
-        let whole = len - len % unit;
-        if let Some(at) = out[..whole]
-            .chunks_exact(unit)
-            .position(|chunk| chunk.iter().all(|&byte| byte == 0))
-        {
-            len = at * unit;
-            end = End::Terminated;
-        } else {
-            len = whole;
-        }
-    }
     (
         Captured {
             address,
-            len: len as u16,
+            len: read as u16,
             end,
         },
         read,
     )
+}
+
+fn unready(stop: crate::memory::Unready) -> End {
+    match stop {
+        crate::memory::Unready::Unreadable => End::Unreadable,
+        crate::memory::Unready::NotRead => End::NotReady,
+    }
 }
 
 /// What the execution owner reports to its sink.

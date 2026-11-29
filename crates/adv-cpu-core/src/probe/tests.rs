@@ -74,7 +74,16 @@ fn spans_follow_their_recipes_within_their_bounds() {
     assert_eq!(hit.spans[0].unwrap().end, End::Terminated);
     assert_eq!(hit.bytes(1), b"tail");
     assert_eq!(hit.spans[1].unwrap().end, End::Complete);
-    assert_eq!(counts.bytes, 260);
+    assert_eq!(counts.bytes, 10);
+
+    // An unaligned word may cross into an unreadable page.
+    let boundary = PAGE_SIZE as u32 - 3;
+    memory.write(DATA + boundary, &[b'A', 0, b'B']).unwrap();
+    let words = probe([span(boundary, Length::Terminated { unit: 2 }), None]);
+    let (hit, counts) = captured(&words, &state, &memory);
+    assert_eq!(hit.bytes(0), b"A\0");
+    assert_eq!(hit.spans[0].unwrap().end, End::Unreadable);
+    assert_eq!(counts.bytes, 3);
 
     // A count past the bound and a span past readable memory both stop short.
     state.regs[1] = 1000;
