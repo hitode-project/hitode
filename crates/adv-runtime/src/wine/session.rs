@@ -1598,6 +1598,20 @@ impl Session {
         )
     }
 
+    /// Whether the session failed because a `.NET` / CLR program required
+    /// Wine Mono, which Hitode does not bundle.
+    pub fn missing_dotnet_runtime(&self, exit_code: Option<u32>) -> bool {
+        if has_missing_dotnet_log(&self.wine_logs.borrow()) {
+            return true;
+        }
+        exit_code == Some(u32::MAX)
+            && self
+                .settings
+                .exe
+                .as_deref()
+                .is_some_and(imports_dotnet_entry)
+    }
+
     /// Web and mail addresses the guest asked to open since the last call.
     pub fn take_links(&mut self) -> Vec<String> {
         std::mem::take(&mut self.links.borrow_mut().0)
@@ -1892,6 +1906,30 @@ fn missing_import(exe: &Path, system: &Path) -> Option<String> {
     None
 }
 
+fn has_missing_dotnet_log(logs: &adv_nt::unix::WineLogCounts) -> bool {
+    logs.entries.keys().any(|(level, channel, func)| {
+        level == "err" && channel == "mscoree" && func == "CLRRuntimeInfo_GetRuntimeHost"
+    })
+}
+
+fn imports_dotnet_entry(exe: &Path) -> bool {
+    let Ok(image) = std::fs::read(exe) else {
+        return false;
+    };
+    let Ok(pe) = adv_pe::Pe::parse(&image) else {
+        return false;
+    };
+    let Ok(imports) = pe.imports() else {
+        return false;
+    };
+    imports.iter().any(|module| {
+        module.dll.eq_ignore_ascii_case("mscoree.dll")
+            && module.imports.iter().any(|imp| {
+                matches!(&imp.name, adv_pe::ImportName::Name { name, .. } if name == "_CorExeMain")
+            })
+    })
+}
+
 #[cfg(test)]
 mod import_tests {
     use adv_pe::{Import, ImportModule, ImportName, write::DllWriter};
@@ -1910,6 +1948,69 @@ mod import_tests {
             .collect();
         writer.imports(&modules).unwrap();
         writer.finish().unwrap()
+    }
+
+    fn named_image(name: &str, imports: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = DllWriter::new(name, 0x40_0000);
+        let modules: Vec<ImportModule> = imports
+            .iter()
+            .map(|(dll, func)| ImportModule {
+                dll: (*dll).to_string(),
+                imports: vec![Import {
+                    name: ImportName::Name {
+                        hint: 0,
+                        name: (*func).to_string(),
+                    },
+                    iat_rva: 0,
+                }],
+            })
+            .collect();
+        writer.imports(&modules).unwrap();
+        writer.finish().unwrap()
+    }
+
+    // spec: HOST-LIB-9
+    #[test]
+    fn missing_dotnet_runtime_is_detected_from_wine_logs_or_cor_entry_import() {
+        let mut logs = adv_nt::unix::WineLogCounts::default();
+        assert!(!super::has_missing_dotnet_log(&logs));
+        logs.entries.insert(
+            (
+                "fixme".into(),
+                "mscoree".into(),
+                "CLRRuntimeInfo_GetRuntimeHost".into(),
+            ),
+            1,
+        );
+        assert!(!super::has_missing_dotnet_log(&logs));
+        logs.entries.insert(
+            (
+                "err".into(),
+                "mscoree".into(),
+                "CLRRuntimeInfo_GetRuntimeHost".into(),
+            ),
+            1,
+        );
+        assert!(super::has_missing_dotnet_log(&logs));
+
+        let root = std::env::temp_dir().join(format!("adv-dotnet-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let managed = root.join("launcher.exe");
+        std::fs::write(
+            &managed,
+            named_image("launcher.exe", &[("MSCOREE.DLL", "_CorExeMain")]),
+        )
+        .unwrap();
+        let native = root.join("game.exe");
+        std::fs::write(
+            &native,
+            named_image("game.exe", &[("kernel32.dll", "ExitProcess")]),
+        )
+        .unwrap();
+        assert!(super::imports_dotnet_entry(&managed));
+        assert!(!super::imports_dotnet_entry(&native));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // spec: HOST-LIB-9
