@@ -793,7 +793,10 @@ impl Backend for Cpu {
         }
     }
 
-    fn set_probes(&mut self, probes: Vec<adv_cpu_core::probe::Probe>) -> Result<(), String> {
+    fn set_probes(
+        &mut self,
+        probes: Vec<adv_cpu_core::probe::Probe>,
+    ) -> Vec<adv_cpu_core::probe::Refusal> {
         self.inner.set_probes(probes)
     }
 

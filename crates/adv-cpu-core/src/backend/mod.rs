@@ -741,14 +741,14 @@ pub trait Backend: Guest {
     /// Drop any translated code overlapping `[addr, addr+len)` (after the host patches code).
     fn invalidate_code(&mut self, addr: u32, len: u32);
 
-    /// Install `probes` in place of the installed ones (EXEC-PROBE-1), at
-    /// a point where the owner is not running guest code.
-    fn set_probes(&mut self, probes: Vec<crate::probe::Probe>) -> Result<(), String> {
-        if probes.is_empty() {
-            Ok(())
-        } else {
-            Err("this backend does not run probes".into())
-        }
+    /// Install the probes of `probes` it can run in place of the installed
+    /// ones (EXEC-PROBE-1), at a point where the owner is not running guest
+    /// code; the others are refused.
+    fn set_probes(&mut self, probes: Vec<crate::probe::Probe>) -> Vec<crate::probe::Refusal> {
+        let refuse = |probe: &crate::probe::Probe| {
+            crate::probe::Refusal::new(probe, "this backend does not run probes")
+        };
+        probes.iter().map(refuse).collect()
     }
 
     /// Probe outcomes since the probes were installed.

@@ -207,19 +207,29 @@ impl Executor {
     /// Install `probes` in place of the installed ones (EXEC-PROBE-1).
     /// An executor that translates refuses instructions whose commit its
     /// code cannot see.
-    pub fn set_probes(&mut self, probes: Vec<adv_cpu_core::probe::Probe>) -> Result<(), String> {
+    pub fn set_probes(
+        &mut self,
+        mut probes: Vec<adv_cpu_core::probe::Probe>,
+    ) -> Vec<adv_cpu_core::probe::Refusal> {
+        #[allow(unused_mut)]
+        let mut refused = Vec::new();
         #[cfg(native)]
         if self.native.is_some() {
-            probes.iter().try_for_each(translatable)?;
+            probes.retain(|probe| {
+                let reason = untranslatable(probe);
+                refused.extend(reason.map(|reason| Refusal::new(probe, reason)));
+                reason.is_none()
+            });
         }
-        let probes = adv_cpu_core::probe::Probes::new(probes)?;
+        let (probes, invalid) = adv_cpu_core::probe::Probes::new(probes);
+        refused.extend(invalid);
         #[cfg(native)]
         if let Some(native) = &mut self.native {
             native.set_probes(probes.addresses().collect());
         }
         self.state.probe = None;
         self.interpreter.set_probes(probes);
-        Ok(())
+        refused
     }
 
     pub fn probe_counts(&self) -> adv_cpu_core::probe::Counts {
@@ -1019,22 +1029,24 @@ impl Executor {
     }
 }
 
-/// Whether translated code can see `probe`'s instruction commit: not a
-/// return or indirect transfer, whose commit is inside a dispatch, and not
-/// an x87 instruction, whose stack stays in host registers. A conditional
-/// branch publishes as it starts, so it can only read its inputs.
+/// Why translated code cannot see `probe`'s instruction commit: a return
+/// or indirect transfer commits inside a dispatch, and an x87 instruction
+/// keeps its stack in host registers. A conditional branch publishes as it
+/// starts, so it can only read its inputs.
 #[cfg(native)]
-fn translatable(probe: &adv_cpu_core::probe::Probe) -> Result<(), String> {
+use adv_cpu_core::probe::Refusal;
+
+#[cfg(native)]
+fn untranslatable(probe: &adv_cpu_core::probe::Probe) -> Option<&'static str> {
     use adv_cpu_core::probe::{Flow, Timing};
-    let refuse = |why: &str| Err(format!("probe {} at {:#x}: {why}", probe.id, probe.pc));
     match Flow::of(&probe.bytes, probe.pc) {
-        None => refuse("not an instruction"),
-        Some(Flow::Indirect) => refuse("a return or indirect transfer"),
+        None => Some("not an instruction"),
+        Some(Flow::Indirect) => Some("a return or indirect transfer"),
         Some(Flow::Conditional) if probe.timing == Timing::Outputs => {
-            refuse("a conditional branch's outputs")
+            Some("a conditional branch's outputs")
         }
-        _ if adv_cpu_core::probe::floating(&probe.bytes) => refuse("an x87 instruction"),
-        _ => Ok(()),
+        _ if adv_cpu_core::probe::floating(&probe.bytes) => Some("an x87 instruction"),
+        _ => None,
     }
 }
 

@@ -262,39 +262,63 @@ pub struct Probes {
     pub counts: Counts,
 }
 
+/// A probe an engine would not install, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub id: u32,
+    pub reason: String,
+}
+
+impl Refusal {
+    pub fn new(probe: &Probe, reason: impl Into<String>) -> Self {
+        Self {
+            id: probe.id,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Why `probe` cannot be installed: its bytes are not one instruction, or
+/// a span asks for more than a hit holds.
+fn refusal(probe: &Probe) -> Option<String> {
+    let len = probe.bytes.len();
+    if instruction_len(&probe.bytes, probe.pc) != Some(len) {
+        return Some(format!("{len} bytes are not one instruction"));
+    }
+    probe.spans.iter().flatten().find_map(|span| {
+        let unit = match span.length {
+            Length::Bytes(len) if usize::from(len) <= SPAN_BYTES => 1,
+            Length::Bytes(len) => return Some(format!("a span asks for {len} bytes")),
+            Length::Register { unit, .. } | Length::Terminated { unit } => unit,
+        };
+        (!matches!(unit, 1 | 2 | 4)).then(|| format!("a span uses {unit}-byte units"))
+    })
+}
+
 impl Probes {
-    /// Validate `probes`: one per address, with bounded spans.
-    pub fn new(probes: Vec<Probe>) -> Result<Self, String> {
+    /// The valid probes of `probes`, one per address, and the refused ones.
+    pub fn new(probes: Vec<Probe>) -> (Self, Vec<Refusal>) {
         let mut by_pc = FxHashMap::default();
+        let mut refused = Vec::new();
         for probe in probes {
-            if instruction_len(&probe.bytes, probe.pc) != Some(probe.bytes.len()) {
-                let len = probe.bytes.len();
-                return Err(format!(
-                    "probe {}: {len} bytes are not one instruction",
-                    probe.id
-                ));
+            if let Some(reason) = refusal(&probe) {
+                refused.push(Refusal::new(&probe, reason));
+                continue;
             }
-            for span in probe.spans.iter().flatten() {
-                let unit = match span.length {
-                    Length::Bytes(len) if usize::from(len) <= SPAN_BYTES => 1,
-                    Length::Bytes(len) => {
-                        return Err(format!("probe {} asks for {len} bytes", probe.id));
-                    }
-                    Length::Register { unit, .. } | Length::Terminated { unit } => unit,
-                };
-                if !matches!(unit, 1 | 2 | 4) {
-                    return Err(format!("probe {} uses {unit}-byte units", probe.id));
+            match by_pc.entry(probe.pc) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    refused.push(Refusal::new(&probe, "another probe is at its address"));
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(probe);
                 }
             }
-            let (id, pc) = (probe.id, probe.pc);
-            if by_pc.insert(pc, probe).is_some() {
-                return Err(format!("two probes at {pc:#x}, the second is {id}"));
-            }
         }
-        Ok(Self {
+        let probes = Self {
             by_pc,
             ..Self::default()
-        })
+        };
+        (probes, refused)
     }
 
     pub fn is_empty(&self) -> bool {

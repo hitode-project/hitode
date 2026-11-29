@@ -115,17 +115,19 @@ fn probed_instructions_record_each_commit_in_order_with_host_calls() {
     let end = CODE + code.len() as u32;
     let mut cpu = executor(&code);
     let terminated = Length::Terminated { unit: 1 };
-    cpu.set_probes(vec![
-        probe(
-            1,
-            again,
-            &[0x8b, 0x06],
-            Timing::Inputs,
-            at(Some(ESI), 0, terminated),
-        ),
-        probe(2, again + 4, &[0x41], Timing::Outputs, None),
-    ])
-    .unwrap();
+    assert_eq!(
+        cpu.set_probes(vec![
+            probe(
+                1,
+                again,
+                &[0x8b, 0x06],
+                Timing::Inputs,
+                at(Some(ESI), 0, terminated),
+            ),
+            probe(2, again + 4, &[0x41], Timing::Outputs, None),
+        ]),
+        []
+    );
     let log = Rc::default();
     let mut recorder = Recorder(Rc::clone(&log));
     assert_eq!(
@@ -170,8 +172,10 @@ fn a_rep_records_once_across_slices_and_saved_contexts() {
     let end = CODE + code.len() as u32;
     let mut cpu = executor(&code);
     cpu.memory.map(SPARE, 0x1000, READ | WRITE).unwrap();
-    cpu.set_probes(vec![probe(5, rep, &[0xf3, 0xa4], Timing::Inputs, None)])
-        .unwrap();
+    assert_eq!(
+        cpu.set_probes(vec![probe(5, rep, &[0xf3, 0xa4], Timing::Inputs, None)]),
+        []
+    );
     let log = Rc::default();
     let mut recorder = Recorder(Rc::clone(&log));
     assert_eq!(run(&mut cpu, &mut recorder, end, 103), RunOutcome::Budget);
@@ -212,8 +216,10 @@ fn faulting_attempts_and_stale_probes_record_nothing() {
     code.extend(SPARE.to_le_bytes());
     let end = CODE + code.len() as u32;
     let mut cpu = executor(&code);
-    cpu.set_probes(vec![probe(9, CODE, &code, Timing::Outputs, None)])
-        .unwrap();
+    assert_eq!(
+        cpu.set_probes(vec![probe(9, CODE, &code, Timing::Outputs, None)]),
+        []
+    );
     let log = Rc::default();
     let mut recorder = Recorder(Rc::clone(&log));
     assert!(matches!(
@@ -290,7 +296,7 @@ fn translated_code_records_each_commit_without_the_interpreter() {
         probe(2, again + 4, &[0x41], Timing::Outputs, None),
         probe(4, again + 9, &[0x75, 0xf5], Timing::Inputs, None),
     ];
-    cpu.set_probes(probes.clone()).unwrap();
+    assert_eq!(cpu.set_probes(probes.clone()), []);
     let log = Rc::default();
     let mut recorder = Recorder(Rc::clone(&log));
     assert_eq!(
@@ -330,7 +336,7 @@ fn translated_code_records_each_commit_without_the_interpreter() {
 
     // Removing them drops the probed units; installing them again over
     // translated code brings them back.
-    cpu.set_probes(Vec::new()).unwrap();
+    assert_eq!(cpu.set_probes(Vec::new()), []);
     log.borrow_mut().clear();
     cpu.state.eip = CODE;
     assert_eq!(
@@ -338,7 +344,7 @@ fn translated_code_records_each_commit_without_the_interpreter() {
         RunOutcome::ReachedStop
     );
     assert_eq!(order(&log.borrow()), [146].repeat(100));
-    cpu.set_probes(probes).unwrap();
+    assert_eq!(cpu.set_probes(probes), []);
     log.borrow_mut().clear();
     cpu.state.eip = CODE;
     assert_eq!(
@@ -384,12 +390,14 @@ fn translated_calls_rep_and_faults_commit_once() {
         .flat_map(|n| if n == 30 { 0x7000_0000 } else { DATA }.to_le_bytes())
         .collect();
     cpu.memory.write(TABLE, &table).unwrap();
-    cpu.set_probes(vec![
-        probe(1, again, &call_bytes, Timing::Outputs, None),
-        probe(2, rep, &[0xf3, 0xa4], Timing::Inputs, None),
-        probe(3, load, &[0x8b, 0x02], Timing::Inputs, None),
-    ])
-    .unwrap();
+    assert_eq!(
+        cpu.set_probes(vec![
+            probe(1, again, &call_bytes, Timing::Outputs, None),
+            probe(2, rep, &[0xf3, 0xa4], Timing::Inputs, None),
+            probe(3, load, &[0x8b, 0x02], Timing::Inputs, None),
+        ]),
+        []
+    );
     let log = Rc::default();
     let mut recorder = Recorder(Rc::clone(&log));
     let outcome = run(&mut cpu, &mut recorder, end, 1 << 20);
@@ -428,9 +436,9 @@ fn translating_executors_refuse_what_they_cannot_see_commit() {
         &[0x66, 0xdd, 0x00],
     ] {
         let refused = cpu.set_probes(vec![probe(1, CODE, bytes, Timing::Inputs, None)]);
-        assert!(refused.is_err(), "{bytes:x?}");
+        assert_eq!(refused.len(), 1, "{bytes:x?}");
     }
     let branch = |timing| vec![probe(1, CODE, &[0x75, 0x00], timing, None)];
-    assert!(cpu.set_probes(branch(Timing::Outputs)).is_err());
-    assert!(cpu.set_probes(branch(Timing::Inputs)).is_ok());
+    assert_eq!(cpu.set_probes(branch(Timing::Outputs)).len(), 1);
+    assert_eq!(cpu.set_probes(branch(Timing::Inputs)), []);
 }

@@ -166,14 +166,16 @@ fn installed_probes_are_checked() {
         address: at_esi(0),
         length: Length::Bytes(SPAN_BYTES as u16 + 1),
     };
-    assert!(Probes::new(vec![probe([Some(span), None])]).is_err());
+    let refused = |probes| Probes::new(probes).1.len();
+    assert_eq!(refused(vec![probe([Some(span), None])]), 1);
     let span = Span {
         length: Length::Terminated { unit: 3 },
         ..span
     };
-    assert!(Probes::new(vec![probe([Some(span), None])]).is_err());
-    assert!(Probes::new(vec![probe([None; SPANS]), probe([None; SPANS])]).is_err());
-    let probes = Probes::new(vec![probe([None; SPANS])]).unwrap();
+    assert_eq!(refused(vec![probe([Some(span), None])]), 1);
+    // The second probe at an address is refused, the first installed.
+    let (probes, refused) = Probes::new(vec![probe([None; SPANS]), probe([None; SPANS])]);
+    assert_eq!(refused.len(), 1);
     assert!(probes.at(0x1000) && !probes.at(0x1001));
 }
 
