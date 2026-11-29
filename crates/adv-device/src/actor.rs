@@ -95,6 +95,29 @@ pub struct RingState {
     observed: AtomicU64,
 }
 impl RingState {
+    /// Monotonic source byte frontier already consumed from guest ring memory
+    /// by the mixer (including resampler lookahead and staging), for the given
+    /// playback generation. Returns `None` until the mixer publishes that
+    /// generation.
+    pub fn consumed(&self, generation: u64) -> Option<u64> {
+        let (epoch, write) = loop {
+            let sequence = self.sequence.load(Ordering::Acquire);
+            if sequence & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snapshot = (
+                self.generation.load(Ordering::Relaxed),
+                self.write_position.load(Ordering::Relaxed),
+            );
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.sequence.load(Ordering::Relaxed) == sequence {
+                break snapshot;
+            }
+        };
+        (epoch == generation).then_some(write)
+    }
+
     pub fn cursor(&self, now: u64, generation: u64) -> Option<u32> {
         self.cursors_at(now, now, generation).map(|(play, _)| play)
     }
@@ -2374,5 +2397,69 @@ mod tests {
             play < 4_000,
             "explicit seek to 0 must reset monotonic floor, got {play}"
         );
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn unbuffered_resampled_ring_consumed_includes_resampler_lookahead() {
+        const SRC_RATE: u32 = 44_100;
+        const OUT_RATE: u32 = 48_000;
+        const RING_FRAMES: u32 = 3_072;
+        const RING_BYTES: u32 = RING_FRAMES * 4;
+        const CALLBACK_FRAMES: usize = 512;
+
+        struct RingSamples;
+        impl SharedReadView for RingSamples {
+            fn len(&self) -> usize {
+                RING_BYTES as usize
+            }
+            fn load_u8(&self, _index: usize) -> u8 {
+                0
+            }
+        }
+
+        let control = AudioControl::new(true);
+        let state = control
+            .add_unbuffered_ring(
+                1,
+                RingConfig {
+                    view: Arc::new(RingSamples),
+                    bytes: RING_BYTES,
+                    channels: 2,
+                    bits: 16,
+                    float: false,
+                    frequency: SRC_RATE,
+                    output_rate: OUT_RATE,
+                    notifications: vec![],
+                },
+            )
+            .unwrap();
+        assert!(control.play_ring_at(1, true, 1, Some(0)));
+        assert_eq!(state.consumed(1), None);
+
+        let mut reader = control.stream().device_reader(OUT_RATE, 2).unwrap();
+        let mut out = vec![0.0f32; CALLBACK_FRAMES * 2];
+
+        // Even with a 45 ms downstream hardware delay, consumed() reports the
+        // mixer's actual source read frontier including SincFixedOut lookahead.
+        reader.read(&mut out, 45_000);
+        let first = state.consumed(1).expect("published consumed frontier") / 4;
+        let phase_frames =
+            (u64::from(CALLBACK_FRAMES as u32) * u64::from(SRC_RATE)) / u64::from(OUT_RATE);
+        assert!(
+            first > phase_frames + 100,
+            "consumed frontier {first} must include resampler lookahead beyond phase {phase_frames}"
+        );
+
+        let mut prev = first;
+        for _ in 0..20 {
+            reader.read(&mut out, 45_000);
+            let next = state.consumed(1).expect("monotonic consumed frontier") / 4;
+            assert!(
+                next > prev,
+                "consumed frontier must advance monotonically across callbacks ({prev} -> {next})"
+            );
+            prev = next;
+        }
     }
 }
