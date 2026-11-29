@@ -90,6 +90,9 @@ impl Interpreter {
             let count = state.regs[1];
             let execution =
                 execute_decoded(&decoded, state, memory, fuel - visit.execution.units, None);
+            if memory.has_write_events() {
+                memory.stamp_write_events(pc);
+            }
             if let Some(retired) = &mut self.frame_retired {
                 *retired += retired_instruction(&decoded, execution, state, pc);
                 self.frame_rep_elements += rep_elements(&decoded, count, state);

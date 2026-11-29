@@ -2054,6 +2054,8 @@ impl Dispatch<'_> {
         res: Result<(), Parked>,
         frame_before: u32,
     ) -> TrapAction {
+        // Watches the handler's own writes ended (EXEC-WATCH-1).
+        text_records::took_writes(self.sys, self.ext, cpu);
         match res {
             Ok(()) if self.yield_on_frame && self.sys.completed_frames != frame_before => {
                 // Return/Call has already committed its stack and continuation state.
@@ -2214,6 +2216,7 @@ impl TrapHandler for Dispatch<'_> {
     }
 
     fn on_host_call(&mut self, cpu: &mut dyn Guest, thunk: u32) -> TrapAction {
+        text_records::took_writes(self.sys, self.ext, cpu);
         let frame_before = self.sys.completed_frames;
         cpu.set_reg(Reg::Esp, cpu.reg(Reg::Esp).wrapping_add(4));
         let res = self.host_call(cpu, thunk);
@@ -2255,6 +2258,7 @@ impl TrapHandler for Dispatch<'_> {
     }
 
     fn on_trap(&mut self, cpu: &mut dyn Guest, vector: u8) -> TrapAction {
+        text_records::took_writes(self.sys, self.ext, cpu);
         let frame_before = self.sys.completed_frames;
         let eip = cpu.reg(Reg::Eip);
         let res = if vector != adv_cpu::backend::asm::TRAP_VECTOR {
@@ -3360,6 +3364,7 @@ impl<B: Backend> Machine<B> {
             let retired_before = self.cpu.retired_instructions();
             let exit = self.cpu.run(&mut d);
             let parked = d.parked.take();
+            text_records::took_writes(&self.sys, &self.ext, &mut self.cpu);
             let run_elapsed = run_started.elapsed();
             let retired = self.cpu.retired_instructions() - retired_before;
             if let Some(c) = self.sys.contexts.get_mut(id as usize) {

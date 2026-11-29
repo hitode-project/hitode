@@ -1952,6 +1952,75 @@ fn a_store_away_from_code_lines_on_a_watched_page_keeps_code_live() {
     );
 }
 
+// spec: EXEC-WATCH-1, A64-MEM-7
+#[test]
+fn a_store_into_watched_bytes_names_its_instruction_once() {
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(dword_ptr(edi), ecx).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+    });
+    // The third pass stores into the watched bytes.
+    let mut trial = Trial::new(&image, &initial(6), "watched data", &[], |m| {
+        assert!(m.watch_writes(1, OUTPUT + 8, 4));
+    });
+    trial.install();
+    let accesses = trial.live.native.as_ref().unwrap().diagnostics.accesses;
+    assert_eq!(trial.compare(128), (RunOutcome::ReachedStop, 25));
+    let wrote = adv_cpu_core::memory::WriteEvent::Wrote {
+        watch: 1,
+        address: OUTPUT + 8,
+        len: 4,
+        writer: Some(image.head),
+    };
+    for cpu in [&mut trial.live, &mut trial.reference] {
+        assert_eq!(cpu.memory.take_write_events(), [wrote]);
+    }
+    // The first two stores share the watched host page and leave the form;
+    // the third ends the watch, and the rest stay in the form.
+    let diagnostics = &trial.live.native.as_ref().unwrap().diagnostics;
+    assert_eq!(diagnostics.resident_cold_exits, 3);
+    assert_eq!(diagnostics.accesses, accesses);
+}
+
+// spec: EXEC-WATCH-1, A64-MEM-7
+#[test]
+fn translated_and_string_stores_into_watched_bytes_name_their_instruction() {
+    let scalar = Image::loop_body(|a, head, _| {
+        a.mov(dword_ptr(edi), ecx).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+    });
+    // A REP MOVSD of 16 dwords from DATA to OUTPUT, each pass.
+    let string = Image::loop_body(|a, head, _| {
+        a.push(ecx).unwrap();
+        a.mov(esi, DATA).unwrap();
+        a.mov(edi, OUTPUT).unwrap();
+        a.mov(ecx, 16).unwrap();
+        a.rep().movsd().unwrap();
+        a.pop(ecx).unwrap();
+        latch(a, head);
+    });
+    for (image, writer, name) in [
+        (&scalar, scalar.head, "scalar"),
+        // After the push and three moves.
+        (&string, string.head + 16, "rep movsd"),
+    ] {
+        let mut trial = Trial::new(image, &initial(3), name, &[], |m| {
+            assert!(m.watch_writes(1, OUTPUT + 8, 4));
+        });
+        trial.compare(256);
+        for cpu in [&mut trial.live, &mut trial.reference] {
+            let events = cpu.memory.take_write_events();
+            let named = match events[..] {
+                [adv_cpu_core::memory::WriteEvent::Wrote { writer, .. }] => writer,
+                _ => panic!("{name}: {events:?}"),
+            };
+            assert_eq!(named, Some(writer), "{name}");
+        }
+    }
+}
+
 // spec: A64-OPT-9, A64-MEM-5, A64-MEM-7
 #[test]
 fn a_store_on_a_watched_code_line_invalidates_the_old_instruction() {

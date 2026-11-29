@@ -92,6 +92,42 @@ fn run(machine: &mut Machine<JitCpu>) {
     assert!(matches!(machine.cpu.run(&mut dispatch), Exit::Parked));
 }
 
+// spec: EXEC-WATCH-1 WINE-UNIX-8
+#[test]
+fn a_watched_write_joins_host_records_in_commit_order() {
+    for native in [true, false] {
+        let mut machine = machine(native);
+        // `mov [esi], eax` in place of the load, into the watched "Hi".
+        machine.cpu.write(CODE + LOAD, &[0x89, 0x06]).unwrap();
+        assert!(machine.cpu.watch_writes(1, DATA + 33, 2));
+        run(&mut machine);
+        let thread = machine.sys.contexts[machine.sys.current as usize].tid;
+        let records = text_records::take(&mut machine.ext).records;
+        let kinds: Vec<_> = records
+            .iter()
+            .map(|record| match record {
+                TextRecord::Glyph(_) => None,
+                TextRecord::Watch(watch) => Some((watch.thread, watch.watch, watch.end)),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let wrote = text_records::WatchEnd::Wrote {
+            address: DATA + 33,
+            len: 2,
+            writer: Some(CODE + LOAD),
+        };
+        assert_eq!(
+            kinds,
+            [None, Some((thread, 1, wrote)), None],
+            "native {native}"
+        );
+        // The watch ended with that write: running again records none.
+        run(&mut machine);
+        let records = text_records::take(&mut machine.ext).records;
+        assert!(records.iter().all(|r| matches!(r, TextRecord::Glyph(_))));
+    }
+}
+
 fn request(id: u32, rva: u32, bytes: &[u8]) -> Request {
     let esi = Register {
         index: 6,

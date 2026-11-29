@@ -202,6 +202,17 @@ pub trait Guest {
     fn take_clock_read(&mut self) -> bool {
         false
     }
+    /// Watch `len` guest bytes at `address` until a committed write meets
+    /// them (EXEC-WATCH-1). False when the backend cannot watch them.
+    fn watch_writes(&mut self, _watch: u64, _address: u32, _len: u32) -> bool {
+        false
+    }
+    /// Stop a write watch without an event.
+    fn unwatch_writes(&mut self, _watch: u64) {}
+    /// Take what ended write watches since the last take, in commit order.
+    fn take_write_events(&mut self) -> Vec<crate::memory::WriteEvent> {
+        Vec::new()
+    }
     /// Pin the actual backing storage, without a per-page reference count.
     /// Backends without an owned, physically pinnable window reject the request.
     fn lock_pages(&mut self, _addr: u32, _len: u32) -> Result<(), PageLockError> {

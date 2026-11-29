@@ -379,10 +379,17 @@ unsafe extern "C" fn access(
         } else {
             &scalar[..width]
         };
-        (accessible(memory, address, width as u8, WRITE)
+        let stored = accessible(memory, address, width as u8, WRITE)
             && !memory.stores_code(address, width)
-            && memory.write(address, bytes).is_ok())
-        .then_some(0)
+            && memory.write(address, bytes).is_ok();
+        // A store that ended a write watch names its instruction (EXEC-WATCH-1).
+        if stored
+            && memory.has_write_events()
+            && let Some(site) = native.code.faults.site(site)
+        {
+            memory.stamp_write_events(site.eip);
+        }
+        stored.then_some(0)
     } else if width > 4 {
         (accessible(memory, address, width as u8, READ)
             && memory.read_into(address, &mut vector[..width]).is_ok())
@@ -490,20 +497,19 @@ unsafe extern "C" fn locked_access(
         | (u32::from((parity as u8).count_ones().is_multiple_of(2)) << 2)
         | (adjust & 0x10)
         | (direction << 10);
-    u32::from(
-        operation
-            .update(
-                unsafe { &mut *owner.memory },
-                frame.address,
-                &mut frame.regs,
-                &mut frame.eflags,
-            )
-            .is_err(),
-    )
+    let memory = unsafe { &mut *owner.memory };
+    let failed = operation
+        .update(memory, frame.address, &mut frame.regs, &mut frame.eflags)
+        .is_err();
+    if !failed && memory.has_write_events() {
+        memory.stamp_write_events(native.value_pc);
+    }
+    u32::from(failed)
 }
 
 impl Native {
     fn note_value_call(&mut self, index: u32) {
+        self.value_pc = self.code.helpers[index as usize].pc;
         #[cfg(test)]
         {
             let pc = self.code.helpers[index as usize].pc;
@@ -549,6 +555,12 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
             true
         }
     };
+    // Only the staged value's own store follows a helper call.
+    if ready && !matches!(phase, 0 | 1 | 3) && memory.has_write_events() {
+        // SAFETY: the owner's native state outlives its run.
+        let native = unsafe { &*owner.native };
+        memory.stamp_write_events(native.value_pc);
+    }
     if ready {
         0
     } else {
@@ -704,6 +716,9 @@ pub(crate) fn deadline(at: std::time::Instant) -> u64 {
 
 pub(crate) struct Native {
     code: store::CodeStore<compile::ResidentRecovery>,
+    /// The instruction of the last value or locked helper call, which names
+    /// the writer of a store it commits (EXEC-WATCH-1).
+    value_pc: u32,
     /// Saved return addresses are usable only while this token is current.
     shadow_generation: Arc<()>,
     /// Reused when a guest context starts with no return predictions.
@@ -1134,6 +1149,7 @@ impl Native {
                 table,
                 shadow,
             },
+            value_pc: 0,
             shadow_generation: Arc::new(()),
             shadow_spare: None,
             plans: plan::Arbiter::new(

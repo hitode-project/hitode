@@ -238,6 +238,31 @@ pub struct FoundGlyph {
     pub blank: bool,
 }
 
+/// How a write watch ended (EXEC-WATCH-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// A committed write met it: the bytes it wrote there and the guest
+    /// instruction that wrote them, `None` for a host write or a path that
+    /// cannot name one.
+    Wrote {
+        address: u32,
+        len: u32,
+        writer: Option<u32>,
+    },
+    /// Its bytes were unmapped first.
+    Unmapped,
+}
+
+/// A write watch the records placed, ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchEnded {
+    pub sequence: u64,
+    /// The thread that ran when it ended.
+    pub thread: u32,
+    pub watch: u64,
+    pub end: WatchEnd,
+}
+
 /// Probes installed in place of every earlier installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbesInstalled {
@@ -285,6 +310,7 @@ pub enum TextRecord {
     Move(MovedPixels),
     Overwrite(Overwrite),
     Found(FoundLine),
+    Watch(WatchEnded),
     Probes(ProbesInstalled),
     Probe(ProbeHit),
     Stale(StaleProbe),
@@ -298,6 +324,7 @@ impl TextRecord {
             TextRecord::Move(moved) => moved.sequence,
             TextRecord::Overwrite(overwrite) => overwrite.sequence,
             TextRecord::Found(found) => found.sequence,
+            TextRecord::Watch(watch) => watch.sequence,
             TextRecord::Probes(installed) => installed.sequence,
             TextRecord::Probe(hit) => hit.sequence,
             TextRecord::Stale(stale) => stale.sequence,
@@ -334,6 +361,8 @@ pub struct TextRecords {
     repeats: std::collections::HashMap<Store, (Repeat, u64, u64)>,
     /// The installed probes' generation; zero before the first.
     generation: u32,
+    /// The last write watch named.
+    watches: u64,
 }
 
 /// A move between device resources or windows, as a repeat must match it.
@@ -733,6 +762,57 @@ impl probe::Publish for Shared {
 pub fn thread(env: &Env<'_>) -> u32 {
     let teb = env.sys.contexts[env.context as usize].teb;
     env.cpu.read_u32(teb + 0x24).unwrap_or(0)
+}
+
+/// Watch `len` guest bytes at `address` until a write meets them, while
+/// records are on (EXEC-WATCH-1). Its end becomes a [`WatchEnded`] record.
+/// `None` when the bytes cannot be watched.
+pub fn watch_writes(env: &mut Env<'_>, address: u32, len: u32) -> Option<u64> {
+    let watch = {
+        let mut records = records(env.ext)?;
+        records.watches += 1;
+        records.watches
+    };
+    env.cpu.watch_writes(watch, address, len).then_some(watch)
+}
+
+/// Keep the write watches that ended since the last call, as ended by the
+/// thread that runs on `sys`; the owner calls this whenever it regains
+/// control from guest code and before handlers record anything.
+pub(crate) fn took_writes(sys: &Sys, ext: &Ext, cpu: &mut dyn adv_cpu::backend::Guest) {
+    let events = cpu.take_write_events();
+    if events.is_empty() {
+        return;
+    }
+    let Some(mut records) = records(ext) else {
+        return;
+    };
+    let thread = sys.contexts.get(sys.current as usize).map_or(0, |c| c.tid);
+    for event in events {
+        let (watch, end) = match event {
+            adv_cpu::memory::WriteEvent::Wrote {
+                watch,
+                address,
+                len,
+                writer,
+            } => (
+                watch,
+                WatchEnd::Wrote {
+                    address,
+                    len,
+                    writer,
+                },
+            ),
+            adv_cpu::memory::WriteEvent::Ended { watch } => (watch, WatchEnd::Unmapped),
+        };
+        let sequence = records.sequence();
+        records.push(TextRecord::Watch(WatchEnded {
+            sequence,
+            thread,
+            watch,
+            end,
+        }));
+    }
 }
 
 /// Note pixels a host handler moved, while records are on.

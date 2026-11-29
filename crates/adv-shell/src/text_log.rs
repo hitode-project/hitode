@@ -4,7 +4,9 @@
 use adv_machine::probes::{Binding, End, Unbound};
 use adv_runtime::wine::session::WindowPlane;
 use adv_runtime::wine::text_records::evidence::{Evidence, Run};
-use adv_runtime::wine::text_records::{Code, Map, Plane, ProbeSpan, Store, TextBatch, TextRecord};
+use adv_runtime::wine::text_records::{
+    Code, Map, Plane, ProbeSpan, Store, TextBatch, TextRecord, WatchEnd,
+};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -315,6 +317,24 @@ fn line(record: &TextRecord) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        TextRecord::Watch(watch) => {
+            let end = match watch.end {
+                WatchEnd::Wrote {
+                    address,
+                    len,
+                    writer,
+                } => format!(
+                    "\"wrote\", \"address\": {address}, \"len\": {len}, \"writer\": {}",
+                    writer.map_or("null".into(), |pc| pc.to_string())
+                ),
+                WatchEnd::Unmapped => "\"unmapped\"".into(),
+            };
+            format!(
+                "{{\"sequence\": {}, \"kind\": \"watch\", \"thread\": {}, \"watch\": {}, \
+                 \"end\": {end}}}",
+                watch.sequence, watch.thread, watch.watch
+            )
+        }
         TextRecord::Probes(installed) => format!(
             "{{\"sequence\": {}, \"kind\": \"probes\", \"generation\": {}, \"bindings\": [{}]}}",
             installed.sequence,

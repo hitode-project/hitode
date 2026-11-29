@@ -100,6 +100,19 @@ A REP that faults or single-steps between elements keeps its attempt. A thread t
 
 Counts separate published, lost, failed, abandoned and stale hits, and the bytes copied. The interpreter ends cached blocks and first visits before each probed instruction, so the owner runs that instruction alone. An engine that cannot run probes on every path refuses to install them. Translated code publishes its own hits under A64-CTL-16.
 
+## Write watches
+
+### EXEC-WATCH-1 Write watches
+
+**Rule**: Any engine's, host call's or body's first committed write to a watch's bytes MUST end it, with one event naming the bytes written. The write MUST complete and MUST NOT invalidate code its bytes do not hold. Engines MUST name the writing instruction before the owner handles what it causes, and unmapping the bytes first MUST end the watch.
+**Verification**: Test
+
+Only mapped, private, ordinary bytes can be watched. A watch shares the store barrier of code observations. Its page takes no direct stores, and translated stores check its 64-byte lines as they check code lines. Writes elsewhere on the page are ordinary, and leave no event. When the last watch on a page ends and the page holds no code, the barrier lifts at once, so later stores run unchecked again.
+
+Faults and checks on the watched page are counted as for code observations. The interpreter names the instruction whose store ended a watch, and so do translated stores, value helpers and locked updates. A write by a host call, or by a path that cannot name its instruction, names none. Shared storage cannot be watched.
+
+The machine owner takes the events whenever it regains control from guest code, before a handler records anything, and keeps them as text records (WINE-UNIX-8).
+
 ## Native computation admission
 
 ### EXEC-NATIVE-1 Verified bindings

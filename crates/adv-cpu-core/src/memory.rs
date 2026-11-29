@@ -143,6 +143,35 @@ impl SharedPage {
     }
 }
 
+/// A watch on guest bytes until a committed write meets them.
+struct WriteWatch {
+    watch: u64,
+    /// Bytes from the window's base.
+    range: std::ops::Range<usize>,
+}
+
+impl WriteWatch {
+    fn pages(&self) -> std::ops::Range<usize> {
+        self.range.start / PAGE_SIZE..(self.range.end - 1) / PAGE_SIZE + 1
+    }
+}
+
+/// How a write watch ended (EXEC-WATCH-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteEvent {
+    /// A committed write met the watch: the guest bytes it wrote there,
+    /// and the address of the guest instruction that wrote them, `None`
+    /// for a host write.
+    Wrote {
+        watch: u64,
+        address: u32,
+        len: u32,
+        writer: Option<u32>,
+    },
+    /// The watched bytes were unmapped first.
+    Ended { watch: u64 },
+}
+
 #[derive(Clone, Copy)]
 struct HostRange {
     first: u32,
@@ -187,13 +216,23 @@ pub struct Memory {
     pub(crate) code_generation: u64,
     /// Allocation identity survives moves and cannot alias a reused host address.
     pub versions: Vec<u64>,
-    /// Monotonic code observations owned by the controller, not guest protection.
+    /// Store barriers owned by the controller, not guest protection: pages
+    /// that hold code observations or write watches.
     watched: Vec<bool>,
+    /// Monotonic code observations: pages that hold any stay watched.
+    code_pages: Vec<bool>,
     /// Bytes of each watched page that were fetched or captured as code.
     code: BTreeMap<usize, Box<[u64; PAGE_SIZE / 64]>>,
-    /// The 64-byte lines of each page that hold such bytes, bit `i` for
-    /// line `i`, so translated stores can tell data on a code page.
+    /// The 64-byte lines of each page that hold such bytes or that a write
+    /// watch covers, bit `i` for line `i`, so translated stores can tell
+    /// ordinary data on a watched page.
     code_lines: Vec<u64>,
+    /// The lines of `code_lines` that hold code, which only gain bits.
+    code_only_lines: Vec<u64>,
+    /// Live write watches (EXEC-WATCH-1), few at a time.
+    write_watches: Vec<WriteWatch>,
+    /// What ended write watches, oldest first, until the owner takes them.
+    write_events: Vec<WriteEvent>,
     plain_pages: Vec<Cell<u64>>,
     window_spans: Option<spans::WindowSpans>,
     pub mapped: Arc<Vec<bool>>,
@@ -422,7 +461,9 @@ impl Memory {
             for (word, mask) in bit_words(bytes) {
                 bits[word] |= mask;
                 self.code_lines[page] |= 1 << word;
+                self.code_only_lines[page] |= 1 << word;
             }
+            self.code_pages[page] = true;
             if !self.watched[page] {
                 self.watched[page] = true;
                 #[cfg(unix)]
@@ -453,9 +494,168 @@ impl Memory {
         }
     }
 
-    /// The code line masks, one per page from `base`; they only gain bits.
+    /// The code line masks, one per page from `base`. Code lines only gain
+    /// bits; a write watch's lines lose theirs when it ends.
     pub fn code_lines(&self) -> *const u64 {
         self.code_lines.as_ptr()
+    }
+
+    /// Watch `len` bytes at `address` for the next committed write that
+    /// meets them (EXEC-WATCH-1). The write still happens; its commit ends
+    /// the watch and leaves a [`WriteEvent::Wrote`]. So does unmapping its
+    /// bytes, with [`WriteEvent::Ended`]. False, watching nothing, for bytes
+    /// that are not all mapped, private and ordinary, or for a name in use.
+    pub fn watch_writes(&mut self, watch: u64, address: u32, len: usize) -> bool {
+        let Ok(range) = self.committed(address, len) else {
+            return false;
+        };
+        let pages = range.start / PAGE_SIZE..(range.end - 1) / PAGE_SIZE + 1;
+        let ordinary = |page: usize| {
+            self.perms[page] & SHARED == 0 && !self.resident_pages[page] && self.mapped[page]
+        };
+        if range.is_empty()
+            || !pages.clone().all(ordinary)
+            || self.write_watches.iter().any(|old| old.watch == watch)
+        {
+            return false;
+        }
+        self.write_watches.push(WriteWatch { watch, range });
+        self.rewatch(pages);
+        true
+    }
+
+    /// Stop watching for `watch`, which leaves no event.
+    pub fn unwatch_writes(&mut self, watch: u64) {
+        if let Some(at) = self.write_watches.iter().position(|old| old.watch == watch) {
+            let gone = self.write_watches.swap_remove(at);
+            self.rewatch(gone.pages());
+        }
+    }
+
+    /// Take what ended write watches since the last take, in commit order.
+    pub fn take_write_events(&mut self) -> Vec<WriteEvent> {
+        std::mem::take(&mut self.write_events)
+    }
+
+    /// Whether write events wait to be taken.
+    #[inline]
+    pub fn has_write_events(&self) -> bool {
+        !self.write_events.is_empty()
+    }
+
+    /// Name the guest instruction at `pc` as the writer of each waiting
+    /// write that has none: an engine calls this once the instruction
+    /// whose store ended them commits.
+    #[inline]
+    pub fn stamp_write_events(&mut self, pc: u32) {
+        for event in &mut self.write_events {
+            if let WriteEvent::Wrote {
+                writer: writer @ None,
+                ..
+            } = event
+            {
+                *writer = Some(pc);
+            }
+        }
+    }
+
+    /// Whether a store to `range` meets a write watch.
+    fn watches_writes(&self, range: &std::ops::Range<usize>) -> bool {
+        self.write_watches
+            .iter()
+            .any(|watch| watch.range.start < range.end && range.start < watch.range.end)
+    }
+
+    /// End each write watch that a committed store to `range` met.
+    fn wrote(&mut self, range: std::ops::Range<usize>) {
+        self.end_watches(&range, |watch, met| WriteEvent::Wrote {
+            watch,
+            address: met.start as u32,
+            len: met.len() as u32,
+            writer: None,
+        });
+    }
+
+    fn end_watches(
+        &mut self,
+        range: &std::ops::Range<usize>,
+        event: impl Fn(u64, std::ops::Range<usize>) -> WriteEvent,
+    ) {
+        if !self.watches_writes(range) {
+            return;
+        }
+        let mut pages: Option<std::ops::Range<usize>> = None;
+        let base = self.base as usize;
+        let events = &mut self.write_events;
+        self.write_watches.retain(|watch| {
+            let met = watch.range.start.max(range.start)..watch.range.end.min(range.end);
+            if met.is_empty() {
+                return true;
+            }
+            events.push(event(watch.watch, met.start + base..met.end + base));
+            let own = watch.pages();
+            pages = Some(pages.as_ref().map_or(own.clone(), |old| {
+                old.start.min(own.start)..old.end.max(own.end)
+            }));
+            false
+        });
+        if let Some(pages) = pages {
+            self.rewatch(pages);
+        }
+    }
+
+    /// Bring the store barrier of `pages` in line with their code and write
+    /// watches. A page that gains one stops direct stores, as its first code
+    /// observation does; one that loses its last watch and holds no code
+    /// takes them again.
+    fn rewatch(&mut self, pages: std::ops::Range<usize>) {
+        let (mut barred, mut opened) = (
+            None::<std::ops::Range<usize>>,
+            None::<std::ops::Range<usize>>,
+        );
+        let widen = |span: &mut Option<std::ops::Range<usize>>, page: usize| {
+            *span = Some(
+                span.as_ref()
+                    .map_or(page..page + 1, |old| old.start..page + 1),
+            );
+        };
+        for page in pages.clone() {
+            let lines = self.watch_lines(page);
+            self.code_lines[page] = self.code_only_lines[page] | lines;
+            let watched = self.code_pages[page] || lines != 0;
+            if watched != self.watched[page] {
+                self.watched[page] = watched;
+                widen(if watched { &mut barred } else { &mut opened }, page);
+            }
+        }
+        self.map_generation += 1;
+        for changed in [barred, opened].into_iter().flatten() {
+            self.sync_window(changed.clone())
+                .expect("follow write watches in the guest window");
+            self.fast.invalidate(changed);
+            self.epoch += 1;
+        }
+        self.update_plain_pages(pages);
+    }
+
+    /// The 64-byte lines of `page` that write watches cover.
+    fn watch_lines(&self, page: usize) -> u64 {
+        let page_range = page * PAGE_SIZE..(page + 1) * PAGE_SIZE;
+        self.write_watches.iter().fold(0, |lines, watch| {
+            let start = watch.range.start.max(page_range.start);
+            let end = watch.range.end.min(page_range.end);
+            if start >= end {
+                return lines;
+            }
+            let (first, last) = ((start % PAGE_SIZE) / 64, ((end - 1) % PAGE_SIZE) / 64);
+            let count = last - first + 1;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << first
+            };
+            lines | mask
+        })
     }
 
     /// Stable bitmap of computation grants, indexed from `base`.
@@ -544,7 +744,11 @@ impl Memory {
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
+            code_pages: vec![false; len / PAGE_SIZE],
             code_lines: vec![0; len / PAGE_SIZE],
+            code_only_lines: vec![0; len / PAGE_SIZE],
+            write_watches: Vec::new(),
+            write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * (len / PAGE_SIZE).div_ceil(64)],
             window_spans: None,
             code: BTreeMap::new(),
@@ -598,7 +802,11 @@ impl Memory {
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
+            code_pages: vec![false; len / PAGE_SIZE],
             code_lines: vec![0; len / PAGE_SIZE],
+            code_only_lines: vec![0; len / PAGE_SIZE],
+            write_watches: Vec::new(),
+            write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * plain_pages.div_ceil(64)],
             window_spans: None,
             code: BTreeMap::new(),
@@ -679,7 +887,9 @@ impl Memory {
         memory.fast = FastPermissions::new(len / PAGE_SIZE);
         memory.versions = vec![origin; len / PAGE_SIZE];
         memory.watched = vec![false; len / PAGE_SIZE];
+        memory.code_pages = vec![false; len / PAGE_SIZE];
         memory.code_lines = vec![0; len / PAGE_SIZE];
+        memory.code_only_lines = vec![0; len / PAGE_SIZE];
         memory.resident_pages = vec![false; len / PAGE_SIZE];
         memory.mapped = Arc::new(vec![false; len / PAGE_SIZE]);
         memory.reservation = Some(reservation);
@@ -846,7 +1056,7 @@ impl Memory {
         let permission = if write { WRITE } else { READ };
         !range.is_empty()
             && self.computation_permissions(self.host_range(&range)) & permission != 0
-            && (!write || !self.writes_code(&range))
+            && (!write || !(self.writes_code(&range) || self.watches_writes(&range)))
     }
 
     #[cfg(unix)]
@@ -876,7 +1086,7 @@ impl Memory {
                 let grants = [
                     permissions & READ != 0,
                     permissions & WRITE != 0,
-                    self.observed_code(page, 0..PAGE_SIZE),
+                    self.observed_code(page, 0..PAGE_SIZE) || self.watch_lines(page) != 0,
                 ];
                 let mask = 1 << (page % 64);
                 for (offset, allowed) in grants.into_iter().enumerate() {
@@ -993,7 +1203,9 @@ impl Memory {
         Arc::make_mut(&mut self.mapped)[pages.clone()].fill(false);
         self.fast.invalidate(pages.clone());
         Arc::make_mut(&mut self.perms)[pages.clone()].fill(0);
-        self.update_plain_pages(pages);
+        self.update_plain_pages(pages.clone());
+        let bytes = pages.start * PAGE_SIZE..pages.end * PAGE_SIZE;
+        self.end_watches(&bytes, |watch, _| WriteEvent::Ended { watch });
         self.touch(addr, len);
         Ok(())
     }
@@ -1019,7 +1231,7 @@ impl Memory {
         // invalidate units; mapping a large file view stays per-page cheap.
         let mut any_watched = false;
         let end = (u64::from(addr) + len as u64 - 1).min(u64::from(u32::MAX)) as u32;
-        for page in (start..=last).filter(|&page| self.watched[page]) {
+        for page in (start..=last).filter(|&page| self.code_pages[page]) {
             any_watched = true;
             let page_addr = self.base + page as u32 * PAGE_SIZE as u32;
             self.dirty_pages
@@ -1338,7 +1550,10 @@ impl Memory {
         let page = offset / PAGE_SIZE;
         let perms = self.perms[page];
         let allowed = if write {
-            perms & WRITE != 0 && perms & SHARED == 0 && !self.writes_code(&(offset..last + 1))
+            perms & WRITE != 0
+                && perms & SHARED == 0
+                && !self.writes_code(&(offset..last + 1))
+                && !self.watches_writes(&(offset..last + 1))
         } else {
             perms & READ != 0 && perms & SHARED == 0
         };
@@ -1512,7 +1727,7 @@ impl Memory {
         self.update_plain_pages(pages.clone());
         for page in pages.clone() {
             if self.coherent.contains(&page)
-                && self.watched[page]
+                && self.code_pages[page]
                 && let Some(aliases) = self
                     .file_page_key(page)
                     .and_then(|key| self.aliases.get(&key))
@@ -1566,7 +1781,7 @@ impl Memory {
         for key in keys {
             for page in self.aliases.remove(&key).into_iter().flatten() {
                 self.coherent.remove(&page);
-                if self.watched[page] {
+                if self.code_pages[page] {
                     self.touch(self.base + (page * PAGE_SIZE) as u32, PAGE_SIZE);
                 }
             }
@@ -1579,7 +1794,7 @@ impl Memory {
             .is_some_and(|aliases| {
                 aliases
                     .iter()
-                    .any(|&alias| self.coherent.contains(&alias) && self.watched[alias])
+                    .any(|&alias| self.coherent.contains(&alias) && self.code_pages[alias])
             })
     }
 
@@ -1981,6 +2196,7 @@ impl Memory {
                 len,
             )
         };
+        self.wrote(dst);
         Ok(())
     }
 
@@ -1999,6 +2215,7 @@ impl Memory {
             self.count_write(len);
             // SAFETY: a committed ordinary range of exclusively borrowed memory.
             unsafe { std::ptr::write_bytes(self.ptr.as_ptr().add(range.start), byte, len) };
+            self.wrote(range);
             return Ok(());
         }
         let mut scratch = [0; PAGE_SIZE];
@@ -2062,6 +2279,15 @@ impl Memory {
     /// validates mappings and updates executable-page versions. Guest stores
     /// must validate WRITE permission before using this operation.
     pub fn write(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        self.write_bytes(addr, bytes)?;
+        if !self.write_watches.is_empty() {
+            let start = (addr - self.base) as usize;
+            self.wrote(start..start + bytes.len());
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
         let range = self.committed(addr, bytes.len())?;
         let info = self.host_range(&range);
         let overlays = info.flags & SHARED != 0;
@@ -2349,6 +2575,83 @@ mod file_page_tests {
             memory.writable_bytes(0x14000, 1).is_none(),
             "shared storage"
         );
+    }
+
+    // spec: EXEC-WATCH-1
+    #[test]
+    fn a_write_watch_ends_at_the_first_committed_store_that_meets_it() {
+        let mut memory = Memory::reserve(0x10000, 4 * PAGE_SIZE).unwrap();
+        memory.map(0x10000, 3 * PAGE_SIZE, READ | WRITE).unwrap();
+        let lines = |memory: &Memory, page: usize| unsafe { memory.code_lines().add(page).read() };
+        assert!(memory.watch_writes(7, 0x10100, 0x20));
+        assert!(!memory.watch_writes(7, 0x10200, 1), "name in use");
+        assert!(!memory.watch_writes(8, 0x12f00, 0x200), "unmapped");
+        assert_eq!(lines(&memory, 0), 1 << 4);
+        assert_ne!(memory.native_permissions()[0] & EXEC, 0, "store barrier");
+        // A store beside the bytes, even on their line, passes unseen.
+        memory.write(0x10120, &[1]).unwrap();
+        assert!(!memory.has_write_events());
+        // The bytes take no direct store; the rest of the page does, and
+        // the page no host borrow.
+        assert!(memory.direct(0x10110, 4, true).is_none());
+        assert!(memory.direct(0x10400, 4, true).is_some());
+        assert!(memory.writable_bytes(0x10400, 4).is_none());
+        memory.write(0x1011c, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(
+            memory.take_write_events(),
+            [WriteEvent::Wrote {
+                watch: 7,
+                address: 0x1011c,
+                len: 4,
+                writer: None,
+            }]
+        );
+        assert_eq!(memory.read(0x1011c, 6).unwrap(), [1, 2, 3, 4, 5, 6]);
+        // The watch is gone with its barrier.
+        memory.write(0x10100, &[9]).unwrap();
+        assert!(!memory.has_write_events());
+        assert!(memory.direct(0x10110, 4, true).is_some());
+        assert!(memory.writable_bytes(0x10400, 4).is_some());
+        assert_eq!(lines(&memory, 0), 0);
+        assert_eq!(memory.native_permissions()[0] & EXEC, 0);
+        // Copies and fills end watches too; code keeps its page barred.
+        memory.watch_code(0x11000, 1);
+        assert!(memory.watch_writes(1, 0x11800, 8));
+        assert!(memory.watch_writes(2, 0x12000, 8));
+        assert_eq!(lines(&memory, 1), 1 | 1 << 32);
+        memory.copy(0x10000, 0x11804, 8).unwrap();
+        memory.fill(0x12006, &[5], 4).unwrap();
+        assert_eq!(
+            memory.take_write_events(),
+            [
+                WriteEvent::Wrote {
+                    watch: 1,
+                    address: 0x11804,
+                    len: 4,
+                    writer: None,
+                },
+                WriteEvent::Wrote {
+                    watch: 2,
+                    address: 0x12006,
+                    len: 2,
+                    writer: None,
+                }
+            ]
+        );
+        assert_eq!(lines(&memory, 1), 1);
+        assert!(memory.writable_bytes(0x11400, 1).is_none(), "code");
+        assert!(memory.writable_bytes(0x12000, 1).is_some());
+        // Unmapping ends a watch; one taken back leaves nothing.
+        assert!(memory.watch_writes(3, 0x12000, 4));
+        assert!(memory.watch_writes(4, 0x10000, 4));
+        memory.unmap(0x12000, PAGE_SIZE).unwrap();
+        memory.unwatch_writes(4);
+        memory.write(0x10000, &[0]).unwrap();
+        assert_eq!(memory.take_write_events(), [WriteEvent::Ended { watch: 3 }]);
+        assert!(memory.writable_bytes(0x10000, 1).is_some());
+        // Shared storage is not watched.
+        memory.map_shared_audio(0x13000, PAGE_SIZE).unwrap();
+        assert!(!memory.watch_writes(5, 0x13000, 4));
     }
 
     // spec: EXEC-CORE-7

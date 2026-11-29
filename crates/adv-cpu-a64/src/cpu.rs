@@ -179,6 +179,18 @@ impl Guest for View<'_> {
     fn take_clock_read(&mut self) -> bool {
         std::mem::take(&mut self.state.clock_read) != 0
     }
+    fn watch_writes(&mut self, watch: u64, address: u32, len: u32) -> bool {
+        self.memory.watch_writes(watch, address, len as usize)
+    }
+    fn unwatch_writes(&mut self, watch: u64) {
+        self.memory.unwatch_writes(watch);
+    }
+    fn take_write_events(&mut self) -> Vec<adv_cpu_core::memory::WriteEvent> {
+        if !self.memory.has_write_events() {
+            return Vec::new();
+        }
+        self.memory.take_write_events()
+    }
     fn register_code_image(&mut self, image: adv_cpu_core::AotImage) {
         self.images.borrow_mut().push((image.base, image.size));
     }
@@ -437,6 +449,9 @@ impl Guest for Cpu {
     }
     forward! {
         fn register_code_image(&mut self, image: adv_cpu_core::AotImage) -> ();
+        fn watch_writes(&mut self, watch: u64, address: u32, len: u32) -> bool;
+        fn unwatch_writes(&mut self, watch: u64) -> ();
+        fn take_write_events(&mut self) -> Vec<adv_cpu_core::memory::WriteEvent>;
         fn lock_pages(&mut self, addr: u32, len: u32) -> Result<(), PageLockError>;
         fn unlock_pages(&mut self, addr: u32, len: u32) -> Result<(), PageLockError>;
         fn retire_locked_pages(&mut self) -> Result<(), PageLockError>;

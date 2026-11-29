@@ -329,6 +329,9 @@ impl Interpreter {
         };
         let count = state.regs[1];
         let execution = execute_decoded(&decoded, state, memory, max_units, None);
+        if memory.has_write_events() {
+            memory.stamp_write_events(pc);
+        }
         if let Some(retired) = &mut self.frame_retired {
             *retired += retired_instruction(&decoded, execution, state, pc);
             self.frame_rep_elements += rep_elements(&decoded, count, state);
@@ -1242,6 +1245,11 @@ impl DecodedBlock {
                     break;
                 }
                 result.step = Step::Executed;
+            }
+            // A store that ended a write watch (EXEC-WATCH-1) advanced the
+            // epoch: this instruction wrote it.
+            if memory.epoch != epoch && memory.has_write_events() {
+                memory.stamp_write_events(pc);
             }
             // Stores can patch this block's next instruction. A flags change can
             // enable single stepping, and floating exceptions remain restartable.
