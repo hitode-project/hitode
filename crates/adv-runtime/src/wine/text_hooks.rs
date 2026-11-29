@@ -131,26 +131,28 @@ pub(super) fn enable(
     extent: [u32; 2],
     enabled: bool,
 ) {
-    let learning = ext.get_or_default::<Option<Learning>>();
     if enabled {
-        learning.get_or_insert_with(|| Learning {
-            wake: Some(wake.clone()),
-            extent,
-            ..Learning::default()
-        });
+        ext.get_or_default::<Option<Learning>>()
+            .get_or_insert_with(|| Learning {
+                wake: Some(wake.clone()),
+                extent,
+                ..Learning::default()
+            });
         ext.insert(ReadObserver(observe));
         ext.insert(WriteObserver(observe_write));
         ext.insert(Some(adv_nt::file::ReadObserver(file_read)));
         ext.insert(Some(BufferObserver(buffer_exposed)));
-    } else if let Some(learning) = learning.take() {
+    } else if let Some(learning) = ext.remove::<Option<Learning>>().flatten() {
         for watch in learning.watched {
             cpu.unwatch_reads(watch.id);
         }
         for watch in learning.writes.into_keys() {
             cpu.unwatch_writes(watch);
         }
-        *ext.get_mut::<Option<adv_nt::file::ReadObserver>>() = None;
-        *ext.get_mut::<Option<BufferObserver>>() = None;
+        ext.remove::<ReadObserver>();
+        ext.remove::<WriteObserver>();
+        ext.remove::<Option<adv_nt::file::ReadObserver>>();
+        ext.remove::<Option<BufferObserver>>();
     }
 }
 

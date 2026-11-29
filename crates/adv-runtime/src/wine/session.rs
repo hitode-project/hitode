@@ -1655,23 +1655,17 @@ impl Session {
                         .is_some_and(|recipes| recipes.names_image(module.candidate_key()))
                 }));
         } else {
-            if let Some(recipes) = self
-                .machine
+            self.machine.ext.remove::<Option<text_recipes::Recipes>>();
+            self.machine
                 .ext
-                .try_get_mut::<Option<text_recipes::Recipes>>()
-            {
-                *recipes = None;
-            }
+                .remove::<adv_nt::identity::ImageOwnerBoundary>();
             probes::clear(&mut self.machine);
         }
         let machine = &mut self.machine;
         super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
         if !enabled {
-            machine
-                .ext
-                .get_mut::<super::fonts::Fonts>()
-                .recorded
-                .clear();
+            machine.ext.get_mut::<super::fonts::Fonts>().recorded = Vec::new();
+            self.text_output = None;
         }
     }
 
@@ -1680,8 +1674,6 @@ impl Session {
         self.set_text_records(enabled);
         if enabled {
             self.text_output.get_or_insert_with(Box::default);
-        } else {
-            self.text_output = None;
         }
     }
 

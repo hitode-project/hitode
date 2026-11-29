@@ -170,6 +170,15 @@ fn produced_glyph_bytes_are_recorded_only_while_records_are_on() {
             &[dc, 65, 6, data, 1024, buffer, matrix],
         )
     };
+    let services = machine.sys.body_services.len();
+    text_records::set(&mut machine.sys, &mut machine.ext, false);
+    assert_eq!(machine.sys.body_services.len(), services);
+    assert!(
+        machine
+            .ext
+            .try_get::<text_records::TextServices>()
+            .is_none()
+    );
     assert!(gray(&mut machine, "GetGlyphOutlineW") > 0);
     assert!(text_records::records(&machine.ext).is_none());
 
@@ -225,6 +234,17 @@ fn produced_glyph_bytes_are_recorded_only_while_records_are_on() {
     );
     assert_eq!((face.as_str(), height), ("Arial", -24));
     assert_eq!((glyphs[1].sequence, glyphs[1].code), (1, Code::Unicode(67)));
+
+    text_records::set(&mut machine.sys, &mut machine.ext, false);
+    assert_eq!(machine.sys.body_services.len(), services);
+    assert!(
+        machine
+            .ext
+            .try_get::<text_records::TextServices>()
+            .is_none()
+    );
+    assert!(gray(&mut machine, "GetGlyphOutlineW") > 0);
+    assert!(text_records::take(&mut machine.ext).records.is_empty());
 }
 
 // spec: WIN32-GDI-10

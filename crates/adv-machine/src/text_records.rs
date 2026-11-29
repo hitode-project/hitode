@@ -594,12 +594,15 @@ fn services(_: &Sys, ext: &Ext, services: &mut adv_cpu::body::Services) {
 /// Turn records on or off. Turning them on again keeps pending records;
 /// turning them off discards them.
 pub fn set(sys: &mut Sys, ext: &mut Ext, enabled: bool) {
-    sys.add_body_services(services);
-    let text = &mut ext.get_or_default::<TextServices>().0;
-    if !enabled {
-        *text = None;
-    } else if text.is_none() {
-        *text = Some(Default::default());
+    if enabled {
+        sys.add_body_services(services);
+        ext.get_or_default::<TextServices>()
+            .0
+            .get_or_insert_with(Default::default);
+    } else if ext.remove::<TextServices>().is_some() {
+        let hook: fn(&Sys, &Ext, &mut adv_cpu::body::Services) = services;
+        sys.body_services
+            .retain(|existing| !std::ptr::fn_addr_eq(*existing, hook));
     }
 }
 

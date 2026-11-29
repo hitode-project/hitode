@@ -32,6 +32,14 @@ impl Ext {
         self.map.insert(TypeId::of::<T>(), Box::new(v));
     }
 
+    pub fn remove<T: 'static>(&mut self) -> Option<T> {
+        self.map
+            .remove(&TypeId::of::<T>())?
+            .downcast::<T>()
+            .ok()
+            .map(|value| *value)
+    }
+
     pub fn get<T: 'static>(&self) -> &T {
         self.map
             .get(&TypeId::of::<T>())
