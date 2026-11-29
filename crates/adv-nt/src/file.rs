@@ -17,6 +17,9 @@ pub use io::{
 pub(crate) use probes::{invalidate_request, invalidate_syscall};
 pub use recent::{ReadSource, RecentReads};
 
+/// Observe an input buffer after the file read has written it.
+pub struct ReadObserver(pub fn(&mut Env<'_>, u32, u32));
+
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 

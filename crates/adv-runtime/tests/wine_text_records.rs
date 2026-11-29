@@ -548,12 +548,15 @@ fn the_guest_cmap_hook_captures_the_first_line_before_drawing_child() {
     let mut captured = Vec::new();
     let batch = recorded_with("text-probes.exe", false, |session| {
         captured = session.take_layout_captures();
+        assert_eq!(session.exhausted_text_observations(), 0);
     });
     let [capture] = captured.as_slice() else {
         panic!("{captured:?}")
     };
     assert_eq!(capture.text, "あい。");
     assert_eq!(capture.text_slot, 4);
+    assert!((2..=32).contains(&capture.learning_stops));
+    assert!(capture.prior_faults < capture.learning_stops);
     let line = lines(&batch)
         .into_iter()
         .find(|line| text(line) == "あい。")

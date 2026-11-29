@@ -746,9 +746,11 @@ impl Executor {
         bridge: &mut Bridge<'_>,
         probed: bool,
         repeating: &mut bool,
+        fault: bool,
     ) -> Execution {
         if let Some(handler) = bridge.handler.as_mut() {
-            for read in self.memory.read_observations(&self.state) {
+            for mut read in self.memory.read_observations(&self.state) {
+                read.fault = fault;
                 self.state.commit_mmx();
                 handler.read_watch(&mut self.state, &mut self.memory, read);
             }
@@ -856,7 +858,7 @@ impl Executor {
             let mut probed = self.interpreter.probes().at(pc);
             let mut repeating = false;
             let (execution, last_units) = if observed.is_some() {
-                let execution = self.replay_observed(bridge, probed, &mut repeating);
+                let execution = self.replay_observed(bridge, probed, &mut repeating, false);
                 (execution, execution.units)
             } else if let Some(exit) = match resume {
                 _ if precise_flags => Some(Exit::Event(Event::DebugFlags)),
@@ -873,7 +875,7 @@ impl Executor {
                     Exit::FirstVisit | Exit::Untracked
                         if self.memory.has_read_watches() || self.memory.has_write_context() =>
                     {
-                        let execution = self.replay_observed(bridge, probed, &mut repeating);
+                        let execution = self.replay_observed(bridge, probed, &mut repeating, false);
                         (execution, execution.units)
                     }
                     Exit::Dispatch | Exit::Budget => continue,
@@ -963,7 +965,8 @@ impl Executor {
                             Event::DebugFlags => (),
                             _ => *self.histogram.entry(pc).or_default() += 1,
                         }
-                        let execution = self.replay_observed(bridge, probed, &mut repeating);
+                        let fault = matches!(event, Event::Replay | Event::CheckedAccess);
+                        let execution = self.replay_observed(bridge, probed, &mut repeating, fault);
                         #[cfg(native)]
                         if let Some(native) = &mut self.native {
                             native.note_interpretation(
@@ -976,7 +979,7 @@ impl Executor {
                     }
                 }
             } else if self.memory.has_read_watches() || self.memory.has_write_context() {
-                let execution = self.replay_observed(bridge, probed, &mut repeating);
+                let execution = self.replay_observed(bridge, probed, &mut repeating, false);
                 (execution, execution.units)
             } else if probed {
                 let execution = self.run_probed(units, &mut repeating);

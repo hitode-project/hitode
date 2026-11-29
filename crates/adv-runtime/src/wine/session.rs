@@ -1684,6 +1684,11 @@ impl Session {
         super::text_hooks::take(&mut self.machine.ext)
     }
 
+    /// Read observation regions retired after using their full budget.
+    pub fn exhausted_text_observations(&self) -> u64 {
+        super::text_hooks::exhausted(&self.machine.ext)
+    }
+
     /// Confirm delivery of the frame with this presentation serial.
     pub fn text_frame_delivered(&mut self, serial: u64) {
         text_assembly::install(&mut self.machine);

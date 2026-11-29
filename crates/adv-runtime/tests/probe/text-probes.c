@@ -47,10 +47,9 @@ static DWORD big_word(const BYTE *bytes)
 static int font_case(HANDLE file)
 {
     static BYTE bytes[4096];
-    DWORD size, faces;
+    DWORD size;
     if (!ReadFile(file, bytes, sizeof bytes, &size, NULL) || size == sizeof bytes) return 1;
     CloseHandle(file);
-    if (!AddFontMemResourceEx(bytes, size, NULL, &faces) || faces != 1) return 2;
     const BYTE *cmap = NULL;
     DWORD tables = (bytes[4] << 8) | bytes[5];
     for (DWORD i = 0; i < tables; ++i) {
@@ -59,6 +58,8 @@ static int font_case(HANDLE file)
     }
     if (!cmap) return 3;
     const BYTE *format4 = cmap + big_word(cmap + 8);
+    /* The parser reads the format before any string is live. */
+    if (*(volatile const BYTE *)(format4 + 1) != 4) return 2;
     static const WCHAR line[] = L"\x3042\x3044\x3002";
     if (!layout_lookup(line, format4 + 16)) return 4;
     HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,

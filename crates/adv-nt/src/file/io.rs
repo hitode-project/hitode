@@ -201,6 +201,7 @@ pub fn read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if let Some(bytes) = fallback {
             write_bytes(env, buffer, &bytes[..count as usize])?;
         }
+        observe_read(env, buffer, count);
         write_u32(env, io, status)?;
         write_u32(env, io + 4, count)?;
         if event != 0 {
@@ -294,6 +295,7 @@ fn server_read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 .insert(io, (buffer, length));
         }
         write_bytes(env, buffer, &bytes[..size])?;
+        observe_read(env, buffer, size as u32);
         if reply.wait != 0 && reply.header.error != PENDING {
             write_u32(env, io, reply.header.error)?;
             write_u32(env, io + 4, size as u32)?;
@@ -306,6 +308,16 @@ fn server_read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             crate::sync::wait_single(env, &[wait, u32::from(options & 0x10 != 0), 0])
         }
         Err(error) => status::finish(Err(error)),
+    }
+}
+
+fn observe_read(env: &mut Env<'_>, buffer: u32, count: u32) {
+    if let Some(observer) = env
+        .ext
+        .try_get::<Option<ReadObserver>>()
+        .and_then(Option::as_ref)
+    {
+        (observer.0)(env, buffer, count);
     }
 }
 

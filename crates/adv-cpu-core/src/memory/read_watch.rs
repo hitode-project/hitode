@@ -26,6 +26,7 @@ pub struct ReadObservation {
     pub watch: u64,
     pub address: u32,
     pub len: u32,
+    pub fault: bool,
 }
 
 impl Memory {
@@ -140,6 +141,7 @@ impl Memory {
                         watch: watch.id,
                         address,
                         len: len as u32,
+                        fault: false,
                     }),
             );
         }

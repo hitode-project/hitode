@@ -19,6 +19,7 @@ pub(super) struct Learning {
     next_watch: u64,
     ready: Vec<LayoutCapture>,
     fields: BTreeMap<u64, u32>,
+    exhausted: u64,
 }
 
 enum Source {
@@ -32,6 +33,7 @@ struct Watched {
     len: u32,
     source: Source,
     stops: u32,
+    faults: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub struct LayoutCapture {
     pub text_slot: u32,
     pub text: String,
     pub source: LayoutSource,
+    pub learning_stops: u32,
+    pub prior_faults: u32,
 }
 
 pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
@@ -60,6 +64,7 @@ pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
         learning.get_or_insert_with(Learning::default);
         ext.insert(ReadObserver(observe));
         ext.insert(WriteObserver(observe_write));
+        ext.insert(Some(adv_nt::file::ReadObserver(file_read)));
     } else if let Some(learning) = learning.take() {
         for watch in learning.watched {
             cpu.unwatch_reads(watch.id);
@@ -67,6 +72,47 @@ pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
         for watch in learning.fields.into_keys() {
             cpu.unwatch_writes(watch);
         }
+        *ext.get_mut::<Option<adv_nt::file::ReadObserver>>() = None;
+    }
+}
+
+pub(super) fn exhausted(ext: &Ext) -> u64 {
+    ext.try_get::<Option<Learning>>()
+        .and_then(Option::as_ref)
+        .map_or(0, |learning| learning.exhausted)
+}
+
+fn file_read(env: &mut Env<'_>, address: u32, len: u32) {
+    if len < 12 {
+        return;
+    }
+    let mut header = [0; 12];
+    if env.cpu.peek(address, &mut header) != header.len() || !sfnt(&header) {
+        return;
+    }
+    let count = u16::from_be_bytes([header[4], header[5]]);
+    let directory_len = 12 + u32::from(count) * 16;
+    if directory_len > len {
+        return;
+    }
+    let mut directory = vec![0; directory_len as usize];
+    if env.cpu.peek(address, &mut directory) != directory.len() {
+        return;
+    }
+    let Some((offset, table_len, sum)) = cmap_entry(&directory, len as usize) else {
+        return;
+    };
+    let Some(map) = address.checked_add(offset) else {
+        return;
+    };
+    let mut table = vec![0; table_len];
+    if env.cpu.peek(map, &mut table) == table.len() && cmap_sum(&table, sum) {
+        let learning = env
+            .ext
+            .get_mut::<Option<Learning>>()
+            .as_mut()
+            .expect("enabled text observation");
+        learning.watch(env.cpu, map, table_len as u32, Source::Cmap(table));
     }
 }
 
@@ -136,6 +182,7 @@ impl Learning {
                 len,
                 source,
                 stops: 0,
+                faults: 0,
             });
         }
     }
@@ -152,6 +199,7 @@ impl Learning {
             .position(|watch| watch.id == read.watch)?;
         let watch = &mut self.watched[index];
         watch.stops += 1;
+        watch.faults += u32::from(read.fault);
         let captured = layout(cpu, thread, watch, read);
         let copy = if captured.is_none()
             && let Source::Glyph {
@@ -164,6 +212,9 @@ impl Learning {
             None
         };
         if captured.is_some() || copy.is_some() || watch.stops == STOP_LIMIT {
+            if captured.is_none() && copy.is_none() {
+                self.exhausted += 1;
+            }
             cpu.unwatch_reads(watch.id);
             self.watched.swap_remove(index);
         }
@@ -225,6 +276,8 @@ impl Learning {
                     text_slot: (slot + arg + 1) as u32 * 4,
                     text,
                     source: LayoutSource::TextChange,
+                    learning_stops: 1,
+                    prior_faults: 0,
                 });
             }
         }
@@ -310,27 +363,43 @@ fn be32(bytes: &[u8], at: usize) -> Option<u32> {
     ))
 }
 
-fn cmap(font: &[u8]) -> Option<(u32, &[u8])> {
-    if !matches!(font.get(..4)?, b"\0\x01\0\0" | b"OTTO" | b"true") {
+fn sfnt(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..4), Some(b"\0\x01\0\0" | b"OTTO" | b"true"))
+}
+
+fn cmap_entry(directory: &[u8], len: usize) -> Option<(u32, usize, u32)> {
+    if !sfnt(directory) {
         return None;
     }
-    let count = usize::from(be16(font, 4)?);
-    let directory = font.get(12..12 + count * 16)?;
-    let record = directory
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .find(|entry| &entry[..4] == b"cmap")?;
-    let sum = be32(record, 4)?;
-    let at = be32(record, 8)?;
-    let end = at.checked_add(be32(record, 12)?)?;
-    let table = font.get(at as usize..end as usize)?;
+    let count = usize::from(be16(directory, 4)?);
+    let end = 12 + count * 16;
+    let mut cmap = None;
+    for record in directory.get(12..end)?.as_chunks::<16>().0 {
+        let start = be32(record, 8)?;
+        let size = be32(record, 12)?;
+        if (start as usize) < end || start.checked_add(size)? as usize > len {
+            return None;
+        }
+        if &record[..4] == b"cmap" && size as usize <= adv_device::text::MAX_FONT_RESOURCE_BYTES {
+            cmap = Some((start, size as usize, be32(record, 4)?));
+        }
+    }
+    cmap
+}
+
+fn cmap(font: &[u8]) -> Option<(u32, &[u8])> {
+    let (at, size, sum) = cmap_entry(font, font.len())?;
+    let table = &font[at as usize..at as usize + size];
+    cmap_sum(table, sum).then_some((at, table))
+}
+
+fn cmap_sum(table: &[u8], sum: u32) -> bool {
     let actual = table.chunks(4).fold(0u32, |sum, chunk| {
         let mut word = [0; 4];
         word[..chunk.len()].copy_from_slice(chunk);
         sum.wrapping_add(u32::from_be_bytes(word))
     });
-    (be16(table, 0)? == 0 && sum == actual).then_some((at, table))
+    be16(table, 0) == Some(0) && sum == actual
 }
 
 fn coordinates(bytes: &[u8], at: usize, code: u32) -> Option<()> {
@@ -450,6 +519,8 @@ fn layout(
                     text_slot: (arg as u32 + 1) * 4,
                     text,
                     source,
+                    learning_stops: watch.stops,
+                    prior_faults: watch.faults - u32::from(read.fault),
                 };
                 return Some((captured, object_field(cpu, ptr, stack, &regs)));
             }
@@ -617,6 +688,7 @@ mod tests {
             watch,
             address,
             len: 2,
+            fault: false,
         };
         assert!(
             learning
@@ -643,6 +715,8 @@ mod tests {
                 text_slot: 4,
                 text: text.into(),
                 source: LayoutSource::Cmap,
+                learning_stops: 2,
+                prior_faults: 0,
             })
         );
     }
@@ -683,6 +757,7 @@ mod tests {
             watch: learning.watched[0].id,
             address: data,
             len: 4,
+            fault: false,
         };
         assert!(learning.read(cpu, 7, read).is_none());
         assert_eq!(learning.watched.len(), 1);
@@ -717,6 +792,7 @@ mod tests {
             watch: derived.id,
             address: destination,
             len: 4,
+            fault: false,
         };
         let capture = learning.read(cpu, 7, read).unwrap();
         assert_eq!(
@@ -813,6 +889,7 @@ mod tests {
             watch: learning.watched[0].id,
             address: data,
             len: 4,
+            fault: false,
         };
         assert_eq!(learning.read(cpu, 7, read).unwrap().text, "あい。");
         assert_eq!(

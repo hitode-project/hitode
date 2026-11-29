@@ -160,7 +160,8 @@ fn a_read_watch_observes_input_before_replay_and_releases_the_native_read() {
             [ReadObservation {
                 watch: 7,
                 address: DATA,
-                len: 4
+                len: 4,
+                fault: true,
             }]
         );
         assert_eq!(cpu.stats.native_code_bytes, code_bytes);
