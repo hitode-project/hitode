@@ -972,6 +972,16 @@ impl Memory {
     /// Search the existing page table in one bounded metadata slice pass. This
     /// does not issue a guest access/protection query for every empty page.
     pub fn next_mapped_page(&self, addr: u32, limit: u64) -> Option<u32> {
+        self.next_page(addr, limit, |page| self.mapped[page])
+    }
+
+    pub fn next_private_page(&self, addr: u32, limit: u64) -> Option<u32> {
+        self.next_page(addr, limit, |page| {
+            self.mapped[page] && self.perms[page] & (READ | SHARED) == READ
+        })
+    }
+
+    fn next_page(&self, addr: u32, limit: u64, ready: impl Fn(usize) -> bool) -> Option<u32> {
         let begin = u64::from(addr).max(u64::from(self.base));
         let end = limit.min(u64::from(self.base) + self.len as u64);
         if begin >= end {
@@ -979,10 +989,9 @@ impl Memory {
         }
         let first = ((begin - u64::from(self.base)) / PAGE_SIZE as u64) as usize;
         let last = ((end - u64::from(self.base)) / PAGE_SIZE as u64) as usize;
-        self.mapped[first..last]
-            .iter()
-            .position(|&mapped| mapped)
-            .map(|offset| self.base + ((first + offset) * PAGE_SIZE) as u32)
+        (first..last)
+            .find(|&page| ready(page))
+            .map(|page| self.base + (page * PAGE_SIZE) as u32)
     }
 
     pub fn new(base: u32, len: usize) -> Result<Self, String> {

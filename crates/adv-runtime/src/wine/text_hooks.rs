@@ -2,16 +2,18 @@
 
 use adv_cpu::backend::{Guest, GuestExt, Prot, Reg};
 use adv_cpu::memory::{ReadObservation, WriteStop};
-use adv_machine::probes::{ReadObserver, WriteObserver};
+use adv_machine::probes::{BufferObserver, ReadObserver, WriteObserver};
 use adv_machine::{CtxId, Env, Ext};
 use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const WATCH_LIMIT: usize = 16;
 const STOP_LIMIT: u32 = 32;
 const STACK_BYTES: usize = 256;
 const TEXT_BYTES: usize = 256;
 const FIELD_WATCH: u64 = 1 << 63;
+const SCAN_BYTES: u32 = 32 * 1024 * 1024;
+const PAGE_BYTES: usize = adv_cpu::memory::PAGE_SIZE;
 
 #[derive(Default)]
 pub(super) struct Learning {
@@ -20,6 +22,8 @@ pub(super) struct Learning {
     ready: Vec<LayoutCapture>,
     writes: BTreeMap<u64, WriteTarget>,
     exhausted: u64,
+    scanned_bytes: Option<u32>,
+    buffer_sites: BTreeSet<u32>,
 }
 
 enum Source {
@@ -31,13 +35,14 @@ enum Source {
 enum WriteTarget {
     Field(u32),
     Queue { address: u32, len: u32, code: u32 },
+    Buffer { address: u32, len: u32 },
 }
 
 impl WriteTarget {
     fn span(self) -> (u32, u32) {
         match self {
             Self::Field(address) => (address, 4),
-            Self::Queue { address, len, .. } => (address, len),
+            Self::Queue { address, len, .. } | Self::Buffer { address, len } => (address, len),
         }
     }
 }
@@ -58,6 +63,7 @@ pub enum LayoutSource {
     GlyphCopy,
     TextChange,
     Queue,
+    Buffer,
 }
 
 /// Text and its call frame at the lookup that exposed the layout.
@@ -81,6 +87,7 @@ pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
         ext.insert(ReadObserver(observe));
         ext.insert(WriteObserver(observe_write));
         ext.insert(Some(adv_nt::file::ReadObserver(file_read)));
+        ext.insert(Some(BufferObserver(buffer_exposed)));
     } else if let Some(learning) = learning.take() {
         for watch in learning.watched {
             cpu.unwatch_reads(watch.id);
@@ -89,6 +96,7 @@ pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
             cpu.unwatch_writes(watch);
         }
         *ext.get_mut::<Option<adv_nt::file::ReadObserver>>() = None;
+        *ext.get_mut::<Option<BufferObserver>>() = None;
     }
 }
 
@@ -99,37 +107,93 @@ pub(super) fn exhausted(ext: &Ext) -> u64 {
 }
 
 fn file_read(env: &mut Env<'_>, address: u32, len: u32) {
-    if len < 12 {
+    let Some((offset, bytes)) = read_cmap(len, false, |offset, out| {
+        address
+            .checked_add(offset)
+            .is_some_and(|at| env.cpu.peek(at, out) == out.len())
+    }) else {
+        return;
+    };
+    let learning = env
+        .ext
+        .get_mut::<Option<Learning>>()
+        .as_mut()
+        .expect("enabled text observation");
+    learning.watch(
+        env.cpu,
+        address + offset,
+        bytes.len() as u32,
+        Source::Cmap(bytes),
+    );
+}
+
+fn buffer_exposed(env: &mut Env<'_>, address: u32, len: u32) {
+    let caller = env.caller();
+    let learning = env
+        .ext
+        .get_mut::<Option<Learning>>()
+        .as_mut()
+        .expect("enabled text observation");
+    if !learning.buffer_sites.insert(caller) {
         return;
     }
+    if learning.watched.is_empty() {
+        learning.scan(env.cpu);
+    }
+    learning.watch_write(env.cpu, WriteTarget::Buffer { address, len });
+}
+
+fn read_cmap(
+    len: u32,
+    all_checksums: bool,
+    mut read: impl FnMut(u32, &mut [u8]) -> bool,
+) -> Option<(u32, Vec<u8>)> {
+    if len < 12 {
+        return None;
+    }
     let mut header = [0; 12];
-    if env.cpu.peek(address, &mut header) != header.len() || !sfnt(&header) {
-        return;
+    if !read(0, &mut header) || !sfnt(&header) {
+        return None;
     }
     let count = u16::from_be_bytes([header[4], header[5]]);
     let directory_len = 12 + u32::from(count) * 16;
     if directory_len > len {
-        return;
+        return None;
     }
     let mut directory = vec![0; directory_len as usize];
-    if env.cpu.peek(address, &mut directory) != directory.len() {
-        return;
+    if !read(0, &mut directory) {
+        return None;
     }
-    let Some((offset, table_len, sum)) = cmap_entry(&directory, len as usize) else {
-        return;
-    };
-    let Some(map) = address.checked_add(offset) else {
-        return;
-    };
+    let (offset, table_len, sum) = cmap_entry(&directory, len as usize)?;
     let mut table = vec![0; table_len];
-    if env.cpu.peek(map, &mut table) == table.len() && cmap_sum(&table, sum) {
-        let learning = env
-            .ext
-            .get_mut::<Option<Learning>>()
-            .as_mut()
-            .expect("enabled text observation");
-        learning.watch(env.cpu, map, table_len as u32, Source::Cmap(table));
+    if !read(offset, &mut table) || !cmap_sum(&table, sum) {
+        return None;
     }
+    if all_checksums {
+        for record in directory[12..].as_chunks::<16>().0 {
+            if &record[..4] == b"cmap" {
+                continue;
+            }
+            let start = be32(record, 8)?;
+            let size = be32(record, 12)?;
+            let mut actual = 0u32;
+            let mut bytes = [0; PAGE_BYTES];
+            for at in (0..size).step_by(PAGE_BYTES) {
+                let length = (size - at).min(PAGE_BYTES as u32) as usize;
+                if !read(start + at, &mut bytes[..length]) {
+                    return None;
+                }
+                if at == 0 && &record[..4] == b"head" {
+                    bytes.get_mut(8..12)?.fill(0);
+                }
+                actual = actual.wrapping_add(checksum(&bytes[..length]));
+            }
+            if actual != be32(record, 4)? {
+                return None;
+            }
+        }
+    }
+    Some((offset, table))
 }
 
 pub(super) fn take(ext: &mut Ext) -> Vec<LayoutCapture> {
@@ -167,6 +231,53 @@ pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: u32) 
 }
 
 impl Learning {
+    fn scan(&mut self, cpu: &mut dyn Guest) {
+        if self.scanned_bytes.is_some() {
+            return;
+        }
+        let mut remaining = SCAN_BYTES;
+        let mut next = 0;
+        let mut page = [0; PAGE_BYTES];
+        while remaining >= PAGE_BYTES as u32 && self.watched.len() < WATCH_LIMIT {
+            let Some(at) = cpu.next_private_page(next, 1 << 32) else {
+                break;
+            };
+            let Some(after) = at.checked_add(PAGE_BYTES as u32) else {
+                break;
+            };
+            next = after;
+            remaining -= PAGE_BYTES as u32;
+            if cpu.peek(at, &mut page) != PAGE_BYTES {
+                continue;
+            }
+            for (offset, _) in page
+                .windows(4)
+                .enumerate()
+                .filter(|(_, prefix)| sfnt(prefix))
+            {
+                let address = at + offset as u32;
+                let limit = remaining.min(u32::MAX - address);
+                let candidate = read_cmap(limit, true, |offset, bytes| {
+                    let count = bytes.len() as u32;
+                    let Some(budget) = remaining.checked_sub(count) else {
+                        return false;
+                    };
+                    remaining = budget;
+                    cpu.peek(address + offset, bytes) == bytes.len()
+                });
+                if let Some((offset, bytes)) = candidate {
+                    self.watch(
+                        cpu,
+                        address + offset,
+                        bytes.len() as u32,
+                        Source::Cmap(bytes),
+                    );
+                }
+            }
+        }
+        self.scanned_bytes = Some(SCAN_BYTES - remaining);
+    }
+
     fn arm(&mut self, cpu: &mut dyn Guest, address: u32, bytes: &[u8]) {
         let Some((offset, bytes)) = cmap(bytes) else {
             return;
@@ -276,7 +387,7 @@ impl Learning {
 
     fn write(
         &mut self,
-        cpu: &dyn Guest,
+        cpu: &mut dyn Guest,
         thread: CtxId,
         write: WriteStop,
         inputs: [u32; 8],
@@ -294,6 +405,7 @@ impl Learning {
                 )
             }
             WriteTarget::Queue { code, .. } => (LayoutSource::Queue, None, Some(code)),
+            WriteTarget::Buffer { .. } => (LayoutSource::Buffer, None, None),
         };
         let (words, len) = stack_words(cpu, inputs[4]);
         for (slot, &caller) in words[..len].iter().enumerate() {
@@ -312,12 +424,23 @@ impl Learning {
                     continue;
                 }
                 let Some(text) = text_at(cpu, candidate, |offset, unit| {
-                    codes.is_none_or(|code| {
-                        code == u32::from(unit) && inputs.contains(&candidate.wrapping_add(offset))
-                    })
+                    pointer.is_some()
+                        || (inputs.contains(&candidate.wrapping_add(offset))
+                            && codes.map_or_else(
+                                || japanese(u32::from(unit)) && inputs.contains(&u32::from(unit)),
+                                |code| code == u32::from(unit),
+                            ))
                 }) else {
                     continue;
                 };
+                if source == LayoutSource::Buffer {
+                    let registers = [
+                        inputs[0], inputs[1], inputs[2], inputs[3], inputs[6], inputs[7],
+                    ];
+                    if let Some(field) = object_field(cpu, candidate, inputs[4], &registers) {
+                        self.watch_write(cpu, WriteTarget::Field(field));
+                    }
+                }
                 return Some(LayoutCapture {
                     sequence: 0,
                     thread,
@@ -444,12 +567,15 @@ fn cmap(font: &[u8]) -> Option<(u32, &[u8])> {
 }
 
 fn cmap_sum(table: &[u8], sum: u32) -> bool {
-    let actual = table.chunks(4).fold(0u32, |sum, chunk| {
+    be16(table, 0) == Some(0) && sum == checksum(table)
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
+    bytes.chunks(4).fold(0u32, |sum, chunk| {
         let mut word = [0; 4];
         word[..chunk.len()].copy_from_slice(chunk);
         sum.wrapping_add(u32::from_be_bytes(word))
-    });
-    be16(table, 0) == Some(0) && sum == actual
+    })
 }
 
 fn coordinates(bytes: &[u8], at: usize, code: u32) -> Option<()> {
@@ -680,6 +806,40 @@ mod tests {
             Clock::virtual_time(),
         )
         .unwrap()
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn resident_font_discovery_checks_all_tables_in_one_bounded_scan() {
+        let mut machine = machine(false);
+        let cpu = &mut machine.cpu;
+        let data = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
+        let font =
+            include_bytes!("../../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
+        let address = data + 128;
+        let changed = data + 2048;
+        let (offset, _) = cmap(font).unwrap();
+        cpu.write(address, font).unwrap();
+        cpu.write(changed, font).unwrap();
+        let record = font[12..]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .find(|entry| &entry[..4] == b"name")
+            .unwrap();
+        let name = be32(record, 8).unwrap();
+        cpu.write(changed + name, &[0x80]).unwrap();
+
+        let mut learning = Learning::default();
+        learning.scan(cpu);
+        assert_eq!(learning.watched.len(), 1);
+        assert_eq!(learning.watched[0].address, address + offset);
+        let scanned = learning.scanned_bytes.unwrap();
+        assert!((PAGE_BYTES as u32..=SCAN_BYTES).contains(&scanned));
+        cpu.write(changed, font).unwrap();
+        learning.scan(cpu);
+        assert_eq!(learning.scanned_bytes, Some(scanned));
+        assert_eq!(learning.watched.len(), 1);
     }
 
     // spec: WINE-UNIX-8

@@ -306,6 +306,9 @@ pub trait Guest {
     fn peek(&self, _addr: u32, _buf: &mut [u8]) -> usize {
         0
     }
+    fn next_private_page(&self, _addr: u32, _limit: u64) -> Option<u32> {
+        None
+    }
     fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), MemFault>;
     /// Map a dedicated zeroed PCM allocation and return an independently owned
     /// read-only alias. Unsupported backends reject this explicitly. Guest

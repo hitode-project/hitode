@@ -23,6 +23,19 @@ pub struct ReadObserver(pub fn(&mut dyn Guest, &mut Ext, CtxId, ReadObservation)
 /// Owner callback for a committed store and its instruction inputs.
 pub struct WriteObserver(pub fn(&mut dyn Guest, &mut Ext, CtxId, WriteStop, [u32; 8]));
 
+/// A frontend exposes writable drawing storage to guest code.
+pub struct BufferObserver(pub fn(&mut crate::Env<'_>, u32, u32));
+
+pub fn buffer_exposed(env: &mut crate::Env<'_>, address: u32, len: u32) {
+    if let Some(observer) = env
+        .ext
+        .try_get::<Option<BufferObserver>>()
+        .and_then(Option::as_ref)
+    {
+        (observer.0)(env, address, len);
+    }
+}
+
 /// A probe to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
