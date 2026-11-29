@@ -67,10 +67,28 @@ struct Entry {
     source: TextSource,
     role: Role,
     text: String,
+    visible: Option<String>,
     ruby: Vec<Ruby>,
     choices: Vec<String>,
     rect: Option<[i64; 4]>,
     debug: TextDebug,
+}
+
+struct Placement {
+    caller: u32,
+    rect: [i64; 4],
+    text: String,
+    visible: String,
+    last_line: u64,
+}
+
+fn enclosing(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 impl Output {
@@ -127,7 +145,11 @@ impl Output {
                 stream.info.exporting = default_export(input.role);
             }
         }
-        let Some(mut sentence) = stream.assembly.submit(&input.text, None, self.page) else {
+        let Some(mut sentence) =
+            stream
+                .assembly
+                .submit(&input.text, input.visible.as_deref(), self.page)
+        else {
             return;
         };
         if !input.ruby.is_empty() {
@@ -196,7 +218,7 @@ impl Output {
                 for run in self.geometry.runs(Store::Memory(plane), clip) {
                     let [l, t, r, b] = run.rect;
                     let (x, y) = (i64::from(x), i64::from(y));
-                    host.push((run.line, [l - x, t - y, r - x, b - y]));
+                    host.push((run.line, window.hwnd, [l - x, t - y, r - x, b - y]));
                 }
             }
             for window in self.geometry.windows() {
@@ -204,38 +226,66 @@ impl Output {
                     Store::Window(window),
                     [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
                 ) {
-                    host.push((run.line, run.rect));
+                    host.push((run.line, window, run.rect));
                 }
             }
         }
         host.sort_unstable();
         host.dedup();
-        let placed: Vec<_> = host
-            .into_iter()
-            .filter_map(|(seq, rect)| {
-                let line = self.drawn.get(&seq)?;
-                let text: String = line
-                    .glyphs
-                    .iter()
-                    .filter_map(|glyph| match glyph.code {
-                        Code::Unicode(n) => char::from_u32(n),
-                        _ => None,
-                    })
-                    .collect();
-                (!text.is_empty()).then_some((line.caller, rect, text))
-            })
-            .collect();
-        let dialogue = placed
-            .iter()
-            .filter(|(_, rect, text)| rect[1] > i64::from(height) / 2 && text.chars().count() > 3)
-            .max_by_key(|(_, _, text)| text.len())
-            .map(|(_, rect, _)| *rect);
-        for (caller, rect, text) in &placed {
-            let group: Vec<_> = placed
+        let mut placed: BTreeMap<(u64, u32), Placement> = BTreeMap::new();
+        for (seq, window, rect) in host {
+            let Some(line) = self.drawn.get(&seq) else {
+                continue;
+            };
+            let visible: String = line
+                .glyphs
                 .iter()
-                .filter(|(other, other_rect, _)| other == caller && other_rect[0] == rect[0])
+                .filter_map(|glyph| match glyph.code {
+                    Code::Unicode(n) => char::from_u32(n),
+                    _ => None,
+                })
                 .collect();
-            if group.len() > 1 && group.iter().any(|(_, other, _)| other[1] < rect[1]) {
+            let (id, text) = line.submission.as_ref().map_or_else(
+                || (seq, visible.clone()),
+                |submission| (submission.sequence, submission.text.clone()),
+            );
+            if !text.is_empty() {
+                placed
+                    .entry((id, window))
+                    .and_modify(|p| {
+                        p.rect = enclosing(p.rect, rect);
+                        if p.last_line != seq {
+                            p.visible.push_str(&visible);
+                            p.last_line = seq;
+                        }
+                    })
+                    .or_insert(Placement {
+                        caller: line.caller,
+                        rect,
+                        text,
+                        visible,
+                        last_line: seq,
+                    });
+            }
+        }
+        let dialogue = placed
+            .values()
+            .filter(|p| p.rect[1] > i64::from(height) / 2 && p.text.chars().count() > 3)
+            .max_by_key(|p| p.text.len())
+            .map(|p| p.rect);
+        for Placement {
+            caller,
+            rect,
+            text,
+            visible,
+            ..
+        } in placed.values()
+        {
+            let group: Vec<_> = placed
+                .values()
+                .filter(|p| p.caller == *caller && p.rect[0] == rect[0])
+                .collect();
+            if group.len() > 1 && group.iter().any(|p| p.rect[1] < rect[1]) {
                 continue;
             }
             let assigned = role(Signals {
@@ -256,9 +306,10 @@ impl Output {
                 source: TextSource::Host,
                 role: assigned,
                 text: text.clone(),
+                visible: (!visible.is_empty()).then(|| visible.clone()),
                 ruby: Vec::new(),
                 choices: if assigned == Role::Choice {
-                    group.into_iter().map(|(_, _, text)| text.clone()).collect()
+                    group.into_iter().map(|p| p.text.clone()).collect()
                 } else {
                     Vec::new()
                 },
@@ -279,9 +330,9 @@ impl Output {
                 LayoutSource::Buffer => &["drawing buffer", "guest store"],
             };
             let rect = placed
-                .iter()
-                .find(|(_, _, text)| text == &capture.text)
-                .map(|(_, rect, _)| *rect);
+                .values()
+                .find(|p| p.text == capture.text)
+                .map(|p| p.rect);
             self.deliver(Entry {
                 stream: key(images, capture.entry, TextSource::Guest),
                 source: TextSource::Guest,
@@ -291,6 +342,7 @@ impl Output {
                     Role::Unknown
                 },
                 text: capture.text,
+                visible: None,
                 ruby: capture.ruby,
                 choices: Vec::new(),
                 rect,
@@ -306,10 +358,7 @@ impl Output {
             if let TextRecord::Probe(hit) = record
                 && let Some(text) = hit.text
             {
-                let rect = placed
-                    .iter()
-                    .find(|(_, _, line)| line == &text)
-                    .map(|(_, rect, _)| *rect);
+                let rect = placed.values().find(|p| p.text == text).map(|p| p.rect);
                 self.deliver(Entry {
                     stream: key(images, hit.pc, TextSource::Guest),
                     source: TextSource::Guest,
@@ -319,6 +368,7 @@ impl Output {
                         Role::Unknown
                     },
                     text,
+                    visible: None,
                     ruby: Vec::new(),
                     choices: Vec::new(),
                     rect,
@@ -365,6 +415,7 @@ mod tests {
                 source: TextSource::Guest,
                 role: Role::Dialogue,
                 text: text.into(),
+                visible: None,
                 ruby: Vec::new(),
                 choices: Vec::new(),
                 rect: Some([4, 8, 24, 16]),

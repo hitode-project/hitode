@@ -183,6 +183,9 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
     assert_eq!(lines.len(), 6, "{lines:#?}");
     let characters: Vec<_> = lines[..4].iter().map(|line| text(line)).collect();
     assert_eq!(characters, ["\u{3042}A", "\u{3042}B", "C", "D"]);
+    let paragraph = lines[2].submission.as_ref().unwrap();
+    assert_eq!(paragraph.text, "C\nD");
+    assert_eq!(lines[3].submission.as_ref(), Some(paragraph));
     let indices: Vec<_> = lines[4].glyphs.iter().map(|glyph| glyph.code).collect();
     assert_eq!(indices, [Code::Index(first), Code::Index(second)]);
     assert_eq!(text(lines[5]), "E");

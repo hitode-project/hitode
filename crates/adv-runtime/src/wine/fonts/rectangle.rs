@@ -196,6 +196,17 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     let max_width = (rect[2] - rect[0] - left_margin - right_margin).max(0);
     let mut formatted = Vec::new();
     let paragraphs = lines(&units, flags);
+    let submission = if flags & (CALC | 0x200000) == 0 {
+        super::super::text_records::submission(env.ext, || {
+            paragraphs
+                .iter()
+                .map(|paragraph| String::from_utf16_lossy(paragraph))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    } else {
+        None
+    };
     let prefixes = prefix_positions(&units, flags);
     let mut prefix_lines = Vec::new();
     for (paragraph, prefixes) in paragraphs.into_iter().zip(prefixes) {
@@ -506,6 +517,7 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
         drawing,
         result: height.max(1) as u32,
         alignment: Some((at, align)),
+        submission,
     }
     .draw(env)
 }
@@ -613,6 +625,7 @@ fn tabbed(env: &mut Env<'_>, name: &str, a: &[u32], ansi: bool) -> Outcome {
             drawing,
             result,
             alignment: None,
+            submission: None,
         }
         .draw(env)
     } else {

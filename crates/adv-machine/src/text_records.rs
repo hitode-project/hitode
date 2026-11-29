@@ -73,6 +73,13 @@ pub struct DrawnGlyph {
     pub ink: [i32; 4],
 }
 
+/// Original text shared by the lines of one host call.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub sequence: u64,
+    pub text: String,
+}
+
 /// One line drawn through the GDI text entry points.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawnLine {
@@ -92,6 +99,7 @@ pub struct DrawnLine {
     /// Device coordinates the line was clipped to.
     pub clip: Option<[i32; 4]>,
     pub glyphs: Vec<DrawnGlyph>,
+    pub submission: Option<Rc<Submission>>,
 }
 
 /// Glyph bytes GetGlyphOutline or DirectWrite wrote into a guest buffer.
@@ -715,6 +723,15 @@ pub(crate) fn took_writes(sys: &Sys, ext: &Ext, cpu: &mut dyn adv_cpu::backend::
     }
 }
 
+/// Keep the full text when a host call positions or shapes several glyph runs.
+pub fn submission(ext: &Ext, text: impl FnOnce() -> String) -> Option<Rc<Submission>> {
+    let mut records = records(ext)?;
+    Some(Rc::new(Submission {
+        sequence: records.sequence(),
+        text: text(),
+    }))
+}
+
 /// Note pixels a host handler moved, while records are on.
 pub fn moved(
     env: &Env<'_>,
@@ -849,6 +866,7 @@ mod tests {
             height: 0,
             clip: None,
             glyphs: Vec::new(),
+            submission: None,
         }));
         records.moved(
             7,
@@ -897,6 +915,7 @@ mod tests {
             height: 0,
             clip: None,
             glyphs: Vec::new(),
+            submission: None,
         }));
     }
 

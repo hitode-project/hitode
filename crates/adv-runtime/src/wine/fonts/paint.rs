@@ -1,8 +1,9 @@
 //! Position once in logical coordinates, compose our cached glyphs on DIBs.
 use super::super::text_records::{
-    self, Code, DrawnGlyph, DrawnLine, Effect, Plane, Store, TextRecord,
+    self, Code, DrawnGlyph, DrawnLine, Effect, Plane, Store, Submission, TextRecord,
 };
 use super::*;
+use std::rc::Rc;
 use std::sync::Arc;
 
 // A half unit in GDI's 28.4 position grid. Add it before dropping the
@@ -80,7 +81,7 @@ struct Run {
     mono: bool,
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render(
+fn render(
     env: &mut Env<'_>,
     hdc: u32,
     x: i32,
@@ -89,6 +90,7 @@ pub(super) fn render(
     rectangle: Option<[i32; 4]>,
     units: &[u16],
     dx: Option<&[i32]>,
+    submission: Option<&Rc<Submission>>,
 ) -> Outcome {
     let Some(dc) = dc_pointer(env, hdc) else {
         set_last_error(env, 6);
@@ -313,7 +315,7 @@ pub(super) fn render(
                 Code::Unicode(unit)
             }
         });
-        record_line(env, hdc, &request, plane, &run, opaque, codes);
+        record_line(env, hdc, &request, plane, &run, opaque, codes, submission);
     }
     if dib {
         return compose(env, dev, &run);
@@ -371,6 +373,7 @@ pub(super) fn render(
 }
 /// One drawn line for text extraction (WINE-UNIX-8), before composition,
 /// after the overwrite of the first `opaque` fills, which paint background.
+#[allow(clippy::too_many_arguments)]
 fn record_line(
     env: &mut Env<'_>,
     hdc: u32,
@@ -379,6 +382,7 @@ fn record_line(
     run: &Run,
     opaque: usize,
     codes: impl Iterator<Item = Code>,
+    submission: Option<&Rc<Submission>>,
 ) {
     let thread = text_records::thread(env);
     let caller = env.caller();
@@ -414,6 +418,7 @@ fn record_line(
         face: request.face.clone(),
         height: request.height,
         clip: run.clip,
+        submission: submission.cloned(),
         glyphs: codes
             .zip(&run.glyphs)
             .map(|(code, (glyph, origin))| DrawnGlyph {
@@ -491,6 +496,7 @@ pub(super) fn output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
         rectangle,
         &units,
         dx.as_deref(),
+        None,
     )
 }
 pub(super) fn driver_output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
@@ -591,6 +597,7 @@ pub(super) struct Paragraph {
     pub drawing: std::collections::VecDeque<Drawing>,
     pub result: u32,
     pub alignment: Option<(u32, u16)>,
+    pub submission: Option<Rc<Submission>>,
 }
 impl Paragraph {
     pub fn draw(mut self, env: &mut Env<'_>) -> Outcome {
@@ -604,7 +611,17 @@ impl Paragraph {
                     rectangle,
                     units,
                     dx,
-                } => render(env, hdc, x, y, flags, rectangle, &units, dx.as_deref()),
+                } => render(
+                    env,
+                    hdc,
+                    x,
+                    y,
+                    flags,
+                    rectangle,
+                    &units,
+                    dx.as_deref(),
+                    self.submission.as_ref(),
+                ),
                 Drawing::Rule {
                     hdc,
                     rectangle,
@@ -684,6 +701,7 @@ pub(super) fn poly(env: &mut Env<'_>, a: &[u32]) -> Outcome {
         drawing,
         result: 1,
         alignment: None,
+        submission: None,
     }
     .draw(env)
 }
@@ -1161,6 +1179,7 @@ pub(super) fn pe_output(env: &mut Env<'_>, name: &str, args: &[u32]) -> Outcome 
         let glyphs = &buffers.glyphs.unwrap()[..count];
         let dx = &buffers.advances.unwrap()[..count];
         a[3] |= 16;
+        let submission = text_records::submission(env.ext, || String::from_utf16_lossy(&units));
         return render(
             env,
             a[0],
@@ -1170,6 +1189,7 @@ pub(super) fn pe_output(env: &mut Env<'_>, name: &str, args: &[u32]) -> Outcome 
             rectangle,
             glyphs,
             Some(dx),
+            submission.as_ref(),
         );
     }
     render(
@@ -1181,6 +1201,7 @@ pub(super) fn pe_output(env: &mut Env<'_>, name: &str, args: &[u32]) -> Outcome 
         rectangle,
         &units,
         dx.as_deref(),
+        None,
     )
 }
 

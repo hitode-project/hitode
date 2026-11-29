@@ -41,6 +41,7 @@ fn line(sequence: u64, plane: Plane, x: i32, text: &str) -> TextRecord {
         height: -16,
         clip: None,
         glyphs,
+        submission: None,
     })
 }
 
