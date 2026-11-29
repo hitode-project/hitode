@@ -156,6 +156,7 @@ struct WriteWatch {
 struct LearningWatch {
     generation: u64,
     exempt: Vec<WriteExemption>,
+    stop_on_commit: bool,
 }
 
 /// A proved irrelevant store of a learning window at one code version.
@@ -211,6 +212,15 @@ pub enum WriteEvent {
     },
     /// The watched bytes were unmapped first.
     Ended { watch: u64 },
+}
+
+/// A guest store that consumed a watch before the next instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteStop {
+    pub watch: u64,
+    pub address: u32,
+    pub len: u32,
+    pub writer: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +282,7 @@ pub struct Memory {
     learning_writes: LearningWrites,
     /// Caller matches for the instruction being replayed on the owner.
     write_callers: Vec<(u64, usize)>,
+    write_stops: Vec<WriteStop>,
     learning_sites: Vec<(u64, u32, u64)>,
     /// What ended write watches, oldest first, until the owner takes them.
     write_events: Vec<WriteEvent>,
@@ -561,9 +572,25 @@ impl Memory {
         len: usize,
         exempt: Vec<WriteExemption>,
     ) -> bool {
+        self.watch_learning(watch, address, len, exempt, false)
+    }
+
+    pub fn watch_write_context(&mut self, watch: u64, address: u32, len: usize) -> bool {
+        self.watch_learning(watch, address, len, Vec::new(), true)
+    }
+
+    fn watch_learning(
+        &mut self,
+        watch: u64,
+        address: u32,
+        len: usize,
+        exempt: Vec<WriteExemption>,
+        stop_on_commit: bool,
+    ) -> bool {
         let learning = LearningWatch {
             generation: self.code_generation,
             exempt,
+            stop_on_commit,
         };
         let before = self.epoch;
         let opened = self.watch(watch, address, len, Some(learning));
@@ -607,18 +634,18 @@ impl Memory {
         })
     }
 
-    pub fn has_write_callers(&self) -> bool {
+    pub fn has_write_context(&self) -> bool {
         self.write_watches.iter().any(|watch| {
-            watch
-                .learning
-                .as_ref()
-                .is_some_and(|learning| learning.exempt.iter().any(|known| known.caller.is_some()))
+            watch.learning.as_ref().is_some_and(|learning| {
+                learning.stop_on_commit
+                    || learning.exempt.iter().any(|known| known.caller.is_some())
+            })
         })
     }
 
-    /// A caller-specific exemption needs the paused instruction's stack.
+    /// A precise stop or caller exemption needs the paused instruction's state.
     pub fn write_requires_frame(&self, address: u32, len: usize) -> bool {
-        self.has_write_callers() && self.learning_write_meets(address, len)
+        self.has_write_context() && self.learning_write_meets(address, len)
     }
 
     pub fn sample_write_callers(&mut self, pc: u32, stack: u32) {
@@ -652,6 +679,10 @@ impl Memory {
 
     pub fn clear_write_callers(&mut self) {
         self.write_callers.clear();
+    }
+
+    pub fn take_write_stops(&mut self) -> Vec<WriteStop> {
+        std::mem::take(&mut self.write_stops)
     }
 
     fn watch(
@@ -776,6 +807,7 @@ impl Memory {
         let events = &mut self.write_events;
         let counts = &mut self.learning_writes;
         let sites = &mut self.learning_sites;
+        let stops = &mut self.write_stops;
         let generation = self.code_generation;
         let callers = &self.write_callers;
         let mut resolve = Some(writer);
@@ -804,7 +836,16 @@ impl Memory {
                 }
                 counts.consumed += 1;
                 if let Some(pc) = pc {
-                    sites.push((watch.watch, pc, generation));
+                    if learning.stop_on_commit {
+                        stops.push(WriteStop {
+                            watch: watch.watch,
+                            address: (met.start + base) as u32,
+                            len: met.len() as u32,
+                            writer: pc,
+                        });
+                    } else {
+                        sites.push((watch.watch, pc, generation));
+                    }
                 }
                 learned = true;
             }
@@ -975,6 +1016,7 @@ impl Memory {
             read_watches: Vec::new(),
             learning_writes: Default::default(),
             write_callers: Vec::new(),
+            write_stops: Vec::new(),
             learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * (len / PAGE_SIZE).div_ceil(64)],
@@ -1035,6 +1077,7 @@ impl Memory {
             read_watches: Vec::new(),
             learning_writes: Default::default(),
             write_callers: Vec::new(),
+            write_stops: Vec::new(),
             learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * plain_pages.div_ceil(64)],

@@ -14,6 +14,16 @@ pub trait ExecutionTrap {
     ) {
     }
 
+    /// See [`crate::backend::TrapHandler::on_write_watch`].
+    fn write_watch(
+        &mut self,
+        _state: &mut CpuState,
+        _memory: &mut Memory,
+        _write: crate::memory::WriteStop,
+        _inputs: [u32; 8],
+    ) {
+    }
+
     /// The current context reached a prepared computation: whether to
     /// offer it to the scheduler instead of running it in place.
     fn allow_computation(&mut self) -> bool {

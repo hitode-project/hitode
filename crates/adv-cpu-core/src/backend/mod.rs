@@ -212,6 +212,10 @@ pub trait Guest {
         false
     }
     fn unwatch_reads(&mut self, _watch: u64) {}
+    /// Capture the writer's inputs when the next guest store meets this range.
+    fn watch_write_context(&mut self, _watch: u64, _address: u32, _len: u32) -> bool {
+        false
+    }
     /// Observe the next unexplained committed write to a learning window.
     fn watch_learning_writes(
         &mut self,
@@ -579,6 +583,15 @@ pub fn host_tick_hz() -> u64 {
 pub trait TrapHandler {
     /// Handle a data observation before replaying the guest instruction.
     fn on_read_watch(&mut self, _cpu: &mut dyn Guest, _read: crate::memory::ReadObservation) {}
+
+    /// Handle a committed observed write before another guest instruction runs.
+    fn on_write_watch(
+        &mut self,
+        _cpu: &mut dyn Guest,
+        _write: crate::memory::WriteStop,
+        _inputs: [u32; 8],
+    ) {
+    }
 
     /// The current context reached a prepared computation: whether it
     /// should return to the scheduler, for a peer to run beside it.

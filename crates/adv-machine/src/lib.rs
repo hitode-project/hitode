@@ -2131,6 +2131,17 @@ impl Dispatch<'_> {
 }
 
 impl TrapHandler for Dispatch<'_> {
+    fn on_write_watch(
+        &mut self,
+        cpu: &mut dyn Guest,
+        write: adv_cpu::memory::WriteStop,
+        inputs: [u32; 8],
+    ) {
+        if let Some(observer) = self.ext.try_get::<probes::WriteObserver>() {
+            (observer.0)(cpu, self.ext, self.sys.current, write, inputs);
+        }
+    }
+
     fn on_read_watch(&mut self, cpu: &mut dyn Guest, read: adv_cpu::memory::ReadObservation) {
         if let Some(observer) = self.ext.try_get::<probes::ReadObserver>() {
             (observer.0)(cpu, self.ext, self.sys.current, read);

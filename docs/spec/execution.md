@@ -133,6 +133,8 @@ Exemptions apply only to the specified window, writer, and footprint. The ordina
 
 A caller-specific exemption also requires the return address at the named stack slot. The owner reads that slot from the paused instruction before replay.
 
+A requested write stop reports the committed store and its input registers before the next guest instruction.
+
 ### EXEC-WATCH-3 Read observations
 
 **Rule**: A read watch MUST notify the owner before a guest instruction reads an intersecting operand. Observation MUST leave the underlying read and its architectural effects intact.

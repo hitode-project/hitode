@@ -753,8 +753,8 @@ impl Executor {
                 handler.read_watch(&mut self.state, &mut self.memory, read);
             }
         }
-        let callers = self.memory.has_write_callers();
-        if callers {
+        let inputs = self.memory.has_write_context().then(|| self.state.regs);
+        if inputs.is_some() {
             self.memory
                 .sample_write_callers(self.state.eip, self.state.regs[4]);
         }
@@ -764,8 +764,14 @@ impl Executor {
             self.interpreter
                 .run_chunk(&mut self.state, &mut self.memory, 1)
         };
-        if callers {
+        if let Some(inputs) = inputs {
             self.memory.clear_write_callers();
+            for write in self.memory.take_write_stops() {
+                if let Some(handler) = bridge.handler.as_mut() {
+                    self.state.commit_mmx();
+                    handler.write_watch(&mut self.state, &mut self.memory, write, inputs);
+                }
+            }
         }
         execution
     }
@@ -865,7 +871,7 @@ impl Executor {
             } {
                 match exit {
                     Exit::FirstVisit | Exit::Untracked
-                        if self.memory.has_read_watches() || self.memory.has_write_callers() =>
+                        if self.memory.has_read_watches() || self.memory.has_write_context() =>
                     {
                         let execution = self.replay_observed(bridge, probed, &mut repeating);
                         (execution, execution.units)
@@ -969,7 +975,7 @@ impl Executor {
                         (execution, execution.units)
                     }
                 }
-            } else if self.memory.has_read_watches() || self.memory.has_write_callers() {
+            } else if self.memory.has_read_watches() || self.memory.has_write_context() {
                 let execution = self.replay_observed(bridge, probed, &mut repeating);
                 (execution, execution.units)
             } else if probed {

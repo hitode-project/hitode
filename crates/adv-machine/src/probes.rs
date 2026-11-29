@@ -13,12 +13,15 @@
 use crate::{CtxId, Ext, Machine, text_records};
 use adv_cpu::backend::{Backend, Guest, Prot};
 pub use adv_cpu::integer::{Address, Reg};
-use adv_cpu::memory::ReadObservation;
+use adv_cpu::memory::{ReadObservation, WriteStop};
 use adv_cpu::probe::Probe;
 pub use adv_cpu::probe::{Dependency, End, Length, SPANS, Span, Timing, operand_address};
 
 /// Owner callback for an installed data observation.
 pub struct ReadObserver(pub fn(&mut dyn Guest, &mut Ext, CtxId, ReadObservation));
+
+/// Owner callback for a committed store and its instruction inputs.
+pub struct WriteObserver(pub fn(&mut dyn Guest, &mut Ext, CtxId, WriteStop, [u32; 8]));
 
 /// A probe to install.
 #[derive(Clone, Debug, PartialEq, Eq)]

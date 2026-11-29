@@ -1,20 +1,24 @@
 //! Learn layout at a character map lookup or a glyph buffer read.
 
-use adv_cpu::backend::{Guest, Prot, Reg};
-use adv_cpu::memory::ReadObservation;
-use adv_machine::{CtxId, Env, Ext, probes::ReadObserver};
+use adv_cpu::backend::{Guest, GuestExt, Prot, Reg};
+use adv_cpu::memory::{ReadObservation, WriteStop};
+use adv_machine::probes::{ReadObserver, WriteObserver};
+use adv_machine::{CtxId, Env, Ext};
 use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
+use std::collections::BTreeMap;
 
 const WATCH_LIMIT: usize = 16;
 const STOP_LIMIT: u32 = 32;
 const STACK_BYTES: usize = 256;
 const TEXT_BYTES: usize = 256;
+const FIELD_WATCH: u64 = 1 << 63;
 
 #[derive(Default)]
 pub(super) struct Learning {
     watched: Vec<Watched>,
     next_watch: u64,
     ready: Vec<LayoutCapture>,
+    fields: BTreeMap<u64, u32>,
 }
 
 enum Source {
@@ -35,6 +39,7 @@ pub enum LayoutSource {
     Cmap,
     Glyph,
     GlyphCopy,
+    TextChange,
 }
 
 /// Text and its call frame at the lookup that exposed the layout.
@@ -54,9 +59,13 @@ pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
     if enabled {
         learning.get_or_insert_with(Learning::default);
         ext.insert(ReadObserver(observe));
+        ext.insert(WriteObserver(observe_write));
     } else if let Some(learning) = learning.take() {
         for watch in learning.watched {
             cpu.unwatch_reads(watch.id);
+        }
+        for watch in learning.fields.into_keys() {
+            cpu.unwatch_writes(watch);
         }
     }
 }
@@ -161,7 +170,65 @@ impl Learning {
         if let Some((to, len, code)) = copy {
             self.watch(cpu, to, len, Source::Glyph { code, copied: true });
         }
-        captured
+        captured.map(|(capture, field)| {
+            if let Some(field) = field {
+                self.fields.retain(|id, _| cpu.write_watch_active(*id));
+                if self.fields.len() < WATCH_LIMIT
+                    && !self.fields.values().any(|&address| address == field)
+                {
+                    self.next_watch += 1;
+                    let id = FIELD_WATCH | self.next_watch;
+                    if cpu.watch_write_context(id, field, 4) {
+                        self.fields.insert(id, field);
+                    }
+                }
+            }
+            capture
+        })
+    }
+
+    fn write(
+        &mut self,
+        cpu: &dyn Guest,
+        thread: CtxId,
+        write: WriteStop,
+        inputs: [u32; 8],
+    ) -> Option<LayoutCapture> {
+        let field = self.fields.remove(&write.watch)?;
+        if write.address != field || write.len != 4 {
+            return None;
+        }
+        let value = cpu.read_u32(field).ok()?;
+        let text = text_at(cpu, value, |_, _| true)?;
+        let (words, len) = stack_words(cpu, inputs[4]);
+        for (slot, &caller) in words[..len].iter().enumerate() {
+            let Some(entry) = direct_call(cpu, caller) else {
+                continue;
+            };
+            if write
+                .writer
+                .checked_sub(entry)
+                .is_none_or(|distance| distance >= 4096)
+            {
+                continue;
+            }
+            if let Some(arg) = words[slot + 1..len]
+                .iter()
+                .take(8)
+                .position(|&pointer| pointer == value)
+            {
+                return Some(LayoutCapture {
+                    sequence: 0,
+                    thread,
+                    caller,
+                    entry: write.writer,
+                    text_slot: (slot + arg + 1) as u32 * 4,
+                    text,
+                    source: LayoutSource::TextChange,
+                });
+            }
+        }
+        None
     }
 }
 
@@ -204,6 +271,24 @@ fn observe(cpu: &mut dyn Guest, ext: &mut Ext, thread: CtxId, read: ReadObservat
         .try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
         .and_then(|learning| learning.read(cpu, thread, read));
+    record_capture(ext, captured);
+}
+
+fn observe_write(
+    cpu: &mut dyn Guest,
+    ext: &mut Ext,
+    thread: CtxId,
+    write: WriteStop,
+    inputs: [u32; 8],
+) {
+    let captured = ext
+        .try_get_mut::<Option<Learning>>()
+        .and_then(Option::as_mut)
+        .and_then(|learning| learning.write(cpu, thread, write, inputs));
+    record_capture(ext, captured);
+}
+
+fn record_capture(ext: &mut Ext, captured: Option<LayoutCapture>) {
     if let Some(mut captured) = captured {
         if let Some(mut records) = super::text_records::records(ext) {
             captured.sequence = records.sequence();
@@ -316,7 +401,7 @@ fn layout(
     thread: CtxId,
     watch: &Watched,
     read: ReadObservation,
-) -> Option<LayoutCapture> {
+) -> Option<(LayoutCapture, Option<u32>)> {
     let regs = [Reg::Eax, Reg::Ecx, Reg::Edx, Reg::Ebx, Reg::Esi, Reg::Edi].map(|reg| cpu.reg(reg));
     let (codes, source) = match &watch.source {
         Source::Cmap(bytes) => {
@@ -340,12 +425,8 @@ fn layout(
     if codes.iter().all(Option::is_none) {
         return None;
     }
-    let mut stack = [0; STACK_BYTES];
-    let len = cpu.peek(cpu.reg(Reg::Esp), &mut stack) / 4;
-    let mut words = [0; STACK_BYTES / 4];
-    for (word, &bytes) in words.iter_mut().zip(stack.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes(bytes);
-    }
+    let stack = cpu.reg(Reg::Esp);
+    let (words, len) = stack_words(cpu, stack);
     let pc = cpu.reg(Reg::Eip);
     for (slot, &caller) in words[..len].iter().enumerate() {
         let Some(entry) = direct_call(cpu, caller) else {
@@ -358,8 +439,10 @@ fn layout(
             continue;
         }
         for (arg, &ptr) in words[slot + 1..len].iter().take(8).enumerate() {
-            if let Some(text) = read_line(cpu, ptr, &codes, &regs) {
-                return Some(LayoutCapture {
+            if let Some(text) = text_at(cpu, ptr, |offset, unit| {
+                codes.contains(&Some(u32::from(unit))) && regs.contains(&ptr.wrapping_add(offset))
+            }) {
+                let captured = LayoutCapture {
                     sequence: 0,
                     thread,
                     caller,
@@ -367,11 +450,49 @@ fn layout(
                     text_slot: (arg as u32 + 1) * 4,
                     text,
                     source,
-                });
+                };
+                return Some((captured, object_field(cpu, ptr, stack, &regs)));
             }
         }
     }
     None
+}
+
+fn stack_words(cpu: &dyn Guest, stack: u32) -> ([u32; STACK_BYTES / 4], usize) {
+    let mut bytes = [0; STACK_BYTES];
+    let len = cpu.peek(stack, &mut bytes) / 4;
+    let words = bytes.as_chunks::<4>().0;
+    (
+        std::array::from_fn(|index| u32::from_le_bytes(words[index])),
+        len,
+    )
+}
+
+fn object_field(cpu: &dyn Guest, ptr: u32, stack: u32, regs: &[u32; 6]) -> Option<u32> {
+    let mut found = None;
+    for &object in regs {
+        if object == ptr
+            || object.wrapping_sub(stack) < STACK_BYTES as u32
+            || !object.is_multiple_of(4)
+        {
+            continue;
+        }
+        let mut bytes = [0; 32];
+        let len = cpu.peek(object, &mut bytes);
+        for (offset, &word) in bytes[..len].as_chunks::<4>().0.iter().enumerate() {
+            if u32::from_le_bytes(word) != ptr {
+                continue;
+            }
+            let field = object.checked_add(offset as u32 * 4)?;
+            if found.is_some_and(|old| old != field) {
+                return None;
+            }
+            if cpu.accessible(field, 4, Prot::RW) {
+                found = Some(field);
+            }
+        }
+    }
+    found
 }
 
 fn direct_call(cpu: &dyn Guest, next: u32) -> Option<u32> {
@@ -387,12 +508,7 @@ fn direct_call(cpu: &dyn Guest, next: u32) -> Option<u32> {
     cpu.accessible(entry, 1, Prot::EXEC).then_some(entry)
 }
 
-fn read_line(
-    cpu: &dyn Guest,
-    ptr: u32,
-    codes: &[Option<u32>; 6],
-    regs: &[u32; 6],
-) -> Option<String> {
+fn text_at(cpu: &dyn Guest, ptr: u32, element: impl Fn(u32, u16) -> bool) -> Option<String> {
     let mut bytes = [0; TEXT_BYTES];
     let len = cpu.peek(ptr, &mut bytes);
     let mut utf16 = [0; TEXT_BYTES / 2];
@@ -404,11 +520,7 @@ fn read_line(
             break;
         }
         utf16[index] = unit;
-        if codes.contains(&Some(u32::from(unit)))
-            && regs.contains(&ptr.checked_add(index as u32 * 2)?)
-        {
-            matched = true;
-        }
+        matched |= element(index as u32 * 2, unit);
     }
     if !matched {
         return None;
@@ -440,9 +552,9 @@ mod tests {
         }
     }
 
-    fn machine() -> Machine<adv_cpu::Cpu> {
+    fn machine(native: bool) -> Machine<adv_cpu::Cpu> {
         Machine::new(
-            adv_cpu::Cpu::new(PARK_ADDR, false).unwrap(),
+            adv_cpu::Cpu::new(PARK_ADDR, native).unwrap(),
             Empty,
             Clock::virtual_time(),
         )
@@ -452,7 +564,7 @@ mod tests {
     // spec: WINE-UNIX-8
     #[test]
     fn a_cmap_stop_recovers_the_complete_line_and_its_call_slot() {
-        let mut machine = machine();
+        let mut machine = machine(false);
         let cpu = &mut machine.cpu;
         let data = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
         let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
@@ -538,7 +650,7 @@ mod tests {
     // spec: WINE-UNIX-8
     #[test]
     fn a_preloaded_glyph_copy_moves_the_observation_to_its_consumer() {
-        let mut machine = machine();
+        let mut machine = machine(false);
         let cpu = &mut machine.cpu;
         let data = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
         let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
@@ -612,5 +724,121 @@ mod tests {
             (LayoutSource::GlyphCopy, text)
         );
         assert!(learning.watched.is_empty());
+    }
+
+    // spec: EXEC-WATCH-2 WINE-UNIX-8
+    #[test]
+    fn the_text_object_write_exposes_the_change_instruction_and_stack_slot() {
+        use adv_cpu::backend::{Backend, Exit, TrapAction, TrapHandler};
+
+        struct Owner<'a> {
+            learning: &'a mut Learning,
+            capture: Option<LayoutCapture>,
+        }
+
+        impl TrapHandler for Owner<'_> {
+            fn on_trap(&mut self, _: &mut dyn Guest, vector: u8) -> TrapAction {
+                panic!("unexpected trap {vector}");
+            }
+
+            fn on_write_watch(&mut self, cpu: &mut dyn Guest, write: WriteStop, inputs: [u32; 8]) {
+                assert_eq!(cpu.reg(Reg::Eip), write.writer + 3);
+                assert_eq!(cpu.read_u32(write.address).unwrap(), inputs[0]);
+                self.capture = self.learning.write(cpu, 7, write, inputs);
+            }
+        }
+
+        let mut machine = machine(true);
+        let cpu = &mut machine.cpu;
+        let data = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
+        let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
+        let first = data + 1024;
+        let second = data + 1536;
+        let stack = data + 3072;
+        let object = data + 512;
+        let layout = code + 64;
+        let setter = code + 128;
+        let call = |cpu: &mut adv_cpu::Cpu, at: u32, entry: u32| {
+            let next = at + 5;
+            let mut bytes = [0xe8; 5];
+            bytes[1..].copy_from_slice(&(entry - next).to_le_bytes());
+            cpu.write(at, &bytes).unwrap();
+            next
+        };
+        let caller = call(cpu, code, layout);
+        let writer_caller = call(cpu, code + 16, setter);
+        for (at, text) in [(first, "あい。"), (second, "いえ。")] {
+            cpu.write(
+                at,
+                &text
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        cpu.write_u32(stack, caller).unwrap();
+        cpu.write_u32(stack + 4, first).unwrap();
+        cpu.write_u32(object + 4, first).unwrap();
+        cpu.set_reg(Reg::Esp, stack);
+        cpu.set_reg(Reg::Eip, layout);
+        cpu.set_reg(Reg::Esi, first);
+        cpu.set_reg(Reg::Ebx, object);
+        // mov [ebx+4], eax; jmp PARK_ADDR
+        let mut store = vec![0x89, 0x43, 0x04, 0xe9];
+        store.extend(PARK_ADDR.wrapping_sub(setter + 8).to_le_bytes());
+        cpu.write(setter, &store).unwrap();
+        for _ in 0..2 {
+            cpu.set_reg(Reg::Eip, setter);
+            cpu.set_reg(Reg::Eax, first);
+            assert_eq!(
+                cpu.executor_mut().run(PARK_ADDR, 16).unwrap(),
+                adv_cpu::RunOutcome::ReachedStop
+            );
+        }
+        cpu.set_reg(Reg::Eip, layout);
+
+        let mut learning = Learning::default();
+        learning.watch(
+            cpu,
+            data,
+            16,
+            Source::Glyph {
+                code: 0x3042,
+                copied: false,
+            },
+        );
+        let read = ReadObservation {
+            watch: learning.watched[0].id,
+            address: data,
+            len: 4,
+        };
+        assert_eq!(learning.read(cpu, 7, read).unwrap().text, "あい。");
+        assert_eq!(
+            learning.fields.values().copied().collect::<Vec<_>>(),
+            [object + 4]
+        );
+        cpu.write_u32(stack, writer_caller).unwrap();
+        cpu.write_u32(stack + 4, second).unwrap();
+        cpu.set_reg(Reg::Eip, setter);
+        cpu.set_reg(Reg::Eax, second);
+        let mut owner = Owner {
+            learning: &mut learning,
+            capture: None,
+        };
+        assert_eq!(cpu.run(&mut owner), Exit::Parked);
+        let capture = owner.capture.unwrap();
+        assert_eq!(
+            (
+                capture.entry,
+                capture.caller,
+                capture.text_slot,
+                capture.text.as_str()
+            ),
+            (setter, writer_caller, 4, "いえ。")
+        );
+        assert_eq!(capture.source, LayoutSource::TextChange);
+        assert!(learning.fields.is_empty());
     }
 }
