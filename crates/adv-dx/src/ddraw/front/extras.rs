@@ -1,5 +1,6 @@
 //! Secondary DirectDraw/Clipper/Surface queries and explicit capability boundaries.
 use super::*;
+use adv_cpu::backend::GuestExt;
 
 fn unavailable_device(
     env: &mut Env<'_>,
@@ -286,34 +287,259 @@ fn create_palette(
 fn duplicate_surface(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
-    _source: GuestPtr<()>,
+    source: GuestPtr<()>,
     duplicate: GuestPtr<u32>,
 ) -> Outcome {
-    unavailable_device(
+    call(
         env,
-        this,
-        "IDirectDraw7::DuplicateSurface",
-        "DirectDraw surface duplication is unsupported",
-        Some(duplicate),
+        api::DUPLICATE_SURFACE,
+        &[this.addr(), source.addr(), duplicate.addr()],
     )
+}
+
+fn matches_surface_desc(
+    filter: &creation::Described,
+    candidate: &creation::Described,
+    legacy: bool,
+) -> bool {
+    use creation::*;
+    let f = filter.flags;
+    if f & DDSD_CAPS != 0 {
+        if candidate.caps[0] & filter.caps[0] != filter.caps[0] {
+            return false;
+        }
+        if !legacy && (1..4).any(|i| candidate.caps[i] & filter.caps[i] != filter.caps[i]) {
+            return false;
+        }
+    }
+    if f & DDSD_HEIGHT != 0 && candidate.height != filter.height {
+        return false;
+    }
+    if f & DDSD_WIDTH != 0 && candidate.width != filter.width {
+        return false;
+    }
+    if f & DDSD_PITCH != 0 && candidate.pitch != filter.pitch {
+        return false;
+    }
+    if f & DDSD_BACKBUFFERCOUNT != 0 && candidate.backbuffers != filter.backbuffers {
+        return false;
+    }
+    if f & DDSD_MIPMAPCOUNT != 0 && candidate.mipmaps != filter.mipmaps {
+        return false;
+    }
+    if f & DDSD_PIXELFORMAT != 0 && candidate.format[4..32] != filter.format[4..32] {
+        return false;
+    }
+    for (i, &(flag, _)) in KEYS.iter().enumerate() {
+        if f & flag != 0 && (candidate.flags & flag == 0 || candidate.keys[i] != filter.keys[i]) {
+            return false;
+        }
+    }
+    true
 }
 
 #[win32(ddraw, name = "IDirectDraw7::EnumSurfaces", level = implement)]
 fn enum_surfaces(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
-    _flags: u32,
-    _desc: GuestPtr<()>,
-    _context: GuestPtr<()>,
-    _callback: GuestPtr<()>,
+    flags: u32,
+    desc: GuestPtr<()>,
+    context: GuestPtr<()>,
+    callback: GuestPtr<()>,
 ) -> Outcome {
-    unavailable_device(
+    const ALL: u32 = 0x1;
+    const MATCH: u32 = 0x2;
+    const NOMATCH: u32 = 0x4;
+    const CANBECREATED: u32 = 0x8;
+    const DOESEXIST: u32 = 0x10;
+    let draw = &env.ext.get::<State>().draw;
+    let Some(object) = draw
+        .com
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .filter(|object| matches!(object.kind, Kind::Device))
+    else {
+        return Outcome::Return(INVALID);
+    };
+    if !object.initialized {
+        return Outcome::Return(0x800401f0);
+    }
+    let device_id = object.device_id;
+    let version = object.version(this.addr());
+    let legacy = version < 4;
+    let length = if legacy { 108u32 } else { 124u32 };
+    let surf_ver = surface_version(version);
+    if flags & !0x1f != 0
+        || callback.is_null()
+        || !env.cpu.accessible(callback.addr(), 1, Prot::EXEC)
+    {
+        return Outcome::Return(INVALID);
+    }
+    let search = flags & (CANBECREATED | DOESEXIST);
+    let mode = flags & (ALL | MATCH | NOMATCH);
+    if (search != CANBECREATED && search != DOESEXIST)
+        || (mode != ALL && mode != MATCH && mode != NOMATCH)
+        || (search == CANBECREATED && mode != MATCH)
+    {
+        return Outcome::Return(INVALID);
+    }
+    let filter = if mode == ALL {
+        if !desc.is_null() {
+            return Outcome::Return(INVALID);
+        }
+        None
+    } else {
+        if desc.is_null()
+            || adv_abi::guest::check_range(env.cpu, desc.addr(), length, Prot::READ).is_err()
+        {
+            return Outcome::Return(INVALID);
+        }
+        let mut raw = [0u8; 124];
+        if env
+            .cpu
+            .read(desc.addr(), &mut raw[..length as usize])
+            .is_err()
+            || u32::from_le_bytes(raw[..4].try_into().unwrap()) != length
+        {
+            return Outcome::Return(INVALID);
+        }
+        Some(creation::Described::parse(&raw[..length as usize]))
+    };
+    let Some(scratch) = env
+        .cpu
+        .reg(adv_cpu::backend::Reg::Esp)
+        .checked_sub(length)
+        .map(|p| p & !3)
+    else {
+        return Outcome::Return(INVALID);
+    };
+    if adv_abi::guest::check_range(env.cpu, scratch, length, Prot::WRITE).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    if search == CANBECREATED {
+        if let Err(hr) = reserve_surface(env, desc.addr()) {
+            return Outcome::Return(hr);
+        }
+        let provider = env.ext.get::<State>().provider;
+        let result = {
+            let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+            let mut memory = (provider.memory)(env.cpu);
+            state.draw.call(
+                api::CREATE_SURFACE,
+                &[this.addr(), desc.addr(), scratch, 0],
+                store,
+                &mut env.sys.objects,
+                &mut memory,
+            )
+        };
+        publish_counters(env);
+        return match result {
+            Ok(0) => {
+                let Ok(pointer) = env.cpu.read_u32(scratch) else {
+                    return Outcome::Return(INVALID);
+                };
+                let state = env.ext.get::<State>();
+                let store = env.ext.get::<SurfaceStore>();
+                let Some(sid) = state.draw.surface_id(&env.sys.objects, pointer) else {
+                    return Outcome::Return(INVALID);
+                };
+                let raw = state.draw.describe(store, sid, length, 0);
+                if env.cpu.write(scratch, &raw).is_err() {
+                    return Outcome::Return(INVALID);
+                }
+                Outcome::call_on_stack(
+                    callback.addr(),
+                    [pointer, scratch, context.addr()],
+                    scratch,
+                    |_, _| Outcome::Return(0),
+                )
+            }
+            Ok(_) => Outcome::Return(0),
+            Err(error) => error.outcome(env),
+        };
+    }
+    let state = env.ext.get::<State>();
+    let store = env.ext.get::<SurfaceStore>();
+    let mut matches = Vec::new();
+    for (&sid, identities) in &state.draw.surface_objects {
+        if state.draw.surface_owners.get(&sid) != Some(&device_id) {
+            continue;
+        }
+        let keep = match &filter {
+            None => true,
+            Some(filter) => {
+                let raw = state.draw.describe(store, sid, length, 0);
+                let candidate = creation::Described::parse(&raw);
+                let matched = matches_surface_desc(filter, &candidate, legacy);
+                if mode == MATCH { matched } else { !matched }
+            }
+        };
+        if keep {
+            for &identity in identities {
+                matches.push((sid, identity));
+            }
+        }
+    }
+    next_enumerated_surface(
         env,
-        this,
-        "IDirectDraw7::EnumSurfaces",
-        "DirectDraw surface enumeration is unsupported",
-        None,
+        matches.into_iter(),
+        (surf_ver, length),
+        callback.addr(),
+        context.addr(),
+        scratch,
     )
+}
+
+fn next_enumerated_surface(
+    env: &mut Env<'_>,
+    mut surfaces: std::vec::IntoIter<(u32, ComIdentity<ComState>)>,
+    (version, length): (u8, u32),
+    callback: u32,
+    context: u32,
+    scratch: u32,
+) -> Outcome {
+    loop {
+        let Some((sid, identity)) = surfaces.next() else {
+            return Outcome::Return(0);
+        };
+        let state = env.ext.get::<State>();
+        let store = env.ext.get::<SurfaceStore>();
+        let Some(com) = state.draw.com else {
+            return Outcome::Return(0);
+        };
+        let Some(value) = com.get_identity(&env.sys.objects, identity) else {
+            continue;
+        };
+        let pointer = value.pointer(version);
+        let desc = state.draw.describe(store, sid, length, 0);
+        if com
+            .add_ref::<ComState>(&mut env.sys.objects, pointer)
+            .is_none()
+        {
+            return Outcome::Return(0x8007000e);
+        }
+        if env.cpu.write(scratch, &desc).is_err() {
+            return Outcome::Return(INVALID);
+        }
+        return Outcome::call_on_stack(
+            callback,
+            [pointer, scratch, context],
+            scratch,
+            move |env, returned| {
+                if returned.value() == 0 {
+                    Outcome::Return(0)
+                } else {
+                    next_enumerated_surface(
+                        env,
+                        surfaces,
+                        (version, length),
+                        callback,
+                        context,
+                        scratch,
+                    )
+                }
+            },
+        );
+    }
 }
 
 #[win32(ddraw, name = "IDirectDraw7::StartModeTest", level = implement)]
@@ -612,94 +838,331 @@ fn set_surface_desc(
     )
 }
 
+fn unknown_target(env: &Env<'_>, pointer: u32, slot: u32) -> Option<u32> {
+    let table = env.cpu.read_u32(pointer).ok()?;
+    let target = env.cpu.read_u32(table.checked_add(slot * 4)?).ok()?;
+    (target != 0).then_some(target)
+}
+
+fn unknown_call(
+    env: &mut Env<'_>,
+    pointer: u32,
+    slot: u32,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    let Some(target) = unknown_target(env, pointer, slot) else {
+        return Outcome::Return(INVALID);
+    };
+    Outcome::call(target, [pointer], move |env, _| then(env))
+}
+
+pub(super) fn release_unknown(
+    env: &mut Env<'_>,
+    pointer: u32,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    match unknown_target(env, pointer, 2) {
+        Some(target) => Outcome::call(target, [pointer], move |env, _| then(env)),
+        None => then(env),
+    }
+}
+
+fn store_private(
+    env: &mut Env<'_>,
+    this: u32,
+    guid: adv_abi::com::Iid,
+    value: PrivateData,
+    volatile: bool,
+) -> Outcome {
+    let Some(sid) = env
+        .ext
+        .get::<State>()
+        .draw
+        .surface_id(&env.sys.objects, this)
+    else {
+        if let PrivateData::Unknown(pointer) = value {
+            return release_unknown(env, pointer, |_| Outcome::Return(INVALID));
+        }
+        return Outcome::Return(INVALID);
+    };
+    let volatile_version = volatile.then(|| env.ext.get::<SurfaceStore>()[sid].version);
+    let entry = PrivateEntry {
+        value,
+        volatile_version,
+    };
+    let old = env
+        .ext
+        .get_mut::<State>()
+        .draw
+        .private_data
+        .entry(sid)
+        .or_default()
+        .insert(guid, entry);
+    if let Some(PrivateEntry {
+        value: PrivateData::Unknown(old),
+        ..
+    }) = old
+    {
+        release_unknown(env, old, |_| Outcome::Return(0))
+    } else {
+        Outcome::Return(0)
+    }
+}
+
 #[win32(ddraw, name = "IDirectDrawSurface7::SetPrivateData", level = implement)]
 fn set_private_data(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
-    _guid: GuestPtr<()>,
-    _data: GuestPtr<()>,
-    _size: u32,
-    _flags: u32,
+    guid: GuestPtr<adv_abi::com::Iid>,
+    data: GuestPtr<()>,
+    size: u32,
+    flags: u32,
 ) -> Outcome {
-    unavailable_surface(
-        env,
-        this,
-        "IDirectDrawSurface7::SetPrivateData",
-        "DirectDraw surface private data is unsupported",
-        None,
-    )
+    const IUNKNOWN: u32 = 0x1;
+    const VOLATILE: u32 = 0x2;
+    let Ok(guid) = guid.read(env.cpu) else {
+        return Outcome::Return(INVALID);
+    };
+    if env
+        .ext
+        .get::<State>()
+        .draw
+        .surface_id(&env.sys.objects, this.addr())
+        .is_none()
+    {
+        return Outcome::Return(INVALID);
+    }
+    if flags & !(IUNKNOWN | VOLATILE) != 0 {
+        return Outcome::Return(INVALID);
+    }
+    let volatile = flags & VOLATILE != 0;
+    if flags & IUNKNOWN != 0 {
+        if size != 4 || data.is_null() {
+            return Outcome::Return(INVALID);
+        }
+        unknown_call(env, data.addr(), 1, move |env| {
+            store_private(
+                env,
+                this.addr(),
+                guid,
+                PrivateData::Unknown(data.addr()),
+                volatile,
+            )
+        })
+    } else {
+        if data.is_null() {
+            return Outcome::Return(INVALID);
+        }
+        if adv_abi::guest::check_range(env.cpu, data.addr(), size, Prot::READ).is_err() {
+            return Outcome::Return(INVALID);
+        }
+        let mut bytes = vec![0; size as usize];
+        if size != 0 && env.cpu.read(data.addr(), &mut bytes).is_err() {
+            return Outcome::Return(INVALID);
+        }
+        store_private(env, this.addr(), guid, PrivateData::Bytes(bytes), volatile)
+    }
 }
 
 #[win32(ddraw, name = "IDirectDrawSurface7::GetPrivateData", level = implement)]
 fn get_private_data(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
-    _guid: GuestPtr<()>,
-    _data: GuestPtr<()>,
-    _size: GuestPtr<u32>,
+    guid: GuestPtr<adv_abi::com::Iid>,
+    data: GuestPtr<()>,
+    size: GuestPtr<u32>,
 ) -> Outcome {
-    unavailable_surface(
-        env,
-        this,
-        "IDirectDrawSurface7::GetPrivateData",
-        "DirectDraw surface private data is unsupported",
-        None,
-    )
+    let Ok(guid) = guid.read(env.cpu) else {
+        return Outcome::Return(INVALID);
+    };
+    let Some(sid) = env
+        .ext
+        .get::<State>()
+        .draw
+        .surface_id(&env.sys.objects, this.addr())
+    else {
+        return Outcome::Return(INVALID);
+    };
+    if size.is_null() || adv_abi::guest::check_range(env.cpu, size.addr(), 4, Prot::WRITE).is_err()
+    {
+        return Outcome::Return(INVALID);
+    }
+    let Ok(capacity) = size.read(env.cpu) else {
+        return Outcome::Return(INVALID);
+    };
+    let entry = env
+        .ext
+        .get::<State>()
+        .draw
+        .private_data
+        .get(&sid)
+        .and_then(|entries| entries.get(&guid))
+        .cloned();
+    let Some(entry) = entry else {
+        return Outcome::Return(NOT_FOUND);
+    };
+    if entry
+        .volatile_version
+        .is_some_and(|version| version != env.ext.get::<SurfaceStore>()[sid].version)
+    {
+        return Outcome::Return(EXPIRED);
+    }
+    let needed = match &entry.value {
+        PrivateData::Bytes(bytes) => bytes.len() as u32,
+        PrivateData::Unknown(_) => 4,
+    };
+    if capacity < needed {
+        return Outcome::Return(size.write(env.cpu, needed).map_or(INVALID, |()| MORE_DATA));
+    }
+    if needed > 0 && data.is_null() {
+        return Outcome::Return(INVALID);
+    }
+    match entry.value {
+        PrivateData::Bytes(bytes) => {
+            if adv_abi::guest::check_range(env.cpu, data.addr(), needed, Prot::WRITE).is_err() {
+                return Outcome::Return(INVALID);
+            }
+            if !bytes.is_empty() && env.cpu.write(data.addr(), &bytes).is_err() {
+                return Outcome::Return(INVALID);
+            }
+            Outcome::Return(size.write(env.cpu, needed).map_or(INVALID, |()| 0))
+        }
+        PrivateData::Unknown(pointer) => {
+            if adv_abi::guest::check_range(env.cpu, data.addr(), 4, Prot::WRITE).is_err() {
+                return Outcome::Return(INVALID);
+            }
+            let Some(target) = unknown_target(env, pointer, 1) else {
+                return Outcome::Return(INVALID);
+            };
+            if GuestPtr::<u32>::new(data.addr())
+                .write(env.cpu, pointer)
+                .is_err()
+                || size.write(env.cpu, 4).is_err()
+            {
+                return Outcome::Return(INVALID);
+            }
+            Outcome::call(target, [pointer], |_, _| Outcome::Return(0))
+        }
+    }
 }
 
 #[win32(ddraw, name = "IDirectDrawSurface7::FreePrivateData", level = implement)]
-fn free_private_data(env: &mut Env<'_>, this: GuestPtr<()>, _guid: GuestPtr<()>) -> Outcome {
-    unavailable_surface(
-        env,
-        this,
-        "IDirectDrawSurface7::FreePrivateData",
-        "DirectDraw surface private data is unsupported",
-        None,
-    )
+fn free_private_data(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    guid: GuestPtr<adv_abi::com::Iid>,
+) -> Outcome {
+    let Ok(guid) = guid.read(env.cpu) else {
+        return Outcome::Return(INVALID);
+    };
+    let Some(sid) = env
+        .ext
+        .get::<State>()
+        .draw
+        .surface_id(&env.sys.objects, this.addr())
+    else {
+        return Outcome::Return(INVALID);
+    };
+    let draw = &mut env.ext.get_mut::<State>().draw;
+    let removed = draw
+        .private_data
+        .get_mut(&sid)
+        .and_then(|entries| entries.remove(&guid));
+    if draw.private_data.get(&sid).is_some_and(BTreeMap::is_empty) {
+        draw.private_data.remove(&sid);
+    }
+    match removed {
+        Some(PrivateEntry {
+            value: PrivateData::Unknown(pointer),
+            ..
+        }) => release_unknown(env, pointer, |_| Outcome::Return(0)),
+        Some(PrivateEntry {
+            value: PrivateData::Bytes(_),
+            ..
+        }) => Outcome::Return(0),
+        None => Outcome::Return(NOT_FOUND),
+    }
+}
+
+fn managed_root(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
+    let draw = &env.ext.get::<State>().draw;
+    let Some(sid) = draw.surface_id(&env.sys.objects, this) else {
+        return Err(INVALID);
+    };
+    let Some(desc) = draw.described.get(&sid) else {
+        return Err(INVALID_OBJECT);
+    };
+    if desc.caps[1] & creation::MANAGED == 0 || desc.caps[1] & creation::MIPMAP_SUBLEVEL != 0 {
+        return Err(INVALID_OBJECT);
+    }
+    Ok((sid, desc.mipmaps.max(1)))
 }
 
 #[win32(ddraw, name = "IDirectDrawSurface7::SetPriority", level = implement)]
-fn set_priority(env: &mut Env<'_>, this: GuestPtr<()>, _priority: u32) -> Outcome {
-    unavailable_surface(
-        env,
-        this,
-        "IDirectDrawSurface7::SetPriority",
-        "DirectDraw managed texture priorities are unsupported",
-        None,
-    )
+fn set_priority(env: &mut Env<'_>, this: GuestPtr<()>, priority: u32) -> Outcome {
+    let (sid, _) = match managed_root(env, this.addr()) {
+        Ok(managed) => managed,
+        Err(hr) => return Outcome::Return(hr),
+    };
+    env.ext
+        .get_mut::<State>()
+        .draw
+        .priorities
+        .insert(sid, priority);
+    Outcome::Return(0)
 }
 
 #[win32(ddraw, name = "IDirectDrawSurface7::GetPriority", level = implement)]
 fn get_priority(env: &mut Env<'_>, this: GuestPtr<()>, priority: GuestPtr<u32>) -> Outcome {
-    unavailable_surface(
-        env,
-        this,
-        "IDirectDrawSurface7::GetPriority",
-        "DirectDraw managed texture priorities are unsupported",
-        Some(priority),
-    )
+    if priority.is_null()
+        || adv_abi::guest::check_range(env.cpu, priority.addr(), 4, Prot::WRITE).is_err()
+    {
+        return Outcome::Return(INVALID);
+    }
+    let (sid, _) = match managed_root(env, this.addr()) {
+        Ok(managed) => managed,
+        Err(hr) => return Outcome::Return(hr),
+    };
+    let value = env
+        .ext
+        .get::<State>()
+        .draw
+        .priorities
+        .get(&sid)
+        .copied()
+        .unwrap_or(0);
+    Outcome::Return(priority.write(env.cpu, value).map_or(INVALID, |()| 0))
 }
 
 #[win32(ddraw, name = "IDirectDrawSurface7::SetLOD", level = implement)]
-fn set_lod(env: &mut Env<'_>, this: GuestPtr<()>, _lod: u32) -> Outcome {
-    unavailable_surface(
-        env,
-        this,
-        "IDirectDrawSurface7::SetLOD",
-        "DirectDraw managed texture LOD is unsupported",
-        None,
-    )
+fn set_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: u32) -> Outcome {
+    let (sid, levels) = match managed_root(env, this.addr()) {
+        Ok(managed) => managed,
+        Err(hr) => return Outcome::Return(hr),
+    };
+    let clamped = lod.min(levels - 1);
+    env.ext.get_mut::<State>().draw.lods.insert(sid, clamped);
+    Outcome::Return(0)
 }
 
 #[win32(ddraw, name = "IDirectDrawSurface7::GetLOD", level = implement)]
 fn get_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: GuestPtr<u32>) -> Outcome {
-    unavailable_surface(
-        env,
-        this,
-        "IDirectDrawSurface7::GetLOD",
-        "DirectDraw managed texture LOD is unsupported",
-        Some(lod),
-    )
+    if lod.is_null() || adv_abi::guest::check_range(env.cpu, lod.addr(), 4, Prot::WRITE).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let (sid, _) = match managed_root(env, this.addr()) {
+        Ok(managed) => managed,
+        Err(hr) => return Outcome::Return(hr),
+    };
+    let value = env
+        .ext
+        .get::<State>()
+        .draw
+        .lods
+        .get(&sid)
+        .copied()
+        .unwrap_or(0);
+    Outcome::Return(lod.write(env.cpu, value).map_or(INVALID, |()| 0))
 }
 
 pub(super) fn register(registry: &mut Registry) {

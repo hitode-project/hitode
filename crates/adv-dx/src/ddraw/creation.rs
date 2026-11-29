@@ -83,7 +83,7 @@ impl Described {
     }
 
     /// Parse a DDSURFACEDESC (108 bytes) or DDSURFACEDESC2 (124 bytes).
-    fn parse(raw: &[u8]) -> Self {
+    pub(super) fn parse(raw: &[u8]) -> Self {
         let flags = word(raw, 4);
         let mut d = Self {
             flags,
