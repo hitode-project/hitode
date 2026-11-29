@@ -213,6 +213,8 @@ pub struct WriteStop {
     pub address: u32,
     pub len: u32,
     pub writer: u32,
+    /// The store entered replay through a native access failure.
+    pub fault: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -798,6 +800,7 @@ impl Memory {
                         address: (met.start + base) as u32,
                         len: met.len() as u32,
                         writer: pc,
+                        fault: false,
                     });
                 }
                 learned = true;

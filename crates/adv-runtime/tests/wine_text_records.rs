@@ -501,7 +501,7 @@ fn the_guest_cmap_hook_captures_the_first_line_before_drawing_child() {
     );
     assert_eq!(first.text_slot, 4);
     assert!((2..=32).contains(&first.learning_stops));
-    assert!(first.prior_faults < first.learning_stops);
+    assert!(first.learning_faults <= first.learning_stops);
     assert_eq!(
         (second.source, second.text.as_str()),
         (LayoutSource::TextChange, "あう。")

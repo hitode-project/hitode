@@ -115,7 +115,7 @@ pub struct LayoutCapture {
     pub ruby: Vec<Ruby>,
     pub source: LayoutSource,
     pub learning_stops: u32,
-    pub prior_faults: u32,
+    pub learning_faults: u32,
 }
 
 pub(super) struct Site {
@@ -605,7 +605,7 @@ impl Learning {
                     ruby: Vec::new(),
                     source,
                     learning_stops: 1,
-                    prior_faults: 0,
+                    learning_faults: u32::from(write.fault),
                 });
             }
         }
@@ -901,7 +901,7 @@ fn layout(
                     ruby: Vec::new(),
                     source,
                     learning_stops: watch.stops,
-                    prior_faults: watch.faults - u32::from(read.fault),
+                    learning_faults: watch.faults,
                 };
                 return Some((captured, object_field(cpu, ptr, stack, &regs)));
             }
@@ -1139,6 +1139,13 @@ mod tests {
                 .is_none()
         );
         assert_eq!(learning.watched[0].stops, 1);
+        let collateral = ReadObservation {
+            address: data,
+            fault: true,
+            matched: false,
+            ..read
+        };
+        assert!(learning.read(cpu, 7, collateral).is_none());
         let captured = learning.read(cpu, 7, read);
         assert!(learning.watched.is_empty());
         assert_eq!(
@@ -1155,10 +1162,28 @@ mod tests {
                 text: text.into(),
                 ruby: Vec::new(),
                 source: LayoutSource::Cmap,
-                learning_stops: 2,
-                prior_faults: 0,
+                learning_stops: 3,
+                learning_faults: 1,
             })
         );
+        learning.arm(cpu, data, font);
+        let watch = learning.watched[0].id;
+        for _ in 0..STOP_LIMIT {
+            assert!(
+                learning
+                    .read(
+                        cpu,
+                        7,
+                        ReadObservation {
+                            watch,
+                            ..collateral
+                        }
+                    )
+                    .is_none()
+            );
+        }
+        assert!(learning.watched.is_empty());
+        assert_eq!(learning.exhausted, 1);
     }
 
     // spec: WINE-UNIX-8

@@ -748,7 +748,8 @@ impl Executor {
         };
         if let Some(inputs) = inputs {
             self.memory.clear_write_callers();
-            for write in self.memory.take_write_stops() {
+            for mut write in self.memory.take_write_stops() {
+                write.fault = fault;
                 if let Some(handler) = bridge.handler.as_mut() {
                     self.state.commit_mmx();
                     handler.write_watch(&mut self.state, &mut self.memory, write, inputs);

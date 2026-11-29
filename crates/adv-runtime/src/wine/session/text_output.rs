@@ -346,7 +346,7 @@ impl Output {
                 debug: TextDebug {
                     source_chain: chain,
                     learning_stops: capture.learning_stops,
-                    learning_faults: capture.prior_faults,
+                    learning_faults: capture.learning_faults,
                     steady_hits: 0,
                 },
             });
