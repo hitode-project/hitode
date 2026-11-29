@@ -475,23 +475,49 @@ fn the_guest_cmap_hook_captures_the_first_line_before_drawing() {
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn the_guest_cmap_hook_captures_the_first_line_before_drawing_child() {
+    use adv_runtime::wine::session::LayoutSource;
+
     let mut captured = Vec::new();
     let batch = recorded_with("text-probes.exe", false, |session| {
         captured = session.take_layout_captures();
         assert_eq!(session.exhausted_text_observations(), 0);
+        let writes = session.machine.cpu.executor().memory().learning_writes();
+        assert_eq!((writes.opened, writes.consumed), (1, 1));
     });
-    let [capture] = captured.as_slice() else {
+    let [first, second] = captured.as_slice() else {
         panic!("{captured:?}")
     };
-    assert_eq!(capture.text, "あい。");
-    assert_eq!(capture.text_slot, 4);
-    assert!((2..=32).contains(&capture.learning_stops));
-    assert!(capture.prior_faults < capture.learning_stops);
-    let line = lines(&batch)
-        .into_iter()
-        .find(|line| text(line) == "あい。")
-        .unwrap();
-    assert!(capture.sequence < line.sequence);
+    assert_eq!(
+        (first.source, first.text.as_str()),
+        (LayoutSource::Cmap, "あい。")
+    );
+    assert_eq!(first.text_slot, 4);
+    assert!((2..=32).contains(&first.learning_stops));
+    assert!(first.prior_faults < first.learning_stops);
+    assert_eq!(
+        (second.source, second.text.as_str()),
+        (LayoutSource::TextChange, "あう。")
+    );
+    assert_eq!((second.text_slot, second.learning_stops), (4, 1));
+    let hits: Vec<_> = batch
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TextRecord::Probe(hit) => hit.text.as_deref().map(|text| (hit.sequence, text)),
+            _ => None,
+        })
+        .collect();
+    let [(steady, "あえ。")] = hits.as_slice() else {
+        panic!("{hits:?}");
+    };
+    let seen = [first.sequence, second.sequence, *steady];
+    for (captured, text_line) in seen.into_iter().zip(["あい。", "あう。", "あえ。"]) {
+        let line = lines(&batch)
+            .into_iter()
+            .find(|line| text(line) == text_line)
+            .unwrap();
+        assert!(captured < line.sequence);
+    }
 }
 
 fn moves(batch: &TextBatch) -> Vec<&MovedPixels> {
