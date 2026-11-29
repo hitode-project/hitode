@@ -218,7 +218,7 @@ fn stop_position(env: &Env<'_>, graph: u32) -> i64 {
 }
 
 fn set_rate(env: &mut Env<'_>, graph: u32, rate: f64) {
-    let now = env.sys.clock.now_us();
+    let now = super::clock_sample(env);
     let graph_state: &mut Graph = g(env, graph);
     graph_state.position = graph_state.position(now);
     if graph_state.origin.is_some() {
@@ -496,7 +496,7 @@ fn position_all(
             free(env, scratch);
             let (hr, current, stop, position) = outcome.get();
             if let Some(position) = position {
-                let now = env.sys.clock.now_us();
+                let now = super::clock_sample(env);
                 g(env, graph).set_position(position, now);
             }
             then(env, hr, current, stop)

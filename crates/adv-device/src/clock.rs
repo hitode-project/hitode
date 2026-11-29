@@ -10,6 +10,7 @@ pub struct PlaybackClock {
     anchor_us: AtomicU64,
     host_us: AtomicU64,
     observed_us: AtomicU64,
+    live_limit_us: AtomicU64,
     paused: AtomicBool,
     paused_us: AtomicU64,
 }
@@ -32,6 +33,7 @@ impl PlaybackClock {
             anchor_us: AtomicU64::new(0),
             host_us: AtomicU64::new(0),
             observed_us: AtomicU64::new(0),
+            live_limit_us: AtomicU64::new(u64::MAX),
             paused: AtomicBool::new(false),
             paused_us: AtomicU64::new(0),
         }
@@ -47,6 +49,9 @@ impl PlaybackClock {
     }
     fn now_at(&self, virtual_us: u64, host_us: u64) -> u64 {
         if !self.uses_device_time() {
+            if self.device_allowed {
+                self.observed_us.fetch_max(virtual_us, Ordering::Relaxed);
+            }
             return virtual_us;
         }
         if self.paused.load(Ordering::Acquire) {
@@ -66,7 +71,8 @@ impl PlaybackClock {
                     position.saturating_add(host_us - timestamp)
                 } else {
                     position.saturating_sub(timestamp - host_us)
-                };
+                }
+                .min(self.live_limit_us.load(Ordering::Acquire));
                 // Device reopen and buffered callback timestamp jitter must not
                 // rewind a cursor that guest code has already observed.
                 return self
@@ -79,15 +85,21 @@ impl PlaybackClock {
     /// Called while starting a stream, before its callback runs. After a stream
     /// stops, the last anchor continues by host time until another device opens.
     pub fn start_device(&self, virtual_us: u64) -> bool {
+        self.start_device_anchored(virtual_us).is_some()
+    }
+    pub(crate) fn start_device_anchored(&self, virtual_us: u64) -> Option<u64> {
         if !self.device_allowed {
-            return false;
+            return None;
         }
         if !self.uses_device_time() {
-            self.publish_at(virtual_us, self.host_now_us());
-            self.observed_us.store(virtual_us, Ordering::Relaxed);
+            let anchor = virtual_us.max(self.observed_us.load(Ordering::Relaxed));
+            self.publish_at(anchor, self.host_now_us());
+            self.observed_us.fetch_max(anchor, Ordering::Relaxed);
             self.device_time.store(true, Ordering::Release);
+            Some(anchor)
+        } else {
+            Some(virtual_us)
         }
-        true
     }
     /// One device callback is the writer. Stop/reopen joins the old callback
     /// before changing consumer state. Delay is the backend's playback timestamp
@@ -96,6 +108,17 @@ impl PlaybackClock {
         if self.uses_device_time() && !self.paused.load(Ordering::Acquire) {
             self.publish_at(position_us, self.host_now_us().saturating_add(delay_us));
         }
+    }
+    /// While a live device consumer owns the mixer, cap wall-time extrapolation
+    /// at the mixer's rendered frontier so a stalled callback cannot advance
+    /// guest play cursors past unmixed ring bytes.
+    pub fn set_live_limit(&self, limit_us: u64) {
+        self.live_limit_us.store(limit_us, Ordering::Release);
+    }
+    /// Lift the live extrapolation cap when the device consumer detaches so
+    /// playback time continues smoothly across device absence or reopen.
+    pub fn clear_live_limit(&self) {
+        self.live_limit_us.store(u64::MAX, Ordering::Release);
     }
     pub fn suspend_device(&self, suspended: bool) {
         self.suspend_at(suspended, self.host_now_us());
@@ -179,5 +202,26 @@ mod tests {
         assert_eq!(c.now_at(0, 510_000), 1_030_000);
         c.publish_at(1_010_000, 510_000);
         assert_eq!(c.now_at(0, 511_000), 1_030_000);
+    }
+    #[test]
+    fn live_limit_bounds_callback_stall_extrapolation_and_lifts_on_detach() {
+        let c = PlaybackClock::new(true);
+        assert!(c.start_device(1_000_000));
+        c.publish_at(1_000_000, 500_000);
+        c.set_live_limit(1_010_000);
+        // Normal interpolation within the rendered callback advances smoothly.
+        assert_eq!(c.now_at(0, 506_000), 1_006_000);
+        // A 50 ms callback stall cannot extrapolate past the rendered frontier.
+        assert_eq!(c.now_at(0, 550_000), 1_010_000);
+        // Detaching lifts the cap so playback time advances across device absence.
+        c.clear_live_limit();
+        assert_eq!(c.now_at(0, 550_000), 1_050_000);
+    }
+    #[test]
+    fn start_device_does_not_rewind_observed_virtual_time() {
+        let c = PlaybackClock::new(true);
+        assert_eq!(c.now_at(9_583_980, 100_000), 9_583_980);
+        assert!(c.start_device(9_583_240));
+        assert!(c.now_us(0) >= 9_583_980);
     }
 }

@@ -47,6 +47,29 @@ pub(crate) struct Member {
     pub seeking: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Origin {
+    pub(crate) guest_us: u64,
+    pub(crate) device_us: Option<u64>,
+}
+
+/// Sample guest time alongside live audio playback time when a real device
+/// clock is active. Running graphs follow audio playback time so >50 ms guest
+/// clock clamps during heavy video decoding do not permanently drift the graph
+/// behind audio hardware and starve DirectSound renderers.
+pub(crate) fn clock_sample(env: &Env<'_>) -> Origin {
+    let guest_us = env.sys.clock.now_us();
+    let device_us = env
+        .ext
+        .try_get::<crate::dsound::Sound>()
+        .filter(|sound| sound.playback_clock.uses_device_time())
+        .map(|sound| sound.playback_clock.now_us(guest_us));
+    Origin {
+        guest_us,
+        device_us,
+    }
+}
+
 pub(crate) struct Graph {
     /// [`GRAPH_FACES`], then the inner IUnknown of an aggregated graph.
     pub faces: Vec<u32>,
@@ -88,7 +111,7 @@ pub(crate) struct Graph {
     time_format: Iid,
     /// Media position at `origin`, or the frozen position when not running.
     position: i64,
-    origin: Option<u64>,
+    origin: Option<Origin>,
     /// The run completed: the position rests at the stop until a seek.
     ended: bool,
     pub stop: Option<i64>,
@@ -158,12 +181,30 @@ impl Graph {
 }
 
 impl Graph {
-    pub fn position(&self, now_us: u64) -> i64 {
+    pub fn position(&self, now: Origin) -> i64 {
         match self.origin {
             Some(origin) if self.state == RUNNING && !self.ended => {
-                self.position + (now_us.saturating_sub(origin) as f64 * 10.0 * self.rate) as i64
+                let elapsed_us = match (origin.device_us, now.device_us) {
+                    (Some(origin_dev), Some(now_dev)) => now_dev.saturating_sub(origin_dev),
+                    _ => now.guest_us.saturating_sub(origin.guest_us),
+                };
+                self.position + (elapsed_us as f64 * 10.0 * self.rate) as i64
             }
             _ => self.position,
+        }
+    }
+
+    /// Re-anchor a running graph onto live audio device time if the device
+    /// started after `Run` began.
+    pub(crate) fn sync_origin(&mut self, now: Origin) {
+        if self.state == RUNNING
+            && !self.ended
+            && let Some(origin) = self.origin
+            && origin.device_us.is_none()
+            && now.device_us.is_some()
+        {
+            self.position = self.position(now);
+            self.origin = Some(now);
         }
     }
 
@@ -179,11 +220,11 @@ impl Graph {
         self.clock == 0 && !self.default_clock
     }
 
-    fn set_position(&mut self, position: i64, now_us: u64) {
+    fn set_position(&mut self, position: i64, now: Origin) {
         self.position = position.max(0);
         self.ended = false;
         if self.origin.is_some() {
-            self.origin = Some(now_us);
+            self.origin = Some(now);
         }
     }
 }
@@ -1138,7 +1179,7 @@ fn pause_members(env: &mut Env<'_>, request: Transition, previous: u32, then: Th
             if !request.current(env) {
                 return then(env, vec![S_FALSE]);
             }
-            let now = env.sys.clock.now_us();
+            let now = clock_sample(env);
             let graph_state = g(env, graph);
             graph_state.position = graph_state.position(now);
             graph_state.origin = None;
@@ -1281,7 +1322,7 @@ fn fail_async_run(env: &mut Env<'_>, graph: u32, generation: u64, hr: u32) {
     if !request.current(env) {
         return;
     }
-    let now = env.sys.clock.now_us();
+    let now = clock_sample(env);
     let graph_state = g(env, graph);
     graph_state.position = graph_state.position(now);
     graph_state.origin = None;
@@ -1346,7 +1387,7 @@ fn ran(env: &mut Env<'_>, request: Transition, start: u64, then: Then) -> Outcom
                             if !request.current(env) {
                                 return then(env, vec![S_FALSE]);
                             }
-                            let now = env.sys.clock.now_us();
+                            let now = clock_sample(env);
                             let graph_state = g(env, graph);
                             graph_state.pending_run = None;
                             graph_state.origin = Some(now);
@@ -1540,7 +1581,7 @@ pub(crate) fn stop(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
 
 fn stopped(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
     {
-        let now = env.sys.clock.now_us();
+        let now = clock_sample(env);
         let graph_state = g(env, graph);
         graph_state.position = graph_state.position(now);
         graph_state.origin = None;
@@ -1728,7 +1769,7 @@ pub(crate) fn notify(env: &mut Env<'_>, graph: u32, code: u32, p1: u32, p2: u32)
 /// rests at the stop, and EC_COMPLETE is queued, or with notification
 /// disabled only the event handle is set.
 fn complete(env: &mut Env<'_>, graph: u32) {
-    let now = env.sys.clock.now_us();
+    let now = clock_sample(env);
     let graph_state = g(env, graph);
     graph_state.complete_sent = true;
     graph_state.completion = Some(EC_COMPLETE);
@@ -1986,7 +2027,7 @@ pub(crate) fn current(env: &Env<'_>, graph: u32) -> i64 {
 
 /// The running position, bounded by the stop or the host media's end.
 fn reached(env: &Env<'_>, graph: u32) -> i64 {
-    let now = env.sys.clock.now_us();
+    let now = clock_sample(env);
     let length = duration(env, graph);
     let graph_state = &env.ext.get::<State>().graphs[&graph];
     let end = graph_state
@@ -2000,15 +2041,14 @@ fn reached(env: &Env<'_>, graph: u32) -> i64 {
 /// frame forever and prevent EC_COMPLETE. Only an explicit segment stop bounds
 /// delivery; otherwise the decoder's actual EOF completes the stream.
 pub(crate) fn stream_position(env: &Env<'_>, graph: u32) -> i64 {
+    let now = clock_sample(env);
     let graph = &env.ext.get::<State>().graphs[&graph];
-    graph
-        .position(env.sys.clock.now_us())
-        .min(graph.stop.unwrap_or(i64::MAX))
+    graph.position(now).min(graph.stop.unwrap_or(i64::MAX))
 }
 
 /// Seek every stream; flushing and new segments happen on the stream threads.
 fn seek(env: &mut Env<'_>, graph: u32, position: Option<i64>, stop_position: Option<i64>) {
-    let now = env.sys.clock.now_us();
+    let now = clock_sample(env);
     let graph_state = g(env, graph);
     if let Some(stop_position) = stop_position {
         graph_state.stop = Some(stop_position);
