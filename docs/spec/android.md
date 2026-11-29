@@ -100,9 +100,9 @@ Suspension retains the lifecycle state to restore, including foreground/backgrou
 
 **Rule**: Managed copies MUST open through a separate Files root. The provider MUST NOT rename or delete top-level copies.
 **Applies to**: Android
-**Verification**: Review — opening folders and editing files require the system Files app.
+**Verification**: Test — opening folders in the system Files app also requires device review.
 
-The provider MUST return the document path from the appropriate root so Files can open a managed folder directly. Selecting that root or one of its folders for import MUST use the existing managed path.
+The provider MUST return the document path from the appropriate root so Files can open a managed folder directly. Missing documents MUST fail with `FileNotFoundException` instead of returning synthetic metadata. Selecting that root or one of its folders for import MUST use the existing managed path.
 
 ### AND-APP-18 System navigation during play
 

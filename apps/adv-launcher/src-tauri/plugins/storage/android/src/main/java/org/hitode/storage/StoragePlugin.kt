@@ -272,11 +272,13 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
         try {
             val uri = result.data?.data ?: throw IOException("No folder selected")
             val id = DocumentsContract.getTreeDocumentId(uri)
-            if (uri.authority == activity.packageName + ".drive" && (id == "Games:" || id.startsWith("Games:/"))) {
+            if (uri.authority == activity.packageName + ".drive" && id.startsWith("Games:")) {
                 val root = File(activity.dataDir.canonicalFile, "imports")
                 val folder = if (id == "Games:") root else {
-                    val parts = id.removePrefix("Games:/").split('/')
-                    if (parts.any { it.isEmpty() || it == "." || it == ".." } ||
+                    val relative = id.removePrefix("Games:").removePrefix("/")
+                    val parts = relative.split('/')
+                    if ('\u0000' in relative ||
+                        parts.any { it.isEmpty() || it == "." || it == ".." } ||
                         !parts.first().matches(Regex("[A-Za-z0-9_-]+"))) {
                         throw IOException("Invalid Hitode folder")
                     }

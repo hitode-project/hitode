@@ -14,91 +14,139 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 
+internal data class DriveEntry(
+    val id: String,
+    val displayName: String,
+    val isDirectory: Boolean,
+    val extension: String,
+    val flags: Int,
+    val size: Long,
+    val lastModified: Long,
+)
+
 /**
- * Drive C: and managed game copies as separate roots of the system Files app.
- * DocumentsUI rejects an empty root ID, so documents are identified by
- * `C:` or `Games:` followed by the path below that root.
+ * Pure filesystem operations behind [DriveProvider], kept independent of
+ * Android framework stubs so JVM unit tests can exercise document resolution,
+ * existence checks, and managed-root protections directly.
  */
-class DriveProvider : DocumentsProvider() {
+internal class DriveDocuments(
+    private val dataDir: File,
+    private val isGameRunning: () -> Boolean = { false },
+) {
+    internal data class ParsedId(
+        val rootId: String,
+        val segments: List<String>,
+    ) {
+        val isRoot: Boolean get() = segments.isEmpty()
+        val isManaged: Boolean get() = rootId == GAMES
+        val relativePath: String get() = segments.joinToString("/")
+        val canonicalId: String
+            get() = if (segments.isEmpty()) rootId else "$rootId/$relativePath"
+    }
+
     companion object {
-        const val AUTHORITY = BuildConfig.APPLICATION_ID + ".drive"
         const val ROOT = "drive"
-        private const val DRIVE = "C:"
+        const val DRIVE = "C:"
         const val GAMES = "Games:"
-        private const val IMPORTS = "imports"
-        @Volatile var gameRunning = false
-        private val ROOT_COLUMNS = arrayOf(
-            Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_TITLE,
-            Root.COLUMN_DOCUMENT_ID, Root.COLUMN_ICON,
-        )
-        private val DOCUMENT_COLUMNS = arrayOf(
-            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
-            Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED,
-        )
+        const val IMPORTS = "imports"
+
+        /**
+         * Parses a Hitode document ID under `C:` or `Games:`, accepting both
+         * `<root>/<relative>` (canonical) and `<root><relative>` (synthesized by
+         * SAF clients that follow `ExternalStorageProvider`'s `primary:dir/file`
+         * convention).
+         */
+        internal fun parse(documentId: String): ParsedId? {
+            if ('\u0000' in documentId) return null
+            val rootId = when {
+                documentId.startsWith(DRIVE) -> DRIVE
+                documentId.startsWith(GAMES) -> GAMES
+                else -> return null
+            }
+            val tail = documentId.substring(rootId.length)
+            if (tail.isEmpty()) return ParsedId(rootId, emptyList())
+            val relative = tail.removePrefix("/")
+            if (relative.isEmpty()) return null
+            val segments = relative.split('/')
+            if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+            return ParsedId(rootId, segments)
+        }
+
+        fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
+            val parent = parse(parentDocumentId) ?: return false
+            val child = parse(documentId) ?: return false
+            if (parent.rootId != child.rootId || child.segments.size < parent.segments.size) {
+                return false
+            }
+            return child.segments.subList(0, parent.segments.size) == parent.segments
+        }
     }
 
     /**
      * Where `drive.rs` keeps drive C: on Android: the prefix in Tauri's app
      * data directory, which is the app's own data directory.
      */
-    private val drive: File
-        get() = File(context!!.dataDir, "wine/drive_c")
+    val drive: File
+        get() = File(dataDir, "wine/drive_c")
 
-    private val imports: File
-        get() = File(context!!.dataDir, IMPORTS)
+    val imports: File
+        get() = File(dataDir, IMPORTS)
 
-    override fun onCreate() = true
-
-    private fun managed(id: String) = id == GAMES || id.startsWith("$GAMES/")
-    private fun root(id: String) = if (managed(id)) imports else drive
-    private fun rootId(id: String) = if (managed(id)) GAMES else DRIVE
+    private fun parseOrThrow(id: String): ParsedId = parse(id) ?: throw FileNotFoundException(id)
+    private fun root(rootId: String) = if (rootId == GAMES) imports else drive
+    private fun exists(file: File) = Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
     private fun validImport(file: File) = file.canonicalFile ==
-        File(File(context!!.dataDir.canonicalFile, IMPORTS), file.toRelativeString(imports))
+        File(File(dataDir.canonicalFile, IMPORTS), file.toRelativeString(imports))
 
-    private fun file(id: String): File {
-        val root = root(id)
-        val key = rootId(id)
-        if (id == key) {
-            if (key == GAMES && !validImport(root)) throw FileNotFoundException(id)
+    fun resolve(id: String): File = resolve(parseOrThrow(id), id)
+
+    private fun resolve(parsed: ParsedId, rawId: String): File {
+        val root = root(parsed.rootId)
+        if (parsed.isRoot) {
+            if (!exists(root)) root.mkdirs()
+            if (!root.isDirectory || (parsed.isManaged && !validImport(root))) {
+                throw FileNotFoundException(rawId)
+            }
             return root
         }
-        val path = id.removePrefix("$key/")
-        val parts = path.split('/')
-        if (path == id || parts.any { it.isEmpty() || it == "." || it == ".." }) throw FileNotFoundException(id)
-        val file = File(root, path)
-        if (managed(id) && (!parts.first().matches(Regex("[A-Za-z0-9_-]+")) ||
-                !validImport(file))) throw FileNotFoundException(id)
+        val file = File(root, parsed.relativePath)
+        if (!exists(file)) throw FileNotFoundException(rawId)
+        if (parsed.isManaged && (!parsed.segments.first().matches(Regex("[A-Za-z0-9_-]+")) ||
+                !validImport(file))) {
+            throw FileNotFoundException(rawId)
+        }
         return file
     }
 
-    private fun id(rootId: String, file: File) = file.toRelativeString(root(rootId)).let {
-        if (it.isEmpty()) rootId else "$rootId/$it"
-    }
+    private fun writable(parsed: ParsedId, file: File) =
+        file.canonicalFile.startsWith(root(parsed.rootId).canonicalFile) &&
+            (!parsed.isManaged || !parsed.isRoot && !isGameRunning())
 
-    private fun writable(id: String, file: File) = file.canonicalFile.startsWith(root(id).canonicalFile) &&
-        (!managed(id) || id != GAMES && !gameRunning)
-
-    private fun removable(id: String, file: File): Boolean {
-        if (!writable(id, file) || id == DRIVE) return false
-        if (!managed(id)) return true
-        val depth = id.removePrefix("$GAMES/").count { it == '/' }
+    private fun removable(parsed: ParsedId, file: File): Boolean {
+        if (!writable(parsed, file) || parsed.isRoot) return false
+        if (!parsed.isManaged) return true
         // The import wrapper and its payload root are managed in Hitode.
-        return if (file.isDirectory) depth >= 2 else depth >= 1
+        return if (file.isDirectory) parsed.segments.size >= 3 else parsed.segments.size >= 2
     }
 
-    private fun mutable(id: String, removing: Boolean = false): File {
-        val file = file(id)
-        if (!(if (removing) removable(id, file) else writable(id, file))) throw FileNotFoundException(id)
+    private fun mutable(parsed: ParsedId, rawId: String, removing: Boolean = false): File {
+        val file = resolve(parsed, rawId)
+        if (!(if (removing) removable(parsed, file) else writable(parsed, file))) {
+            throw FileNotFoundException(rawId)
+        }
         return file
     }
 
     /** A name the player gives stays one entry of its directory. */
     private fun child(parent: File, name: String): File {
-        if (name.isEmpty() || name == "." || name == ".." || '/' in name) throw FileNotFoundException(name)
+        if (name.isEmpty() || name == "." || name == ".." || '/' in name || '\u0000' in name) {
+            throw FileNotFoundException(name)
+        }
         return File(parent, name)
     }
 
@@ -118,37 +166,154 @@ class DriveProvider : DocumentsProvider() {
         })
     }
 
-    private fun type(file: File) = if (file.isDirectory) Document.MIME_TYPE_DIR else
-        MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
+    private fun entry(parsed: ParsedId, file: File): DriveEntry {
+        var flags = 0
+        if (writable(parsed, file)) {
+            flags = if (file.isDirectory) Document.FLAG_DIR_SUPPORTS_CREATE else Document.FLAG_SUPPORTS_WRITE
+            if (removable(parsed, file)) flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
+        }
+        val name = if (parsed.isRoot) parsed.rootId else file.name
+        return DriveEntry(
+            id = parsed.canonicalId,
+            displayName = name,
+            isDirectory = file.isDirectory,
+            extension = file.extension,
+            flags = flags,
+            size = file.length(),
+            lastModified = file.lastModified(),
+        )
+    }
+
+    fun entry(documentId: String): DriveEntry {
+        val parsed = parseOrThrow(documentId)
+        return entry(parsed, resolve(parsed, documentId))
+    }
+
+    fun children(parentDocumentId: String): List<DriveEntry> {
+        val parsed = parseOrThrow(parentDocumentId)
+        val parent = resolve(parsed, parentDocumentId)
+        if (!parent.isDirectory) throw FileNotFoundException(parentDocumentId)
+        return parent.listFiles()?.sortedBy { it.name.lowercase() }?.mapNotNull {
+            if (!parsed.isManaged || (!parsed.isRoot || it.name.matches(Regex("[A-Za-z0-9_-]+")) && it.isDirectory) &&
+                validImport(it)) {
+                entry(ParsedId(parsed.rootId, parsed.segments + it.name), it)
+            } else null
+        }.orEmpty()
+    }
+
+    fun path(parentDocumentId: String?, childDocumentId: String): Pair<String?, List<String>> {
+        val child = parseOrThrow(childDocumentId)
+        resolve(child, childDocumentId)
+        val parent = if (parentDocumentId != null) {
+            parseOrThrow(parentDocumentId)
+        } else {
+            ParsedId(child.rootId, emptyList())
+        }
+        if (parent.rootId != child.rootId ||
+            child.segments.size < parent.segments.size ||
+            child.segments.subList(0, parent.segments.size) != parent.segments
+        ) {
+            throw FileNotFoundException(childDocumentId)
+        }
+        val path = (parent.segments.size..child.segments.size).map { depth ->
+            ParsedId(child.rootId, child.segments.subList(0, depth)).canonicalId
+        }
+        val rootKey = if (parentDocumentId != null) null else if (child.isManaged) IMPORTS else ROOT
+        return rootKey to path
+    }
+
+    fun openFile(documentId: String, reading: Boolean): File {
+        val parsed = parseOrThrow(documentId)
+        val file = if (reading) resolve(parsed, documentId) else mutable(parsed, documentId)
+        if (file.isDirectory) throw FileNotFoundException(documentId)
+        return file
+    }
+
+    fun create(parentDocumentId: String, directory: Boolean, displayName: String): String {
+        val parsed = parseOrThrow(parentDocumentId)
+        val parent = mutable(parsed, parentDocumentId)
+        if (!parent.isDirectory) throw FileNotFoundException(parentDocumentId)
+        var target = child(parent, displayName)
+        var index = 1
+        while (exists(target)) target = File(parent, "$displayName (${index++})")
+        val created = try {
+            if (directory) target.mkdir() else target.createNewFile()
+        } catch (error: IOException) {
+            throw FileNotFoundException(displayName).apply { initCause(error) }
+        }
+        if (!created) throw FileNotFoundException(displayName)
+        return ParsedId(parsed.rootId, parsed.segments + target.name).canonicalId
+    }
+
+    fun deleteDocument(documentId: String) {
+        val parsed = parseOrThrow(documentId)
+        delete(mutable(parsed, documentId, removing = true))
+    }
+
+    fun rename(documentId: String, displayName: String): String {
+        val parsed = parseOrThrow(documentId)
+        val source = mutable(parsed, documentId, removing = true)
+        val target = child(source.parentFile ?: throw FileNotFoundException(documentId), displayName)
+        if ((parsed.isManaged && exists(target)) || !source.renameTo(target)) {
+            throw FileNotFoundException(documentId)
+        }
+        return ParsedId(parsed.rootId, parsed.segments.dropLast(1) + target.name).canonicalId
+    }
+}
+
+/**
+ * Drive C: and managed game copies as separate roots of the system Files app.
+ * DocumentsUI rejects an empty root ID, so documents are identified by
+ * `C:` or `Games:` followed by the path below that root.
+ */
+class DriveProvider : DocumentsProvider() {
+    companion object {
+        const val AUTHORITY = BuildConfig.APPLICATION_ID + ".drive"
+        const val ROOT = DriveDocuments.ROOT
+        private const val DRIVE = DriveDocuments.DRIVE
+        const val GAMES = DriveDocuments.GAMES
+        private const val IMPORTS = DriveDocuments.IMPORTS
+        @Volatile var gameRunning = false
+        private val ROOT_COLUMNS = arrayOf(
+            Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_TITLE,
+            Root.COLUMN_DOCUMENT_ID, Root.COLUMN_ICON,
+        )
+        private val DOCUMENT_COLUMNS = arrayOf(
+            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+            Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED,
+        )
+    }
+
+    private val store: DriveDocuments
+        get() = DriveDocuments(context!!.dataDir) { gameRunning }
+
+    override fun onCreate() = true
+
+    private fun type(entry: DriveEntry) = if (entry.isDirectory) Document.MIME_TYPE_DIR else
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(entry.extension.lowercase())
             ?: "application/octet-stream"
 
-    private fun row(cursor: MatrixCursor, key: String, file: File) {
-        var flags = 0
-        val id = id(key, file)
-        if (writable(id, file)) {
-            flags = if (file.isDirectory) Document.FLAG_DIR_SUPPORTS_CREATE else Document.FLAG_SUPPORTS_WRITE
-            if (removable(id, file)) flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
-        }
-        val name = if (id == DRIVE || id == GAMES) key else file.name
+    private fun row(cursor: MatrixCursor, entry: DriveEntry) {
         cursor.newRow()
-            .add(Document.COLUMN_DOCUMENT_ID, id)
-            .add(Document.COLUMN_DISPLAY_NAME, name)
-            .add(Document.COLUMN_MIME_TYPE, type(file))
-            .add(Document.COLUMN_FLAGS, flags)
-            .add(Document.COLUMN_SIZE, file.length())
-            .add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
+            .add(Document.COLUMN_DOCUMENT_ID, entry.id)
+            .add(Document.COLUMN_DISPLAY_NAME, entry.displayName)
+            .add(Document.COLUMN_MIME_TYPE, type(entry))
+            .add(Document.COLUMN_FLAGS, entry.flags)
+            .add(Document.COLUMN_SIZE, entry.size)
+            .add(Document.COLUMN_LAST_MODIFIED, entry.lastModified)
     }
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
         val cursor = MatrixCursor(projection ?: ROOT_COLUMNS)
-        drive.mkdirs()
+        val documents = store
+        documents.drive.mkdirs()
         cursor.newRow()
             .add(Root.COLUMN_ROOT_ID, ROOT)
             .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE or Root.FLAG_SUPPORTS_IS_CHILD)
             .add(Root.COLUMN_TITLE, "Hitode C:")
             .add(Root.COLUMN_DOCUMENT_ID, DRIVE)
             .add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
-        imports.mkdirs()
+        documents.imports.mkdirs()
         cursor.newRow()
             .add(Root.COLUMN_ROOT_ID, IMPORTS)
             .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_IS_CHILD)
@@ -160,7 +325,7 @@ class DriveProvider : DocumentsProvider() {
 
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
         val cursor = MatrixCursor(projection ?: DOCUMENT_COLUMNS)
-        row(cursor, rootId(documentId), file(documentId))
+        row(cursor, store.entry(documentId))
         return cursor
     }
 
@@ -170,65 +335,37 @@ class DriveProvider : DocumentsProvider() {
         sortOrder: String?,
     ): Cursor {
         val cursor = MatrixCursor(projection ?: DOCUMENT_COLUMNS)
-        val key = rootId(parentDocumentId)
-        file(parentDocumentId).listFiles()?.sortedBy { it.name.lowercase() }?.forEach {
-            if (key == DRIVE || (parentDocumentId != GAMES || it.name.matches(Regex("[A-Za-z0-9_-]+")) && it.isDirectory) &&
-                validImport(it)) row(cursor, key, it)
-        }
+        store.children(parentDocumentId).forEach { row(cursor, it) }
         return cursor
     }
 
     override fun isChildDocument(parentDocumentId: String, documentId: String) =
-        documentId.startsWith("$parentDocumentId/")
+        DriveDocuments.isChildDocument(parentDocumentId, documentId)
 
     override fun findDocumentPath(parentDocumentId: String?, childDocumentId: String): DocumentsContract.Path {
-        if (!file(childDocumentId).exists()) throw FileNotFoundException(childDocumentId)
-        val root = rootId(childDocumentId)
-        val start = parentDocumentId ?: root
-        if (start != childDocumentId && !isChildDocument(start, childDocumentId)) {
-            throw FileNotFoundException(childDocumentId)
-        }
-        val path = mutableListOf(start)
-        if (start != childDocumentId) {
-            for (part in childDocumentId.removePrefix("$start/").split('/')) {
-                path.add("${path.last()}/$part")
-            }
-        }
-        val rootKey = if (parentDocumentId != null) null else if (root == GAMES) IMPORTS else ROOT
+        val (rootKey, path) = store.path(parentDocumentId, childDocumentId)
         return DocumentsContract.Path(rootKey, path)
     }
 
-    override fun getDocumentType(documentId: String) = type(file(documentId))
+    override fun getDocumentType(documentId: String) = type(store.entry(documentId))
 
     override fun openDocument(
         documentId: String,
         mode: String,
         signal: CancellationSignal?,
     ): ParcelFileDescriptor {
-        val file = file(documentId)
         val access = ParcelFileDescriptor.parseMode(mode)
         val reading = access == ParcelFileDescriptor.MODE_READ_ONLY
-        return ParcelFileDescriptor.open(if (reading) file else mutable(documentId), access)
+        return ParcelFileDescriptor.open(store.openFile(documentId, reading), access)
     }
 
-    override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
-        val parent = mutable(parentDocumentId)
-        var target = child(parent, displayName)
-        var index = 1
-        while (target.exists()) target = File(parent, "$displayName (${index++})")
-        val created = if (mimeType == Document.MIME_TYPE_DIR) target.mkdir() else target.createNewFile()
-        if (!created) throw FileNotFoundException(displayName)
-        return id(rootId(parentDocumentId), target)
-    }
+    override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String =
+        store.create(parentDocumentId, mimeType == Document.MIME_TYPE_DIR, displayName)
 
     override fun deleteDocument(documentId: String) {
-        delete(mutable(documentId, removing = true))
+        store.deleteDocument(documentId)
     }
 
-    override fun renameDocument(documentId: String, displayName: String): String {
-        val source = mutable(documentId, removing = true)
-        val target = child(source.parentFile ?: throw FileNotFoundException(documentId), displayName)
-        if ((managed(documentId) && target.exists()) || !source.renameTo(target)) throw FileNotFoundException(documentId)
-        return id(rootId(documentId), target)
-    }
+    override fun renameDocument(documentId: String, displayName: String): String =
+        store.rename(documentId, displayName)
 }
