@@ -336,11 +336,7 @@ impl Output {
             self.deliver(Entry {
                 stream: key(images, capture.stream_site, TextSource::Guest),
                 source: TextSource::Guest,
-                role: if rect.is_some() && rect == dialogue {
-                    Role::Dialogue
-                } else {
-                    Role::Unknown
-                },
+                role: guest_role(&capture.text, rect, dialogue),
                 text: capture.text,
                 visible: None,
                 ruby: capture.ruby,
@@ -366,11 +362,7 @@ impl Output {
                         TextSource::Guest,
                     ),
                     source: TextSource::Guest,
-                    role: if rect.is_some() && rect == dialogue {
-                        Role::Dialogue
-                    } else {
-                        Role::Unknown
-                    },
+                    role: guest_role(&text, rect, dialogue),
                     text,
                     visible: None,
                     ruby: Vec::new(),
@@ -385,6 +377,24 @@ impl Output {
             }
         }
     }
+}
+
+fn guest_role(text: &str, rect: Option<[i64; 4]>, dialogue: Option<[i64; 4]>) -> Role {
+    let length = text.chars().count();
+    let (Some(rect), Some(bounds)) = (rect, dialogue) else {
+        return if length >= 3 {
+            Role::Dialogue
+        } else {
+            Role::Unknown
+        };
+    };
+    role(Signals {
+        page: rect == bounds,
+        beside_dialogue: bounds[0].abs_diff(rect[0]) < 32 && bounds[1].abs_diff(rect[3]) < 24,
+        above_dialogue: rect[3] < bounds[1],
+        length,
+        ..Signals::default()
+    })
 }
 
 fn default_export(role: Role) -> bool {
@@ -407,6 +417,36 @@ fn key(images: Option<&Images>, caller: u32, source: TextSource) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-UNIX-15
+    #[test]
+    fn an_observed_guest_sentence_can_export_before_its_position_is_known() {
+        let mut output = Output::default();
+        let id = key(None, 7, TextSource::Guest);
+        for text in ["あい。", "あう。"] {
+            output.deliver(Entry {
+                stream: id,
+                source: TextSource::Guest,
+                role: guest_role(text, None, None),
+                text: text.into(),
+                visible: None,
+                ruby: Vec::new(),
+                choices: Vec::new(),
+                rect: None,
+                debug: TextDebug::default(),
+            });
+        }
+        let entries = output.take();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries, output.history(id));
+        assert_eq!(entries[0].text, "あい。");
+        assert!(entries.iter().all(|entry| entry.role == Role::Dialogue));
+        assert_eq!(guest_role("あい", None, None), Role::Unknown);
+        assert_eq!(
+            guest_role("あい。", Some([10, 10, 40, 20]), Some([10, 25, 40, 40])),
+            Role::Name
+        );
+    }
 
     // spec: WINE-UNIX-15
     #[test]
