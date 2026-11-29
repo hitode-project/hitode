@@ -893,9 +893,7 @@ impl TextRecords {
         probes: impl Iterator<Item = (u32, StartupProbe)>,
         cpu: &mut dyn adv_cpu::backend::Guest,
     ) {
-        self.startup.recipes.clear();
-        self.startup.recipes.extend(probes);
-        self.startup.release(cpu);
+        self.startup.set_probes(probes, cpu);
     }
 
     pub fn take_startup_results(&mut self) -> (Vec<(u32, Sample)>, HashSet<u32>) {

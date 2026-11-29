@@ -464,6 +464,9 @@ The candidate key uses an image build hint and a writer offset. The candidate ke
 Mapping an image named in the cache returns to the owner before guest execution resumes.
 The cache admits integer stores whose committed registers retain the selector.
 The bounded startup buffer keeps a write witness on each admitted output. A later write or unmap ends the witness.
+The session MUST retire a startup recipe when its own later hits have ended two of its witnesses.
+Each startup recipe MUST retire after arming the buffer's limit of 256 witnesses, unless it joins a delivered source first.
+Retirement releases the remaining witnesses and leaves the source eligible for ordinary learning. Counts distinguish self-overwrite and budget retirements.
 Delivery can join a number only when a live witness covers that exact source footprint and the hit predates the read.
 A failed join withdraws the candidate. A successful join can skip the learning window for that footprint. The cache keeps no captured text or address from an active session.
 A delivered source that the host already explains releases the corresponding startup observation.

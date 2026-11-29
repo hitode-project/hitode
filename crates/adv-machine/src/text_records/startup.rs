@@ -29,6 +29,14 @@ pub struct Counts {
     pub refused: u64,
     pub saved_windows: u64,
     pub opening_switches: u64,
+    pub self_overwrite_retirements: u64,
+    pub budget_retirements: u64,
+}
+
+pub(super) struct Recipe {
+    probe: StartupProbe,
+    armed: usize,
+    overwrites: usize,
 }
 
 struct Raw {
@@ -42,7 +50,7 @@ struct Raw {
 
 #[derive(Default)]
 pub(super) struct Startup {
-    pub recipes: HashMap<u32, StartupProbe>,
+    pub recipes: HashMap<u32, Recipe>,
     pending: VecDeque<Raw>,
     pending_bytes: usize,
     missed: HashMap<u32, u32>,
@@ -55,21 +63,66 @@ impl Startup {
     const HITS: usize = 256;
     const BYTES: usize = 512;
 
+    pub fn set_probes(
+        &mut self,
+        probes: impl Iterator<Item = (u32, StartupProbe)>,
+        cpu: &mut dyn Guest,
+    ) {
+        let mut previous = std::mem::take(&mut self.recipes);
+        for (id, probe) in probes {
+            if self.refused.contains(&id) || self.joined.iter().any(|&(joined, _)| joined == id) {
+                continue;
+            }
+            let recipe = previous.remove(&id).map_or(
+                Recipe {
+                    probe,
+                    armed: 0,
+                    overwrites: 0,
+                },
+                |old| Recipe { probe, ..old },
+            );
+            self.recipes.insert(id, recipe);
+        }
+        self.release(cpu);
+    }
+
     pub fn captured(&mut self, hit: &Hit, sequence: u64, watches: &mut u64, memory: &mut Memory) {
-        let Some(&recipe) = self.recipes.get(&hit.probe) else {
+        let Some(recipe) = self.recipes.get_mut(&hit.probe) else {
             return;
         };
         self.counts.hits += 1;
-        let at = recipe.destination.resolve_regs(&hit.regs, 0);
+        let probe = recipe.probe;
+        let at = probe.destination.resolve_regs(&hit.regs, 0);
+        // The store has committed, and its write events still wait for the owner.
+        if memory.has_write_events() {
+            let mut overwritten = self.pending.iter().filter(|raw| {
+                raw.id == hit.probe
+                    && u64::from(raw.address) < u64::from(at) + u64::from(probe.width)
+                    && u64::from(at) < u64::from(raw.address) + u64::from(raw.width)
+                    && memory.ended_watch_writer(raw.witness) == Some(hit.pc)
+            });
+            if let Some(raw) = overwritten.next() {
+                recipe.overwrites += 1;
+                if recipe.overwrites == 2 || overwritten.next().is_some() {
+                    self.counts.self_overwrite_retirements += 1;
+                    self.retire(hit.probe, memory);
+                    return;
+                }
+                self.ended(raw.witness);
+            }
+        }
         *watches += 1;
         let witness = *watches;
         let epoch = memory.epoch;
-        if !memory.watch_writes(witness, at, usize::from(recipe.width)) {
+        let width = usize::from(probe.width);
+        if !memory.watch_writes(witness, at, width) {
             self.refused.insert(hit.probe);
             self.counts.refused += 1;
             return;
         }
-        let width = usize::from(recipe.width);
+        let recipe = self.recipes.get_mut(&hit.probe).unwrap();
+        recipe.armed += 1;
+        let exhausted = recipe.armed == Self::HITS;
         while self.pending.len() == Self::HITS || self.pending_bytes + width > Self::BYTES {
             let old = self.pending.pop_front().unwrap();
             memory.unwatch_writes(old.witness);
@@ -78,15 +131,25 @@ impl Startup {
         self.counts.opening_switches += memory.epoch - epoch;
         self.pending_bytes += width;
         self.counts.retained += 1;
-        self.counts.retained_bytes += u64::from(recipe.width);
+        self.counts.retained_bytes += u64::from(probe.width);
         self.pending.push_back(Raw {
             id: hit.probe,
             sequence,
             address: at,
-            width: recipe.width,
-            number: recipe.register.read(&hit.regs),
+            width: probe.width,
+            number: probe.register.read(&hit.regs),
             witness,
         });
+        if exhausted {
+            self.counts.budget_retirements += 1;
+            self.retire(hit.probe, memory);
+        }
+    }
+
+    fn retire(&mut self, id: u32, memory: &mut Memory) {
+        self.recipes.remove(&id);
+        self.refused.insert(id);
+        self.release_witnesses(|witness| memory.unwatch_writes(witness));
     }
 
     fn drop_raw(&mut self, raw: &Raw) {
@@ -158,11 +221,15 @@ impl Startup {
     }
 
     pub fn release(&mut self, cpu: &mut dyn Guest) {
+        self.release_witnesses(|witness| cpu.unwatch_writes(witness));
+    }
+
+    fn release_witnesses(&mut self, mut unwatch: impl FnMut(u64)) {
         let mut pending = std::mem::take(&mut self.pending);
         pending.retain(|raw| {
             let joined = self.joined.iter().any(|&(id, _)| id == raw.id);
             if self.refused.contains(&raw.id) || joined || !self.recipes.contains_key(&raw.id) {
-                cpu.unwatch_writes(raw.witness);
+                unwatch(raw.witness);
                 if joined {
                     self.pending_bytes -= usize::from(raw.width);
                 } else {

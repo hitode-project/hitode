@@ -630,6 +630,19 @@ impl Memory {
         self.write_watches.iter().any(|entry| entry.watch == watch)
     }
 
+    /// The writer of a watch's latest queued end event.
+    pub fn ended_watch_writer(&self, witness: u64) -> Option<u32> {
+        self.write_events
+            .iter()
+            .rev()
+            .find_map(|event| match *event {
+                WriteEvent::Wrote { watch, writer, .. } if watch == witness => Some(writer),
+                WriteEvent::Ended { watch } if watch == witness => Some(None),
+                _ => None,
+            })
+            .flatten()
+    }
+
     /// Stop watching for `watch`, which leaves no event.
     pub fn unwatch_writes(&mut self, watch: u64) {
         if let Some(at) = self.write_watches.iter().position(|old| old.watch == watch) {

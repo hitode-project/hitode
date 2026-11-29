@@ -78,9 +78,13 @@ fn machine(native: bool) -> Machine<JitCpu> {
 }
 
 fn run(machine: &mut Machine<JitCpu>) {
+    run_at(machine, DATA + 32);
+}
+
+fn run_at(machine: &mut Machine<JitCpu>, destination: u32) {
     machine.cpu.set_reg(Reg::Eip, CODE);
     machine.cpu.set_reg(Reg::Esp, DATA + 0x3f00);
-    machine.cpu.set_reg(Reg::Esi, DATA + 32);
+    machine.cpu.set_reg(Reg::Esi, destination);
     let mut dispatch = Dispatch {
         sys: &mut machine.sys,
         ext: &mut machine.ext,
@@ -155,6 +159,154 @@ fn request(id: u32, rva: u32, bytes: &[u8]) -> Request {
         timing: Timing::Inputs,
         spans: [Some(span), None],
     }
+}
+
+fn startup_loop(native: bool, tail: &[u8]) -> (Machine<JitCpu>, text_records::StartupProbe) {
+    let mut machine = machine(native);
+    let mut code = Asm::new(CODE);
+    code.bytes.extend([0x90; LOAD as usize]);
+    code.bytes.extend([0x89, 0x06]);
+    code.bytes.extend(tail);
+    code.jmp(PARK_ADDR);
+    machine.cpu.write(CODE, &code.bytes).unwrap();
+    for _ in 0..2 {
+        machine.cpu.set_reg(Reg::Ecx, 1);
+        run(&mut machine);
+    }
+    let mut recipe = request(7, LOAD, &[0x89, 0x06]);
+    recipe.timing = Timing::Outputs;
+    let destination = recipe.spans[0].unwrap().address;
+    recipe.spans = [None; SPANS];
+    assert_eq!(install(&mut machine, &[recipe])[0].at, Ok(CODE + LOAD));
+    if native {
+        for _ in 0..2 {
+            machine.cpu.set_reg(Reg::Ecx, 12);
+            run(&mut machine);
+        }
+    }
+    let startup = text_records::StartupProbe {
+        register: Register {
+            index: 0,
+            shift: 0,
+            width: 4,
+        },
+        destination,
+        width: 4,
+    };
+    text_records::records(&machine.ext)
+        .unwrap()
+        .set_startup_probes([(7, startup)].into_iter(), &mut machine.cpu);
+    (machine, startup)
+}
+
+// spec: WINE-UNIX-14 EXEC-WATCH-1
+#[test]
+fn a_startup_store_retires_after_two_self_overwrites_in_one_run() {
+    use adv_cpu::memory::WriteEvent;
+
+    for native in [false, true] {
+        // The store is followed by dec ecx and a jump back to the store.
+        let (mut machine, startup) = startup_loop(native, &[0x49, 0x75, 0xfb]);
+        let before = machine.cpu.executor().memory().epoch;
+        let hits = machine.cpu.executor().probe_counts().published;
+        let entries = machine.cpu.stats().native_entries;
+        machine.cpu.set_reg(Reg::Ecx, 12);
+        run(&mut machine);
+        assert_eq!(machine.cpu.executor().memory().epoch - before, 4);
+        assert_eq!(machine.cpu.executor().probe_counts().published - hits, 12);
+        if native && cfg!(target_arch = "aarch64") {
+            assert!(machine.cpu.stats().native_entries > entries);
+        }
+        let events = machine.cpu.take_write_events();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, WriteEvent::Wrote {
+            writer: Some(pc), ..
+        } if *pc == CODE + LOAD))
+        );
+        let counts = text_records::records(&machine.ext)
+            .unwrap()
+            .startup_counts();
+        assert_eq!((counts.hits, counts.retained, counts.discarded), (3, 2, 2));
+        assert_eq!(
+            (counts.self_overwrite_retirements, counts.budget_retirements),
+            (1, 0)
+        );
+
+        // Another binding pass can still carry the recipe before the owner retires it.
+        text_records::records(&machine.ext)
+            .unwrap()
+            .set_startup_probes([(7, startup)].into_iter(), &mut machine.cpu);
+        let before = machine.cpu.executor().memory().epoch;
+        for _ in 0..2 {
+            let hits = machine.cpu.executor().probe_counts().published;
+            machine.cpu.set_reg(Reg::Ecx, 12);
+            run(&mut machine);
+            assert_eq!(machine.cpu.executor().memory().epoch, before);
+            assert_eq!(machine.cpu.executor().probe_counts().published - hits, 12);
+            assert!(machine.cpu.take_write_events().is_empty());
+        }
+        let mut records = text_records::records(&machine.ext).unwrap();
+        assert_eq!(records.startup_counts(), counts);
+        assert_eq!(records.take_startup_results().1, [7].into());
+    }
+}
+
+// spec: WINE-UNIX-14 EXEC-WATCH-1
+#[test]
+fn another_store_does_not_count_as_a_startup_self_overwrite() {
+    // A second store ends each witness before the probed store runs again.
+    let (mut machine, _) = startup_loop(true, &[0xc6, 0x06, 0x12, 0x49, 0x75, 0xf8]);
+    machine.cpu.set_reg(Reg::Ecx, 12);
+    run(&mut machine);
+    let mut records = text_records::records(&machine.ext).unwrap();
+    let counts = records.startup_counts();
+    assert_eq!(
+        (
+            counts.hits,
+            counts.retained,
+            counts.self_overwrite_retirements
+        ),
+        (12, 12, 0)
+    );
+    assert!(records.take_startup_results().1.is_empty());
+}
+
+// spec: WINE-UNIX-14
+#[test]
+fn an_undelivered_startup_store_exhausts_its_budget_across_binding_passes() {
+    const BUDGET: u32 = 256;
+    // Advance the destination by one page before the decrement and back edge.
+    let (mut machine, startup) =
+        startup_loop(false, &[0x81, 0xc6, 0, 0x10, 0, 0, 0x49, 0x75, 0xf5]);
+    let outputs = DATA + 0x4000;
+    machine.cpu.map(outputs, BUDGET * 8192, Prot::RW).unwrap();
+    let before = machine.cpu.executor().memory().epoch;
+    machine.cpu.set_reg(Reg::Ecx, BUDGET / 2);
+    run_at(&mut machine, outputs);
+    text_records::records(&machine.ext)
+        .unwrap()
+        .set_startup_probes([(7, startup)].into_iter(), &mut machine.cpu);
+    machine.cpu.set_reg(Reg::Ecx, BUDGET);
+    run_at(&mut machine, outputs + 4096 * (BUDGET / 2));
+
+    let switches = machine.cpu.executor().memory().epoch - before;
+    assert_eq!(switches, u64::from(2 * BUDGET));
+    assert!(machine.cpu.take_write_events().is_empty());
+    let mut records = text_records::records(&machine.ext).unwrap();
+    let counts = records.startup_counts();
+    assert_eq!(
+        (counts.hits, counts.retained, counts.discarded),
+        (256, 256, 256)
+    );
+    assert_eq!(
+        (counts.self_overwrite_retirements, counts.budget_retirements),
+        (0, 1)
+    );
+    assert!(records.take_delivered_frames().is_empty());
+    assert_eq!(records.take_startup_results().1, [7].into());
 }
 
 // spec: WINE-UNIX-14 EXEC-WATCH-1
