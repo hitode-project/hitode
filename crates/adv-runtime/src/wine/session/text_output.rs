@@ -334,7 +334,7 @@ impl Output {
                 .find(|p| p.text == capture.text)
                 .map(|p| p.rect);
             self.deliver(Entry {
-                stream: key(images, capture.entry, TextSource::Guest),
+                stream: key(images, capture.stream_site, TextSource::Guest),
                 source: TextSource::Guest,
                 role: if rect.is_some() && rect == dialogue {
                     Role::Dialogue
@@ -360,7 +360,11 @@ impl Output {
             {
                 let rect = placed.values().find(|p| p.text == text).map(|p| p.rect);
                 self.deliver(Entry {
-                    stream: key(images, hit.pc, TextSource::Guest),
+                    stream: key(
+                        images,
+                        text_hooks::stream_site(ext, hit.pc),
+                        TextSource::Guest,
+                    ),
                     source: TextSource::Guest,
                     role: if rect.is_some() && rect == dialogue {
                         Role::Dialogue

@@ -26,6 +26,7 @@ pub(super) struct Learning {
     scanned_bytes: Option<u32>,
     buffer_sites: BTreeSet<u32>,
     learned: Vec<(u32, u32)>,
+    setter_streams: BTreeMap<u32, u32>,
     wake: Option<adv_sync::WakeEvent>,
     lines: BTreeMap<(u32, u32), Assembly>,
 }
@@ -37,7 +38,7 @@ enum Source {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteTarget {
-    Field(u32),
+    Field { address: u32, stream_site: u32 },
     Queue { address: u32, len: u32, code: u32 },
     Buffer { address: u32, len: u32 },
 }
@@ -45,7 +46,7 @@ enum WriteTarget {
 impl WriteTarget {
     fn span(self) -> (u32, u32) {
         match self {
-            Self::Field(address) => (address, 4),
+            Self::Field { address, .. } => (address, 4),
             Self::Queue { address, len, .. } | Self::Buffer { address, len } => (address, len),
         }
     }
@@ -78,6 +79,7 @@ pub struct LayoutCapture {
     pub caller: u32,
     pub entry: u32,
     pub text_slot: u32,
+    pub(super) stream_site: u32,
     pub text: String,
     pub ruby: Vec<Ruby>,
     pub source: LayoutSource,
@@ -276,6 +278,14 @@ pub(super) fn take_sites(ext: &mut Ext) -> Vec<(u32, u32)> {
         .map_or_else(Vec::new, |learning| std::mem::take(&mut learning.learned))
 }
 
+pub(super) fn stream_site(ext: &Ext, setter: u32) -> u32 {
+    ext.try_get::<Option<Learning>>()
+        .and_then(Option::as_ref)
+        .and_then(|learning| learning.setter_streams.get(&setter))
+        .copied()
+        .unwrap_or(setter)
+}
+
 pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
     if let Some(learning) = env
         .ext
@@ -438,7 +448,13 @@ impl Learning {
         }
         captured.map(|(capture, field)| {
             if let Some(field) = field {
-                self.watch_write(cpu, WriteTarget::Field(field));
+                self.watch_write(
+                    cpu,
+                    WriteTarget::Field {
+                        address: field,
+                        stream_site: capture.stream_site,
+                    },
+                );
             }
             capture
         })
@@ -467,8 +483,11 @@ impl Learning {
         inputs: [u32; 8],
     ) -> Option<LayoutCapture> {
         let target = self.writes.remove(&write.watch)?;
-        let (source, pointer, codes) = match target {
-            WriteTarget::Field(field) => {
+        let (source, pointer, codes, stream_site) = match target {
+            WriteTarget::Field {
+                address: field,
+                stream_site,
+            } => {
                 if write.address != field || write.len != 4 {
                     return None;
                 }
@@ -476,10 +495,13 @@ impl Learning {
                     LayoutSource::TextChange,
                     Some(cpu.read_u32(field).ok()?),
                     None,
+                    stream_site,
                 )
             }
-            WriteTarget::Queue { code, .. } => (LayoutSource::Queue, None, Some(code)),
-            WriteTarget::Buffer { .. } => (LayoutSource::Buffer, None, None),
+            WriteTarget::Queue { code, .. } => {
+                (LayoutSource::Queue, None, Some(code), write.writer)
+            }
+            WriteTarget::Buffer { .. } => (LayoutSource::Buffer, None, None, write.writer),
         };
         let (words, len) = stack_words(cpu, inputs[4]);
         for (slot, &caller) in words[..len].iter().enumerate() {
@@ -512,8 +534,17 @@ impl Learning {
                         inputs[0], inputs[1], inputs[2], inputs[3], inputs[6], inputs[7],
                     ];
                     if let Some(field) = object_field(cpu, candidate, inputs[4], &registers) {
-                        self.watch_write(cpu, WriteTarget::Field(field));
+                        self.watch_write(
+                            cpu,
+                            WriteTarget::Field {
+                                address: field,
+                                stream_site,
+                            },
+                        );
                     }
+                }
+                if source == LayoutSource::TextChange {
+                    self.setter_streams.insert(write.writer, stream_site);
                 }
                 return Some(LayoutCapture {
                     sequence: 0,
@@ -521,6 +552,7 @@ impl Learning {
                     caller,
                     entry: write.writer,
                     text_slot: (slot + arg + 1) as u32 * 4,
+                    stream_site,
                     text,
                     ruby: Vec::new(),
                     source,
@@ -777,6 +809,7 @@ fn layout(
                     caller,
                     entry,
                     text_slot: (arg as u32 + 1) * 4,
+                    stream_site: caller,
                     text,
                     ruby: Vec::new(),
                     source,
@@ -1009,6 +1042,7 @@ mod tests {
                 caller,
                 entry,
                 text_slot: 4,
+                stream_site: caller,
                 text: text.into(),
                 ruby: Vec::new(),
                 source: LayoutSource::Cmap,
@@ -1188,10 +1222,14 @@ mod tests {
             len: 4,
             fault: false,
         };
-        assert_eq!(learning.read(cpu, 7, read).unwrap().text, "あい。");
+        let first = learning.read(cpu, 7, read).unwrap();
+        assert_eq!(first.text, "あい。");
         assert_eq!(
             learning.writes.values().copied().collect::<Vec<_>>(),
-            [WriteTarget::Field(object + 4)]
+            [WriteTarget::Field {
+                address: object + 4,
+                stream_site: first.stream_site,
+            }]
         );
         cpu.write_u32(stack, writer_caller).unwrap();
         cpu.write_u32(stack + 4, second).unwrap();
@@ -1213,6 +1251,11 @@ mod tests {
             (setter, writer_caller, 4, "いえ。")
         );
         assert_eq!(capture.source, LayoutSource::TextChange);
+        assert_eq!(capture.stream_site, first.stream_site);
+        assert_eq!(
+            learning.setter_streams.get(&setter),
+            Some(&first.stream_site)
+        );
         assert!(learning.writes.is_empty());
     }
 
