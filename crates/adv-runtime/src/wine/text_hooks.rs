@@ -127,7 +127,9 @@ fn cmap(font: &[u8]) -> Option<(u32, &[u8])> {
     let count = usize::from(be16(font, 4)?);
     let directory = font.get(12..12 + count * 16)?;
     let record = directory
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .find(|entry| &entry[..4] == b"cmap")?;
     let sum = be32(record, 4)?;
     let at = be32(record, 8)?;
@@ -146,7 +148,7 @@ impl Font {
         let at = address.checked_sub(self.map)? as usize;
         let count = usize::from(be16(&self.bytes, 2)?);
         let directory = self.bytes.get(4..4 + count * 8)?;
-        for record in directory.chunks_exact(8) {
+        for record in directory.as_chunks::<8>().0 {
             let start = be32(record, 4)? as usize;
             let Some(table) = self.bytes.get(start..) else {
                 continue;
@@ -214,14 +216,17 @@ fn layout(
     read: ReadObservation,
 ) -> Option<LayoutCapture> {
     let regs = [Reg::Eax, Reg::Ecx, Reg::Edx, Reg::Ebx, Reg::Esi, Reg::Edi].map(|reg| cpu.reg(reg));
-    let code = regs
-        .into_iter()
-        .find(|&code| japanese(code) && font.coordinates(read.address, code).is_some())?;
+    let codes = regs.map(|code| {
+        (japanese(code) && font.coordinates(read.address, code).is_some()).then_some(code)
+    });
+    if codes.iter().all(Option::is_none) {
+        return None;
+    }
     let mut stack = [0; STACK_BYTES];
     let len = cpu.peek(cpu.reg(Reg::Esp), &mut stack) / 4;
     let mut words = [0; STACK_BYTES / 4];
-    for (word, bytes) in words.iter_mut().zip(stack.chunks_exact(4)) {
-        *word = u32::from_le_bytes(bytes.try_into().expect("four stack bytes"));
+    for (word, &bytes) in words.iter_mut().zip(stack.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(bytes);
     }
     let pc = cpu.reg(Reg::Eip);
     for (slot, &caller) in words[..len].iter().enumerate() {
@@ -235,7 +240,7 @@ fn layout(
             continue;
         }
         for (arg, &ptr) in words[slot + 1..len].iter().take(8).enumerate() {
-            if let Some(text) = read_line(cpu, ptr, code, &regs) {
+            if let Some(text) = read_line(cpu, ptr, &codes, &regs) {
                 return Some(LayoutCapture {
                     thread,
                     caller,
@@ -262,19 +267,26 @@ fn direct_call(cpu: &dyn Guest, next: u32) -> Option<u32> {
     cpu.accessible(entry, 1, Prot::EXEC).then_some(entry)
 }
 
-fn read_line(cpu: &dyn Guest, ptr: u32, code: u32, regs: &[u32; 6]) -> Option<String> {
+fn read_line(
+    cpu: &dyn Guest,
+    ptr: u32,
+    codes: &[Option<u32>; 6],
+    regs: &[u32; 6],
+) -> Option<String> {
     let mut bytes = [0; TEXT_BYTES];
     let len = cpu.peek(ptr, &mut bytes);
     let mut utf16 = [0; TEXT_BYTES / 2];
     let (mut end, mut matched) = (None, false);
-    for (index, unit) in bytes[..len].chunks_exact(2).enumerate() {
-        let unit = u16::from_le_bytes(unit.try_into().ok()?);
+    for (index, &unit) in bytes[..len].as_chunks::<2>().0.iter().enumerate() {
+        let unit = u16::from_le_bytes(unit);
         if unit == 0 {
             end = Some(index);
             break;
         }
         utf16[index] = unit;
-        if u32::from(unit) == code && regs.contains(&ptr.checked_add(index as u32 * 2)?) {
+        if codes.contains(&Some(u32::from(unit)))
+            && regs.contains(&ptr.checked_add(index as u32 * 2)?)
+        {
             matched = true;
         }
     }
@@ -359,7 +371,8 @@ mod tests {
         cpu.set_reg(Reg::Eip, entry);
         cpu.set_reg(Reg::Esp, stack);
         cpu.set_reg(Reg::Esi, ptr);
-        cpu.set_reg(Reg::Eax, 0x3042);
+        cpu.set_reg(Reg::Eax, 0x3043);
+        cpu.set_reg(Reg::Edx, 0x3042);
 
         let mut learning = Learning::default();
         learning.arm(cpu, data, font);
