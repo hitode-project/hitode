@@ -227,6 +227,72 @@ fn probed_instructions_record_each_commit_in_order_with_host_calls() {
     assert_eq!(cpu.probe_counts().bytes, 512);
 }
 
+// spec: EXEC-WATCH-2
+#[cfg(native)]
+#[test]
+fn a_write_exemption_distinguishes_callers_of_the_same_store() {
+    use adv_cpu_core::memory::{LearningWrites, WriteCaller, WriteEvent, WriteExemption};
+
+    for checks in [crate::native::Checks::Adaptive, crate::native::Checks::All] {
+        let mut cpu = Executor::address_space().unwrap();
+        cpu.map(CODE, 0x4000, READ | WRITE | EXEC).unwrap();
+        cpu.map(DATA, 0x4000, READ | WRITE).unwrap();
+        // mov [esi], eax
+        cpu.write(CODE, &[0x89, 0x06]).unwrap();
+        let native = cpu.native.as_mut().unwrap();
+        native.first_visits = false;
+        native.checks = checks;
+
+        let stack = DATA + 0x1000;
+        let expected = CODE + 128;
+        assert!(cpu.memory.watch_learning_writes(
+            3,
+            DATA,
+            4,
+            vec![WriteExemption {
+                writer: CODE,
+                address: DATA,
+                len: 4,
+                caller: Some(WriteCaller {
+                    stack_offset: 4,
+                    return_address: expected
+                }),
+            }]
+        ));
+        let store = |cpu: &mut Executor, caller: u32, value: u32| {
+            cpu.memory.write(stack + 4, &caller.to_le_bytes()).unwrap();
+            cpu.state.eip = CODE;
+            cpu.state.regs[0] = value;
+            cpu.state.regs[4] = stack;
+            cpu.state.regs[6] = DATA;
+            assert_eq!(cpu.run(CODE + 2, 10).unwrap(), RunOutcome::ReachedStop);
+            assert_eq!(cpu.memory.read(DATA, 4).unwrap(), value.to_le_bytes());
+        };
+        store(&mut cpu, expected, 11);
+        assert!(cpu.memory.write_watch_active(3));
+        assert!(!cpu.memory.has_write_events());
+        store(&mut cpu, expected + 5, 22);
+        assert_eq!(
+            cpu.memory.take_write_events(),
+            [WriteEvent::Wrote {
+                watch: 3,
+                address: DATA,
+                len: 4,
+                writer: Some(CODE),
+            }]
+        );
+        assert_eq!(
+            cpu.memory.learning_writes(),
+            LearningWrites {
+                opened: 1,
+                consumed: 1,
+                exempt: 1,
+                protection_switches: 2,
+            }
+        );
+    }
+}
+
 // spec: EXEC-PROBE-1 WINE-UNIX-12
 #[test]
 fn an_immutable_submission_needs_one_hit_across_repeated_selection() {

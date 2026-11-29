@@ -164,6 +164,14 @@ pub struct WriteExemption {
     pub writer: u32,
     pub address: u32,
     pub len: u32,
+    pub caller: Option<WriteCaller>,
+}
+
+/// The caller's return address at a known stack slot of the writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteCaller {
+    pub stack_offset: i32,
+    pub return_address: u32,
 }
 
 /// Committed work on learning windows, independent of ordinary watches.
@@ -262,6 +270,8 @@ pub struct Memory {
     write_watches: Vec<WriteWatch>,
     read_watches: Vec<read_watch::Watch>,
     learning_writes: LearningWrites,
+    /// Caller matches for the instruction being replayed on the owner.
+    write_callers: Vec<(u64, usize)>,
     learning_sites: Vec<(u64, u32, u64)>,
     /// What ended write watches, oldest first, until the owner takes them.
     write_events: Vec<WriteEvent>,
@@ -597,6 +607,53 @@ impl Memory {
         })
     }
 
+    pub fn has_write_callers(&self) -> bool {
+        self.write_watches.iter().any(|watch| {
+            watch
+                .learning
+                .as_ref()
+                .is_some_and(|learning| learning.exempt.iter().any(|known| known.caller.is_some()))
+        })
+    }
+
+    /// A caller-specific exemption needs the paused instruction's stack.
+    pub fn write_requires_frame(&self, address: u32, len: usize) -> bool {
+        self.has_write_callers() && self.learning_write_meets(address, len)
+    }
+
+    pub fn sample_write_callers(&mut self, pc: u32, stack: u32) {
+        let mut matches = std::mem::take(&mut self.write_callers);
+        matches.clear();
+        for watch in &self.write_watches {
+            let Some(learning) = &watch.learning else {
+                continue;
+            };
+            if learning.generation != self.code_generation {
+                continue;
+            }
+            for (index, known) in learning.exempt.iter().enumerate() {
+                if known.writer != pc {
+                    continue;
+                }
+                let Some(caller) = &known.caller else {
+                    continue;
+                };
+                let mut bytes = [0; 4];
+                let slot = stack.wrapping_add_signed(caller.stack_offset);
+                if self.peek(slot, &mut bytes).0 == 4
+                    && u32::from_le_bytes(bytes) == caller.return_address
+                {
+                    matches.push((watch.watch, index));
+                }
+            }
+        }
+        self.write_callers = matches;
+    }
+
+    pub fn clear_write_callers(&mut self) {
+        self.write_callers.clear();
+    }
+
     fn watch(
         &mut self,
         watch: u64,
@@ -720,6 +777,7 @@ impl Memory {
         let counts = &mut self.learning_writes;
         let sites = &mut self.learning_sites;
         let generation = self.code_generation;
+        let callers = &self.write_callers;
         let mut resolve = Some(writer);
         let mut pc = None;
         let mut learned = false;
@@ -733,11 +791,12 @@ impl Memory {
             }
             if let Some(learning) = &watch.learning {
                 if learning.generation == generation
-                    && learning.exempt.iter().any(|known| {
+                    && learning.exempt.iter().enumerate().any(|(index, known)| {
                         pc == Some(known.writer)
                             && range.start + base >= known.address as usize
                             && (range.end + base) as u64
                                 <= u64::from(known.address) + u64::from(known.len)
+                            && (known.caller.is_none() || callers.contains(&(watch.watch, index)))
                     })
                 {
                     counts.exempt += 1;
@@ -915,6 +974,7 @@ impl Memory {
             write_watches: Vec::new(),
             read_watches: Vec::new(),
             learning_writes: Default::default(),
+            write_callers: Vec::new(),
             learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * (len / PAGE_SIZE).div_ceil(64)],
@@ -974,6 +1034,7 @@ impl Memory {
             write_watches: Vec::new(),
             read_watches: Vec::new(),
             learning_writes: Default::default(),
+            write_callers: Vec::new(),
             learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * plain_pages.div_ceil(64)],
@@ -2422,6 +2483,7 @@ impl Memory {
         if info.protection & (READ | WRITE) != READ | WRITE
             || self.stores_code(addr, width)
             || self.read_watch_meets(addr, width)
+            || self.write_requires_frame(addr, width)
         {
             return Err("locked guest access requires owner replay".into());
         }

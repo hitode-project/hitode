@@ -90,7 +90,8 @@ fn execute(bridge: &mut crate::trap::Bridge<'_>, state: &mut CpuState, operation
         return BUDGET;
     }
     // SAFETY: the scalar fallback will replay one element on this same owner.
-    if unsafe { &*bridge.memory }.has_read_watches() {
+    let memory = unsafe { &*bridge.memory };
+    if memory.has_read_watches() || memory.has_write_callers() {
         return FALLBACK;
     }
     if (6..18).contains(&operation) {

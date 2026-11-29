@@ -381,6 +381,7 @@ unsafe extern "C" fn access(
         };
         let stored = accessible(memory, address, width as u8, WRITE)
             && !memory.stores_code(address, width)
+            && !memory.write_requires_frame(address, width)
             && memory
                 .write_by(address, bytes, || {
                     native.code.faults.site(site).map(|site| site.eip)
@@ -545,6 +546,7 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
         1 => {
             adv_cpu_core::floating::check_access(memory, 0, at, bytes.len(), true).is_ok()
                 && !memory.stores_code(at, bytes.len())
+                && !memory.write_requires_frame(at, bytes.len())
         }
         3 => {
             !memory.stores_code(at, bytes.len())

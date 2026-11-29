@@ -753,12 +753,21 @@ impl Executor {
                 handler.read_watch(&mut self.state, &mut self.memory, read);
             }
         }
-        if probed {
+        let callers = self.memory.has_write_callers();
+        if callers {
+            self.memory
+                .sample_write_callers(self.state.eip, self.state.regs[4]);
+        }
+        let execution = if probed {
             self.run_probed(1, repeating)
         } else {
             self.interpreter
                 .run_chunk(&mut self.state, &mut self.memory, 1)
+        };
+        if callers {
+            self.memory.clear_write_callers();
         }
+        execution
     }
 
     fn run_inner(
@@ -855,7 +864,9 @@ impl Executor {
                 }
             } {
                 match exit {
-                    Exit::FirstVisit | Exit::Untracked if self.memory.has_read_watches() => {
+                    Exit::FirstVisit | Exit::Untracked
+                        if self.memory.has_read_watches() || self.memory.has_write_callers() =>
+                    {
                         let execution = self.replay_observed(bridge, probed, &mut repeating);
                         (execution, execution.units)
                     }
@@ -958,7 +969,7 @@ impl Executor {
                         (execution, execution.units)
                     }
                 }
-            } else if self.memory.has_read_watches() {
+            } else if self.memory.has_read_watches() || self.memory.has_write_callers() {
                 let execution = self.replay_observed(bridge, probed, &mut repeating);
                 (execution, execution.units)
             } else if probed {

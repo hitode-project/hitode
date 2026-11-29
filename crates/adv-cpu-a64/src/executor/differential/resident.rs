@@ -2034,6 +2034,7 @@ fn a_learning_window_outlives_explained_writes_on_the_same_page() {
                     writer: image.head,
                     address: OUTPUT,
                     len: 12,
+                    caller: None,
                 }]
             ));
             assert!(m.watch_writes(2, OUTPUT, 4));
