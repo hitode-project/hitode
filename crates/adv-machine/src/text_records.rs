@@ -22,6 +22,8 @@
 //!
 //! The records are shared with the DIB bodies through `Services::text_state`,
 //! which is null while records are off.
+pub mod evidence;
+
 use crate::{Env, Ext, Sys};
 use adv_cpu::{backend::GuestExt, probe};
 use std::{

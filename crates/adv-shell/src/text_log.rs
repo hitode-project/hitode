@@ -1,8 +1,11 @@
 //! `--text-log`: the session's text records (WINE-UNIX-8) as JSON lines, for
-//! checking text extraction locally. The file holds game text, so it stays local.
+//! checking text extraction locally, and after each batch the text each
+//! window shows when it changed. The file holds game text, so it stays local.
 use adv_machine::probes::{Binding, End, Unbound};
 use adv_runtime::wine::session::WindowPlane;
+use adv_runtime::wine::text_records::evidence::{Evidence, Run};
 use adv_runtime::wine::text_records::{Code, Map, Plane, ProbeSpan, Store, TextBatch, TextRecord};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
@@ -11,6 +14,9 @@ pub(crate) struct TextLog {
     out: std::io::LineWriter<std::fs::File>,
     /// The window planes last written, so only changes are written.
     windows: Vec<WindowPlane>,
+    evidence: Evidence,
+    /// The runs each window was last written to show.
+    shown: BTreeMap<u32, Vec<Run>>,
 }
 
 impl TextLog {
@@ -21,6 +27,8 @@ impl TextLog {
         Ok(Some(Self {
             out: std::io::LineWriter::new(file),
             windows: Vec::new(),
+            evidence: Evidence::default(),
+            shown: BTreeMap::new(),
         }))
     }
 
@@ -58,11 +66,85 @@ impl TextLog {
             lines.push_str(&line(record));
             lines.push('\n');
         }
+        this.evidence.take(&batch);
+        // Each window whose text changed, including to none.
+        let now = shown(&this.evidence, &this.windows);
+        for (hwnd, runs) in &now {
+            if this.shown.get(hwnd) != Some(runs) {
+                let _ = writeln!(lines, "{}", shown_line(*hwnd, runs));
+            }
+        }
+        for hwnd in this.shown.keys().filter(|hwnd| !now.contains_key(hwnd)) {
+            let _ = writeln!(lines, "{}", shown_line(*hwnd, &[]));
+        }
+        this.shown = now;
         if let Err(error) = this.out.write_all(lines.as_bytes()) {
             eprintln!("text log: {error}; logging stopped");
             *log = None;
         }
     }
+}
+
+/// The runs each window shows: those its surface's client area holds, in
+/// client coordinates, then those presented to it.
+fn shown(evidence: &Evidence, windows: &[WindowPlane]) -> BTreeMap<u32, Vec<Run>> {
+    let mut shown: BTreeMap<u32, Vec<Run>> = BTreeMap::new();
+    for window in windows {
+        let Some([x, y, width, height]) = window.client else {
+            continue;
+        };
+        let plane = Plane {
+            bits: window.bits,
+            stride: window.stride as i32,
+            bpp: 32,
+            origin: [0, 0],
+            size: window.size.map(|v| v as i32),
+        };
+        let client = [x, y, x + width, y + height].map(|v| v as i32);
+        let runs = evidence.runs(Store::Memory(plane), client);
+        shown
+            .entry(window.hwnd)
+            .or_default()
+            .extend(runs.into_iter().map(|run| Run {
+                at: [run.at[0] - i64::from(x), run.at[1] - i64::from(y)],
+                ..run
+            }));
+    }
+    for hwnd in evidence.windows() {
+        let all = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+        shown
+            .entry(hwnd)
+            .or_default()
+            .extend(evidence.runs(Store::Window(hwnd), all));
+    }
+    shown.retain(|_, runs| !runs.is_empty());
+    shown
+}
+
+fn shown_line(hwnd: u32, runs: &[Run]) -> String {
+    let runs = runs
+        .iter()
+        .map(|run| {
+            let text: String = run
+                .glyphs
+                .iter()
+                .filter_map(|(_, code)| match code {
+                    Code::Unicode(c) => Some(char::from_u32(*c).unwrap_or('\u{fffd}')),
+                    _ => None,
+                })
+                .collect();
+            let glyphs: Vec<usize> = run.glyphs.iter().map(|(index, _)| *index).collect();
+            format!(
+                "{{\"line\": {}, \"text\": {}, \"glyphs\": {glyphs:?}, \"complete\": {}, \"at\": {:?}}}",
+                run.line,
+                super::json(&text),
+                run.complete,
+                run.at
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{\"kind\": \"shown\", \"hwnd\": {hwnd}, \"runs\": [{runs}]}}")
 }
 
 fn code(code: Code) -> String {
@@ -346,6 +428,68 @@ mod tests {
                     r#""map": {"scale": [1.0, 1.0], "offset": [-4.0, 5.0]}}"#
                 ),
                 r#"{"sequence": 7, "kind": "overwrite", "thread": 9, "store": {"window": 65568}, "rect": [0, 0, 4, 4], "effect": "Cleared"}"#,
+            ]
+        );
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn windows_are_written_with_the_text_they_show_when_it_changes() {
+        let path = std::env::temp_dir().join(format!("adv-text-shown-{}", std::process::id()));
+        let mut log = TextLog::open(Some(&path)).unwrap();
+        let window = WindowPlane {
+            hwnd: 7,
+            bits: 0x10000,
+            stride: 256,
+            size: [64, 32],
+            client: Some([4, 2, 60, 30]),
+        };
+        let surface = Plane {
+            bits: 0x10000,
+            stride: 256,
+            bpp: 32,
+            origin: [0, 0],
+            size: [64, 32],
+        };
+        let glyph = |c: char, x| DrawnGlyph {
+            code: Code::Unicode(u32::from(c)),
+            origin: [x, 20],
+            ink: [x + 1, 8, x + 9, 20],
+        };
+        let drawn = TextRecord::Line(DrawnLine {
+            sequence: 1,
+            thread: 9,
+            dc: 16,
+            plane: Some(surface),
+            font: 0,
+            face: String::new(),
+            height: -16,
+            clip: None,
+            glyphs: vec![glyph('O', 10), glyph('K', 20)],
+        });
+        let cleared = TextRecord::Overwrite(Overwrite {
+            sequence: 2,
+            thread: 9,
+            store: Store::Memory(surface),
+            rect: [0, 0, 64, 32],
+            effect: Effect::Cleared,
+        });
+        for records in [vec![drawn], vec![], vec![cleared], vec![]] {
+            let batch = TextBatch {
+                records,
+                dropped: 0,
+            };
+            TextLog::write(&mut log, batch, vec![window]);
+        }
+        drop(log);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let shown: Vec<_> = text.lines().filter(|line| line.contains("shown")).collect();
+        assert_eq!(
+            shown,
+            [
+                r#"{"kind": "shown", "hwnd": 7, "runs": [{"line": 1, "text": "OK", "glyphs": [0, 1], "complete": true, "at": [6, 18]}]}"#,
+                r#"{"kind": "shown", "hwnd": 7, "runs": []}"#,
             ]
         );
     }

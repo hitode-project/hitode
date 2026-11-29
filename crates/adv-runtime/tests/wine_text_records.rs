@@ -5,7 +5,8 @@
 
 use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop, TextProbe};
 use adv_runtime::wine::text_records::{
-    Code, DrawnLine, Effect, Map, MoveKind, MovedPixels, Store, TextBatch, TextRecord,
+    Code, DrawnLine, Effect, Map, MoveKind, MovedPixels, Plane, Store, TextBatch, TextRecord,
+    evidence::Evidence,
 };
 use std::{
     path::PathBuf,
@@ -312,6 +313,44 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
             ([40, 4, 72, 20], Effect::Unknown)
         ]
     );
+
+    // The window shows the lines copied to it whole, less what the fill
+    // and the blit covered, and the line drawn on it.
+    let mut evidence = Evidence::default();
+    evidence.take(&batch);
+    let surface = Plane {
+        bits: window.bits,
+        stride: window.stride as i32,
+        bpp: 32,
+        origin: [0, 0],
+        size: window.size.map(|v| v as i32),
+    };
+    let runs = evidence.runs(Store::Memory(surface), [0, 0, 200, 120]);
+    let shown: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            let line = lines
+                .iter()
+                .position(|line| line.sequence == run.line)
+                .unwrap();
+            let held: Vec<_> = run.glyphs.iter().map(|(index, _)| *index).collect();
+            (line, held, run.complete)
+        })
+        .collect();
+    assert!(!shown.iter().any(|(line, _, _)| *line == 0), "{shown:?}");
+    for line in [1, 2, 3, 4, 5] {
+        let count = lines[line].glyphs.len();
+        let whole = (line, (0..count).collect::<Vec<_>>(), true);
+        assert!(shown.contains(&whole), "{line}: {shown:?}");
+    }
+    let copied = runs
+        .iter()
+        .find(|run| run.line == lines[1].sequence)
+        .unwrap();
+    assert_eq!(
+        copied.at,
+        [2 + 10, i64::from(lines[1].glyphs[0].origin[1]) + 4]
+    );
 }
 
 /// Run the authored probe `exe` to its exit in a session with text records
@@ -375,6 +414,24 @@ fn recorded(exe: &str, gpu: bool) -> TextBatch {
     );
     assert_eq!(batch.dropped, 0);
     batch
+}
+
+/// The text of each run all of `store` shows after `batch`, and its place.
+#[cfg(feature = "gpu")]
+fn shown(batch: &TextBatch, store: Store) -> Vec<(String, [i64; 2])> {
+    let mut evidence = Evidence::default();
+    evidence.take(batch);
+    let all = [0, 0, i32::MAX, i32::MAX];
+    let lines = lines(batch);
+    evidence
+        .runs(store, all)
+        .iter()
+        .map(|run| {
+            let line = lines.iter().find(|line| line.sequence == run.line).unwrap();
+            let held = run.glyphs.len() == line.glyphs.len();
+            (if held { text(line) } else { String::new() }, run.at)
+        })
+        .collect()
 }
 
 fn lines(batch: &TextBatch) -> Vec<&DrawnLine> {
@@ -485,6 +542,12 @@ fn text_drawn_on_a_d3d9_surface_is_recorded_up_to_the_window_child() {
             ([0, 0, 64, 32], Some(Map::offset(0, 0)))
         );
     }
+    // The window shows the back buffer's line where it was drawn.
+    let origin = lines[1].glyphs[0].origin.map(i64::from);
+    assert_eq!(
+        shown(&batch, presents[0].destination),
+        [("Hi".into(), origin)]
+    );
     // Nothing moved out of the system-memory surface, which no copy reads.
     let [start, end] = lines[0].plane.unwrap().span();
     assert!(moves.iter().all(|moved| match moved.source {
@@ -600,6 +663,12 @@ fn text_moved_through_direct3d11_is_recorded_up_to_the_window_and_back_child() {
     };
     assert_eq!((shadow.bpp, shadow.size), (32, [128, 64]));
     assert_eq!(read.rect, [0, 0, 128, 64]);
+    // The window and the read-back pixels show the line at (8, 4) from
+    // where it was drawn.
+    let [x, y] = lines[0].glyphs[0].origin.map(i64::from);
+    let placed = [("Hi".to_string(), [x + 8, y + 4])];
+    assert_eq!(shown(&batch, present.destination), placed);
+    assert_eq!(shown(&batch, read.destination), placed);
 }
 
 // spec: EXEC-PROBE-1 WINE-UNIX-8
