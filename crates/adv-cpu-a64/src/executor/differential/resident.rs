@@ -1983,6 +1983,38 @@ fn a_store_into_watched_bytes_names_its_instruction_once() {
     assert_eq!(diagnostics.accesses, accesses);
 }
 
+// spec: EXEC-WATCH-1
+#[test]
+fn a_guest_store_names_only_the_watches_it_ended() {
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(dword_ptr(edi), ecx).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+    });
+    // A host write ends the first watch before any guest code runs.
+    let mut trial = Trial::new(&image, &initial(3), "named writers", &[], |m| {
+        assert!(m.watch_writes(1, DATA + 0x100, 4));
+        assert!(m.watch_writes(2, OUTPUT + 8, 4));
+        m.write(DATA + 0x100, &[1]).unwrap();
+    });
+    trial.compare(256);
+    let event = |watch, address, len, writer| adv_cpu_core::memory::WriteEvent::Wrote {
+        watch,
+        address,
+        len,
+        writer,
+    };
+    for cpu in [&mut trial.live, &mut trial.reference] {
+        assert_eq!(
+            cpu.memory.take_write_events(),
+            [
+                event(1, DATA + 0x100, 1, None),
+                event(2, OUTPUT + 8, 4, Some(image.head))
+            ]
+        );
+    }
+}
+
 // spec: EXEC-WATCH-1, A64-MEM-7
 #[test]
 fn translated_and_string_stores_into_watched_bytes_name_their_instruction() {

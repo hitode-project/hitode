@@ -88,10 +88,11 @@ impl Interpreter {
             visit.slow = true;
             let epoch = memory.epoch;
             let count = state.regs[1];
+            let mark = memory.write_event_mark();
             let execution =
                 execute_decoded(&decoded, state, memory, fuel - visit.execution.units, None);
-            if memory.has_write_events() {
-                memory.stamp_write_events(pc);
+            if memory.write_event_mark() != mark {
+                memory.stamp_write_events(mark, pc);
             }
             if let Some(retired) = &mut self.frame_retired {
                 *retired += retired_instruction(&decoded, execution, state, pc);

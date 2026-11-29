@@ -543,12 +543,20 @@ impl Memory {
         !self.write_events.is_empty()
     }
 
-    /// Name the guest instruction at `pc` as the writer of each waiting
-    /// write that has none: an engine calls this once the instruction
-    /// whose store ended them commits.
+    /// How many write events wait, so an engine can later name the writer
+    /// of only those its own instruction added.
     #[inline]
-    pub fn stamp_write_events(&mut self, pc: u32) {
-        for event in &mut self.write_events {
+    pub fn write_event_mark(&self) -> usize {
+        self.write_events.len()
+    }
+
+    /// Name the guest instruction at `pc` as the writer of each write event
+    /// added since `since` that has none: an engine calls this once the
+    /// instruction whose store ended them commits. Earlier events keep
+    /// their writer, or none.
+    #[inline]
+    pub fn stamp_write_events(&mut self, since: usize, pc: u32) {
+        for event in &mut self.write_events[since..] {
             if let WriteEvent::Wrote {
                 writer: writer @ None,
                 ..
