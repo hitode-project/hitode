@@ -29,6 +29,7 @@ pub(super) struct Learning {
     learned: Vec<Site>,
     extent: [u32; 2],
     setter_streams: BTreeMap<u32, u32>,
+    bindings: BTreeMap<u32, (u32, BoundSite)>,
     wake: Option<adv_sync::WakeEvent>,
     lines: BTreeMap<(u32, u32), Assembly>,
 }
@@ -60,15 +61,18 @@ enum WriteTarget {
     Field {
         address: u32,
         stream_site: u32,
+        anchor: u32,
     },
     Queue {
         address: u32,
         len: u32,
         code: GlyphCode,
+        anchor: u32,
     },
     Buffer {
         address: u32,
         len: u32,
+        anchor: u32,
     },
 }
 
@@ -76,7 +80,7 @@ impl WriteTarget {
     fn span(&self) -> (u32, u32) {
         match *self {
             Self::Field { address, .. } => (address, 4),
-            Self::Queue { address, len, .. } | Self::Buffer { address, len } => (address, len),
+            Self::Queue { address, len, .. } | Self::Buffer { address, len, .. } => (address, len),
         }
     }
 }
@@ -86,6 +90,7 @@ struct Watched {
     address: u32,
     len: u32,
     source: Source,
+    anchor: u32,
     stops: u32,
     faults: u32,
 }
@@ -111,6 +116,7 @@ pub struct LayoutCapture {
     pub position: Option<[i32; 4]>,
     position_slot: Option<u32>,
     pub(super) stream_site: u32,
+    anchor: u32,
     pub text: String,
     pub ruby: Vec<Ruby>,
     pub source: LayoutSource,
@@ -122,6 +128,45 @@ pub(super) struct Site {
     pub pc: u32,
     pub text_slot: u32,
     pub position_slot: Option<u32>,
+    pub stream_site: u32,
+    pub anchor: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BoundSite {
+    pub stream: u32,
+    pub anchor: Option<u32>,
+}
+
+pub(super) fn bound(ext: &mut Ext, sites: impl Iterator<Item = (u32, u32, BoundSite)>) {
+    if let Some(learning) = ext
+        .try_get_mut::<Option<Learning>>()
+        .and_then(Option::as_mut)
+    {
+        learning.bindings = sites.map(|(id, pc, site)| (id, (pc, site))).collect();
+    }
+}
+
+pub(super) fn retire(ext: &mut Ext) {
+    let Some(records) = super::text_records::records(ext) else {
+        return;
+    };
+    let stale: Vec<_> = records
+        .pending()
+        .filter_map(|record| match record {
+            super::text_records::TextRecord::Stale(stale) => Some(stale.probe),
+            _ => None,
+        })
+        .collect();
+    drop(records);
+    if let Some(learning) = ext
+        .try_get_mut::<Option<Learning>>()
+        .and_then(Option::as_mut)
+    {
+        for id in stale {
+            learning.bindings.remove(&id);
+        }
+    }
 }
 
 pub(super) fn enable(
@@ -162,7 +207,64 @@ pub(super) fn exhausted(ext: &Ext) -> u64 {
         .map_or(0, |learning| learning.exhausted)
 }
 
+fn host_anchor(env: &Env<'_>) -> u32 {
+    use adv_nt::identity::Images;
+    use iced_x86::FlowControl;
+
+    let caller = env.caller();
+    let Some(images) = env.ext.try_get::<Images>() else {
+        return caller;
+    };
+    let guest_call = |at| {
+        images
+            .containing(at)
+            .is_some_and(|image| !image.is_distribution())
+            && env.cpu.accessible(at, 1, Prot::EXEC)
+    };
+    if guest_call(caller) {
+        return caller;
+    }
+    let (words, len) = stack_words(env.cpu, env.cpu.reg(Reg::Esp));
+    words[..len]
+        .iter()
+        .copied()
+        .find(|&next| {
+            guest_call(next)
+                && (2..=7u32).any(|length| {
+                    let Some(at) = next.checked_sub(length) else {
+                        return false;
+                    };
+                    let mut bytes = [0; 7];
+                    let bytes = &mut bytes[..length as usize];
+                    if env.cpu.peek(at, bytes) != bytes.len() {
+                        return false;
+                    }
+                    let call =
+                        Decoder::with_ip(32, bytes, u64::from(at), DecoderOptions::NONE).decode();
+                    call.next_ip() == u64::from(next)
+                        && matches!(
+                            call.flow_control(),
+                            FlowControl::Call | FlowControl::IndirectCall
+                        )
+                })
+        })
+        .unwrap_or(caller)
+}
+
 fn file_read(env: &mut Env<'_>, address: u32, len: u32) {
+    let mut signature = [0; 4];
+    if len < 4 || env.cpu.peek(address, &mut signature) != 4 || !sfnt(&signature) {
+        return;
+    }
+    let anchor = host_anchor(env);
+    if env
+        .ext
+        .get::<Option<Learning>>()
+        .as_ref()
+        .is_some_and(|learning| learning.bound_anchor(anchor))
+    {
+        return;
+    }
     let Some((offset, bytes)) = read_cmap(len, false, |offset, out| {
         address
             .checked_add(offset)
@@ -180,23 +282,31 @@ fn file_read(env: &mut Env<'_>, address: u32, len: u32) {
         address + offset,
         bytes.len() as u32,
         Source::Cmap(bytes),
+        anchor,
     );
 }
 
 fn buffer_exposed(env: &mut Env<'_>, address: u32, len: u32) {
-    let caller = env.caller();
+    let caller = host_anchor(env);
     let learning = env
         .ext
         .get_mut::<Option<Learning>>()
         .as_mut()
         .expect("enabled text observation");
-    if !learning.buffer_sites.insert(caller) {
+    if learning.bound_anchor(caller) || !learning.buffer_sites.insert(caller) {
         return;
     }
     if learning.watched.is_empty() {
-        learning.scan(env.cpu);
+        learning.scan(env.cpu, caller);
     }
-    learning.watch_write(env.cpu, WriteTarget::Buffer { address, len });
+    learning.watch_write(
+        env.cpu,
+        WriteTarget::Buffer {
+            address,
+            len,
+            anchor: caller,
+        },
+    );
 }
 
 fn read_cmap(
@@ -322,27 +432,47 @@ pub(super) fn take_sites(ext: &mut Ext) -> Vec<Site> {
 pub(super) fn stream_site(ext: &Ext, setter: u32) -> u32 {
     ext.try_get::<Option<Learning>>()
         .and_then(Option::as_ref)
-        .and_then(|learning| learning.setter_streams.get(&setter))
-        .copied()
+        .and_then(|learning| {
+            learning
+                .bindings
+                .values()
+                .find_map(|(pc, site)| (*pc == setter).then_some(site.stream))
+                .or_else(|| learning.setter_streams.get(&setter).copied())
+        })
         .unwrap_or(setter)
 }
 
 pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
+    if env
+        .ext
+        .try_get::<Option<Learning>>()
+        .and_then(Option::as_ref)
+        .is_none()
+    {
+        return;
+    }
+    let anchor = host_anchor(env);
     if let Some(learning) = env
         .ext
         .try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
     {
-        learning.arm(env.cpu, address, bytes);
+        if !learning.bound_anchor(anchor) {
+            learning.arm(env.cpu, address, bytes, anchor);
+        }
     }
 }
 
 pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: GlyphCode) {
+    let anchor = host_anchor(env);
     if let Some(learning) = env
         .ext
         .try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
     {
+        if learning.bound_anchor(anchor) {
+            return;
+        }
         learning.watch(
             env.cpu,
             address,
@@ -351,12 +481,19 @@ pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: Glyph
                 code,
                 copied: false,
             },
+            anchor,
         );
     }
 }
 
 impl Learning {
-    fn scan(&mut self, cpu: &mut dyn Guest) {
+    fn bound_anchor(&self, anchor: u32) -> bool {
+        self.bindings
+            .values()
+            .any(|(_, site)| site.anchor == Some(anchor))
+    }
+
+    fn scan(&mut self, cpu: &mut dyn Guest, anchor: u32) {
         if self.scanned_bytes.is_some() {
             return;
         }
@@ -396,6 +533,7 @@ impl Learning {
                         address + offset,
                         bytes.len() as u32,
                         Source::Cmap(bytes),
+                        anchor,
                     );
                 }
             }
@@ -403,17 +541,23 @@ impl Learning {
         self.scanned_bytes = Some(SCAN_BYTES - remaining);
     }
 
-    fn arm(&mut self, cpu: &mut dyn Guest, address: u32, bytes: &[u8]) {
+    fn arm(&mut self, cpu: &mut dyn Guest, address: u32, bytes: &[u8], anchor: u32) {
         let Some((offset, bytes)) = cmap(bytes) else {
             return;
         };
         let Some(map) = address.checked_add(offset) else {
             return;
         };
-        self.watch(cpu, map, bytes.len() as u32, Source::Cmap(bytes.to_vec()));
+        self.watch(
+            cpu,
+            map,
+            bytes.len() as u32,
+            Source::Cmap(bytes.to_vec()),
+            anchor,
+        );
     }
 
-    fn watch(&mut self, cpu: &mut dyn Guest, address: u32, len: u32, source: Source) {
+    fn watch(&mut self, cpu: &mut dyn Guest, address: u32, len: u32, source: Source, anchor: u32) {
         if let Some(index) = self
             .watched
             .iter()
@@ -433,6 +577,7 @@ impl Learning {
                 address,
                 len,
                 source,
+                anchor,
                 stops: 0,
                 faults: 0,
             });
@@ -450,6 +595,7 @@ impl Learning {
             .iter()
             .position(|watch| watch.id == read.watch)?;
         let watch = &mut self.watched[index];
+        let anchor = watch.anchor;
         watch.stops += 1;
         watch.faults += u32::from(read.fault);
         let captured = read
@@ -475,6 +621,7 @@ impl Learning {
                 address: watch.address,
                 len: watch.len,
                 code: code.clone(),
+                anchor,
             })
         } else {
             None
@@ -487,7 +634,7 @@ impl Learning {
             self.watched.swap_remove(index);
         }
         if let Some((to, len, code)) = copy {
-            self.watch(cpu, to, len, Source::Glyph { code, copied: true });
+            self.watch(cpu, to, len, Source::Glyph { code, copied: true }, anchor);
         }
         if let Some(queue) = queue {
             self.watch_write(cpu, queue);
@@ -499,6 +646,7 @@ impl Learning {
                     WriteTarget::Field {
                         address: field,
                         stream_site: capture.stream_site,
+                        anchor,
                     },
                 );
             }
@@ -529,10 +677,11 @@ impl Learning {
         inputs: [u32; 8],
     ) -> Option<LayoutCapture> {
         let target = self.writes.remove(&write.watch)?;
-        let (source, pointer, codes, stream_site) = match target {
+        let (source, pointer, codes, stream_site, anchor) = match target {
             WriteTarget::Field {
                 address: field,
                 stream_site,
+                anchor,
             } => {
                 if write.address != field || write.len != 4 {
                     return None;
@@ -542,12 +691,15 @@ impl Learning {
                     Some(cpu.read_u32(field).ok()?),
                     None,
                     stream_site,
+                    anchor,
                 )
             }
-            WriteTarget::Queue { code, .. } => {
-                (LayoutSource::Queue, None, Some(code), write.writer)
+            WriteTarget::Queue { code, anchor, .. } => {
+                (LayoutSource::Queue, None, Some(code), write.writer, anchor)
             }
-            WriteTarget::Buffer { .. } => (LayoutSource::Buffer, None, None, write.writer),
+            WriteTarget::Buffer { anchor, .. } => {
+                (LayoutSource::Buffer, None, None, write.writer, anchor)
+            }
         };
         let (words, len) = stack_words(cpu, inputs[4]);
         for (slot, &caller) in words[..len].iter().enumerate() {
@@ -587,6 +739,7 @@ impl Learning {
                         WriteTarget::Field {
                             address: field,
                             stream_site,
+                            anchor,
                         },
                     );
                 }
@@ -603,6 +756,7 @@ impl Learning {
                     position: position.map(|(_, rect)| rect),
                     position_slot: position.map(|(arg, _)| (slot + arg + 1) as u32 * 4),
                     stream_site,
+                    anchor,
                     text,
                     ruby: Vec::new(),
                     source,
@@ -713,6 +867,8 @@ fn record_capture(ext: &mut Ext, captured: Option<LayoutCapture>) {
                 pc: captured.entry,
                 text_slot: captured.text_slot,
                 position_slot: captured.position_slot,
+                stream_site: captured.stream_site,
+                anchor: captured.anchor,
             });
             if let Some(wake) = &learning.wake {
                 wake.signal();
@@ -899,6 +1055,7 @@ fn layout(
                     position: position.map(|(_, rect)| rect),
                     position_slot: position.map(|(arg, _)| (arg + 1) as u32 * 4),
                     stream_site: caller,
+                    anchor: watch.anchor,
                     text,
                     ruby: Vec::new(),
                     source,
@@ -1058,13 +1215,13 @@ mod tests {
         cpu.write(changed + name, &[0x80]).unwrap();
 
         let mut learning = Learning::default();
-        learning.scan(cpu);
+        learning.scan(cpu, 0);
         assert_eq!(learning.watched.len(), 1);
         assert_eq!(learning.watched[0].address, address + offset);
         let scanned = learning.scanned_bytes.unwrap();
         assert!((PAGE_BYTES as u32..=SCAN_BYTES).contains(&scanned));
         cpu.write(changed, font).unwrap();
-        learning.scan(cpu);
+        learning.scan(cpu, 0);
         assert_eq!(learning.scanned_bytes, Some(scanned));
         assert_eq!(learning.watched.len(), 1);
     }
@@ -1119,7 +1276,7 @@ mod tests {
         cpu.set_reg(Reg::Edx, 0x3042);
 
         let mut learning = Learning::default();
-        learning.arm(cpu, data, font);
+        learning.arm(cpu, data, font, 0);
         let watch = learning.watched[0].id;
         let read = ReadObservation {
             watch,
@@ -1161,6 +1318,7 @@ mod tests {
                 position: None,
                 position_slot: None,
                 stream_site: caller,
+                anchor: 0,
                 text: text.into(),
                 ruby: Vec::new(),
                 source: LayoutSource::Cmap,
@@ -1168,7 +1326,7 @@ mod tests {
                 learning_faults: 1,
             })
         );
-        learning.arm(cpu, data, font);
+        learning.arm(cpu, data, font, 0);
         let watch = learning.watched[0].id;
         for _ in 0..STOP_LIMIT {
             assert!(
@@ -1219,6 +1377,7 @@ mod tests {
                 code: GlyphCode::Mapped(Rc::from([0x3043, 0x3042])),
                 copied: false,
             },
+            0,
         );
         let read = ReadObservation {
             watch: learning.watched[0].id,
@@ -1353,6 +1512,7 @@ mod tests {
                 code: GlyphCode::Unicode(0x3042),
                 copied: false,
             },
+            0,
         );
         let read = ReadObservation {
             watch: learning.watched[0].id,
@@ -1368,6 +1528,7 @@ mod tests {
             [WriteTarget::Field {
                 address: object + 4,
                 stream_site: first.stream_site,
+                anchor: 0,
             }]
         );
         cpu.write_u32(stack, writer_caller).unwrap();
@@ -1432,6 +1593,7 @@ mod tests {
                 code: GlyphCode::Unicode(0x3042),
                 copied: true,
             },
+            0,
         );
         let read = ReadObservation {
             watch: learning.watched[0].id,

@@ -212,6 +212,7 @@ impl Output {
     }
 
     pub fn ingest(&mut self, ext: &mut Ext, height: u32) {
+        text_hooks::retire(ext);
         let captures = text_hooks::take(ext);
         let batch = text_records::take(ext);
         if batch.records.is_empty() && captures.is_empty() {

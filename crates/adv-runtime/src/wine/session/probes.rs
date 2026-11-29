@@ -34,6 +34,7 @@ pub(super) struct TextProbes {
 pub(super) struct Learned {
     pub request: Request,
     pub image_instance: u64,
+    pub site: super::super::text_hooks::BoundSite,
 }
 
 /// Mapped images as base, size and lowercase file name.
@@ -140,6 +141,15 @@ fn replace<B: adv_cpu::backend::Backend>(
                 .map(|binding| binding.id),
         );
     }
+    super::super::text_hooks::bound(
+        &mut machine.ext,
+        bindings[asked.len()..]
+            .iter()
+            .zip(&learned)
+            .filter_map(|(binding, learned)| {
+                Some((binding.id, binding.at.as_ref().ok().copied()?, learned.site))
+            }),
+    );
     *machine.ext.get_or_default::<TextProbes>() = TextProbes {
         probes: asked,
         images: mapped.iter().map(|image| (image.0, image.1)).collect(),

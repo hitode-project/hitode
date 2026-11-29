@@ -1,6 +1,6 @@
 //! Bind learned setters by image, relative address and code fingerprint.
 
-use super::super::text_hooks::Site;
+use super::super::text_hooks::{BoundSite, Site};
 use super::probes;
 use adv_cpu::backend::{Guest, Prot};
 use adv_machine::probes::{Address, Dependency, Length, Reg, Request, Span, Timing};
@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FINGERPRINT_BYTES: usize = 16;
-const MAGIC: [u8; 4] = *b"TXH2";
-const ENTRY_BYTES: usize = 18;
+const MAGIC: [u8; 4] = *b"TXH3";
+const ENTRY_BYTES: usize = 26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Recipe {
@@ -22,6 +22,8 @@ struct Recipe {
     position_slot: Option<u32>,
     timing: Timing,
     fingerprint: u64,
+    stream_rva: u32,
+    anchor_rva: Option<u32>,
 }
 
 pub(super) struct Recipes {
@@ -37,7 +39,9 @@ impl Recipe {
         bytes[4..8].copy_from_slice(&self.slot.to_le_bytes());
         bytes[8] = u8::from(self.timing == Timing::Outputs);
         bytes[9] = self.position_slot.unwrap_or(0) as u8;
-        bytes[10..].copy_from_slice(&self.fingerprint.to_le_bytes());
+        bytes[10..18].copy_from_slice(&self.fingerprint.to_le_bytes());
+        bytes[18..22].copy_from_slice(&self.stream_rva.to_le_bytes());
+        bytes[22..26].copy_from_slice(&self.anchor_rva.unwrap_or(u32::MAX).to_le_bytes());
         bytes
     }
 
@@ -58,11 +62,14 @@ impl Recipe {
         } else {
             Timing::Outputs
         };
+        let anchor = u32::from_le_bytes(bytes[22..26].try_into().ok()?);
         Some(Self {
             slot,
             position_slot: (position_slot != 0).then_some(position_slot),
             timing,
-            fingerprint: u64::from_le_bytes(bytes[10..].try_into().ok()?),
+            fingerprint: u64::from_le_bytes(bytes[10..18].try_into().ok()?),
+            stream_rva: u32::from_le_bytes(bytes[18..22].try_into().ok()?),
+            anchor_rva: (anchor != u32::MAX).then_some(anchor),
         })
     }
 
@@ -161,6 +168,8 @@ impl Recipes {
             pc,
             text_slot,
             position_slot,
+            stream_site,
+            anchor,
         } in sites
         {
             let Some(module) = images.containing(pc) else {
@@ -170,11 +179,14 @@ impl Recipes {
                 continue;
             };
             let (image, rva) = (module.candidate_key(), pc - module.base);
+            let relative = |at: u32| at.checked_sub(module.base).filter(|&rva| rva < module.size);
             let recipe = Recipe {
                 slot: text_slot,
                 position_slot,
                 timing: Timing::Inputs,
                 fingerprint: fnv1a64(&code),
+                stream_rva: relative(stream_site).unwrap_or(rva),
+                anchor_rva: relative(anchor),
             };
             if self.saved.insert((image, rva), recipe) != Some(recipe) {
                 write_record(
@@ -215,6 +227,7 @@ pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
     if configured(&machine.ext).is_none() {
         return;
     }
+    super::super::text_hooks::retire(&mut machine.ext);
     let sites = super::super::text_hooks::take_sites(&mut machine.ext);
     let Some((recipes, images)) = machine
         .ext
@@ -238,6 +251,17 @@ pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
                 learned.push(probes::Learned {
                     request,
                     image_instance: image.instance,
+                    site: BoundSite {
+                        anchor: recipe
+                            .anchor_rva
+                            .filter(|&rva| rva < image.size)
+                            .and_then(|rva| image.base.checked_add(rva)),
+                        stream: if recipe.stream_rva < image.size {
+                            image.base + recipe.stream_rva
+                        } else {
+                            image.base + rva
+                        },
+                    },
                 });
                 id += 1;
             }
@@ -319,6 +343,13 @@ mod tests {
             &[0; 4096],
             &[],
         );
+        super::super::super::text_hooks::enable(
+            &mut machine.ext,
+            &mut machine.cpu,
+            &adv_sync::WakeEvent::new().unwrap(),
+            [640, 480],
+            true,
+        );
         machine.ext.insert(Some(Recipes::new(prefix)));
         text_records::set(&mut machine.sys, &mut machine.ext, true);
         machine.spawn("text fixture", base, &[], 65536).unwrap();
@@ -338,6 +369,8 @@ mod tests {
                 pc: setter,
                 text_slot: 4,
                 position_slot: None,
+                stream_site: setter - 54,
+                anchor: setter,
             }],
         );
         assert_eq!(saved.saved.len(), 1);
@@ -361,6 +394,34 @@ mod tests {
         assert_eq!(second.cpu.read_u16(text).unwrap(), 0x3044);
         assert_eq!(second.cpu.executor().probe_counts().published, 1);
         assert_eq!(second.cpu.executor().memory().learning_writes().opened, 0);
+
+        use super::super::super::text_hooks;
+        assert_eq!(
+            text_hooks::stream_site(&second.ext, relocated),
+            relocated - 54
+        );
+        let font =
+            include_bytes!("../../../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
+        let stack = text + 3072;
+        second.cpu.write(text + 1024, font).unwrap();
+        second.cpu.set_reg(adv_cpu::backend::Reg::Esp, stack);
+        let expose = |machine: &mut Machine<adv_cpu::Cpu>, caller| {
+            machine.cpu.write_u32(stack, caller).unwrap();
+            text_hooks::font_ready(
+                &mut Env {
+                    context: machine.sys.current,
+                    cpu: &mut machine.cpu,
+                    sys: &mut machine.sys,
+                    ext: &mut machine.ext,
+                    thunk: 0,
+                },
+                text + 1024,
+                font,
+            );
+            machine.cpu.executor().memory().has_read_watches()
+        };
+        assert!(!expose(&mut second, relocated));
+        assert!(expose(&mut second, relocated - 54));
 
         let (mut changed, relocated, _) = image(&prefix, true);
         changed.cpu.write(relocated + 10, &[0xcc]).unwrap();
