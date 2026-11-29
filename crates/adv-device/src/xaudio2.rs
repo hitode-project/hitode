@@ -88,6 +88,8 @@ pub struct Voice {
     pub id: u32,
     pub channels: usize,
     pub rate: u32,
+    pub block_align: u32,
+    pub samples_per_block: u32,
     /// Sources precede submix stages; the mastering voice is last.
     pub stage: u64,
     pub callback: u32,
@@ -121,6 +123,8 @@ impl Voice {
             id,
             channels,
             rate,
+            block_align: (channels * 2).max(1) as u32,
+            samples_per_block: 1,
             stage,
             callback,
             generation: 0,
@@ -140,6 +144,50 @@ impl Voice {
             filter: [0.0, 1.0, 1.0],
             filter_state: vec![[0.0; 2]; channels],
         }
+    }
+    fn bytes_required(&self, output_frames: usize, output_rate: u32) -> u32 {
+        if self.buffers.back().is_some_and(|buffer| buffer.eos) {
+            return 0;
+        }
+        let mut queued_frames = 0u64;
+        for (index, buffer) in self.buffers.iter().enumerate() {
+            if buffer.loops == 255 {
+                return 0;
+            }
+            let end = u64::from(buffer.end);
+            let start = if index == 0 && buffer.started {
+                (self.position.floor() as u64).min(end)
+            } else {
+                u64::from(buffer.begin).min(end)
+            };
+            let mut rem = end.saturating_sub(start);
+            if buffer.loops > 0 && buffer.loop_end > buffer.loop_begin {
+                rem = rem.saturating_add(
+                    u64::from(buffer.loops) * u64::from(buffer.loop_end - buffer.loop_begin),
+                );
+            }
+            queued_frames = queued_frames.saturating_add(rem);
+        }
+        let step = f64::from(self.rate) * f64::from(self.ratio) / f64::from(output_rate.max(1));
+        let pass_frames = (output_frames as f64 * step).ceil().max(1.0) as u64;
+        let quantum = (u64::from(self.rate) / 100).max(1);
+        // Keep ~40 ms queued so async guest callback delivery never starves across
+        // host callback and pump boundaries. Require at least one pass of headroom
+        // before requesting more to avoid tiny sliver submissions, and cap each
+        // request to one pass (or one 10 ms quantum when priming from empty).
+        let target = pass_frames.max(quantum * 4);
+        if queued_frames + pass_frames > target {
+            return 0;
+        }
+        let want_frames = if queued_frames < quantum {
+            quantum.max(pass_frames)
+        } else {
+            pass_frames
+        };
+        let blocks = want_frames.div_ceil(u64::from(self.samples_per_block.max(1)));
+        blocks
+            .saturating_mul(u64::from(self.block_align.max(1)))
+            .min(u64::from(u32::MAX)) as u32
     }
 }
 
@@ -571,13 +619,14 @@ impl Graph {
                 tail_excited = true;
             }
             if voice.stage == 0 && voice.playing {
+                let required = voice.bytes_required(frames, rate);
                 record(
                     &mut event.callbacks,
                     voice.id,
                     voice.generation,
                     voice.callback,
                     0,
-                    vec![0],
+                    vec![required],
                     pts as u64,
                 );
                 for frame in 0..frames {
@@ -1142,5 +1191,84 @@ mod tests {
             }
         }
         assert!(!graph.active());
+    }
+
+    // spec: WINE-XAUDIO-3
+    #[test]
+    fn processing_pass_start_reports_bytes_required_for_streaming_voices() {
+        let (mut control, mut graph) = Graph::new();
+        let master = Voice::new(2, 2, 44100, u64::MAX, 0, Arc::new(State::default()));
+        let mut source = Voice::new(1, 2, 44100, 0, 0x1000, Arc::new(State::default()));
+        source.block_align = 4; // Stereo 16-bit PCM.
+        source.sends = vec![Send {
+            voice: 2,
+            channels: 2,
+            matrix: vec![1.0, 0.0, 0.0, 1.0],
+            filter: None,
+            filter_state: vec![[0.0; 2]; 2],
+        }];
+        for v in [master, source] {
+            control.send(0, Command::Create(Box::new(v)));
+        }
+        control.send(0, Command::Playing(1, true));
+
+        let mut output = vec![0.0f32; 256 * 2];
+        // First pass with empty queue must ask for one 10 ms quantum (441 frames = 1764 bytes).
+        graph.render(&mut output, 2, 48000, 0.0);
+        let pass_starts: Vec<u32> = control
+            .events()
+            .into_iter()
+            .filter(|cb| cb.object == 0x1000 && cb.method == 0)
+            .map(|cb| cb.args[0])
+            .collect();
+        assert_eq!(pass_starts, vec![441 * 4]);
+
+        // Feed streaming buffers whenever OnVoiceProcessingPassStart reports BytesRequired > 0
+        // across 40 callbacks (two 256-frame chunks per 512-frame 48 kHz callback) and verify
+        // steady-state output stays continuous with zero dropouts once primed.
+        for cb in 0..40u32 {
+            // Submit after each simulated callback pair (async guest worker).
+            for chunk in 0..2u32 {
+                output.fill(0.0);
+                let pts = f64::from(cb * 512 + chunk * 256) * 1_000_000.0 / 48_000.0;
+                graph.render(&mut output, 2, 48000, pts);
+                if cb >= 4 {
+                    assert!(
+                        output.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+                        "dropout during streaming callback {cb} chunk {chunk}"
+                    );
+                }
+            }
+            for event in control.events() {
+                if event.object == 0x1000 && event.method == 0 && event.args[0] > 0 {
+                    let req_frames = event.args[0] / 4;
+                    assert!(req_frames >= 235 && req_frames <= 441);
+                    let pcm = vec![0.5f32; req_frames as usize * 2];
+                    control.send(
+                        0,
+                        Command::Submit(
+                            1,
+                            Buffer::new(pcm, 0, [0, req_frames], [0, req_frames, 0], false),
+                        ),
+                    );
+                }
+            }
+        }
+
+        // An end-of-stream marker suppresses further BytesRequired requests while draining.
+        let tail = vec![0.25f32; 100 * 2];
+        control.send(
+            0,
+            Command::Submit(1, Buffer::new(tail, 0, [0, 100], [0, 100, 0], true)),
+        );
+        output.fill(0.0);
+        graph.render(&mut output, 2, 48000, 1_000_000.0);
+        let eos_req: Vec<u32> = control
+            .events()
+            .into_iter()
+            .filter(|cb| cb.object == 0x1000 && cb.method == 0)
+            .map(|cb| cb.args[0])
+            .collect();
+        assert_eq!(eos_req, vec![0]);
     }
 }
