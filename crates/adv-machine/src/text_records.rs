@@ -243,6 +243,7 @@ pub struct ProbeHit {
     pub spans: [Option<ProbeSpan>; probe::SPANS],
     /// The complete line read from a learned text slot at the commit.
     pub text: Option<String>,
+    pub position: Option<[i32; 4]>,
 }
 
 /// Guest bytes a hit copied.
@@ -510,7 +511,13 @@ impl TextRecords {
     }
 
     /// Record what an installed probe reports on `thread`.
-    fn probed(&mut self, thread: u32, report: probe::Report<'_>, text: Option<String>) {
+    fn probed(
+        &mut self,
+        thread: u32,
+        report: probe::Report<'_>,
+        text: Option<String>,
+        position: Option<[i32; 4]>,
+    ) {
         let (sequence, generation) = (self.sequence(), self.generation);
         self.push(match report {
             probe::Report::Hit(hit) => TextRecord::Probe(ProbeHit {
@@ -521,6 +528,7 @@ impl TextRecords {
                 pc: hit.pc,
                 regs: hit.regs,
                 text,
+                position,
                 spans: std::array::from_fn(|span| {
                     hit.spans[span].map(|captured| ProbeSpan {
                         address: captured.address,
@@ -630,7 +638,7 @@ impl probe::Publish for Shared {
         let Ok(mut records) = self.try_borrow_mut() else {
             return false;
         };
-        records.probed(thread, report, None);
+        records.probed(thread, report, None, None);
         true
     }
 
@@ -638,19 +646,32 @@ impl probe::Publish for Shared {
         let Ok(mut records) = self.try_borrow_mut() else {
             return false;
         };
-        let text = records
-            .text_probes
-            .contains(&hit.probe)
-            .then(|| probe_line(memory, hit))
-            .flatten();
-        records.probed(thread, probe::Report::Hit(hit), text);
+        let (text, position) = if records.text_probes.contains(&hit.probe) {
+            let read = |at, bytes: &mut [u8]| memory.peek(at, bytes).0;
+            let text = probe_pointer(hit, 0).and_then(|pointer| peek_line(pointer, read));
+            let position = probe_pointer(hit, 1).and_then(|pointer| peek_position(pointer, read));
+            (text, position)
+        } else {
+            (None, None)
+        };
+        records.probed(thread, probe::Report::Hit(hit), text, position);
         true
     }
 }
 
-fn probe_line(memory: &adv_cpu::memory::Memory, hit: &probe::Hit) -> Option<String> {
-    let pointer = u32::from_le_bytes(hit.bytes(0).try_into().ok()?);
-    peek_line(pointer, |at, bytes| memory.peek(at, bytes).0)
+fn probe_pointer(hit: &probe::Hit, span: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(hit.bytes(span).try_into().ok()?))
+}
+
+/// Peek an ordered rectangle of four little-endian guest coordinates.
+pub fn peek_position(pointer: u32, peek: impl FnOnce(u32, &mut [u8]) -> usize) -> Option<[i32; 4]> {
+    let mut bytes = [0; 16];
+    if peek(pointer, &mut bytes) != bytes.len() {
+        return None;
+    }
+    let rect =
+        std::array::from_fn(|i| i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    (!empty(rect)).then_some(rect)
 }
 
 /// Peek a complete UTF-16 string without affecting guest memory state.

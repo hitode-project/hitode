@@ -387,6 +387,9 @@ fn recorded_with(
             include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf"),
         )
         .unwrap();
+        if capture {
+            std::fs::write(game.join("text-hook-guest-only"), []).unwrap();
+        }
     }
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
@@ -552,6 +555,14 @@ fn learned_guest_sentences_reach_the_local_stream_in_order_child() {
         for line in &output {
             assert_eq!((line.stream, line.role), (first.stream, Role::Dialogue));
         }
+        assert_eq!(
+            [first.rect, second.rect, third.rect],
+            [
+                Some([4, 4, 34, 20]),
+                Some([4, 24, 34, 40]),
+                Some([4, 44, 34, 60])
+            ]
+        );
         assert_eq!(session.text_history(first.stream), output);
         assert_eq!((first.debug.steady_hits, second.debug.steady_hits), (0, 0));
         assert_eq!(third.debug.steady_hits, 1);

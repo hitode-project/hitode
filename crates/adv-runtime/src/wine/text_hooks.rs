@@ -25,7 +25,8 @@ pub(super) struct Learning {
     exhausted: u64,
     scanned_bytes: Option<u32>,
     buffer_sites: BTreeSet<u32>,
-    learned: Vec<(u32, u32)>,
+    learned: Vec<Site>,
+    extent: [u32; 2],
     setter_streams: BTreeMap<u32, u32>,
     wake: Option<adv_sync::WakeEvent>,
     lines: BTreeMap<(u32, u32), Assembly>,
@@ -79,6 +80,8 @@ pub struct LayoutCapture {
     pub caller: u32,
     pub entry: u32,
     pub text_slot: u32,
+    pub position: Option<[i32; 4]>,
+    position_slot: Option<u32>,
     pub(super) stream_site: u32,
     pub text: String,
     pub ruby: Vec<Ruby>,
@@ -87,16 +90,24 @@ pub struct LayoutCapture {
     pub prior_faults: u32,
 }
 
+pub(super) struct Site {
+    pub pc: u32,
+    pub text_slot: u32,
+    pub position_slot: Option<u32>,
+}
+
 pub(super) fn enable(
     ext: &mut Ext,
     cpu: &mut dyn Guest,
     wake: &adv_sync::WakeEvent,
+    extent: [u32; 2],
     enabled: bool,
 ) {
     let learning = ext.get_or_default::<Option<Learning>>();
     if enabled {
         learning.get_or_insert_with(|| Learning {
             wake: Some(wake.clone()),
+            extent,
             ..Learning::default()
         });
         ext.insert(ReadObserver(observe));
@@ -272,7 +283,7 @@ pub(super) fn take(ext: &mut Ext) -> Vec<LayoutCapture> {
         .collect()
 }
 
-pub(super) fn take_sites(ext: &mut Ext) -> Vec<(u32, u32)> {
+pub(super) fn take_sites(ext: &mut Ext) -> Vec<Site> {
     ext.try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
         .map_or_else(Vec::new, |learning| std::mem::take(&mut learning.learned))
@@ -411,7 +422,7 @@ impl Learning {
         let watch = &mut self.watched[index];
         watch.stops += 1;
         watch.faults += u32::from(read.fault);
-        let captured = layout(cpu, thread, watch, read);
+        let captured = layout(cpu, thread, watch, read, self.extent);
         let copy = if captured.is_none()
             && let Source::Glyph {
                 code,
@@ -515,7 +526,11 @@ impl Learning {
             {
                 continue;
             }
-            for (arg, &candidate) in words[slot + 1..len].iter().take(8).enumerate() {
+            let arguments = &words[slot + 1..len.min(slot + 9)];
+            let live = [
+                inputs[0], inputs[1], inputs[2], inputs[3], inputs[6], inputs[7],
+            ];
+            for (arg, &candidate) in arguments.iter().enumerate() {
                 if pointer.is_some_and(|ptr| ptr != candidate) {
                     continue;
                 }
@@ -530,10 +545,7 @@ impl Learning {
                     continue;
                 };
                 if source == LayoutSource::Buffer {
-                    let registers = [
-                        inputs[0], inputs[1], inputs[2], inputs[3], inputs[6], inputs[7],
-                    ];
-                    if let Some(field) = object_field(cpu, candidate, inputs[4], &registers) {
+                    if let Some(field) = object_field(cpu, candidate, inputs[4], &live) {
                         self.watch_write(
                             cpu,
                             WriteTarget::Field {
@@ -546,12 +558,15 @@ impl Learning {
                 if source == LayoutSource::TextChange {
                     self.setter_streams.insert(write.writer, stream_site);
                 }
+                let position = position(cpu, arguments, &live, candidate, self.extent);
                 return Some(LayoutCapture {
                     sequence: 0,
                     thread,
                     caller,
                     entry: write.writer,
                     text_slot: (slot + arg + 1) as u32 * 4,
+                    position: position.map(|(_, rect)| rect),
+                    position_slot: position.map(|(arg, _)| (slot + arg + 1) as u32 * 4),
                     stream_site,
                     text,
                     ruby: Vec::new(),
@@ -631,7 +646,11 @@ fn record_capture(ext: &mut Ext, captured: Option<LayoutCapture>) {
             captured.source,
             LayoutSource::TextChange | LayoutSource::Queue
         ) {
-            learning.learned.push((captured.entry, captured.text_slot));
+            learning.learned.push(Site {
+                pc: captured.entry,
+                text_slot: captured.text_slot,
+                position_slot: captured.position_slot,
+            });
             if let Some(wake) = &learning.wake {
                 wake.signal();
             }
@@ -762,6 +781,7 @@ fn layout(
     thread: CtxId,
     watch: &Watched,
     read: ReadObservation,
+    extent: [u32; 2],
 ) -> Option<(LayoutCapture, Option<u32>)> {
     let regs = [Reg::Eax, Reg::Ecx, Reg::Edx, Reg::Ebx, Reg::Esi, Reg::Edi].map(|reg| cpu.reg(reg));
     let (codes, source) = match &watch.source {
@@ -799,16 +819,20 @@ fn layout(
         {
             continue;
         }
-        for (arg, &ptr) in words[slot + 1..len].iter().take(8).enumerate() {
+        let arguments = &words[slot + 1..len.min(slot + 9)];
+        for (arg, &ptr) in arguments.iter().enumerate() {
             if let Some(text) = text_at(cpu, ptr, |offset, unit| {
                 codes.contains(&Some(u32::from(unit))) && regs.contains(&ptr.wrapping_add(offset))
             }) {
+                let position = position(cpu, arguments, &regs, ptr, extent);
                 let captured = LayoutCapture {
                     sequence: 0,
                     thread,
                     caller,
                     entry,
                     text_slot: (arg as u32 + 1) * 4,
+                    position: position.map(|(_, rect)| rect),
+                    position_slot: position.map(|(arg, _)| (arg + 1) as u32 * 4),
                     stream_site: caller,
                     text,
                     ruby: Vec::new(),
@@ -821,6 +845,25 @@ fn layout(
         }
     }
     None
+}
+
+fn position(
+    cpu: &dyn Guest,
+    arguments: &[u32],
+    registers: &[u32; 6],
+    text: u32,
+    extent: [u32; 2],
+) -> Option<(usize, [i32; 4])> {
+    let mut candidates = arguments.iter().enumerate().filter_map(|(slot, &pointer)| {
+        if pointer == text || !registers.contains(&pointer) {
+            return None;
+        }
+        let rect = super::text_records::peek_position(pointer, |at, bytes| cpu.peek(at, bytes))?;
+        (rect[0] >= 0 && rect[1] >= 0 && rect[2] as u32 <= extent[0] && rect[3] as u32 <= extent[1])
+            .then_some((slot, rect))
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first)
 }
 
 fn stack_words(cpu: &dyn Guest, stack: u32) -> ([u32; STACK_BYTES / 4], usize) {
@@ -1042,6 +1085,8 @@ mod tests {
                 caller,
                 entry,
                 text_slot: 4,
+                position: None,
+                position_slot: None,
                 stream_site: caller,
                 text: text.into(),
                 ruby: Vec::new(),

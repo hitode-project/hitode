@@ -1640,6 +1640,7 @@ impl Session {
             &mut self.machine.ext,
             &mut self.machine.cpu,
             &self.wake,
+            [self.settings.width, self.settings.height],
             enabled,
         );
         if enabled {

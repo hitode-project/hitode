@@ -1,5 +1,6 @@
 //! Bind learned setters by image, relative address and code fingerprint.
 
+use super::super::text_hooks::Site;
 use super::probes;
 use adv_cpu::backend::{Guest, Prot};
 use adv_machine::probes::{Address, Dependency, Length, Reg, Request, Span, Timing};
@@ -12,12 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FINGERPRINT_BYTES: usize = 16;
-const MAGIC: [u8; 4] = *b"TXH1";
-const ENTRY_BYTES: usize = 17;
+const MAGIC: [u8; 4] = *b"TXH2";
+const ENTRY_BYTES: usize = 18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Recipe {
     slot: u32,
+    position_slot: Option<u32>,
     timing: Timing,
     fingerprint: u64,
 }
@@ -34,7 +36,8 @@ impl Recipe {
         bytes[..4].copy_from_slice(&MAGIC);
         bytes[4..8].copy_from_slice(&self.slot.to_le_bytes());
         bytes[8] = u8::from(self.timing == Timing::Outputs);
-        bytes[9..].copy_from_slice(&self.fingerprint.to_le_bytes());
+        bytes[9] = self.position_slot.unwrap_or(0) as u8;
+        bytes[10..].copy_from_slice(&self.fingerprint.to_le_bytes());
         bytes
     }
 
@@ -46,6 +49,10 @@ impl Recipe {
         if slot >= 256 || !slot.is_multiple_of(4) {
             return None;
         }
+        let position_slot = u32::from(bytes[9]);
+        if !position_slot.is_multiple_of(4) {
+            return None;
+        }
         let timing = if bytes[8] == 0 {
             Timing::Inputs
         } else {
@@ -53,8 +60,9 @@ impl Recipe {
         };
         Some(Self {
             slot,
+            position_slot: (position_slot != 0).then_some(position_slot),
             timing,
-            fingerprint: u64::from_le_bytes(bytes[9..].try_into().ok()?),
+            fingerprint: u64::from_le_bytes(bytes[10..].try_into().ok()?),
         })
     }
 
@@ -79,6 +87,22 @@ impl Recipe {
         if instruction.is_invalid() {
             return None;
         }
+        let span = |slot| Span {
+            address: Address {
+                base: Some(Reg {
+                    index: 4,
+                    shift: 0,
+                    width: 4,
+                }),
+                index: None,
+                scale: 1,
+                displacement: slot,
+                word: false,
+                fs: false,
+            },
+            operand: false,
+            length: Length::Bytes(4),
+        };
         Some(Request {
             id,
             image: Some(image),
@@ -89,25 +113,7 @@ impl Recipe {
                 bytes: code.as_slice().into(),
             }),
             timing: self.timing,
-            spans: [
-                Some(Span {
-                    address: Address {
-                        base: Some(Reg {
-                            index: 4,
-                            shift: 0,
-                            width: 4,
-                        }),
-                        index: None,
-                        scale: 1,
-                        displacement: self.slot,
-                        word: false,
-                        fs: false,
-                    },
-                    operand: false,
-                    length: Length::Bytes(4),
-                }),
-                None,
-            ],
+            spans: [Some(span(self.slot)), self.position_slot.map(span)],
         })
     }
 }
@@ -150,8 +156,13 @@ impl Recipes {
             .is_some()
     }
 
-    fn remember(&mut self, cpu: &dyn Guest, images: &Images, sites: Vec<(u32, u32)>) {
-        for (pc, slot) in sites {
+    fn remember(&mut self, cpu: &dyn Guest, images: &Images, sites: Vec<Site>) {
+        for Site {
+            pc,
+            text_slot,
+            position_slot,
+        } in sites
+        {
             let Some(module) = images.containing(pc) else {
                 continue;
             };
@@ -160,7 +171,8 @@ impl Recipes {
             };
             let (image, rva) = (module.candidate_key(), pc - module.base);
             let recipe = Recipe {
-                slot,
+                slot: text_slot,
+                position_slot,
                 timing: Timing::Inputs,
                 fingerprint: fnv1a64(&code),
             };
@@ -319,7 +331,15 @@ mod tests {
         let prefix = std::env::temp_dir().join(format!("hitode-text-hooks-{}", std::process::id()));
         let (first, setter, _) = image(&prefix, false);
         let mut saved = Recipes::new(&prefix);
-        saved.remember(&first.cpu, first.ext.get::<Images>(), vec![(setter, 4)]);
+        saved.remember(
+            &first.cpu,
+            first.ext.get::<Images>(),
+            vec![Site {
+                pc: setter,
+                text_slot: 4,
+                position_slot: None,
+            }],
+        );
         assert_eq!(saved.saved.len(), 1);
         drop(first);
 

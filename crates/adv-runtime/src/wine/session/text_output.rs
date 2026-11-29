@@ -332,7 +332,8 @@ impl Output {
             let rect = placed
                 .values()
                 .find(|p| p.text == capture.text)
-                .map(|p| p.rect);
+                .map(|p| p.rect)
+                .or_else(|| capture.position.map(|rect| rect.map(i64::from)));
             self.deliver(Entry {
                 stream: key(images, capture.stream_site, TextSource::Guest),
                 source: TextSource::Guest,
@@ -354,7 +355,11 @@ impl Output {
             if let TextRecord::Probe(hit) = record
                 && let Some(text) = hit.text
             {
-                let rect = placed.values().find(|p| p.text == text).map(|p| p.rect);
+                let rect = placed
+                    .values()
+                    .find(|p| p.text == text)
+                    .map(|p| p.rect)
+                    .or_else(|| hit.position.map(|rect| rect.map(i64::from)));
                 self.deliver(Entry {
                     stream: key(
                         images,

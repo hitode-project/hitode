@@ -23,12 +23,14 @@ __asm__(".text\n"
         "  ret\n"
         ".globl _layout_lookup\n"
         "_layout_lookup:\n"
+        "  pushl %edi\n"
         "  pushl %ebx\n"
         "  pushl %esi\n"
-        "  movl 12(%esp), %esi\n"
-        "  movl 20(%esp), %ebx\n"
+        "  movl 16(%esp), %esi\n"
+        "  movl 24(%esp), %ebx\n"
+        "  movl 28(%esp), %edi\n"
         "  movzwl (%esi), %eax\n"
-        "  movl 16(%esp), %edx\n"
+        "  movl 20(%esp), %edx\n"
         "  movzwl (%edx), %ecx\n"
         "  rorw $8, %cx\n"
         "  cmpw %ax, %cx\n"
@@ -36,18 +38,20 @@ __asm__(".text\n"
         "  movzbl %al, %eax\n"
         "  popl %esi\n"
         "  popl %ebx\n"
+        "  popl %edi\n"
         "  ret\n"
         ".globl _set_line\n"
         "_set_line:\n"
         "  movl 4(%esp), %eax\n"
         "  movl 8(%esp), %edx\n"
+        "  movl 12(%esp), %ecx\n"
         "  movl %eax, (%edx)\n"
         "  ret\n");
 int show(const char *text);
 int show_name(const char *text);
 void present(void);
-int layout_lookup(const WCHAR *text, const BYTE *end_code, const WCHAR **object);
-void set_line(const WCHAR *text, const WCHAR **object);
+int layout_lookup(const WCHAR *text, const BYTE *end_code, const WCHAR **object, const RECT *position);
+void set_line(const WCHAR *text, const WCHAR **object, const RECT *position);
 
 static DWORD big_word(const BYTE *bytes)
 {
@@ -74,22 +78,30 @@ static int font_case(HANDLE file)
     static const WCHAR second[] = L"\x3042\x3046\x3002";
     static const WCHAR third[] = L"\x3042\x3048\x3002";
     static const WCHAR *object;
-    set_line(line, &object);
-    if (!layout_lookup(object, format4 + 16, &object)) return 4;
-    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
-                                  0, 0, 200, 120, NULL, NULL, NULL, NULL);
-    HDC dc = GetDC(window);
-    if (!window || !dc || !TextOutW(dc, 4, 4, object, 3)) return 5;
-    set_line(second, &object);
-    if (!layout_lookup(object, format4 + 16, &object) ||
-        !TextOutW(dc, 4, 24, object, 3)) return 6;
+    static const RECT positions[] = {{4, 4, 34, 20}, {4, 24, 34, 40}, {4, 44, 34, 60}};
+    set_line(line, &object, &positions[0]);
+    if (!layout_lookup(object, format4 + 16, &object, &positions[0])) return 4;
+    BOOL draw = GetFileAttributesA("text-hook-guest-only") == INVALID_FILE_ATTRIBUTES;
+    HWND window = NULL;
+    HDC dc = NULL;
+    if (draw) {
+        window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                 0, 0, 200, 120, NULL, NULL, NULL, NULL);
+        dc = GetDC(window);
+        if (!window || !dc || !TextOutW(dc, 4, 4, object, 3)) return 5;
+    }
+    set_line(second, &object, &positions[1]);
+    if (!layout_lookup(object, format4 + 16, &object, &positions[1]) ||
+        (draw && !TextOutW(dc, 4, 24, object, 3))) return 6;
     Sleep(1);
-    set_line(third, &object);
-    if (!layout_lookup(object, format4 + 16, &object) ||
-        !TextOutW(dc, 4, 44, object, 3)) return 7;
-    GdiFlush();
-    ReleaseDC(window, dc);
-    DestroyWindow(window);
+    set_line(third, &object, &positions[2]);
+    if (!layout_lookup(object, format4 + 16, &object, &positions[2]) ||
+        (draw && !TextOutW(dc, 4, 44, object, 3))) return 7;
+    if (draw) {
+        GdiFlush();
+        ReleaseDC(window, dc);
+        DestroyWindow(window);
+    }
     return 0;
 }
 
