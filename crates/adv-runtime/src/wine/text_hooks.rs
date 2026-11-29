@@ -7,6 +7,7 @@ use adv_machine::probes::{BufferObserver, ReadObserver, WriteObserver};
 use adv_machine::{CtxId, Env, Ext};
 use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 const WATCH_LIMIT: usize = 16;
 const STOP_LIMIT: u32 = 32;
@@ -32,21 +33,48 @@ pub(super) struct Learning {
     lines: BTreeMap<(u32, u32), Assembly>,
 }
 
-enum Source {
-    Cmap(Vec<u8>),
-    Glyph { code: u32, copied: bool },
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GlyphCode {
+    Unicode(u32),
+    Index { font: u32, glyph: u32 },
+    Mapped(Rc<[u32]>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl GlyphCode {
+    fn contains(&self, code: u32) -> bool {
+        match self {
+            Self::Unicode(known) => *known == code,
+            Self::Index { .. } => false,
+            Self::Mapped(known) => known.contains(&code),
+        }
+    }
+}
+
+enum Source {
+    Cmap(Vec<u8>),
+    Glyph { code: GlyphCode, copied: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum WriteTarget {
-    Field { address: u32, stream_site: u32 },
-    Queue { address: u32, len: u32, code: u32 },
-    Buffer { address: u32, len: u32 },
+    Field {
+        address: u32,
+        stream_site: u32,
+    },
+    Queue {
+        address: u32,
+        len: u32,
+        code: GlyphCode,
+    },
+    Buffer {
+        address: u32,
+        len: u32,
+    },
 }
 
 impl WriteTarget {
-    fn span(self) -> (u32, u32) {
-        match self {
+    fn span(&self) -> (u32, u32) {
+        match *self {
             Self::Field { address, .. } => (address, 4),
             Self::Queue { address, len, .. } | Self::Buffer { address, len } => (address, len),
         }
@@ -307,7 +335,7 @@ pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
     }
 }
 
-pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: u32) {
+pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: GlyphCode) {
     if let Some(learning) = env
         .ext
         .try_get_mut::<Option<Learning>>()
@@ -427,19 +455,19 @@ impl Learning {
             && let Source::Glyph {
                 code,
                 copied: false,
-            } = watch.source
+            } = &watch.source
         {
-            copied_to(cpu, watch, read).map(|(to, len)| (to, len, code))
+            copied_to(cpu, watch, read).map(|(to, len)| (to, len, code.clone()))
         } else {
             None
         };
         let queue = if captured.is_none()
-            && let Source::Glyph { code, copied: true } = watch.source
+            && let Source::Glyph { code, copied: true } = &watch.source
         {
             Some(WriteTarget::Queue {
                 address: watch.address,
                 len: watch.len,
-                code,
+                code: code.clone(),
             })
         } else {
             None
@@ -537,23 +565,23 @@ impl Learning {
                 let Some(text) = text_at(cpu, candidate, |offset, unit| {
                     pointer.is_some()
                         || (inputs.contains(&candidate.wrapping_add(offset))
-                            && codes.map_or_else(
+                            && codes.as_ref().map_or_else(
                                 || japanese(u32::from(unit)) && inputs.contains(&u32::from(unit)),
-                                |code| code == u32::from(unit),
+                                |code| code.contains(u32::from(unit)),
                             ))
                 }) else {
                     continue;
                 };
-                if source == LayoutSource::Buffer {
-                    if let Some(field) = object_field(cpu, candidate, inputs[4], &live) {
-                        self.watch_write(
-                            cpu,
-                            WriteTarget::Field {
-                                address: field,
-                                stream_site,
-                            },
-                        );
-                    }
+                if source == LayoutSource::Buffer
+                    && let Some(field) = object_field(cpu, candidate, inputs[4], &live)
+                {
+                    self.watch_write(
+                        cpu,
+                        WriteTarget::Field {
+                            address: field,
+                            stream_site,
+                        },
+                    );
                 }
                 if source == LayoutSource::TextChange {
                     self.setter_streams.insert(write.writer, stream_site);
@@ -615,6 +643,33 @@ fn copied_to(cpu: &dyn Guest, watch: &Watched, read: ReadObservation) -> Option<
 }
 
 fn observe(cpu: &mut dyn Guest, ext: &mut Ext, thread: CtxId, read: ReadObservation) {
+    let index = ext
+        .try_get::<Option<Learning>>()
+        .and_then(Option::as_ref)
+        .and_then(|learning| {
+            let at = learning.watched.iter().position(|w| w.id == read.watch)?;
+            let Source::Glyph {
+                code: GlyphCode::Index { font, glyph },
+                copied,
+            } = learning.watched[at].source
+            else {
+                return None;
+            };
+            Some((at, font, glyph, copied))
+        });
+    if let Some((at, font, glyph, copied)) = index {
+        let codes = super::fonts::glyph_characters(ext, font, glyph);
+        let learning = ext.get_mut::<Option<Learning>>().as_mut().unwrap();
+        if codes.is_empty() {
+            cpu.unwatch_reads(read.watch);
+            learning.watched.swap_remove(at);
+            return;
+        }
+        learning.watched[at].source = Source::Glyph {
+            code: GlyphCode::Mapped(codes.into()),
+            copied,
+        };
+    }
     let captured = ext
         .try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
@@ -787,15 +842,16 @@ fn layout(
     let (codes, source) = match &watch.source {
         Source::Cmap(bytes) => {
             let offset = read.address.checked_sub(watch.address)? as usize;
-            (
-                regs.map(|code| {
-                    (japanese(code) && coordinates(bytes, offset, code).is_some()).then_some(code)
-                }),
-                LayoutSource::Cmap,
-            )
+            let codes = regs.map(|code| {
+                (japanese(code) && coordinates(bytes, offset, code).is_some()).then_some(code)
+            });
+            if codes.iter().all(Option::is_none) {
+                return None;
+            }
+            (codes, LayoutSource::Cmap)
         }
-        Source::Glyph { code, copied } => (
-            [Some(*code), None, None, None, None, None],
+        Source::Glyph { copied, .. } => (
+            [None; 6],
             if *copied {
                 LayoutSource::GlyphCopy
             } else {
@@ -803,9 +859,10 @@ fn layout(
             },
         ),
     };
-    if codes.iter().all(Option::is_none) {
-        return None;
-    }
+    let matches = |unit| match &watch.source {
+        Source::Glyph { code, .. } => code.contains(unit),
+        Source::Cmap(_) => codes.contains(&Some(unit)),
+    };
     let stack = cpu.reg(Reg::Esp);
     let (words, len) = stack_words(cpu, stack);
     let pc = cpu.reg(Reg::Eip);
@@ -822,7 +879,7 @@ fn layout(
         let arguments = &words[slot + 1..len.min(slot + 9)];
         for (arg, &ptr) in arguments.iter().enumerate() {
             if let Some(text) = text_at(cpu, ptr, |offset, unit| {
-                codes.contains(&Some(u32::from(unit))) && regs.contains(&ptr.wrapping_add(offset))
+                matches(u32::from(unit)) && regs.contains(&ptr.wrapping_add(offset))
             }) {
                 let position = position(cpu, arguments, &regs, ptr, extent);
                 let captured = LayoutCapture {
@@ -1125,7 +1182,7 @@ mod tests {
             data,
             16,
             Source::Glyph {
-                code: 0x3042,
+                code: GlyphCode::Mapped(Rc::from([0x3043, 0x3042])),
                 copied: false,
             },
         );
@@ -1257,7 +1314,7 @@ mod tests {
             data,
             16,
             Source::Glyph {
-                code: 0x3042,
+                code: GlyphCode::Unicode(0x3042),
                 copied: false,
             },
         );
@@ -1270,7 +1327,7 @@ mod tests {
         let first = learning.read(cpu, 7, read).unwrap();
         assert_eq!(first.text, "あい。");
         assert_eq!(
-            learning.writes.values().copied().collect::<Vec<_>>(),
+            learning.writes.values().cloned().collect::<Vec<_>>(),
             [WriteTarget::Field {
                 address: object + 4,
                 stream_site: first.stream_site,
@@ -1335,7 +1392,7 @@ mod tests {
             queue,
             32,
             Source::Glyph {
-                code: 0x3042,
+                code: GlyphCode::Unicode(0x3042),
                 copied: true,
             },
         );
