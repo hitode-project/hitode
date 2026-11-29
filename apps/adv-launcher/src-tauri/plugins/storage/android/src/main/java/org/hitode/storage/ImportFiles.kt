@@ -52,11 +52,12 @@ internal fun readableFilePath(
 
 /** Resolves a readable file inside Hitode's own DriveProvider roots (`C:` or `Games:`). */
 internal fun driveFilePath(documentId: String, dataDir: File): String? {
-    val (root, relative) = when {
-        documentId.startsWith("C:/") -> File(dataDir, "wine/drive_c") to documentId.removePrefix("C:/")
-        documentId.startsWith("Games:/") -> File(dataDir, "imports") to documentId.removePrefix("Games:/")
+    val (root, tail) = when {
+        documentId.startsWith("C:") -> File(dataDir, "wine/drive_c") to documentId.removePrefix("C:")
+        documentId.startsWith("Games:") -> File(dataDir, "imports") to documentId.removePrefix("Games:")
         else -> return null
     }
+    val relative = tail.removePrefix("/")
     if (relative.isEmpty() || relative.contains('\u0000')) return null
     val parts = relative.split('/')
     if (parts.any { it.isEmpty() || it == "." || it == ".." }) return null

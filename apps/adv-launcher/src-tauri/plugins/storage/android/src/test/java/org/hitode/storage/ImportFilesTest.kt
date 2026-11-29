@@ -232,10 +232,20 @@ class ImportFilesTest {
             File(dataDir, "outside.mdf").writeText("outside")
 
             assertEquals(disc.canonicalPath, driveFilePath("Games:/abc123/disc.mdf", dataDir))
+            assertEquals(disc.canonicalPath, driveFilePath("Games:abc123/disc.mdf", dataDir))
             assertEquals(driveFile.canonicalPath, driveFilePath("C:/game/disc.mds", dataDir))
+            assertEquals(driveFile.canonicalPath, driveFilePath("C:game/disc.mds", dataDir))
+            assertNull(driveFilePath("C:", dataDir))
+            assertNull(driveFilePath("C:/", dataDir))
+            assertNull(driveFilePath("C://game/disc.mds", dataDir))
+            assertNull(driveFilePath("C:./game/disc.mds", dataDir))
+            assertNull(driveFilePath("C:../outside.mdf", dataDir))
             assertNull(driveFilePath("Games:/abc123", dataDir))
+            assertNull(driveFilePath("Games:abc123", dataDir))
             assertNull(driveFilePath("Games:/../outside.mdf", dataDir))
+            assertNull(driveFilePath("Games:../outside.mdf", dataDir))
             assertNull(driveFilePath("Other:/disc.mdf", dataDir))
+            assertNull(driveFilePath("Other:disc.mdf", dataDir))
 
             assertEquals(
                 1000012345L,
