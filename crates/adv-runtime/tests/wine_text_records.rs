@@ -569,6 +569,13 @@ fn learned_guest_sentences_reach_the_local_stream_in_order_child() {
         assert!(session.text_streams().iter().any(|stream| {
             (stream.id, stream.source, stream.exporting) == (first.stream, TextSource::Guest, true)
         }));
+
+        session.set_text_capture(false);
+        let memory = session.machine.cpu.executor().memory();
+        assert!(!memory.has_read_watches());
+        assert!(!memory.has_write_context());
+        assert!(session.text_streams().is_empty());
+        assert!(session.text_history(first.stream).is_empty());
     });
 }
 
