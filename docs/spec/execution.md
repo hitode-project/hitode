@@ -138,7 +138,7 @@ A requested write stop reports the committed store and its input registers befor
 **Rule**: A read watch MUST notify the owner before a guest instruction reads an intersecting operand. Observation MUST leave the underlying read and its architectural effects intact.
 **Verification**: Test
 
-The owner can remove a watch while handling the observation. Unmapping removes intersecting watches. Host reads through the private alias do not notify the owner.
+The owner can remove a watch while handling the observation. Unmapping removes intersecting watches. Host reads through the private alias do not notify the owner. Shared-page faults are reported separately to bound observation costs.
 
 ## Native computation admission
 

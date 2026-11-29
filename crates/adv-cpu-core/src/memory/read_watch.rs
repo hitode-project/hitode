@@ -27,6 +27,8 @@ pub struct ReadObservation {
     pub address: u32,
     pub len: u32,
     pub fault: bool,
+    /// Whether the instruction reads the watched bytes. Other reports count page faults.
+    pub matched: bool,
 }
 
 impl Memory {
@@ -85,7 +87,7 @@ impl Memory {
                 .is_ok_and(|range| self.read_watches.iter().any(|watch| watch.meets(&range)))
     }
 
-    pub fn read_observations(&self, state: &CpuState) -> Vec<ReadObservation> {
+    pub fn read_observations(&self, state: &CpuState, fault: bool) -> Vec<ReadObservation> {
         if !self.has_read_watches() || !self.executable(state.eip, 1) {
             return Vec::new();
         }
@@ -94,12 +96,14 @@ impl Memory {
         let instruction =
             Decoder::with_ip(32, &code[..len], u64::from(state.eip), DecoderOptions::NONE).decode();
         let mut info = InstructionInfoFactory::new();
-        let mut hits = Vec::new();
+        let mut hits: Vec<ReadObservation> = Vec::new();
         for access in info.info(&instruction).used_memory() {
-            if !matches!(
+            let reads = matches!(
                 access.access(),
                 OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-            ) {
+            );
+            let writes = matches!(access.access(), OpAccess::Write | OpAccess::CondWrite);
+            if !(reads || fault && writes) {
                 continue;
             }
             if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
@@ -133,17 +137,28 @@ impl Memory {
                 continue;
             }
             let range = self.range(address, len).expect("readable operand");
-            hits.extend(
-                self.read_watches
-                    .iter()
-                    .filter(|watch| watch.meets(&range))
-                    .map(|watch| ReadObservation {
-                        watch: watch.id,
-                        address,
-                        len: len as u32,
-                        fault: false,
-                    }),
-            );
+            let pages = range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE);
+            for watch in &self.read_watches {
+                let matched = reads && watch.meets(&range);
+                if !matched {
+                    let watched = watch.pages();
+                    if !fault || watched.start >= pages.end || pages.start >= watched.end {
+                        continue;
+                    }
+                }
+                let hit = ReadObservation {
+                    watch: watch.id,
+                    address,
+                    len: len as u32,
+                    fault,
+                    matched,
+                };
+                match hits.iter_mut().find(|old| old.watch == watch.id) {
+                    Some(old) if !old.matched && matched => *old = hit,
+                    Some(_) => {}
+                    None => hits.push(hit),
+                }
+            }
         }
         hits
     }

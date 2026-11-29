@@ -167,6 +167,7 @@ fn a_read_watch_observes_input_before_replay_and_releases_the_native_read() {
                 address: DATA,
                 len: 4,
                 fault: true,
+                matched: true,
             }]
         );
         assert_eq!(cpu.stats.native_code_bytes, code_bytes);
@@ -174,6 +175,50 @@ fn a_read_watch_observes_input_before_replay_and_releases_the_native_read() {
         assert_eq!(cpu.stats.interpreter_instructions - interpreted, 1);
         assert_eq!(cpu.faults.values().sum::<u64>() - reads, 1);
     }
+}
+
+// spec: EXEC-WATCH-3
+#[cfg(native)]
+#[test]
+fn a_watch_reports_faults_from_other_bytes_on_its_page() {
+    use adv_cpu_core::memory::ReadObservation;
+
+    #[derive(Default)]
+    struct Observer(Option<ReadObservation>);
+
+    impl ExecutionTrap for Observer {
+        fn read_watch(&mut self, state: &mut CpuState, memory: &mut Memory, read: ReadObservation) {
+            assert_eq!(state.regs[0], 0);
+            memory.unwatch_reads(read.watch);
+            assert!(self.0.replace(read).is_none());
+        }
+
+        fn call(&mut self, _: &mut CpuState, _: &mut Memory, vector: u32) -> Result<bool, String> {
+            panic!("unexpected trap {vector}");
+        }
+    }
+
+    // mov eax, [esi]
+    let mut cpu = translating(&[0x8b, 0x06]);
+    cpu.state.regs[6] = DATA;
+    let mut observer = Observer::default();
+    run_to(&mut cpu, &mut observer, CODE + 2);
+    let result = cpu.state.regs[0];
+    assert!(cpu.memory.watch_reads(7, DATA + 128, 1));
+    cpu.state.eip = CODE;
+    cpu.state.regs[0] = 0;
+    run_to(&mut cpu, &mut observer, CODE + 2);
+    assert_eq!(cpu.state.regs[0], result);
+    assert_eq!(
+        observer.0,
+        Some(ReadObservation {
+            watch: 7,
+            address: DATA,
+            len: 4,
+            fault: true,
+            matched: false,
+        })
+    );
 }
 
 // spec: EXEC-PROBE-1

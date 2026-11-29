@@ -450,8 +450,12 @@ impl Learning {
         let watch = &mut self.watched[index];
         watch.stops += 1;
         watch.faults += u32::from(read.fault);
-        let captured = layout(cpu, thread, watch, read, self.extent);
-        let copy = if captured.is_none()
+        let captured = read
+            .matched
+            .then(|| layout(cpu, thread, watch, read, self.extent))
+            .flatten();
+        let copy = if read.matched
+            && captured.is_none()
             && let Source::Glyph {
                 code,
                 copied: false,
@@ -461,7 +465,8 @@ impl Learning {
         } else {
             None
         };
-        let queue = if captured.is_none()
+        let queue = if read.matched
+            && captured.is_none()
             && let Source::Glyph { code, copied: true } = &watch.source
         {
             Some(WriteTarget::Queue {
@@ -646,6 +651,7 @@ fn observe(cpu: &mut dyn Guest, ext: &mut Ext, thread: CtxId, read: ReadObservat
     let index = ext
         .try_get::<Option<Learning>>()
         .and_then(Option::as_ref)
+        .filter(|_| read.matched)
         .and_then(|learning| {
             let at = learning.watched.iter().position(|w| w.id == read.watch)?;
             let Source::Glyph {
@@ -1118,6 +1124,7 @@ mod tests {
             address,
             len: 2,
             fault: false,
+            matched: true,
         };
         assert!(
             learning
@@ -1191,6 +1198,7 @@ mod tests {
             address: data,
             len: 4,
             fault: false,
+            matched: true,
         };
         assert!(learning.read(cpu, 7, read).is_none());
         assert_eq!(learning.watched.len(), 1);
@@ -1226,6 +1234,7 @@ mod tests {
             address: destination,
             len: 4,
             fault: false,
+            matched: true,
         };
         let capture = learning.read(cpu, 7, read).unwrap();
         assert_eq!(
@@ -1323,6 +1332,7 @@ mod tests {
             address: data,
             len: 4,
             fault: false,
+            matched: true,
         };
         let first = learning.read(cpu, 7, read).unwrap();
         assert_eq!(first.text, "あい。");
@@ -1401,6 +1411,7 @@ mod tests {
             address: queue,
             len: 4,
             fault: false,
+            matched: true,
         };
         assert!(learning.read(cpu, 3, read).is_none());
         assert!(learning.watched.is_empty());

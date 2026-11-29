@@ -730,8 +730,7 @@ impl Executor {
         fault: bool,
     ) -> Execution {
         if let Some(handler) = bridge.handler.as_mut() {
-            for mut read in self.memory.read_observations(&self.state) {
-                read.fault = fault;
+            for read in self.memory.read_observations(&self.state, fault) {
                 self.state.commit_mmx();
                 handler.read_watch(&mut self.state, &mut self.memory, read);
             }
