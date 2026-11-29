@@ -241,16 +241,25 @@ fn update_surface(
         {
             return Err(INVALID);
         }
+        let rectangle = Rect {
+            x: point.x as u32,
+            y: point.y as u32,
+            w: from.w,
+            h: from.h,
+        };
+        if !format::valid_rect(src.desc.Format, src.desc.Width, src.desc.Height, from)
+            || !format::valid_rect(dst.desc.Format, dst.desc.Width, dst.desc.Height, rectangle)
+        {
+            return Err(INVALID);
+        }
         let pitch = format::pitch(src.desc.Format, src.desc.Width).ok_or(UNAVAILABLE)?;
         let row = format::pitch(src.desc.Format, from.w).ok_or(UNAVAILABLE)?;
+        let span = format::span(src.desc.Format, pitch, from.w, from.h).ok_or(INVALID)?;
         let address = resources::storage(env, src)
             .ok_or(INVALID)?
-            .checked_add(
-                from.y * pitch + from.x * format::bytes(src.desc.Format).ok_or(UNAVAILABLE)?,
-            )
+            .checked_add(format::offset(src.desc.Format, pitch, from.x, from.y).ok_or(UNAVAILABLE)?)
             .ok_or(INVALID)?;
-        adv_abi::guest::check_range(env.cpu, address, (from.h - 1) * pitch + row, Prot::READ)
-            .map_err(|_| INVALID)?;
+        adv_abi::guest::check_range(env.cpu, address, span, Prot::READ).map_err(|_| INVALID)?;
         let provider = env.ext.get::<State>().provider;
         let target = dst
             .surface
@@ -267,32 +276,27 @@ fn update_surface(
         };
         let source_pitch = pitch;
         let source_format = src.desc.Format;
-        let shadow = resources::storage(env, dst).map(|address| {
-            let pitch = format::pitch(dst.desc.Format, dst.desc.Width).unwrap();
-            (
-                address
-                    + point.y as u32 * pitch
-                    + point.x as u32 * format::bytes(dst.desc.Format).unwrap(),
-                pitch,
-            )
-        });
-        if let Some((address, pitch)) = shadow {
-            adv_abi::guest::check_range(env.cpu, address, (from.h - 1) * pitch + row, Prot::WRITE)
+        let shadow = resources::storage(env, dst)
+            .map(|address| {
+                let pitch = format::pitch(dst.desc.Format, dst.desc.Width).ok_or(INVALID)?;
+                let offset = format::offset(dst.desc.Format, pitch, rectangle.x, rectangle.y)
+                    .ok_or(INVALID)?;
+                Ok::<_, u32>((address.checked_add(offset).ok_or(INVALID)?, pitch))
+            })
+            .transpose()?;
+        if let Some((address, dst_pitch)) = shadow {
+            let dst_span =
+                format::span(dst.desc.Format, dst_pitch, from.w, from.h).ok_or(INVALID)?;
+            adv_abi::guest::check_range(env.cpu, address, dst_span, Prot::WRITE)
                 .map_err(|_| INVALID)?;
         }
         let mut raw = Vec::new();
         if shadow.is_some() {
-            raw.resize(((from.h - 1) * pitch + row) as usize, 0);
+            raw.resize(span as usize, 0);
             env.cpu.read(address, &mut raw).map_err(|_| INVALID)?;
         }
         let state = env.ext.get_mut::<State>();
         let gpu = state.gpu.as_mut().ok_or(UNAVAILABLE)?;
-        let rectangle = Rect {
-            x: point.x as u32,
-            y: point.y as u32,
-            w: from.w,
-            h: from.h,
-        };
         let guest = format::plane(source_format, address, pitch, (from.w, from.h));
         let (pixels, pitch) = format::snapshot(
             env.cpu,
@@ -308,7 +312,13 @@ fn update_surface(
             owner,
             resource,
             level,
-            (source_pitch, row, from.h, shadow, raw),
+            (
+                source_pitch,
+                row,
+                format::row_count(source_format, from.h),
+                shadow,
+                raw,
+            ),
             Operation::Upload {
                 resource,
                 level,
