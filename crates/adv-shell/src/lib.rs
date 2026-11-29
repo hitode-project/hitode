@@ -50,6 +50,7 @@ mod record;
 mod session;
 #[cfg(host_view)]
 mod text_log;
+mod text_probes;
 
 pub mod window;
 #[cfg(host_view)]
@@ -272,6 +273,7 @@ pub struct Options {
     record_input: Option<PathBuf>,
     /// Write the session's text records as JSON lines.
     text_log: Option<PathBuf>,
+    text_probes: Option<PathBuf>,
     /// Serve `tools/debug/hitode_debug.py`; also `ADV_DEBUG=1`.
     pub debug: bool,
     frame_budget: bool,
@@ -479,6 +481,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --control-stdin         explicitly enable line-based diagnostic commands\n\
   --record-input PATH     record the player's input as a play_session.py schedule\n\
   --text-log PATH         write drawn text and produced glyphs as JSON lines\n\
+  --text-probes PATH      add hits of the probes listed in PATH to --text-log\n\
   --debug                 serve the interactive debugger (tools/debug/hitode_debug.py)\n\
   --help                  show this help\n\
 All guest code, including DLLs and callbacks, executes inside the guest CPU.";
@@ -547,6 +550,7 @@ impl Options {
             control_stdin: false,
             record_input: None,
             text_log: None,
+            text_probes: None,
             debug: false,
             frame_budget: false,
             audio: false,
@@ -680,6 +684,7 @@ impl Options {
                 "--control-stdin" => options.control_stdin = true,
                 "--record-input" => options.record_input = Some(value()?.into()),
                 "--text-log" => options.text_log = Some(value()?.into()),
+                "--text-probes" => options.text_probes = Some(value()?.into()),
                 "--debug" => options.debug = true,
                 "--frame-budget" => options.frame_budget = true,
                 "--audio" => options.audio = true,
@@ -730,6 +735,9 @@ impl Options {
         }
         if options.headless_gpu && !options.headless {
             return Err("--headless-gpu requires --headless".into());
+        }
+        if options.text_probes.is_some() && options.text_log.is_none() {
+            return Err("--text-probes requires --text-log".into());
         }
         options.data_dir = data_dir.unwrap_or_else(|| {
             let stem = match (&options.exe, &options.program) {

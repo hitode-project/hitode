@@ -12,10 +12,16 @@
 //! destination as holding text, so records follow drawn text from store to
 //! store and ignore unrelated pixels.
 //!
+//! Probes (EXEC-PROBE-1) add records of guest state at known instructions:
+//! each installation with its bindings, each committed execution of a probed
+//! instruction, and each probe that went stale. They share the sequence and
+//! the queue, so a consumer sees host records and hits in the order they
+//! happened on each thread.
+//!
 //! The records are shared with the DIB bodies through `Services::text_state`,
 //! which is null while records are off.
 use crate::{Env, Ext, Sys};
-use adv_cpu::backend::GuestExt;
+use adv_cpu::{backend::GuestExt, probe};
 use std::{
     cell::RefCell,
     collections::{HashSet, VecDeque},
@@ -173,11 +179,54 @@ pub struct MovedPixels {
     pub map: Option<Map>,
 }
 
+/// Probes installed in place of every earlier installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbesInstalled {
+    pub sequence: u64,
+    /// Named by its hits; each installation has a new one.
+    pub generation: u32,
+    pub bindings: Vec<crate::probes::Binding>,
+}
+
+/// One committed execution of a probed instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeHit {
+    pub sequence: u64,
+    pub thread: u32,
+    /// The installer's name for the probe.
+    pub probe: u32,
+    pub generation: u32,
+    pub pc: u32,
+    /// EAX, ECX, EDX, EBX, ESP, EBP, ESI and EDI at the probe's timing.
+    pub regs: [u32; 8],
+    pub spans: [Option<ProbeSpan>; probe::SPANS],
+}
+
+/// Guest bytes a hit copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeSpan {
+    pub address: u32,
+    pub bytes: Vec<u8>,
+    pub end: probe::End,
+}
+
+/// A probe whose instruction bytes changed; it records nothing more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleProbe {
+    pub sequence: u64,
+    pub thread: u32,
+    pub probe: u32,
+    pub generation: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextRecord {
     Line(DrawnLine),
     Glyph(ProducedGlyph),
     Move(MovedPixels),
+    Probes(ProbesInstalled),
+    Probe(ProbeHit),
+    Stale(StaleProbe),
 }
 
 impl TextRecord {
@@ -186,6 +235,9 @@ impl TextRecord {
             TextRecord::Line(line) => line.sequence,
             TextRecord::Glyph(glyph) => glyph.sequence,
             TextRecord::Move(moved) => moved.sequence,
+            TextRecord::Probes(installed) => installed.sequence,
+            TextRecord::Probe(hit) => hit.sequence,
+            TextRecord::Stale(stale) => stale.sequence,
         }
     }
 }
@@ -206,6 +258,8 @@ pub struct TextRecords {
     next: u64,
     dropped: u64,
     holdings: Holdings,
+    /// The installed probes' generation; zero before the first.
+    generation: u32,
 }
 
 /// The stores that have held text since records went on.
@@ -298,6 +352,45 @@ impl TextRecords {
         self.holdings.mark(destination);
     }
 
+    /// Record probes installed in place of the earlier ones.
+    pub(crate) fn installed(&mut self, bindings: Vec<crate::probes::Binding>) {
+        self.generation += 1;
+        let sequence = self.sequence();
+        self.push(TextRecord::Probes(ProbesInstalled {
+            sequence,
+            generation: self.generation,
+            bindings,
+        }));
+    }
+
+    /// Record what an installed probe reports on `thread`.
+    fn probed(&mut self, thread: u32, report: probe::Report<'_>) {
+        let (sequence, generation) = (self.sequence(), self.generation);
+        self.push(match report {
+            probe::Report::Hit(hit) => TextRecord::Probe(ProbeHit {
+                sequence,
+                thread,
+                probe: hit.probe,
+                generation,
+                pc: hit.pc,
+                regs: hit.regs,
+                spans: std::array::from_fn(|span| {
+                    hit.spans[span].map(|captured| ProbeSpan {
+                        address: captured.address,
+                        bytes: hit.bytes(span).to_vec(),
+                        end: captured.end,
+                    })
+                }),
+            }),
+            probe::Report::Stale(probe) => TextRecord::Stale(StaleProbe {
+                sequence,
+                thread,
+                probe,
+                generation,
+            }),
+        });
+    }
+
     pub fn take(&mut self) -> TextBatch {
         TextBatch {
             records: self.records.drain(..).collect(),
@@ -343,6 +436,32 @@ pub fn records(ext: &Ext) -> Option<std::cell::RefMut<'_, TextRecords>> {
         .0
         .as_ref()
         .map(|store| store.borrow_mut())
+}
+
+/// Where a run on the current context publishes probe hits: these records,
+/// while they are on and probes are installed.
+pub(crate) fn probe_sink(sys: &Sys, ext: &Ext) -> Option<probe::Sink> {
+    if !crate::probes::installed(ext) {
+        return None;
+    }
+    let store = ext.try_get::<TextServices>()?.0.as_ref()?;
+    Some(probe::Sink {
+        state: Rc::as_ptr(store).cast(),
+        thread: sys.contexts.get(sys.current as usize).map_or(0, |c| c.tid),
+        publish,
+    })
+}
+
+/// A probe sink's publish: `state` is the store `probe_sink` named.
+unsafe fn publish(state: *const std::ffi::c_void, thread: u32, report: probe::Report<'_>) -> bool {
+    // SAFETY: the store stays in the extension for the run the sink was
+    // made for: records turn on and off only between runs.
+    let store = unsafe { &*state.cast::<RefCell<TextRecords>>() };
+    let Ok(mut records) = store.try_borrow_mut() else {
+        return false;
+    };
+    records.probed(thread, report);
+    true
 }
 
 /// The calling guest thread's ID, from its TEB client ID.
