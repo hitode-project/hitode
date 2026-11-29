@@ -18,7 +18,7 @@ mod text_assembly;
 mod text_candidates;
 mod text_early;
 mod text_learning;
-pub use super::text_hooks::LayoutCapture;
+pub use super::text_hooks::{LayoutCapture, LayoutSource};
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;

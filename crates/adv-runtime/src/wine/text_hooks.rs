@@ -1,26 +1,40 @@
-//! Learn a layout entry from a guest lookup in a loaded font's character map.
+//! Learn layout at a character map lookup or a glyph buffer read.
 
 use adv_cpu::backend::{Guest, Prot, Reg};
 use adv_cpu::memory::ReadObservation;
 use adv_machine::{CtxId, Env, Ext, probes::ReadObserver};
+use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 
-const FONT_LIMIT: usize = 16;
+const WATCH_LIMIT: usize = 16;
 const STOP_LIMIT: u32 = 32;
 const STACK_BYTES: usize = 256;
 const TEXT_BYTES: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Learning {
-    fonts: Vec<Font>,
+    watched: Vec<Watched>,
     next_watch: u64,
     ready: Vec<LayoutCapture>,
 }
 
-struct Font {
+enum Source {
+    Cmap(Vec<u8>),
+    Glyph { code: u32, copied: bool },
+}
+
+struct Watched {
     id: u64,
-    map: u32,
-    bytes: Vec<u8>,
+    address: u32,
+    len: u32,
+    source: Source,
     stops: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutSource {
+    Cmap,
+    Glyph,
+    GlyphCopy,
 }
 
 /// Text and its call frame at the lookup that exposed the layout.
@@ -32,6 +46,7 @@ pub struct LayoutCapture {
     pub entry: u32,
     pub text_slot: u32,
     pub text: String,
+    pub source: LayoutSource,
 }
 
 pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
@@ -40,8 +55,8 @@ pub(super) fn enable(ext: &mut Ext, cpu: &mut dyn Guest, enabled: bool) {
         learning.get_or_insert_with(Learning::default);
         ext.insert(ReadObserver(observe));
     } else if let Some(learning) = learning.take() {
-        for font in learning.fonts {
-            cpu.unwatch_reads(font.id);
+        for watch in learning.watched {
+            cpu.unwatch_reads(watch.id);
         }
     }
 }
@@ -62,6 +77,24 @@ pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
     }
 }
 
+pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: u32) {
+    if let Some(learning) = env
+        .ext
+        .try_get_mut::<Option<Learning>>()
+        .and_then(Option::as_mut)
+    {
+        learning.watch(
+            env.cpu,
+            address,
+            len,
+            Source::Glyph {
+                code,
+                copied: false,
+            },
+        );
+    }
+}
+
 impl Learning {
     fn arm(&mut self, cpu: &mut dyn Guest, address: u32, bytes: &[u8]) {
         let Some((offset, bytes)) = cmap(bytes) else {
@@ -70,16 +103,29 @@ impl Learning {
         let Some(map) = address.checked_add(offset) else {
             return;
         };
-        if self.fonts.len() == FONT_LIMIT || self.fonts.iter().any(|font| font.map == map) {
+        self.watch(cpu, map, bytes.len() as u32, Source::Cmap(bytes.to_vec()));
+    }
+
+    fn watch(&mut self, cpu: &mut dyn Guest, address: u32, len: u32, source: Source) {
+        if let Some(index) = self
+            .watched
+            .iter()
+            .position(|watch| watch.address == address)
+        {
+            let old = self.watched.swap_remove(index);
+            cpu.unwatch_reads(old.id);
+        }
+        if self.watched.len() == WATCH_LIMIT {
             return;
         }
         self.next_watch += 1;
         let id = self.next_watch;
-        if cpu.watch_reads(id, map, bytes.len() as u32) {
-            self.fonts.push(Font {
+        if cpu.watch_reads(id, address, len) {
+            self.watched.push(Watched {
                 id,
-                map,
-                bytes: bytes.to_vec(),
+                address,
+                len,
+                source,
                 stops: 0,
             });
         }
@@ -91,16 +137,66 @@ impl Learning {
         thread: CtxId,
         read: ReadObservation,
     ) -> Option<LayoutCapture> {
-        let index = self.fonts.iter().position(|font| font.id == read.watch)?;
-        let font = &mut self.fonts[index];
-        font.stops += 1;
-        let captured = layout(cpu, thread, font, read);
-        if captured.is_some() || font.stops == STOP_LIMIT {
-            cpu.unwatch_reads(font.id);
-            self.fonts.swap_remove(index);
+        let index = self
+            .watched
+            .iter()
+            .position(|watch| watch.id == read.watch)?;
+        let watch = &mut self.watched[index];
+        watch.stops += 1;
+        let captured = layout(cpu, thread, watch, read);
+        let copy = if captured.is_none()
+            && let Source::Glyph {
+                code,
+                copied: false,
+            } = watch.source
+        {
+            copied_to(cpu, watch, read).map(|to| (to, watch.len, code))
+        } else {
+            None
+        };
+        if captured.is_some() || copy.is_some() || watch.stops == STOP_LIMIT {
+            cpu.unwatch_reads(watch.id);
+            self.watched.swap_remove(index);
+        }
+        if let Some((to, len, code)) = copy {
+            self.watch(cpu, to, len, Source::Glyph { code, copied: true });
         }
         captured
     }
+}
+
+fn copied_to(cpu: &dyn Guest, watch: &Watched, read: ReadObservation) -> Option<u32> {
+    if read.address != watch.address || cpu.reg(Reg::Eflags) & (1 << 10) != 0 {
+        return None;
+    }
+    let pc = cpu.reg(Reg::Eip);
+    let mut bytes = [0; 15];
+    let len = cpu.peek(pc, &mut bytes);
+    let instruction =
+        Decoder::with_ip(32, &bytes[..len], u64::from(pc), DecoderOptions::NONE).decode();
+    if !matches!(
+        instruction.code(),
+        Code::Movsb_m8_m8 | Code::Movsw_m16_m16 | Code::Movsd_m32_m32
+    ) || !matches!(instruction.segment_prefix(), Register::None | Register::DS)
+        || instruction.op0_kind() != OpKind::MemoryESEDI
+    {
+        return None;
+    }
+    let count = if instruction.has_rep_prefix() {
+        cpu.reg(Reg::Ecx)
+    } else {
+        1
+    };
+    let moved = read.len.checked_mul(count)?;
+    let to = cpu.reg(Reg::Edi);
+    if moved >= watch.len
+        && (to.checked_add(moved)? <= read.address || read.address.checked_add(moved)? <= to)
+        && cpu.accessible(to, moved, Prot::RW)
+        && cpu.accessible(read.address, moved, Prot::READ)
+    {
+        return Some(to);
+    }
+    None
 }
 
 fn observe(cpu: &mut dyn Guest, ext: &mut Ext, thread: CtxId, read: ReadObservation) {
@@ -152,30 +248,27 @@ fn cmap(font: &[u8]) -> Option<(u32, &[u8])> {
     (be16(table, 0)? == 0 && sum == actual).then_some((at, table))
 }
 
-impl Font {
-    fn coordinates(&self, address: u32, code: u32) -> Option<()> {
-        let at = address.checked_sub(self.map)? as usize;
-        let count = usize::from(be16(&self.bytes, 2)?);
-        let directory = self.bytes.get(4..4 + count * 8)?;
-        for record in directory.as_chunks::<8>().0 {
-            let start = be32(record, 4)? as usize;
-            let Some(table) = self.bytes.get(start..) else {
-                continue;
-            };
-            let Some(offset) = at.checked_sub(start) else {
-                continue;
-            };
-            let matches = match be16(table, 0) {
-                Some(4) => segment(table, offset, code).unwrap_or(false),
-                Some(12) => group(table, offset, code).unwrap_or(false),
-                _ => false,
-            };
-            if matches {
-                return Some(());
-            }
+fn coordinates(bytes: &[u8], at: usize, code: u32) -> Option<()> {
+    let count = usize::from(be16(bytes, 2)?);
+    let directory = bytes.get(4..4 + count * 8)?;
+    for record in directory.as_chunks::<8>().0 {
+        let start = be32(record, 4)? as usize;
+        let Some(table) = bytes.get(start..) else {
+            continue;
+        };
+        let Some(offset) = at.checked_sub(start) else {
+            continue;
+        };
+        let matches = match be16(table, 0) {
+            Some(4) => segment(table, offset, code).unwrap_or(false),
+            Some(12) => group(table, offset, code).unwrap_or(false),
+            _ => false,
+        };
+        if matches {
+            return Some(());
         }
-        None
     }
+    None
 }
 
 fn segment(table: &[u8], offset: usize, code: u32) -> Option<bool> {
@@ -221,13 +314,29 @@ fn group(table: &[u8], offset: usize, code: u32) -> Option<bool> {
 fn layout(
     cpu: &dyn Guest,
     thread: CtxId,
-    font: &Font,
+    watch: &Watched,
     read: ReadObservation,
 ) -> Option<LayoutCapture> {
     let regs = [Reg::Eax, Reg::Ecx, Reg::Edx, Reg::Ebx, Reg::Esi, Reg::Edi].map(|reg| cpu.reg(reg));
-    let codes = regs.map(|code| {
-        (japanese(code) && font.coordinates(read.address, code).is_some()).then_some(code)
-    });
+    let (codes, source) = match &watch.source {
+        Source::Cmap(bytes) => {
+            let offset = read.address.checked_sub(watch.address)? as usize;
+            (
+                regs.map(|code| {
+                    (japanese(code) && coordinates(bytes, offset, code).is_some()).then_some(code)
+                }),
+                LayoutSource::Cmap,
+            )
+        }
+        Source::Glyph { code, copied } => (
+            [Some(*code), None, None, None, None, None],
+            if *copied {
+                LayoutSource::GlyphCopy
+            } else {
+                LayoutSource::Glyph
+            },
+        ),
+    };
     if codes.iter().all(Option::is_none) {
         return None;
     }
@@ -257,6 +366,7 @@ fn layout(
                     entry,
                     text_slot: (arg as u32 + 1) * 4,
                     text,
+                    source,
                 });
             }
         }
@@ -330,15 +440,19 @@ mod tests {
         }
     }
 
-    // spec: WINE-UNIX-8
-    #[test]
-    fn a_cmap_stop_recovers_the_complete_line_and_its_call_slot() {
-        let mut machine = Machine::new(
+    fn machine() -> Machine<adv_cpu::Cpu> {
+        Machine::new(
             adv_cpu::Cpu::new(PARK_ADDR, false).unwrap(),
             Empty,
             Clock::virtual_time(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn a_cmap_stop_recovers_the_complete_line_and_its_call_slot() {
+        let mut machine = machine();
         let cpu = &mut machine.cpu;
         let data = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
         let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
@@ -386,7 +500,7 @@ mod tests {
 
         let mut learning = Learning::default();
         learning.arm(cpu, data, font);
-        let watch = learning.fonts[0].id;
+        let watch = learning.watched[0].id;
         let read = ReadObservation {
             watch,
             address,
@@ -404,9 +518,9 @@ mod tests {
                 )
                 .is_none()
         );
-        assert_eq!(learning.fonts[0].stops, 1);
+        assert_eq!(learning.watched[0].stops, 1);
         let captured = learning.read(cpu, 7, read);
-        assert!(learning.fonts.is_empty());
+        assert!(learning.watched.is_empty());
         assert_eq!(
             captured,
             Some(LayoutCapture {
@@ -415,8 +529,88 @@ mod tests {
                 caller,
                 entry,
                 text_slot: 4,
-                text: text.into()
+                text: text.into(),
+                source: LayoutSource::Cmap,
             })
         );
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn a_preloaded_glyph_copy_moves_the_observation_to_its_consumer() {
+        let mut machine = machine();
+        let cpu = &mut machine.cpu;
+        let data = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
+        let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
+        let destination = data + 32;
+        let ptr = data + 128;
+        let stack = data + 256;
+        let caller = code + 5;
+        let entry = code + 64;
+        let mut call = [0xe8; 5];
+        call[1..].copy_from_slice(&(entry - caller).to_le_bytes());
+        cpu.write(code, &call).unwrap();
+        cpu.write(entry, &[0xf3, 0xa5]).unwrap(); // rep movsd
+        cpu.set_reg(Reg::Eip, entry);
+        cpu.set_reg(Reg::Esp, stack);
+        cpu.set_reg(Reg::Esi, data);
+        cpu.set_reg(Reg::Edi, destination);
+        cpu.set_reg(Reg::Ecx, 4);
+
+        let mut learning = Learning::default();
+        learning.watch(
+            cpu,
+            data,
+            16,
+            Source::Glyph {
+                code: 0x3042,
+                copied: false,
+            },
+        );
+        let read = ReadObservation {
+            watch: learning.watched[0].id,
+            address: data,
+            len: 4,
+        };
+        assert!(learning.read(cpu, 7, read).is_none());
+        assert_eq!(learning.watched.len(), 1);
+        let derived = &learning.watched[0];
+        assert_eq!((derived.address, derived.len), (destination, 16));
+        assert_ne!(derived.id, read.watch);
+        assert_eq!(
+            cpu.executor_mut().run(entry + 2, 16).unwrap(),
+            adv_cpu::RunOutcome::ReachedStop
+        );
+
+        let text = "あい。";
+        cpu.write(
+            ptr,
+            &text
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        cpu.write(
+            stack,
+            &[caller, ptr]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        cpu.set_reg(Reg::Esi, ptr);
+        let read = ReadObservation {
+            watch: derived.id,
+            address: destination,
+            len: 4,
+        };
+        let capture = learning.read(cpu, 7, read).unwrap();
+        assert_eq!(
+            (capture.source, capture.text.as_str()),
+            (LayoutSource::GlyphCopy, text)
+        );
+        assert!(learning.watched.is_empty());
     }
 }

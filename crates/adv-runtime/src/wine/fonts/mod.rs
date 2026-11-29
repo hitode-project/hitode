@@ -842,6 +842,10 @@ fn record_glyph(
     if super::text_records::records(env.ext).is_none() {
         return;
     }
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    if let Character::Unicode(code) = character {
+        super::text_hooks::glyph_ready(env, buffer, len as u32, code);
+    }
     let thread = super::text_records::thread(env);
     let caller = env.caller();
     let key = recorded_font(env, font);
