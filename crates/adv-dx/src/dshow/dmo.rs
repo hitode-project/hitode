@@ -736,8 +736,12 @@ fn when_due(
     if filter_state == graph::STOPPED || !state(env).graphs.contains_key(&graph) {
         return then(env, Ready::Stopped);
     }
-    let now = env.sys.clock.now_us();
-    let position = state(env).graphs[&graph].position(now);
+    let clock = graph::clock_sample(env);
+    if let Some(g) = state(env).graphs.get_mut(&graph) {
+        g.sync_origin(clock);
+    }
+    let now = clock.guest_us;
+    let position = state(env).graphs[&graph].position(clock);
     let wait_us = if filter_state == graph::RUNNING {
         if position >= due {
             return then(env, Ready::Now);
@@ -883,7 +887,8 @@ fn push_audio(
             stream
         }
     };
-    let position = state(env).graphs[&graph].position(now);
+    let clock = graph::clock_sample(env);
+    let position = state(env).graphs[&graph].position(clock);
     let media_us = ((frame.pts_us as i64 * 10 + segment).max(0) / 10) as u64;
     let block = PcmBlock {
         stream_id: stream,

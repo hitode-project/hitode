@@ -212,3 +212,21 @@ fn asf_rewind_restarts_at_the_first_packet() {
     // frames until the next keyframe.
     assert!(pass(&mut decoder) == first);
 }
+
+#[test]
+fn movie_audio_decodes_half_second_ahead() {
+    // 1 s ASF movie with 22050 Hz mono audio: a single request at t=0 must
+    // decode ~500 ms ahead so mobile software video jitter cannot drain audio.
+    let movie = include_bytes!("fixtures/asf_movie.wmv").to_vec();
+    let mut decoder = Decoder::open_memory(movie).unwrap();
+    let first = decoder.frame_at(0).unwrap();
+    let samples: usize = first.audio.iter().map(|frame| frame.samples.len()).sum();
+    let last = first.audio.last().expect("expected decoded movie audio");
+    let end_us = last.pts_us
+        + last.samples.len() as u64 * 1_000_000
+            / (u64::from(last.sample_rate) * u64::from(last.channels));
+    assert!(
+        end_us >= 500_000 && samples >= 8_000,
+        "expected >= 500 ms audio frontier, got end_us={end_us} ({samples} samples)"
+    );
+}

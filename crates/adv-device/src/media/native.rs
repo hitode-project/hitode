@@ -261,8 +261,10 @@ pub(super) struct Native {
 }
 
 // Some ASF files interleave audio packets more than two seconds behind video packets.
-// Hold compressed video packets while reading just enough audio for the current time.
-const AUDIO_LEAD_US: u64 = 100_000;
+// Keep half a second of audio decoded ahead (half of quartz's one-second DirectSound
+// buffer) so mobile software decode and VMR9 Receive jitter do not drain audio while
+// bounded compressed video packet queues still absorb deep interleaving.
+const AUDIO_LEAD_US: u64 = 500_000;
 /// Audio-only streams have no interleaving to respect; decode about as far
 /// ahead as quartz's DirectSound renderer buffers (one second), so a busy
 /// execution thread during a load does not drain music that just started.
@@ -1042,14 +1044,15 @@ impl Native {
         })
     }
 
-    /// Work a request would otherwise do while its caller waits: decode up to
-    /// [`AHEAD`] future frames and convert the next one. Results depend only on
-    /// the requests made, never on when this runs.
-    pub fn prefetch(&mut self) {
+    /// Perform one bounded unit of background prefetch work (either decoding
+    /// one future video frame or converting the next buffered frame). Returns
+    /// `true` while further prefetch work remains so callers can check for new
+    /// requests between frames.
+    pub fn prefetch_step(&mut self) -> bool {
         if self.video.is_none() || self.seek_pending || self.deferred.is_some() {
-            return;
+            return false;
         }
-        while self.next.len() < AHEAD
+        if self.next.len() < AHEAD
             && !self.eof
             && self.audio_packets.len() < MAX_QUEUED_AUDIO_PACKETS
             && self.audio_packet_bytes < MAX_QUEUED_AUDIO_BYTES
@@ -1058,9 +1061,10 @@ impl Native {
                 Ok(next) => self.next.extend(next),
                 Err(error) => {
                     self.deferred = Some(error);
-                    break;
+                    return false;
                 }
             }
+            return true;
         }
         if !self.cpu_only
             && self.converted.is_none()
@@ -1069,6 +1073,15 @@ impl Native {
             // A failed conversion is retried, and reported, by the request.
             self.converted = convert(self.video.as_mut().unwrap(), false, *pts_us, decoded).ok();
         }
+        false
+    }
+
+    /// Work a request would otherwise do while its caller waits: decode up to
+    /// [`AHEAD`] future frames and convert the next one. Results depend only on
+    /// the requests made, never on when this runs.
+    #[cfg(test)]
+    pub fn prefetch(&mut self) {
+        while self.prefetch_step() {}
     }
 
     fn restart_at(&mut self, media_us: u64, preroll: bool) -> Result<Update, Error> {

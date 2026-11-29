@@ -480,6 +480,10 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
             return wait(env, id, Some(env.sys.clock.now_us() + POLL_US));
         }
     }
+    let clock = graph::clock_sample(env);
+    if let Some(g) = state(env).graphs.get_mut(&graph) {
+        g.sync_origin(clock);
+    }
     let s = session(env, id);
     // Without a clock, renderers take pictures as soon as they come: a
     // video-only stream decodes picture after picture instead of following time.
@@ -871,7 +875,7 @@ fn end_of_stream(env: &mut Env<'_>, id: u32) -> Outcome {
     if session(env, id).host
         && audio.is_some()
         && ((env.ext.get::<State>().graphs[&graph]
-            .position(env.sys.clock.now_us())
+            .position(graph::clock_sample(env))
             .max(0)
             / 10) as u64)
             < session(env, id).audio_end
@@ -932,10 +936,11 @@ fn follow_audio(env: &mut Env<'_>, id: u32) -> bool {
 }
 
 fn push_audio(env: &mut Env<'_>, id: u32) {
-    let now = env.sys.clock.now_us();
+    let clock = graph::clock_sample(env);
+    let now = clock.guest_us;
     let graph = session(env, id).graph;
     // Use the same instant for graph position and guest PTS, after decoding.
-    let media_us = state(env).graphs[&graph].position(now).max(0) / 10;
+    let media_us = state(env).graphs[&graph].position(clock).max(0) / 10;
     let Some(stream) = session(env, id).audio else {
         return;
     };
@@ -1282,6 +1287,10 @@ fn produce(env: &mut Env<'_>, id: u32) {
     {
         return;
     }
+    let clock = graph::clock_sample(env);
+    if let Some(g) = state(env).graphs.get_mut(&graph) {
+        g.sync_origin(clock);
+    }
     let position = graph::stream_position(env, graph).max(0) as u64 / 10;
     let preroll = paused && !session(env, id).prerolled;
     let update = state(env)
@@ -1301,16 +1310,40 @@ fn produce(env: &mut Env<'_>, id: u32) {
         Some(Err(error)) => Some(Err(error)),
     };
     if let Some(mut result) = result {
-        let s = session(env, id);
-        match &mut result {
-            Ok(update) => {
-                s.decoded_end = update.ended;
-                if s.audio.is_some() {
-                    s.pending_audio.extend(std::mem::take(&mut update.audio));
+        let mut host_audio = 0u64;
+        let mut guest_audio = Vec::new();
+        {
+            let s = session(env, id);
+            match &mut result {
+                Ok(update) => {
+                    s.decoded_end = update.ended;
+                    if s.audio.is_some() {
+                        host_audio = update.audio.len() as u64;
+                        s.pending_audio.extend(std::mem::take(&mut update.audio));
+                    } else if s.audio_feed.is_some() && !update.audio.is_empty() {
+                        // Feed the guest audio thread directly so a video
+                        // Receive cannot starve a guest audio renderer.
+                        guest_audio = std::mem::take(&mut update.audio);
+                    }
+                    if paused
+                        && !s.prerolled
+                        && s.video.is_none()
+                        && (host_audio != 0 || !guest_audio.is_empty())
+                    {
+                        s.prerolled = true;
+                    }
                 }
+                Err(_) => s.decoded_end = true,
             }
-            Err(_) => s.decoded_end = true,
         }
+        if host_audio != 0 {
+            env.ext.get_or_default::<Playback>().audio_frames += host_audio;
+        }
+        if !guest_audio.is_empty() {
+            env.ext.get_or_default::<Playback>().audio_frames += guest_audio.len() as u64;
+            feed_update(env, id, |feed| feed.queue.extend(guest_audio));
+        }
+        let s = session(env, id);
         if match &result {
             Ok(update) => {
                 update.video.is_some()
@@ -1320,9 +1353,9 @@ fn produce(env: &mut Env<'_>, id: u32) {
             Err(_) => true,
         } {
             s.updates.push_back(result);
+            let wake = s.wake;
+            env.sys.set_event(wake);
         }
-        let wake = s.wake;
-        env.sys.set_event(wake);
     }
     if !paused {
         push_audio(env, id);
@@ -1857,5 +1890,115 @@ mod tests {
         assert!(s.ended && s.pending_audio.is_empty());
         assert_eq!(audio.stream().metrics().queued_blocks, 2);
         assert_eq!(audio.stream().metrics().ends, 1);
+    }
+
+    // spec: MEDIA-STREAM-1, MEDIA-STREAM-4
+    #[test]
+    fn produce_forwards_guest_audio_directly_to_feed_without_waiting_for_video() {
+        if !adv_device::media::Decoder::available() {
+            return;
+        }
+        let movie = include_bytes!("graph/render/fixtures/guest_movie.mpg").to_vec();
+        let decoder = adv_device::media::Decoder::open_memory(movie).unwrap();
+        let (mut m, graph, _, _) = failure_session();
+        let control = query(&mut m, graph, IID_IMEDIACONTROL);
+        assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
+        // Advance past any initial video PTS so both video and audio are due together.
+        m.sys.clock.advance_to(m.sys.clock.now_us() + 200_000);
+        let splitter = activate(&mut m, CLSID_MPEG1_SPLITTER, IID_IBASEFILTER);
+        let feed_wake = m.sys.objects.insert(Object::Event {
+            manual_reset: false,
+            signaled: false,
+        });
+        let all = m.ext.get_mut::<State>();
+        let info = decoder.info().clone();
+        all.filters.get_mut(&splitter).unwrap().source = Some(filter::Source {
+            file_handle: None,
+            duration_us: info.duration_us,
+            info: Some(info),
+            decoder: Some(decoder),
+        });
+        all.audio_feeds.insert(
+            7,
+            AudioFeed {
+                graph,
+                pin: 0,
+                wake: feed_wake,
+                queue: VecDeque::new(),
+                segment: 0,
+                discontinuity: true,
+                end: false,
+                stopping: false,
+            },
+        );
+        let s = all.sessions.get_mut(&1).unwrap();
+        s.splitter = splitter;
+        s.audio_guest = Some(0xbeef);
+        s.audio_feed = Some(7);
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            produce(&mut env(&mut m), 1);
+            let all = m.ext.get::<State>();
+            if !all.audio_feeds[&7].queue.is_empty() && !all.sessions[&1].updates.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "decoder did not produce initial video and guest audio"
+            );
+            std::thread::yield_now();
+        }
+        let all = m.ext.get::<State>();
+        assert!(
+            !all.audio_feeds[&7].queue.is_empty(),
+            "guest audio must enter audio_feed directly from produce()"
+        );
+        assert!(matches!(
+            m.sys.objects.get(feed_wake),
+            Some(Object::Event { signaled: true, .. })
+        ));
+        let queued = all.sessions[&1].updates.front().unwrap().as_ref().unwrap();
+        assert!(queued.video.is_some());
+        assert!(
+            queued.audio.is_empty(),
+            "audio must not stay trapped behind video in session.updates"
+        );
+        assert!(m.ext.get::<Playback>().audio_frames > 0);
+    }
+
+    // spec: MEDIA-STREAM-1
+    #[test]
+    fn running_graph_position_follows_live_audio_clock_across_guest_clock_stalls() {
+        let audio = adv_device::AudioControl::new(true);
+        let clock = audio.playback_clock();
+        let (mut m, graph, _, _) = failure_session();
+        crate::dsound::install_with_audio(&mut m, audio.clone()).unwrap();
+        let control = query(&mut m, graph, IID_IMEDIACONTROL);
+
+        // Start Run before the audio device activates, then advance guest time 100 ms.
+        assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
+        let guest_t0 = m.sys.clock.now_us();
+        m.sys.clock.advance_to(guest_t0 + 100_000);
+        assert_eq!(graph::stream_position(&env(&mut m), graph), 1_000_000);
+
+        // Activate live device time mid-run and re-anchor the graph onto it.
+        assert!(clock.start_device(5_000_000));
+        clock.set_live_limit(5_000_000);
+        clock.publish_device(5_000_000, 0);
+        let sample = graph::clock_sample(&env(&mut m));
+        m.ext
+            .get_mut::<State>()
+            .graphs
+            .get_mut(&graph)
+            .unwrap()
+            .sync_origin(sample);
+        assert_eq!(graph::stream_position(&env(&mut m), graph), 1_000_000);
+
+        // Simulate 1.5 s of real audio playback while clamped guest time only advances 0.4 s.
+        m.sys.clock.advance_to(guest_t0 + 500_000);
+        clock.set_live_limit(6_500_000);
+        clock.publish_device(6_500_000, 0);
+        assert_eq!(graph::stream_position(&env(&mut m), graph), 16_000_000);
     }
 }

@@ -1656,8 +1656,12 @@ fn wait_due(
     if filter_state == graph::STOPPED || !state(env).graphs.contains_key(&graph) {
         return then(env, VFW_E_WRONG_STATE);
     }
-    let now = env.sys.clock.now_us();
-    let position = state(env).graphs[&graph].position(now);
+    let clock = graph::clock_sample(env);
+    if let Some(g) = state(env).graphs.get_mut(&graph) {
+        g.sync_origin(clock);
+    }
+    let now = clock.guest_us;
+    let position = state(env).graphs[&graph].position(clock);
     let wait_us = if filter_state == graph::RUNNING {
         let Some(due) = start_100ns else {
             return then(env, S_OK);

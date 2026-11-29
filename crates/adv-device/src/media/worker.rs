@@ -137,8 +137,24 @@ impl Worker {
 
 fn serve(owned: Owned, inbox: &Receiver<Request>, outbox: &Sender<Reply>) {
     let Owned(mut native) = owned;
+    let mut want_prefetch = false;
     // Ends when the `Worker` is dropped.
-    while let Ok(request) = inbox.recv() {
+    loop {
+        let request = if want_prefetch {
+            match inbox.try_recv() {
+                Ok(request) => request,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    want_prefetch = native.prefetch_step();
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            }
+        } else {
+            match inbox.recv() {
+                Ok(request) => request,
+                Err(_) => return,
+            }
+        };
         let should_prefetch = !matches!(request, Request::CpuOnly(_));
         let result = match request {
             Request::At { media_us, preroll } => if preroll {
@@ -157,9 +173,7 @@ fn serve(owned: Owned, inbox: &Receiver<Request>, outbox: &Sender<Reply>) {
         if outbox.send((result, native.stats)).is_err() {
             return;
         }
-        if !failed && should_prefetch {
-            native.prefetch();
-        }
+        want_prefetch = !failed && should_prefetch;
     }
 }
 
