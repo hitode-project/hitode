@@ -6,7 +6,9 @@
  * which no host call sees. It moves that text: BitBlt to a window, after
  * an unrelated blit that holds no text, AlphaBlend to a second DIB and
  * GetDIBits to a 24-bit buffer, and draws one line straight onto the window.
- * Last it fills part of the copied text and blits the plain DIB over another.
+ * It fills part of the copied text and blits the plain DIB over another.
+ * Last the guest copies the DIB's top rows into a third DIB with its own
+ * code, 8 pixels right and 2 down, and blits that one.
  * Writes text-records.bin (see `struct out`) and waits for the host.
  * Build: i686-w64-mingw32-gcc -O2 -Wall text-records.c -o text-records.exe -ldwrite -lole32 -luuid -lgdi32 -luser32 */
 #define COBJMACROS
@@ -84,6 +86,8 @@ int main(void)
     struct out out;
     DWORD *pixels;
     HDC dc = dib_dc(160, 96, &pixels);
+    /* Black text on white, so each glyph's pixels differ from its ground. */
+    if (!PatBlt(dc, 0, 0, 160, 96, WHITENESS)) ExitProcess(1);
     HFONT font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, SHIFTJIS_CHARSET, 0, 0,
                              ANTIALIASED_QUALITY, 0, L"MS Gothic");
     if (!font) ExitProcess(1);
@@ -142,6 +146,13 @@ int main(void)
     RECT filled = {10, 4, 40, 20};
     if (!FillRect(window, &filled, GetStockObject(WHITE_BRUSH))) ExitProcess(8);
     if (!BitBlt(window, 40, 4, 32, 16, plain, 0, 0, SRCCOPY)) ExitProcess(8);
+    DWORD *recalled;
+    HDC recall = dib_dc(160, 24, &recalled);
+    HDC shown = dib_dc(160, 24, 0);
+    GdiFlush();
+    for (int y = 0; y < 20; y++)
+        CopyMemory(&recalled[(y + 2) * 160 + 8], &pixels[y * 160], 150 * sizeof *pixels);
+    if (!BitBlt(shown, 0, 0, 160, 24, recall, 0, 0, SRCCOPY)) ExitProcess(9);
     GdiFlush();
 
     out.glyph = (DWORD)(UINT_PTR)glyph;

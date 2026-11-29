@@ -285,6 +285,12 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
                 [0, 0, 160, 96],
                 Some(Map::offset(0, 0))
             ),
+            (
+                MoveKind::Copy,
+                memory(moves[3].source).bits,
+                [0, 0, 160, 24],
+                Some(Map::offset(0, 0))
+            ),
         ],
         "{moves:#?}"
     );
@@ -374,6 +380,50 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
         copied.at,
         [2 + 10, i64::from(lines[1].glyphs[0].origin[1]) + 4]
     );
+
+    // The guest's own copy is found glyph by glyph where the blit read it,
+    // 8 right and 2 down of where the lines were drawn, and the blit
+    // carries what was found.
+    let recall = moves[3].source;
+    let found: Vec<_> = batch
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TextRecord::Found(found) => Some(found),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        found.iter().all(|found| found.store == recall),
+        "{found:#?}"
+    );
+    let moved = |r: [i32; 4]| [r[0] + 8, r[1] + 2, r[2] + 8, r[3] + 2];
+    let mut held = Vec::new();
+    for found in &found {
+        let line = lines
+            .iter()
+            .position(|line| line.sequence == found.line)
+            .unwrap();
+        let origin = lines[line].glyphs[0].origin;
+        assert_eq!(found.at, [origin[0] + 8, origin[1] + 2]);
+        for glyph in &found.glyphs {
+            let drawn = &lines[line].glyphs[glyph.index];
+            assert_eq!((glyph.code, glyph.rect), (drawn.code, moved(drawn.ink)));
+            held.push((line, glyph.index));
+        }
+    }
+    // Line 0's あ has the same pixels as line 4's, which was drawn by
+    // glyph index: two codes share the image, so only A is found.
+    assert_eq!(held, [(0, 1)]);
+    let shown = evidence.runs(moves[3].destination, [0, 0, 160, 24]);
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|run| {
+            let line = lines.iter().position(|l| l.sequence == run.line).unwrap();
+            (line, run.glyphs.iter().map(|g| g.0).collect::<Vec<_>>())
+        })
+        .collect();
+    assert_eq!(shown, [(0, vec![1])]);
 }
 
 /// Run the authored probe `exe` to its exit in a session with text records

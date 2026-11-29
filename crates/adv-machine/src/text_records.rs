@@ -23,7 +23,9 @@
 //! The records are shared with the DIB bodies through `Services::text_state`,
 //! which is null while records are off.
 pub mod evidence;
+mod templates;
 pub use evidence::Read;
+pub use templates::Matching;
 
 use crate::{Env, Ext, Sys};
 use adv_cpu::{backend::GuestExt, probe};
@@ -208,6 +210,34 @@ pub struct Overwrite {
     pub effect: Effect,
 }
 
+/// Glyphs of an earlier drawn line that guest memory holds byte for byte
+/// where no record put them, found when a host move read that memory.
+/// This shows what the pixels are, not who wrote them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundLine {
+    pub sequence: u64,
+    pub thread: u32,
+    pub store: Store,
+    /// The drawn line whose glyph pixels these are, and its glyph count.
+    pub line: u64,
+    pub length: usize,
+    /// Where the line's first glyph origin lies in the store.
+    pub at: [i32; 2],
+    pub glyphs: Vec<FoundGlyph>,
+}
+
+/// One glyph of a found line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoundGlyph {
+    /// The glyph's index in its drawn line.
+    pub index: usize,
+    pub code: Code,
+    /// Its cell in the store: the glyph's bitmap, or for a glyph without
+    /// ink, which lies between found ones, its advance over the line's rows.
+    pub rect: [i32; 4],
+    pub blank: bool,
+}
+
 /// Probes installed in place of every earlier installation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbesInstalled {
@@ -254,6 +284,7 @@ pub enum TextRecord {
     Glyph(ProducedGlyph),
     Move(MovedPixels),
     Overwrite(Overwrite),
+    Found(FoundLine),
     Probes(ProbesInstalled),
     Probe(ProbeHit),
     Stale(StaleProbe),
@@ -266,6 +297,7 @@ impl TextRecord {
             TextRecord::Glyph(glyph) => glyph.sequence,
             TextRecord::Move(moved) => moved.sequence,
             TextRecord::Overwrite(overwrite) => overwrite.sequence,
+            TextRecord::Found(found) => found.sequence,
             TextRecord::Probes(installed) => installed.sequence,
             TextRecord::Probe(hit) => hit.sequence,
             TextRecord::Stale(stale) => stale.sequence,
@@ -291,6 +323,10 @@ pub struct TextRecords {
     holdings: Holdings,
     /// The cells the records show, with prints of guest memory cells.
     guard: evidence::Evidence,
+    /// The pixels of glyphs the host composed, to find again in memory.
+    templates: templates::Templates,
+    /// The last line drawn into guest memory, until it is composed.
+    composing: Option<DrawnLine>,
     /// For each device resource or window, the record that last wrote it.
     versions: std::collections::HashMap<Store, u64>,
     /// The last move kept into each device resource or window, with the
@@ -360,11 +396,14 @@ impl TextRecords {
     }
 
     pub fn push(&mut self, record: TextRecord) {
-        if let TextRecord::Line(DrawnLine {
-            plane: Some(plane), ..
-        }) = &record
+        if let TextRecord::Line(
+            line @ DrawnLine {
+                plane: Some(plane), ..
+            },
+        ) = &record
         {
             self.holdings.mark(Store::Memory(*plane));
+            self.composing = Some(line.clone());
         }
         self.guard.follow(&record);
         let written = match &record {
@@ -386,11 +425,24 @@ impl TextRecords {
 
     /// Print the cells of the line just drawn on `plane` once its pixels
     /// are written; a cell whose bytes cannot be read is overwritten.
+    /// Its glyphs' pixels become templates to find in memory later.
     pub fn composed(&mut self, thread: u32, plane: Plane, read: Read<'_>) {
         let whole = [0, 0, plane.size[0], plane.size[1]];
-        for unread in self.guard.print(Store::Memory(plane), whole, read) {
+        for unread in self.guard.print(Store::Memory(plane), whole, &mut *read) {
             self.overwrote(thread, Store::Memory(plane), unread, Effect::Unknown);
         }
+        if let Some(line) = self
+            .composing
+            .take()
+            .filter(|line| line.plane == Some(plane))
+        {
+            self.templates.learn(&line, plane, read);
+        }
+    }
+
+    /// The work template searches have done.
+    pub fn matching(&self) -> Matching {
+        self.templates.matching
     }
 
     /// Keep a move when its source holds text; its destination then does.
@@ -415,9 +467,9 @@ impl TextRecords {
     /// text the destination held there.
     ///
     /// Guest memory the move reads is checked first: each cell whose bytes
-    /// changed since the host wrote them is overwritten. Memory it writes
-    /// is printed. A move through guest memory it cannot `read` carries
-    /// no text.
+    /// changed since the host wrote them is overwritten. Then the glyphs it
+    /// holds byte for byte are found there. Memory it writes is printed. A
+    /// move through guest memory it cannot `read` carries no text.
     pub fn drew(
         &mut self,
         thread: u32,
@@ -456,7 +508,7 @@ impl TextRecords {
         }
         let mut moved = false;
         for &(source, map) in sources {
-            if !self.holdings.holds(&source) || (read.is_none() && memory(destination)) {
+            if read.is_none() && memory(destination) {
                 continue;
             }
             if memory(source) {
@@ -465,10 +517,11 @@ impl TextRecords {
                 };
                 if let Some(map) = map {
                     let from = evidence::read_rect(rect, map);
-                    for changed in self.guard.verify(source, from, &mut **read) {
-                        self.overwrote(thread, source, changed, Effect::Unknown);
-                    }
+                    self.read_memory(thread, source, from, &mut **read);
                 }
+            }
+            if !self.holdings.holds(&source) {
+                continue;
             }
             let sequence = self.sequence();
             self.push(TextRecord::Move(MovedPixels {
@@ -498,6 +551,39 @@ impl TextRecords {
             for unread in self.guard.print(destination, rect, read) {
                 self.overwrote(thread, destination, unread, Effect::Unknown);
             }
+        }
+    }
+
+    /// Before a host move reads `rect` of memory `source`: overwrite the
+    /// cells whose bytes changed, then keep the glyphs found there.
+    fn read_memory(&mut self, thread: u32, source: Store, rect: [i32; 4], read: Read<'_>) {
+        if self.holdings.holds(&source) {
+            for changed in self.guard.verify(source, rect, &mut *read) {
+                self.overwrote(thread, source, changed, Effect::Unknown);
+            }
+        }
+        if self.templates.is_empty() {
+            return;
+        }
+        let found = self.templates.find(source, rect, &mut *read, &self.guard);
+        if found.is_empty() {
+            return;
+        }
+        for found in found {
+            let sequence = self.sequence();
+            self.push(TextRecord::Found(FoundLine {
+                sequence,
+                thread,
+                store: source,
+                line: found.line,
+                length: found.length,
+                at: found.at,
+                glyphs: found.glyphs,
+            }));
+        }
+        self.holdings.mark(source);
+        for unread in self.guard.print(source, rect, read) {
+            self.overwrote(thread, source, unread, Effect::Unknown);
         }
     }
 
@@ -1038,6 +1124,241 @@ mod tests {
             .collect();
         // The texture never held text, so its upload leaves no overwrite.
         assert_eq!(overwrites, [(from, [8, 2, 12, 10])]);
+    }
+
+    /// Guest memory from 0x10000, read as a move reads it.
+    fn guest(memory: &std::cell::RefCell<Vec<u8>>) -> impl FnMut(u32, &mut [u8]) -> bool + '_ {
+        move |at: u32, bytes: &mut [u8]| {
+            let at = at as usize - 0x10000;
+            match memory.borrow().get(at..at + bytes.len()) {
+                Some(held) => {
+                    bytes.copy_from_slice(held);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// Paint `ink` of a top-down 32-bit `plane` with a pattern of `seed`.
+    fn paint(memory: &std::cell::RefCell<Vec<u8>>, plane: Plane, ink: [i32; 4], seed: u8) {
+        let mut memory = memory.borrow_mut();
+        for y in ink[1]..ink[3] {
+            for x in ink[0]..ink[2] {
+                let at = plane.bits as usize - 0x10000 + (y * plane.stride + x * 4) as usize;
+                let shade = ((x - ink[0]) * 16 + (y - ink[1])) as u8;
+                memory[at..at + 4].copy_from_slice(&[seed, shade, 0x80, 0]);
+            }
+        }
+    }
+
+    fn drawn(records: &mut TextRecords, plane: Plane, glyphs: &[(char, i32, [i32; 4])]) -> u64 {
+        let sequence = records.sequence();
+        let glyphs = glyphs
+            .iter()
+            .map(|&(c, x, ink)| DrawnGlyph {
+                code: Code::Unicode(u32::from(c)),
+                origin: [x, 10],
+                ink,
+            })
+            .collect();
+        records.push(TextRecord::Line(DrawnLine {
+            sequence,
+            thread: 7,
+            dc: 1,
+            plane: Some(plane),
+            font: 0,
+            face: String::new(),
+            height: 0,
+            clip: None,
+            glyphs,
+        }));
+        sequence
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn glyphs_the_guest_copied_are_found_where_the_host_reads_them() {
+        let memory = std::cell::RefCell::new(vec![0u8; 0x10000]);
+        let dib = Plane {
+            bits: 0x10000,
+            stride: 256,
+            bpp: 32,
+            origin: [0, 0],
+            size: [64, 16],
+        };
+        let frame = Plane {
+            bits: 0x18000,
+            stride: 512,
+            size: [128, 16],
+            ..dib
+        };
+        let mut records = TextRecords::default();
+        let (a, b, a2) = ([0, 2, 6, 10], [10, 2, 16, 10], [20, 2, 26, 10]);
+        let glyphs = [
+            ('A', 0, a),
+            (' ', 8, [8, 10, 8, 10]),
+            ('B', 10, b),
+            ('A', 20, a2),
+        ];
+        let line = drawn(&mut records, dib, &glyphs);
+        for (ink, seed) in [(a, 1), (b, 2), (a2, 1)] {
+            paint(&memory, dib, ink, seed);
+        }
+        records.composed(7, dib, &mut guest(&memory));
+        // The guest copies the line's pixels 40 pixels into its frame.
+        {
+            let mut memory = memory.borrow_mut();
+            for y in 0..16 {
+                let row = memory[y * 256..y * 256 + 128].to_vec();
+                memory[0x8000 + y * 512 + 160..][..128].copy_from_slice(&row);
+            }
+        }
+        let texture = Store::Resource(Resource {
+            allocation: (1, 0),
+            subresource: 0,
+        });
+        let whole = [0, 0, 128, 16];
+        let upload = |records: &mut TextRecords| {
+            let map = Some(Map::offset(0, 0));
+            let read = &mut guest(&memory);
+            records.moved(
+                7,
+                MoveKind::Upload,
+                texture,
+                whole,
+                Store::Memory(frame),
+                map,
+                Some(read),
+            );
+        };
+        upload(&mut records);
+        let batch = records.take();
+        let found: Vec<_> = batch
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                TextRecord::Found(found) => Some(found.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{:?}", batch.records);
+        let shifted = |r: [i32; 4]| [r[0] + 40, r[1], r[2] + 40, r[3]];
+        assert_eq!(
+            (found[0].line, found[0].length, found[0].at),
+            (line, 4, [40, 10])
+        );
+        let glyphs: Vec<_> = found[0]
+            .glyphs
+            .iter()
+            .map(|glyph| (glyph.index, glyph.rect, glyph.blank))
+            .collect();
+        assert_eq!(
+            glyphs,
+            [
+                (0, shifted(a), false),
+                (1, [48, 2, 50, 10], true),
+                (2, shifted(b), false),
+                (3, shifted(a2), false)
+            ]
+        );
+        let mut evidence = evidence::Evidence::default();
+        evidence.take(&batch);
+        let shown = |evidence: &evidence::Evidence| -> Vec<(Vec<usize>, bool)> {
+            let runs = evidence.runs(texture, whole);
+            runs.iter()
+                .map(|run| (run.glyphs.iter().map(|g| g.0).collect(), run.complete))
+                .collect()
+        };
+        assert_eq!(shown(&evidence), [(vec![0, 1, 2, 3], true)]);
+        // The same bytes are not searched again.
+        upload(&mut records);
+        let matching = records.matching();
+        assert_eq!((matching.searches, matching.unchanged), (1, 1));
+        assert_eq!((matching.matches, matching.ambiguous), (3, 0));
+        // A guest write over B overwrites it; the glyphs still held are
+        // not found again.
+        memory.borrow_mut()[0x8000 + 5 * 512 + 52 * 4] ^= 0xff;
+        upload(&mut records);
+        let batch = records.take();
+        evidence.take(&batch);
+        assert!(
+            !batch
+                .records
+                .iter()
+                .any(|r| matches!(r, TextRecord::Found(_))),
+            "{:?}",
+            batch.records
+        );
+        assert_eq!(shown(&evidence), [(vec![0, 1, 3], false)]);
+        assert_eq!(records.matching().searches, 2);
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn images_two_codes_share_or_without_differing_pixels_are_not_found() {
+        let memory = std::cell::RefCell::new(vec![0u8; 0x10000]);
+        let dib = Plane {
+            bits: 0x10000,
+            stride: 256,
+            bpp: 32,
+            origin: [0, 0],
+            size: [64, 16],
+        };
+        let mut records = TextRecords::default();
+        let (c, d, e) = ([0, 2, 6, 10], [10, 2, 16, 10], [20, 2, 26, 10]);
+        drawn(
+            &mut records,
+            dib,
+            &[('C', 0, c), ('D', 10, d), ('E', 20, e)],
+        );
+        // C and D look alike; E is one solid color.
+        paint(&memory, dib, c, 3);
+        paint(&memory, dib, d, 3);
+        {
+            let mut memory = memory.borrow_mut();
+            for y in 2..10 {
+                for x in 20..26 {
+                    memory[y * 256 + x * 4..][..4].copy_from_slice(&[9, 9, 9, 0]);
+                }
+            }
+        }
+        records.composed(7, dib, &mut guest(&memory));
+        let other = Plane {
+            bits: 0x18000,
+            ..dib
+        };
+        {
+            let mut memory = memory.borrow_mut();
+            let copy = memory[..0x1000].to_vec();
+            memory[0x8000..0x9000].copy_from_slice(&copy);
+        }
+        let texture = Store::Resource(Resource {
+            allocation: (1, 0),
+            subresource: 0,
+        });
+        let map = Some(Map::offset(0, 0));
+        let read = &mut guest(&memory);
+        records.moved(
+            7,
+            MoveKind::Upload,
+            texture,
+            [0, 0, 64, 16],
+            Store::Memory(other),
+            map,
+            Some(read),
+        );
+        let batch = records.take();
+        assert!(
+            !batch
+                .records
+                .iter()
+                .any(|r| matches!(r, TextRecord::Found(_))),
+            "{:?}",
+            batch.records
+        );
+        let matching = records.matching();
+        assert_eq!((matching.matches, matching.ambiguous), (2, 2));
     }
 
     // spec: WINE-UNIX-8

@@ -293,6 +293,28 @@ fn line(record: &TextRecord) -> String {
             overwrite.rect,
             overwrite.effect
         ),
+        TextRecord::Found(found) => format!(
+            "{{\"sequence\": {}, \"kind\": \"found\", \"thread\": {}, \"store\": {}, \
+             \"line\": {}, \"length\": {}, \"at\": {:?}, \"glyphs\": [{}]}}",
+            found.sequence,
+            found.thread,
+            store(found.store),
+            found.line,
+            found.length,
+            found.at,
+            found
+                .glyphs
+                .iter()
+                .map(|glyph| format!(
+                    "{{\"index\": {}, \"code\": {}, \"rect\": {:?}, \"blank\": {}}}",
+                    glyph.index,
+                    code(glyph.code),
+                    glyph.rect,
+                    glyph.blank
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         TextRecord::Probes(installed) => format!(
             "{{\"sequence\": {}, \"kind\": \"probes\", \"generation\": {}, \"bindings\": [{}]}}",
             installed.sequence,

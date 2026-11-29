@@ -18,7 +18,7 @@
 //! the same evidence with a print of each memory cell's bytes, check the
 //! prints whenever a host move reads them, and record an overwrite of each
 //! cell whose bytes changed before the move carries it.
-use super::{Code, DrawnLine, Map, MoveKind, Plane, Store, TextBatch, TextRecord};
+use super::{Code, DrawnLine, FoundLine, Map, MoveKind, Plane, Store, TextBatch, TextRecord};
 use std::collections::HashMap;
 
 /// Reads guest bytes at an address into a buffer, or fails.
@@ -109,6 +109,7 @@ impl Evidence {
                 let (space, area) = area(overwrite.store, overwrite.rect);
                 self.remove(space, |cell| overlaps(space, cell.ink, area));
             }
+            TextRecord::Found(found) => self.found(found),
             _ => {}
         }
     }
@@ -181,31 +182,8 @@ impl Evidence {
         let store = Store::Memory(plane);
         let [x, y] = line.glyphs.first().map_or([0, 0], |glyph| glyph.origin);
         let anchor = area(store, [x, y, x + 1, y + 1]).1;
-        // A glyph without ink spans its advance and the line's inked rows.
-        let (top, bottom) = line
-            .glyphs
-            .iter()
-            .filter(|glyph| glyph.ink[0] < glyph.ink[2])
-            .fold(None, |rows: Option<(i32, i32)>, glyph| {
-                let (top, bottom) = rows.unwrap_or((glyph.ink[1], glyph.ink[3]));
-                Some((top.min(glyph.ink[1]), bottom.max(glyph.ink[3])))
-            })
-            .unwrap_or((y - 1, y));
         let mut cells = Vec::with_capacity(line.glyphs.len());
-        for (index, glyph) in line.glyphs.iter().enumerate() {
-            let blank = glyph.ink[0] >= glyph.ink[2];
-            let ink = if blank {
-                let next = line.glyphs.get(index + 1).map(|next| next.origin[0]);
-                let right = next.filter(|&next| next > glyph.origin[0]);
-                [
-                    glyph.origin[0],
-                    top,
-                    right.unwrap_or(glyph.origin[0] + 1),
-                    bottom,
-                ]
-            } else {
-                glyph.ink
-            };
+        for (index, (glyph, (ink, blank))) in line.glyphs.iter().zip(cells_of(line)).enumerate() {
             // A glyph the clip cuts is not shown whole.
             if line.clip.is_some_and(|clip| {
                 ink[0] < clip[0] || ink[1] < clip[1] || ink[2] > clip[2] || ink[3] > clip[3]
@@ -231,6 +209,36 @@ impl Evidence {
             self.lines.insert(line.sequence, (line.glyphs.len(), 0));
             self.add(space, cells);
         }
+    }
+
+    fn found(&mut self, found: &FoundLine) {
+        let [x, y] = found.at;
+        let anchor = area(found.store, [x, y, x + 1, y + 1]).1;
+        let cells: Vec<Cell> = found
+            .glyphs
+            .iter()
+            .map(|glyph| Cell {
+                line: found.line,
+                index: glyph.index,
+                code: glyph.code,
+                blank: glyph.blank,
+                ink: area(found.store, glyph.rect).1,
+                anchor,
+                print: None,
+            })
+            .collect();
+        self.lines.entry(found.line).or_insert((found.length, 0));
+        self.add(space(found.store), cells);
+    }
+
+    /// Whether `store` holds a cell of `code` exactly over `rect`.
+    pub(super) fn has(&self, store: Store, rect: [i32; 4], code: Code) -> bool {
+        let (space, ink) = area(store, rect);
+        self.cells.get(&space).is_some_and(|cells| {
+            cells
+                .iter()
+                .any(|cell| cell.code == code && cell.ink == ink)
+        })
     }
 
     fn moved(
@@ -355,6 +363,34 @@ impl Evidence {
             self.cells.remove(&space);
         }
     }
+}
+
+/// Each glyph's cell on its line's surface, and whether the glyph is blank.
+/// A glyph without ink spans its advance and the line's inked rows.
+pub(super) fn cells_of(line: &DrawnLine) -> Vec<([i32; 4], bool)> {
+    let y = line.glyphs.first().map_or(0, |glyph| glyph.origin[1]);
+    let (top, bottom) = line
+        .glyphs
+        .iter()
+        .filter(|glyph| glyph.ink[0] < glyph.ink[2])
+        .fold(None, |rows: Option<(i32, i32)>, glyph| {
+            let (top, bottom) = rows.unwrap_or((glyph.ink[1], glyph.ink[3]));
+            Some((top.min(glyph.ink[1]), bottom.max(glyph.ink[3])))
+        })
+        .unwrap_or((y - 1, y));
+    line.glyphs
+        .iter()
+        .enumerate()
+        .map(|(index, glyph)| {
+            if glyph.ink[0] < glyph.ink[2] {
+                return (glyph.ink, false);
+            }
+            let next = line.glyphs.get(index + 1).map(|next| next.origin[0]);
+            let right = next.filter(|&next| next > glyph.origin[0]);
+            let right = right.unwrap_or(glyph.origin[0] + 1);
+            ([glyph.origin[0], top, right, bottom], true)
+        })
+        .collect()
 }
 
 /// A hash of the bytes `area` covers in rows `pitch` bytes apart, read
