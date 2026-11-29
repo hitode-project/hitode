@@ -399,6 +399,27 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeAudioFocus(
     forward_audio_focus(active != 0);
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeAudioDuck(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    ducked: jboolean,
+) {
+    crate::game::audio_duck(ducked != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeAudioBecomingNoisy(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+) {
+    if crate::game::audio_becoming_noisy()
+        && let Some(app) = APP.get()
+    {
+        let _ = app.emit("pause", ());
+    }
+}
+
 fn forward_surface_created(window: NonNull<ANativeWindow>, width: u32, height: u32) {
     crate::game::surface(Some(window), width, height);
 }

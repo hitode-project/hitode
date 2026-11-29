@@ -215,10 +215,10 @@ fn configure_for_device(
     } else {
         builder
     };
-    builder = builder.sample_rate(config.sample_rate.0.try_into().unwrap());
+    builder = builder.sample_rate(config.sample_rate.0.min(i32::MAX as u32) as i32);
     match &config.buffer_size {
         BufferSize::Default => builder,
-        BufferSize::Fixed(size) => builder.buffer_capacity_in_frames(*size as i32),
+        BufferSize::Fixed(size) => builder.buffer_capacity_in_frames((*size).min(i32::MAX as u32) as i32),
     }
 }
 
@@ -288,8 +288,29 @@ where
     let created = Instant::now();
     let channel_count = config.channels as i32;
     let is_default_device = device.0.is_none();
+    let mut last_xrun_count: i32 = -1;
     let stream = builder
         .data_callback(Box::new(move |stream, data, num_frames| {
+            // Dynamically raise LowLatency buffer size by one burst when an
+            // XRun occurs (Oboe LatencyTuner pattern) to prevent sustained
+            // crackling under mobile CPU scheduling and resampling jitter.
+            if stream.performance_mode() == ndk::audio::AudioPerformanceMode::LowLatency {
+                let xruns = stream.x_run_count();
+                if xruns >= 0 {
+                    if last_xrun_count < 0 {
+                        last_xrun_count = xruns;
+                    } else if xruns > last_xrun_count {
+                        last_xrun_count = xruns;
+                        let burst = stream.frames_per_burst();
+                        let current = stream.buffer_size_in_frames();
+                        let capacity = stream.buffer_capacity_in_frames();
+                        if burst > 0 && current > 0 && current < capacity {
+                            let next = current.saturating_add(burst).min(capacity);
+                            let _ = stream.set_buffer_size_in_frames(next);
+                        }
+                    }
+                }
+            }
             // AAudio timestamps use CLOCK_MONOTONIC's boot epoch, whereas
             // created.elapsed() is stream-relative. Never subtract the two.
             // Read the write head first so a concurrently advancing endpoint
@@ -317,7 +338,7 @@ where
                 &mut unsafe {
                     Data::from_parts(
                         data as *mut _,
-                        (num_frames * channel_count).try_into().unwrap(),
+                        num_frames.saturating_mul(channel_count).max(0) as usize,
                         sample_format,
                     )
                 },
@@ -580,6 +601,8 @@ impl DeviceTrait for Device {
             let builder = ndk::audio::AudioStreamBuilder::new()?
                 .direction(ndk::audio::AudioDirection::Output)
                 .performance_mode(ndk::audio::AudioPerformanceMode::LowLatency)
+                .usage(ndk::audio::AudioUsage::Game)
+                .content_type(ndk::audio::AudioContentType::Music)
                 .channel_count(channel_count)
                 .format(format);
 

@@ -32,6 +32,12 @@ impl AudioOutput {
             output.set_volume(percent);
         }
     }
+    #[cfg(host_view)]
+    pub fn set_ducked(&self, ducked: bool) {
+        if let Some(output) = &self.output {
+            output.set_ducked(ducked);
+        }
+    }
     pub fn update(&mut self) {
         #[cfg(host_view)]
         if self.suspended {

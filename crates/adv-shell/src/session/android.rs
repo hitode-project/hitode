@@ -157,7 +157,7 @@ unsafe extern "C" fn fd_callback(fd: i32, _: i32, data: *mut c_void) -> i32 {
     };
     if fd == driver.wake.as_raw_fd() {
         if let Err(error) = driver.wake.wait(Some(std::time::Duration::ZERO)) {
-            driver.finish(Err(error.to_string()));
+            driver.finish(Err(super::RunError::from(error.to_string())));
             return 1;
         }
     } else {

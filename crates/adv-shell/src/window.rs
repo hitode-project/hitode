@@ -31,6 +31,9 @@ pub enum Event {
     Paused(bool),
     #[cfg(host_view)]
     Volume(u8),
+    /// Transient platform ducking attenuation (does not alter user volume or pause execution).
+    #[cfg(host_view)]
+    AudioDuck(bool),
     /// The player put the disc in `.1` in drive `.0` (WINE-SES-13).
     #[cfg(host_view)]
     Disc(
