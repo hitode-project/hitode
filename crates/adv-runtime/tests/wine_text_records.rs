@@ -3,7 +3,7 @@
 //! the drawn text to a window and other DIBs.
 #![cfg(any(target_vendor = "apple", target_os = "android"))]
 
-use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop};
+use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop, TextProbe};
 use adv_runtime::wine::text_records::{
     Code, DrawnLine, Map, MoveKind, MovedPixels, Store, TextBatch, TextRecord,
 };
@@ -572,4 +572,133 @@ fn text_moved_through_direct3d11_is_recorded_up_to_the_window_and_back_child() {
     };
     assert_eq!((shadow.bpp, shadow.size), (32, [128, 64]));
     assert_eq!(read.rect, [0, 0, 128, 64]);
+}
+
+// spec: EXEC-PROBE-1 WINE-UNIX-8
+#[test]
+fn probes_named_by_image_record_each_commit_with_the_text_records() {
+    in_child("probes_named_by_image_record_each_commit_with_the_text_records_child");
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
+    use adv_machine::probes::{Address, End, Length, Reg, Span, Timing, Unbound};
+    let Some(wine::Wine { dist, probes }) = wine::wine() else {
+        return;
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/text-probes")
+        .join(std::process::id().to_string());
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    let game = root.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let exe = game.join("text-probes.exe");
+    std::fs::copy(probes.join("text-probes.exe"), &exe).unwrap();
+    // The probed load follows the marker; its RVA comes from the sections.
+    let file = std::fs::read(&exe).unwrap();
+    let marker = [0xb9, 0x5a, 0xa5, 0xa5, 0x5a, 0x8b, 0x44, 0x24, 0x04];
+    let offset = file
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap() as u32
+        + 5;
+    let pe = adv_pe::Pe::parse_headers(&file).unwrap();
+    let section = pe
+        .sections
+        .iter()
+        .find(|s| (s.raw_offset..s.raw_offset + s.raw_size).contains(&offset))
+        .unwrap();
+    let rva = offset - section.raw_offset + section.virtual_address;
+    let output = root.join("stdout");
+    let stdout = std::fs::File::create(&output).unwrap();
+    let config = Config {
+        dist: &dist,
+        prefix: &root.join("prefix"),
+        drive: None,
+        locale: 0x411,
+        fonts: "",
+        exe: Some(&exe),
+        width: 640,
+        height: 480,
+        jit: true,
+        debug: "",
+        stdout: Some(std::os::fd::AsRawFd::as_raw_fd(&stdout)),
+    };
+    let mut host = Host::default();
+    let mut session = host
+        .start(
+            &config,
+            adv_sync::WakeEvent::new().unwrap(),
+            &SessionOptions::default(),
+            |_| Ok(()),
+        )
+        .unwrap();
+    session.set_text_records(true);
+    let eax = Reg {
+        index: 0,
+        shift: 0,
+        width: 4,
+    };
+    let text = Span {
+        address: Address {
+            base: Some(eax),
+            index: None,
+            scale: 1,
+            displacement: 0,
+            word: false,
+            fs: false,
+        },
+        operand: false,
+        length: Length::Terminated { unit: 1 },
+    };
+    let probe = |id, image: &str| TextProbe {
+        id,
+        image: image.into(),
+        rva,
+        bytes: vec![0x8b, 0x44, 0x24, 0x04],
+        timing: Timing::Outputs,
+        spans: [Some(text), None],
+    };
+    session.set_text_probes(vec![probe(1, "Text-Probes.EXE"), probe(2, "absent.dll")]);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let code = loop {
+        match session.run(Instant::now() + Duration::from_millis(50)) {
+            Stop::Exited(code) => break code,
+            stop => assert!(
+                matches!(stop, Stop::Paused) && Instant::now() < deadline,
+                "{stop:?}: {}",
+                std::fs::read_to_string(&output).unwrap()
+            ),
+        }
+    };
+    assert_eq!(code, 0);
+    let batch = session.take_text_records();
+    drop(session);
+    assert_eq!(batch.dropped, 0);
+    let mut installed = Vec::new();
+    let mut shown = Vec::new();
+    for record in &batch.records {
+        match record {
+            TextRecord::Probes(probes) => installed.push(probes.clone()),
+            TextRecord::Probe(hit) => {
+                let span = hit.spans[0].as_ref().unwrap();
+                assert_eq!((hit.probe, span.end), (1, End::Terminated));
+                assert_eq!(hit.generation, installed.last().unwrap().generation);
+                assert_ne!(hit.thread, 0);
+                shown.push(String::from_utf8(span.bytes.clone()).unwrap());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // The last installation bound the image the guest runs, not the absent one.
+    let last = installed.last().unwrap();
+    assert!(
+        matches!(last.bindings[0].at, Ok(pc) if pc & 0xfff == rva & 0xfff),
+        "{installed:?}"
+    );
+    assert_eq!(last.bindings[1].at, Err(Unbound::NoImage));
+    assert_eq!(shown, ["Hi", "there"]);
 }

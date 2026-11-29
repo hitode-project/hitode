@@ -35,6 +35,11 @@ pub trait ExecutionTrap {
         crate::body::Services::default()
     }
 
+    /// Where probe hits go for this run (EXEC-PROBE-1).
+    fn probe_sink(&self) -> Option<crate::probe::Sink> {
+        None
+    }
+
     /// Diagnostic modes affecting translated bindings; changes discard units.
     fn diagnostics(&self) -> u8 {
         0

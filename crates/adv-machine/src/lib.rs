@@ -29,6 +29,7 @@ pub mod objects;
 pub mod outcome;
 pub mod patch;
 mod poll_progress;
+pub mod probes;
 pub use poll_progress::Observation;
 pub mod process;
 pub mod sched;
@@ -2128,6 +2129,10 @@ impl Dispatch<'_> {
 }
 
 impl TrapHandler for Dispatch<'_> {
+    fn probe_sink(&self) -> Option<adv_cpu::probe::Sink> {
+        text_records::probe_sink(self.sys, self.ext)
+    }
+
     fn allow_computation(&mut self) -> bool {
         self.sys.offer.gate.stale.swap(0, Ordering::Acquire);
         let offer = self.sys.computing_peer()

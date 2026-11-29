@@ -845,6 +845,12 @@ fn drive(
     if text_log.is_some() {
         session.set_text_records(true);
     }
+    if let Some(path) = &options.text_probes {
+        let probes = super::text_probes::read(path)
+            .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+        // The log records the bindings, now and when images change.
+        session.set_text_probes(probes);
+    }
     let auto_delay = options
         .auto_dialog_ms
         .map(|ms| Duration::from_millis(u64::from(ms)));

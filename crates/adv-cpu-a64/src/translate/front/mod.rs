@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 use adv_cpu_core::{Memory, native_region::NativeRegion};
 use decode::Helper;
 pub(crate) use decode::{DecodeCounts, Decodes};
-use trace::{Redirect, Trace};
+use trace::{Boundaries, Redirect, Trace};
 
 /// The inputs lowerings share for one trace shape (A64A-ROLE-2).
 #[derive(Clone, Default)]
@@ -53,7 +53,7 @@ impl Unit {
         self.build_cached(
             memory,
             eip,
-            stops,
+            Boundaries { stops, probes: &[] },
             host,
             redirect,
             &|_| false,
@@ -67,7 +67,7 @@ impl Unit {
         &mut self,
         memory: &mut Memory,
         eip: u32,
-        stops: &[u32],
+        stops: Boundaries<'_>,
         host: &dyn Fn(u32, u32) -> Option<u32>,
         redirect: &dyn Fn(u32) -> Option<Redirect>,
         existing: &dyn Fn(u32) -> bool,

@@ -773,6 +773,11 @@ pub(crate) fn emit_sensor(
     asm.cbz(W, false, value, trigger);
 }
 
+/// What a probe's `call` stub site does at its instruction (A64-CTL-16):
+/// bit 62 marks the site and bits 60-61 hold these.
+pub(crate) const PROBE_BEGIN: u8 = 1;
+pub(crate) const PROBE_END: u8 = 2;
+
 pub(crate) const VALUE_ACCESS_REFUSED: u32 = 1 << 9;
 pub(crate) const VALUE_STORE_READY: u32 = 1 << 8;
 pub(crate) const VALUE_UNSUPPORTED: u32 = 1 << 15;

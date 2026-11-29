@@ -1,0 +1,239 @@
+use super::*;
+use crate::text_records::{self, Code, ProducedGlyph, TextRecord};
+use crate::{Clock, Conv, Dispatch, Env, Outcome, layout::PARK_ADDR};
+use adv_cpu::{
+    JitCpu,
+    backend::{Exit, Guest, GuestExt, Reg, asm::Asm},
+    integer::{Address, Reg as Register},
+};
+
+const CODE: u32 = 0x400000;
+const DATA: u32 = 0x410000;
+/// Where the probed `mov eax, [esi]` lies in the image at CODE.
+const LOAD: u32 = 6;
+
+/// A host call that records a produced glyph, standing for what host
+/// frontends record.
+fn note(env: &mut Env<'_>) -> Outcome {
+    let thread = text_records::thread(env);
+    if let Some(mut records) = text_records::records(env.ext) {
+        let sequence = records.sequence();
+        records.push(TextRecord::Glyph(ProducedGlyph {
+            sequence,
+            thread,
+            dc: None,
+            font: 0,
+            face: String::new(),
+            height: 0,
+            code: Code::Unicode(0x48),
+            buffer: 0,
+            len: 0,
+        }));
+    }
+    Outcome::Return(0)
+}
+
+struct Binding;
+impl crate::Resolver for Binding {
+    fn provides(&self, _: &str) -> bool {
+        true
+    }
+    fn host_fn(&self, _: &str, _: &str) -> Option<crate::HostFn> {
+        Some(crate::HostFn {
+            conv: Conv::Stdcall { argc: 0 },
+            handler: note,
+            data: 0,
+            trace: false,
+            guest: None,
+            leaf: None,
+        })
+    }
+}
+
+/// A machine whose image at CODE runs `call note; mov eax, [esi]; call
+/// note` with ESI at "Hi", records on.
+fn machine(native: bool) -> Machine<JitCpu> {
+    let mut machine = Machine::new(
+        JitCpu::new(PARK_ADDR, native).unwrap(),
+        Binding,
+        Clock::virtual_time(),
+    )
+    .unwrap();
+    machine.spawn("probe test", CODE, &[], 65536).unwrap();
+    machine.cpu.map(CODE, 0x4000, Prot::RX).unwrap();
+    machine.cpu.map(DATA, 0x4000, Prot::RW).unwrap();
+    let target = machine.resolve_import("fixture.dll", "note").unwrap();
+    machine.cpu.write_u32(DATA + 16, target).unwrap();
+    machine.cpu.write(DATA + 32, b"Hi\0").unwrap();
+    let mut code = Asm::new(CODE);
+    code.bytes.extend_from_slice(&[0xff, 0x15]);
+    code.bytes.extend_from_slice(&(DATA + 16).to_le_bytes());
+    assert_eq!(code.bytes.len() as u32, LOAD);
+    code.bytes.extend_from_slice(&[0x8b, 0x06, 0xff, 0x15]);
+    code.bytes.extend_from_slice(&(DATA + 16).to_le_bytes());
+    code.jmp(PARK_ADDR);
+    machine.cpu.write(CODE, &code.bytes).unwrap();
+    text_records::set(&mut machine.sys, &mut machine.ext, true);
+    machine
+}
+
+fn run(machine: &mut Machine<JitCpu>) {
+    machine.cpu.set_reg(Reg::Eip, CODE);
+    machine.cpu.set_reg(Reg::Esp, DATA + 0x3f00);
+    machine.cpu.set_reg(Reg::Esi, DATA + 32);
+    let mut dispatch = Dispatch {
+        sys: &mut machine.sys,
+        ext: &mut machine.ext,
+        parked: None,
+        yield_on_frame: false,
+        defer_work: false,
+        computation: false,
+    };
+    assert!(matches!(machine.cpu.run(&mut dispatch), Exit::Parked));
+}
+
+fn request(id: u32, rva: u32, bytes: &[u8]) -> Request {
+    let esi = Register {
+        index: 6,
+        shift: 0,
+        width: 4,
+    };
+    let span = Span {
+        address: Address {
+            base: Some(esi),
+            index: None,
+            scale: 1,
+            displacement: 0,
+            word: false,
+            fs: false,
+        },
+        operand: false,
+        length: Length::Terminated { unit: 1 },
+    };
+    Request {
+        id,
+        image: Some((CODE, 0x4000)),
+        rva,
+        bytes: bytes.to_vec(),
+        timing: Timing::Inputs,
+        spans: [Some(span), None],
+    }
+}
+
+// spec: EXEC-PROBE-1 WINE-UNIX-8
+#[test]
+fn hits_join_host_records_in_commit_order() {
+    for native in [true, false] {
+        let mut machine = machine(native);
+        let bindings = install(&mut machine, &[request(7, LOAD, &[0x8b, 0x06])]);
+        assert_eq!(bindings[0].at, Ok(CODE + LOAD));
+        for _ in 0..3 {
+            run(&mut machine);
+        }
+        let thread = machine.sys.contexts[machine.sys.current as usize].tid;
+        let records = text_records::take(&mut machine.ext).records;
+        let sequences: Vec<u64> = records.iter().map(TextRecord::sequence).collect();
+        assert_eq!(sequences, (0..10).collect::<Vec<_>>());
+        let TextRecord::Probes(installed) = &records[0] else {
+            panic!("{:?}", records[0]);
+        };
+        assert_eq!((installed.generation, &installed.bindings), (1, &bindings));
+        for round in records[1..].chunks(3) {
+            let [
+                TextRecord::Glyph(_),
+                TextRecord::Probe(hit),
+                TextRecord::Glyph(_),
+            ] = round
+            else {
+                panic!("native {native}: {round:?}");
+            };
+            assert_eq!((hit.probe, hit.generation, hit.thread), (7, 1, thread));
+            assert_eq!((hit.pc, hit.regs[6]), (CODE + LOAD, DATA + 32));
+            let span = hit.spans[0].as_ref().unwrap();
+            assert_eq!(
+                (span.bytes.as_slice(), span.end),
+                (&b"Hi"[..], End::Terminated)
+            );
+        }
+    }
+}
+
+// spec: EXEC-PROBE-1
+#[test]
+fn probes_are_bound_only_where_the_guest_runs_their_bytes() {
+    let mut machine = machine(true);
+    machine
+        .sys
+        .redirects
+        .insert(CODE + 0x100, (CODE, vec![0x55, 0x8b, 0xec].into()));
+    let elsewhere = |request: Request, image| Request { image, ..request };
+    let bindings = install(
+        &mut machine,
+        &[
+            request(1, LOAD, &[0x8b, 0x06]),
+            request(1, LOAD, &[0x8b, 0x06]),
+            elsewhere(request(2, LOAD, &[0x8b, 0x06]), None),
+            request(3, 0x3fff, &[0x8b, 0x06]),
+            elsewhere(request(4, 0, &[0x8b, 0x06]), Some((DATA, 0x4000))),
+            request(5, LOAD, &[0x8b, 0x07]),
+            request(6, 0x101, &[0x00]),
+            request(7, LOAD - 6, &[0xff, 0x15, 0x10, 0x00, 0x41, 0x00]),
+        ],
+    );
+    let at: Vec<_> = bindings.iter().map(|binding| binding.at.clone()).collect();
+    assert_eq!(
+        &at[..7],
+        &[
+            Ok(CODE + LOAD),
+            Err(Unbound::Duplicate),
+            Err(Unbound::NoImage),
+            Err(Unbound::OutsideImage),
+            Err(Unbound::NotExecutable),
+            Err(Unbound::Differs),
+            Err(Unbound::Replaced),
+        ]
+    );
+    // Translated code cannot see an indirect call commit.
+    assert!(matches!(at[7], Err(Unbound::Refused(_))), "{:?}", at[7]);
+}
+
+// spec: EXEC-PROBE-1 WINE-UNIX-8
+#[test]
+fn a_probe_whose_bytes_change_reports_once_and_then_nothing() {
+    for native in [true, false] {
+        let mut machine = machine(native);
+        install(&mut machine, &[request(7, LOAD, &[0x8b, 0x06])]);
+        run(&mut machine);
+        // mov eax, [esi] becomes mov eax, [edi], which reads the same.
+        machine.cpu.write(CODE + LOAD, &[0x8b, 0x07]).unwrap();
+        machine.cpu.set_reg(Reg::Edi, DATA + 32);
+        run(&mut machine);
+        run(&mut machine);
+        let kinds: Vec<&str> = text_records::take(&mut machine.ext)
+            .records
+            .iter()
+            .map(|record| match record {
+                TextRecord::Probes(_) => "installed",
+                TextRecord::Glyph(_) => "glyph",
+                TextRecord::Probe(_) => "hit",
+                TextRecord::Stale(stale) => {
+                    assert_eq!((stale.probe, stale.generation), (7, 1));
+                    "stale"
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected = [
+            "installed",
+            "glyph",
+            "hit",
+            "glyph",
+            "glyph",
+            "stale",
+            "glyph",
+            "glyph",
+            "glyph",
+        ];
+        assert_eq!(kinds, expected, "native {native}");
+    }
+}

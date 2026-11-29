@@ -38,6 +38,7 @@ pub mod memory;
 pub mod native_region;
 #[doc(hidden)]
 pub mod perf_map;
+pub mod probe;
 pub mod quick;
 #[doc(hidden)]
 pub mod shared_memory;
@@ -108,6 +109,9 @@ pub struct CpuState {
     /// Nonzero once guest code loaded a shared clock field ([`shared_clock`])
     /// since the owner last took it with `Guest::take_clock_read`.
     pub clock_read: u64,
+    /// The probed REP instruction this thread is between elements of.
+    #[doc(hidden)]
+    pub probe: Option<Box<probe::Pending>>,
 }
 
 /// Windows' shared clock fields in KUSER_SHARED_DATA: the tick counts,
@@ -136,6 +140,7 @@ impl Default for CpuState {
             last_indirect_branch: IndirectBranch::default(),
             lazy_flags: [0; 4],
             clock_read: 0,
+            probe: None,
         }
     }
 }

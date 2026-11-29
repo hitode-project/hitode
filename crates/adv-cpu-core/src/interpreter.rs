@@ -18,6 +18,7 @@ use iced_x86::{
 
 use crate::integer::{AF, Address, CF, OF, Operand, PF, Reg, SF, ZF, condition_true, mask, signed};
 use crate::memory::SHARED;
+use crate::probe::Probes;
 use crate::{CpuState, EXEC, Memory, PAGE_SIZE, READ, WRITE};
 
 mod first_visit;
@@ -210,6 +211,7 @@ pub struct Interpreter {
     /// Discovery and tracing observe every transfer before windows may loop.
     pub observe_transfers: bool,
     pub yield_on_spin: bool,
+    probes: Probes,
 }
 
 impl Default for Interpreter {
@@ -236,6 +238,7 @@ impl Interpreter {
             frame_rep_elements: 0,
             observe_transfers: false,
             yield_on_spin: false,
+            probes: Probes::default(),
         }
     }
 
@@ -269,11 +272,39 @@ impl Interpreter {
         memory: &mut Memory,
         max_units: u32,
     ) -> Execution {
+        self.run_instruction(state, memory, max_units).0
+    }
+
+    /// Install `probes` in place of the installed ones. Cached blocks end
+    /// before every probed instruction, so the owner runs each one alone.
+    pub fn set_probes(&mut self, mut probes: Probes) {
+        probes.succeed(&self.probes);
+        self.probes = probes;
+        self.clear_cache();
+    }
+
+    pub fn probes(&self) -> &Probes {
+        &self.probes
+    }
+
+    pub fn probes_mut(&mut self) -> &mut Probes {
+        &mut self.probes
+    }
+
+    /// `run_chunk`, also telling whether the instruction is a REP string
+    /// instruction, which may stop between its elements.
+    pub fn run_instruction(
+        &mut self,
+        state: &mut CpuState,
+        memory: &mut Memory,
+        max_units: u32,
+    ) -> (Execution, bool) {
         if max_units == 0 {
-            return Execution {
+            let execution = Execution {
                 step: Step::Executed,
                 units: 0,
             };
+            return (execution, false);
         }
         let pc = state.eip;
         let decoded = if let Some(entry) = self
@@ -302,7 +333,14 @@ impl Interpreter {
             *retired += retired_instruction(&decoded, execution, state, pc);
             self.frame_rep_elements += rep_elements(&decoded, count, state);
         }
-        execution
+        let repeating = matches!(
+            decoded,
+            Decoded::Ready(Predecoded {
+                action: Action::String(StringOp { repeat: true, .. }),
+                ..
+            })
+        );
+        (execution, repeating)
     }
 
     /// Execute a bounded predecoded window. This is internal to Executor:
@@ -363,7 +401,8 @@ impl Interpreter {
         }) {
             pointer
         } else {
-            let mut block = DecodedBlock::fetch(memory, pc, native, &mut self.decodes);
+            let mut block =
+                DecodedBlock::fetch(memory, pc, native, &self.probes, &mut self.decodes);
             if self.capacity == 0 {
                 return block.execute_observed(
                     state,
@@ -976,6 +1015,7 @@ impl DecodedBlock {
         memory: &mut Memory,
         start: u32,
         native: Option<(&BTreeMap<u32, u32>, u64)>,
+        probes: &Probes,
         decodes: &mut u64,
     ) -> Self {
         let mut block = Self {
@@ -997,7 +1037,7 @@ impl DecodedBlock {
             // Check all forms, including SSE/MMX, only while building the block.
             // x87 fallbacks remain contiguous because they have no native entry.
             if !block.instructions.is_empty()
-                && native.is_some_and(|(entries, _)| entries.contains_key(&pc))
+                && (native.is_some_and(|(entries, _)| entries.contains_key(&pc)) || probes.at(pc))
             {
                 break;
             }

@@ -12,6 +12,7 @@ mod files;
 mod fonts;
 mod host;
 mod installed;
+mod probes;
 mod registry;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
@@ -26,6 +27,7 @@ pub use debug::{
 };
 pub use host::Host;
 pub use installed::Installed;
+pub use probes::TextProbe;
 pub use registry::{RegistryReport, RegistryWatch};
 
 /// Whether the in-process Wine server has been started in this process.
@@ -1005,6 +1007,8 @@ impl Session {
                 return Stop::Failed(error);
             }
             let before = self.presented_frames();
+            // Images mapped in the last slice take their text probes now.
+            probes::refresh(&mut self.machine);
             let started = Instant::now();
             let result =
                 if let Some(code) = self.machine.sys.process_identity.completion.exit_code() {
@@ -1600,8 +1604,11 @@ impl Session {
     }
 
     /// Starts or stops keeping text records (WINE-UNIX-8). Stopping discards
-    /// the records not yet taken.
+    /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
+        if !enabled {
+            probes::set(&mut self.machine, Vec::new());
+        }
         let machine = &mut self.machine;
         super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
         if !enabled {
@@ -1617,6 +1624,14 @@ impl Session {
     /// font, from the font's cmap; empty for an unknown font or glyph.
     pub fn glyph_characters(&mut self, font: u32, glyph: u32) -> Vec<u32> {
         super::fonts::glyph_characters(&mut self.machine.ext, font, glyph)
+    }
+
+    /// Installs `probes` in place of the text probes (EXEC-PROBE-1), each
+    /// in the mapped image its file name names. Their hits join the text
+    /// records, which must be on. When the mapped images change, they are
+    /// bound again before the next slice runs.
+    pub fn set_text_probes(&mut self, probes: Vec<TextProbe>) -> Vec<adv_machine::probes::Binding> {
+        probes::set(&mut self.machine, probes)
     }
 
     /// Text records kept since the last call; empty while records are off.
