@@ -6,7 +6,7 @@
 use adv_runtime::wine::session::{Config, Host, SessionOptions, Stop, TextProbe};
 use adv_runtime::wine::text_records::{
     Code, DrawnLine, Effect, Map, MoveKind, MovedPixels, Plane, Store, TextBatch, TextRecord,
-    evidence::Evidence,
+    geometry::Geometry,
 };
 use std::{
     path::PathBuf,
@@ -44,7 +44,7 @@ fn in_child(child: &str) {
     assert!(status.success(), "{child}");
 }
 
-// spec: WINE-UNIX-8 WINE-UNIX-12
+// spec: WINE-UNIX-8
 #[test]
 fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied() {
     in_child("drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child");
@@ -287,12 +287,6 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
                 [0, 0, 160, 96],
                 Some(Map::offset(0, 0))
             ),
-            (
-                MoveKind::Copy,
-                memory(moves[3].source).bits,
-                [0, 0, 160, 24],
-                Some(Map::offset(0, 0))
-            ),
         ],
         "{moves:#?}"
     );
@@ -304,25 +298,6 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
     assert_ne!(blended.bits, dib.bits);
     assert_eq!((converted_copy.bits, converted_copy.bpp), (converted, 24));
     assert!(moves.iter().all(|moved| moved.thread == thread));
-
-    // The copy found line 3's glyphs changed in the DIB and overwrote them.
-    let changed: Vec<_> = batch
-        .records
-        .iter()
-        .filter_map(|record| match record {
-            TextRecord::Overwrite(o) if o.store == Store::Memory(dib) => Some((o.rect, o.effect)),
-            _ => None,
-        })
-        .collect();
-    let crossed = |ink: [i32; 4]| ink[1] < 62 && ink[3] > 60 && ink[0] < 40;
-    let expected: Vec<_> = lines[3]
-        .glyphs
-        .iter()
-        .filter(|glyph| crossed(glyph.ink))
-        .map(|glyph| (glyph.ink, Effect::Unknown))
-        .collect();
-    assert!(!expected.is_empty(), "{:?}", lines[3]);
-    assert_eq!(changed, expected);
 
     // A fill and a blit without text over the window's text overwrite it.
     let overwrites: Vec<_> = batch
@@ -343,8 +318,8 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
 
     // The window shows the lines copied to it whole, less what the fill
     // and the blit covered, and the line drawn on it.
-    let mut evidence = Evidence::default();
-    evidence.take(&batch);
+    let mut geometry = Geometry::default();
+    geometry.take(&batch);
     let surface = Plane {
         bits: window.bits,
         stride: window.stride as i32,
@@ -352,7 +327,7 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
         origin: [0, 0],
         size: window.size.map(|v| v as i32),
     };
-    let runs = evidence.runs(Store::Memory(surface), [0, 0, 200, 120]);
+    let runs = geometry.runs(Store::Memory(surface), [0, 0, 200, 120]);
     let shown: Vec<_> = runs
         .iter()
         .map(|run| {
@@ -364,12 +339,8 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
             (line, held, run.complete)
         })
         .collect();
-    // The fill covered line 0, and the guest's own paint line 3.
-    assert!(
-        !shown.iter().any(|(line, _, _)| [0, 3].contains(line)),
-        "{shown:?}"
-    );
-    for line in [1, 2, 4, 5] {
+    assert!(!shown.iter().any(|(line, _, _)| *line == 0), "{shown:?}");
+    for line in [1, 2, 3, 4, 5] {
         let count = lines[line].glyphs.len();
         let whole = (line, (0..count).collect::<Vec<_>>(), true);
         assert!(shown.contains(&whole), "{line}: {shown:?}");
@@ -382,50 +353,6 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
         copied.at,
         [2 + 10, i64::from(lines[1].glyphs[0].origin[1]) + 4]
     );
-
-    // The guest's own copy is found glyph by glyph where the blit read it,
-    // 8 right and 2 down of where the lines were drawn, and the blit
-    // carries what was found.
-    let recall = moves[3].source;
-    let found: Vec<_> = batch
-        .records
-        .iter()
-        .filter_map(|record| match record {
-            TextRecord::Found(found) => Some(found),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        found.iter().all(|found| found.store == recall),
-        "{found:#?}"
-    );
-    let moved = |r: [i32; 4]| [r[0] + 8, r[1] + 2, r[2] + 8, r[3] + 2];
-    let mut held = Vec::new();
-    for found in &found {
-        let line = lines
-            .iter()
-            .position(|line| line.sequence == found.line)
-            .unwrap();
-        let origin = lines[line].glyphs[0].origin;
-        assert_eq!(found.at, [origin[0] + 8, origin[1] + 2]);
-        for glyph in &found.glyphs {
-            let drawn = &lines[line].glyphs[glyph.index];
-            assert_eq!((glyph.code, glyph.rect), (drawn.code, moved(drawn.ink)));
-            held.push((line, glyph.index));
-        }
-    }
-    // Line 0's あ has the same pixels as line 4's, which was drawn by
-    // glyph index: two codes share the image, so only A is found.
-    assert_eq!(held, [(0, 1)]);
-    let shown = evidence.runs(moves[3].destination, [0, 0, 160, 24]);
-    let shown: Vec<_> = shown
-        .iter()
-        .map(|run| {
-            let line = lines.iter().position(|l| l.sequence == run.line).unwrap();
-            (line, run.glyphs.iter().map(|g| g.0).collect::<Vec<_>>())
-        })
-        .collect();
-    assert_eq!(shown, [(0, vec![1])]);
 }
 
 /// Run the authored probe `exe` to its exit in a session with text records
@@ -510,11 +437,11 @@ fn recorded_with(
 /// The text of each run all of `store` shows after `batch`, and its place.
 #[cfg(feature = "gpu")]
 fn shown(batch: &TextBatch, store: Store) -> Vec<(String, [i64; 2])> {
-    let mut evidence = Evidence::default();
-    evidence.take(batch);
+    let mut geometry = Geometry::default();
+    geometry.take(batch);
     let all = [0, 0, i32::MAX, i32::MAX];
     let lines = lines(batch);
-    evidence
+    geometry
         .runs(store, all)
         .iter()
         .map(|run| {
@@ -675,7 +602,7 @@ fn text_drawn_on_a_d3d9_surface_is_recorded_up_to_the_window_child() {
     }));
 }
 
-// spec: WINE-UNIX-8 WINE-UNIX-10
+// spec: WINE-UNIX-8
 #[cfg(feature = "gpu")]
 #[test]
 fn a_d3d9_draw_that_samples_a_text_texture_is_recorded_with_its_map() {
@@ -686,15 +613,7 @@ fn a_d3d9_draw_that_samples_a_text_texture_is_recorded_with_its_map() {
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn a_d3d9_draw_that_samples_a_text_texture_is_recorded_with_its_map_child() {
-    let batch = recorded_with("text-records-d3d9.exe", true, |session| {
-        let serial = session.presented_frames();
-        assert!(session.take_text_frames().is_empty());
-        session.text_frame_delivered(serial);
-        let frames = session.take_text_frames();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].serial, serial);
-        assert_eq!(frames[0].windows[0].selections.len(), 1);
-    });
+    let batch = recorded("text-records-d3d9.exe", true);
     let moves = moves(&batch);
     let kinds: Vec<_> = moves.iter().map(|moved| moved.kind).collect();
     assert_eq!(

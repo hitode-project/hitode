@@ -4,7 +4,7 @@ use super::super::text_hooks::{self, LayoutSource};
 use super::super::text_lines::{Assembly, Role, Ruby, Signals, role};
 use adv_machine::Ext;
 use adv_machine::text_records::{
-    self, Code, DrawnLine, Plane, Store, TextRecord, evidence::Evidence,
+    self, Code, DrawnLine, Plane, Store, TextRecord, geometry::Geometry,
 };
 use adv_nt::identity::{Images, fnv1a64};
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ pub(super) struct Output {
     streams: BTreeMap<u64, Stream>,
     ready: Vec<TextDelivery>,
     drawn: BTreeMap<u64, DrawnLine>,
-    geometry: Evidence,
+    geometry: Geometry,
     page: u64,
     pointer: Option<[i32; 2]>,
     speaker: Option<String>,

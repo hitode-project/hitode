@@ -304,7 +304,7 @@ pub(super) fn render(
         return Outcome::Return(0);
     };
     let dib = env.cpu.read_u32(dev).unwrap() == data(env, |l| l.dib_driver).unwrap();
-    let recorded = if text_records::records(env.ext).is_some() {
+    if text_records::records(env.ext).is_some() {
         let plane = dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib));
         let codes = codes.into_iter().map(|(_, unit)| {
             if indices {
@@ -314,16 +314,9 @@ pub(super) fn render(
             }
         });
         record_line(env, hdc, &request, plane, &run, opaque, codes);
-        plane
-    } else {
-        None
-    };
+    }
     if dib {
-        let outcome = compose(env, dev, &run);
-        if let Some(plane) = recorded {
-            printed(env, plane);
-        }
-        return outcome;
+        return compose(env, dev, &run);
     }
     // Metafile/path/printer drivers receive the positioned glyph run, and obtain
     // contours through our font driver when converting the run into a path.
@@ -430,18 +423,6 @@ fn record_line(
             })
             .collect(),
     }));
-}
-/// Print the recorded cells on `plane` once composition wrote their pixels.
-fn printed(env: &mut Env<'_>, plane: Plane) {
-    if text_records::records(env.ext).is_none() {
-        return;
-    }
-    let thread = text_records::thread(env);
-    let mut read = |at, bytes: &mut [u8]| env.cpu.read(at, bytes).is_ok();
-    let sources = text_records::records(env.ext)
-        .map(|mut records| records.composed(thread, plane, &mut read))
-        .unwrap_or_default();
-    text_records::witness_sources(env, plane, &sources);
 }
 /// The device rectangle `glyph`'s bitmap covers when drawn at `origin`.
 fn ink(glyph: &text::Glyph, origin: [i32; 2]) -> [i32; 4] {
@@ -588,11 +569,7 @@ pub(super) fn driver_output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
         point[0] += advance[0];
         point[1] += advance[1];
     }
-    let outcome = compose(env, a[0], &run);
-    // A forwarding driver's line was recorded before it reached this DIB.
-    let plane = plane(env, a[0] + layout::dibdev::dib);
-    printed(env, plane);
-    outcome
+    compose(env, a[0], &run)
 }
 pub(super) enum Drawing {
     Text {

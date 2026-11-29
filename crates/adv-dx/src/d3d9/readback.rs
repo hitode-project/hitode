@@ -965,7 +965,7 @@ fn publish_pixels(env: &mut Env<'_>, transfer: &PendingTransfer, pixels: &[u8]) 
         let map = Some(adv_machine::text_records::Map::offset(0, 0));
         for &rect in &transfer.regions {
             let readback = adv_machine::text_records::MoveKind::Readback;
-            noter.moved(env.ext, env.cpu, readback, destination, rect, source, map);
+            noter.moved(env.ext, readback, destination, rect, source, map);
         }
     }
     0

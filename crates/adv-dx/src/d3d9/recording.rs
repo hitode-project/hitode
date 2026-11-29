@@ -1019,16 +1019,11 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
     crate::text::presented(env, source, p.hDeviceWindow, destination, map);
 }
 
-fn window_presented(env: &Env<'_>, owner: Id, serial: u64) {
+fn window_presented(env: &Env<'_>, owner: Id) {
     if let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, owner) {
         let provider = env.ext.get::<State>().provider;
         let window = device.parameters.hDeviceWindow;
         (provider.window_presented)(env.ext, window);
-        if crate::text::on(env)
-            && let Some((w, h)) = (provider.window)(env.ext, &env.sys.objects, window)
-        {
-            crate::text::stage_frame(env, serial, window, Rect { x: 0, y: 0, w, h });
-        }
     }
 }
 
@@ -1059,7 +1054,7 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     if repeat && !verify {
         let provider = env.ext.get::<State>().provider;
         let serial = (provider.repeat)(env.ext, *surface)?;
-        window_presented(env, *owner, serial);
+        window_presented(env, *owner);
         env.ext.get_mut::<State>().frames.eliminated_frames += 1;
         finish(
             env,
@@ -1128,7 +1123,7 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let Completion::Presented(serial, _) = completion else {
             unreachable!()
         };
-        window_presented(env, *owner, serial);
+        window_presented(env, *owner);
         let visible =
             (env.ext.get::<State>().provider.presentation_serial)(env.ext).map(|_| serial);
         frame(env, *owner).presented = Some((completion, visible));

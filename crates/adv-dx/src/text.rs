@@ -142,8 +142,7 @@ pub(crate) fn drew(
         if sources.is_empty() && reads.contains(&target) {
             continue;
         }
-        // Device resources only: no guest memory to read.
-        records.drew(thread, kind, resource(target), rect, &sources, None);
+        records.drew(thread, kind, resource(target), rect, &sources);
     }
 }
 
@@ -152,19 +151,6 @@ pub(crate) fn presented(env: &Env<'_>, source: Store, window: u32, rect: Rect, m
     let destination = Store::Window(window);
     let rect = corners(rect);
     text_records::moved(env, MoveKind::Present, destination, rect, source, Some(map));
-}
-
-pub(crate) fn stage_frame(env: &Env<'_>, serial: u64, window: u32, rect: Rect) {
-    if let Some(mut records) = text_records::records(env.ext) {
-        records.stage_frame(
-            serial,
-            &[text_records::Root {
-                window,
-                store: Store::Window(window),
-                rect: corners(rect),
-            }],
-        );
-    }
 }
 
 /// Text records' handle where a handler has split its `Env`: the calling
@@ -183,12 +169,11 @@ impl Noter {
         })
     }
 
-    /// Note a move; `cpu` reads the guest memory it read or wrote.
+    /// Note a completed move.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn moved(
         self,
         ext: &Ext,
-        cpu: &dyn adv_cpu::backend::Guest,
         kind: MoveKind,
         destination: Store,
         rect: Rect,
@@ -196,17 +181,8 @@ impl Noter {
         map: Option<Map>,
     ) {
         if let Some(mut records) = text_records::records(ext) {
-            let mut read = |at, bytes: &mut [u8]| cpu.read(at, bytes).is_ok();
             let rect = corners(rect);
-            records.moved(
-                self.thread,
-                kind,
-                destination,
-                rect,
-                source,
-                map,
-                Some(&mut read),
-            );
+            records.moved(self.thread, kind, destination, rect, source, map);
         }
     }
 }
@@ -328,17 +304,10 @@ impl SurfaceMoves {
     }
 
     /// End the call: note its writes, naming the screen by `window`.
-    pub(crate) fn end(&mut self, env: &Env<'_>, window: Option<u32>, serial: Option<u64>) {
+    pub(crate) fn end(&mut self, env: &Env<'_>, window: Option<u32>) {
         for write in self.0.take().into_iter().flatten() {
             match write {
-                SurfaceWrite::Move(moved) => {
-                    moved.note(env, window);
-                    if moved.kind == MoveKind::Present
-                        && let Some((window, serial)) = window.zip(serial)
-                    {
-                        stage_frame(env, serial, window, moved.rect);
-                    }
-                }
+                SurfaceWrite::Move(moved) => moved.note(env, window),
                 SurfaceWrite::Fill(store, rect, effect) => {
                     text_records::overwrote(env, store, corners(rect), effect)
                 }

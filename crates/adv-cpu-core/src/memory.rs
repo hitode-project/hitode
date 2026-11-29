@@ -184,14 +184,6 @@ pub struct LearningWrites {
     pub protection_switches: u64,
 }
 
-/// A bounded, immutable copy of code at a committed writer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WriterCode {
-    pub base: u32,
-    pub writer: u32,
-    pub bytes: Vec<u8>,
-}
-
 impl WriteWatch {
     fn pages(&self) -> std::ops::Range<usize> {
         self.range.start / PAGE_SIZE..(self.range.end - 1) / PAGE_SIZE + 1
@@ -283,7 +275,6 @@ pub struct Memory {
     /// Caller matches for the instruction being replayed on the owner.
     write_callers: Vec<(u64, usize)>,
     write_stops: Vec<WriteStop>,
-    learning_sites: Vec<(u64, u32, u64)>,
     /// What ended write watches, oldest first, until the owner takes them.
     write_events: Vec<WriteEvent>,
     plain_pages: Vec<Cell<u64>>,
@@ -603,26 +594,6 @@ impl Memory {
         self.learning_writes
     }
 
-    pub fn learning_writer(&mut self, watch: u64) -> Option<u32> {
-        let at = self
-            .learning_sites
-            .iter()
-            .position(|&(id, _, _)| id == watch)?;
-        let (_, writer, generation) = self.learning_sites.remove(at);
-        (self.code_generation == generation).then_some(writer)
-    }
-
-    /// Sample code beginning at the named instruction, without paging it in.
-    pub fn sample_writer(&self, writer: u32, limit: usize) -> WriterCode {
-        let mut bytes = [0; 15];
-        let (len, _) = self.peek(writer, &mut bytes[..limit.min(15)]);
-        WriterCode {
-            base: writer,
-            writer,
-            bytes: bytes[..len].to_vec(),
-        }
-    }
-
     /// A bulk stack store needs instruction replay to name its writer.
     pub fn learning_write_meets(&self, address: u32, len: usize) -> bool {
         self.range(address, len).is_ok_and(|range| {
@@ -806,7 +777,6 @@ impl Memory {
         let base = self.base as usize;
         let events = &mut self.write_events;
         let counts = &mut self.learning_writes;
-        let sites = &mut self.learning_sites;
         let stops = &mut self.write_stops;
         let generation = self.code_generation;
         let callers = &self.write_callers;
@@ -835,17 +805,13 @@ impl Memory {
                     return true;
                 }
                 counts.consumed += 1;
-                if let Some(pc) = pc {
-                    if learning.stop_on_commit {
-                        stops.push(WriteStop {
-                            watch: watch.watch,
-                            address: (met.start + base) as u32,
-                            len: met.len() as u32,
-                            writer: pc,
-                        });
-                    } else {
-                        sites.push((watch.watch, pc, generation));
-                    }
+                if let Some(pc) = pc.filter(|_| learning.stop_on_commit) {
+                    stops.push(WriteStop {
+                        watch: watch.watch,
+                        address: (met.start + base) as u32,
+                        len: met.len() as u32,
+                        writer: pc,
+                    });
                 }
                 learned = true;
             }
@@ -1026,7 +992,6 @@ impl Memory {
             learning_writes: Default::default(),
             write_callers: Vec::new(),
             write_stops: Vec::new(),
-            learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * (len / PAGE_SIZE).div_ceil(64)],
             window_spans: None,
@@ -1087,7 +1052,6 @@ impl Memory {
             learning_writes: Default::default(),
             write_callers: Vec::new(),
             write_stops: Vec::new(),
-            learning_sites: Vec::new(),
             write_events: Vec::new(),
             plain_pages: vec![Cell::new(0); 3 * plain_pages.div_ceil(64)],
             window_spans: None,

@@ -116,10 +116,6 @@ int main(void)
                                    &identity);
     if (bytes == GDI_ERROR || !bytes) ExitProcess(1);
     out.dwrite_glyph = dwrite_glyph();
-    /* "D" is the second line of the DrawText at y 38, so rows 60..62 cross it. */
-    GdiFlush();
-    for (int y = 60; y < 62; y++)
-        for (int x = 0; x < 40; x++) pixels[y * 160 + x] = 0x00ffffff;
 
     WNDCLASSA cls = {0};
     cls.lpfnWndProc = DefWindowProcA;
@@ -150,15 +146,6 @@ int main(void)
     RECT filled = {10, 4, 40, 20};
     if (!FillRect(window, &filled, GetStockObject(WHITE_BRUSH))) ExitProcess(8);
     if (!BitBlt(window, 40, 4, 32, 16, plain, 0, 0, SRCCOPY)) ExitProcess(8);
-    DWORD *recalled;
-    HDC recall = dib_dc(160, 24, &recalled);
-    HDC shown = dib_dc(160, 24, 0);
-    GdiFlush();
-    for (int y = 0; y < 20; y++)
-        CopyMemory(&recalled[(y + 2) * 160 + 8], &pixels[y * 160], 150 * sizeof *pixels);
-    if (!BitBlt(shown, 0, 0, 160, 24, recall, 0, 0, SRCCOPY)) ExitProcess(9);
-    GdiFlush();
-
     out.glyph = (DWORD)(UINT_PTR)glyph;
     out.glyph_bytes = bytes;
     out.first_index = indices[0];

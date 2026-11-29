@@ -1,13 +1,15 @@
 //! Bind learned setters by image, relative address and code fingerprint.
 
-use super::{probes, text_candidates::write_record};
+use super::probes;
 use adv_cpu::backend::{Guest, Prot};
 use adv_machine::probes::{Address, Dependency, Length, Reg, Request, Span, Timing};
 use adv_machine::{Ext, Machine};
 use adv_nt::identity::{Images, fnv1a64};
 use iced_x86::{Decoder, DecoderOptions};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const FINGERPRINT_BYTES: usize = 16;
 const MAGIC: [u8; 4] = *b"TXH1";
@@ -173,6 +175,27 @@ impl Recipes {
     }
 }
 
+fn write_record(path: &Path, record: &[u8]) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap();
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".{}-{serial}", std::process::id()));
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+    {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    if file.write_all(record).is_err() || std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+}
+
 pub(super) fn configured(ext: &Ext) -> Option<&Recipes> {
     ext.try_get::<Option<Recipes>>()?.as_ref()
 }
@@ -201,11 +224,9 @@ pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
         let key = image.candidate_key();
         for (&(_, rva), &recipe) in recipes.saved.range((key, 0)..=(key, u32::MAX)) {
             if let Some(request) = recipe.request(&machine.cpu, id, (image.base, image.size), rva) {
-                learned.push(probes::Automatic {
+                learned.push(probes::Learned {
                     request,
                     image_instance: image.instance,
-                    selector: None,
-                    startup: None,
                 });
                 id += 1;
             }

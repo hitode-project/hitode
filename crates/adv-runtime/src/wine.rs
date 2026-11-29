@@ -37,7 +37,6 @@ mod sound;
 mod text_hooks;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod text_lines;
-mod text_sources;
 mod video;
 pub mod winmm;
 mod xaudio2;

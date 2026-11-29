@@ -418,7 +418,7 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
-    // spec: NAT-ID-1 WINE-UNIX-13
+    // spec: NAT-ID-1
     #[test]
     fn the_same_address_can_hold_a_new_image_instance() {
         let mut ext = Ext::default();

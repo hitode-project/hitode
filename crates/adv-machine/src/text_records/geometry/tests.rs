@@ -73,8 +73,8 @@ fn overwrite(store: Store, rect: [i32; 4]) -> TextRecord {
 }
 
 /// The text of each run `rect` of `store` holds, and whether it is complete.
-fn shown(evidence: &Evidence, store: Store, rect: [i32; 4]) -> Vec<(String, bool, [i64; 2])> {
-    evidence
+fn shown(geometry: &Geometry, store: Store, rect: [i32; 4]) -> Vec<(String, bool, [i64; 2])> {
+    geometry
         .runs(store, rect)
         .into_iter()
         .map(|run| {
@@ -93,29 +93,25 @@ fn shown(evidence: &Evidence, store: Store, rect: [i32; 4]) -> Vec<(String, bool
 
 const ALL: [i32; 4] = [0, 0, 1000, 1000];
 
-// spec: WINE-UNIX-8 WINE-UNIX-12
+// spec: WINE-UNIX-8
 #[test]
 fn a_drawn_line_is_shown_where_it_was_drawn() {
     let dib = Store::Memory(plane(0x10000, 1024));
-    let mut evidence = Evidence::default();
-    evidence.follow(&line(1, plane(0x10000, 1024), 4, "A B"));
-    assert_eq!(shown(&evidence, dib, ALL), [("A B".into(), true, [4, 20])]);
-    let clipped = &evidence.runs(dib, [6, 0, 100, 100])[0];
-    assert_eq!(
-        clipped.statement.as_deref(),
-        Some(&[Code::Unicode(65), Code::Unicode(32), Code::Unicode(66)][..])
-    );
+    let mut geometry = Geometry::default();
+    geometry.follow(&line(1, plane(0x10000, 1024), 4, "A B"));
+    assert_eq!(shown(&geometry, dib, ALL), [("A B".into(), true, [4, 20])]);
+    let clipped = &geometry.runs(dib, [6, 0, 100, 100])[0];
     assert_eq!(
         clipped.glyphs.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
         [1, 2]
     );
     // A query that cuts the first glyph holds only the rest.
     assert_eq!(
-        shown(&evidence, dib, [6, 0, 100, 100]),
+        shown(&geometry, dib, [6, 0, 100, 100]),
         [(" B".into(), false, [4, 20])]
     );
     // A query holding only the space shows nothing.
-    assert_eq!(shown(&evidence, dib, [14, 0, 24, 100]), []);
+    assert_eq!(shown(&geometry, dib, [14, 0, 24, 100]), []);
 }
 
 // spec: WINE-UNIX-8
@@ -123,9 +119,9 @@ fn a_drawn_line_is_shown_where_it_was_drawn() {
 fn copies_carry_whole_glyphs_and_replace_what_they_cover() {
     let dib = plane(0x10000, 1024);
     let window = Store::Memory(plane(0x80000, 800));
-    let mut evidence = Evidence::default();
-    evidence.follow(&line(1, dib, 0, "AB"));
-    evidence.follow(&line(2, plane(0x80000, 800), 100, "Z"));
+    let mut geometry = Geometry::default();
+    geometry.follow(&line(1, dib, 0, "AB"));
+    geometry.follow(&line(2, plane(0x80000, 800), 100, "Z"));
     // BitBlt of dib (0, 0)..(15, 30) to the window at (50, 5): the copy cuts B.
     let map = Map::offset(-50, -5);
     let copy = moved(
@@ -135,9 +131,9 @@ fn copies_carry_whole_glyphs_and_replace_what_they_cover() {
         Store::Memory(dib),
         map,
     );
-    evidence.follow(&copy);
+    geometry.follow(&copy);
     assert_eq!(
-        shown(&evidence, window, ALL),
+        shown(&geometry, window, ALL),
         [("Z".into(), true, [100, 20]), ("A".into(), false, [50, 25])]
     );
     // A second copy of the whole line over Z replaces it.
@@ -149,29 +145,29 @@ fn copies_carry_whole_glyphs_and_replace_what_they_cover() {
         Store::Memory(dib),
         map,
     );
-    evidence.follow(&copy);
+    geometry.follow(&copy);
     assert_eq!(
-        shown(&evidence, window, ALL),
+        shown(&geometry, window, ALL),
         [
             ("A".into(), false, [50, 25]),
             ("AB".into(), true, [100, 25])
         ]
     );
     // The source still holds its line.
-    assert_eq!(shown(&evidence, Store::Memory(dib), ALL)[0].0, "AB");
+    assert_eq!(shown(&geometry, Store::Memory(dib), ALL)[0].0, "AB");
 }
 
 // spec: WINE-UNIX-8
 #[test]
 fn overwrites_remove_the_glyphs_they_touch() {
     let dib = Store::Memory(plane(0x10000, 1024));
-    let mut evidence = Evidence::default();
-    evidence.follow(&line(1, plane(0x10000, 1024), 0, "ABC"));
-    evidence.follow(&overwrite(dib, [12, 15, 13, 16]));
-    assert_eq!(shown(&evidence, dib, ALL), [("AC".into(), false, [0, 20])]);
+    let mut geometry = Geometry::default();
+    geometry.follow(&line(1, plane(0x10000, 1024), 0, "ABC"));
+    geometry.follow(&overwrite(dib, [12, 15, 13, 16]));
+    assert_eq!(shown(&geometry, dib, ALL), [("AC".into(), false, [0, 20])]);
     // An overwrite that touches no ink keeps every glyph.
-    evidence.follow(&overwrite(dib, [0, 0, 100, 8]));
-    assert_eq!(shown(&evidence, dib, ALL).len(), 1);
+    geometry.follow(&overwrite(dib, [0, 0, 100, 8]));
+    assert_eq!(shown(&geometry, dib, ALL).len(), 1);
 }
 
 // spec: WINE-UNIX-8
@@ -185,11 +181,11 @@ fn bottom_up_rows_map_to_the_same_pixels() {
     };
     // The same bytes as a top-down plane: device row y is row 63 - y.
     let down = Store::Memory(plane(0x10000, 1024));
-    let mut evidence = Evidence::default();
-    evidence.follow(&line(1, up, 0, "A"));
+    let mut geometry = Geometry::default();
+    geometry.follow(&line(1, up, 0, "A"));
     // The ink rows 8..20 of the bottom-up plane are rows 44..56 top-down.
-    assert_eq!(shown(&evidence, down, [0, 44, 100, 56]).len(), 1);
-    assert_eq!(shown(&evidence, down, [0, 45, 100, 56]), []);
+    assert_eq!(shown(&geometry, down, [0, 44, 100, 56]).len(), 1);
+    assert_eq!(shown(&geometry, down, [0, 45, 100, 56]), []);
     // A copy out of the bottom-up plane keeps the glyph's orientation.
     let window = Store::Memory(plane(0x80000, 800));
     let copy = moved(
@@ -199,9 +195,9 @@ fn bottom_up_rows_map_to_the_same_pixels() {
         Store::Memory(up),
         Map::offset(0, 0),
     );
-    evidence.follow(&copy);
-    assert_eq!(shown(&evidence, window, ALL), [("A".into(), true, [0, 20])]);
-    assert_eq!(shown(&evidence, window, [0, 8, 40, 20]).len(), 1);
+    geometry.follow(&copy);
+    assert_eq!(shown(&geometry, window, ALL), [("A".into(), true, [0, 20])]);
+    assert_eq!(shown(&geometry, window, [0, 8, 40, 20]).len(), 1);
 }
 
 // spec: WINE-UNIX-8
@@ -217,9 +213,9 @@ fn device_moves_scale_glyphs_and_draws_add_to_their_target() {
         subresource: 0,
     });
     let window = Store::Window(7);
-    let mut evidence = Evidence::default();
-    evidence.follow(&line(1, dib, 0, "AB"));
-    evidence.follow(&line(2, plane(0x20000, 1024), 0, "C"));
+    let mut geometry = Geometry::default();
+    geometry.follow(&line(1, dib, 0, "AB"));
+    geometry.follow(&line(2, plane(0x20000, 1024), 0, "C"));
     let upload = moved(
         MoveKind::Upload,
         texture,
@@ -227,7 +223,7 @@ fn device_moves_scale_glyphs_and_draws_add_to_their_target() {
         Store::Memory(dib),
         Map::offset(0, 0),
     );
-    evidence.follow(&upload);
+    geometry.follow(&upload);
     let other = moved(
         MoveKind::Upload,
         Store::Resource(Resource {
@@ -238,13 +234,13 @@ fn device_moves_scale_glyphs_and_draws_add_to_their_target() {
         Store::Memory(plane(0x20000, 1024)),
         Map::offset(0, 0),
     );
-    evidence.follow(&other);
+    geometry.follow(&other);
     // Draw the first texture at twice its size, then the second beside it.
     let double = Map {
         scale: [0.5, 0.5],
         offset: [0.0, 0.0],
     };
-    evidence.follow(&moved(
+    geometry.follow(&moved(
         MoveKind::Draw,
         target,
         [0, 0, 128, 64],
@@ -256,7 +252,7 @@ fn device_moves_scale_glyphs_and_draws_add_to_their_target() {
         allocation: (3, 0),
         subresource: 0,
     });
-    evidence.follow(&moved(
+    geometry.follow(&moved(
         MoveKind::Draw,
         target,
         [200, 0, 264, 32],
@@ -270,20 +266,20 @@ fn device_moves_scale_glyphs_and_draws_add_to_their_target() {
         target,
         Map::offset(0, 0),
     );
-    evidence.follow(&present);
+    geometry.follow(&present);
     assert_eq!(
-        shown(&evidence, window, ALL),
+        shown(&geometry, window, ALL),
         [("C".into(), true, [200, 20]), ("AB".into(), true, [0, 40])]
     );
-    let runs = evidence.runs(window, ALL);
+    let runs = geometry.runs(window, ALL);
     assert_eq!(
         runs[1].glyphs,
         [(0, Code::Unicode(65)), (1, Code::Unicode(66))]
     );
     // A clear of the target leaves the window as it was presented.
-    evidence.follow(&overwrite(target, [0, 0, 640, 480]));
-    assert_eq!(shown(&evidence, window, ALL).len(), 2);
-    assert_eq!(shown(&evidence, target, ALL), []);
+    geometry.follow(&overwrite(target, [0, 0, 640, 480]));
+    assert_eq!(shown(&geometry, window, ALL).len(), 2);
+    assert_eq!(shown(&geometry, target, ALL), []);
 }
 
 // spec: WINE-UNIX-8
@@ -294,19 +290,19 @@ fn clipped_glyphs_and_dropped_records_are_not_shown() {
     if let TextRecord::Line(line) = &mut clipped {
         line.clip = Some([0, 0, 15, 100]);
     }
-    let mut evidence = Evidence::default();
-    evidence.follow(&clipped);
+    let mut geometry = Geometry::default();
+    geometry.follow(&clipped);
     assert_eq!(
-        shown(&evidence, Store::Memory(dib), ALL),
+        shown(&geometry, Store::Memory(dib), ALL),
         [("A".into(), false, [0, 20])]
     );
-    evidence.take(&TextBatch {
+    geometry.take(&TextBatch {
         records: vec![line(2, plane(0x20000, 1024), 0, "D")],
         dropped: 1,
     });
-    assert_eq!(shown(&evidence, Store::Memory(dib), ALL), []);
+    assert_eq!(shown(&geometry, Store::Memory(dib), ALL), []);
     assert_eq!(
-        shown(&evidence, Store::Memory(plane(0x20000, 1024)), ALL).len(),
+        shown(&geometry, Store::Memory(plane(0x20000, 1024)), ALL).len(),
         1
     );
 }
@@ -325,24 +321,24 @@ fn planes_over_the_same_bytes_share_cells() {
         size: [16, 30],
         ..dib
     };
-    let mut evidence = Evidence::default();
-    evidence.follow(&line(1, dib, 0, "AB"));
+    let mut geometry = Geometry::default();
+    geometry.follow(&line(1, dib, 0, "AB"));
     // B's ink, columns 11..19 and rows 8..20, is the lock's 3..11 and 6..18.
     // The line's origin is left of the lock, so in its rows it is the end
     // of the row above.
     assert_eq!(
-        shown(&evidence, Store::Memory(lock), [0, 0, 16, 30]),
+        shown(&geometry, Store::Memory(lock), [0, 0, 16, 30]),
         [("B".into(), false, [248, 17])]
     );
     // A 16-bit view of the same bytes sees the glyphs at twice the columns.
     let wide = Plane { bpp: 16, ..dib };
     assert_eq!(
-        shown(&evidence, Store::Memory(wide), [0, 0, 40, 30]),
+        shown(&geometry, Store::Memory(wide), [0, 0, 40, 30]),
         [("AB".into(), true, [0, 20])]
     );
-    evidence.follow(&overwrite(Store::Memory(lock), [3, 6, 4, 7]));
+    geometry.follow(&overwrite(Store::Memory(lock), [3, 6, 4, 7]));
     assert_eq!(
-        shown(&evidence, Store::Memory(dib), ALL),
+        shown(&geometry, Store::Memory(dib), ALL),
         [("A".into(), false, [0, 20])]
     );
 }

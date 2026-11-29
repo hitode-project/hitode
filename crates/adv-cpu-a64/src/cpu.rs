@@ -181,11 +181,6 @@ impl Guest for View<'_> {
         self.memory.next_private_page(addr, limit)
     }
 
-    fn take_writer_code(&mut self, watch: u64) -> Option<adv_cpu_core::memory::WriterCode> {
-        let writer = self.memory.learning_writer(watch)?;
-        Some(self.memory.sample_writer(writer, 15))
-    }
-
     fn wants_code_images(&self) -> bool {
         cfg!(native)
     }
@@ -466,10 +461,6 @@ impl Guest for Cpu {
 
     fn next_private_page(&self, addr: u32, limit: u64) -> Option<u32> {
         self.inner.memory.next_private_page(addr, limit)
-    }
-
-    fn take_writer_code(&mut self, watch: u64) -> Option<adv_cpu_core::memory::WriterCode> {
-        self.inner.take_writer_code(watch)
     }
 
     fn wants_code_images(&self) -> bool {

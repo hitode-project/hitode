@@ -14,10 +14,6 @@ mod host;
 mod installed;
 mod probes;
 mod registry;
-mod text_assembly;
-mod text_candidates;
-mod text_early;
-mod text_learning;
 mod text_output;
 mod text_recipes;
 pub use super::text_hooks::{LayoutCapture, LayoutSource};
@@ -1020,7 +1016,6 @@ impl Session {
             let before = self.presented_frames();
             // Images mapped in the last slice take their text probes now.
             text_recipes::refresh(&mut self.machine);
-            text_assembly::install(&mut self.machine);
             probes::refresh(&mut self.machine);
             let started = Instant::now();
             let result =
@@ -1030,7 +1025,6 @@ impl Session {
                     self.machine.run_slice(Duration::from_millis(10))
                 };
             self.metrics.run_time += started.elapsed();
-            text_learning::observe(&mut self.machine);
             if let Some(output) = &mut self.text_output {
                 output.ingest(&mut self.machine.ext, self.settings.height);
             }
@@ -1655,19 +1649,9 @@ impl Session {
                 .get_or_insert_with(|| text_recipes::Recipes::new(&self.settings.prefix));
             self.machine
                 .ext
-                .get_or_default::<Option<text_candidates::Directory>>()
-                .get_or_insert_with(|| text_candidates::Directory::new(&self.settings.prefix));
-            self.machine
-                .ext
                 .insert(adv_nt::identity::ImageOwnerBoundary(|ext, module| {
-                    if text_recipes::configured(ext)
+                    text_recipes::configured(ext)
                         .is_some_and(|recipes| recipes.names_image(module.candidate_key()))
-                    {
-                        return true;
-                    }
-                    ext.try_get::<Option<text_candidates::Directory>>()
-                        .and_then(Option::as_ref)
-                        .is_some_and(|directory| directory.names_image(module.candidate_key()))
                 }));
         } else {
             if let Some(recipes) = self
@@ -1677,13 +1661,7 @@ impl Session {
             {
                 *recipes = None;
             }
-            *self
-                .machine
-                .ext
-                .get_or_default::<Option<text_candidates::Directory>>() = None;
             probes::clear(&mut self.machine);
-            text_assembly::clear(&mut self.machine.ext);
-            super::text_records::cancel_source_witnesses(&self.machine.ext, &mut self.machine.cpu);
         }
         let machine = &mut self.machine;
         super::text_records::set(&mut machine.sys, &mut machine.ext, enabled);
@@ -1761,23 +1739,6 @@ impl Session {
         super::text_hooks::exhausted(&self.machine.ext)
     }
 
-    /// Confirm delivery of the frame with this presentation serial.
-    pub fn text_frame_delivered(&mut self, serial: u64) {
-        text_assembly::install(&mut self.machine);
-        if let Some(mut records) = super::text_records::records(&self.machine.ext) {
-            records.delivered_frame(serial);
-            records.reconcile_startup(serial, &mut self.machine.cpu);
-        }
-        super::text_records::learn_writes(&self.machine.ext, &mut self.machine.cpu);
-    }
-
-    /// Text evidence from frames since the preceding take.
-    pub fn take_text_frames(&mut self) -> Vec<super::text_records::FrameText> {
-        super::text_records::records(&self.machine.ext)
-            .map(|mut records| records.take_delivered_frames())
-            .unwrap_or_default()
-    }
-
     /// The window surfaces text records can land in, by their pixels' address.
     pub fn window_planes(&self) -> Vec<WindowPlane> {
         adv_drv::user::window_planes(&self.machine.ext)
@@ -1820,14 +1781,11 @@ impl Session {
                     serial: frame.serial,
                 },
             )?;
-            self.text_frame_delivered(frame.serial);
             Ok(())
         }
         #[cfg(not(feature = "gpu"))]
         {
-            self.capture_surface()?;
-            self.text_frame_delivered(self.frame().frames);
-            Ok(())
+            self.capture_surface()
         }
     }
     #[cfg(not(feature = "gpu"))]

@@ -58,8 +58,6 @@ pub struct Worker {
     pub ui_wake: WakeEvent,
     stopped: Arc<AtomicBool>,
     metrics_dropped: Arc<AtomicU64>,
-    text_latches: Vec<u64>,
-    text_subscribed: Arc<AtomicBool>,
 }
 pub struct Ui {
     #[cfg(mobile)]
@@ -75,10 +73,7 @@ pub struct Ui {
     #[cfg(host_view)]
     on_shown: Option<Box<dyn FnOnce()>>,
     #[cfg(host_view)]
-    text_subscribed: Arc<AtomicBool>,
     #[cfg(host_view)]
-    text_latch: u64,
-
     #[cfg(host_view)]
     #[cfg(host_view)]
     pub(crate) menu_changed: bool,
@@ -113,7 +108,6 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
         adv_sync::mailbox::channel(std::array::from_fn(|_| DialogSet::default()));
     let stopped = Arc::new(AtomicBool::new(false));
     let metrics_dropped = Arc::new(AtomicU64::new(0));
-    let text_subscribed = Arc::new(AtomicBool::new(false));
     #[cfg(mobile)]
     let input_epoch = Arc::new(window::android_epoch::Generation::default());
     Ok((
@@ -138,8 +132,6 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
             ui_wake: ui_wake.clone(),
             stopped: stopped.clone(),
             metrics_dropped: metrics_dropped.clone(),
-            text_latches: Vec::new(),
-            text_subscribed: text_subscribed.clone(),
         },
         Ui {
             #[cfg(mobile)]
@@ -153,10 +145,7 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
             #[cfg(host_view)]
             on_shown: None,
             #[cfg(host_view)]
-            text_subscribed,
             #[cfg(host_view)]
-            text_latch: 0,
-
             #[cfg(host_view)]
             #[cfg(host_view)]
             menu_changed: false,
@@ -181,14 +170,6 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
     ))
 }
 impl Worker {
-    pub fn subscribe_text(&self) {
-        self.text_subscribed.store(true, Ordering::Relaxed);
-    }
-
-    pub fn take_text_latches(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.text_latches)
-    }
-
     pub fn publish_dialogs(&mut self, dialogs: DialogSet) {
         if dialogs == self.dialog_set {
             return;
@@ -228,9 +209,6 @@ impl Worker {
                 }
                 Delivery::Present(serial, elapsed, at) => {
                     performance.present(serial, elapsed, at);
-                    if serial != 0 && self.text_subscribed.load(Ordering::Relaxed) {
-                        self.text_latches.push(serial);
-                    }
                 }
                 Delivery::Pump(elapsed, at) => performance.pump(elapsed, at),
                 #[cfg(host_view)]
@@ -544,12 +522,6 @@ impl Ui {
                     completed.elapsed,
                     completed.at,
                 ));
-                if completed.serial != self.text_latch
-                    && self.text_subscribed.load(Ordering::Relaxed)
-                {
-                    self.text_latch = completed.serial;
-                    self.execution_wake.signal_frontend();
-                }
             }
             self.native.as_mut().unwrap().update(dimensions, scale);
             self.repaint = false;

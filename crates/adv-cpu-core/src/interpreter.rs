@@ -221,25 +221,6 @@ impl Default for Interpreter {
 }
 
 impl Interpreter {
-    /// Keep the prefix of the last valid decoded block through this writer.
-    pub fn sample_writer(&self, memory: &Memory, writer: u32) -> Option<crate::memory::WriterCode> {
-        // SAFETY: `previous` is cleared before blocks are freed.
-        let block = unsafe { self.previous?.0.as_ref() };
-        if !block.instructions.iter().any(|&(pc, _)| pc == writer) || !block.revalidate(memory) {
-            return None;
-        }
-        let end = block
-            .instructions
-            .iter()
-            .find(|&&(pc, _)| pc > writer)
-            .map_or(block.bytes.len(), |&(pc, _)| (pc - block.pc) as usize);
-        Some(crate::memory::WriterCode {
-            base: block.pc,
-            writer,
-            bytes: block.bytes[..end].to_vec(),
-        })
-    }
-
     pub fn new() -> Self {
         Self::with_capacity(4096)
     }

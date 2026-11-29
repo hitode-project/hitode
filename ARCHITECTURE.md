@@ -209,13 +209,9 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`text_records`](crates/adv-machine/src/text_records.rs) | Text records (WINE-UNIX-8): where host fonts draw text, where host devices move its pixels, and probe hits, shared with direct bodies | Finding text that guest code draws; turning records into extracted text |
 | [`probes`](crates/adv-machine/src/probes.rs) | Binding probes named by image instance and RVA to guest instructions, and installing them in the CPU with their hits going to the text records (EXEC-PROBE-1) | Naming images, which the OS layer does; choosing what to probe |
 
-Text template matching uses hashes to find candidates and compares their immutable pixels for equality (WINE-UNIX-9).
-Its counters separate bytes read during learning and searching from bytes compared and retained.
-Text requests begin at delivered frames and follow host write versions to their sources (WINE-UNIX-10).
-Learning windows observe unexplained writes to those backings. The session analyzes immutable writer code away from execution (WINE-UNIX-11).
-Automatic selection probes keep numbers from validated use sites. Host submissions pair a complete statement with the visible clusters of its presented instance (WINE-UNIX-12).
-Learning tracks executable dependencies, image instances, delivered versions and finite windows (EXEC-PROBE-2, WINE-UNIX-13).
-The prefix can retain local candidates. Reloading uses the same dependency and probe checks (WINE-UNIX-14).
+Wine learns text submission sites from host font calls, character-map lookups, and buffers observed during layout.
+The session can save the stack slot and instruction fingerprint of a learned setter for its next launch.
+Host draw and device move records map bounds to the window. The session keeps captured streams and exports the selected sentences locally.
 
 ### adv-nt
 

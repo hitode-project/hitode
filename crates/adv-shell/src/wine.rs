@@ -848,11 +848,6 @@ fn drive(
         } else {
             session.set_text_capture(true);
         }
-        if options.text_probes.is_some()
-            && let Some(worker) = &worker
-        {
-            worker.subscribe_text();
-        }
     }
     if let Some(path) = &options.text_probes {
         let probes = super::text_probes::read(path)
@@ -997,14 +992,6 @@ fn drive(
             }
             if native {
                 session.refresh_ui();
-            }
-            if text_log.is_some()
-                && let Some(worker) = &mut worker
-            {
-                for serial in worker.take_text_latches() {
-                    session.text_frame_delivered(serial);
-                }
-                super::text_log::TextLog::publications(&mut text_log, session.take_text_frames());
             }
             if let Some(controller) = control.as_mut() {
                 let commands = if metrics.gate.frozen() {
@@ -1174,11 +1161,9 @@ fn drive(
             }
             if text_log.is_some() {
                 super::text_log::TextLog::deliveries(&mut text_log, session.take_text_output());
-                super::text_log::TextLog::write(
-                    &mut text_log,
-                    session.take_text_records(),
-                    session.window_planes(),
-                );
+                if options.text_probes.is_some() {
+                    super::text_log::TextLog::probes(&mut text_log, session.take_text_records());
+                }
             }
             for url in session.take_links() {
                 match worker.as_mut() {
@@ -1221,11 +1206,9 @@ fn drive(
     }
     if text_log.is_some() {
         super::text_log::TextLog::deliveries(&mut text_log, session.take_text_output());
-        super::text_log::TextLog::write(
-            &mut text_log,
-            session.take_text_records(),
-            session.window_planes(),
-        );
+        if options.text_probes.is_some() {
+            super::text_log::TextLog::probes(&mut text_log, session.take_text_records());
+        }
     }
     session.machine.sys.trace.flush();
     session
@@ -1239,7 +1222,6 @@ fn drive(
     }
     if needs_exit_capture(options, session.presented_frames()) {
         outcome.screenshot_error = session.capture().err();
-        super::text_log::TextLog::publications(&mut text_log, session.take_text_frames());
     }
     if outcome.screenshot_error.is_none() {
         outcome.screenshot_error = options

@@ -404,74 +404,15 @@ The pinned Wine source carries both through `tools/wine/patches`.
 
 A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`.
 
-`text_records::evidence` follows the records to the glyphs each store holds. A line puts one cell per glyph on its plane, without the glyphs its clip cuts. A move carries every cell that lies whole in the source rectangle it reads and whole in the destination rectangle once mapped. A copy replaces the destination's cells it touches; a draw or blend covers only the cells its own cells meet. An overwrite removes every cell it touches. Guest memory cells are kept by the bits they cover, so every plane over those bytes with the same pitch shares them. After dropped records, the evidence starts again empty.
-
-The guest can rewrite its own memory without any record, so the records keep the same evidence with a print of each guest memory cell. A line's cells are printed once composition writes them, and a move's memory cells once the move writes them. Before a move reads guest memory, each cell it would carry is checked against its print; one whose bytes changed, or that has no print, gets an `Unknown` overwrite first. A move through guest memory that its caller cannot read carries no text. The checks read only bytes the move reads or wrote anyway.
-
-Records also find text by its pixels. A line composed into a DIB of 8 to 32 bits per pixel leaves a template of each inked glyph. The template is the bytes of the glyph's rectangle, with whatever lay beneath it. Before a host move reads guest memory, the region it reads is searched for every template. So the guest's own copies of drawn text are found. Each glyph found byte for byte where no cell holds it becomes a `found` record of its line. The record names the line, where the line's first origin lands, and each glyph's cell. Blanks between found glyphs are included. The line a glyph belongs to is the one whose glyphs agree on one place for it most. Found cells are printed and carried like any other. A found glyph shows what the pixels are, not who wrote them. An image that two codes share is never found, nor one whose rows hold no two differing pixels side by side. A region read again with the same bytes and templates is not searched again. The least recently used half of the templates is forgotten past a bound, which only leaves text unfound.
+`text_records::geometry` follows glyph positions across recorded host operations. A line puts each unclipped glyph on its plane. A move carries whole glyphs from its source rectangle and maps their bounds to its destination. A copy replaces the glyphs it touches. A draw or blend covers only the glyphs its own glyphs meet. An overwrite removes every glyph it touches. Planes over the same bytes with the same pitch share glyph positions. Dropped records reset the recorded geometry.
 
 A write watch the records place (EXEC-WATCH-1) ends in a `watch` record. The record names the thread that ran. It holds the bytes written and the guest instruction that wrote them, or says the bytes were unmapped first. It comes before any record of what that instruction causes.
 
-Some moves between device resources or windows repeat the last move into their destination from the same source rectangle. Such a repeat adds no record while no record has written either store since. A frame presented again from an unchanged back buffer adds no record. Moves through guest memory are checked every time, and dropped records make every move new again.
+Some moves between device resources or windows repeat the last move into their destination from the same source rectangle. Such a repeat adds no record while no record has written either store since. A frame presented again from an unchanged back buffer adds no record. Moves through guest memory and moves after dropped records are recorded again.
 
 `set_text_probes` names each probe by image file name, RVA and expected bytes. A probe stays unbound outside the image, off executable pages and on other bytes. It also stays unbound at a redirected entry, a direct body or a host thunk. The session binds learned probes at image mapping using the saved stack slot, timing and matching fingerprint. Their commit reads the string through the captured pointer. Turning records off removes the probes.
 
 Font registration and file reads check the character map directory entry and checksum before arming a read watch. Writable device mappings can start one resident private memory scan. It reads at most 32 MiB and checks each candidate's table checksums. A matching lookup captures the complete string before replay. Parser stops use the region's budget. Exhaustion removes the watch and counts one retirement. A Unicode glyph output starts a read watch, which can follow one guest string copy. An unmatched read of a copied slot transfers observation to writes over the whole slot. Captures and host drawing share one sequence. A unique text object field starts a write watch. A matching write captures the replacement string and names the setter's stack slot.
-
-### WINE-UNIX-9 Exact pixel evidence
-
-**Rule**: Template learning and matching MUST establish image equality using all bytes of the immutable template. A region hash MAY skip a search within the same template generation. Skipping a search MUST NOT issue pixel evidence.
-**Verification**: Test
-
-### WINE-UNIX-10 Text roots at frame delivery
-
-**Rule**: A text request MUST derive from a frame delivered to a consumer. Each request MUST refer to the source versions and footprints used by that frame. The evidence MUST distinguish raw selections, exact pixel candidates, verified sources, and predictions.
-**Verification**: Test
-
-Submitting a frame stages its roots. The compositor latch or a capture confirms delivery. Unconsumed frames produce no requests. An unknown first frame can make a request even when no host font record identifies its pixels.
-
-An exact pixel match returns every code with the same immutable template. A write witness can preserve source evidence through guest storage until a modification or unmapping. An unchecked memory interval or an unproved draw can supply predictions.
-
-### WINE-UNIX-11 Writer dependency discovery
-
-**Rule**: A learning request MUST start from a delivered unresolved field. A writer slice MUST use the committed writer's code generation and verified instruction boundaries. An unresolved dependency MUST remain open.
-**Verification**: Test
-
-A stored constant can depend on control flow. An indexed load identifies a data dependency, while assigning it text semantics requires a typed source and a presented use.
-
-### WINE-UNIX-12 Selection and visibility evidence
-
-**Rule**: The session MUST validate a learned dependency before installing its selection probe. A captured selection without a typed source MUST retain its number. A typed submission MUST keep its complete string distinct from the visible clusters.
-**Verification**: Test
-
-An automatic selection uses the committed writer when its registers still hold the selector. A read can retain the selector before it changes. A clip changes which clusters are visible without changing their submission.
-
-The session can propose an immutable submission at a pointer choice when the host used those bytes in text layout. It can propose a reveal limit at the register comparison that guards the source read. It installs compatible proposals together. Complete host coverage can replace the probes for that exact source version and rectangle. Visible coverage alone retains the submission probe.
-
-A reverse cmap can have several character candidates for one glyph index. The recorded glyph index retains that ambiguity unless the producing operation also establishes its character.
-
-### WINE-UNIX-13 Learning lifetime
-
-**Rule**: A learned observation MUST retain its mapped image instance and delivered source footprint. Lost observation records MUST retire the affected dependency. Learning MUST stop opening windows for an unchanged footprint after its budget is spent.
-**Verification**: Test
-
-An automatic selector observes a store only inside the footprint that requested it. A new source version can fund another attempt. Idle sessions have no learning wakeups. Verified host evidence survives exhausted learning.
-
-### WINE-UNIX-14 Local learning candidates
-
-**Rule**: A reloaded candidate MUST pass dependency and probe admission checks before it supplies startup hits. A startup hit MUST keep its raw number until the delivered source and production witness agree.
-**Verification**: Test
-
-The candidate key uses an image build hint and a writer offset. The candidate keeps relative instruction offsets and a fingerprint. A matching fingerprint still requires current decoded boundaries and a valid dependency.
-Mapping an image named in the cache returns to the owner before guest execution resumes.
-The cache admits integer stores whose committed registers retain the selector.
-The bounded startup buffer keeps a write witness on each admitted output. A later write or unmap ends the witness.
-The session MUST retire a startup recipe when its own later hits have ended two of its witnesses.
-Each startup recipe MUST retire after arming the buffer's limit of 256 witnesses, unless it joins a delivered source first.
-Retirement releases the remaining witnesses and leaves the source eligible for ordinary learning. Counts distinguish self-overwrite and budget retirements.
-Delivery can join a number only when a live witness covers that exact source footprint and the hit predates the read.
-A failed join withdraws the candidate. A successful join can skip the learning window for that footprint. The cache keeps no captured text or address from an active session.
-A delivered source that the host already explains releases the corresponding startup observation.
 
 ### WINE-UNIX-15 Text extraction measurements
 
@@ -997,4 +938,4 @@ Each retained media module MUST match the active Wine distribution and MUST only
 **Rule**: Native sources MUST accept PCM, IEEE float, Microsoft ADPCM and xWMA buffers. Compressed decoding MUST use host code.
 **Verification**: Test
 
-Withdrawn: WINE-TEST-2
+Withdrawn: WINE-TEST-2, WINE-UNIX-9, WINE-UNIX-10, WINE-UNIX-11, WINE-UNIX-12, WINE-UNIX-13, WINE-UNIX-14

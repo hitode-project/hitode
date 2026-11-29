@@ -2071,16 +2071,6 @@ fn a_learning_window_outlives_explained_writes_on_the_same_page() {
                 }
             );
         }
-        let code = trial.live.take_writer_code(1).unwrap();
-        assert_eq!(code.writer, image.head);
-        assert!(!code.bytes.is_empty());
-        eprintln!(
-            "learned writer: {} bytes, {} access calls, {} faults, {} invalidated units, {units} compilations",
-            code.bytes.len(),
-            learning.accesses,
-            learning.faults,
-            learning.dropped_units,
-        );
         trial.live.state = initial(5);
         trial.reference.state = initial(5);
         trial.compare(256);

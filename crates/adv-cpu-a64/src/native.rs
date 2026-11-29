@@ -511,10 +511,6 @@ unsafe extern "C" fn locked_access(
 }
 
 impl Native {
-    pub(crate) fn writer_span(&self, writer: u32) -> Option<usize> {
-        self.decodes.span(writer).map(|span| span as usize)
-    }
-
     fn note_value_call(&mut self, index: u32) {
         self.value_pc = self.code.helpers[index as usize].pc;
         #[cfg(test)]

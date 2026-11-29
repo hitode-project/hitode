@@ -226,10 +226,6 @@ pub trait Guest {
     ) -> bool {
         false
     }
-    /// The immutable code of a writer whose learning window ended.
-    fn take_writer_code(&mut self, _watch: u64) -> Option<crate::memory::WriterCode> {
-        None
-    }
     /// Stop a write watch without an event.
     fn unwatch_writes(&mut self, _watch: u64) {}
     fn write_watch_active(&mut self, _watch: u64) -> bool {

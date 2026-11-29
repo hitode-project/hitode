@@ -604,7 +604,6 @@ fn extent(
         set_last_error(env, 87);
         return Outcome::Return(0);
     }
-    let address = input;
     let request = font_request(env, dc);
     let ansi = ansi.then(|| ansi_text(env, &request, &bytes));
     let wide = ansi.is_none().then(|| {
@@ -634,12 +633,7 @@ fn extent(
         Ok(size)
     });
     match measured {
-        Ok(size) if output.write(env.cpu, [size.width, size.height]).is_ok() => {
-            if let Some(units) = unicode {
-                super::text_sources::record(env, address, bytes, units);
-            }
-            Outcome::Return(1)
-        }
+        Ok(size) if output.write(env.cpu, [size.width, size.height]).is_ok() => Outcome::Return(1),
         Err(TextError::Unavailable) => unavailable_font(env, 0),
         _ => {
             set_last_error(env, 87);

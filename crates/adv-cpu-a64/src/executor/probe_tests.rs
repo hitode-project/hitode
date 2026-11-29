@@ -294,7 +294,7 @@ fn a_write_exemption_distinguishes_callers_of_the_same_store() {
     }
 }
 
-// spec: EXEC-PROBE-1 WINE-UNIX-12
+// spec: EXEC-PROBE-1
 #[test]
 fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
     let mut code = vec![0xbe];
@@ -405,7 +405,7 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
     }
 }
 
-// spec: EXEC-PROBE-2 WINE-UNIX-13
+// spec: EXEC-PROBE-2
 #[test]
 fn changing_only_the_upstream_branch_retires_a_learned_site() {
     // test ecx, ecx; je stop; inc eax; stop:
@@ -466,7 +466,7 @@ fn changing_only_the_upstream_branch_retires_a_learned_site() {
     }
 }
 
-// spec: EXEC-PROBE-2 WINE-UNIX-13
+// spec: EXEC-PROBE-2
 #[test]
 fn replacing_a_backing_with_identical_bytes_retires_the_old_observation() {
     let code = [0x40];
@@ -496,7 +496,7 @@ fn replacing_a_backing_with_identical_bytes_retires_the_old_observation() {
 }
 
 #[cfg(native)]
-// spec: EXEC-PROBE-2 EXEC-WATCH-1 WINE-UNIX-14
+// spec: EXEC-PROBE-2 EXEC-WATCH-1
 #[test]
 fn a_native_startup_witness_catches_the_next_store_in_the_same_run() {
     struct Witness;

@@ -86,25 +86,6 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub(crate) fn take_writer_code(
-        &mut self,
-        watch: u64,
-    ) -> Option<adv_cpu_core::memory::WriterCode> {
-        let writer = self.memory.learning_writer(watch)?;
-        if let Some(code) = self.interpreter.sample_writer(&self.memory, writer) {
-            return Some(code);
-        }
-        #[cfg(native)]
-        let span = self
-            .native
-            .as_ref()
-            .and_then(|native| native.writer_span(writer))
-            .unwrap_or(15);
-        #[cfg(not(native))]
-        let span = 15;
-        Some(self.memory.sample_writer(writer, span))
-    }
-
     pub fn new(base: u32, len: usize) -> Result<Self, String> {
         #[cfg(native)]
         let memory = {
