@@ -185,6 +185,10 @@ impl RingVoice {
     pub fn total_position(&self) -> u64 {
         (self.phase >> 32) * u64::from(self.align())
     }
+    /// Exact 32.32 fixed-point source frame phase for sub-frame cursor interpolation.
+    pub(crate) fn phase_q32(&self) -> u64 {
+        self.phase
+    }
     /// Monotonic source byte frontier committed into host staging and never reread.
     pub(crate) fn total_write_position(&self) -> u64 {
         if self.playing && !self.staged.is_empty() {

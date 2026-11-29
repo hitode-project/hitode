@@ -74,27 +74,53 @@ pub(crate) struct SourceState {
     pub queued_us: AtomicU64,
     pub queued_blocks: AtomicU64,
 }
+const OBSERVED_FRAME_BITS: u32 = 40;
+const OBSERVED_FRAME_MASK: u64 = (1u64 << OBSERVED_FRAME_BITS) - 1;
+const OBSERVED_EPOCH_MASK: u64 = (1u64 << (64 - OBSERVED_FRAME_BITS)) - 1;
+
 #[derive(Default)]
 pub struct RingState {
     sequence: AtomicU64,
-    position: AtomicU64,
+    phase_q32: AtomicU64,
     write_position: AtomicU64,
     minimum_position: AtomicU64,
-    pts: AtomicU64,
+    pts_ns: AtomicU64,
     frequency: AtomicU32,
     bytes: AtomicU32,
     align: AtomicU32,
     playing: AtomicBool,
     looping: AtomicBool,
     generation: AtomicU64,
+    publish_epoch: AtomicU64,
+    observed: AtomicU64,
 }
 impl RingState {
     pub fn cursor(&self, now: u64, generation: u64) -> Option<u32> {
-        self.cursors(now, generation).map(|(play, _)| play)
+        self.cursors_at(now, now, generation).map(|(play, _)| play)
     }
 
     pub fn cursors(&self, now: u64, generation: u64) -> Option<(u32, u32)> {
-        let (epoch, bytes, align, base, write, minimum, playing, looping, pts, frequency) = loop {
+        self.cursors_at(now, now, generation)
+    }
+
+    /// Read `(play, write)` cursors using separate `play_now` and `write_now`
+    /// timestamps (both in microseconds). Keeping play monotonic per publish
+    /// epoch prevents sub-frame callback truncation jitter from stepping the
+    /// play cursor backward, which ring writers treat as a full buffer wrap.
+    pub fn cursors_at(&self, play_now: u64, write_now: u64, generation: u64) -> Option<(u32, u32)> {
+        let (
+            epoch,
+            publish_epoch,
+            bytes,
+            align,
+            phase_q32,
+            write,
+            minimum,
+            playing,
+            looping,
+            pts_ns,
+            frequency,
+        ) = loop {
             let sequence = self.sequence.load(Ordering::Acquire);
             if sequence & 1 != 0 {
                 std::hint::spin_loop();
@@ -102,14 +128,15 @@ impl RingState {
             }
             let snapshot = (
                 self.generation.load(Ordering::Relaxed),
+                self.publish_epoch.load(Ordering::Relaxed),
                 self.bytes.load(Ordering::Relaxed),
                 self.align.load(Ordering::Relaxed),
-                self.position.load(Ordering::Relaxed),
+                self.phase_q32.load(Ordering::Relaxed),
                 self.write_position.load(Ordering::Relaxed),
                 self.minimum_position.load(Ordering::Relaxed),
                 self.playing.load(Ordering::Relaxed),
                 self.looping.load(Ordering::Relaxed),
-                self.pts.load(Ordering::Relaxed),
+                self.pts_ns.load(Ordering::Relaxed),
                 self.frequency.load(Ordering::Relaxed),
             );
             std::sync::atomic::fence(Ordering::Acquire);
@@ -124,26 +151,53 @@ impl RingState {
             return Some((0, 0));
         }
         let align = align.max(1);
-        let mut position = i128::from(base);
-        let draining_end = !looping && base >= u64::from(bytes) && now < pts;
-        if playing || draining_end {
-            let delta = i128::from(now) - i128::from(pts);
-            position += delta * i128::from(frequency) * i128::from(align) / 1_000_000;
-        }
-        if !looping && position >= i128::from(bytes) {
+        let base_bytes = (phase_q32 >> 32) * u64::from(align);
+        let interp_bytes = |now_us: u64| -> (i128, bool) {
+            let now_ns = i128::from(now_us) * 1_000;
+            let draining_end =
+                !looping && base_bytes >= u64::from(bytes) && now_ns < i128::from(pts_ns);
+            let pos = if playing || draining_end {
+                let delta_ns = now_ns - i128::from(pts_ns);
+                let delta_q32 =
+                    ((delta_ns * i128::from(frequency)) << 32).div_euclid(1_000_000_000);
+                let frame = (i128::from(phase_q32) + delta_q32).div_euclid(1i128 << 32);
+                frame * i128::from(align)
+            } else {
+                i128::from(base_bytes)
+            };
+            (pos, draining_end)
+        };
+        let (play_raw, draining_end) = interp_bytes(play_now);
+        if !looping && play_raw >= i128::from(bytes) {
             return Some((0, 0));
         }
-        let bounded = position.max(i128::from(minimum));
+        let mut play_bounded = play_raw.max(i128::from(minimum));
+        if (playing || draining_end) && play_bounded >= 0 {
+            let raw_frame = (play_bounded / i128::from(align)) as u64;
+            let mono_frame = self.clamp_monotonic(publish_epoch, raw_frame);
+            play_bounded = i128::from(mono_frame) * i128::from(align);
+        }
+        if !looping && play_bounded >= i128::from(bytes) {
+            return Some((0, 0));
+        }
         let play = if looping {
-            bounded.rem_euclid(i128::from(bytes)) as u32 / align * align
+            play_bounded.rem_euclid(i128::from(bytes)) as u32 / align * align
         } else {
-            bounded as u32 / align * align
+            play_bounded as u32 / align * align
         };
         let write_cursor = if playing {
+            let write_bounded = if write_now == play_now {
+                play_bounded
+            } else {
+                interp_bytes(write_now)
+                    .0
+                    .max(i128::from(minimum))
+                    .max(play_bounded)
+            };
             let mut effective_write = write;
-            if write > base && bounded + i128::from(align) > i128::from(write) {
-                let lead = write - base;
-                effective_write = (bounded + i128::from(lead)) as u64;
+            if write > base_bytes && write_bounded + i128::from(align) > i128::from(write) {
+                let lead = write - base_bytes;
+                effective_write = (write_bounded + i128::from(lead)) as u64;
             }
             (effective_write % u64::from(bytes)) as u32 / align * align
         } else if draining_end {
@@ -152,6 +206,32 @@ impl RingState {
             play
         };
         Some((play, write_cursor))
+    }
+
+    fn clamp_monotonic(&self, publish_epoch: u64, frame: u64) -> u64 {
+        let tag = (publish_epoch & OBSERVED_EPOCH_MASK) << OBSERVED_FRAME_BITS;
+        let frame = frame & OBSERVED_FRAME_MASK;
+        let mut cur = self.observed.load(Ordering::Acquire);
+        loop {
+            let cur_tag = cur & !OBSERVED_FRAME_MASK;
+            let cur_frame = cur & OBSERVED_FRAME_MASK;
+            if cur_tag == tag {
+                if cur_frame >= frame {
+                    return cur_frame;
+                }
+            } else if self.publish_epoch.load(Ordering::Acquire) != publish_epoch {
+                return frame;
+            }
+            match self.observed.compare_exchange_weak(
+                cur,
+                tag | frame,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return frame,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -212,6 +292,7 @@ pub(crate) enum Voice {
         voice: Box<RingVoice>,
         state: Arc<RingState>,
         generation: u64,
+        publish_epoch: u64,
     },
     Owned {
         source: u64,
@@ -635,6 +716,7 @@ impl AudioControl {
                 voice,
                 state: state.clone(),
                 generation: 0,
+                publish_epoch: 1,
             })
             .is_err()
         {
@@ -1016,15 +1098,23 @@ impl Engine {
                         match (voice, command) {
                             (
                                 Voice::Ring {
-                                    voice, generation, ..
+                                    voice,
+                                    generation,
+                                    publish_epoch,
+                                    ..
                                 },
                                 Command::Play(_, looping, epoch, issued, position),
                             ) => {
+                                let reset =
+                                    position.is_some() || *generation != epoch || !voice.playing;
                                 if let Some(position) = position {
                                     voice.stop();
                                     voice.set_position(position);
                                 }
                                 *generation = epoch;
+                                if reset {
+                                    *publish_epoch = publish_epoch.wrapping_add(1).max(1);
+                                }
                                 voice.play(looping);
                                 if shared.clock.uses_device_time()
                                     && !shared.connected.load(Ordering::Acquire)
@@ -1036,12 +1126,25 @@ impl Engine {
                                     .playback_starts
                                     .fetch_add(1, Ordering::Relaxed);
                             }
-                            (Voice::Ring { generation, .. }, Command::Epoch(_, epoch)) => {
-                                *generation = epoch
+                            (
+                                Voice::Ring {
+                                    generation,
+                                    publish_epoch,
+                                    ..
+                                },
+                                Command::Epoch(_, epoch),
+                            ) => {
+                                if *generation != epoch {
+                                    *generation = epoch;
+                                    *publish_epoch = publish_epoch.wrapping_add(1).max(1);
+                                }
                             }
                             (
                                 Voice::Ring {
-                                    voice, generation, ..
+                                    voice,
+                                    generation,
+                                    publish_epoch,
+                                    ..
                                 },
                                 Command::Stop(_, epoch),
                             ) => {
@@ -1049,10 +1152,14 @@ impl Engine {
                                 if let Some(epoch) = epoch {
                                     *generation = epoch;
                                 }
+                                *publish_epoch = publish_epoch.wrapping_add(1).max(1);
                             }
                             (
                                 Voice::Ring {
-                                    voice, generation, ..
+                                    voice,
+                                    generation,
+                                    publish_epoch,
+                                    ..
                                 },
                                 Command::Position(_, position, issued, epoch),
                             ) => {
@@ -1060,6 +1167,7 @@ impl Engine {
                                 if let Some(epoch) = epoch {
                                     *generation = epoch;
                                 }
+                                *publish_epoch = publish_epoch.wrapping_add(1).max(1);
                                 if shared.clock.uses_device_time()
                                     && !shared.connected.load(Ordering::Acquire)
                                 {
@@ -1235,6 +1343,7 @@ impl Engine {
                         voice,
                         state,
                         generation,
+                        publish_epoch,
                     } => {
                         let before = voice.missing_frames;
                         let was_playing = voice.playing;
@@ -1245,33 +1354,43 @@ impl Engine {
                             .fetch_add(voice.missing_frames - before, Ordering::Relaxed);
                         audible += u64::from(voice.audible);
                         let due = pts + output.len() as f64 / f64::from(channels) * step;
-                        let state_pts = if voice.playing {
-                            due as u64
+                        let state_pts_ns = if voice.playing {
+                            (due * 1_000.0).round() as u64
                         } else if was_playing {
-                            (pts + played_frames as f64 * step) as u64
+                            ((pts + played_frames as f64 * step) * 1_000.0).round() as u64
                         } else if state.generation.load(Ordering::Relaxed) == *generation {
-                            state.pts.load(Ordering::Relaxed)
+                            state.pts_ns.load(Ordering::Relaxed)
                         } else {
-                            pts as u64
+                            (pts * 1_000.0).round() as u64
                         };
+                        let state_pts = state_pts_ns / 1_000;
+                        let reset_observed =
+                            state.publish_epoch.load(Ordering::Relaxed) != *publish_epoch;
                         state.sequence.fetch_add(1, Ordering::AcqRel);
                         std::sync::atomic::fence(Ordering::Release);
-                        state
-                            .position
-                            .store(voice.total_position(), Ordering::Relaxed);
+                        state.phase_q32.store(voice.phase_q32(), Ordering::Relaxed);
                         state
                             .write_position
                             .store(voice.total_write_position(), Ordering::Relaxed);
                         state
                             .minimum_position
                             .store(voice.minimum_position(), Ordering::Relaxed);
-                        state.pts.store(state_pts, Ordering::Relaxed);
+                        state.pts_ns.store(state_pts_ns, Ordering::Relaxed);
                         state.frequency.store(voice.frequency(), Ordering::Relaxed);
                         state.bytes.store(voice.bytes, Ordering::Relaxed);
                         state.align.store(voice.alignment(), Ordering::Relaxed);
                         state.playing.store(voice.playing, Ordering::Relaxed);
                         state.looping.store(voice.looping, Ordering::Relaxed);
                         state.generation.store(*generation, Ordering::Relaxed);
+                        state.publish_epoch.store(*publish_epoch, Ordering::Relaxed);
+                        if reset_observed {
+                            let min_frame =
+                                voice.minimum_position() / u64::from(voice.alignment().max(1));
+                            let tag = (*publish_epoch & OBSERVED_EPOCH_MASK) << OBSERVED_FRAME_BITS;
+                            state
+                                .observed
+                                .store(tag | (min_frame & OBSERVED_FRAME_MASK), Ordering::Release);
+                        }
                         state.sequence.fetch_add(1, Ordering::Release);
                         let mut sent = false;
                         voice.notifications(|event| {
@@ -1474,13 +1593,23 @@ impl crate::AudioStream {
             .prepare(rate, channels, self.shared.clock.uses_device_time())?;
         self.shared.rate.store(rate, Ordering::Release);
         reader.channels = channels;
-        reader.device_origin_us = reader.engine.cursor_us;
-        reader.device_time = self
+        if let Some(anchored) = self
             .shared
             .clock
-            .start_device(reader.engine.cursor_us as u64);
-        if reader.device_time {
+            .start_device_anchored(reader.engine.cursor_us as u64)
+        {
+            reader.device_time = true;
+            if (anchored as f64) > reader.engine.cursor_us {
+                reader.engine.cursor_us = anchored as f64;
+            }
+            reader.device_origin_us = reader.engine.cursor_us;
+            self.shared
+                .clock
+                .set_live_limit(reader.engine.cursor_us as u64);
             self.shared.connected.store(true, Ordering::Release);
+        } else {
+            reader.device_time = false;
+            reader.device_origin_us = reader.engine.cursor_us;
         }
         Ok(reader)
     }
@@ -1504,12 +1633,19 @@ impl crate::DeviceReader {
         clock: Option<crate::DeviceClock>,
     ) -> crate::DeviceRead {
         if let Some(clock) = clock {
-            let consumed = self.device_origin_us
+            let mut consumed = self.device_origin_us
                 + clock.consumed_frames as f64 * 1_000_000.0 / f64::from(self.engine.rate);
             if !self.native_clock {
                 self.engine.cursor_us = consumed
                     + f64::from(clock.queued_frames) * 1_000_000.0 / f64::from(self.engine.rate);
                 self.native_clock = true;
+            } else if consumed > self.engine.cursor_us {
+                // Hardware XRuns advance frames_read() across unrendered silence;
+                // re-anchor the stream origin so the guest playback clock never
+                // permanently overtakes the mixer frontier and lets circular
+                // writers overwrite unplayed ring PCM.
+                self.device_origin_us -= consumed - self.engine.cursor_us;
+                consumed = self.engine.cursor_us;
             }
             let lag_us = (self.engine.cursor_us - consumed).max(0.0);
             let extra_lag_us = (lag_us - MAX_NATIVE_CLOCK_LAG_US).max(0.0);
@@ -1546,6 +1682,11 @@ impl crate::DeviceReader {
         self.engine.service(&self.shared);
         self.engine
             .render(out, self.channels, self.native_drain_us, &self.shared);
+        if self.device_time {
+            self.shared
+                .clock
+                .set_live_limit(self.engine.cursor_us as u64);
+        }
         crate::DeviceRead {
             first_pts_us: first,
             lock_miss: false,
@@ -1571,6 +1712,7 @@ impl Drop for crate::DeviceReader {
                     voice.detach(pts);
                 }
             }
+            self.shared.clock.clear_live_limit();
             self.shared.connected.store(false, Ordering::Release);
         }
         // Move the existing allocation, without allocating or dropping Engine.
@@ -2062,6 +2204,175 @@ mod tests {
         assert!(
             stream.active(),
             "stream must stay active while deep FIFO drains"
+        );
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn native_clock_xrun_overrun_reanchors_without_overtaking_mixer_frontier() {
+        const RATE: u32 = 48_000;
+        const BURST: usize = 192; // 4 ms low-latency AAudio burst
+        const RING_BYTES: u32 = RATE * 4; // 1.0 s ring
+
+        struct RingSamples;
+        impl SharedReadView for RingSamples {
+            fn len(&self) -> usize {
+                RING_BYTES as usize
+            }
+            fn load_u8(&self, index: usize) -> u8 {
+                if index.is_multiple_of(2) { 0 } else { 0x40 }
+            }
+        }
+
+        let control = AudioControl::new(true);
+        let state = control
+            .add_ring(
+                1,
+                RingConfig {
+                    view: Arc::new(RingSamples),
+                    bytes: RING_BYTES,
+                    channels: 2,
+                    bits: 16,
+                    float: false,
+                    frequency: RATE,
+                    output_rate: RATE,
+                    notifications: vec![],
+                },
+            )
+            .unwrap();
+        assert!(control.written(1, 0, RING_BYTES));
+        assert!(control.committed(1, 0, RING_BYTES));
+        assert!(control.play_ring(1, true, 1));
+        let stream = control.stream();
+        let clock = control.playback_clock();
+        let mut reader = stream.device_reader(RATE, 2).unwrap();
+        let mut out = vec![0.0f32; BURST * 2];
+
+        // Steady state: 10 callbacks (40 ms mixed, 8 ms queued in AAudio).
+        let mut consumed = 0u64;
+        for _ in 0..10 {
+            reader.read_with_clock(
+                &mut out,
+                0,
+                Some(crate::DeviceClock {
+                    consumed_frames: consumed,
+                    queued_frames: (BURST * 2) as u32,
+                }),
+            );
+            consumed += BURST as u64;
+        }
+
+        // Simulate an AAudio XRun where frames_read() jumps 100 ms past rendered frames.
+        consumed += u64::from(RATE) / 10;
+        let read = reader.read_with_clock(
+            &mut out,
+            0,
+            Some(crate::DeviceClock {
+                consumed_frames: consumed,
+                queued_frames: 0,
+            }),
+        );
+        let mixed_end_us = read.first_pts_us + (BURST as u64 * 1_000_000 / u64::from(RATE));
+        let now = clock.now_us(0);
+        assert!(
+            now <= mixed_end_us,
+            "XRun clock {now} must not overtake mixer frontier {mixed_end_us}"
+        );
+        let (play, write) = state.cursors(now, 1).expect("live ring cursors");
+        let staged_bytes = (RATE * 30 / 1_000) * 4;
+        let gap_bytes = (write + RING_BYTES - play) % RING_BYTES;
+        assert!(
+            gap_bytes >= staged_bytes,
+            "write lead {gap_bytes} must stay >= 30 ms staged window ({staged_bytes}) after XRun"
+        );
+        // Subsequent callbacks after the XRun stay anchored to the mixer frontier.
+        consumed += BURST as u64;
+        let next = reader.read_with_clock(
+            &mut out,
+            0,
+            Some(crate::DeviceClock {
+                consumed_frames: consumed,
+                queued_frames: 0,
+            }),
+        );
+        let next_end_us = next.first_pts_us + (BURST as u64 * 1_000_000 / u64::from(RATE));
+        assert!(
+            clock.now_us(0) <= next_end_us,
+            "post-XRun clock must remain bounded by mixer frontier"
+        );
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn resampled_ring_play_cursor_never_steps_backward_across_callbacks() {
+        const SRC_RATE: u32 = 44_100;
+        const OUT_RATE: u32 = 48_000;
+        const RING_BYTES: u32 = SRC_RATE * 4;
+        const CALLBACK_FRAMES: usize = 512;
+
+        struct RingSamples;
+        impl SharedReadView for RingSamples {
+            fn len(&self) -> usize {
+                RING_BYTES as usize
+            }
+            fn load_u8(&self, _index: usize) -> u8 {
+                0
+            }
+        }
+
+        let control = AudioControl::new(false);
+        let view = Arc::new(RingSamples);
+        let state = control
+            .add_ring(
+                1,
+                RingConfig {
+                    view,
+                    bytes: RING_BYTES,
+                    channels: 2,
+                    bits: 16,
+                    float: false,
+                    frequency: SRC_RATE,
+                    output_rate: OUT_RATE,
+                    notifications: vec![],
+                },
+            )
+            .unwrap();
+        assert!(control.written(1, 0, RING_BYTES));
+        assert!(control.committed(1, 0, RING_BYTES));
+        assert!(control.play_ring(1, true, 1));
+        let mut reader = control.stream().device_reader(OUT_RATE, 2).unwrap();
+        let mut out = vec![0.0f32; CALLBACK_FRAMES * 2];
+
+        // Sample across 300 resampled callbacks (3.2 s) using a 10 ms quantized
+        // play timestamp while callbacks publish at 512/48000 s (10.667 ms).
+        let mut prev_play = 0u32;
+        let mut sampled_now = 0u64;
+        for step in 0..300u64 {
+            let read = reader.read(&mut out, 0);
+            // Sample immediately after callback publication at the same quantized
+            // timestamp as before the callback, then advance to the new tick.
+            for now in [sampled_now, read.first_pts_us] {
+                let q_play = now - now % 10_000;
+                let (play, _) = state.cursors_at(q_play, now, 1).expect("live ring cursors");
+                let forward = (play + RING_BYTES - prev_play) % RING_BYTES;
+                assert!(
+                    forward < RING_BYTES / 2,
+                    "callback {step} stepped play cursor backward: {prev_play} -> {play}"
+                );
+                prev_play = play;
+            }
+            sampled_now = read.first_pts_us;
+        }
+
+        // Explicit seek without bumping generation still resets the monotonic floor.
+        assert!(control.set_position(1, 0));
+        let after_seek = reader.read(&mut out, 0);
+        let (play, _) = state
+            .cursors_at(after_seek.first_pts_us, after_seek.first_pts_us, 1)
+            .expect("cursors after seek");
+        assert!(
+            play < 4_000,
+            "explicit seek to 0 must reset monotonic floor, got {play}"
         );
     }
 }

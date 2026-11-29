@@ -432,6 +432,7 @@ struct Buffer {
     min_lead_bytes: u32,
     base: u32,
     anchor: u64,
+    last_play_us: std::sync::atomic::AtomicU64,
     queued_frames: u64,
     notice_bytes: u64,
     notifications: Vec<(u32, u32)>,
@@ -472,11 +473,38 @@ impl Buffer {
             }
     }
     fn cursors(&self, now: u64, device_connected: bool) -> (u32, u32) {
+        // Quantize live looping streaming play cursors to 10 ms mixer blocks
+        // (matching Windows DirectSound) so full-ring writers such as Wine's
+        // DSoundRender see zero free space between ticks and sleep instead of
+        // busy-spinning on microsecond cursor advances. Clamp against the last
+        // observed play timestamp so enabling quantization on device attach
+        // never rewinds an already-reported play cursor.
+        let play_now = if device_connected && self.playing && self.looping {
+            let bytes_per_sec = u64::from(self.frequency) * u64::from(self.format.align().max(1));
+            if bytes_per_sec > 0 && u64::from(self.len) * 5 >= bytes_per_sec {
+                let quantized = now - now % 10_000;
+                let prev = self.last_play_us.load(std::sync::atomic::Ordering::Relaxed);
+                let play_now = quantized.max(prev);
+                self.last_play_us
+                    .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
+                play_now
+            } else {
+                self.last_play_us
+                    .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+                now
+            }
+        } else {
+            if self.playing {
+                self.last_play_us
+                    .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+            }
+            now
+        };
         if self.playback_clock.uses_device_time()
             && let Some((play, write)) = self
                 .voice
                 .as_ref()
-                .and_then(|voice| voice.cursors(now, self.generation))
+                .and_then(|voice| voice.cursors_at(play_now, now, self.generation))
         {
             return (
                 play,
@@ -548,6 +576,8 @@ impl Buffer {
         self.playing = false;
         self.retuned = false;
         self.min_lead_bytes = 0;
+        self.last_play_us
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 /// Optional deterministic decoder validation, before host volume or resampling.
@@ -627,7 +657,7 @@ pub struct Sound {
     trace: Option<std::io::BufWriter<std::fs::File>>,
     trace_pcm_dir: Option<std::path::PathBuf>,
     trace_pcm_chunks: bool,
-    playback_clock: Arc<adv_device::clock::PlaybackClock>,
+    pub(crate) playback_clock: Arc<adv_device::clock::PlaybackClock>,
     host: Host,
 }
 
@@ -1672,6 +1702,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     min_lead_bytes: 0,
                     base: 0,
                     anchor: now,
+                    last_play_us: std::sync::atomic::AtomicU64::new(0),
                     queued_frames: 0,
                     notice_bytes: 0,
                     notifications: Vec::new(),
@@ -1781,6 +1812,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     min_lead_bytes: 0,
                     base: 0,
                     anchor: now,
+                    last_play_us: std::sync::atomic::AtomicU64::new(0),
                     queued_frames: 0,
                     notice_bytes: 0,
                     notifications: Vec::new(),
@@ -2153,6 +2185,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             }
             buf.base = base;
             buf.anchor = now;
+            buf.last_play_us
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             buf.retuned = false;
             buf.min_lead_bytes = 0;
             buf.queued_frames = 0;
@@ -2250,6 +2284,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             if starting {
                 buf.base = base;
                 buf.anchor = now;
+                buf.last_play_us
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
                 buf.retuned = false;
                 buf.min_lead_bytes = 0;
                 buf.queued_frames = 0;
@@ -2706,6 +2742,8 @@ fn retune(audio: &AudioControl, buf: &mut Buffer, rate: u32, now: u64) -> bool {
     }
     buf.base = base;
     buf.anchor = now;
+    buf.last_play_us
+        .store(0, std::sync::atomic::Ordering::Relaxed);
     buf.frequency = rate;
     buf.queued_frames = 0;
     buf.notice_bytes = u64::from(buf.base);
@@ -5461,6 +5499,78 @@ mod tests {
             next_30ms, [0.5; 60],
             "sub-30ms streaming packet unlocked inside write lead must not hit pre-staged silence"
         );
+    }
+
+    #[test]
+    // spec: DEV-AUDIO-1
+    fn live_streaming_play_cursor_quantizes_to_10ms_blocks_while_keeping_write_lead() {
+        let audio = AudioControl::new(true);
+        let mut m = machine_for_process(
+            adv_machine::ObjectLimits::default(),
+            0x1000,
+            Some(audio.clone()),
+        );
+        // 1-second 44.1 kHz stereo 16-bit streaming buffer (matching Wine's DSoundRender).
+        let b = buffer(
+            &mut m,
+            Format {
+                rate: 44_100,
+                channels: 2,
+                bits: 16,
+                ..Format::default()
+            },
+            44_100 * 4,
+        );
+        let mut reader = audio.stream().device_reader(48_000, 2).unwrap();
+        assert_eq!(
+            invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]),
+            0
+        );
+        // Mix 500 ms so the live voice is well ahead of wall-time elapsed during test setup.
+        let mut out = vec![0.0; 48_000 / 2 * 2];
+        reader.read(&mut out, 0);
+
+        let clock = audio.playback_clock();
+        // Pick a 10 ms boundary safely above observed_us and below the 500 ms frontier.
+        let base = ((clock.now_us(0) / 10_000) + 2) * 10_000;
+        let cursors_at = |m: &mut Machine<JitCpu>, device_us: u64| {
+            clock.publish_device(device_us, 0);
+            assert_eq!(
+                invoke(
+                    m,
+                    "IDirectSoundBuffer8::GetCurrentPosition",
+                    &[b, DATA + 124, DATA + 128]
+                ),
+                0
+            );
+            (
+                m.cpu.read_u32(DATA + 124).unwrap(),
+                m.cpu.read_u32(DATA + 128).unwrap(),
+            )
+        };
+
+        let (p0, w0) = cursors_at(&mut m, base);
+        let (p_mid, _) = cursors_at(&mut m, base + 4_000);
+        let (p_end, _) = cursors_at(&mut m, base + 9_000);
+        let (p_next, w_next) = cursors_at(&mut m, base + 10_000);
+
+        assert_eq!(
+            p0, p_mid,
+            "play cursor must hold steady inside a 10 ms block"
+        );
+        assert_eq!(
+            p0, p_end,
+            "play cursor must hold steady until the next 10 ms block"
+        );
+        assert_eq!(
+            p_next.wrapping_sub(p0),
+            441 * 4,
+            "play cursor must step by one 10 ms block (1764 bytes at 44.1 kHz stereo)"
+        );
+        let ring = 44_100 * 4;
+        let staged_bytes = (44_100 * 30 / 1_000) * 4;
+        assert!((w0 + ring - p0) % ring >= staged_bytes);
+        assert!((w_next + ring - p_next) % ring >= staged_bytes);
     }
 
     // spec: WINE-AUD-7
