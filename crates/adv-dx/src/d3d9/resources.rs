@@ -969,6 +969,7 @@ pub(super) fn texture_lock(
     }
     if flags & 0x10 == 0 {
         recording::invalidate_readback_destination(env, owner, storage);
+        adv_machine::probes::buffer_exposed(env, bits, (rect.h - 1) * pitch + rect.w * bytes);
     }
     #[cfg(feature = "d3d9-counters")]
     env.ext.get_mut::<State>().frames.mapped(flags & 0x10 != 0);
@@ -2042,6 +2043,71 @@ mod tests {
         assert_eq!(f.finish(outcome), 0);
         let outcome = f.call("IDirect3DTexture9::GetLOD", &[default_texture]);
         assert_eq!(f.finish(outcome), 0);
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn writable_texture_locks_expose_the_selected_rows() {
+        #[derive(Default)]
+        struct Observed(Vec<(u32, u32)>);
+
+        let mut m = super::super::tests::machine();
+        let mut e = Env {
+            context: m.sys.current,
+            cpu: &mut m.cpu,
+            sys: &mut m.sys,
+            ext: &mut m.ext,
+            thunk: 0,
+        };
+        let (device, _, _, _) = super::super::tests::setup(&mut e);
+        e.ext
+            .get_mut::<State>()
+            .tables
+            .insert("IDirect3DTexture9", 0);
+        e.ext.insert(Some(adv_machine::probes::BufferObserver(
+            |env, address, len| {
+                env.ext.get_or_default::<Observed>().0.push((address, len));
+            },
+        )));
+        let output = GuestPtr::new(alloc(&mut e, 4).unwrap());
+        assert!(matches!(
+            create_texture(
+                &mut e,
+                GuestPtr::new(device),
+                8,
+                4,
+                1,
+                0,
+                21,
+                2,
+                output,
+                GuestPtr::new(0)
+            ),
+            Outcome::Return(0)
+        ));
+        let texture = GuestPtr::new(output.read(e.cpu).unwrap());
+        let rectangle = GuestPtr::new(alloc(&mut e, 16).unwrap());
+        rectangle
+            .write(
+                e.cpu,
+                RECT {
+                    left: 2,
+                    top: 1,
+                    right: 5,
+                    bottom: 3,
+                },
+            )
+            .unwrap();
+        let mapped = GuestPtr::new(alloc(&mut e, 8).unwrap());
+        assert_eq!(texture_lock(&mut e, texture, 0, mapped, rectangle, 0x10), 0);
+        assert!(e.ext.try_get::<Observed>().is_none());
+        assert!(matches!(
+            texture_unlock_internal(&mut e, texture, 0),
+            Outcome::Return(0)
+        ));
+        assert_eq!(texture_lock(&mut e, texture, 0, mapped, rectangle, 0), 0);
+        let lock = mapped.read(e.cpu).unwrap();
+        assert_eq!(e.ext.get::<Observed>().0, [(lock.pBits, 32 + 12)]);
     }
 
     // spec: GFX-RES-1
