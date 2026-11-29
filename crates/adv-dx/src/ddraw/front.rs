@@ -236,7 +236,6 @@ fn publish_counters(env: &mut Env<'_>) {
 /// place: as on Windows, system-memory surfaces are bounded by the address
 /// space, not by the store's first mapping. A primary may bring a back buffer.
 fn reserve_surface(env: &mut Env<'_>, desc: u32) -> Result<(), u32> {
-    const OUT_OF_MEMORY: u32 = 0x8007000e;
     let provider = env.ext.get::<State>().provider;
     let read = |env: &mut Env<'_>, offset| (provider.memory)(env.cpu).u32(desc + offset).ok();
     let (caps, width, height) = (read(env, 104), read(env, 12), read(env, 8));
@@ -249,10 +248,12 @@ fn reserve_surface(env: &mut Env<'_>, desc: u32) -> Result<(), u32> {
         _ => 0,
     };
     // Front objects for the new interfaces come from the same store.
-    let Some(growth) = store
-        .arena_growth(pixels + 4096)
-        .filter(|&growth| growth != 0)
-    else {
+    reserve_arena(env, pixels + 4096)
+}
+fn reserve_arena(env: &mut Env<'_>, needed: u32) -> Result<(), u32> {
+    const OUT_OF_MEMORY: u32 = 0x8007000e;
+    let store = env.ext.get::<SurfaceStore>();
+    let Some(growth) = store.arena_growth(needed).filter(|&growth| growth != 0) else {
         return Ok(());
     };
     let address = env
@@ -285,6 +286,11 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
     }
     if id == api::CREATE_SURFACE
         && let Err(hr) = reserve_surface(env, words[1])
+    {
+        return Outcome::Return(hr);
+    }
+    if id == api::DUPLICATE_SURFACE
+        && let Err(hr) = reserve_arena(env, 4096)
     {
         return Outcome::Return(hr);
     }
@@ -399,15 +405,63 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
         State::submitted(env.ext, surface);
     }
     publish_counters(env);
-    if changed
+    let outcome = if changed
         && result.is_ok()
         && let Some(outcome) = (provider.completed)(env, presented)
     {
-        return outcome;
-    }
-    match result {
-        Ok(value) => Outcome::Return(value),
-        Err(error) => error.outcome(env),
+        outcome
+    } else {
+        match result {
+            Ok(value) => Outcome::Return(value),
+            Err(error) => error.outcome(env),
+        }
+    };
+    finish_private_releases(env, outcome)
+}
+// Surface destruction can happen in Release, DeleteAttachedSurface or D3D7
+// teardown; run guest IUnknown::Release calls outside host borrows.
+pub(super) fn finish_private_releases(env: &mut Env<'_>, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Call {
+            target,
+            args,
+            then,
+            stack,
+            unwindable,
+        } => Outcome::Call {
+            target,
+            args,
+            stack,
+            unwindable,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                finish_private_releases(env, outcome)
+            }),
+        },
+        Outcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => Outcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                finish_private_releases(env, outcome)
+            }),
+        },
+        Outcome::Defer { then } => Outcome::defer(move |env| {
+            let outcome = then(env);
+            finish_private_releases(env, outcome)
+        }),
+        outcome => {
+            let Some(pointer) = env.ext.get_mut::<State>().draw.private_releases.pop() else {
+                return outcome;
+            };
+            extras::release_unknown(env, pointer, move |env| {
+                finish_private_releases(env, outcome)
+            })
+        }
     }
 }
 // Static descriptors are verified by the ABI macro against generated SDK data.

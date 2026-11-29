@@ -1,5 +1,7 @@
 use super::*;
-use crate::ddraw::{IID_DDRAW7, api, front};
+use crate::ddraw::{
+    CANT_DUPLICATE, EXPIRED, IID_DDRAW7, INVALID_OBJECT, MORE_DATA, NOT_FOUND, api, front,
+};
 use adv_abi::Registry;
 use adv_cpu::{
     JitCpu,
@@ -1593,4 +1595,795 @@ fn exclusive_mode_submits_non_shared_and_preserves_flip_chain_geometry() {
         *m.ext.get::<Events>().submitted.borrow(),
         vec![(7, primary_sid, true)]
     );
+}
+
+#[test]
+// spec: GFX-DDRAW-17
+fn surface_private_data_bytes_volatile_and_validation() {
+    let mut registry = Registry::default();
+    registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitThread(0)
+    });
+    let (mut m, dd) = setup(false, false, registry);
+    let done = m.resolve_import("test", "done").unwrap();
+    let call_host =
+        |m: &mut Machine<JitCpu>, id, args: &[u32]| match front::call(&mut env(m), id, args) {
+            Outcome::Return(hr) => hr,
+            _ => panic!("synchronous authored call"),
+        };
+    let run_guest = |m: &mut Machine<JitCpu>, build: &dyn Fn(&mut Asm)| {
+        let mut code = Asm::new(CODE);
+        build(&mut code);
+        code.call(done).hlt();
+        m.cpu.write(CODE, &code.bytes).unwrap();
+        m.spawn("ddraw private data", CODE, &[], 65536).unwrap();
+        assert!(matches!(m.run(), RunResult::Exited(_)));
+    };
+    let mut desc = [0u8; 124];
+    desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+    desc[8..12].copy_from_slice(&8u32.to_le_bytes());
+    desc[12..16].copy_from_slice(&8u32.to_le_bytes());
+    desc[104..108].copy_from_slice(&0x40u32.to_le_bytes());
+    m.cpu.write(DATA + 0x100, &desc).unwrap();
+    assert_eq!(
+        call_host(&mut m, api::CREATE_SURFACE, &[dd, DATA + 0x100, DATA, 0]),
+        0
+    );
+    let a = m.cpu.read_u32(DATA).unwrap();
+    assert_eq!(
+        call_host(
+            &mut m,
+            api::CREATE_SURFACE,
+            &[dd, DATA + 0x100, DATA + 4, 0]
+        ),
+        0
+    );
+    let b = m.cpu.read_u32(DATA + 4).unwrap();
+    // Query IDirectDrawSurface4 on surface `a` to verify shared storage across faces.
+    m.cpu
+        .write(DATA + 0x180, &crate::ddraw::IID_SURFACE4)
+        .unwrap();
+    assert_eq!(
+        call_host(&mut m, api::QUERY, &[a, DATA + 0x180, DATA + 8]),
+        0
+    );
+    let a4 = m.cpu.read_u32(DATA + 8).unwrap();
+    assert_ne!(a4, a);
+
+    let vtable = m.cpu.read_u32(a).unwrap();
+    let set_private = m.cpu.read_u32(vtable + 40 * 4).unwrap();
+    let get_private = m.cpu.read_u32(vtable + 41 * 4).unwrap();
+    let free_private = m.cpu.read_u32(vtable + 42 * 4).unwrap();
+    let call_vtable = |m: &mut Machine<JitCpu>, entry: u32, args: &[u32]| {
+        run_guest(m, &|c| {
+            for &arg in args.iter().rev() {
+                c.push_imm(arg);
+            }
+            c.call(entry).mov_mem_eax(DATA + 0x40);
+        });
+        m.cpu.read_u32(DATA + 0x40).unwrap()
+    };
+
+    let guid1 = DATA + 0x200;
+    let guid2 = DATA + 0x210;
+    let src = DATA + 0x220;
+    let out = DATA + 0x230;
+    let size = DATA + 0x240;
+    m.cpu.write(guid1, &[7u8; 16]).unwrap();
+    m.cpu.write(guid2, &[8u8; 16]).unwrap();
+    m.cpu.write(src, &[1u8, 2, 3, 4]).unwrap();
+    m.cpu.write(out, &[9u8; 8]).unwrap();
+
+    // Validation: unknown flags, null data, null guid, null size.
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[a, guid1, src, 4, 4]),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[a, guid1, 0, 0, 0]),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[a, 0, src, 4, 0]),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[a, guid1, out, 0]),
+        INVALID
+    );
+    assert_eq!(call_vtable(&mut m, free_private, &[a, 0]), INVALID);
+
+    // Store bytes, mutate caller buffer, then query size via NULL buffer and short buffer.
+    assert_eq!(call_vtable(&mut m, set_private, &[a, guid1, src, 4, 0]), 0);
+    m.cpu.write_u32(src, 0).unwrap();
+    m.cpu.write_u32(size, 0).unwrap();
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[a, guid1, 0, size]),
+        MORE_DATA
+    );
+    assert_eq!(m.cpu.read_u32(size).unwrap(), 4);
+    // NULL buffer with size >= needed is invalid for non-empty payloads.
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[a, guid1, 0, size]),
+        INVALID
+    );
+    m.cpu.write_u32(size, 2).unwrap();
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[a, guid1, out, size]),
+        MORE_DATA
+    );
+    assert_eq!(m.cpu.read_u32(size).unwrap(), 4);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 0x0909_0909);
+
+    // Read via IDirectDrawSurface4 with oversized buffer, verify isolation on surface `b`.
+    m.cpu.write_u32(size, 8).unwrap();
+    assert_eq!(call_vtable(&mut m, get_private, &[a4, guid1, out, size]), 0);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 0x0403_0201);
+    assert_eq!(m.cpu.read_u32(size).unwrap(), 4);
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[b, guid1, out, size]),
+        NOT_FOUND
+    );
+
+    // Overwrite with shorter bytes, then free twice.
+    m.cpu.write(src, &[0x5au8]).unwrap();
+    assert_eq!(call_vtable(&mut m, set_private, &[a4, guid1, src, 1, 0]), 0);
+    m.cpu.write_u32(size, 8).unwrap();
+    assert_eq!(call_vtable(&mut m, get_private, &[a, guid1, out, size]), 0);
+    assert_eq!(m.cpu.read_u32(size).unwrap(), 1);
+    assert_eq!(m.cpu.read_u32(out).unwrap() & 0xff, 0x5a);
+    assert_eq!(call_vtable(&mut m, free_private, &[a, guid1]), 0);
+    assert_eq!(call_vtable(&mut m, free_private, &[a, guid1]), NOT_FOUND);
+
+    // Volatile entry survives readonly lock/unlock, expires on surface mutation, non-volatile stays.
+    m.cpu.write(src, &[0x11u8, 0x22, 0x33, 0x44]).unwrap();
+    assert_eq!(call_vtable(&mut m, set_private, &[a, guid1, src, 4, 0]), 0);
+    assert_eq!(call_vtable(&mut m, set_private, &[a, guid2, src, 4, 2]), 0);
+    assert_eq!(
+        call_host(&mut m, api::LOCK, &[a, 0, DATA + 0x100, 0x10, 0]),
+        0
+    );
+    assert_eq!(call_host(&mut m, api::UNLOCK, &[a, 0]), 0);
+    m.cpu.write_u32(size, 4).unwrap();
+    assert_eq!(call_vtable(&mut m, get_private, &[a, guid2, out, size]), 0);
+    assert_eq!(call_host(&mut m, api::CHANGE_UNIQUENESS, &[a]), 0);
+    m.cpu.write_u32(size, 4).unwrap();
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[a, guid2, out, size]),
+        EXPIRED
+    );
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[a, guid2, out, size]),
+        EXPIRED
+    );
+    assert_eq!(call_vtable(&mut m, get_private, &[a, guid1, out, size]), 0);
+    assert_eq!(call_vtable(&mut m, free_private, &[a, guid2]), 0);
+    assert_eq!(call_vtable(&mut m, free_private, &[a, guid2]), NOT_FOUND);
+}
+
+#[test]
+// spec: GFX-DDRAW-17
+fn surface_private_data_iunknown_transfers_refs_and_releases_on_destroy() {
+    let mut registry = Registry::default();
+    registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitThread(0)
+    });
+    registry.add("test", "add_ref", Conv::Stdcall { argc: 1 }, |env| {
+        let this = env.arg(0);
+        let next = env.cpu.read_u32(this + 4).unwrap() + 1;
+        env.cpu.write_u32(this + 4, next).unwrap();
+        Outcome::Return(next)
+    });
+    registry.add("test", "release", Conv::Stdcall { argc: 1 }, |env| {
+        let this = env.arg(0);
+        let next = env.cpu.read_u32(this + 4).unwrap() - 1;
+        env.cpu.write_u32(this + 4, next).unwrap();
+        Outcome::Return(next)
+    });
+    let (mut m, dd) = setup(false, false, registry);
+    let done = m.resolve_import("test", "done").unwrap();
+    let add_ref = m.resolve_import("test", "add_ref").unwrap();
+    let rel_unk = m.resolve_import("test", "release").unwrap();
+    let call_host =
+        |m: &mut Machine<JitCpu>, id, args: &[u32]| match front::call(&mut env(m), id, args) {
+            Outcome::Return(hr) => hr,
+            _ => panic!("synchronous authored call"),
+        };
+    let run_guest = |m: &mut Machine<JitCpu>, build: &dyn Fn(&mut Asm)| {
+        let mut code = Asm::new(CODE);
+        build(&mut code);
+        code.call(done).hlt();
+        m.cpu.write(CODE, &code.bytes).unwrap();
+        m.spawn("ddraw private unknown", CODE, &[], 65536).unwrap();
+        assert!(matches!(m.run(), RunResult::Exited(_)));
+    };
+    let mut desc = [0u8; 124];
+    desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+    desc[8..12].copy_from_slice(&8u32.to_le_bytes());
+    desc[12..16].copy_from_slice(&8u32.to_le_bytes());
+    desc[104..108].copy_from_slice(&0x40u32.to_le_bytes());
+    m.cpu.write(DATA + 0x100, &desc).unwrap();
+    assert_eq!(
+        call_host(&mut m, api::CREATE_SURFACE, &[dd, DATA + 0x100, DATA, 0]),
+        0
+    );
+    let surface = m.cpu.read_u32(DATA).unwrap();
+    assert_eq!(
+        call_host(
+            &mut m,
+            api::CREATE_SURFACE,
+            &[dd, DATA + 0x100, DATA + 4, 0]
+        ),
+        0
+    );
+    let peer = m.cpu.read_u32(DATA + 4).unwrap();
+
+    let vtable = m.cpu.read_u32(surface).unwrap();
+    let release_surface = m.cpu.read_u32(vtable + 2 * 4).unwrap();
+    let set_private = m.cpu.read_u32(vtable + 40 * 4).unwrap();
+    let get_private = m.cpu.read_u32(vtable + 41 * 4).unwrap();
+    let free_private = m.cpu.read_u32(vtable + 42 * 4).unwrap();
+    let call_vtable = |m: &mut Machine<JitCpu>, entry: u32, args: &[u32]| {
+        run_guest(m, &|c| {
+            for &arg in args.iter().rev() {
+                c.push_imm(arg);
+            }
+            c.call(entry).mov_mem_eax(DATA + 0x40);
+        });
+        m.cpu.read_u32(DATA + 0x40).unwrap()
+    };
+
+    let guid1 = DATA + 0x200;
+    let guid2 = DATA + 0x210;
+    let unk_vtable = DATA + 0x220;
+    let unknown = DATA + 0x230;
+    let out = DATA + 0x240;
+    let size = DATA + 0x244;
+    m.cpu.write(guid1, &[3u8; 16]).unwrap();
+    m.cpu.write(guid2, &[4u8; 16]).unwrap();
+    m.cpu.write_u32(unk_vtable, 0).unwrap();
+    m.cpu.write_u32(unk_vtable + 4, add_ref).unwrap();
+    m.cpu.write_u32(unk_vtable + 8, rel_unk).unwrap();
+    m.cpu.write_u32(unknown, unk_vtable).unwrap();
+    m.cpu.write_u32(unknown + 4, 1).unwrap();
+
+    // DDSPD_IUNKNOWNPOINTER requires size == 4 and non-null interface.
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[surface, guid1, unknown, 8, 1]),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[surface, guid1, 0, 4, 1]),
+        INVALID
+    );
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 1);
+
+    // Store adds a reference; insufficient GetPrivateData does not add one.
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[surface, guid1, unknown, 4, 1]),
+        0
+    );
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 2);
+    m.cpu.write_u32(size, 0).unwrap();
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[surface, guid1, out, size]),
+        MORE_DATA
+    );
+    assert_eq!(m.cpu.read_u32(size).unwrap(), 4);
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 2);
+
+    // Successful GetPrivateData writes pointer and AddRefs; self-replace keeps refcount steady.
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[surface, guid1, out, size]),
+        0
+    );
+    assert_eq!(m.cpu.read_u32(out).unwrap(), unknown);
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 3);
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[surface, guid1, unknown, 4, 1]),
+        0
+    );
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 3);
+    assert_eq!(call_vtable(&mut m, free_private, &[surface, guid1]), 0);
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 2);
+
+    // Store volatile IUnknown and a peer DirectDraw surface, then destroy owning surface.
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[surface, guid1, unknown, 4, 3]),
+        0
+    );
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 3);
+    assert_eq!(call_host(&mut m, api::CHANGE_UNIQUENESS, &[surface]), 0);
+    m.cpu.write_u32(size, 4).unwrap();
+    assert_eq!(
+        call_vtable(&mut m, get_private, &[surface, guid1, out, size]),
+        EXPIRED
+    );
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 3);
+
+    assert_eq!(
+        call_vtable(&mut m, set_private, &[surface, guid2, peer, 4, 1]),
+        0
+    );
+    assert_eq!(call_vtable(&mut m, release_surface, &[peer]), 1);
+    assert!(
+        m.ext
+            .get::<front::State>()
+            .draw
+            .surface_id(&m.sys.objects, peer)
+            .is_some()
+    );
+
+    assert_eq!(call_vtable(&mut m, release_surface, &[surface]), 0);
+    assert_eq!(m.cpu.read_u32(unknown + 4).unwrap(), 2);
+    assert!(
+        m.ext
+            .get::<front::State>()
+            .draw
+            .surface_id(&m.sys.objects, peer)
+            .is_none()
+    );
+    assert!(m.ext.get::<front::State>().draw.private_releases.is_empty());
+}
+
+#[test]
+// spec: GFX-DDRAW-18
+fn managed_texture_priority_and_lod_validate_and_clamp() {
+    let mut registry = Registry::default();
+    registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitThread(0)
+    });
+    let (mut m, dd) = setup(false, false, registry);
+    let done = m.resolve_import("test", "done").unwrap();
+    let call_host =
+        |m: &mut Machine<JitCpu>, id, args: &[u32]| match front::call(&mut env(m), id, args) {
+            Outcome::Return(hr) => hr,
+            _ => panic!("synchronous authored call"),
+        };
+    let call_vtable = |m: &mut Machine<JitCpu>, entry: u32, args: &[u32]| {
+        let mut code = Asm::new(CODE);
+        for &arg in args.iter().rev() {
+            code.push_imm(arg);
+        }
+        code.call(entry).mov_mem_eax(DATA + 0x40).call(done).hlt();
+        m.cpu.write(CODE, &code.bytes).unwrap();
+        m.spawn("ddraw managed texture", CODE, &[], 65536).unwrap();
+        assert!(matches!(m.run(), RunResult::Exited(_)));
+        m.cpu.read_u32(DATA + 0x40).unwrap()
+    };
+
+    // Unmanaged offscreen surface.
+    let mut desc = [0u8; 124];
+    desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+    desc[8..12].copy_from_slice(&8u32.to_le_bytes());
+    desc[12..16].copy_from_slice(&8u32.to_le_bytes());
+    desc[104..108].copy_from_slice(&0x40u32.to_le_bytes());
+    m.cpu.write(DATA + 0x100, &desc).unwrap();
+    assert_eq!(
+        call_host(&mut m, api::CREATE_SURFACE, &[dd, DATA + 0x100, DATA, 0]),
+        0
+    );
+    let plain = m.cpu.read_u32(DATA).unwrap();
+
+    // Managed 3-level mipmap texture (DDSCAPS2_TEXTUREMANAGE = 0x10).
+    let mut mip_desc = [0u8; 124];
+    mip_desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    mip_desc[4..8].copy_from_slice(&(0x1u32 | 0x2 | 0x4 | 0x20000).to_le_bytes());
+    mip_desc[8..12].copy_from_slice(&8u32.to_le_bytes());
+    mip_desc[12..16].copy_from_slice(&8u32.to_le_bytes());
+    mip_desc[24..28].copy_from_slice(&3u32.to_le_bytes());
+    mip_desc[104..108].copy_from_slice(&(0x1000u32 | 0x40_0000 | 0x8).to_le_bytes());
+    mip_desc[108..112].copy_from_slice(&0x10u32.to_le_bytes());
+    m.cpu.write(DATA + 0x180, &mip_desc).unwrap();
+    assert_eq!(
+        call_host(
+            &mut m,
+            api::CREATE_SURFACE,
+            &[dd, DATA + 0x180, DATA + 4, 0]
+        ),
+        0
+    );
+    let managed_mip = m.cpu.read_u32(DATA + 4).unwrap();
+    // Fetch mipmap sublevel via GetAttachedSurface.
+    m.cpu.write_u32(DATA + 0x200, 0x1000 | 0x40_0000).unwrap();
+    m.cpu.write_u32(DATA + 0x204, 0).unwrap();
+    m.cpu.write_u32(DATA + 0x208, 0).unwrap();
+    m.cpu.write_u32(DATA + 0x20c, 0).unwrap();
+    assert_eq!(
+        call_host(
+            &mut m,
+            api::GET_ATTACHED,
+            &[managed_mip, DATA + 0x200, DATA + 8]
+        ),
+        0
+    );
+    let sublevel = m.cpu.read_u32(DATA + 8).unwrap();
+
+    // Non-mipmapped D3D managed texture (DDSCAPS2_D3DTEXTUREMANAGE = 0x20000).
+    let mut single_desc = [0u8; 124];
+    single_desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    single_desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+    single_desc[8..12].copy_from_slice(&8u32.to_le_bytes());
+    single_desc[12..16].copy_from_slice(&8u32.to_le_bytes());
+    single_desc[104..108].copy_from_slice(&0x1000u32.to_le_bytes());
+    single_desc[108..112].copy_from_slice(&0x2_0000u32.to_le_bytes());
+    m.cpu.write(DATA + 0x280, &single_desc).unwrap();
+    assert_eq!(
+        call_host(
+            &mut m,
+            api::CREATE_SURFACE,
+            &[dd, DATA + 0x280, DATA + 12, 0]
+        ),
+        0
+    );
+    let managed_single = m.cpu.read_u32(DATA + 12).unwrap();
+
+    let vtable = m.cpu.read_u32(plain).unwrap();
+    let set_priority = m.cpu.read_u32(vtable + 45 * 4).unwrap();
+    let get_priority = m.cpu.read_u32(vtable + 46 * 4).unwrap();
+    let set_lod = m.cpu.read_u32(vtable + 47 * 4).unwrap();
+    let get_lod = m.cpu.read_u32(vtable + 48 * 4).unwrap();
+    let out = DATA + 0x300;
+
+    // Non-managed surfaces and mipmap sublevels reject with DDERR_INVALIDOBJECT.
+    for target in [plain, sublevel] {
+        assert_eq!(
+            call_vtable(&mut m, set_priority, &[target, 5]),
+            INVALID_OBJECT
+        );
+        assert_eq!(
+            call_vtable(&mut m, get_priority, &[target, out]),
+            INVALID_OBJECT
+        );
+        assert_eq!(call_vtable(&mut m, set_lod, &[target, 1]), INVALID_OBJECT);
+        assert_eq!(call_vtable(&mut m, get_lod, &[target, out]), INVALID_OBJECT);
+    }
+    assert_eq!(
+        call_vtable(&mut m, get_priority, &[managed_mip, 0]),
+        INVALID
+    );
+    assert_eq!(call_vtable(&mut m, get_lod, &[managed_mip, 0]), INVALID);
+
+    // Managed root texture defaults to 0, stores priority and clamps LOD to levels - 1.
+    assert_eq!(call_vtable(&mut m, get_priority, &[managed_mip, out]), 0);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 0);
+    assert_eq!(call_vtable(&mut m, set_priority, &[managed_mip, 42]), 0);
+    assert_eq!(call_vtable(&mut m, get_priority, &[managed_mip, out]), 0);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 42);
+
+    assert_eq!(call_vtable(&mut m, get_lod, &[managed_mip, out]), 0);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 0);
+    assert_eq!(call_vtable(&mut m, set_lod, &[managed_mip, 99]), 0);
+    assert_eq!(call_vtable(&mut m, get_lod, &[managed_mip, out]), 0);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 2);
+    assert_eq!(call_vtable(&mut m, set_lod, &[managed_mip, 1]), 0);
+    assert_eq!(call_vtable(&mut m, get_lod, &[managed_mip, out]), 0);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 1);
+
+    // Single-level managed texture clamps any LOD to 0.
+    assert_eq!(call_vtable(&mut m, set_lod, &[managed_single, 4]), 0);
+    assert_eq!(call_vtable(&mut m, get_lod, &[managed_single, out]), 0);
+    assert_eq!(m.cpu.read_u32(out).unwrap(), 0);
+}
+
+#[test]
+// spec: GFX-DDRAW-18
+fn duplicate_surface_shares_memory_and_lifetime_and_rejects_disallowed_types() {
+    let mut registry = Registry::default();
+    registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitThread(0)
+    });
+    let (mut m, dd) = setup(false, false, registry);
+    let done = m.resolve_import("test", "done").unwrap();
+    let call_host =
+        |m: &mut Machine<JitCpu>, id, args: &[u32]| match front::call(&mut env(m), id, args) {
+            Outcome::Return(hr) => hr,
+            _ => panic!("synchronous authored call"),
+        };
+    let call_vtable = |m: &mut Machine<JitCpu>, entry: u32, args: &[u32]| {
+        let mut code = Asm::new(CODE);
+        for &arg in args.iter().rev() {
+            code.push_imm(arg);
+        }
+        code.call(entry).mov_mem_eax(DATA + 0x40).call(done).hlt();
+        m.cpu.write(CODE, &code.bytes).unwrap();
+        m.spawn("ddraw duplicate", CODE, &[], 65536).unwrap();
+        assert!(matches!(m.run(), RunResult::Exited(_)));
+        m.cpu.read_u32(DATA + 0x40).unwrap()
+    };
+
+    let dd_vtable = m.cpu.read_u32(dd).unwrap();
+    let duplicate_entry = m.cpu.read_u32(dd_vtable + 7 * 4).unwrap();
+
+    // Primary and 3D render-target surfaces cannot be duplicated.
+    let mut primary_desc = [0u8; 124];
+    primary_desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    primary_desc[4..8].copy_from_slice(&1u32.to_le_bytes());
+    primary_desc[104..108].copy_from_slice(&0x200u32.to_le_bytes());
+    m.cpu.write(DATA + 0x100, &primary_desc).unwrap();
+    assert_eq!(
+        call_host(&mut m, api::CREATE_SURFACE, &[dd, DATA + 0x100, DATA, 0]),
+        0
+    );
+    let primary = m.cpu.read_u32(DATA).unwrap();
+    assert_eq!(
+        call_vtable(&mut m, duplicate_entry, &[dd, primary, DATA + 0x80]),
+        CANT_DUPLICATE
+    );
+    assert_eq!(m.cpu.read_u32(DATA + 0x80).unwrap(), 0);
+
+    let mut rt_desc = [0u8; 124];
+    rt_desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    rt_desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+    rt_desc[8..12].copy_from_slice(&8u32.to_le_bytes());
+    rt_desc[12..16].copy_from_slice(&8u32.to_le_bytes());
+    rt_desc[104..108].copy_from_slice(&(0x40u32 | 0x2000).to_le_bytes());
+    m.cpu.write(DATA + 0x180, &rt_desc).unwrap();
+    assert_eq!(
+        call_host(
+            &mut m,
+            api::CREATE_SURFACE,
+            &[dd, DATA + 0x180, DATA + 4, 0]
+        ),
+        0
+    );
+    let rt = m.cpu.read_u32(DATA + 4).unwrap();
+    assert_eq!(
+        call_vtable(&mut m, duplicate_entry, &[dd, rt, DATA + 0x80]),
+        CANT_DUPLICATE
+    );
+
+    // Offscreen plain surface duplicates cleanly, sharing pixel memory and surviving original Release.
+    let mut desc = [0u8; 124];
+    desc[..4].copy_from_slice(&124u32.to_le_bytes());
+    desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+    desc[8..12].copy_from_slice(&4u32.to_le_bytes());
+    desc[12..16].copy_from_slice(&4u32.to_le_bytes());
+    desc[104..108].copy_from_slice(&0x40u32.to_le_bytes());
+    m.cpu.write(DATA + 0x200, &desc).unwrap();
+    assert_eq!(
+        call_host(
+            &mut m,
+            api::CREATE_SURFACE,
+            &[dd, DATA + 0x200, DATA + 8, 0]
+        ),
+        0
+    );
+    let src = m.cpu.read_u32(DATA + 8).unwrap();
+    let sid = m
+        .ext
+        .get::<front::State>()
+        .draw
+        .surface_id(&m.sys.objects, src)
+        .unwrap();
+
+    assert_eq!(
+        call_vtable(&mut m, duplicate_entry, &[dd, src, DATA + 12]),
+        0
+    );
+    let dup = m.cpu.read_u32(DATA + 12).unwrap();
+    assert_ne!(dup, 0);
+    assert_ne!(dup, src);
+
+    // Write pixel via `src`, observe via `dup`.
+    m.cpu.write(DATA + 0x280, &desc).unwrap();
+    assert_eq!(
+        call_host(&mut m, api::LOCK, &[src, 0, DATA + 0x280, 0, 0]),
+        0
+    );
+    let src_pixels = m.cpu.read_u32(DATA + 0x280 + 36).unwrap();
+    m.cpu.write_u32(src_pixels, 0x00ab_cdef).unwrap();
+    assert_eq!(call_host(&mut m, api::UNLOCK, &[src, 0]), 0);
+
+    // Release original; duplicate still owns the backing surface and sees the same pixels.
+    assert_eq!(call_host(&mut m, api::RELEASE, &[src]), 0);
+    assert!(m.ext.get::<SurfaceStore>().get(sid).is_some());
+    m.cpu.write(DATA + 0x280, &desc).unwrap();
+    assert_eq!(
+        call_host(&mut m, api::LOCK, &[dup, 0, DATA + 0x280, 0x10, 0]),
+        0
+    );
+    let dup_pixels = m.cpu.read_u32(DATA + 0x280 + 36).unwrap();
+    assert_eq!(dup_pixels, src_pixels);
+    assert_eq!(m.cpu.read_u32(dup_pixels).unwrap(), 0x00ab_cdef);
+    assert_eq!(call_host(&mut m, api::UNLOCK, &[dup, 0]), 0);
+
+    // Releasing the last duplicate deletes the underlying surface.
+    assert_eq!(call_host(&mut m, api::RELEASE, &[dup]), 0);
+    assert!(m.ext.get::<SurfaceStore>().get(sid).is_none());
+}
+
+#[test]
+// spec: GFX-DDRAW-18
+fn enum_surfaces_filters_existing_cancels_and_creates_candidates() {
+    #[derive(Default)]
+    struct Seen {
+        items: std::cell::RefCell<Vec<(u32, u32, u32, u32)>>,
+        stop_after: std::cell::Cell<usize>,
+    }
+    let mut registry = Registry::default();
+    registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitThread(0)
+    });
+    registry.add("test", "enum_cb", Conv::Stdcall { argc: 3 }, |env| {
+        let surface = env.arg(0);
+        let desc = env.arg(1);
+        let ctx = env.arg(2);
+        let width = env.cpu.read_u32(desc + 12).unwrap();
+        let height = env.cpu.read_u32(desc + 8).unwrap();
+        let seen = env.ext.get::<Seen>();
+        seen.items.borrow_mut().push((surface, width, height, ctx));
+        let count = seen.items.borrow().len();
+        let keep = seen.stop_after.get() == 0 || count < seen.stop_after.get();
+        // Callback owns the surface reference; release it immediately.
+        let vtable = env.cpu.read_u32(surface).unwrap();
+        let release = env.cpu.read_u32(vtable + 2 * 4).unwrap();
+        Outcome::call(release, [surface], move |_, _| {
+            Outcome::Return(u32::from(keep))
+        })
+    });
+    let (mut m, dd) = setup(false, false, registry);
+    m.ext.insert(Seen::default());
+    let done = m.resolve_import("test", "done").unwrap();
+    let cb = m.resolve_import("test", "enum_cb").unwrap();
+    let call_host =
+        |m: &mut Machine<JitCpu>, id, args: &[u32]| match front::call(&mut env(m), id, args) {
+            Outcome::Return(hr) => hr,
+            _ => panic!("synchronous authored call"),
+        };
+    let call_vtable = |m: &mut Machine<JitCpu>, entry: u32, args: &[u32]| {
+        let mut code = Asm::new(CODE);
+        for &arg in args.iter().rev() {
+            code.push_imm(arg);
+        }
+        code.call(entry).mov_mem_eax(DATA + 0x40).call(done).hlt();
+        m.cpu.write(CODE, &code.bytes).unwrap();
+        m.spawn("ddraw enum surfaces", CODE, &[], 65536).unwrap();
+        assert!(matches!(m.run(), RunResult::Exited(_)));
+        m.cpu.read_u32(DATA + 0x40).unwrap()
+    };
+
+    let dd_vtable = m.cpu.read_u32(dd).unwrap();
+    let enum_surfaces = m.cpu.read_u32(dd_vtable + 9 * 4).unwrap();
+
+    // Create two distinct offscreen surfaces (8x6 and 16x12).
+    let make = |m: &mut Machine<JitCpu>, w: u32, h: u32, slot: u32| {
+        let mut d = [0u8; 124];
+        d[..4].copy_from_slice(&124u32.to_le_bytes());
+        d[4..8].copy_from_slice(&7u32.to_le_bytes());
+        d[8..12].copy_from_slice(&h.to_le_bytes());
+        d[12..16].copy_from_slice(&w.to_le_bytes());
+        d[104..108].copy_from_slice(&0x40u32.to_le_bytes());
+        m.cpu.write(DATA + 0x100, &d).unwrap();
+        assert_eq!(
+            call_host(m, api::CREATE_SURFACE, &[dd, DATA + 0x100, slot, 0]),
+            0
+        );
+        m.cpu.read_u32(slot).unwrap()
+    };
+    let s1 = make(&mut m, 8, 6, DATA);
+    let s2 = make(&mut m, 16, 12, DATA + 4);
+
+    // Invalid flag combinations and descriptors return DDERR_INVALIDPARAMS.
+    assert_eq!(
+        call_vtable(&mut m, enum_surfaces, &[dd, 0x10, 0, 0, cb]),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(&mut m, enum_surfaces, &[dd, 0x08 | 0x01, 0, 0, cb]),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(
+            &mut m,
+            enum_surfaces,
+            &[dd, 0x10 | 0x01, DATA + 0x100, 0, cb]
+        ),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(&mut m, enum_surfaces, &[dd, 0x10 | 0x02, 0, 0, cb]),
+        INVALID
+    );
+    assert_eq!(
+        call_vtable(&mut m, enum_surfaces, &[dd, 0x10 | 0x01, 0, 0, 0]),
+        INVALID
+    );
+
+    // DOESEXIST | ALL enumerates both live surfaces and preserves caller references.
+    assert_eq!(
+        call_vtable(&mut m, enum_surfaces, &[dd, 0x10 | 0x01, 0, 0x77, cb]),
+        0
+    );
+    assert_eq!(
+        *m.ext.get::<Seen>().items.borrow(),
+        vec![(s1, 8, 6, 0x77), (s2, 16, 12, 0x77)]
+    );
+
+    // Returning DDENUMRET_CANCEL (0) stops after the first callback.
+    m.ext.get::<Seen>().items.borrow_mut().clear();
+    m.ext.get::<Seen>().stop_after.set(1);
+    assert_eq!(
+        call_vtable(&mut m, enum_surfaces, &[dd, 0x10 | 0x01, 0, 0x88, cb]),
+        0
+    );
+    assert_eq!(m.ext.get::<Seen>().items.borrow().len(), 1);
+    m.ext.get::<Seen>().stop_after.set(0);
+
+    // DOESEXIST | MATCH and DOESEXIST | NOMATCH filter by descriptor fields.
+    let mut filter = [0u8; 124];
+    filter[..4].copy_from_slice(&124u32.to_le_bytes());
+    filter[4..8].copy_from_slice(&4u32.to_le_bytes()); // DDSD_WIDTH
+    filter[12..16].copy_from_slice(&16u32.to_le_bytes());
+    m.cpu.write(DATA + 0x180, &filter).unwrap();
+    m.ext.get::<Seen>().items.borrow_mut().clear();
+    assert_eq!(
+        call_vtable(
+            &mut m,
+            enum_surfaces,
+            &[dd, 0x10 | 0x02, DATA + 0x180, 0x11, cb]
+        ),
+        0
+    );
+    assert_eq!(
+        *m.ext.get::<Seen>().items.borrow(),
+        vec![(s2, 16, 12, 0x11)]
+    );
+
+    m.ext.get::<Seen>().items.borrow_mut().clear();
+    assert_eq!(
+        call_vtable(
+            &mut m,
+            enum_surfaces,
+            &[dd, 0x10 | 0x04, DATA + 0x180, 0x22, cb]
+        ),
+        0
+    );
+    assert_eq!(*m.ext.get::<Seen>().items.borrow(), vec![(s1, 8, 6, 0x22)]);
+
+    // CANBECREATED | MATCH creates a candidate surface and hands it to the callback.
+    let mut candidate = [0u8; 124];
+    candidate[..4].copy_from_slice(&124u32.to_le_bytes());
+    candidate[4..8].copy_from_slice(&7u32.to_le_bytes());
+    candidate[8..12].copy_from_slice(&10u32.to_le_bytes());
+    candidate[12..16].copy_from_slice(&12u32.to_le_bytes());
+    candidate[104..108].copy_from_slice(&0x40u32.to_le_bytes());
+    m.cpu.write(DATA + 0x200, &candidate).unwrap();
+    m.ext.get::<Seen>().items.borrow_mut().clear();
+    assert_eq!(
+        call_vtable(
+            &mut m,
+            enum_surfaces,
+            &[dd, 0x08 | 0x02, DATA + 0x200, 0x33, cb]
+        ),
+        0
+    );
+    let created = m.ext.get::<Seen>().items.borrow().clone();
+    assert_eq!(created.len(), 1);
+    assert_eq!((created[0].1, created[0].2, created[0].3), (12, 10, 0x33));
+    // Callback released the created candidate, so it is no longer live.
+    assert!(
+        m.ext
+            .get::<front::State>()
+            .draw
+            .surface_id(&m.sys.objects, created[0].0)
+            .is_none()
+    );
+
+    // CANBECREATED with impossible caps skips the callback and still returns DD_OK.
+    candidate[104..108].copy_from_slice(&0x80u32.to_le_bytes()); // DDSCAPS_OVERLAY
+    m.cpu.write(DATA + 0x200, &candidate).unwrap();
+    m.ext.get::<Seen>().items.borrow_mut().clear();
+    assert_eq!(
+        call_vtable(
+            &mut m,
+            enum_surfaces,
+            &[dd, 0x08 | 0x02, DATA + 0x200, 0x44, cb]
+        ),
+        0
+    );
+    assert!(m.ext.get::<Seen>().items.borrow().is_empty());
 }
