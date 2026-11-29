@@ -217,7 +217,7 @@ impl Session {
         window: std::ptr::NonNull<ndk_sys::ANativeWindow>,
         view_size: (u32, u32),
         mut options: Options,
-        on_finished: Box<dyn FnOnce(Result<Finished, String>)>,
+        on_finished: Box<dyn FnOnce(Result<Finished, RunError>)>,
         execution: &crate::Execution,
     ) -> Result<Self, String> {
         options.wine = Some(execution.distribution.clone());
@@ -677,6 +677,9 @@ impl Session {
     }
     pub fn set_volume(&self, percent: u8) {
         self.driver.view.hub().push(Event::Volume(percent.min(100)));
+    }
+    pub fn set_audio_ducked(&self, ducked: bool) {
+        self.driver.view.hub().push(Event::AudioDuck(ducked));
     }
     pub fn set_paused(&self, paused: bool) {
         #[cfg(mobile)]

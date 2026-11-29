@@ -11,10 +11,17 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 /// Keep the host audio stream open across brief silence gaps (such as pauses
 /// between dialogue lines or sound effects) to avoid repeated teardown/reopen
 /// storms while still releasing hardware resources after sustained silence.
+/// Android uses a longer window because Bluetooth A2DP teardown/reopen cuts
+/// off short dialogue lines and sound effects.
+#[cfg(target_os = "android")]
+const IDLE_GRACE: Duration = Duration::from_secs(30);
+#[cfg(not(target_os = "android"))]
 const IDLE_GRACE: Duration = Duration::from_secs(8);
 const CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const FAULT_RETRY: Duration = Duration::from_millis(250);
 const ERROR_RETRY: Duration = Duration::from_secs(1);
+/// Output attenuation while the host requests transient ducking (-12 dB).
+const DUCK_GAIN: f32 = 0.25;
 
 #[derive(Default)]
 pub struct Metrics {
@@ -143,6 +150,7 @@ struct StreamSession {
     capture: Option<crate::capture::Capture>,
     mute: bool,
     volume: Arc<AtomicU8>,
+    ducked: Arc<AtomicBool>,
 }
 
 impl StreamSession {
@@ -268,6 +276,7 @@ impl StreamSession {
             .transpose()?;
         let mute = self.mute;
         let volume = self.volume.clone();
+        let ducked = self.ducked.clone();
         self.metrics.hardware_muted.store(mute, Ordering::Relaxed);
         let started = Instant::now();
         // A fixed scratch buffer avoids allocating on the callback, even for large device buffers.
@@ -349,7 +358,13 @@ impl StreamSession {
                         metrics
                             .non_silent_samples
                             .fetch_add(non_silent as u64, Ordering::Relaxed);
-                        convert_output(block, &scratch, mute, volume.load(Ordering::Relaxed));
+                        convert_output(
+                            block,
+                            &scratch,
+                            mute,
+                            volume.load(Ordering::Relaxed),
+                            ducked.load(Ordering::Relaxed),
+                        );
                     }
                 },
                 move |_| {
@@ -439,6 +454,7 @@ struct WorkerShared {
     handled_serial: u64,
     busy: bool,
     shutdown: bool,
+    exited: bool,
     last_ok_serial: u64,
     last_error_serial: u64,
     last_error_at: Option<Instant>,
@@ -462,6 +478,7 @@ impl AudioWorker {
         capture: Option<crate::capture::Capture>,
         mute: bool,
         volume: Arc<AtomicU8>,
+        ducked: Arc<AtomicBool>,
     ) -> Self {
         Self::spawn_with(move || StreamSession {
             source,
@@ -473,6 +490,7 @@ impl AudioWorker {
             capture,
             mute,
             volume,
+            ducked,
         })
     }
 
@@ -488,6 +506,10 @@ impl AudioWorker {
         let handle = std::thread::Builder::new()
             .name("adv-audio-device".into())
             .spawn(move || {
+                let _guard = ExitGuard {
+                    state: &worker_state,
+                    running: &worker_running,
+                };
                 let mut session = make_backend();
                 worker_loop(&mut session, &worker_state, &worker_running);
             })
@@ -501,13 +523,22 @@ impl AudioWorker {
         }
     }
 
+    fn is_exited(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exited
+    }
+
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
 
     fn is_running_or_opening(&self) -> bool {
         let shared = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        shared.want_running
+        !shared.exited
+            && shared.want_running
             && (self.is_running() || shared.busy || shared.handled_serial < shared.request_serial)
     }
 
@@ -560,7 +591,8 @@ impl AudioWorker {
         shared.request_serial += 1;
         let target = shared.request_serial;
         work_cv.notify_one();
-        while shared.handled_serial < target || shared.busy || self.is_running() {
+        while !shared.exited && (shared.handled_serial < target || shared.busy || self.is_running())
+        {
             shared = done_cv.wait(shared).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -577,6 +609,24 @@ impl AudioWorker {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Ensures any abnormal worker exit (such as a backend panic) marks the worker
+/// exited and wakes callers blocked in `stop_sync` instead of deadlocking.
+struct ExitGuard<'a> {
+    state: &'a (Mutex<WorkerShared>, Condvar, Condvar),
+    running: &'a AtomicBool,
+}
+
+impl Drop for ExitGuard<'_> {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        let (lock, _, done_cv) = self.state;
+        let mut shared = lock.lock().unwrap_or_else(|e| e.into_inner());
+        shared.busy = false;
+        shared.exited = true;
+        done_cv.notify_all();
     }
 }
 
@@ -653,6 +703,7 @@ pub struct Output {
     pending_capture: Option<crate::capture::Capture>,
     mute: bool,
     volume: Arc<AtomicU8>,
+    ducked: Arc<AtomicBool>,
     worker: Option<AudioWorker>,
 }
 
@@ -669,6 +720,7 @@ impl Output {
             metrics: Arc::default(),
             pending_capture: capture,
             volume: Arc::new(AtomicU8::new(100)),
+            ducked: Arc::new(AtomicBool::new(false)),
             mute: std::env::var("ADV_AUDIO_MUTE_DEVICE")
                 .ok()
                 .is_some_and(|value| value == "1"),
@@ -680,6 +732,12 @@ impl Output {
         self.volume.store(percent.min(100), Ordering::Relaxed);
     }
 
+    /// Attenuate device output during transient OS ducking without changing
+    /// the user's configured volume or pausing guest playback.
+    pub fn set_ducked(&self, ducked: bool) {
+        self.ducked.store(ducked, Ordering::Relaxed);
+    }
+
     pub fn metrics(&self) -> Arc<Metrics> {
         self.metrics.clone()
     }
@@ -688,13 +746,24 @@ impl Output {
         self.worker.as_ref().is_some_and(AudioWorker::is_running)
     }
 
+    fn reap_exited_worker(&mut self) {
+        if self.worker.as_ref().is_some_and(AudioWorker::is_exited) {
+            log::warn!("audio device worker exited unexpectedly; resetting");
+            if let Some(mut worker) = self.worker.take() {
+                worker.shutdown();
+            }
+        }
+    }
+
     /// Stop device callbacks while the application is in the background or sleeping.
     /// The guest mixer and its queued PCM remain owned by the machine.
     pub fn suspend(&mut self) {
         self.policy.reset();
+        self.reap_exited_worker();
         if let Some(worker) = self.worker.as_mut() {
             worker.stop_sync(false);
         }
+        self.reap_exited_worker();
         self.fault.store(false, Ordering::Release);
     }
 
@@ -705,6 +774,7 @@ impl Output {
 
     /// Call after the guest PCM pump. No worker thread is spawned while silent.
     pub fn update(&mut self) {
+        self.reap_exited_worker();
         if let Some(worker) = self.worker.as_mut() {
             worker.poll_outcomes(&mut self.policy);
         }
@@ -746,6 +816,7 @@ impl Output {
                         self.pending_capture.take(),
                         self.mute,
                         self.volume.clone(),
+                        self.ducked.clone(),
                     )
                 });
                 worker.request_open_or_check();
@@ -759,8 +830,9 @@ fn convert_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
     samples: &[f32],
     muted: bool,
     volume: u8,
+    ducked: bool,
 ) {
-    let gain = f32::from(volume) / 100.0;
+    let gain = f32::from(volume) / 100.0 * if ducked { DUCK_GAIN } else { 1.0 };
     for (output, &sample) in out.iter_mut().zip(samples) {
         *output = if muted {
             T::EQUILIBRIUM
@@ -816,7 +888,7 @@ mod tests {
     {
         let samples = [-1.0, -0.75, -0.25, 0.0, 0.25, 0.75, 1.0];
         let mut output = [T::EQUILIBRIUM; 7];
-        convert_output(&mut output, &samples, false, 100);
+        convert_output(&mut output, &samples, false, 100, false);
         for (got, want) in output
             .iter()
             .map(|sample| f32::from_sample(*sample))
@@ -827,7 +899,7 @@ mod tests {
                 "format conversion {got} {want}"
             );
         }
-        convert_output(&mut output, &samples, true, 100);
+        convert_output(&mut output, &samples, true, 100, false);
         assert!(
             output.iter().all(|sample| f32::from_sample(*sample) == 0.0),
             "mute submits true equilibrium for every sample type"
@@ -854,11 +926,13 @@ mod tests {
     fn host_volume_scales_device_samples_without_changing_source() {
         let source = [-0.8, 0.4, 0.0];
         let mut actual = [0.0_f32; 3];
-        convert_output(&mut actual, &source, false, 50);
+        convert_output(&mut actual, &source, false, 50, false);
         assert_eq!(actual, [-0.4, 0.2, 0.0]);
-        convert_output(&mut actual, &source, false, 0);
+        convert_output(&mut actual, &source, false, 50, true);
+        assert_eq!(actual, [-0.1, 0.05, 0.0]);
+        convert_output(&mut actual, &source, false, 0, false);
         assert_eq!(actual, [0.0; 3]);
-        convert_output(&mut actual, &source, false, 100);
+        convert_output(&mut actual, &source, false, 100, false);
         assert_eq!(actual, source);
     }
 
@@ -898,6 +972,7 @@ mod tests {
                     capture: None,
                     mute: false,
                     volume: Arc::new(AtomicU8::new(100)),
+                    ducked: Arc::new(AtomicBool::new(false)),
                 },
             }
         }
@@ -1389,6 +1464,46 @@ mod tests {
             Action::StopSync { clear_cache: true }
         );
         assert!(policy.next_wake().is_none());
+    }
+
+    #[test]
+    fn panicking_worker_wakes_stop_sync_without_deadlocking() {
+        struct PanicBackend {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl AudioBackend for PanicBackend {
+            fn is_running(&self) -> bool {
+                false
+            }
+            fn drain_capture(&mut self) {}
+            fn clear_cache(&mut self) {}
+            fn stop(&mut self, _: bool) {}
+            fn ensure_or_check(&mut self) -> Result<(), String> {
+                let (lock, cv) = &*self.entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+                panic!("simulated backend panic");
+            }
+        }
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_entered = entered.clone();
+        let mut worker = AudioWorker::spawn_with(move || PanicBackend {
+            entered: worker_entered,
+        });
+        worker.request_open_or_check();
+        let (lock, cv) = &*entered;
+        let mut guard = lock.lock().unwrap();
+        while !*guard {
+            guard = cv.wait(guard).unwrap();
+        }
+        drop(guard);
+        // Wait for stop_sync to observe ExitGuard instead of hanging forever.
+        worker.stop_sync(false);
+        assert!(worker.is_exited());
+        assert!(!worker.is_running());
+        assert!(!worker.is_running_or_opening());
+        worker.shutdown();
     }
 
     #[test]

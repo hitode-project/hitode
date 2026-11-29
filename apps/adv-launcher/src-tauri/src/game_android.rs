@@ -27,6 +27,7 @@ struct Host {
     script_hidden: bool,
     /// Shared lifecycle, audio focus and overlay pause gates.
     lifecycle: adv_shell::mobile::Lifecycle,
+    audio_ducked: bool,
     touch_mode: adv_shell::mobile::TouchMode,
     /// The surface's placement and the screen's occlusion, with the
     /// view's pixels per point (AND-APP-16).
@@ -154,6 +155,29 @@ pub(crate) fn audio_focus(active: bool) {
     });
 }
 
+pub(crate) fn audio_duck(ducked: bool) {
+    HOST.with_borrow_mut(|host| {
+        host.audio_ducked = ducked;
+        if let Some(session) = &host.session {
+            session.set_audio_ducked(ducked);
+        }
+    });
+}
+
+/// Immediately pauses an actively playing session when audio output becomes
+/// noisy (such as unplugging headphones) and returns whether the overlay
+/// pause menu should open.
+pub(crate) fn audio_becoming_noisy() -> bool {
+    HOST.with_borrow_mut(|host| {
+        if host.session.is_none() || host.script_hidden || host.lifecycle.paused() {
+            return false;
+        }
+        host.lifecycle.set_overlay_pause(true);
+        host.apply_pause();
+        true
+    })
+}
+
 /// Runs `f` on the UI thread and waits for its answer.
 async fn on_ui<R: Send + 'static>(
     window: &WebviewWindow,
@@ -255,6 +279,7 @@ pub async fn start_game(
                             host.playback.take();
                             host.game_id = None;
                             host.script_hidden = false;
+                            host.audio_ducked = false;
                             (host.session.take(), host.view.take())
                         });
                         drop(ended);
@@ -277,6 +302,7 @@ pub async fn start_game(
                 }
             };
             session.set_active(host.lifecycle.foreground());
+            session.set_audio_ducked(host.audio_ducked);
             session.set_upscaler(filter);
             if let Err(error) = playback.apply(&session) {
                 host.view.take();
@@ -402,8 +428,8 @@ pub async fn live_report_summary(
 ) -> Result<Option<adv_report::RunSummary>, String> {
     let pending = on_ui(&window, move || {
         Ok(HOST.with_borrow(|host| {
-            host.as_ref()
-                .and_then(|host| host.session.as_ref())
+            host.session
+                .as_ref()
                 .map(|session| session.report_snapshot())
         }))
     })

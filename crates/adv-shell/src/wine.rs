@@ -952,6 +952,9 @@ fn drive(
                     window::Event::Volume(percent) => {
                         metrics.audio.set_volume(percent);
                     }
+                    window::Event::AudioDuck(ducked) => {
+                        metrics.audio.set_ducked(ducked);
+                    }
                     window::Event::Disc(letter, image, reply) => {
                         let _ = reply.send(session.change_disc(letter, &image));
                     }

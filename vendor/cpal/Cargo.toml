@@ -121,7 +121,7 @@ version = "0.21"
 version = "0.9"
 features = [
     "audio",
-    "api-level-26",
+    "api-level-28",
 ]
 default-features = false
 

@@ -1,8 +1,11 @@
 package org.hitode.launcher
 
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.hardware.input.InputManager
@@ -29,6 +32,7 @@ import androidx.activity.BackEventCompat
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.Keep
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -87,6 +91,14 @@ class MainActivity : TauriActivity() {
         var trigL: Boolean = false,
         var trigR: Boolean = false,
     )
+    private var noisyRegistered = false
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && gameMode && resumed) {
+                nativeAudioBecomingNoisy()
+            }
+        }
+    }
     private val audioManager by lazy { getSystemService(AudioManager::class.java) }
     private val audioRequest by lazy {
         AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -103,11 +115,18 @@ class MainActivity : TauriActivity() {
                         AudioManager.AUDIOFOCUS_GAIN,
                         AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
                         AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
-                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE -> nativeAudioFocus(true)
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE -> {
+                            nativeAudioDuck(false)
+                            nativeAudioFocus(true)
+                        }
                         AudioManager.AUDIOFOCUS_LOSS,
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> nativeAudioFocus(false)
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                            nativeAudioDuck(false)
+                            nativeAudioFocus(false)
+                        }
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                            // Keep running while the platform ducks audio output.
+                            // Keep running while attenuating output (AAudio LowLatency can bypass platform ducking).
+                            nativeAudioDuck(true)
                         }
                     }
                 },
@@ -168,9 +187,11 @@ class MainActivity : TauriActivity() {
                 WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            registerNoisyReceiver()
             if (resumed) requestAudioFocus()
         } else {
             container?.setCursor(false, 0f, 0f)
+            unregisterNoisyReceiver()
             abandonAudioFocus()
             requestedOrientation = previousOrientation
             if (!previousKeepScreenOn) {
@@ -178,6 +199,26 @@ class MainActivity : TauriActivity() {
             }
         }
         applyGameBars()
+    }
+
+    private fun registerNoisyReceiver() {
+        if (noisyRegistered) return
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        noisyRegistered = true
+    }
+
+    private fun unregisterNoisyReceiver() {
+        if (!noisyRegistered) return
+        noisyRegistered = false
+        try {
+            unregisterReceiver(noisyReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
     }
 
     fun reapplyGameBars() {
@@ -193,13 +234,14 @@ class MainActivity : TauriActivity() {
     }
 
     private fun requestAudioFocus() {
-        nativeAudioFocus(
-            audioManager.requestAudioFocus(audioRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        )
+        val granted = audioManager.requestAudioFocus(audioRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (granted) nativeAudioDuck(false)
+        nativeAudioFocus(granted)
     }
 
     private fun abandonAudioFocus() {
         audioManager.abandonAudioFocusRequest(audioRequest)
+        nativeAudioDuck(false)
         nativeAudioFocus(false)
     }
 
@@ -238,6 +280,7 @@ class MainActivity : TauriActivity() {
     override fun onDestroy() {
         stopGamepadTick()
         inputManager?.unregisterInputDeviceListener(gamepadListener)
+        unregisterNoisyReceiver()
         if (gameMode) abandonAudioFocus()
         super.onDestroy()
     }
@@ -472,5 +515,7 @@ class MainActivity : TauriActivity() {
     external fun nativeGamepadStick(id: String, rightStick: Boolean, x: Float, y: Float): Boolean
     external fun nativeGamepadTick(): Boolean
     external fun nativeAudioFocus(active: Boolean)
+    external fun nativeAudioDuck(ducked: Boolean)
+    external fun nativeAudioBecomingNoisy()
     external fun nativeTrimMemory()
 }

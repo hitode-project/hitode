@@ -26,21 +26,25 @@ fn get_min_buffer_size(
     channel_mask: i32,
     format: i32,
 ) -> i32 {
-    // Unwrapping everything because these operations are not expected to fail
-    // or throw exceptions. Android returns negative values for invalid parameters,
-    // which is what we expect.
     with_attached(|env| {
-        let class = env.find_class(class).unwrap();
-        env.call_static_method(
+        let class = env.find_class(class)?;
+        let result = env.call_static_method(
             class,
             "getMinBufferSize",
             "(III)I",
             &[sample_rate.into(), channel_mask.into(), format.into()],
-        )
-        .unwrap()
-        .i()
+        );
+        match result {
+            Ok(value) => value.i(),
+            Err(err) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Err(err)
+            }
+        }
     })
-    .unwrap()
+    .unwrap_or(-1)
 }
 
 pub fn get_audio_track_min_buffer_size(sample_rate: i32, channel_mask: i32, format: i32) -> i32 {
