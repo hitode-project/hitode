@@ -118,6 +118,8 @@ A startup probe can arm a write witness when its store commits. If that changes 
 
 Only mapped, private, ordinary bytes can be watched. A watch shares the store barrier of code observations. Its page takes no direct stores, and translated stores check its 64-byte lines as they check code lines. Writes elsewhere on the page are ordinary, and leave no event. When the last watch on a page ends and the page holds no code, the barrier lifts at once, so later stores run unchecked again.
 
+The code byte bitmap identifies pages that hold code. Rebuilding a page's barrier combines that bitmap's occupied lines with the live write watches.
+
 Faults and checks on the watched page are counted as for code observations. The interpreter names the instruction whose store ended a watch, and so do translated stores, value helpers and locked updates. A write by a host call, or by a path that cannot name its instruction, names none. Shared storage cannot be watched.
 
 The machine owner takes the events whenever it regains control from guest code, before a handler records anything, and keeps them as text records (WINE-UNIX-8).

@@ -250,16 +250,12 @@ pub struct Memory {
     /// Store barriers owned by the controller, not guest protection: pages
     /// that hold code observations or write watches.
     watched: Vec<bool>,
-    /// Monotonic code observations: pages that hold any stay watched.
-    code_pages: Vec<bool>,
     /// Bytes of each watched page that were fetched or captured as code.
     code: BTreeMap<usize, Box<[u64; PAGE_SIZE / 64]>>,
     /// The 64-byte lines of each page that hold such bytes or that a write
     /// watch covers, bit `i` for line `i`, so translated stores can tell
     /// ordinary data on a watched page.
     code_lines: Vec<u64>,
-    /// The lines of `code_lines` that hold code, which only gain bits.
-    code_only_lines: Vec<u64>,
     /// Live write watches (EXEC-WATCH-1), few at a time.
     write_watches: Vec<WriteWatch>,
     learning_writes: LearningWrites,
@@ -494,9 +490,7 @@ impl Memory {
             for (word, mask) in bit_words(bytes) {
                 bits[word] |= mask;
                 self.code_lines[page] |= 1 << word;
-                self.code_only_lines[page] |= 1 << word;
             }
-            self.code_pages[page] = true;
             if !self.watched[page] {
                 self.watched[page] = true;
                 #[cfg(unix)]
@@ -780,9 +774,15 @@ impl Memory {
             );
         };
         for page in pages.clone() {
-            let lines = self.watch_lines(page);
-            self.code_lines[page] = self.code_only_lines[page] | lines;
-            let watched = self.code_pages[page] || lines != 0;
+            let code = self.code.get(&page);
+            let code_lines = code.map_or(0, |bits| {
+                bits.iter().enumerate().fold(0, |lines, (line, &word)| {
+                    lines | (u64::from(word != 0) << line)
+                })
+            });
+            let write_lines = self.watch_lines(page);
+            self.code_lines[page] = code_lines | write_lines;
+            let watched = code.is_some() || write_lines != 0;
             if watched != self.watched[page] {
                 self.watched[page] = watched;
                 widen(if watched { &mut barred } else { &mut opened }, page);
@@ -904,9 +904,7 @@ impl Memory {
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
-            code_pages: vec![false; len / PAGE_SIZE],
             code_lines: vec![0; len / PAGE_SIZE],
-            code_only_lines: vec![0; len / PAGE_SIZE],
             write_watches: Vec::new(),
             learning_writes: Default::default(),
             learning_sites: Vec::new(),
@@ -964,9 +962,7 @@ impl Memory {
             code_generation: origin,
             versions: vec![origin; len / PAGE_SIZE],
             watched: vec![false; len / PAGE_SIZE],
-            code_pages: vec![false; len / PAGE_SIZE],
             code_lines: vec![0; len / PAGE_SIZE],
-            code_only_lines: vec![0; len / PAGE_SIZE],
             write_watches: Vec::new(),
             learning_writes: Default::default(),
             learning_sites: Vec::new(),
@@ -1051,9 +1047,7 @@ impl Memory {
         memory.fast = FastPermissions::new(len / PAGE_SIZE);
         memory.versions = vec![origin; len / PAGE_SIZE];
         memory.watched = vec![false; len / PAGE_SIZE];
-        memory.code_pages = vec![false; len / PAGE_SIZE];
         memory.code_lines = vec![0; len / PAGE_SIZE];
-        memory.code_only_lines = vec![0; len / PAGE_SIZE];
         memory.resident_pages = vec![false; len / PAGE_SIZE];
         memory.mapped = Arc::new(vec![false; len / PAGE_SIZE]);
         memory.reservation = Some(reservation);
@@ -1395,7 +1389,7 @@ impl Memory {
         // invalidate units; mapping a large file view stays per-page cheap.
         let mut any_watched = false;
         let end = (u64::from(addr) + len as u64 - 1).min(u64::from(u32::MAX)) as u32;
-        for page in (start..=last).filter(|&page| self.code_pages[page]) {
+        for (&page, _) in self.code.range(start..=last) {
             any_watched = true;
             let page_addr = self.base + page as u32 * PAGE_SIZE as u32;
             self.dirty_pages
@@ -1891,7 +1885,7 @@ impl Memory {
         self.update_plain_pages(pages.clone());
         for page in pages.clone() {
             if self.coherent.contains(&page)
-                && self.code_pages[page]
+                && self.code.contains_key(&page)
                 && let Some(aliases) = self
                     .file_page_key(page)
                     .and_then(|key| self.aliases.get(&key))
@@ -1945,7 +1939,7 @@ impl Memory {
         for key in keys {
             for page in self.aliases.remove(&key).into_iter().flatten() {
                 self.coherent.remove(&page);
-                if self.code_pages[page] {
+                if self.code.contains_key(&page) {
                     self.touch(self.base + (page * PAGE_SIZE) as u32, PAGE_SIZE);
                 }
             }
@@ -1958,7 +1952,7 @@ impl Memory {
             .is_some_and(|aliases| {
                 aliases
                     .iter()
-                    .any(|&alias| self.coherent.contains(&alias) && self.code_pages[alias])
+                    .any(|&alias| self.coherent.contains(&alias) && self.code.contains_key(&alias))
             })
     }
 
