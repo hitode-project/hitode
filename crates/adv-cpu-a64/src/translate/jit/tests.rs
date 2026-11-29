@@ -281,7 +281,10 @@ fn emission_fixture_words(compare: impl Fn(&str, &[u32])) {
         work.unit.build_cached(
             &mut mem,
             CODE,
-            &[CODE + code.len() as u32],
+            front::trace::Boundaries {
+                stops: &[CODE + code.len() as u32],
+                probes: &[],
+            },
             &|_, _| None,
             &|_| None,
             &|_| false,

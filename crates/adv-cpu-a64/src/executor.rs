@@ -205,14 +205,18 @@ impl Executor {
     }
 
     /// Install `probes` in place of the installed ones (EXEC-PROBE-1).
-    /// Translated code does not run them yet, so an executor that
-    /// translates takes none.
+    /// An executor that translates refuses instructions whose commit its
+    /// code cannot see.
     pub fn set_probes(&mut self, probes: Vec<adv_cpu_core::probe::Probe>) -> Result<(), String> {
         #[cfg(native)]
-        if self.native.is_some() && !probes.is_empty() {
-            return Err("translated code does not run probes".into());
+        if self.native.is_some() {
+            probes.iter().try_for_each(translatable)?;
         }
         let probes = adv_cpu_core::probe::Probes::new(probes)?;
+        #[cfg(native)]
+        if let Some(native) = &mut self.native {
+            native.set_probes(probes.addresses().collect());
+        }
         self.state.probe = None;
         self.interpreter.set_probes(probes);
         Ok(())
@@ -563,6 +567,7 @@ impl Executor {
             .then(|| self.instruction_trace.take())
             .flatten();
         let result = self.run_inner(stop, budget, &mut bridge, trace.as_deref_mut());
+        self.interpreter.probes_mut().park(&mut self.state);
         #[cfg(native)]
         if let Some(native) = &mut self.native {
             self.offered = self
@@ -601,6 +606,8 @@ impl Executor {
         };
         let fuel = self.state.fuel;
         native.clock = (bridge as *mut Bridge<'_>).cast();
+        native.probe_state = self.interpreter.probes_mut();
+        native.probe_sink = self.probe_sink;
         // Host calls run in place only with a handler to take them.
         let traps = if bridge.handler.is_some() {
             bridge.memory = &mut self.memory;
@@ -692,6 +699,18 @@ impl Executor {
         Ok(None)
     }
 
+    /// Begin or continue the attempt at a probed instruction and run it in
+    /// the interpreter; `repeating` tells whether it is a REP instruction.
+    fn run_probed(&mut self, units: u32, repeating: &mut bool) -> Execution {
+        let sink = self.probe_sink.as_ref();
+        (self.interpreter.probes_mut()).begin(&mut self.state, &self.memory, sink);
+        let execution;
+        (execution, *repeating) =
+            self.interpreter
+                .run_instruction(&mut self.state, &mut self.memory, units);
+        execution
+    }
+
     fn run_inner(
         &mut self,
         stop: u32,
@@ -730,7 +749,7 @@ impl Executor {
             {
                 self.state.rep = None;
             }
-            if self.state.probe.is_some() {
+            if !self.interpreter.probes().is_empty() {
                 self.interpreter.probes_mut().left(&mut self.state);
             }
             // Interpreted runs reach the owner's target too (A64-CTL-14).
@@ -766,34 +785,37 @@ impl Executor {
                 .take()
                 .filter(|(pc, exit)| *pc == self.state.eip && matches!(exit, Exit::Event(_)));
             let mut interpreted = true;
-            // A probed instruction runs alone, so it is seen to commit.
-            let pc = self.state.eip;
-            let probed = if self.interpreter.probes().at(pc) {
-                let sink = self.probe_sink.as_ref();
-                (self.interpreter.probes_mut()).begin(&mut self.state, &self.memory, sink)
-            } else {
-                None
-            };
+            // The interpreter runs a probed instruction alone, so it is seen
+            // to commit (EXEC-PROBE-1); translated code publishes its own.
+            let mut pc = self.state.eip;
+            let mut probed = self.interpreter.probes().at(pc);
             let mut repeating = false;
-            let (execution, last_units) = if probed.is_some() {
-                let units = if observed.is_some() { 1 } else { units };
-                let execution;
-                (execution, repeating) =
+            let (execution, last_units) = if observed.is_some() {
+                let execution = if probed {
+                    self.run_probed(1, &mut repeating)
+                } else {
                     self.interpreter
-                        .run_instruction(&mut self.state, &mut self.memory, units);
-                (execution, execution.units)
-            } else if observed.is_some() {
-                let execution = self
-                    .interpreter
-                    .run_chunk(&mut self.state, &mut self.memory, 1);
+                        .run_chunk(&mut self.state, &mut self.memory, 1)
+                };
                 (execution, execution.units)
             } else if let Some(exit) = match resume {
                 _ if precise_flags => Some(Exit::Event(Event::DebugFlags)),
                 Some((_, exit)) => Some(exit),
-                None => self.run_native(stop, bridge)?,
+                None => {
+                    let exit = self.run_native(stop, bridge)?;
+                    // Translated code may have run on to another instruction.
+                    pc = self.state.eip;
+                    probed = self.interpreter.probes().at(pc);
+                    exit
+                }
             } {
                 match exit {
                     Exit::Dispatch | Exit::Budget => continue,
+                    #[cfg(native)]
+                    Exit::FirstVisit if probed => {
+                        let execution = self.run_probed(units, &mut repeating);
+                        (execution, execution.units)
+                    }
                     #[cfg(native)]
                     Exit::FirstVisit => {
                         let fuel = self.state.fuel.min(crate::native::SLICE) as u32;
@@ -811,6 +833,10 @@ impl Executor {
                     }
                     #[cfg(not(native))]
                     Exit::FirstVisit => unreachable!("no native dispatch"),
+                    Exit::Untracked if probed => {
+                        let execution = self.run_probed(units, &mut repeating);
+                        (execution, execution.units)
+                    }
                     Exit::Untracked => self.interpreter.run_block(
                         &mut self.state,
                         &mut self.memory,
@@ -871,9 +897,12 @@ impl Executor {
                             Event::DebugFlags => (),
                             _ => *self.histogram.entry(pc).or_default() += 1,
                         }
-                        let execution =
+                        let execution = if probed {
+                            self.run_probed(1, &mut repeating)
+                        } else {
                             self.interpreter
-                                .run_chunk(&mut self.state, &mut self.memory, 1);
+                                .run_chunk(&mut self.state, &mut self.memory, 1)
+                        };
                         #[cfg(native)]
                         if let Some(native) = &mut self.native {
                             native.note_interpretation(
@@ -885,6 +914,9 @@ impl Executor {
                         (execution, execution.units)
                     }
                 }
+            } else if probed {
+                let execution = self.run_probed(units, &mut repeating);
+                (execution, execution.units)
             } else {
                 self.interpreter
                     .run_block(&mut self.state, &mut self.memory, units, stop, None)
@@ -920,16 +952,10 @@ impl Executor {
                 }
                 other => other,
             };
-            if let Some(pending) = probed {
+            if probed && self.interpreter.probes().attempting(pc) {
                 let attempt = Attempt::of(execution, pc, &self.state, repeating);
                 let sink = self.probe_sink.as_ref();
-                (self.interpreter.probes_mut()).end(
-                    pending,
-                    attempt,
-                    &mut self.state,
-                    &self.memory,
-                    sink,
-                );
+                (self.interpreter.probes_mut()).end(attempt, &self.state, &self.memory, sink);
             }
             if let Some(observed) = observed {
                 trace.as_deref_mut().unwrap().complete(
@@ -990,6 +1016,25 @@ impl Executor {
                 }
             }
         }
+    }
+}
+
+/// Whether translated code can see `probe`'s instruction commit: not a
+/// return or indirect transfer, whose commit is inside a dispatch, and not
+/// an x87 instruction, whose stack stays in host registers. A conditional
+/// branch publishes as it starts, so it can only read its inputs.
+#[cfg(native)]
+fn translatable(probe: &adv_cpu_core::probe::Probe) -> Result<(), String> {
+    use adv_cpu_core::probe::{Flow, Timing};
+    let refuse = |why: &str| Err(format!("probe {} at {:#x}: {why}", probe.id, probe.pc));
+    match Flow::of(&probe.bytes, probe.pc) {
+        None => refuse("not an instruction"),
+        Some(Flow::Indirect) => refuse("a return or indirect transfer"),
+        Some(Flow::Conditional) if probe.timing == Timing::Outputs => {
+            refuse("a conditional branch's outputs")
+        }
+        _ if adv_cpu_core::probe::floating(&probe.bytes) => refuse("an x87 instruction"),
+        _ => Ok(()),
     }
 }
 

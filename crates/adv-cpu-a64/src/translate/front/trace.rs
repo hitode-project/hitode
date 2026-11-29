@@ -130,6 +130,17 @@ pub struct Trace {
     /// What each `Op::Body` calls.
     pub bodies: Vec<Bound>,
     pub memory_pages: (u32, u32),
+    /// The first instruction is probed (EXEC-PROBE-1): it is the trace's
+    /// only instruction, and lowering publishes its hits.
+    pub probe: bool,
+}
+
+/// Where traces end: before an owner stop or a probed instruction, except
+/// at the entry. A trace that starts at a probed instruction holds only it.
+#[derive(Clone, Copy, Default)]
+pub struct Boundaries<'a> {
+    pub stops: &'a [u32],
+    pub probes: &'a [u32],
 }
 
 /// Where a function entry's calls go instead (A64-CTL-14): `target` while
@@ -152,22 +163,30 @@ pub struct Bound {
     pub entry: bool,
 }
 
-/// The stops, behind a one-word filter: most EIPs are not stops.
+/// The boundaries, behind a one-word filter: most EIPs are not stops.
 struct Stops<'s> {
-    stops: &'s [u32],
+    bounds: Boundaries<'s>,
     filter: u64,
 }
 
 impl<'s> Stops<'s> {
-    fn new(stops: &'s [u32]) -> Self {
-        let filter = stops
+    fn new(bounds: Boundaries<'s>) -> Self {
+        let filter = bounds
+            .stops
             .iter()
+            .chain(bounds.probes)
             .fold(0, |filter, &stop| filter | 1 << (stop & 63));
-        Self { stops, filter }
+        Self { bounds, filter }
     }
 
+    /// Whether traces end before `pc`.
     fn contains(&self, pc: u32) -> bool {
-        self.filter >> (pc & 63) & 1 != 0 && self.stops.contains(&pc)
+        self.filter >> (pc & 63) & 1 != 0
+            && (self.bounds.stops.contains(&pc) || self.bounds.probes.contains(&pc))
+    }
+
+    fn probe(&self, pc: u32) -> bool {
+        self.filter >> (pc & 63) & 1 != 0 && self.bounds.probes.contains(&pc)
     }
 }
 
@@ -303,10 +322,11 @@ impl Trace {
         loops: bool,
     ) {
         let mut decodes = Decodes::default();
+        let bounds = Boundaries { stops, probes: &[] };
         self.build_cached(
             memory,
             entry,
-            stops,
+            bounds,
             host,
             redirect,
             &|_| false,
@@ -320,7 +340,7 @@ impl Trace {
         &mut self,
         memory: &mut Memory,
         entry: u32,
-        stops: &[u32],
+        stops: Boundaries<'_>,
         host: &dyn Fn(u32, u32) -> Option<u32>,
         redirect: &dyn Fn(u32) -> Option<Redirect>,
         existing: &dyn Fn(u32) -> bool,
@@ -595,13 +615,14 @@ impl Trace {
         &mut self,
         memory: &mut Memory,
         entry: u32,
-        stops: &[u32],
+        stops: Boundaries<'_>,
         callbacks: Callbacks<'_>,
         bounds: (usize, Option<(u32, u16)>, RowObservation<'_>),
         decodes: &mut Decodes,
     ) -> Option<(u32, u16)> {
         let (limit, end, observed) = bounds;
         self.memory_pages = (memory.base >> 12, (memory.len >> 12) as u32);
+        self.probe = false;
         self.insts.clear();
         self.x86.clear();
         self.code.clear();
@@ -731,7 +752,10 @@ impl Trace {
                 })
             };
             let helpers = fetcher.helpers.as_ref().unwrap().len();
-            let fetched = match intact(pc) {
+            let redirected = intact(pc);
+            // A probed instruction runs as itself, alone in its trace.
+            let probe = len == 0 && redirected.is_none() && stops.probe(pc);
+            let fetched = match redirected {
                 Some(redirect) => {
                     self.code.push((pc, redirect.original.len() as u32));
                     self.code.extend(
@@ -832,6 +856,7 @@ impl Trace {
             let op = match op {
                 Op::Call(target)
                     if guarded_slot.is_none()
+                        && !probe
                         && target != next_pc
                         && self.bodies.len() <= usize::from(u8::MAX) =>
                 {
@@ -972,6 +997,18 @@ impl Trace {
                 }
                 _ => Some((next_pc, frame)),
             };
+            if probe {
+                self.probe = true;
+                inst.mode = Mode::Plain;
+                inst.next = match (op, then) {
+                    (Op::CallIndirect(_), _) => Next::Dynamic,
+                    (_, Some((to, _))) => Next::Edge(Edge::Exit(to)),
+                    (_, None) => inst.next,
+                };
+                self.insert(pc, frame, len);
+                self.insts.push(inst);
+                return false;
+            }
             self.insert(pc, frame, len);
             self.insts.push(inst);
             match then {
@@ -1084,6 +1121,7 @@ impl Trace {
             failure: self.failure,
             bodies: self.bodies.clone(),
             memory_pages: self.memory_pages,
+            probe: self.probe,
             ..Trace::default()
         };
         trace.analyze();

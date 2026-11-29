@@ -87,8 +87,9 @@ fn at(base: Option<Reg>, displacement: u32, length: Length) -> Option<Span> {
     })
 }
 
+/// Run with `recorder` as the handler, translating where `cpu` does.
 fn run(cpu: &mut Executor, recorder: &mut Recorder, stop: u32, budget: u64) -> RunOutcome {
-    cpu.run_with_traps(stop, budget, recorder, true).unwrap()
+    cpu.run_with_traps(stop, budget, recorder, false).unwrap()
 }
 
 fn hits(log: &[Event]) -> Vec<(u32, [u32; 8])> {
@@ -244,11 +245,192 @@ fn faulting_attempts_and_stale_probes_record_nothing() {
     assert_eq!(hits(&log.borrow()).len(), 1);
 }
 
+/// A translating executor holding `code` at CODE, read-only once written.
 #[cfg(native)]
+fn translating(code: &[u8]) -> Executor {
+    let mut cpu = Executor::address_space().unwrap();
+    cpu.memory.map(CODE, 0x1000, READ | WRITE).unwrap();
+    cpu.memory.map(DATA, 0x1000, READ | WRITE).unwrap();
+    cpu.memory.map(SPARE, 0x2000, READ | WRITE).unwrap();
+    cpu.memory.write(CODE, code).unwrap();
+    cpu.memory.write(DATA, b"Hi\0").unwrap();
+    cpu.memory.protect(CODE, 0x1000, READ | EXEC).unwrap();
+    cpu.state.eip = CODE;
+    cpu.state.regs[4] = SPARE + 0x1ff0;
+    cpu
+}
+
+/// The loop of the first test, run `count` times from CODE: two probes
+/// around a host call, then `count` more after the code was translated.
+#[cfg(native)]
+// spec: EXEC-PROBE-1 A64-CTL-16
 #[test]
-fn translating_executors_take_no_probes_yet() {
-    let mut cpu = Executor::new(CODE, 0x10000).unwrap();
-    let probes = vec![probe(1, CODE, &[0x90], Timing::Inputs, None)];
-    assert!(cpu.set_probes(probes).is_err());
-    assert!(cpu.set_probes(Vec::new()).is_ok());
+fn translated_code_records_each_commit_without_the_interpreter() {
+    // mov esi, DATA; mov ebx, 100
+    // again: mov eax, [esi] (probe 1); int 0x2e; inc ecx (probe 2);
+    // cmp ebx, 1 (probe 3, a jump target); dec ebx; jnz again (probe 4); end:
+    let mut code = vec![0xbe];
+    code.extend(DATA.to_le_bytes());
+    code.extend([0xbb, 100, 0, 0, 0]);
+    let again = CODE + code.len() as u32;
+    code.extend([
+        0x8b, 0x06, 0xcd, 0x2e, 0x41, 0x83, 0xfb, 0x01, 0x4b, 0x75, 0xf5,
+    ]);
+    let end = CODE + code.len() as u32;
+    let mut cpu = translating(&code);
+    let terminated = Length::Terminated { unit: 1 };
+    let probes = vec![
+        probe(
+            1,
+            again,
+            &[0x8b, 0x06],
+            Timing::Inputs,
+            at(Some(ESI), 0, terminated),
+        ),
+        probe(2, again + 4, &[0x41], Timing::Outputs, None),
+        probe(4, again + 9, &[0x75, 0xf5], Timing::Inputs, None),
+    ];
+    cpu.set_probes(probes.clone()).unwrap();
+    let log = Rc::default();
+    let mut recorder = Recorder(Rc::clone(&log));
+    assert_eq!(
+        run(&mut cpu, &mut recorder, end, 1 << 20),
+        RunOutcome::ReachedStop
+    );
+    let order = |log: &[Event]| -> Vec<u32> {
+        log.iter()
+            .map(|event| match event {
+                Event::Hit(hit) => hit.probe,
+                Event::Host(vector) => *vector + 100,
+                Event::Stale(_) => unreachable!(),
+            })
+            .collect()
+    };
+    assert_eq!(order(&log.borrow()), [1, 146, 2, 4].repeat(100));
+    let regs = hits(&log.borrow());
+    assert_eq!(regs[4].1[1], 2, "the second increment's output");
+    assert_eq!(regs[2].1[3], 99, "the first branch's input EBX");
+    if let Event::Hit(first) = &log.borrow()[4] {
+        assert_eq!(first.bytes(0), b"Hi");
+    } else {
+        unreachable!()
+    }
+
+    // Steady state: translated code publishes without the interpreter.
+    let interpreted = cpu.stats.interpreter_entries;
+    log.borrow_mut().clear();
+    cpu.state.eip = CODE;
+    assert_eq!(
+        run(&mut cpu, &mut recorder, end, 1 << 20),
+        RunOutcome::ReachedStop
+    );
+    assert_eq!(order(&log.borrow()), [1, 146, 2, 4].repeat(100));
+    assert_eq!(cpu.stats.interpreter_entries, interpreted);
+    assert_eq!(cpu.probe_counts().published, 600);
+
+    // Removing them drops the probed units; installing them again over
+    // translated code brings them back.
+    cpu.set_probes(Vec::new()).unwrap();
+    log.borrow_mut().clear();
+    cpu.state.eip = CODE;
+    assert_eq!(
+        run(&mut cpu, &mut recorder, end, 1 << 20),
+        RunOutcome::ReachedStop
+    );
+    assert_eq!(order(&log.borrow()), [146].repeat(100));
+    cpu.set_probes(probes).unwrap();
+    log.borrow_mut().clear();
+    cpu.state.eip = CODE;
+    assert_eq!(
+        run(&mut cpu, &mut recorder, end, 1 << 20),
+        RunOutcome::ReachedStop
+    );
+    assert_eq!(order(&log.borrow()), [1, 146, 2, 4].repeat(100));
+}
+
+#[cfg(native)]
+// spec: EXEC-PROBE-1 A64-CTL-16
+#[test]
+fn translated_calls_rep_and_faults_commit_once() {
+    const TABLE: u32 = DATA + 0x100;
+    // mov ebx, 50
+    // again: call f (probe 1, outputs); mov esi, DATA; mov edi, SPARE;
+    // mov ecx, 300; rep movsb (probe 2); mov edx, [TABLE + ebx * 4];
+    // mov eax, [edx] (probe 3); dec ebx; jnz again; end: ... f: ret
+    let mut code = vec![0xbb, 50, 0, 0, 0];
+    let again = CODE + code.len() as u32;
+    let call = code.len();
+    code.extend([0xe8, 0, 0, 0, 0, 0xbe]);
+    code.extend(DATA.to_le_bytes());
+    code.push(0xbf);
+    code.extend(SPARE.to_le_bytes());
+    code.extend([0xb9, 0x2c, 1, 0, 0]);
+    let rep = CODE + code.len() as u32;
+    code.extend([0xf3, 0xa4, 0x8b, 0x14, 0x9d]);
+    code.extend(TABLE.to_le_bytes());
+    let load = CODE + code.len() as u32;
+    code.extend([0x8b, 0x02, 0x4b, 0x75]);
+    code.push((again as i64 - (CODE as i64 + code.len() as i64 + 1)) as u8);
+    let end = CODE + code.len() as u32;
+    let f = end + 16;
+    code.resize((f - CODE) as usize, 0x90);
+    code.push(0xc3);
+    let rel = f.wrapping_sub(again + 5);
+    code[call + 1..call + 5].copy_from_slice(&rel.to_le_bytes());
+    let call_bytes = code[call..call + 5].to_vec();
+    let mut cpu = translating(&code);
+    // The load faults once, when EBX is 30.
+    let table: Vec<u8> = (0..=50u32)
+        .flat_map(|n| if n == 30 { 0x7000_0000 } else { DATA }.to_le_bytes())
+        .collect();
+    cpu.memory.write(TABLE, &table).unwrap();
+    cpu.set_probes(vec![
+        probe(1, again, &call_bytes, Timing::Outputs, None),
+        probe(2, rep, &[0xf3, 0xa4], Timing::Inputs, None),
+        probe(3, load, &[0x8b, 0x02], Timing::Inputs, None),
+    ])
+    .unwrap();
+    let log = Rc::default();
+    let mut recorder = Recorder(Rc::clone(&log));
+    let outcome = run(&mut cpu, &mut recorder, end, 1 << 20);
+    assert!(
+        matches!(outcome, RunOutcome::ReadFault { pc, .. } if pc == load),
+        "{outcome:?}"
+    );
+    cpu.state.regs[2] = DATA;
+    assert_eq!(
+        run(&mut cpu, &mut recorder, end, 1 << 20),
+        RunOutcome::ReachedStop
+    );
+    let hits = hits(&log.borrow());
+    let ids: Vec<u32> = hits.iter().map(|hit| hit.0).collect();
+    assert_eq!(ids, [1, 2, 3].repeat(50));
+    // The call's outputs hold the stack with the return address pushed.
+    assert_eq!(hits[0].1[4], SPARE + 0x1ff0 - 4);
+    assert!(
+        hits.iter()
+            .filter(|hit| hit.0 == 2)
+            .all(|hit| hit.1[1] == 300)
+    );
+    let counts = cpu.probe_counts();
+    assert_eq!((counts.published, counts.failed), (150, 1));
+}
+
+#[cfg(native)]
+// spec: A64-CTL-16
+#[test]
+fn translating_executors_refuse_what_they_cannot_see_commit() {
+    let mut cpu = translating(&[0x90]);
+    for bytes in [
+        &[0xc3][..],
+        &[0xff, 0xd0],
+        &[0xd9, 0xe8],
+        &[0x66, 0xdd, 0x00],
+    ] {
+        let refused = cpu.set_probes(vec![probe(1, CODE, bytes, Timing::Inputs, None)]);
+        assert!(refused.is_err(), "{bytes:x?}");
+    }
+    let branch = |timing| vec![probe(1, CODE, &[0x75, 0x00], timing, None)];
+    assert!(cpu.set_probes(branch(Timing::Outputs)).is_err());
+    assert!(cpu.set_probes(branch(Timing::Inputs)).is_ok());
 }

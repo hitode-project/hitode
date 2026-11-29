@@ -1156,6 +1156,15 @@ impl Translator<'_> {
         self.owner_call(self.stubs.call);
     }
 
+    /// Calls the owner to begin or end an attempt at the probed
+    /// instruction at `pc` (EXEC-PROBE-1), as a host call does: `what`
+    /// holds `PROBE_BEGIN`, `PROBE_END` or both.
+    pub(super) fn probe_call(&mut self, pc: u32, what: u8) {
+        self.mov_imm(X1, pc);
+        self.emit(movk(X, X1, 1 << 14 | u16::from(what) << 12, 48));
+        self.owner_call(self.stubs.call);
+    }
+
     /// Calls `stub` with the argument in x1 and the guest in `CpuState`.
     fn owner_call(&mut self, stub: usize) {
         self.canonicalize();

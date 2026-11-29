@@ -213,8 +213,9 @@ pub struct Counts {
     pub unreadable: u64,
 }
 
-/// A probed instruction whose attempt has started and not yet committed:
-/// a REP instruction between elements. It travels with the guest thread.
+/// A probed instruction whose attempt has started and not yet committed.
+/// The owner holds it while it runs the thread; a thread that leaves the
+/// owner between a REP's elements carries it in its `CpuState`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pc: u32,
@@ -253,10 +254,11 @@ impl Attempt {
     }
 }
 
-/// Installed probes, by address.
+/// Installed probes, by address, and the attempt in progress.
 #[derive(Clone, Debug, Default)]
 pub struct Probes {
     by_pc: FxHashMap<u32, Probe>,
+    current: Option<Pending>,
     pub counts: Counts,
 }
 
@@ -265,11 +267,11 @@ impl Probes {
     pub fn new(probes: Vec<Probe>) -> Result<Self, String> {
         let mut by_pc = FxHashMap::default();
         for probe in probes {
-            if probe.bytes.is_empty() || probe.bytes.len() > 15 {
+            if instruction_len(&probe.bytes, probe.pc) != Some(probe.bytes.len()) {
+                let len = probe.bytes.len();
                 return Err(format!(
-                    "probe {} has {} bytes",
-                    probe.id,
-                    probe.bytes.len()
+                    "probe {}: {len} bytes are not one instruction",
+                    probe.id
                 ));
             }
             for span in probe.spans.iter().flatten() {
@@ -305,54 +307,67 @@ impl Probes {
         !self.by_pc.is_empty() && self.by_pc.contains_key(&pc)
     }
 
+    pub fn get(&self, pc: u32) -> Option<&Probe> {
+        self.by_pc.get(&pc)
+    }
+
     pub fn addresses(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_pc.keys().copied()
     }
 
+    /// Whether an attempt at `pc` is in progress.
+    pub fn attempting(&self, pc: u32) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|pending| pending.pc == pc)
+    }
+
     /// Begin an attempt at the probed instruction at `state.eip`, or
-    /// continue the thread's pending one there. `None` when the probe went
-    /// stale, which is reported once.
-    pub fn begin(
-        &mut self,
-        state: &mut CpuState,
-        memory: &Memory,
-        sink: Option<&Sink>,
-    ) -> Option<Pending> {
+    /// continue the one the owner or the thread holds there. False when
+    /// the probe went stale, which is reported once.
+    pub fn begin(&mut self, state: &mut CpuState, memory: &Memory, sink: Option<&Sink>) -> bool {
         let pc = state.eip;
-        if let Some(pending) = state.probe.take() {
-            if pending.pc == pc {
-                return Some(*pending);
-            }
-            self.counts.abandoned += 1;
+        if self.attempting(pc) {
+            return true;
         }
-        let probe = self.by_pc.get(&pc)?;
+        self.left(state);
+        if let Some(parked) = state.probe.take() {
+            self.current = Some(*parked);
+            return true;
+        }
+        let Some(probe) = self.by_pc.get(&pc) else {
+            return false;
+        };
         if !memory.matches(pc, &probe.bytes) {
             let probe = self.by_pc.remove(&pc).unwrap();
             self.counts.stale += 1;
             if let Some(sink) = sink {
                 sink.publish(Report::Stale(probe.id));
             }
-            return None;
+            return false;
         }
         let mut hit = Hit::new(probe);
         if probe.timing == Timing::Inputs {
             hit.capture(probe, state, memory, &mut self.counts);
         }
-        Some(Pending { pc, hit })
+        self.current = Some(Pending { pc, hit });
+        true
     }
 
-    /// End an attempt: publish a committed hit, keep a partial one with the
-    /// thread, or drop a failed one.
+    /// End the attempt in progress: publish a committed hit, keep a partial
+    /// one, or drop a failed one.
     pub fn end(
         &mut self,
-        mut pending: Pending,
         attempt: Attempt,
-        state: &mut CpuState,
+        state: &CpuState,
         memory: &Memory,
         sink: Option<&Sink>,
     ) {
+        let Some(mut pending) = self.current.take() else {
+            return;
+        };
         match attempt {
-            Attempt::Partial => state.probe = Some(Box::new(pending)),
+            Attempt::Partial => self.current = Some(pending),
             Attempt::Failed => self.counts.failed += 1,
             Attempt::Committed => {
                 if let Some(probe) = self.by_pc.get(&pending.pc)
@@ -369,18 +384,76 @@ impl Probes {
         }
     }
 
-    /// Drop the thread's pending attempt if it has left that instruction.
+    /// The thread leaves the owner: it carries the attempt in progress.
+    pub fn park(&mut self, state: &mut CpuState) {
+        if let Some(pending) = self.current.take() {
+            state.probe = Some(Box::new(pending));
+        }
+    }
+
+    /// Abandon the attempt in progress if the thread has left that
+    /// instruction.
     #[inline]
     pub fn left(&mut self, state: &mut CpuState) {
-        if state
-            .probe
-            .as_ref()
-            .is_some_and(|pending| pending.pc != state.eip)
-        {
+        let away = |pending: &Pending| pending.pc != state.eip;
+        if self.current.as_ref().is_some_and(away) {
+            self.current = None;
+            self.counts.abandoned += 1;
+        }
+        if state.probe.as_deref().is_some_and(away) {
             state.probe = None;
             self.counts.abandoned += 1;
         }
     }
+}
+
+fn instruction_len(bytes: &[u8], pc: u32) -> Option<usize> {
+    use iced_x86::{Decoder, DecoderOptions};
+    let instruction = Decoder::with_ip(32, bytes, u64::from(pc), DecoderOptions::NONE).decode();
+    (!instruction.is_invalid()).then(|| instruction.len())
+}
+
+/// How an instruction leaves, which decides where translated code can see
+/// it commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// To the next instruction, or to the owner as an interrupt.
+    Straight,
+    /// An unconditional direct jump or call.
+    Direct,
+    Conditional,
+    /// A return or an indirect jump or call.
+    Indirect,
+}
+
+impl Flow {
+    pub fn of(bytes: &[u8], pc: u32) -> Option<Self> {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl};
+        let instruction = Decoder::with_ip(32, bytes, u64::from(pc), DecoderOptions::NONE).decode();
+        if instruction.is_invalid() {
+            return None;
+        }
+        Some(match instruction.flow_control() {
+            FlowControl::UnconditionalBranch | FlowControl::Call => Self::Direct,
+            FlowControl::ConditionalBranch => Self::Conditional,
+            FlowControl::IndirectBranch | FlowControl::IndirectCall | FlowControl::Return => {
+                Self::Indirect
+            }
+            _ => Self::Straight,
+        })
+    }
+}
+
+/// Whether the instruction `bytes` is an x87 instruction: its opcode,
+/// after any legacy prefixes, is an x87 escape.
+pub fn floating(bytes: &[u8]) -> bool {
+    const PREFIXES: [u8; 11] = [
+        0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3,
+    ];
+    bytes
+        .iter()
+        .find(|byte| !PREFIXES.contains(byte))
+        .is_some_and(|opcode| (0xd8..=0xdf).contains(opcode))
 }
 
 /// The address of the memory operand of the instruction `bytes` at `pc`.

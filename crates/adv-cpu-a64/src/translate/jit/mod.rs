@@ -960,6 +960,24 @@ impl Translator<'_> {
                 self.x87_integer();
             }
         }
+        // A probed instruction is its trace's only one (EXEC-PROBE-1). Its
+        // hit is published where it commits: before the owner handles an
+        // interrupt, before a branch that cannot fault, or else after its
+        // operation and before its edge. An exception it raises leaves
+        // the owner to end the attempt.
+        let probe = (self.trace.probe && index == 0).then(|| {
+            use crate::runtime::{PROBE_BEGIN, PROBE_END};
+            let early = matches!(inst.op, decode::Op::Syscall | decode::Op::Jcc(..))
+                || inst.taken.is_some();
+            let late = !early && !matches!(inst.op, decode::Op::Event(_));
+            let what = if early {
+                PROBE_BEGIN | PROBE_END
+            } else {
+                PROBE_BEGIN
+            };
+            self.probe_call(inst.pc, what);
+            late
+        });
         self.op(inst);
         if matches!(
             inst.op,
@@ -983,6 +1001,9 @@ impl Translator<'_> {
             && mask != 0
         {
             super::lower::access::scope_written(self.asm, RUNTIME, X16, X17, mask);
+        }
+        if probe == Some(true) {
+            self.probe_call(inst.pc, crate::runtime::PROBE_END);
         }
         if let Next::Edge(edge) = inst.next {
             self.x87_before_edge();

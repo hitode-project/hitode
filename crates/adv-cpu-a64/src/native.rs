@@ -555,7 +555,8 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
 }
 
 /// Called by the `call` stub: EIP in bits 0-31, thunk in 32-47, INT length
-/// in 48-51, and bit 63 for an unrecognized INT (A64-CTL-12).
+/// in 48-51, and bit 63 for an unrecognized INT (A64-CTL-12); bit 62 marks
+/// a probe site instead (A64-CTL-16).
 unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> u64 {
     const LEAVE: u32 = Exit::Dispatch.raw() + 1;
     // SAFETY: as in `dispatch`.
@@ -563,6 +564,10 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
     let (native, memory) = unsafe { (&mut *owner.native, &mut *owner.memory) };
     let cpu = unsafe { &mut *(*runtime).cpu };
     let pc = site as u32;
+    if site >> 62 & 1 != 0 {
+        probe(native, memory, cpu, pc, (site >> 60 & 3) as u8);
+        return 0;
+    }
     let len = (site >> 48 & 15) as u8;
     if owner.bridge.is_null() {
         cpu.eip = pc;
@@ -598,6 +603,27 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
             native.diagnostics.helper_preemptions += 1;
             u64::from(LEAVE)
         }
+    }
+}
+
+/// Begins and ends attempts at a probed instruction for translated code,
+/// which has stored the guest in `cpu`: its hit is published at the
+/// instruction's commit, before anything it causes.
+fn probe(native: &mut Native, memory: &Memory, cpu: &mut CpuState, pc: u32, what: u8) {
+    if native.probe_state.is_null() {
+        return;
+    }
+    // SAFETY: the executor points this at its probes for the run, and
+    // nothing else uses them while translated code runs.
+    let probes = unsafe { &mut *native.probe_state };
+    let sink = native.probe_sink.as_ref();
+    if what & runtime::PROBE_BEGIN != 0 {
+        let eip = std::mem::replace(&mut cpu.eip, pc);
+        probes.begin(cpu, memory, sink);
+        cpu.eip = eip;
+    }
+    if what & runtime::PROBE_END != 0 && probes.attempting(pc) {
+        probes.end(adv_cpu_core::probe::Attempt::Committed, cpu, memory, sink);
     }
 }
 
@@ -706,6 +732,12 @@ pub(crate) struct Native {
     front_units: u64,
     /// Stop addresses seen so far; units end before all of them.
     stops: Vec<u32>,
+    /// Probed addresses, sorted (EXEC-PROBE-1): units end before each, and
+    /// the unit at one holds only it.
+    probes: Vec<u32>,
+    /// The executor's probes and sink while it runs translated code.
+    pub(crate) probe_state: *mut adv_cpu_core::probe::Probes,
+    pub(crate) probe_sink: Option<adv_cpu_core::probe::Sink>,
     /// Budget exits an entry needs before it is promoted; zero translates
     /// every entry with loop traces.
     pub(crate) promotion: u8,
@@ -1119,6 +1151,9 @@ impl Native {
             classes: None,
             retired_forms: None,
             stops: Vec::new(),
+            probes: Vec::new(),
+            probe_state: std::ptr::null_mut(),
+            probe_sink: None,
             promotion: PROMOTION,
             count_resident_entries: crate::jit_map::enabled(),
             pace: std::cell::Cell::new(None),
@@ -1219,6 +1254,32 @@ impl Native {
 
     pub(super) fn is_stop(&self, eip: u32) -> bool {
         self.stops.contains(&eip)
+    }
+
+    /// Whether the instruction at `eip` is probed.
+    pub(super) fn probed(&self, eip: u32) -> bool {
+        self.probes.binary_search(&eip).is_ok()
+    }
+
+    /// Probe `probes` from now on, dropping the units decoded from the
+    /// pages of every address that gains or loses a probe.
+    pub(crate) fn set_probes(&mut self, mut probes: Vec<u32>) {
+        probes.sort_unstable();
+        probes.dedup();
+        let old = std::mem::replace(&mut self.probes, probes);
+        let changed: Vec<u32> = old
+            .iter()
+            .filter(|pc| self.probes.binary_search(pc).is_err())
+            .chain(
+                self.probes
+                    .iter()
+                    .filter(|pc| old.binary_search(pc).is_err()),
+            )
+            .copied()
+            .collect();
+        for pc in changed {
+            self.cut(pc, pc.saturating_add(1));
+        }
     }
 
     fn pending_work(&self) -> bool {
@@ -1366,7 +1427,10 @@ impl Native {
         unit.build_cached(
             memory,
             eip,
-            &self.stops,
+            crate::translate::front::trace::Boundaries {
+                stops: &self.stops,
+                probes: &self.probes,
+            },
             &|pc, word| handler.and_then(|handler| handler.host_thunk(pc, word)),
             &|pc| {
                 let handler = handler?;

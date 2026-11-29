@@ -1164,6 +1164,14 @@ impl Native {
         if self.plans.baseline_only {
             return;
         }
+        if self.probed(eip) {
+            // Only ordinary units publish a probed instruction's hits
+            // (EXEC-PROBE-1); its back edges stop counting until a cut.
+            if let Some(count) = self.plans.counter_at(eip) {
+                count.set(u32::MAX);
+            }
+            return;
+        }
         let unit = self.front_unit(memory, eip, true, true, None);
         let guarded = unit.trace.insts[..unit.trace.primary].iter().any(|inst| {
             matches!(inst.op, crate::translate::front::decode::Op::CallIndirect(
