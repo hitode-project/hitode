@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FREETYPE = ROOT / 'vendor/freetype'
+OPENAL_SOFT = ROOT / 'vendor/openal-soft'
 sys.path.insert(0, str(ROOT / 'tools/macos'))
 import package  # noqa: E402
 
@@ -64,6 +65,14 @@ for name in ['LICENSE.TXT', 'FTL.TXT', 'GPLv2.TXT']:
 sources.append({'name': 'freetype', 'versionInfo': '2.13.3', 'license': 'FTL OR GPL-2.0-or-later',
                 'downloadLocation': 'https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz',
                 'note': 'i386 libfreetype.so.6 loaded by Wine for font rendering'})
+
+(out / 'openal-soft').mkdir()
+shutil.copy2(OPENAL_SOFT / 'COPYING', out / 'openal-soft' / 'COPYING')
+sources.append({'name': 'openal-soft', 'versionInfo': '1.19.1', 'license': 'LGPL-2.0-or-later',
+                'downloadLocation': 'https://github.com/kcat/openal-soft/archive/refs/tags/openal-soft-1.19.1.tar.gz',
+                'sha256': '9f3536ab2bb7781dbafabc6a61e0b34b17edd16bd6c2eaf2ae71bc63078f98c7',
+                'configuration': 'tools/wine/build-openal.sh',
+                'note': 'i386 openal32.dll and soft_oal.dll embedded in the Wine userland'})
 
 seen = set()
 missing = []
@@ -120,6 +129,8 @@ for name in ['svelte', '@tauri-apps/api']:
     'tools/wine/build-media.sh in the Hitode source records how it is configured and built.\n'
     'Wine loads FreeType 2.13.3\n'
     '(FreeType License, see freetype/) for font rendering.\n'
+    'The Wine userland also bundles OpenAL Soft 1.19.1 (LGPL-2.0-or-later, see openal-soft/),\n'
+    'built as recorded in tools/wine/build-openal.sh.\n'
     'The Android app also contains AndroidX and Kotlin standard libraries (Apache-2.0),\n'
     'fetched by Gradle as recorded in the source tree.\n')
 print(len(seen), 'crates; declared-only:', missing)

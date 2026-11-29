@@ -31,9 +31,31 @@ fn count(bgra: &[u8], stride: usize, width: usize, height: usize, color: [u8; 3]
         .count()
 }
 
+/// Runs a D3D9 probe test in its own process: the in-process Wine server is global.
+fn in_child_process(test: &str) -> bool {
+    if std::env::var_os("ADV_D3D9_PROBE_CHILD").is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("ADV_D3D9_PROBE_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 // spec: WINE-GFX-6, WINE-GFX-10, GFX-PACE-1
 #[test]
 fn wine_gdi_draws_into_d3d9_surfaces_that_reach_the_presenter() {
+    if !in_child_process("wine_gdi_draws_into_d3d9_surfaces_that_reach_the_presenter") {
+        return;
+    }
     let mut registry = Registry::default();
     adv_runtime::wine::register(&mut registry);
     let mut presented = None;
@@ -95,16 +117,73 @@ fn wine_gdi_draws_into_d3d9_surfaces_that_reach_the_presenter() {
     assert_eq!((inked, background), (43, 2005));
 }
 
+// spec: WINE-SRC-4, WINE-GFX-6
+#[test]
+fn d3dx9_fx20_effect_with_sampler_state_and_pass_shaders_renders() {
+    if !in_child_process("d3dx9_fx20_effect_with_sampler_state_and_pass_shaders_renders") {
+        return;
+    }
+    let mut registry = Registry::default();
+    adv_runtime::wine::register(&mut registry);
+    let mut presented = None;
+    let Some((result, output)) = common::run_probe_inspect(
+        "d3d9_fx20.exe",
+        false,
+        adv_runtime::wine::GRAPHICS_DRIVER,
+        Platform(registry),
+        |machine, prefix| {
+            let gpu = adv_device::gpu::test_support::request(false).unwrap();
+            machine.ext.insert(gpu.waker());
+            adv_unix::install(machine);
+            adv_runtime::wine::install(machine, &prefix.join("drive_c"), 640, 480).unwrap();
+            let wake = adv_sync::WakeEvent::new().unwrap();
+            machine.cpu.set_waker(wake.clone()).unwrap();
+            adv_runtime::wine::session::Session::attach_gpu(machine, gpu, wake.clone()).unwrap();
+            machine.ext.insert(Wake(wake));
+            machine.ext.insert(common::HostServices(serve));
+        },
+        |machine| {
+            if !try_capture(machine) {
+                return;
+            }
+            let frame = &machine.ext.get::<SurfaceStore>().presenter;
+            let stride = frame.width as usize;
+            presented = Some((
+                (frame.width, frame.height),
+                frame.frames,
+                count(&frame.bgra, stride, 64, 64, [0, 0xff, 0]),
+            ));
+        },
+    ) else {
+        return;
+    };
+    assert!(
+        matches!(result, RunResult::Exited(0)),
+        "{result:?}: {output}"
+    );
+    assert_eq!(output.lines().collect::<Vec<_>>(), ["fx20=ok passes=1"]);
+    let (size, frames, green) = presented.expect("no frame was presented");
+    assert!(frames >= 1, "no frame was presented");
+    assert_eq!(size, (64, 64));
+    assert_eq!(green, 64 * 64);
+}
+
 /// Read the latest native frame back into the presenter, as a shell's
 /// diagnostic capture does.
 fn capture(machine: &mut adv_machine::Machine<adv_cpu::Cpu>) {
-    let frame = machine
+    assert!(try_capture(machine), "no frame was presented");
+}
+
+fn try_capture(machine: &mut adv_machine::Machine<adv_cpu::Cpu>) -> bool {
+    let Ok(frame) = machine
         .ext
         .get::<adv_device::frame::Waker>()
         .capture()
         .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap()
-        .unwrap();
+    else {
+        return false;
+    };
     adv_device::surface::Presenter::present(
         &mut machine.ext.get_mut::<SurfaceStore>().presenter,
         adv_device::surface::FrameView {
@@ -116,6 +195,7 @@ fn capture(machine: &mut adv_machine::Machine<adv_cpu::Cpu>) {
         },
     )
     .unwrap();
+    true
 }
 
 /// The machine's wake, which the GPU and its readback worker signal.
