@@ -40,6 +40,36 @@ pub mod service;
 mod spawn_tests;
 pub mod stats;
 pub mod text_records;
+#[cfg(feature = "text-audit")]
+pub use text_records::audit as text_audit;
+
+#[cfg(feature = "text-audit")]
+#[macro_export]
+macro_rules! text_audit_entry {
+    ($entry:expr) => {
+        let _text_entry = $crate::text_audit::enter($entry);
+    };
+}
+
+#[cfg(not(feature = "text-audit"))]
+#[macro_export]
+macro_rules! text_audit_entry {
+    ($entry:expr) => {};
+}
+
+#[cfg(feature = "text-audit")]
+#[macro_export]
+macro_rules! text_audit_lock {
+    () => {
+        $crate::text_audit::lock()
+    };
+}
+
+#[cfg(not(feature = "text-audit"))]
+#[macro_export]
+macro_rules! text_audit_lock {
+    () => {};
+}
 pub mod thunk;
 pub mod trace;
 pub mod vm;

@@ -1033,11 +1033,15 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
         }
     }
     if let Some(buffer) = destroyed.value.buffer {
-        if e.ext.text_learning() {
-            let now = e.sys.clock.now_us();
-            let interrupted =
-                buffer.playing && !buffer.looping && buffer.progress(now) < u64::from(buffer.len);
-            record_playback(e, buffer.audio_id, Playback::Stop { interrupted });
+        {
+            adv_machine::text_audit_entry!("DirectSound Release");
+            if e.ext.text_learning() {
+                let now = e.sys.clock.now_us();
+                let interrupted = buffer.playing
+                    && !buffer.looping
+                    && buffer.progress(now) < u64::from(buffer.len);
+                record_playback(e, buffer.audio_id, Playback::Stop { interrupted });
+            }
         }
         let s = e.ext.get_mut::<Sound>();
         s.buffer_ids.remove(&buffer.audio_id);
@@ -2030,7 +2034,17 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
     }
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
-    let observe_playback = e.ext.text_learning();
+    let observe_playback = match name {
+        "Play" => {
+            adv_machine::text_audit_entry!("DirectSound Play");
+            e.ext.text_learning()
+        }
+        "Stop" => {
+            adv_machine::text_audit_entry!("DirectSound Stop");
+            e.ext.text_learning()
+        }
+        _ => false,
+    };
     let mut playback = None;
     let s = e.ext.get_mut::<Sound>();
     let buf = com
@@ -2491,6 +2505,11 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     };
     let ready = std::mem::take(&mut s.ready_notices);
     if let Some((source, event)) = playback {
+        adv_machine::text_audit_entry!(if name == "Play" {
+            "DirectSound Play"
+        } else {
+            "DirectSound Stop"
+        });
         record_playback(e, source, event);
     }
     notify(e, ready)?;

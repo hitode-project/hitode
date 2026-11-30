@@ -837,6 +837,11 @@ fn record_glyph(
     buffer: u32,
     len: usize,
 ) {
+    adv_machine::text_audit_entry!(if dc.is_some() {
+        "GetGlyphOutline"
+    } else {
+        "DirectWrite glyph"
+    });
     if super::text_records::records(env.ext).is_none() {
         return;
     }

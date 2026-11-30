@@ -190,13 +190,14 @@ pub(super) fn lock_internal(
         return outcome;
     }
     if let Some((container, level)) = resources::container_level(env, this.addr()) {
-        return Outcome::Return(resources::texture_lock(
+        return Outcome::Return(resources::lock_texture_level(
             env,
             GuestPtr::new(container),
             level,
             output,
             rect,
             flags,
+            "D3D9 surface LockRect",
         ));
     }
     let Some(r) = resources::resource(env, this.addr()) else {

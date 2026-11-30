@@ -137,7 +137,7 @@ fn prefix_positions(input: &[u16], flags: u32) -> Vec<Vec<usize>> {
 fn cjk(c: u16) -> bool {
     matches!(c,0x2e80..=0xa4cf|0xac00..=0xd7af|0xf900..=0xfaff|0xff00..=0xffef)
 }
-pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
+pub(super) fn dispatch(env: &mut Env<'_>, name: &'static str, a: &[u32]) -> Outcome {
     let ansi = name.ends_with('A');
     if name.contains("Tabbed") {
         return tabbed(env, name, a, ansi);
@@ -197,6 +197,7 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     let mut formatted = Vec::new();
     let paragraphs = lines(&units, flags);
     let submission = if flags & (CALC | 0x200000) == 0 {
+        adv_machine::text_audit_entry!(name);
         super::super::text_records::submission(env.ext, || {
             paragraphs
                 .iter()

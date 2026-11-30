@@ -1240,6 +1240,7 @@ pub(super) fn map_subresource(
     })?;
     #[cfg(all(feature = "gpu", feature = "d3d9-counters"))]
     gpu::count_map(env.ext, constant_time);
+    adv_machine::text_audit_entry!("D3D11 Map");
     adv_machine::probes::buffer_exposed(env, || {
         (mode != 1).then(|| (mapped.pData, mapped.DepthPitch.max(mapped.RowPitch)))
     });

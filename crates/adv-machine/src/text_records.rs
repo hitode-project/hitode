@@ -1,5 +1,7 @@
 //! Host text, drawing transfers and committed guest probes (WINE-UNIX-8).
 
+#[cfg(feature = "text-audit")]
+pub mod audit;
 pub mod geometry;
 use crate::{Env, Ext, Sys};
 use adv_cpu::{backend::GuestExt, probe};
@@ -651,6 +653,7 @@ fn services(_: &Sys, ext: &Ext, services: &mut adv_cpu::body::Services) {
 /// Turn records on or off. Turning them on again keeps pending records;
 /// turning them off discards them.
 pub fn set(sys: &mut Sys, ext: &mut Ext, enabled: bool) {
+    ext.set_text_recording(enabled);
     if enabled {
         sys.add_body_services(services);
         ext.get_or_default::<TextServices>()
@@ -673,10 +676,12 @@ pub fn take(ext: &mut Ext) -> TextBatch {
 
 /// The store, while records are on.
 pub fn records(ext: &Ext) -> Option<std::cell::RefMut<'_, TextRecords>> {
-    ext.try_get::<TextServices>()?
-        .0
-        .as_ref()
-        .map(|store| store.borrow_mut())
+    if !ext.text_recording() {
+        return None;
+    }
+    let store = ext.try_get::<TextServices>()?.0.as_ref()?;
+    crate::text_audit_lock!();
+    Some(store.borrow_mut())
 }
 
 /// Where a run on the current context publishes probe hits: these records,
@@ -714,6 +719,13 @@ impl probe::Publish for Shared {
             layout,
         }) = kind
         {
+            crate::text_audit_entry!(match kind {
+                ControlKind::WindowText => "SetWindowText",
+                ControlKind::MessageBox => "MessageBox",
+                ControlKind::D3dxFont => "D3DX Font DrawText",
+                ControlKind::DirectWrite => "DirectWrite TextLayout Draw",
+            });
+            crate::text_audit_lock!();
             let words = hit.bytes(0).as_chunks::<4>().0;
             let Some(&caller) = words.first() else {
                 return true;

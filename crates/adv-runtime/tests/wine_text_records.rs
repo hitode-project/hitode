@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[global_allocator]
+static ALLOCATOR: adv_machine::text_audit::Allocator = adv_machine::text_audit::Allocator;
+
 #[allow(dead_code)]
 mod wine {
     include!(concat!(
@@ -475,13 +478,16 @@ fn recorded_during(
                 | "tiles"
                 | "recall-display"
                 | "recall-page"
+                | "audit-gdi"
+                | "audit-d3d9"
+                | "audit-dwrite"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
     let local_prefix = root.join("prefix");
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
-    if exe == "font-dwrite.exe" || form.starts_with("glyph") {
+    if exe == "font-dwrite.exe" || form.starts_with("glyph") || form == "audit-gdi" {
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         std::fs::write(game.join("cff.otf"), font).unwrap();
     }
@@ -1159,6 +1165,109 @@ fn fixture_phases(form: &str, child: &str) {
     }
 }
 
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn disabled_host_apis_have_no_text_allocations_or_locks() {
+    if wine::dist().is_none() {
+        return;
+    }
+    for form in [
+        "audit-gdi",
+        "audit-d3d9",
+        "audit-dwrite",
+        "texture",
+        "atlas11",
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "disabled_host_api_child",
+                "--nocapture",
+            ])
+            .env("ADV_TEXT_TEST_HOST_FORM", form)
+            .env("ADV_TEXT_TEST_RUN", "off")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{form}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn disabled_host_api_child() {
+    use adv_machine::text_audit::{Counts, measure};
+
+    let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
+    let (exe, entries): (_, &[_]) = match form.as_str() {
+        "audit-gdi" => (
+            "text-records.exe",
+            &[
+                "image mapping",
+                "NtReadFile",
+                "AddFontMemResourceEx",
+                "GetGlyphOutline",
+                "TextOutW",
+                "DrawTextW",
+                "GDI paragraph paint",
+                "DirectSound Play",
+                "DirectSound Stop",
+                "DirectSound Release",
+            ],
+        ),
+        "audit-d3d9" => (
+            "text-records-d3d9.exe",
+            &[
+                "D3D9 texture LockRect",
+                "D3D9 surface LockRect",
+                "D3D9 vertex Lock",
+                "D3D9 index Lock",
+            ],
+        ),
+        "audit-dwrite" => ("font-dwrite.exe", &["DirectWrite glyph"]),
+        "texture" | "atlas11" => ("text-records-d3d11.exe", &["D3D11 Map"]),
+        _ => unreachable!(),
+    };
+    let batch = recorded_during(
+        exe,
+        !matches!(form.as_str(), "audit-gdi" | "audit-dwrite"),
+        false,
+        None,
+        false,
+        |session| {
+            let (stop, report) = measure(|| session.run(Instant::now() + Duration::from_secs(60)));
+            if matches!(stop, Stop::Exited(0)) {
+                for &entry in entries {
+                    let Counts {
+                        calls,
+                        allocations,
+                        locks,
+                        lookups,
+                    } = report.get(entry);
+                    assert!(calls > 0, "{entry} was not exercised");
+                    assert_eq!((allocations, locks, lookups), (0, 0, 0), "{entry}");
+                }
+            }
+            stop
+        },
+        |session| {
+            assert!(!session.machine.ext.text_learning());
+            assert_eq!(
+                session.machine.cpu.executor().probe_counts(),
+                Default::default()
+            );
+        },
+    );
+    assert!(batch.records.is_empty());
+}
+
 // spec: WINE-UNIX-15
 #[test]
 fn recall_excludes_dictionary_entries_for_both_append_times() {
@@ -1307,24 +1416,40 @@ fn host_submission_phase_child() {
             false,
             |session| {
                 let mut costs = PhaseRecompilations::start(session, 0, 0);
-                if form != "d3dx" {
-                    return at_host_frames(session, 1, |frame, session| {
-                        costs.display(session, frame);
-                        shown.borrow_mut().extend(session.take_text_output());
-                    });
-                }
-                let deadline = Instant::now() + Duration::from_secs(60);
-                loop {
-                    let stop = session.run_ui(deadline);
-                    if session.presented_frames() == 1 && shown.borrow().is_empty() {
-                        costs.display(session, 1);
-                        shown.borrow_mut().extend(session.take_text_output());
+                let (stop, report) = adv_machine::text_audit::measure(|| {
+                    if form != "d3dx" {
+                        return at_host_frames(session, 1, |frame, session| {
+                            costs.display(session, frame);
+                            shown.borrow_mut().extend(session.take_text_output());
+                        });
                     }
-                    if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
-                        assert_eq!(session.presented_frames(), 1);
-                        return stop;
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    loop {
+                        let stop = session.run_ui(deadline);
+                        if session.presented_frames() == 1 && shown.borrow().is_empty() {
+                            costs.display(session, 1);
+                            shown.borrow_mut().extend(session.take_text_output());
+                        }
+                        if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
+                            assert_eq!(session.presented_frames(), 1);
+                            return stop;
+                        }
+                    }
+                });
+                if let Some(entry) = match form.as_str() {
+                    "control" => Some("SetWindowText"),
+                    "dwrite" => Some("DirectWrite TextLayout Draw"),
+                    "d3dx" => Some("D3DX Font DrawText"),
+                    _ => None,
+                } {
+                    let count = report.get(entry);
+                    if enabled {
+                        assert!(count.calls > 0, "{entry}");
+                    } else {
+                        assert_eq!(count, Default::default(), "{entry}");
                     }
                 }
+                stop
             },
             |session| {
                 assert!(session.take_text_output().is_empty());

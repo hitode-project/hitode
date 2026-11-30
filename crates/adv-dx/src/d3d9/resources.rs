@@ -861,6 +861,26 @@ pub(super) fn texture_lock(
     rectangle: GuestPtr<RECT>,
     flags: u32,
 ) -> u32 {
+    lock_texture_level(
+        env,
+        this,
+        level,
+        output,
+        rectangle,
+        flags,
+        "D3D9 texture LockRect",
+    )
+}
+
+pub(super) fn lock_texture_level(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    level: u32,
+    output: GuestPtr<D3DLOCKED_RECT>,
+    rectangle: GuestPtr<RECT>,
+    flags: u32,
+    _entry: &'static str,
+) -> u32 {
     if resource(env, this.addr())
         .is_some_and(|r| dc::leased(env, r) || update_texture::reserved(env, r))
     {
@@ -970,6 +990,7 @@ pub(super) fn texture_lock(
     if flags & 0x10 == 0 {
         recording::invalidate_readback_destination(env, owner, storage);
         let format = selected.desc.Format;
+        adv_machine::text_audit_entry!(_entry);
         adv_machine::probes::buffer_exposed(env, || {
             Some((bits, format::span(format, pitch, rect.w, rect.h)?))
         });

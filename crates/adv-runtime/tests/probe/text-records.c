@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <dwrite.h>
+#include <dsound.h>
 #include "text-phase.h"
 
 static BYTE glyph[8192];
@@ -302,8 +303,45 @@ static int glyph_case(BOOL prewarm, BOOL threaded)
     return 0;
 }
 
+static int audit_gdi_and_audio(void)
+{
+    BYTE bytes[4096];
+    DWORD length, fonts;
+    HANDLE file = CreateFileW(L"cff.otf", GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE || !ReadFile(file, bytes, sizeof bytes, &length, NULL)) return 46;
+    CloseHandle(file);
+    HANDLE memory_font = AddFontMemResourceEx(bytes, length, NULL, &fonts);
+    if (!memory_font || !fonts) return 47;
+    RemoveFontMemResourceEx(memory_font);
+
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                  0, 0, 160, 96, NULL, NULL, NULL, NULL);
+    HMODULE library = LoadLibraryW(L"dsound.dll");
+    __typeof__(&DirectSoundCreate) create = library ? (void *)GetProcAddress(library, "DirectSoundCreate") : NULL;
+    IDirectSound *device;
+    IDirectSoundBuffer *voice;
+    WAVEFORMATEX format = {WAVE_FORMAT_PCM, 1, 1000, 1000, 1, 8, 0};
+    DSBUFFERDESC desc = {0};
+    desc.dwSize = sizeof desc;
+    desc.dwBufferBytes = 1000;
+    desc.lpwfxFormat = &format;
+    if (!create || !window || FAILED(create(NULL, &device, NULL)) ||
+        FAILED(IDirectSound_SetCooperativeLevel(device, window, DSSCL_NORMAL)) ||
+        FAILED(IDirectSound_CreateSoundBuffer(device, &desc, &voice, NULL)) ||
+        FAILED(IDirectSoundBuffer_Play(voice, 0, 0, 0)) || FAILED(IDirectSoundBuffer_Stop(voice))) return 48;
+    IDirectSoundBuffer_Release(voice);
+    IDirectSound_Release(device);
+    FreeLibrary(library);
+    DestroyWindow(window);
+
+    int out = host_case(TRUE, FALSE);
+    return out ? out : glyph_case(FALSE, FALSE);
+}
+
 int main(void)
 {
+    if (GetFileAttributesA("text-hook-host-audit-gdi") != INVALID_FILE_ATTRIBUTES) return audit_gdi_and_audio();
     if (GetFileAttributesA("text-hook-host-recall-display") != INVALID_FILE_ATTRIBUTES) return recall_case(FALSE);
     if (GetFileAttributesA("text-hook-host-recall-page") != INVALID_FILE_ATTRIBUTES) return recall_case(TRUE);
     if (GetFileAttributesA("text-hook-host-out") != INVALID_FILE_ATTRIBUTES) return host_case(FALSE, FALSE);

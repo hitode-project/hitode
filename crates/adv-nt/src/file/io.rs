@@ -312,6 +312,7 @@ fn server_read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 fn observe_read(env: &mut Env<'_>, buffer: u32, count: u32) {
+    adv_machine::text_audit_entry!("NtReadFile");
     if env.ext.text_learning()
         && let Some(observer) = env.ext.try_get::<ReadObserver>()
     {

@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use adv_runtime::wine::session::{Config, Session, Stop};
 
+#[global_allocator]
+static ALLOCATOR: adv_machine::text_audit::Allocator = adv_machine::text_audit::Allocator;
+
 #[allow(dead_code)]
 mod wine {
     include!(concat!(
@@ -516,69 +519,71 @@ fn message_box_child() {
     let until = Instant::now() + Duration::from_secs(60);
     let mut answered = false;
     let mut exported = false;
-    let stop = loop {
-        assert!(Instant::now() < until, "the message box was not answered");
-        session.refresh_ui();
-        if let Some(dialog) = session.dialogs().dialogs.first().cloned() {
-            assert_ne!(
-                session.input_view().top,
-                dialog.target.hwnd,
-                "message box presented as a frame"
-            );
-            let unsupported: Vec<_> = dialog
-                .controls
-                .iter()
-                .filter(|control| !control.supported())
-                .map(|control| (&control.class, control.style))
-                .collect();
-            assert!(unsupported.is_empty(), "{unsupported:?}");
-            if !answered {
-                assert_eq!(
-                    session.machine.cpu.executor().probe_recompilations() - before,
-                    0
+    let (stop, audit) = adv_machine::text_audit::measure(|| {
+        loop {
+            assert!(Instant::now() < until, "the message box was not answered");
+            session.refresh_ui();
+            if let Some(dialog) = session.dialogs().dialogs.first().cloned() {
+                assert_ne!(
+                    session.input_view().top,
+                    dialog.target.hwnd,
+                    "message box presented as a frame"
                 );
-                if enabled && !exported {
-                    let entries = session.take_text_output();
-                    let [first] = entries.as_slice() else {
-                        panic!("{entries:?}")
-                    };
-                    assert_eq!(
-                        (first.role, first.text.as_str()),
-                        (Role::Dialogue, "Quit the game?")
-                    );
-                    let default: Vec<_> = session
-                        .text_streams()
-                        .into_iter()
-                        .filter(|stream| stream.exporting)
-                        .collect();
-                    assert_eq!(default.len(), 1);
-                    assert_eq!(
-                        (default[0].role, default[0].id),
-                        (Role::Dialogue, first.stream)
-                    );
-                    assert_eq!(first.debug.steady_hits, 1);
-                    assert_eq!(
-                        (first.debug.learning_stops, first.debug.learning_faults),
-                        (0, 0)
-                    );
-                    exported = true;
-                }
-                if !enabled {
-                    assert!(session.take_text_output().is_empty());
-                }
-                let ok = dialog
+                let unsupported: Vec<_> = dialog
                     .controls
                     .iter()
-                    .find(|control| control.target.id == 1)
-                    .expect("an OK button");
-                answered = session.dialog_event(DialogEvent::Click(ok.target));
+                    .filter(|control| !control.supported())
+                    .map(|control| (&control.class, control.style))
+                    .collect();
+                assert!(unsupported.is_empty(), "{unsupported:?}");
+                if !answered {
+                    assert_eq!(
+                        session.machine.cpu.executor().probe_recompilations() - before,
+                        0
+                    );
+                    if enabled && !exported {
+                        let entries = session.take_text_output();
+                        let [first] = entries.as_slice() else {
+                            panic!("{entries:?}")
+                        };
+                        assert_eq!(
+                            (first.role, first.text.as_str()),
+                            (Role::Dialogue, "Quit the game?")
+                        );
+                        let default: Vec<_> = session
+                            .text_streams()
+                            .into_iter()
+                            .filter(|stream| stream.exporting)
+                            .collect();
+                        assert_eq!(default.len(), 1);
+                        assert_eq!(
+                            (default[0].role, default[0].id),
+                            (Role::Dialogue, first.stream)
+                        );
+                        assert_eq!(first.debug.steady_hits, 1);
+                        assert_eq!(
+                            (first.debug.learning_stops, first.debug.learning_faults),
+                            (0, 0)
+                        );
+                        exported = true;
+                    }
+                    if !enabled {
+                        assert!(session.take_text_output().is_empty());
+                    }
+                    let ok = dialog
+                        .controls
+                        .iter()
+                        .find(|control| control.target.id == 1)
+                        .expect("an OK button");
+                    answered = session.dialog_event(DialogEvent::Click(ok.target));
+                }
+            }
+            match session.run(Instant::now() + Duration::from_millis(20)) {
+                Stop::Paused => {}
+                stop => break stop,
             }
         }
-        match session.run(Instant::now() + Duration::from_millis(20)) {
-            Stop::Paused => {}
-            stop => break stop,
-        }
-    };
+    });
     assert_eq!(
         session.machine.cpu.executor().probe_recompilations() - before,
         0
@@ -606,6 +611,11 @@ fn message_box_child() {
         ("SetWindowText", "Renamed window"),
         ("MessageBox", "Quit the game?"),
     ] {
+        if enabled {
+            assert!(audit.get(source).calls > 0, "{source}");
+        } else {
+            assert_eq!(audit.get(source), Default::default(), "{source}");
+        }
         assert_eq!(
             controls
                 .iter()

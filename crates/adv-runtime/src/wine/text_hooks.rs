@@ -512,6 +512,7 @@ pub(super) fn stream_site(ext: &Ext, setter: u32) -> u32 {
 }
 
 pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
+    adv_machine::text_audit_entry!("AddFontMemResourceEx");
     if !env.ext.text_learning() {
         return;
     }

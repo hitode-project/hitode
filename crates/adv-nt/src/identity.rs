@@ -86,6 +86,7 @@ static TABLES: LazyLock<Mutex<HashMap<PathBuf, Option<Arc<Table>>>>> =
     LazyLock::new(Default::default);
 
 fn load(path: &Path) -> Option<Arc<Table>> {
+    adv_machine::text_audit_lock!();
     let mut tables = TABLES.lock().unwrap_or_else(|p| p.into_inner());
     tables
         .entry(path.to_owned())
@@ -136,6 +137,7 @@ pub struct Images(pub BTreeMap<u32, Module>, u64);
 pub struct ImageOwnerBoundary(pub fn(&Ext, &Module) -> bool);
 
 pub(crate) fn return_for_image(env: &adv_machine::Env<'_>, base: u32) {
+    adv_machine::text_audit_entry!("image mapping");
     if !env.ext.text_learning() {
         return;
     }

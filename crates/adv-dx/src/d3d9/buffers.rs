@@ -352,9 +352,16 @@ fn lock(
         return INVALID;
     };
     b.locks = locks;
-    adv_machine::probes::buffer_exposed(env, || {
-        (flags & 0x10 == 0).then(|| (pointer, size.unwrap()))
-    });
+    {
+        adv_machine::text_audit_entry!(if kind == Kind::Vertex {
+            "D3D9 vertex Lock"
+        } else {
+            "D3D9 index Lock"
+        });
+        adv_machine::probes::buffer_exposed(env, || {
+            (flags & 0x10 == 0).then(|| (pointer, size.unwrap()))
+        });
+    }
     #[cfg(feature = "d3d9-counters")]
     env.ext.get_mut::<State>().frames.mapped(true);
     0

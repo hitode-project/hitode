@@ -34,6 +34,7 @@ adv-wineserver = { path = "../adv-wineserver" }
 log.workspace = true
 
 [dev-dependencies]
+adv-machine = { path = "../adv-machine", features = ["text-audit"] }
 adv-device = { path = "../adv-device", features = ["test-support"] }
 encoding_rs.workspace = true
 unicorn-engine.workspace = true

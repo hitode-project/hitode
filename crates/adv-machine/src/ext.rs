@@ -31,9 +31,17 @@ impl Hasher for TypeIdHasher {
 pub struct Ext {
     map: HashMap<TypeId, Box<dyn Any>, BuildHasherDefault<TypeIdHasher>>,
     text_learning: bool,
+    text_recording: bool,
 }
 
 impl Ext {
+    pub(crate) fn set_text_recording(&mut self, enabled: bool) {
+        self.text_recording = enabled;
+    }
+
+    pub fn text_recording(&self) -> bool {
+        self.text_recording
+    }
     pub fn set_text_learning(&mut self, enabled: bool) {
         self.text_learning = enabled;
     }
@@ -55,6 +63,8 @@ impl Ext {
     }
 
     pub fn get<T: 'static>(&self) -> &T {
+        #[cfg(feature = "text-audit")]
+        crate::text_audit::lookup();
         self.map
             .get(&TypeId::of::<T>())
             .and_then(|b| b.downcast_ref())
@@ -62,6 +72,8 @@ impl Ext {
     }
 
     pub fn get_mut<T: 'static>(&mut self) -> &mut T {
+        #[cfg(feature = "text-audit")]
+        crate::text_audit::lookup();
         self.map
             .get_mut(&TypeId::of::<T>())
             .and_then(|b| b.downcast_mut())
@@ -69,12 +81,16 @@ impl Ext {
     }
 
     pub fn try_get_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        #[cfg(feature = "text-audit")]
+        crate::text_audit::lookup();
         self.map
             .get_mut(&TypeId::of::<T>())
             .and_then(|b| b.downcast_mut())
     }
 
     pub fn try_get<T: 'static>(&self) -> Option<&T> {
+        #[cfg(feature = "text-audit")]
+        crate::text_audit::lookup();
         #[cfg(test)]
         LOOKUPS.set(LOOKUPS.get() + 1);
         self.map

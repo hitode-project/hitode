@@ -173,6 +173,36 @@ static int font_case(IDirect3DDevice9 *device)
     return 0;
 }
 
+static int audit_locks(IDirect3DDevice9 *device)
+{
+    IDirect3DTexture9 *texture;
+    IDirect3DSurface9 *surface;
+    IDirect3DVertexBuffer9 *vertex;
+    IDirect3DIndexBuffer9 *index;
+    D3DLOCKED_RECT locked;
+    void *bytes;
+    if (FAILED(IDirect3DDevice9_CreateTexture(device, 16, 16, 1, 0, D3DFMT_DXT1,
+                                              D3DPOOL_MANAGED, &texture, NULL)) ||
+        FAILED(IDirect3DTexture9_LockRect(texture, 0, &locked, NULL, 0)) ||
+        FAILED(IDirect3DTexture9_UnlockRect(texture, 0)) ||
+        FAILED(IDirect3DTexture9_GetSurfaceLevel(texture, 0, &surface)) ||
+        FAILED(IDirect3DSurface9_LockRect(surface, &locked, NULL, 0)) ||
+        FAILED(IDirect3DSurface9_UnlockRect(surface))) return 20;
+    if (FAILED(IDirect3DDevice9_CreateVertexBuffer(device, 64, D3DUSAGE_WRITEONLY, 0,
+                                                   D3DPOOL_DEFAULT, &vertex, NULL)) ||
+        FAILED(IDirect3DVertexBuffer9_Lock(vertex, 0, 0, &bytes, 0)) ||
+        FAILED(IDirect3DVertexBuffer9_Unlock(vertex))) return 21;
+    if (FAILED(IDirect3DDevice9_CreateIndexBuffer(device, 16, D3DUSAGE_WRITEONLY,
+                                                  D3DFMT_INDEX16, D3DPOOL_DEFAULT, &index, NULL)) ||
+        FAILED(IDirect3DIndexBuffer9_Lock(index, 0, 0, &bytes, 0)) ||
+        FAILED(IDirect3DIndexBuffer9_Unlock(index))) return 22;
+    IDirect3DIndexBuffer9_Release(index);
+    IDirect3DVertexBuffer9_Release(vertex);
+    IDirect3DSurface9_Release(surface);
+    IDirect3DTexture9_Release(texture);
+    return 0;
+}
+
 int main(void)
 {
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
@@ -191,6 +221,7 @@ int main(void)
                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device)))
         return 2;
     if (GetFileAttributesA("text-hook-host-d3dx") != INVALID_FILE_ATTRIBUTES) return font_case(device);
+    if (GetFileAttributesA("text-hook-host-audit-d3d9") != INVALID_FILE_ATTRIBUTES) return audit_locks(device);
     if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, ATLAS);
     if (GetFileAttributesA("text-hook-host-sprites") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, SPRITES);
     if (GetFileAttributesA("text-hook-host-cursor") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, CURSOR);

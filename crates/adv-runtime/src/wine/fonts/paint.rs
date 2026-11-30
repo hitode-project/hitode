@@ -83,6 +83,7 @@ struct Run {
 #[allow(clippy::too_many_arguments)]
 fn render(
     env: &mut Env<'_>,
+    _entry: &'static str,
     hdc: u32,
     x: i32,
     y: i32,
@@ -306,16 +307,19 @@ fn render(
         return Outcome::Return(0);
     };
     let dib = env.cpu.read_u32(dev).unwrap() == data(env, |l| l.dib_driver).unwrap();
-    if text_records::records(env.ext).is_some() {
-        let plane = dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib));
-        let codes = codes.into_iter().map(|(_, unit)| {
-            if indices {
-                Code::Index(unit)
-            } else {
-                Code::Unicode(unit)
-            }
-        });
-        record_line(env, hdc, &request, plane, &run, opaque, codes, submission);
+    {
+        adv_machine::text_audit_entry!(_entry);
+        if env.ext.text_recording() {
+            let plane = dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib));
+            let codes = codes.into_iter().map(|(_, unit)| {
+                if indices {
+                    Code::Index(unit)
+                } else {
+                    Code::Unicode(unit)
+                }
+            });
+            record_line(env, hdc, &request, plane, &run, opaque, codes, submission);
+        }
     }
     if dib {
         return compose(env, dev, &run);
@@ -489,6 +493,7 @@ pub(super) fn output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
     };
     render(
         env,
+        "NtGdiExtTextOutW",
         a[0],
         a[1] as i32,
         a[2] as i32,
@@ -613,6 +618,7 @@ impl Paragraph {
                     dx,
                 } => render(
                     env,
+                    "GDI paragraph paint",
                     hdc,
                     x,
                     y,
@@ -1053,7 +1059,7 @@ pub(super) fn rule(
     }
 }
 
-pub(super) fn pe_output(env: &mut Env<'_>, name: &str, args: &[u32]) -> Outcome {
+pub(super) fn pe_output(env: &mut Env<'_>, name: &'static str, args: &[u32]) -> Outcome {
     let extended = name.starts_with("Ext");
     let ansi = name.ends_with('A');
     let mut a = [
@@ -1179,9 +1185,13 @@ pub(super) fn pe_output(env: &mut Env<'_>, name: &str, args: &[u32]) -> Outcome 
         let glyphs = &buffers.glyphs.unwrap()[..count];
         let dx = &buffers.advances.unwrap()[..count];
         a[3] |= 16;
-        let submission = text_records::submission(env.ext, || String::from_utf16_lossy(&units));
+        let submission = {
+            adv_machine::text_audit_entry!(name);
+            text_records::submission(env.ext, || String::from_utf16_lossy(&units))
+        };
         return render(
             env,
+            name,
             a[0],
             a[1] as i32,
             a[2] as i32,
@@ -1194,6 +1204,7 @@ pub(super) fn pe_output(env: &mut Env<'_>, name: &str, args: &[u32]) -> Outcome 
     }
     render(
         env,
+        name,
         a[0],
         a[1] as i32,
         a[2] as i32,
