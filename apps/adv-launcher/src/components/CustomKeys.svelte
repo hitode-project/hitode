@@ -34,7 +34,7 @@
   } from "../lib/key-layouts.svelte";
   import { modal, region } from "../lib/overlay";
   import type { GameLayout } from "../lib/screen.svelte";
-  import { tap } from "../lib/tap";
+  import { attachControl, suppressLongPress, tap } from "../lib/tap";
 
   interface Props {
     gameId: string;
@@ -265,78 +265,59 @@
       sendBindingEdge(b, next);
       return;
     }
-    // Short pulse for an edge-strip completed tap on Android (AND-APP-18).
-    haptic();
-    sendBindingEdge(b, true);
-    setTimeout(() => sendBindingEdge(b, false), 90);
   }
 
-  function playKeyHandlers(item: KeyItem) {
-    let edge = false;
-    const edgeTap = tap(() => triggerInstantOrToggle(item));
+  function findKeyItem(id: string): KeyItem | null {
+    const found = profile.items.find((it) => it.id === id);
+    return found && found.type === "key" ? found : null;
+  }
+
+  function playKeyControl(id: string) {
+    let lastBinding: KeyBinding | null = null;
 
     function lift(pointerId: number) {
-      if (pointerItem.get(pointerId) !== item.id) return;
+      if (pointerItem.get(pointerId) !== id) return;
       pointerItem.delete(pointerId);
-      const prev = heldCounts[item.id] ?? 0;
+      const prev = heldCounts[id] ?? 0;
       const next = Math.max(0, prev - 1);
-      heldCounts = { ...heldCounts, [item.id]: next };
+      heldCounts = { ...heldCounts, [id]: next };
       if (prev > 0 && next === 0) {
-        sendBindingEdge(item.binding, false);
+        const binding = findKeyItem(id)?.binding ?? lastBinding;
+        if (binding) sendBindingEdge(binding, false);
       }
       bumpActivity();
     }
 
-    return {
-      onpointerdown(event: PointerEvent) {
-        if (editing) return;
-        bumpActivity();
-        edge = inAndroidGestureStrip(event);
-        if (edge) {
-          edgeTap.onpointerdown(event);
-          return;
+    return attachControl({
+      isEdge: inAndroidGestureStrip,
+      disabled: () => editing,
+      tapPulseMs: 90,
+      isTapOnly() {
+        const it = findKeyItem(id);
+        return !it || it.binding.kind === "sys" || it.binding.kind === "wheel" || effectiveLatch(it);
+      },
+      onTap() {
+        const it = findKeyItem(id);
+        if (it) triggerInstantOrToggle(it);
+      },
+      onChange(down, pointerId) {
+        if (down) {
+          const it = findKeyItem(id);
+          if (!it) return;
+          lastBinding = it.binding;
+          bumpActivity();
+          pointerItem.set(pointerId, id);
+          const prev = heldCounts[id] ?? 0;
+          heldCounts = { ...heldCounts, [id]: prev + 1 };
+          if (prev === 0) {
+            haptic();
+            sendBindingEdge(it.binding, true);
+          }
+        } else {
+          lift(pointerId);
         }
-        const b = item.binding;
-        if (b.kind === "sys" || b.kind === "wheel" || effectiveLatch(item)) {
-          event.preventDefault();
-          triggerInstantOrToggle(item);
-          return;
-        }
-        event.preventDefault();
-        (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-        pointerItem.set(event.pointerId, item.id);
-        const prev = heldCounts[item.id] ?? 0;
-        heldCounts = { ...heldCounts, [item.id]: prev + 1 };
-        if (prev === 0) {
-          haptic();
-          sendBindingEdge(b, true);
-        }
       },
-      onpointermove(event: PointerEvent) {
-        if (editing) return;
-        if (edge) edgeTap.onpointermove(event);
-      },
-      onpointerup(event: PointerEvent) {
-        if (editing) return;
-        if (edge) edgeTap.onpointerup(event);
-        lift(event.pointerId);
-      },
-      onpointercancel(event: PointerEvent) {
-        if (editing) return;
-        if (edge) edgeTap.onpointercancel(event);
-        lift(event.pointerId);
-      },
-      onclick(event: MouseEvent) {
-        if (editing) return;
-        if (edge) edgeTap.onclick(event);
-      },
-      onlostpointercapture(event: PointerEvent) {
-        if (!editing) lift(event.pointerId);
-      },
-      oncontextmenu(event: Event) {
-        event.preventDefault();
-      },
-    };
+    });
   }
 
   function applyDpadVector(item: DpadItem, clientX: number, clientY: number) {
@@ -1168,7 +1149,7 @@
           style="left: {box.cx - box.width / 2}px; top: {box.cy - box.height / 2}px; width: {box.width}px; height: {box.height}px"
           aria-label={bindingLabel(item.binding)}
           {@attach region}
-          {...playKeyHandlers(item)}
+          {@attach playKeyControl(item.id)}
         >
           {@render keyFace(item)}
           {#if effectiveLatch(item)}<span class="latch-dot" aria-hidden="true"></span>{/if}
@@ -1182,6 +1163,7 @@
           style="left: {box.cx - box.width / 2}px; top: {box.cy - box.height / 2}px; width: {box.width}px; height: {box.height}px"
           aria-label={t("方向盘")}
           {@attach region}
+          {@attach suppressLongPress}
           {...playDpadHandlers(item)}
         >
           {@render dpadFace(item, st, knob)}
@@ -1262,7 +1244,8 @@
   .vkey.round {
     border-radius: 999px;
   }
-  .vkey.active {
+  .vkey.active,
+  .vkey[data-pressed="true"] {
     background: rgba(94, 140, 244, 0.34);
     border-color: rgba(146, 182, 255, 0.78);
     color: #fff;

@@ -74,10 +74,10 @@ Audio focus requests MUST allow platform ducking, revoking focus only on `AUDIOF
 
 ### AND-APP-14 Shared mobile gestures
 
-**Rule**: A one-finger tap MUST click left and one-finger vertical movement MUST turn the wheel. A finger held still for 650 ms MUST press the left button and drag until it lifts. A two-finger tap MUST click right and a three-finger tap MUST ask the overlay for the keyboard.
+**Rule**: A one-finger tap MUST click left and one-finger vertical movement MUST turn the wheel. A finger held still for 350 ms MUST press the left button and drag until it lifts. A two-finger tap MUST click right and a three-finger tap MUST ask the overlay for the keyboard.
 **Verification**: Test
 
-Direct mode acts where the finger lands. Trackpad mode moves a cursor drawn over the game with one finger, and taps and drags act at that cursor; two moving fingers turn the wheel there. The timing follows Moonlight's touch handlers. Distances are in points (dp on Android), not pixels. A touch stays a tap or a long press within 10 points. The long press fires from a timer, so the finger need not move to start a drag. One wheel notch takes 16 points and is sent only whole, because games count WHEEL_DELTA units; fingers moving down scroll toward earlier content, as on a touch screen. A click moves the mouse to its point, then holds its button for 100 ms so games that poll the button state see it. A tap within 250 ms and 20 points of the previous one clicks the same point, which steadies double clicks. Extra fingers leave a drag or scroll alone, and cancellation releases a held button. Changing the mode or pausing ends any gesture and releases the overlay's mouse buttons.
+Direct mode acts where the finger lands. Predominantly horizontal single-finger movement without a hold is ignored, so it neither scrolls nor clicks. Trackpad mode moves a cursor drawn over the game with one finger, and taps and drags act at that cursor; two moving fingers turn the wheel there. In trackpad mode, tapping and touching down again within 250 ms and 20 points then sliding MUST drag with the left button held. Lifting that second touch without sliding still double-clicks. A 3-point deadzone keeps the trackpad cursor steady during taps and holds before smooth movement begins. Distances are in points (dp on Android), not pixels. A touch stays a tap or a long press within 10 points. The long press fires from a timer with a light haptic tick, so the finger need not move to start a drag. Arming a new gesture deadline wakes the session loop even when no input event is emitted. One wheel notch takes 16 points and is sent only whole, because games count WHEEL_DELTA units; fingers moving down scroll toward earlier content, as on a touch screen. A click moves the mouse to its point, then holds its button for 100 ms so games that poll the button state see it. A tap within 250 ms and 20 points of the previous one clicks the same point, which steadies double clicks. Extra fingers leave a drag or scroll alone, and cancellation releases a held button. Overlay mouse buttons and touch gestures track held masks separately. A touch tap or release never drops an overlay button that is still held. Changing the mode or pausing ends any gesture and releases the overlay's mouse buttons.
 
 ### AND-APP-16 Game screen layout
 
@@ -106,11 +106,11 @@ The provider MUST return the document path from the appropriate root so Files ca
 
 ### AND-APP-18 System navigation during play
 
-**Rule**: Android Back MUST dismiss the top launcher layer or open the pause menu during play. Direct touches starting in system gesture or transient bar edges MUST NOT reach the guest. Immersive system bars MUST remain reachable by edge swipe during play.
+**Rule**: Android Back MUST dismiss the top launcher layer or open the pause menu during play. Direct swipes starting in system gesture or transient bar edges MUST NOT reach the guest. Immersive system bars MUST remain reachable by edge swipe during play.
 **Applies to**: Android
 **Verification**: Review — system Back and edge touch dispatch require an Android device.
 
-Overlay controls in system gesture areas activate only on a completed tap.
+Stationary completed taps in system gesture or transient bar edges MUST still click the guest. Overlay controls in system gesture areas ignore swipes. Tap-only controls activate on a completed tap. Holdable keys and mouse buttons activate on a completed tap or promote to a sustained hold after remaining stationary for 120 ms. Holdable overlay controls MUST suppress native WebView long-press recognition so sustained holds do not vibrate or cancel.
 
 In the library, Android Back MUST dismiss only the top launcher layer, including a removal confirmation over the game management sheet.
 On launcher pages, Android Back MUST use the launcher's navigation stack. It MUST defer to the system when that stack has no destination or layer to dismiss.
