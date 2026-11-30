@@ -1260,6 +1260,7 @@ fn rebuilt_drawing_buffer(form: &str) {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn rebuilt_drawing_buffer_child() {
     use adv_runtime::wine::session::Role;
+    use std::cell::RefCell;
 
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
     let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
@@ -1276,6 +1277,8 @@ fn rebuilt_drawing_buffer_child() {
     let cursor = form == "cursor";
     let heap = matches!(form.as_str(), "heap" | "heap-vertices");
     let frames_per_line = if cursor { 3 } else { 2 };
+    let expected = ["あい。", "あう。", "あえ。"];
+    let captures = RefCell::new(Vec::new());
     let batch =
         recorded_during(
             exe,
@@ -1284,13 +1287,36 @@ fn rebuilt_drawing_buffer_child() {
             Some(&prefix),
             false,
             |session| {
+                session.machine.cpu.set_async_compilation(false);
                 let deadline = Instant::now() + Duration::from_secs(60);
                 let first_frame = session.presented_frames();
                 let mut checked = 0;
-                let expected = ["あい。", "あう。", "あえ。"];
+                let mut previous_frame = 0;
+                let mut steady_counts = None;
                 loop {
                     let stop = session.run_ui(deadline);
                     let frames = (session.presented_frames() - first_frame) as usize;
+                    captures.borrow_mut().extend(
+                        session
+                            .take_text_output()
+                            .into_iter()
+                            .map(|entry| (entry, frames as u64)),
+                    );
+                    if enabled && frames > previous_frame {
+                        let executor = session.machine.cpu.executor();
+                        let counts = (
+                            executor.stats.compilations,
+                            executor.stats.invalidations,
+                            executor.memory().learning_writes(),
+                            executor.probe_counts(),
+                        );
+                        if frames == (expected.len() - 1) * frames_per_line + 1 {
+                            steady_counts = Some(counts);
+                        } else if let Some(before) = steady_counts {
+                            assert_eq!(counts, before, "steady redraw at frame {frames}");
+                        }
+                        previous_frame = frames;
+                    }
                     if enabled && checked < expected.len() && frames > checked * frames_per_line {
                         assert_eq!(frames, checked * frames_per_line + 1);
                         let defaults: Vec<_> = session
@@ -1323,7 +1349,7 @@ fn rebuilt_drawing_buffer_child() {
                 }
             },
             |session| {
-                let output = session.take_text_output();
+                let output = captures.borrow();
                 let memory = session.machine.cpu.executor().memory();
                 let writes = memory.learning_writes();
                 if !enabled {
@@ -1336,30 +1362,51 @@ fn rebuilt_drawing_buffer_child() {
                     );
                     return;
                 }
-                let [first, second, third] = output.as_slice() else {
+                let [(first, _), (second, _), (third, _)] = output.as_slice() else {
                     panic!("{output:?}");
                 };
+                let expected = expected
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, text)| Sentence {
+                        stream: first.stream,
+                        text,
+                        frame: (index * frames_per_line + 1) as u64,
+                    })
+                    .collect::<Vec<_>>();
+                let observed = output
+                    .iter()
+                    .map(|(entry, frame)| {
+                        (
+                            Sentence {
+                                stream: entry.stream,
+                                text: &entry.text,
+                                frame: *frame,
+                            },
+                            0,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let defaults = session
+                    .text_streams()
+                    .into_iter()
+                    .filter(|stream| stream.exporting)
+                    .map(|stream| stream.id)
+                    .collect::<Vec<_>>();
                 assert_eq!(
-                    [
-                        first.text.as_str(),
-                        second.text.as_str(),
-                        third.text.as_str()
-                    ],
-                    ["あい。", "あう。", "あえ。"]
+                    text_metrics(&expected, &observed, &[first.stream], &[], &defaults, &[]),
+                    TextMetrics {
+                        first_operations: Some(0),
+                        dialogue_defaults: 1,
+                        name_defaults: 0,
+                        defaults: 1,
+                        missed: 0,
+                        garbage: 0,
+                        lag_frames: 0,
+                        unavailable_at_first_frame: 0
+                    }
                 );
-                assert!(
-                    output
-                        .iter()
-                        .all(|line| line.stream == first.stream && line.role == Role::Dialogue)
-                );
-                assert_eq!(
-                    session
-                        .text_streams()
-                        .iter()
-                        .filter(|stream| stream.exporting)
-                        .count(),
-                    1
-                );
+                assert!(output.iter().all(|(line, _)| line.role == Role::Dialogue));
                 assert_eq!(session.presented_frames(), 3 * frames_per_line as u64);
                 if run == "cold" {
                     if heap {
@@ -1408,10 +1455,8 @@ fn rebuilt_drawing_buffer_child() {
                         ],
                         [1, 2, 3]
                     );
-                    assert!(
-                        output.iter().all(|line| line.debug.learning_stops == 0
-                            && line.debug.learning_faults == 0)
-                    );
+                    assert!(output.iter().all(|(line, _)| line.debug.learning_stops == 0
+                        && line.debug.learning_faults == 0));
                 }
             },
         );
