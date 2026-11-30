@@ -135,6 +135,9 @@
           <button class="si" role="menuitem" onclick={() => go({ name: "game-files", gameId: game.id })}>
             <span class="ic"><Icon name="folder" size={20} /></span><span>{t("游戏文件…")}</span>
           </button>
+          <button class="si" role="menuitem" onclick={() => go({ name: "game-saves", gameId: game.id })}>
+            <span class="ic"><Icon name="disk" size={20} /></span><span>{t("存档…")}</span>
+          </button>
           <button class="si" role="menuitem" onclick={() => metadata = true}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
     <button class="si" role="menuitem" onclick={() => (editing = true)}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>

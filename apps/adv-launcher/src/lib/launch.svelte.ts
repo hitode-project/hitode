@@ -38,6 +38,11 @@ import {
   missingRuntimeComponent,
   type RuntimeComponent,
 } from "./redist";
+import {
+  checkLaunchSaves,
+  recoverPendingTransaction,
+  type RecoveryAction,
+} from "./saves.svelte";
 
 /**
  * The states of the launch screen; a game that fails to run comes back here as
@@ -313,7 +318,7 @@ export class LaunchFlow {
   view = $state<LaunchState>("prepare");
   /** Why the game stopped or cannot start. */
   reason = $state("");
-  recovery = $state<"missing" | "access" | "permission" | "component" | "registry" | null>(null);
+  recovery = $state<"missing" | "access" | "permission" | "component" | "registry" | "save-tx" | null>(null);
   missingComponent = $state<RuntimeComponent | null>(null);
   registryFiles = $state<string[]>([]);
   installError = $state("");
@@ -390,6 +395,17 @@ export class LaunchFlow {
       this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
       return;
     }
+    try {
+      const check = await checkLaunchSaves(id);
+      if (!this.#alive || this.view !== "prepare") return;
+      if (check.kind === "pendingTxBlocked") {
+        this.recovery = "save-tx";
+        this.#fail("failed", t("上次存档切换未完成"));
+        return;
+      }
+    } catch {
+      // Fall through to host start_game which enforces its own pre-launch checks.
+    }
     runs.start(id).then(
       () => {
         // The game may already have ended or been cancelled, which leaves
@@ -401,7 +417,10 @@ export class LaunchFlow {
         const message = String(error);
         // Builds without the command answer "Command start_game not found".
         if (/start_game.*not found/i.test(message)) this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
-        else if (message === "launch_missing_file" || message === "launch_folder_access") {
+        else if (message === "save_tx_pending") {
+          this.recovery = "save-tx";
+          this.#fail("failed", t("上次存档切换未完成"));
+        } else if (message === "launch_missing_file" || message === "launch_folder_access") {
           if (device.platform === "android" && androidStorage.supported && !androidStorage.granted) {
             this.recovery = "permission";
             this.#fail("failed", t("需要文件访问权限"));
@@ -515,6 +534,26 @@ export class LaunchFlow {
   /** Opens the game's scripts and registry page in place of the launch screen. */
   openRunPage(): void {
     nav.replace({ name: "game-run", gameId: this.#gameId() });
+  }
+
+  /** Opens the game's saves page in place of the launch screen. */
+  openSavesPage(): void {
+    nav.replace({ name: "game-saves", gameId: this.#gameId() });
+  }
+
+  /** Recovers an interrupted save transaction for this game, then launches. */
+  async recoverSaveTx(action: RecoveryAction): Promise<void> {
+    if (this.recovering) return;
+    this.recovering = true;
+    this.installError = "";
+    try {
+      await recoverPendingTransaction(this.#gameId(), action);
+      if (this.#alive) this.retry();
+    } catch (error) {
+      if (this.#alive) this.installError = String(error);
+    } finally {
+      this.recovering = false;
+    }
   }
 
   /** Enables JIT from the recommendation, then starts the game once it is ready. */

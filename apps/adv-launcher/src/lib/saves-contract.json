@@ -1,0 +1,284 @@
+{
+  "enums": {
+    "AlignmentConfidence": [
+      "high",
+      "low",
+      "medium",
+      "needsTarget"
+    ],
+    "Anchor": [
+      "driveCRoot",
+      "gameDir",
+      "programData",
+      "programFiles",
+      "userProfile"
+    ],
+    "CandidateReason": [
+      "auxProgram",
+      "largeDirectory",
+      "largeFile",
+      "nonSaveDirectory",
+      "overflowedDirectory",
+      "staticProbe"
+    ],
+    "ImportMode": [
+      "merge",
+      "replace"
+    ],
+    "ImportSourceKind": [
+      "externalArchive",
+      "externalDirectory",
+      "externalFiles",
+      "hitodePackage"
+    ],
+    "LaunchSaveCheckKind": [
+      "newLaunchVariant",
+      "pendingTxBlocked",
+      "ready"
+    ],
+    "LocationKind": [
+      "directory",
+      "file"
+    ],
+    "RecoveryAction": [
+      "retry",
+      "rollback"
+    ],
+    "RemoveScope": [
+      "all",
+      "keep",
+      "overlapping"
+    ],
+    "RevisionKind": [
+      "activeHead",
+      "manual",
+      "preImport",
+      "preRestore",
+      "preSwitch"
+    ],
+    "TrackSource": [
+      "auto",
+      "manual"
+    ]
+  },
+  "types": {
+    "BatchExportOutcome": [
+      "bytes",
+      "count",
+      "failed",
+      "label",
+      "path"
+    ],
+    "ExecuteImportRequest": [
+      "allowEmptyOverwrite",
+      "createNewSetName",
+      "mode",
+      "overrideAnchor",
+      "overrideKind",
+      "overridePath",
+      "overrideStripPrefix",
+      "paths",
+      "revertAfterRun",
+      "selectedFiles",
+      "selectedRegFiles",
+      "switchToNewSet",
+      "targetSetId"
+    ],
+    "ExportOutcome": [
+      "bytes",
+      "label",
+      "path"
+    ],
+    "GameSaveOverview": [
+      "activeSetId",
+      "activeSetName",
+      "backupCount",
+      "bytes",
+      "gameId",
+      "hasPendingTx",
+      "setCount",
+      "temporaryRevertTo"
+    ],
+    "GameSaveSetsBrief": [
+      "activeSetId",
+      "hasPendingTx",
+      "sets",
+      "temporaryRevertTo"
+    ],
+    "GameSaveSetsView": [
+      "activeSetId",
+      "backupBytes",
+      "gameId",
+      "pendingTx",
+      "sets",
+      "temporaryRevertTo"
+    ],
+    "IgnoredRule": [
+      "anchor",
+      "path"
+    ],
+    "ImportPlan": [
+      "confidence",
+      "entries",
+      "packageGameTitle",
+      "packageRegistryKeys",
+      "packageWorkKey",
+      "regFiles",
+      "sourceKind",
+      "stripPrefix",
+      "suggestedMode",
+      "suggestedSetName",
+      "targetAnchor",
+      "targetKind",
+      "targetPath",
+      "totalSelectedBytes",
+      "warnings"
+    ],
+    "ImportResult": [
+      "backupRevId",
+      "filesWritten",
+      "registryEntries",
+      "revId",
+      "setId",
+      "switched"
+    ],
+    "LaunchFingerprint": [
+      "codepage",
+      "exeName",
+      "exeSha256"
+    ],
+    "LaunchSaveCheckNewLaunchVariant": [
+      "currentSetId",
+      "currentSetName",
+      "fingerprint",
+      "kind",
+      "suggestedName"
+    ],
+    "LaunchSaveCheckPendingTxBlocked": [
+      "kind",
+      "tx"
+    ],
+    "LaunchSaveCheckReady": [
+      "kind",
+      "setId",
+      "setName",
+      "willSwap"
+    ],
+    "OrphanSaveOverview": [
+      "backupCount",
+      "bytes",
+      "gameId",
+      "setCount"
+    ],
+    "PendingTransaction": [
+      "createdAt",
+      "extraRegRoots",
+      "gameId",
+      "managedRegRoots",
+      "op",
+      "removeScope",
+      "rollbackRevId",
+      "rollbackSetId",
+      "stagingDir",
+      "targetRevId",
+      "targetSetId",
+      "txId"
+    ],
+    "PlannedImportEntry": [
+      "destAnchor",
+      "destPath",
+      "existingSize",
+      "selected",
+      "size",
+      "skipReason",
+      "sourceRel",
+      "willOverwrite"
+    ],
+    "PlannedRegFile": [
+      "keys",
+      "rejectedKeys",
+      "selected",
+      "sourceRel"
+    ],
+    "PruneReport": [
+      "freedBytes",
+      "removedBlobs",
+      "removedRevisions"
+    ],
+    "ResolvedLocationView": [
+      "anchor",
+      "bytes",
+      "enabled",
+      "exists",
+      "fileCount",
+      "hostPath",
+      "kind",
+      "lastSeenAt",
+      "observedFiles",
+      "path",
+      "sharedSplit",
+      "source",
+      "writeCount"
+    ],
+    "ResolvedPickedLocation": [
+      "anchor",
+      "kind",
+      "path"
+    ],
+    "SaveProfileView": [
+      "candidates",
+      "gameId",
+      "ignored",
+      "locations",
+      "registryKeys",
+      "updatedAt"
+    ],
+    "SaveRevisionSummary": [
+      "createdAt",
+      "fileCount",
+      "kind",
+      "label",
+      "pinned",
+      "registryCount",
+      "revId",
+      "setId",
+      "totalBytes"
+    ],
+    "SaveSetName": [
+      "name",
+      "setId"
+    ],
+    "SaveSetSummary": [
+      "active",
+      "backupCount",
+      "compat",
+      "createdAt",
+      "headRev",
+      "locationCount",
+      "name",
+      "registryCount",
+      "setId",
+      "updatedAt"
+    ],
+    "SaveSetsOverview": [
+      "games",
+      "orphans",
+      "pendingTxCount",
+      "totalBytes"
+    ],
+    "TrackedCandidate": [
+      "anchor",
+      "kind",
+      "lastSeenAt",
+      "path",
+      "reason"
+    ],
+    "TrackedRegistryKey": [
+      "enabled",
+      "lastSeenAt",
+      "path",
+      "sharedConflict",
+      "source"
+    ]
+  }
+}

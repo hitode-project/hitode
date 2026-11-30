@@ -452,7 +452,7 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 
 ### HOST-SAVE-7 Save sets, backups and archives
 
-**Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Destructive switches, imports and restores MUST capture a verified pre-operation backup and persist a recovery transaction before mutating files or registry keys. Launches MUST block while that game has an interrupted transaction and MUST isolate overlapping physical slots using canonical host paths.
+**Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Switches, imports and restores MUST back up overwritten data and persist a recovery transaction first, and MUST NOT write executables, game assets or system folders. Launches MUST block only on that game's interrupted transaction, and swaps MUST touch only same-game slots keyed by canonical host path.
 **Verification**: Test
 
 ## macOS packaging

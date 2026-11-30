@@ -1,0 +1,182 @@
+<script lang="ts">
+  import Icon from "./Icon.svelte";
+  import { t } from "../lib/i18n.svelte";
+  import { nav } from "../lib/nav.svelte";
+  import {
+    formatSetName,
+    listSaveSetNames,
+    switchSaveSet,
+    type GameSaveSetsBrief,
+  } from "../lib/saves.svelte";
+
+  let { gameId }: { gameId: string } = $props();
+
+  let view = $state<GameSaveSetsBrief | null>(null);
+  let switching = $state(false);
+  let error = $state("");
+
+  async function load(id: string) {
+    try {
+      const next = await listSaveSetNames(id);
+      if (id === gameId) view = next;
+    } catch {
+      if (id === gameId) view = null;
+    }
+  }
+
+  $effect(() => {
+    const id = gameId;
+    view = null;
+    error = "";
+    void load(id);
+  });
+
+  const activeSet = $derived(
+    view?.sets.find((s) => s.setId === view?.activeSetId) ?? view?.sets[0] ?? null,
+  );
+  const showRow = $derived(
+    !!view && (view.sets.length > 1 || view.hasPendingTx || !!view.temporaryRevertTo),
+  );
+
+  async function onPick(nextSetId: string) {
+    if (!view || nextSetId === view.activeSetId || switching) return;
+    switching = true;
+    error = "";
+    try {
+      // Never clears live saves from here: switching to an empty set needs
+      // the confirmation on the saves page.
+      await switchSaveSet(gameId, nextSetId, false, false);
+    } catch (e) {
+      error = String(e);
+    } finally {
+      await load(gameId);
+      switching = false;
+    }
+  }
+</script>
+
+{#if showRow && view && activeSet}
+  <dt class="save-dt">{t("存档")}</dt>
+  <dd class="save-dd">
+    {#if view.hasPendingTx}
+      <button class="save-link warn" onclick={() => nav.go({ name: "game-saves", gameId })}>
+        {t("需要恢复存档")} ›
+      </button>
+    {:else if view.sets.length > 1}
+      <span class="save-ctrl">
+        <label class="save-pick" class:disabled={switching}>
+          <span class="save-val ellipsis">
+            {formatSetName(activeSet.name)}{view.temporaryRevertTo ? ` (${t("仅本次游玩")})` : ""}
+          </span>
+          <Icon name="chevron-down" size={12} stroke={1.6} />
+          <select
+            aria-label={t("存档集")}
+            disabled={switching}
+            value={view.activeSetId}
+            onchange={(e) => void onPick(e.currentTarget.value)}
+          >
+            {#each view.sets as set (set.setId)}
+              <option value={set.setId}>
+                {formatSetName(set.name)}{view.temporaryRevertTo && set.setId === view.activeSetId ? ` (${t("仅本次游玩")})` : ""}
+              </option>
+            {/each}
+          </select>
+        </label>
+        <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
+          {t("管理")} ›
+        </button>
+      </span>
+      {#if error}
+        <button class="save-link warn" title={error} onclick={() => nav.go({ name: "game-saves", gameId })}>
+          {t("切换失败，请在存档页处理")} ›
+        </button>
+      {/if}
+    {:else}
+      <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
+        {formatSetName(activeSet.name)} ›
+      </button>
+    {/if}
+  </dd>
+{/if}
+
+<style>
+  .save-dt {
+    color: var(--fg3);
+  }
+  .save-dd {
+    margin: 0;
+    color: var(--fg);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
+  .save-ctrl {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .save-pick {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: -3px 0 -3px -6px;
+    padding: 3px 6px 3px 8px;
+    border-radius: 6px;
+    color: var(--fg);
+    cursor: pointer;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .save-pick.disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .save-pick :global(svg) {
+    flex: 0 0 auto;
+    color: var(--fg3);
+  }
+  .save-pick:hover:not(.disabled) {
+    background: var(--hover);
+  }
+  .save-pick:has(select:focus-visible) {
+    outline: 2px solid var(--accent);
+  }
+  .save-pick select {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .save-val {
+    min-width: 0;
+  }
+  .ellipsis {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .save-link {
+    all: unset;
+    display: inline-flex;
+    align-items: center;
+    font-size: inherit;
+    color: var(--fg2);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .save-link:hover {
+    color: var(--fg);
+  }
+  .save-link.warn {
+    color: var(--danger);
+    font-weight: 500;
+  }
+</style>

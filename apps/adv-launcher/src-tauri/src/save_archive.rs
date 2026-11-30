@@ -707,10 +707,37 @@ pub fn is_blocked_executable_path(path: &str) -> bool {
     )
 }
 
+/// Returns true if `path` names a game asset archive or font, which save
+/// operations MUST NEVER overwrite or delete.
+pub fn is_protected_asset_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext,
+            "ttf"
+                | "otf"
+                | "ttc"
+                | "fon"
+                | "woff"
+                | "woff2"
+                | "xp3"
+                | "arc"
+                | "ypf"
+                | "cpk"
+                | "rpa"
+                | "pck"
+                | "pak"
+        )
+    })
+}
+
 /// Returns true if writing a save file to `(anchor, rel_path)` would touch an
-/// executable or a system/temporary prefix location.
+/// executable, a game asset, or a system/temporary prefix location.
 pub fn is_unsafe_import_target(anchor: Anchor, rel_path: &str) -> bool {
-    if rel_path.is_empty() || is_blocked_executable_path(rel_path) {
+    if rel_path.is_empty()
+        || is_blocked_executable_path(rel_path)
+        || is_protected_asset_path(rel_path)
+    {
         return true;
     }
     let lower = rel_path.to_ascii_lowercase();

@@ -42,6 +42,18 @@
             <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
           </div>
         </div>
+      {:else if flow.recovery === "save-tx"}
+        <div class="state fade">
+          <div class="msg">{flow.reason}</div>
+          <div class="hint">{t("原存档已安全备份，恢复后即可继续。")}</div>
+          {#if flow.installError}<div class="mono why">{flow.installError}</div>{/if}
+          <div class="acts">
+            <button class="btn primary" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("rollback")}>{t("回滚原存档")}</button>
+            <button class="btn quiet" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("retry")}>{t("继续完成")}</button>
+            <button class="btn quiet" onclick={() => flow.openSavesPage()}>{t("存档…")}</button>
+            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
+          </div>
+        </div>
       {:else if flow.recovery === "registry" && flow.registryFile}
         <div class="state fade">
           <div class="msg">{flow.reason}</div>

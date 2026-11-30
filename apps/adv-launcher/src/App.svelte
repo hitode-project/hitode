@@ -17,6 +17,7 @@
   import { updates } from "./lib/updates.svelte";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
+  import GameSaves from "./pages/GameSaves.svelte";
   import GameStorage from "./pages/GameStorage.svelte";
   import GameRun from "./pages/GameRun.svelte";
   import GameSettings from "./pages/GameSettings.svelte";
@@ -25,6 +26,7 @@
   import Launch from "./pages/Launch.svelte";
   import Library from "./pages/Library.svelte";
   import Report from "./pages/Report.svelte";
+  import SaveStorage from "./pages/SaveStorage.svelte";
   import Scan from "./pages/Scan.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
@@ -150,6 +152,10 @@
         <Gamepad />
       {:else if route.name === "game-storage" || route.name === "game-files"}
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
+      {:else if route.name === "save-storage"}
+        <SaveStorage />
+      {:else if route.name === "game-saves"}
+        <GameSaves gameId={route.gameId} />
       {:else if route.name === "wine-env"}
         <WineEnvironment />
       {:else if route.name === "game-run"}

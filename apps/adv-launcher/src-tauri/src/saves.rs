@@ -1516,13 +1516,15 @@ async fn add_manual_location_impl(
         let _guard = lock_profiles();
         let roots = game
             .as_ref()
-            .map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g));
+            .map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g))
+            .ok_or_else(|| format!("game not found: {game_id}"))?;
+        crate::save_sets::validate_save_location(anchor, &clean, kind, &roots)?;
         crate::save_sets::update_set_profile(
             &data_dir,
             &game_id,
             None,
             None,
-            roots.as_ref(),
+            Some(&roots),
             |profile| {
                 let now = library::now();
                 profile

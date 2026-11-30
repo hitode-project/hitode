@@ -90,6 +90,12 @@
             ]}
           />
         </div>
+        <div class="row">
+          <span class="t">{t("存档")}</span>
+          <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
+            {t("管理存档")}
+          </button>
+        </div>
         {#if device.gameView || device.simulated}
           <div class="row">
             <span class="t">{t("光盘")}</span>

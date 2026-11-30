@@ -312,9 +312,7 @@ pub async fn start_game(
         )
         .await?;
     let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
-        let (sid, revert) =
-            crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?;
-        (Some(sid), revert)
+        crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?
     } else {
         (None, None)
     };

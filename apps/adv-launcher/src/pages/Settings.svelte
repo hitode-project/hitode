@@ -4,6 +4,7 @@
   import AndroidStorageSetting from "../components/AndroidStorageSetting.svelte";
   import GamepadSettingRow from "../components/GamepadSettingRow.svelte";
   import GameStorageSetting from "../components/GameStorageSetting.svelte";
+  import SaveStorageSetting from "../components/SaveStorageSetting.svelte";
   import WineEnvironmentSetting from "../components/WineEnvironmentSetting.svelte";
   import ClearCacheSetting from "../components/ClearCacheSetting.svelte";
   import StorageUsage from "../components/StorageUsage.svelte";
@@ -170,6 +171,7 @@
       <StorageUsage />
       <AndroidStorageSetting />
       <GameStorageSetting />
+      <SaveStorageSetting />
       <WineEnvironmentSetting />
       <ClearCacheSetting />
     </section>

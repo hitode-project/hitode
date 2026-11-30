@@ -1,0 +1,1161 @@
+<script lang="ts">
+  import { t } from "../lib/i18n.svelte";
+  import Cover from "../components/Cover.svelte";
+  import Icon from "../components/Icon.svelte";
+  import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
+  import SaveImportSheet from "../components/SaveImportSheet.svelte";
+  import { device } from "../lib/device.svelte";
+  import { library } from "../lib/library.svelte";
+  import { nav } from "../lib/nav.svelte";
+  import { canReveal, reveal } from "../lib/reveal";
+  import { storageSize } from "../lib/storage";
+  import {
+    addManualSaveLocation,
+    adoptSaveCandidate,
+    bindSaveSetLaunchKey,
+    createBackup,
+    createSaveSet,
+    deleteBackup,
+    deleteSaveSet,
+    exportSaveInteractive,
+    formatAnchor,
+    formatBackupTitle,
+    formatCandidateReason,
+    formatSaveTime,
+    formatSetName,
+    getSaveProfile,
+    ignoreSaveLocation,
+    listBackups,
+    listSaveSets,
+    pickSaveLocation,
+    pinBackup,
+    pruneBackups,
+    recoverPendingTransaction,
+    removeSaveLocation,
+    renameSaveSet,
+    restoreBackup,
+    switchSaveSet,
+    toggleSaveRegistryKey,
+    unignoreSaveLocation,
+    type Anchor,
+    type GameSaveSetsView,
+    type LocationKind,
+    type RecoveryAction,
+    type SaveProfileView,
+    type SaveRevisionSummary,
+  } from "../lib/saves.svelte";
+
+  let { gameId }: { gameId: string } = $props();
+
+  const game = $derived(library.get(gameId));
+
+  let setsView = $state<GameSaveSetsView | null>(null);
+  let backups = $state<SaveRevisionSummary[]>([]);
+  let profile = $state<SaveProfileView | null>(null);
+  let loading = $state(true);
+  let busy = $state(false);
+  let error = $state("");
+  let status = $state("");
+
+  let importing = $state(false);
+  let openSetMenu = $state<string | null>(null);
+  let openBackupMenu = $state<string | null>(null);
+  let renamingSetId = $state<string | null>(null);
+  let renameValue = $state("");
+
+  /// A destructive action waiting for the player's explicit confirmation.
+  let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
+
+  let creatingSet = $state(false);
+  let newSetName = $state("");
+  let cloneLocations = $state(true);
+
+  let creatingBackup = $state(false);
+  let backupNote = $state("");
+  let showAllBackups = $state(false);
+
+  let locationsOpen = $state(false);
+  let addingManualLoc = $state(false);
+  let manualAnchor = $state<Anchor>("gameDir");
+  let manualPath = $state("");
+  let manualKind = $state<LocationKind>("directory");
+
+  const ANCHORS: Anchor[] = ["gameDir", "userProfile", "programData", "programFiles", "driveCRoot"];
+
+  const activeSet = $derived(
+    setsView?.sets.find((s) => s.setId === setsView?.activeSetId) ?? setsView?.sets[0] ?? null,
+  );
+  const revertSet = $derived(
+    setsView?.temporaryRevertTo
+      ? (setsView.sets.find((s) => s.setId === setsView?.temporaryRevertTo) ?? null)
+      : null,
+  );
+  const visibleBackups = $derived(
+    backups.filter((b) => showAllBackups || !setsView || b.setId === setsView.activeSetId),
+  );
+  const primaryRevealPath = $derived.by(() => {
+    const first = profile?.locations.find((l) => l.enabled && l.hostPath && canReveal(l.hostPath));
+    return first?.hostPath ?? null;
+  });
+
+  async function refresh() {
+    const id = gameId;
+    error = "";
+    try {
+      const [sets, revs, prof] = await Promise.all([
+        listSaveSets(id),
+        listBackups(id, null),
+        getSaveProfile(id),
+      ]);
+      if (id !== gameId) return;
+      setsView = sets;
+      backups = revs;
+      profile = prof;
+    } catch (e) {
+      error = String(e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  $effect(() => {
+    void gameId;
+    loading = true;
+    importing = false;
+    openSetMenu = null;
+    openBackupMenu = null;
+    pendingConfirm = null;
+    void refresh();
+  });
+
+  async function run(work: () => Promise<void>, okMessage?: string) {
+    if (busy) return;
+    busy = true;
+    error = "";
+    status = "";
+    try {
+      await work();
+      await refresh();
+      if (okMessage) status = okMessage;
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function setNameById(setId: string): string {
+    const found = setsView?.sets.find((s) => s.setId === setId);
+    return found ? formatSetName(found.name) : setId;
+  }
+
+  async function doSwitch(setId: string, temp: boolean) {
+    const targetName = setNameById(setId);
+    openSetMenu = null;
+    const empty = setsView?.sets.find((s) => s.setId === setId)?.headRev == null;
+    const act = async () => {
+      await run(async () => {
+        await switchSaveSet(gameId, setId, temp, empty);
+      }, t("已切换至「{0}」", targetName));
+    };
+    if (empty) {
+      pendingConfirm = {
+        text: t("「{0}」还没有存档，切换后游戏将从头开始。当前存档会先备份。", targetName),
+        label: t("切换"),
+        act,
+      };
+      return;
+    }
+    await act();
+  }
+
+  async function confirmPending() {
+    const ask = pendingConfirm;
+    pendingConfirm = null;
+    if (ask) await ask.act();
+  }
+
+  async function doCreateSet() {
+    const trimmed = newSetName.trim();
+    if (!trimmed) return;
+    await run(async () => {
+      await createSaveSet(gameId, trimmed, cloneLocations ? (setsView?.activeSetId ?? null) : null);
+      creatingSet = false;
+      newSetName = "";
+    });
+  }
+
+  async function doRename(setId: string) {
+    const trimmed = renameValue.trim();
+    if (!trimmed) return;
+    await run(async () => {
+      await renameSaveSet(gameId, setId, trimmed);
+      renamingSetId = null;
+      openSetMenu = null;
+    });
+  }
+
+  function doDeleteSet(setId: string) {
+    openSetMenu = null;
+    pendingConfirm = {
+      text: t("删除存档集「{0}」及其全部备份？此操作无法撤销。", setNameById(setId)),
+      label: t("删除"),
+      act: () =>
+        run(async () => {
+          await deleteSaveSet(gameId, setId);
+        }, t("已删除")),
+    };
+  }
+
+  async function doBindLaunch(setId: string) {
+    openSetMenu = null;
+    await run(async () => {
+      await bindSaveSetLaunchKey(gameId, setId);
+    }, t("已绑定当前启动项"));
+  }
+
+  async function doExport(setId: string, rawZip: boolean) {
+    openSetMenu = null;
+    await run(async () => {
+      const exported = await exportSaveInteractive(gameId, setId, rawZip);
+      if (exported) status = t("已导出 {0}", exported.label);
+    });
+  }
+
+  async function doCreateBackup() {
+    const note = backupNote.trim() || null;
+    await run(async () => {
+      await createBackup(gameId, note, true);
+      creatingBackup = false;
+      backupNote = "";
+    }, t("已备份"));
+  }
+
+  function doPrune() {
+    pendingConfirm = {
+      text: t("清理多余的自动备份？手动备份和已锁定的备份会保留。"),
+      label: t("清理"),
+      act: () =>
+        run(async () => {
+          const report = await pruneBackups(gameId);
+          status = report.removedRevisions > 0
+            ? t("已清理 {0} 条旧备份", report.removedRevisions)
+            : t("没有可清理的旧备份");
+        }),
+    };
+  }
+
+  async function doRestore(rev: SaveRevisionSummary) {
+    openBackupMenu = null;
+    await run(async () => {
+      await restoreBackup(gameId, rev.setId, rev.revId, false);
+    }, t("已还原"));
+  }
+
+  async function doPin(rev: SaveRevisionSummary) {
+    await run(async () => {
+      await pinBackup(gameId, rev.setId, rev.revId, !rev.pinned);
+    });
+  }
+
+  async function doDeleteBackup(rev: SaveRevisionSummary) {
+    if (rev.pinned) return;
+    openBackupMenu = null;
+    await run(async () => {
+      await deleteBackup(gameId, rev.setId, rev.revId);
+    }, t("已删除"));
+  }
+
+  async function doRecover(action: RecoveryAction) {
+    await run(async () => {
+      await recoverPendingTransaction(gameId, action);
+    }, t("已恢复"));
+  }
+
+  async function doPickLocation() {
+    await run(async () => {
+      const picked = await pickSaveLocation(gameId);
+      if (!picked) return;
+      await addManualSaveLocation(gameId, picked.anchor, picked.path, picked.kind);
+    });
+  }
+
+  async function doAddManualLocation() {
+    const clean = manualPath.trim();
+    if (!clean) return;
+    await run(async () => {
+      await addManualSaveLocation(gameId, manualAnchor, clean, manualKind);
+      manualPath = "";
+      addingManualLoc = false;
+    });
+  }
+</script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape" && !e.defaultPrevented) {
+      e.preventDefault();
+      if (importing) importing = false;
+      else nav.back();
+    }
+  }}
+/>
+
+{#if device.phone}<PhoneSettingsHeader />{/if}
+<main class="scroll wrap">
+  {#if !game}
+    <div class="missing">
+      <h1>{t("找不到这个游戏")}</h1>
+      <button class="secondary" onclick={() => nav.home()}>{t("返回游戏库")}</button>
+    </div>
+  {:else if importing && setsView}
+    <div class="sheet">
+      <SaveImportSheet
+        {gameId}
+        activeSetId={setsView.activeSetId}
+        onclose={() => (importing = false)}
+        onimported={async () => {
+          status = t("已导入");
+          await refresh();
+        }}
+      />
+    </div>
+  {:else}
+    <div class="sheet">
+      {#if !device.phone}
+        <div class="top">
+          <Cover {game} style="width: 34px; flex: 0 0 auto; border-radius: 5px" />
+          <div class="top-title">
+            <h1>{t("存档")}</h1>
+            <div lang="ja" class="sub ellipsis">{game.title}</div>
+          </div>
+          <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}>
+            <Icon name="close" stroke={1.5} />
+          </button>
+        </div>
+      {/if}
+
+      <div class="body">
+        {#if device.phone}
+          <div class="phone-title">
+            <h1>{t("存档")}</h1>
+            <div lang="ja" class="sub ellipsis">{game.title}</div>
+          </div>
+        {/if}
+
+        {#if error}<p class="alert" role="alert">{error}</p>{/if}
+        {#if status}<p class="status" role="status">{status}</p>{/if}
+        {#if pendingConfirm}
+          <div class="notice tx-notice" role="alertdialog">
+            <div class="tx-text"><strong>{pendingConfirm.text}</strong></div>
+            <div class="tx-actions">
+              <button class="primary sm destructive-button" disabled={busy} onclick={() => void confirmPending()}>
+                {pendingConfirm.label}
+              </button>
+              <button class="quiet" onclick={() => (pendingConfirm = null)}>{t("取消")}</button>
+            </div>
+          </div>
+        {/if}
+
+        {#if loading && !setsView}
+          <p class="sub">{t("正在处理…")}</p>
+        {:else if setsView}
+          {#if setsView.pendingTx}
+            <div class="notice tx-notice" role="alert">
+              <div class="tx-text">
+                <strong>{t("上次存档切换未完成")}</strong>
+                <span>{t("原存档已安全备份，恢复后即可继续。")}</span>
+              </div>
+              <div class="tx-actions">
+                <button class="primary sm" disabled={busy} onclick={() => void doRecover("rollback")}>
+                  {t("回滚原存档")}
+                </button>
+                <button class="quiet" disabled={busy} onclick={() => void doRecover("retry")}>
+                  {t("继续完成")}
+                </button>
+              </div>
+            </div>
+          {/if}
+
+          {#if revertSet}
+            <div class="notice rev-notice">
+              <span>{t("临时使用中，退出后还原「{0}」", formatSetName(revertSet.name))}</span>
+              <button class="quiet accent-text" disabled={busy} onclick={() => void doSwitch(revertSet.setId, false)}>
+                {t("立即还原")}
+              </button>
+            </div>
+          {/if}
+
+          <!-- Section 1: Save Sets -->
+          <section class="sec">
+            <div class="sec-head">
+              <h2>{t("存档集")}</h2>
+              <div class="head-acts">
+                <button class="quiet sm" disabled={busy} onclick={() => (creatingSet = !creatingSet)}>
+                  {t("新建")}
+                </button>
+                <button class="quiet sm accent-text" disabled={busy} onclick={() => (importing = true)}>
+                  {t("导入…")}
+                </button>
+              </div>
+            </div>
+
+            {#if creatingSet}
+              <div class="inline-form">
+                <div class="inline-row">
+                  <div class="field inline-field">
+                    <input
+                      type="text"
+                      bind:value={newSetName}
+                      placeholder={t("名称，如二周目 / 汉化版")}
+                      onkeydown={(e) => e.key === "Enter" && void doCreateSet()}
+                    />
+                  </div>
+                  <button class="primary sm" disabled={busy || !newSetName.trim()} onclick={() => void doCreateSet()}>
+                    {t("添加")}
+                  </button>
+                  <button class="quiet sm" onclick={() => (creatingSet = false)}>{t("取消")}</button>
+                </div>
+                <label class="inline-check">
+                  <input type="checkbox" bind:checked={cloneLocations} />
+                  <span>{t("克隆当前追踪位置")}</span>
+                </label>
+              </div>
+            {/if}
+
+            <div class="rows">
+              {#each setsView.sets as set (set.setId)}
+                <div class="row-block">
+                  <div class="row">
+                    <div class="row-main">
+                      <span class="dot" class:on={set.active} aria-hidden="true"></span>
+                      <div class="row-text">
+                        {#if renamingSetId === set.setId}
+                          <div class="inline-row">
+                            <div class="field inline-field">
+                              <input
+                                type="text"
+                                bind:value={renameValue}
+                                onkeydown={(e) => e.key === "Enter" && void doRename(set.setId)}
+                              />
+                            </div>
+                            <button class="primary sm" disabled={busy || !renameValue.trim()} onclick={() => void doRename(set.setId)}>
+                              {t("确认")}
+                            </button>
+                            <button class="quiet sm" onclick={() => (renamingSetId = null)}>{t("取消")}</button>
+                          </div>
+                        {:else}
+                          <div class="title ellipsis">{formatSetName(set.name)}</div>
+                          <div class="meta ellipsis">
+                            {#if set.compat}{set.compat.exeName} · {/if}{formatSaveTime(set.updatedAt)}
+                          </div>
+                        {/if}
+                      </div>
+                    </div>
+
+                    <div class="row-acts">
+                      {#if set.active}
+                        <span class="tag">{t("使用中")}</span>
+                      {:else}
+                        <button class="secondary sm" disabled={busy} onclick={() => void doSwitch(set.setId, false)}>
+                          {t("切换")}
+                        </button>
+                      {/if}
+                      <button
+                        class="icon-btn sm"
+                        aria-label={t("更多操作")}
+                        onclick={() => (openSetMenu = openSetMenu === set.setId ? null : set.setId)}
+                      >
+                        <Icon name="more" size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {#if openSetMenu === set.setId}
+                    <div class="sub-acts">
+                      {#if !set.active}
+                        <button class="chip" disabled={busy} onclick={() => void doSwitch(set.setId, true)}>
+                          {t("仅本次游玩")}
+                        </button>
+                      {/if}
+                      {#if set.active && primaryRevealPath}
+                        <button class="chip" onclick={() => { openSetMenu = null; if (primaryRevealPath) reveal(primaryRevealPath); }}>
+                          {t("打开文件夹")}
+                        </button>
+                      {/if}
+                      {#if set.active}
+                        <button class="chip" disabled={busy} onclick={() => void doBindLaunch(set.setId)}>
+                          {t("绑定当前启动项")}
+                        </button>
+                      {/if}
+                      <button
+                        class="chip"
+                        onclick={() => {
+                          renamingSetId = set.setId;
+                          renameValue = set.name === "default" ? "" : set.name;
+                          openSetMenu = null;
+                        }}
+                      >
+                        {t("重命名")}
+                      </button>
+                      <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, false)}>
+                        {t("导出 .htsave")}
+                      </button>
+                      <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, true)}>
+                        {t("导出 ZIP")}
+                      </button>
+                      {#if !set.active && setsView.sets.length > 1}
+                        <button class="chip danger" disabled={busy} onclick={() => doDeleteSet(set.setId)}>
+                          {t("删除")}
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </section>
+
+          <!-- Section 2: Backups -->
+          <section class="sec">
+            <div class="sec-head">
+              <div class="head-left">
+                <h2>
+                  {showAllBackups
+                    ? t("全部备份")
+                    : t("{0}的备份", activeSet ? formatSetName(activeSet.name) : t("主存档"))}
+                  {#if setsView.backupBytes > 0} · {storageSize(setsView.backupBytes)}{/if}
+                </h2>
+                {#if setsView.sets.length > 1}
+                  <button class="link-btn" onclick={() => (showAllBackups = !showAllBackups)}>
+                    {showAllBackups ? t("仅看当前") : t("查看全部")}
+                  </button>
+                {/if}
+              </div>
+              <div class="head-acts">
+                {#if backups.length > 1}
+                  <button class="quiet sm" disabled={busy} onclick={() => doPrune()}>{t("清理")}</button>
+                {/if}
+                <button class="quiet sm accent-text" disabled={busy} onclick={() => (creatingBackup = !creatingBackup)}>
+                  {t("立即备份")}
+                </button>
+              </div>
+            </div>
+
+            {#if creatingBackup}
+              <div class="inline-form">
+                <div class="inline-row">
+                  <div class="field inline-field">
+                    <input
+                      type="text"
+                      bind:value={backupNote}
+                      placeholder={t("备份备注（可选）")}
+                      onkeydown={(e) => e.key === "Enter" && void doCreateBackup()}
+                    />
+                  </div>
+                  <button class="primary sm" disabled={busy} onclick={() => void doCreateBackup()}>
+                    {t("确认")}
+                  </button>
+                  <button class="quiet sm" onclick={() => (creatingBackup = false)}>{t("取消")}</button>
+                </div>
+              </div>
+            {/if}
+
+            {#if visibleBackups.length === 0}
+              <p class="empty-row">{t("暂无备份")}</p>
+            {:else}
+              <div class="rows">
+                {#each visibleBackups as rev (rev.revId)}
+                  <div class="row-block">
+                    <div class="row">
+                      <div class="row-text">
+                        <div class="title ellipsis">
+                          {#if showAllBackups}{setNameById(rev.setId)} · {/if}{formatBackupTitle(rev)}{#if rev.pinned} · {t("已锁定")}{/if}
+                        </div>
+                        <div class="meta tabular">
+                          {formatSaveTime(rev.createdAt)} · {t("{0} 个文件", rev.fileCount)} · {storageSize(rev.totalBytes)}
+                        </div>
+                      </div>
+                      <div class="row-acts">
+                        <button class="secondary sm" disabled={busy} onclick={() => void doRestore(rev)}>
+                          {t("还原")}
+                        </button>
+                        <button
+                          class="icon-btn sm"
+                          aria-label={t("更多操作")}
+                          onclick={() => (openBackupMenu = openBackupMenu === rev.revId ? null : rev.revId)}
+                        >
+                          <Icon name="more" size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {#if openBackupMenu === rev.revId}
+                      <div class="sub-acts">
+                        <button class="chip" disabled={busy} onclick={() => void doPin(rev)}>
+                          {rev.pinned ? t("解锁") : t("锁定")}
+                        </button>
+                        <button
+                          class="chip danger"
+                          disabled={busy || rev.pinned}
+                          onclick={() => void doDeleteBackup(rev)}
+                        >
+                          {rev.pinned ? t("解锁后可删除") : t("删除")}
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </section>
+
+          <!-- Section 3: Collapsible Tracked Locations -->
+          {#if profile}
+            {@const totalTracked = profile.locations.length + profile.registryKeys.length}
+            <section class="sec loc-sec">
+              <button class="fold-head" onclick={() => (locationsOpen = !locationsOpen)}>
+                <span>{t("追踪位置")}</span>
+                <span class="meta">
+                  {totalTracked} {locationsOpen ? "▴" : "▾"}
+                </span>
+              </button>
+
+              {#if locationsOpen}
+                <div class="loc-body">
+                  <div class="loc-toolbar">
+                    <button class="chip" disabled={busy} onclick={() => void doPickLocation()}>
+                      {t("选择文件夹…")}
+                    </button>
+                    <button class="chip" disabled={busy} onclick={() => (addingManualLoc = !addingManualLoc)}>
+                      {t("手动输入路径")}
+                    </button>
+                  </div>
+
+                  {#if addingManualLoc}
+                    <div class="inline-form">
+                      <div class="inline-row">
+                        <label class="select-box">
+                          <span>{formatAnchor(manualAnchor)}</span>
+                          <Icon name="chevron-down" size={12} stroke={1.6} />
+                          <select bind:value={manualAnchor} aria-label={t("追踪位置")}>
+                            {#each ANCHORS as a (a)}
+                              <option value={a}>{formatAnchor(a)}</option>
+                            {/each}
+                          </select>
+                        </label>
+                        <div class="field inline-field">
+                          <input
+                            type="text"
+                            bind:value={manualPath}
+                            placeholder={t("相对路径，如 savedata")}
+                            onkeydown={(e) => e.key === "Enter" && void doAddManualLocation()}
+                          />
+                        </div>
+                        <button class="primary sm" disabled={busy || !manualPath.trim()} onclick={() => void doAddManualLocation()}>
+                          {t("添加")}
+                        </button>
+                      </div>
+                    </div>
+                  {/if}
+
+                  {#if profile.locations.length === 0 && profile.registryKeys.length === 0}
+                    <p class="empty-row">{t("暂无已追踪位置")}</p>
+                  {:else}
+                    <div class="rows">
+                      {#each profile.locations as loc (`${loc.anchor}:${loc.path}`)}
+                        <div class="row compact">
+                          <div class="row-text">
+                            <div class="mono ellipsis">{formatAnchor(loc.anchor)} / {loc.path}</div>
+                            <div class="meta tabular">
+                              {t("{0} 个文件", loc.fileCount)} · {storageSize(loc.bytes)}
+                            </div>
+                          </div>
+                          <div class="row-acts">
+                            {#if loc.hostPath && canReveal(loc.hostPath)}
+                              <button class="quiet sm accent-text" onclick={() => { if (loc.hostPath) reveal(loc.hostPath); }}>
+                                {t("打开")}
+                              </button>
+                            {/if}
+                            <button
+                              class="quiet sm danger-text"
+                              disabled={busy}
+                              onclick={() => void run(() => removeSaveLocation(gameId, loc.anchor, loc.path))}
+                            >
+                              {t("移除")}
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+
+                      {#each profile.registryKeys as reg (reg.path)}
+                        <div class="row compact">
+                          <div class="row-text">
+                            <div class="mono ellipsis">{reg.path}</div>
+                            <div class="meta">
+                              {reg.sharedConflict ? t("跨游戏冲突（已隔离）") : t("注册表")}
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={reg.enabled && !reg.sharedConflict}
+                            disabled={busy || reg.sharedConflict}
+                            onchange={(e) =>
+                              void run(() => toggleSaveRegistryKey(gameId, reg.path, e.currentTarget.checked))}
+                          />
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if profile.candidates.length}
+                    <div class="sub-group">
+                      {#each profile.candidates as cand (`${cand.anchor}:${cand.path}`)}
+                        <div class="row compact">
+                          <div class="row-text">
+                            <div class="mono ellipsis muted-path">{formatAnchor(cand.anchor)} / {cand.path}</div>
+                            <div class="meta">{formatCandidateReason(cand.reason)}</div>
+                          </div>
+                          <div class="row-acts">
+                            <button
+                              class="quiet sm accent-text"
+                              disabled={busy}
+                              onclick={() => void run(() => adoptSaveCandidate(gameId, cand.anchor, cand.path, cand.kind))}
+                            >
+                              {t("追踪")}
+                            </button>
+                            <button
+                              class="quiet sm"
+                              disabled={busy}
+                              onclick={() => void run(() => ignoreSaveLocation(gameId, cand.anchor, cand.path))}
+                            >
+                              {t("忽略")}
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if profile.ignored.length}
+                    <div class="sub-group">
+                      {#each profile.ignored as rule (`${rule.anchor}:${rule.path}`)}
+                        <div class="row compact">
+                          <div class="row-text">
+                            <div class="mono ellipsis muted-path">{formatAnchor(rule.anchor)} / {rule.path}</div>
+                            <div class="meta">{t("已忽略")}</div>
+                          </div>
+                          <button
+                            class="quiet sm"
+                            disabled={busy}
+                            onclick={() => void run(() => unignoreSaveLocation(gameId, rule.anchor, rule.path))}
+                          >
+                            {t("取消忽略")}
+                          </button>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </section>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  {/if}
+</main>
+
+<style>
+  .wrap {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: auto;
+    padding: 24px 20px calc(32px + var(--safe-bottom));
+    box-sizing: border-box;
+  }
+  :global(:root[data-device="phone"]) .wrap {
+    padding: 0 0 calc(24px + var(--safe-bottom));
+  }
+  .sheet {
+    max-width: 600px;
+    margin: 0 auto;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    overflow: hidden;
+  }
+  :global(:root[data-device="phone"]) .sheet {
+    max-width: none;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+  }
+  .top {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--line);
+  }
+  .top-title {
+    flex: 1;
+    min-width: 0;
+  }
+  .phone-title {
+    margin-bottom: 4px;
+  }
+  h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+  }
+  .sub {
+    font-size: 12px;
+    color: var(--fg3);
+  }
+  .body {
+    padding: 20px 24px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+  :global(:root[data-device="phone"]) .body {
+    padding: 8px 18px 20px;
+  }
+  .alert,
+  .status {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--field);
+    font-size: 13px;
+  }
+  .alert {
+    color: var(--danger);
+  }
+  .status {
+    color: var(--fg2);
+  }
+  .destructive-button {
+    background: var(--danger);
+  }
+  :global(:root[data-theme="dark"]) .destructive-button {
+    color: var(--bg);
+  }
+  .tx-notice {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .tx-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .tx-text span {
+    color: var(--fg2);
+    font-size: 12px;
+  }
+  .tx-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .rev-notice {
+    align-items: center;
+    justify-content: space-between;
+  }
+  .sec {
+    display: flex;
+    flex-direction: column;
+  }
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+  .head-left,
+  .head-acts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fg3);
+  }
+  .link-btn {
+    all: unset;
+    font-size: 12px;
+    color: var(--fg3);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .link-btn:hover {
+    color: var(--fg);
+  }
+  .inline-form {
+    padding: 10px 0 12px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .inline-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .inline-field {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--pop);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .inline-field:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  .inline-field input {
+    line-height: 1.4;
+    color: var(--fg);
+  }
+  .select-box {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+    height: 32px;
+    padding: 0 8px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--pop);
+    color: var(--fg);
+    font-size: 13px;
+    white-space: nowrap;
+    cursor: pointer;
+    box-sizing: border-box;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .select-box :global(svg) {
+    color: var(--fg3);
+    flex: 0 0 auto;
+  }
+  .select-box:hover {
+    background: var(--hover);
+  }
+  .select-box:has(select:focus-visible) {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  .select-box select {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .inline-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--fg2);
+    cursor: pointer;
+  }
+  .rows {
+    display: flex;
+    flex-direction: column;
+  }
+  .row-block {
+    border-bottom: 1px solid var(--line);
+  }
+  .row-block:last-child {
+    border-bottom: 0;
+  }
+  .row {
+    min-height: 52px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 0;
+  }
+  .row.compact {
+    min-height: 44px;
+    border-bottom: 1px solid var(--line);
+  }
+  .row.compact:last-child {
+    border-bottom: 0;
+  }
+  .row-main {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--line);
+    flex: 0 0 auto;
+  }
+  .dot.on {
+    background: var(--accent);
+  }
+  .row-text {
+    min-width: 0;
+    flex: 1;
+  }
+  .title {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--fg);
+  }
+  .meta {
+    font-size: 12px;
+    color: var(--fg3);
+    margin-top: 2px;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  .row-acts {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+  }
+  .tag {
+    font-size: 12px;
+    color: var(--fg3);
+    padding: 0 6px;
+  }
+  .sub-acts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 0 0 12px 18px;
+  }
+  .chip {
+    all: unset;
+    box-sizing: border-box;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 14px;
+    background: var(--field);
+    color: var(--fg2);
+    font-size: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+  }
+  .chip:hover:not(:disabled) {
+    background: var(--sel);
+    color: var(--fg);
+  }
+  .chip.danger {
+    color: var(--danger);
+  }
+  .chip:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .primary.sm,
+  .secondary.sm {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 15px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .inline-row .primary.sm,
+  .inline-row .quiet.sm {
+    height: 32px;
+  }
+  .quiet.sm {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .icon-btn.sm {
+    width: 28px;
+    height: 28px;
+  }
+  .accent-text {
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .danger-text {
+    color: var(--danger);
+  }
+  .empty-row {
+    margin: 8px 0 0;
+    font-size: 13px;
+    color: var(--fg3);
+  }
+  .loc-sec {
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
+  }
+  .fold-head {
+    all: unset;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fg3);
+    cursor: pointer;
+  }
+  .fold-head:hover {
+    color: var(--fg);
+  }
+  .loc-body {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .loc-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .muted-path {
+    color: var(--fg3);
+  }
+  .sub-group {
+    border-top: 1px solid var(--line);
+    padding-top: 4px;
+  }
+  .ellipsis {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .missing {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 48px 24px;
+  }
+</style>

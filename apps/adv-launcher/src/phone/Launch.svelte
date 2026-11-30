@@ -52,6 +52,12 @@
             <div class="hint">{t("从微软官方获取并安装到共享环境，所有游戏只需一次。")}</div>
             {#if flow.installError}<div class="chip mono">{flow.installError}</div>{/if}
           </div>
+        {:else if flow.recovery === "save-tx"}
+          <div class="state fade">
+            <div class="msg">{flow.reason}</div>
+            <div class="hint">{t("原存档已安全备份，恢复后即可继续。")}</div>
+            {#if flow.installError}<div class="chip mono">{flow.installError}</div>{/if}
+          </div>
         {:else if flow.recovery === "registry" && flow.registryFile}
           <div class="state fade">
             <div class="msg">{flow.reason}</div>
@@ -105,6 +111,13 @@
       <div class="acts fade">
         <button class="btn primary" onclick={() => flow.installComponent()}>{t("安装并启动")}</button>
         <button class="btn quiet" onclick={() => flow.importComponent()}>{t("从本地导入…")}</button>
+        <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
+      </div>
+    {:else if flow.recovery === "save-tx"}
+      <div class="acts fade">
+        <button class="btn primary" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("rollback")}>{t("回滚原存档")}</button>
+        <button class="btn quiet" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("retry")}>{t("继续完成")}</button>
+        <button class="btn quiet" onclick={() => flow.openSavesPage()}>{t("存档…")}</button>
         <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
       </div>
     {:else if flow.recovery === "registry" && flow.registryFile}
