@@ -271,6 +271,7 @@ impl Output {
             Role::Dialogue | Role::Aside | Role::Unknown
         ) && sentence.text.chars().count() >= 3
         {
+            self.during_page.clear();
             self.current_dialogue_candidate = Some(input.stream);
             self.voice_candidate = Some(input.stream);
         }
@@ -762,30 +763,32 @@ mod tests {
     // spec: WINE-UNIX-15
     #[test]
     fn playback_requires_a_nonlooping_start_between_submission_and_page() {
-        for (early, looping, page, interrupted, expected) in [
-            (true, false, true, true, Role::Aside),
-            (false, true, true, true, Role::Aside),
-            (false, false, false, true, Role::Aside),
-            (false, false, true, false, Role::Aside),
-            (false, false, true, true, Role::Dialogue),
+        for (early, looping, page, next_sentence, interrupted, expected) in [
+            (true, false, true, false, true, Role::Aside),
+            (false, true, true, false, true, Role::Aside),
+            (false, false, false, false, true, Role::Aside),
+            (false, false, true, false, false, Role::Aside),
+            (false, false, true, true, true, Role::Aside),
+            (false, false, true, false, true, Role::Dialogue),
         ] {
             let mut output = Output::default();
             let start = Playback::Start { looping };
+            let sentence = |id| Entry {
+                stream: id,
+                source: TextSource::Guest,
+                role: Role::Aside,
+                text: format!("あい{id}。"),
+                visible: None,
+                ruby: Vec::new(),
+                choices: Vec::new(),
+                rect: None,
+                debug: TextDebug::default(),
+            };
             if early {
                 output.observe_playback(5, start);
             }
             for id in [1, 2] {
-                output.deliver(Entry {
-                    stream: id,
-                    source: TextSource::Guest,
-                    role: Role::Aside,
-                    text: format!("あい{id}。"),
-                    visible: None,
-                    ruby: Vec::new(),
-                    choices: Vec::new(),
-                    rect: None,
-                    debug: TextDebug::default(),
-                });
+                output.deliver(sentence(id));
                 if id == 1 && !early {
                     output.observe_playback(5, start);
                 }
@@ -794,6 +797,9 @@ mod tests {
             // The most recent stream is different from the sound's candidate.
             output.input(0x100, if page { 0x22 } else { 0x41 }, None);
             assert_eq!(output.history(1)[0].role, Role::Aside);
+            if next_sentence {
+                output.deliver(sentence(3));
+            }
             output.observe_playback(5, Playback::Stop { interrupted });
             assert_eq!(output.history(1)[0].role, expected);
             assert_eq!(output.history(1).len(), 1);
