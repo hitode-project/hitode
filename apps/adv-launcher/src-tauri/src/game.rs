@@ -59,8 +59,11 @@ thread_local! {
 }
 struct Host {
     container: Retained<GameContainer>,
+    app: tauri::AppHandle,
     session: Option<Session>,
     game_id: Option<String>,
+    save_mode: crate::saves::MergeMode,
+    session_gen: u64,
     playback: Option<Playback>,
     paused: bool,
     /// The exit code the application quits with once the game has closed.
@@ -190,13 +193,19 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             let block = block2::RcBlock::new(
                 move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
                     HOST.with_borrow(|host| {
-                        if let Some(session) = host.as_ref().and_then(|host| host.session.as_ref())
+                        if let Some(host) = host.as_ref()
+                            && let Some(session) = host.session.as_ref()
                         {
                             if name == unsafe { NSWorkspaceWillPowerOffNotification } {
+                                host.checkpoint_saves();
                                 // Workspace does not distinguish logout, restart and power-off.
                                 session.power_off();
                             } else {
-                                session.sleep(name == unsafe { NSWorkspaceWillSleepNotification });
+                                let sleeping = name == unsafe { NSWorkspaceWillSleepNotification };
+                                if sleeping {
+                                    host.checkpoint_saves();
+                                }
+                                session.sleep(sleeping);
                             }
                         }
                     });
@@ -216,8 +225,11 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         HOST.with_borrow_mut(|host| {
             *host = Some(Host {
                 container,
+                app: handle.clone(),
                 session: None,
                 game_id: None,
+                save_mode: crate::saves::MergeMode::Disabled,
+                session_gen: 0,
                 playback: None,
                 paused: false,
                 exit: None,
@@ -286,7 +298,7 @@ pub async fn start_game(
         .installation(&id)
         .map_err(|e| e.to_string())?;
     let script = playback.script();
-    let (options, console) = playback
+    let (options, console, save_mode) = playback
         .prepare(
             window.app_handle(),
             &id,
@@ -311,6 +323,7 @@ pub async fn start_game(
                 let damage_id = id.clone();
                 let finished_window = host_window.clone();
                 let started_at = Instant::now();
+                let session_gen = crate::play::next_session_gen();
                 let session = Session::new_with_execution(
                     view,
                     options,
@@ -320,16 +333,22 @@ pub async fn start_game(
                             let host = host.as_mut().unwrap();
                             host.session.take();
                             host.game_id = None;
+                            host.save_mode = crate::saves::MergeMode::Disabled;
                             host.container.set_game(None, false);
                             host.focus(Target::Overlay);
                             host.asked = None;
                             host.exit.take()
                         });
                         crate::gamepad::on_pause_or_stop();
-                        crate::play::finished(&finished_window, id, result, started_at);
-                        if let Some(code) = exit {
-                            finished_window.app_handle().exit(code);
-                        }
+                        crate::play::finished(
+                            &finished_window,
+                            id,
+                            result,
+                            started_at,
+                            save_mode,
+                            session_gen,
+                            exit,
+                        );
                     }),
                     &host_window.state::<adv_shell::Execution>(),
                 );
@@ -371,6 +390,8 @@ pub async fn start_game(
                         crate::play::started(console);
                         host.session = Some(session);
                         host.game_id = Some(damage_id_for_host);
+                        host.save_mode = save_mode;
+                        host.session_gen = session_gen;
                         host.playback = Some(playback);
                         host.paused = false;
                         host.apply_pause();
@@ -469,6 +490,9 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
                 let host = host.as_mut().unwrap();
                 if host.session.is_none() {
                     return Err("no game is running".to_string());
+                }
+                if paused {
+                    host.checkpoint_saves();
                 }
                 host.paused = paused;
                 host.apply_pause();
@@ -608,6 +632,18 @@ pub fn run_event(_: &tauri::AppHandle, event: tauri::RunEvent) {
 }
 
 impl Host {
+    fn checkpoint_saves(&self) {
+        if let (Some(session), Some(game_id)) = (&self.session, &self.game_id) {
+            crate::play::checkpoint_saves(
+                self.app.clone(),
+                game_id.clone(),
+                session.save_snapshot(),
+                self.save_mode,
+                self.session_gen,
+            );
+        }
+    }
+
     fn end_game(&mut self) -> bool {
         let Some(session) = &self.session else {
             return false;

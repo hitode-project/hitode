@@ -127,7 +127,11 @@ impl Attributes {
 pub fn close(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
     crate::directory::forget(env, args[0]);
     crate::section::forget(env, args[0]);
-    status::finish(crate::server::close(env, args[0]))
+    let result = crate::server::close(env, args[0]);
+    if result.is_ok() {
+        crate::journal::forget(env, args[0]);
+    }
+    status::finish(result)
 }
 
 /// NtOpenDirectoryObject(*handle, access, *attributes)
@@ -390,6 +394,14 @@ pub fn duplicate(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
         }
         if reply.header.error == 0 {
             crate::section::duplicate_handle(
+                env,
+                src_process,
+                src_handle,
+                dst_process,
+                reply.handle,
+                options,
+            );
+            crate::journal::duplicate_handle(
                 env,
                 src_process,
                 src_handle,

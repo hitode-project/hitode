@@ -414,16 +414,16 @@ impl Ui {
                 | window::Event::AudioDuck(_)
                 | window::Event::Paused(_)
                 | window::Event::Disc(..)
-                | window::Event::Text(..) => {}
+                | window::Event::Text(..)
+                | window::Event::ReportSnapshot(_)
+                | window::Event::SaveSnapshot(_) => {}
                 #[cfg(host_view)]
                 window::Event::ForceClose => {
                     self.stopped.store(true, Ordering::Release);
                     self.execution_wake.signal_frontend();
                     continue;
                 }
-                window::Event::Menu(_)
-                | window::Event::Dialog(_)
-                | window::Event::ReportSnapshot(_) => {}
+                window::Event::Menu(_) | window::Event::Dialog(_) => {}
             }
             had_input = true;
             self.deliver(Delivery::Input(event))?;

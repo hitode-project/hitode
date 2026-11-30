@@ -71,6 +71,29 @@ fn watching_registry<R, E: From<String>>(
     Ok((result, report))
 }
 
+/// Settles a completed session's write journal into portable save locations
+/// against the host's flushed Wine server (WINE-SES-16).
+fn settle_saves(
+    environment: &mut WineHost,
+    options: &Options,
+    dist: &Path,
+    pending: &adv_runtime::wine::session::PendingSaves,
+) -> Option<adv_runtime::wine::session::SaveObservation> {
+    let settled = (|| -> Result<adv_runtime::wine::session::SaveObservation, String> {
+        let (prefix, debug, codepage) = facts(options)?;
+        let config = config(options, dist, &prefix, &debug, codepage, "", None);
+        environment.settle_saves(&config, pending)
+    })();
+    let obs = match settled {
+        Ok(obs) => obs,
+        Err(error) => {
+            eprintln!("warning: save registry verification failed: {error}");
+            pending.settle_offline()
+        }
+    };
+    (!obs.is_empty()).then_some(obs)
+}
+
 /// The programs setups installed on the prefix of `options` (WINE-SES-14).
 pub(crate) fn installed(
     environment: &mut WineHost,
@@ -322,12 +345,12 @@ pub(super) fn run_execution(
         pacer: Some(pacer),
     };
     let debugger = super::debug::start(options, true, wake.clone(), debug_display);
-    let ((exit_code, summary), registry) =
+    let ((exit_code, summary, pending_saves), registry) =
         watching_registry::<_, RunError>(environment, options, dist, |environment| {
             let session = start(environment, options, dist, wake.clone(), &keys, host)
                 .map_err(|e| RunError::from_message(e, started.elapsed()))?;
-            // The session ends before the registry settles.
-            let (exit_code, _, summary) = drive(
+            // The session ends before the registry and save journal settle.
+            let (exit_code, mut session, summary) = drive(
                 options,
                 session,
                 Some(worker),
@@ -336,12 +359,17 @@ pub(super) fn run_execution(
                 debugger,
                 started,
             )?;
-            Ok((exit_code, summary))
+            let pending_saves = session.take_save_journal();
+            drop(session);
+            Ok((exit_code, summary, pending_saves))
         })?;
+    let saves =
+        pending_saves.and_then(|pending| settle_saves(environment, options, dist, &pending));
     Ok(Finished {
         exit_code,
         summary,
         registry,
+        saves,
     })
 }
 
@@ -974,6 +1002,9 @@ fn drive(
                         );
                         let _ = reply.send(snapshot);
                     }
+                    window::Event::SaveSnapshot(reply) => {
+                        let _ = reply.send(session.save_snapshot());
+                    }
                     window::Event::Repaint => {}
                     window::Event::FocusLost => {
                         session.release_input();
@@ -1260,10 +1291,12 @@ fn drive(
         worker.is_none(),
     );
     if let Some(error) = outcome.screenshot_error {
-        return Err(RunError::new(error, summary));
+        let saves = session.save_snapshot();
+        return Err(RunError::new(error, summary).with_saves(saves));
     }
     if let Some(module) = missing_dll {
-        return Err(RunError::new(format!("{MISSING_DLL}{module}"), summary));
+        let saves = session.save_snapshot();
+        return Err(RunError::new(format!("{MISSING_DLL}{module}"), summary).with_saves(saves));
     }
     Ok((code, session, summary))
 }

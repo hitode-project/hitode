@@ -92,6 +92,17 @@ impl Host {
         registry::settle(self, config, watch)
     }
 
+    /// Settles a completed session's write journal into portable save
+    /// locations, verifying live registry keys against this host's server
+    /// (WINE-SES-16).
+    pub fn settle_saves(
+        &mut self,
+        config: &Config<'_>,
+        pending: &saves::PendingSaves,
+    ) -> Result<saves::SaveObservation, String> {
+        saves::settle_on_host(self, config, pending)
+    }
+
     /// The programs setups registered on this host's prefix, where they lie
     /// on the host (WINE-SES-14).
     pub fn installed(

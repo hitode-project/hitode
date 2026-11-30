@@ -1060,6 +1060,11 @@ fn segmented_io(env: &mut Env<'_>, args: &[u32], writing: bool) -> Outcome {
         if !writing && total == 0 {
             code = END_OF_FILE;
         }
+        let wrote_regular = writing && total > 0 && fd.kind == FD_TYPE_FILE;
+        drop(fd);
+        if wrote_regular {
+            crate::journal::on_write(env, handle);
+        }
         if !writing || code == 0 {
             set_iosb(env, io, code, total)?;
             if event != 0 {

@@ -34,6 +34,7 @@ mod redist;
 #[cfg(target_os = "ios")]
 mod remote_pairing;
 mod report;
+mod saves;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
 mod update;
@@ -222,7 +223,14 @@ pub fn run() {
                 redist::import_runtime_component,
                 library::reveal_path,
                 gamepad::gamepad_get_state,
-                gamepad::gamepad_save_config
+                gamepad::gamepad_save_config,
+                saves::game_save_profile,
+                saves::save_profile_ignore,
+                saves::save_profile_unignore,
+                saves::save_profile_adopt_candidate,
+                saves::save_profile_add_manual,
+                saves::save_profile_remove_location,
+                saves::save_profile_toggle_registry
             ]);
     #[cfg(all(desktop, not(target_os = "macos")))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -264,7 +272,14 @@ pub fn run() {
         game_storage::use_game_copy,
         library::reveal_path,
         gamepad::gamepad_get_state,
-        gamepad::gamepad_save_config
+        gamepad::gamepad_save_config,
+        saves::game_save_profile,
+        saves::save_profile_ignore,
+        saves::save_profile_unignore,
+        saves::save_profile_adopt_candidate,
+        saves::save_profile_add_manual,
+        saves::save_profile_remove_location,
+        saves::save_profile_toggle_registry
     ]);
     #[cfg(target_os = "android")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -335,7 +350,14 @@ pub fn run() {
         redist::import_runtime_component,
         library::reveal_path,
         gamepad::gamepad_get_state,
-        gamepad::gamepad_save_config
+        gamepad::gamepad_save_config,
+        saves::game_save_profile,
+        saves::save_profile_ignore,
+        saves::save_profile_unignore,
+        saves::save_profile_adopt_candidate,
+        saves::save_profile_add_manual,
+        saves::save_profile_remove_location,
+        saves::save_profile_toggle_registry
     ]);
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -410,7 +432,14 @@ pub fn run() {
         redist::import_runtime_component,
         library::reveal_path,
         gamepad::gamepad_get_state,
-        gamepad::gamepad_save_config
+        gamepad::gamepad_save_config,
+        saves::game_save_profile,
+        saves::save_profile_ignore,
+        saves::save_profile_unignore,
+        saves::save_profile_adopt_candidate,
+        saves::save_profile_add_manual,
+        saves::save_profile_remove_location,
+        saves::save_profile_toggle_registry
     ]);
     let app = builder
         .build(tauri::generate_context!())

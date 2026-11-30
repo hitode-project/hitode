@@ -1,0 +1,1872 @@
+//! Per-game automatic save-path profiles, cross-session merging and
+//! cross-game shared-prefix arbitration (HOST-SAVE-6).
+
+use crate::library::{self, Library, LibraryGame};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{AppHandle, Manager};
+
+type Reply<T> = Result<T, String>;
+
+const PROFILE_FILE: &str = "save-profile.json";
+const PROFILE_VERSION: u32 = 1;
+
+/// Serializes all save-profile read-modify-write operations (session finishes,
+/// pause/background checkpoints, cross-game arbitration, and user edits).
+static PROFILE_LOCK: Mutex<()> = Mutex::new(());
+/// Highest session generation that has already finished; checkpoints from that
+/// session or older are discarded so they can never overwrite final state.
+static FINISHED_GEN: AtomicU64 = AtomicU64::new(0);
+/// Per-process monotonic counter for unique atomic-write temporary filenames.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+fn normalize_nfc(input: &str) -> String {
+    adv_shell::normalize_nfc(input)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+fn normalize_nfc(input: &str) -> String {
+    input.to_owned()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Anchor {
+    GameDir,
+    UserProfile,
+    ProgramData,
+    ProgramFiles,
+    DriveCRoot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocationKind {
+    Directory,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackSource {
+    Auto,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CandidateReason {
+    LargeFile,
+    LargeDirectory,
+    NonSaveDirectory,
+    OverflowedDirectory,
+    AuxProgram,
+    StaticProbe,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedLocation {
+    pub anchor: Anchor,
+    pub path: String,
+    pub kind: LocationKind,
+    pub source: TrackSource,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Concrete file paths (relative to `anchor`) observed under this location.
+    /// Retained so shared-prefix overlap arbitration can split a directory
+    /// cleanly back into its per-game files without guessing.
+    #[serde(default)]
+    pub observed_files: Vec<String>,
+    pub last_seen_at: u64,
+    #[serde(default = "default_one")]
+    pub write_count: u32,
+    #[serde(default)]
+    pub shared_split: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedRegistryKey {
+    pub path: String,
+    pub source: TrackSource,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub last_seen_at: u64,
+    #[serde(default)]
+    pub shared_conflict: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackedCandidate {
+    pub anchor: Anchor,
+    pub path: String,
+    pub kind: LocationKind,
+    pub reason: CandidateReason,
+    pub last_seen_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredRule {
+    pub anchor: Anchor,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProfile {
+    pub version: u32,
+    #[serde(default)]
+    pub locations: Vec<TrackedLocation>,
+    #[serde(default)]
+    pub registry_keys: Vec<TrackedRegistryKey>,
+    #[serde(default)]
+    pub candidates: Vec<TrackedCandidate>,
+    #[serde(default)]
+    pub ignored: Vec<IgnoredRule>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl Default for SaveProfile {
+    fn default() -> Self {
+        Self {
+            version: PROFILE_VERSION,
+            locations: Vec::new(),
+            registry_keys: Vec::new(),
+            candidates: Vec::new(),
+            ignored: Vec::new(),
+            updated_at: 0,
+        }
+    }
+}
+
+/// How a session's save observation should be merged into the game's profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeMode {
+    /// Normal main-game run: auto-merge locations, registry keys and candidates.
+    MainGame,
+    /// Auxiliary executable run (`运行其他文件`): update existing locations only;
+    /// record any new locations as candidates requiring user confirmation.
+    AuxProgram,
+    /// Setup or script run: do not alter save profiles.
+    Disabled,
+}
+
+/// Portable observation consumed by [`merge_observation`] (platform-independent
+/// so launcher unit tests run on every host).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observation {
+    pub entries: Vec<ObservationEntry>,
+    pub candidates: Vec<ObservationCandidate>,
+    pub registry_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservationEntry {
+    pub anchor: Anchor,
+    pub path: String,
+    pub kind: LocationKind,
+    pub observed_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservationCandidate {
+    pub anchor: Anchor,
+    pub path: String,
+    pub kind: LocationKind,
+    pub reason: CandidateReason,
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+impl From<adv_shell::SaveAnchor> for Anchor {
+    fn from(value: adv_shell::SaveAnchor) -> Self {
+        match value {
+            adv_shell::SaveAnchor::GameDir => Self::GameDir,
+            adv_shell::SaveAnchor::UserProfile => Self::UserProfile,
+            adv_shell::SaveAnchor::ProgramData => Self::ProgramData,
+            adv_shell::SaveAnchor::ProgramFiles => Self::ProgramFiles,
+            adv_shell::SaveAnchor::DriveCRoot => Self::DriveCRoot,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+impl From<adv_shell::SaveEntryKind> for LocationKind {
+    fn from(value: adv_shell::SaveEntryKind) -> Self {
+        match value {
+            adv_shell::SaveEntryKind::Directory => Self::Directory,
+            adv_shell::SaveEntryKind::File => Self::File,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+impl From<adv_shell::CandidateReason> for CandidateReason {
+    fn from(value: adv_shell::CandidateReason) -> Self {
+        match value {
+            adv_shell::CandidateReason::LargeFile => Self::LargeFile,
+            adv_shell::CandidateReason::LargeDirectory => Self::LargeDirectory,
+            adv_shell::CandidateReason::NonSaveDirectory => Self::NonSaveDirectory,
+            adv_shell::CandidateReason::OverflowedDirectory => Self::OverflowedDirectory,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+impl From<adv_shell::SaveObservation> for Observation {
+    fn from(value: adv_shell::SaveObservation) -> Self {
+        Self {
+            entries: value
+                .entries
+                .into_iter()
+                .map(|entry| ObservationEntry {
+                    anchor: entry.anchor.into(),
+                    path: entry.path,
+                    kind: entry.kind.into(),
+                    observed_files: entry.observed_files,
+                })
+                .collect(),
+            candidates: value
+                .candidates
+                .into_iter()
+                .map(|cand| ObservationCandidate {
+                    anchor: cand.anchor.into(),
+                    path: cand.path,
+                    kind: cand.kind.into(),
+                    reason: cand.reason.into(),
+                })
+                .collect(),
+            registry_keys: value.registry_keys,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+fn valid_game_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn profile_path(data_dir: &Path, game_id: &str) -> io::Result<PathBuf> {
+    if !valid_game_id(game_id) {
+        return Err(io::Error::other("invalid game identifier"));
+    }
+    Ok(data_dir.join("games").join(game_id).join(PROFILE_FILE))
+}
+
+/// Validates and normalizes a relative anchor path, rejecting traversal or empty segments.
+pub fn sanitize_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = normalize_nfc(raw.trim()).replace('\\', "/");
+    let mut parts = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if matches!(segment, "." | "..") || segment.contains('\0') {
+            return Err("save path cannot contain relative traversal segments".into());
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Err("save path cannot be empty".into());
+    }
+    Ok(parts.join("/"))
+}
+
+pub fn load_profile(data_dir: &Path, game_id: &str) -> SaveProfile {
+    let Ok(path) = profile_path(data_dir, game_id) else {
+        return SaveProfile::default();
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return SaveProfile::default(),
+    };
+    match serde_json::from_slice::<SaveProfile>(&bytes) {
+        Ok(profile) => profile,
+        Err(error) => {
+            let bad = path.with_extension(format!("json.bad-{}", library::now()));
+            let _ = fs::rename(&path, bad);
+            eprintln!("invalid save profile moved aside: {error}");
+            SaveProfile::default()
+        }
+    }
+}
+
+pub fn save_profile(data_dir: &Path, game_id: &str, profile: &SaveProfile) -> io::Result<()> {
+    let path = profile_path(data_dir, game_id)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{seq}.tmp", std::process::id()));
+    let json = serde_json::to_vec_pretty(profile).map_err(io::Error::other)?;
+    fs::write(&tmp, json)?;
+    fs::rename(tmp, path)
+}
+
+fn ci_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn ci_is_under(child: &str, parent_dir: &str) -> bool {
+    let child_l = child.to_ascii_lowercase();
+    let parent_l = parent_dir.to_ascii_lowercase();
+    child_l == parent_l || child_l.starts_with(&format!("{parent_l}/"))
+}
+
+fn reg_keys_overlap(a: &str, b: &str) -> bool {
+    let al = a.to_ascii_lowercase();
+    let bl = b.to_ascii_lowercase();
+    al == bl || al.starts_with(&format!("{bl}\\")) || bl.starts_with(&format!("{al}\\"))
+}
+
+fn is_ignored(profile: &SaveProfile, anchor: Anchor, path: &str) -> bool {
+    profile
+        .ignored
+        .iter()
+        .any(|rule| rule.anchor == anchor && ci_is_under(path, &rule.path))
+}
+
+fn merge_observed_files(existing: &mut Vec<String>, incoming: &[String]) -> bool {
+    let mut changed = false;
+    let mut lower_seen: BTreeSet<String> =
+        existing.iter().map(|s| s.to_ascii_lowercase()).collect();
+    for item in incoming {
+        let lower = item.to_ascii_lowercase();
+        if lower_seen.insert(lower) {
+            existing.push(item.clone());
+            changed = true;
+        }
+    }
+    existing.sort_by_key(|a| a.to_ascii_lowercase());
+    changed
+}
+
+/// Merges a session's [`Observation`] into `profile` according to `mode`,
+/// returning `true` when the profile changed.
+///
+/// When `is_checkpoint` is true (live pause/background checkpoint), already-known
+/// locations, candidates and registry keys do not bump `write_count` or
+/// `last_seen_at` unless new paths or `observed_files` were discovered.
+pub fn merge_observation(
+    profile: &mut SaveProfile,
+    obs: &Observation,
+    mode: MergeMode,
+    now_ms: u64,
+    is_checkpoint: bool,
+) -> bool {
+    if mode == MergeMode::Disabled {
+        return false;
+    }
+    let before = profile.clone();
+
+    for entry in &obs.entries {
+        if is_ignored(profile, entry.anchor, &entry.path) {
+            continue;
+        }
+        // Check if already covered by an existing location (exact match or parent Directory).
+        if let Some(idx) = profile.locations.iter().position(|loc| {
+            loc.anchor == entry.anchor
+                && (ci_eq(&loc.path, &entry.path)
+                    || (loc.kind == LocationKind::Directory && ci_is_under(&entry.path, &loc.path)))
+        }) {
+            let is_disabled_split_dir = profile.locations[idx].kind == LocationKind::Directory
+                && profile.locations[idx].shared_split
+                && !profile.locations[idx].enabled
+                && !entry.observed_files.is_empty();
+            if is_disabled_split_dir {
+                // Split the placeholder directory into enabled per-file entries now
+                // that concrete files were observed for this game.
+                let base = profile.locations.remove(idx);
+                let mut files = base.observed_files;
+                merge_observed_files(&mut files, &entry.observed_files);
+                for file in files {
+                    if is_ignored(profile, base.anchor, &file) {
+                        continue;
+                    }
+                    profile.locations.push(TrackedLocation {
+                        anchor: base.anchor,
+                        path: file.clone(),
+                        kind: LocationKind::File,
+                        source: TrackSource::Auto,
+                        enabled: true,
+                        observed_files: vec![file],
+                        last_seen_at: now_ms,
+                        write_count: if is_checkpoint {
+                            base.write_count.max(1)
+                        } else {
+                            base.write_count.saturating_add(1)
+                        },
+                        shared_split: true,
+                    });
+                }
+            } else {
+                let existing = &mut profile.locations[idx];
+                let grew =
+                    merge_observed_files(&mut existing.observed_files, &entry.observed_files);
+                if !is_checkpoint {
+                    existing.last_seen_at = now_ms;
+                    existing.write_count = existing.write_count.saturating_add(1);
+                } else if grew {
+                    existing.last_seen_at = now_ms;
+                }
+            }
+            continue;
+        }
+
+        if mode == MergeMode::AuxProgram {
+            upsert_candidate(
+                &mut profile.candidates,
+                TrackedCandidate {
+                    anchor: entry.anchor,
+                    path: entry.path.clone(),
+                    kind: entry.kind,
+                    reason: CandidateReason::AuxProgram,
+                    last_seen_at: now_ms,
+                },
+                is_checkpoint,
+            );
+            continue;
+        }
+
+        // If this directory was previously split across games into per-file
+        // `shared_split` entries, keep it split rather than re-promoting it.
+        let has_split_children = entry.kind == LocationKind::Directory
+            && profile.locations.iter().any(|loc| {
+                loc.shared_split
+                    && loc.anchor == entry.anchor
+                    && ci_is_under(&loc.path, &entry.path)
+            });
+        if has_split_children {
+            for file in &entry.observed_files {
+                if is_ignored(profile, entry.anchor, file) {
+                    continue;
+                }
+                if let Some(existing) = profile
+                    .locations
+                    .iter_mut()
+                    .find(|loc| loc.anchor == entry.anchor && ci_eq(&loc.path, file))
+                {
+                    if !is_checkpoint {
+                        existing.last_seen_at = now_ms;
+                        existing.write_count = existing.write_count.saturating_add(1);
+                    }
+                } else {
+                    profile.locations.push(TrackedLocation {
+                        anchor: entry.anchor,
+                        path: file.clone(),
+                        kind: LocationKind::File,
+                        source: TrackSource::Auto,
+                        enabled: true,
+                        observed_files: vec![file.clone()],
+                        last_seen_at: now_ms,
+                        write_count: 1,
+                        shared_split: true,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // MainGame mode: if this is a new Directory, absorb auto child entries
+        // underneath it while keeping Manual entries untouched.
+        let mut observed_files = entry.observed_files.clone();
+        if entry.kind == LocationKind::Directory {
+            let mut absorbed = Vec::new();
+            profile.locations.retain(|loc| {
+                let absorb = loc.source == TrackSource::Auto
+                    && !loc.shared_split
+                    && loc.anchor == entry.anchor
+                    && !ci_eq(&loc.path, &entry.path)
+                    && ci_is_under(&loc.path, &entry.path);
+                if absorb {
+                    absorbed.extend(loc.observed_files.iter().cloned());
+                    if loc.kind == LocationKind::File {
+                        absorbed.push(loc.path.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            merge_observed_files(&mut observed_files, &absorbed);
+        }
+
+        // Remove any stale candidate now promoted into a confirmed location.
+        profile
+            .candidates
+            .retain(|cand| !(cand.anchor == entry.anchor && ci_is_under(&cand.path, &entry.path)));
+
+        profile.locations.push(TrackedLocation {
+            anchor: entry.anchor,
+            path: entry.path.clone(),
+            kind: entry.kind,
+            source: TrackSource::Auto,
+            enabled: true,
+            observed_files,
+            last_seen_at: now_ms,
+            write_count: 1,
+            shared_split: false,
+        });
+    }
+
+    for cand in &obs.candidates {
+        if is_ignored(profile, cand.anchor, &cand.path) {
+            continue;
+        }
+        let already_tracked = profile.locations.iter().any(|loc| {
+            loc.anchor == cand.anchor
+                && (ci_eq(&loc.path, &cand.path)
+                    || (loc.kind == LocationKind::Directory && ci_is_under(&cand.path, &loc.path)))
+        });
+        if already_tracked {
+            continue;
+        }
+        upsert_candidate(
+            &mut profile.candidates,
+            TrackedCandidate {
+                anchor: cand.anchor,
+                path: cand.path.clone(),
+                kind: cand.kind,
+                reason: cand.reason,
+                last_seen_at: now_ms,
+            },
+            is_checkpoint,
+        );
+    }
+
+    if mode == MergeMode::MainGame {
+        for key in &obs.registry_keys {
+            if let Some(existing) = profile
+                .registry_keys
+                .iter_mut()
+                .find(|k| ci_eq(&k.path, key))
+            {
+                if !is_checkpoint {
+                    existing.last_seen_at = now_ms;
+                }
+                continue;
+            }
+            // Skip if already covered by an existing ancestor registry key.
+            let covered = profile.registry_keys.iter().any(|k| {
+                key.to_ascii_lowercase()
+                    .starts_with(&format!("{}\\", k.path.to_ascii_lowercase()))
+            });
+            if covered {
+                continue;
+            }
+            // Absorb auto descendant keys under a newly observed ancestor key.
+            let prefix = format!("{}\\", key.to_ascii_lowercase());
+            profile.registry_keys.retain(|k| {
+                !(k.source == TrackSource::Auto && k.path.to_ascii_lowercase().starts_with(&prefix))
+            });
+            profile.registry_keys.push(TrackedRegistryKey {
+                path: key.clone(),
+                source: TrackSource::Auto,
+                enabled: true,
+                last_seen_at: now_ms,
+                shared_conflict: false,
+            });
+        }
+    }
+
+    profile
+        .locations
+        .sort_by_key(|a| (a.anchor, a.path.to_ascii_lowercase()));
+    profile
+        .registry_keys
+        .sort_by_key(|a| a.path.to_ascii_lowercase());
+
+    if *profile != before {
+        profile.updated_at = now_ms;
+        true
+    } else {
+        false
+    }
+}
+
+fn upsert_candidate(
+    list: &mut Vec<TrackedCandidate>,
+    incoming: TrackedCandidate,
+    is_checkpoint: bool,
+) {
+    if let Some(existing) = list.iter_mut().find(|c| {
+        c.anchor == incoming.anchor && ci_eq(&c.path, &incoming.path) && c.kind == incoming.kind
+    }) {
+        if !is_checkpoint || existing.reason != incoming.reason {
+            existing.last_seen_at = incoming.last_seen_at;
+            existing.reason = incoming.reason;
+        }
+    } else {
+        list.push(incoming);
+    }
+}
+
+/// Demotes overlapping auto-tracked directories on shared prefix anchors across
+/// distinct games in `games` so two titles never swallow each other's saves.
+pub fn arbitrate_cross_game(data_dir: &Path, current_id: &str, games: &[LibraryGame]) {
+    let Some(current_game) = games.iter().find(|g| g.id == current_id) else {
+        return;
+    };
+    let mut current = load_profile(data_dir, current_id);
+    if current.locations.is_empty() && current.registry_keys.is_empty() {
+        return;
+    }
+    let current_vndb = current_game.vndb.as_ref().map(|v| v.id.as_str());
+    let current_folder =
+        fs::canonicalize(&current_game.folder).unwrap_or_else(|_| current_game.folder.clone());
+
+    let mut current_changed = false;
+    let mut peer_updates: HashMap<String, SaveProfile> = HashMap::new();
+
+    for peer in games {
+        if peer.id == current_id {
+            continue;
+        }
+        // Two library entries linked to the exact same VNDB visual novel are
+        // allowed to share save directories intentionally.
+        if current_vndb.is_some() && peer.vndb.as_ref().map(|v| v.id.as_str()) == current_vndb {
+            continue;
+        }
+        let peer_folder = fs::canonicalize(&peer.folder).unwrap_or_else(|_| peer.folder.clone());
+        let same_game_folder = peer_folder == current_folder;
+
+        let mut peer_profile = load_profile(data_dir, &peer.id);
+        let mut peer_changed = false;
+
+        // 1. Check directory overlaps on shared anchors (or GameDir when folders coincide).
+        let overlap_anchors = |anchor: Anchor| anchor != Anchor::GameDir || same_game_folder;
+
+        let peer_snapshot = peer_profile.locations.clone();
+        let current_snapshot = current.locations.clone();
+
+        if split_overlapping_dirs(&mut current, &peer_snapshot, overlap_anchors) {
+            current_changed = true;
+        }
+        if split_overlapping_dirs(&mut peer_profile, &current_snapshot, overlap_anchors) {
+            peer_changed = true;
+        }
+
+        // 2. Mark equal or ancestor/descendant auto registry keys as shared conflicts.
+        for cur_key in &mut current.registry_keys {
+            if cur_key.source != TrackSource::Auto {
+                continue;
+            }
+            for peer_key in &mut peer_profile.registry_keys {
+                if reg_keys_overlap(&cur_key.path, &peer_key.path) {
+                    if !cur_key.shared_conflict {
+                        cur_key.shared_conflict = true;
+                        current_changed = true;
+                    }
+                    if peer_key.source == TrackSource::Auto && !peer_key.shared_conflict {
+                        peer_key.shared_conflict = true;
+                        peer_changed = true;
+                    }
+                }
+            }
+        }
+
+        if peer_changed {
+            peer_profile.updated_at = library::now();
+            peer_updates.insert(peer.id.clone(), peer_profile);
+        }
+    }
+
+    if current_changed {
+        current.updated_at = library::now();
+        let _ = save_profile(data_dir, current_id, &current);
+    }
+    for (peer_id, peer_profile) in peer_updates {
+        let _ = save_profile(data_dir, &peer_id, &peer_profile);
+    }
+}
+
+fn dir_overlaps_peer(loc: &TrackedLocation, other: &TrackedLocation) -> bool {
+    if other.anchor != loc.anchor {
+        return false;
+    }
+    // Same path or peer sits strictly inside `loc`: `loc` is too broad and must split.
+    if ci_is_under(&other.path, &loc.path) {
+        return true;
+    }
+    // `loc` sits strictly inside a broader peer directory: only split `loc` if
+    // the peer actually wrote files inside `loc` (or has no observed_files list
+    // to prove disjointness). This keeps clean child dirs like `Brand/Game2`
+    // intact when an overly broad parent `Brand` only wrote `Brand/Game1/*`.
+    if other.kind == LocationKind::Directory && ci_is_under(&loc.path, &other.path) {
+        return other.observed_files.is_empty()
+            || other
+                .observed_files
+                .iter()
+                .any(|file| ci_is_under(file, &loc.path));
+    }
+    false
+}
+
+fn split_overlapping_dirs(
+    profile: &mut SaveProfile,
+    others: &[TrackedLocation],
+    is_shared: impl Fn(Anchor) -> bool,
+) -> bool {
+    let mut changed = false;
+    let mut next_locations: Vec<TrackedLocation> = Vec::with_capacity(profile.locations.len());
+    for loc in profile.locations.drain(..) {
+        let overlaps = loc.source == TrackSource::Auto
+            && loc.kind == LocationKind::Directory
+            && is_shared(loc.anchor)
+            && others.iter().any(|other| dir_overlaps_peer(&loc, other));
+        if !overlaps {
+            next_locations.push(loc);
+            continue;
+        }
+        changed = true;
+        if loc.observed_files.is_empty() {
+            // No file list to split into; keep as disabled + flagged so it does not cross-contaminate.
+            next_locations.push(TrackedLocation {
+                enabled: false,
+                shared_split: true,
+                ..loc
+            });
+        } else {
+            let restored_enabled = if loc.shared_split && !loc.enabled {
+                true
+            } else {
+                loc.enabled
+            };
+            for file in &loc.observed_files {
+                next_locations.push(TrackedLocation {
+                    anchor: loc.anchor,
+                    path: file.clone(),
+                    kind: LocationKind::File,
+                    source: TrackSource::Auto,
+                    enabled: restored_enabled,
+                    observed_files: vec![file.clone()],
+                    last_seen_at: loc.last_seen_at,
+                    write_count: loc.write_count,
+                    shared_split: true,
+                });
+            }
+        }
+    }
+    // Deduplicate in case a file was already tracked separately.
+    next_locations.sort_by_key(|a| (a.anchor, a.path.to_ascii_lowercase()));
+    next_locations.dedup_by(|a, b| a.anchor == b.anchor && ci_eq(&a.path, &b.path));
+    profile.locations = next_locations;
+    changed
+}
+
+/// Resolves a portable `(anchor, rel_path)` back to a live host path without
+/// allowing traversal or symlink escapes outside the anchor root.
+pub fn resolve_host_path(
+    anchor: Anchor,
+    rel_path: &str,
+    game_folder: &Path,
+    drive_c: &Path,
+    program_files: Option<&Path>,
+) -> Option<PathBuf> {
+    let clean = sanitize_rel_path(rel_path).ok()?;
+    let parts: Vec<&str> = clean.split('/').collect();
+    match anchor {
+        Anchor::GameDir => resolve_ci_path(game_folder, &parts),
+        Anchor::ProgramData => {
+            let mut full = Vec::with_capacity(parts.len() + 1);
+            full.push("ProgramData");
+            full.extend_from_slice(&parts);
+            resolve_ci_path(drive_c, &full)
+        }
+        Anchor::ProgramFiles => {
+            if let Some(pf) = program_files
+                && let Some(candidate) = resolve_ci_path(pf, &parts)
+                && candidate.exists()
+            {
+                return Some(candidate);
+            }
+            for name in ["Program Files", "Program Files (x86)"] {
+                let mut full = Vec::with_capacity(parts.len() + 1);
+                full.push(name);
+                full.extend_from_slice(&parts);
+                if let Some(candidate) = resolve_ci_path(drive_c, &full)
+                    && candidate.exists()
+                {
+                    return Some(candidate);
+                }
+            }
+            if let Some(pf) = program_files {
+                resolve_ci_path(pf, &parts)
+            } else {
+                let mut full = Vec::with_capacity(parts.len() + 1);
+                full.push("Program Files");
+                full.extend_from_slice(&parts);
+                resolve_ci_path(drive_c, &full)
+            }
+        }
+        Anchor::DriveCRoot => resolve_ci_path(drive_c, &parts),
+        Anchor::UserProfile => resolve_user_profile_path(drive_c, &parts),
+    }
+}
+
+fn legacy_user_profile_variants<'a>(parts: &'a [&'a str]) -> Vec<Vec<&'a str>> {
+    let mut variants = vec![parts.to_vec()];
+    if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("appdata") {
+        if parts[1].eq_ignore_ascii_case("roaming") {
+            let mut alt = vec!["Application Data"];
+            alt.extend_from_slice(&parts[2..]);
+            variants.push(alt);
+        } else if parts[1].eq_ignore_ascii_case("local") {
+            let mut alt = vec!["Local Settings", "Application Data"];
+            alt.extend_from_slice(&parts[2..]);
+            variants.push(alt);
+        }
+    } else if !parts.is_empty() && parts[0].eq_ignore_ascii_case("documents") {
+        let mut alt = vec!["My Documents"];
+        alt.extend_from_slice(&parts[1..]);
+        variants.push(alt);
+    }
+    variants
+}
+
+fn resolve_user_profile_path(drive_c: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let users = find_ci_child(drive_c, "users")?;
+    let users_meta = fs::symlink_metadata(&users).ok()?;
+    if users_meta.file_type().is_symlink() || !users_meta.is_dir() {
+        return None;
+    }
+    if parts
+        .first()
+        .is_some_and(|p| p.eq_ignore_ascii_case("public"))
+    {
+        let public = find_ci_child(&users, "Public")?;
+        let public_meta = fs::symlink_metadata(&public).ok()?;
+        if public_meta.file_type().is_symlink() || !public_meta.is_dir() {
+            return None;
+        }
+        let variants = legacy_user_profile_variants(&parts[1..]);
+        let mut fallback = None;
+        for variant in &variants {
+            if let Some(candidate) = resolve_ci_path(&public, variant) {
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+                if fallback.is_none() {
+                    fallback = Some(candidate);
+                }
+            }
+        }
+        return fallback;
+    }
+    let variants = legacy_user_profile_variants(parts);
+    let mut fallback = None;
+    for entry in fs::read_dir(&users).ok()?.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().eq_ignore_ascii_case("public") {
+            continue;
+        }
+        for variant in &variants {
+            if let Some(candidate) = resolve_ci_path(&entry.path(), variant) {
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+                if fallback.is_none() {
+                    fallback = Some(candidate);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn find_ci_child(parent: &Path, name: &str) -> Option<PathBuf> {
+    let target_nfc = normalize_nfc(name);
+    let target_lower = target_nfc.to_ascii_lowercase();
+    let mut fallback = None;
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name();
+            let text_nfc = normalize_nfc(&entry_name.to_string_lossy());
+            if text_nfc == target_nfc {
+                return Some(entry.path());
+            }
+            if fallback.is_none() && text_nfc.to_ascii_lowercase() == target_lower {
+                fallback = Some(entry.path());
+            }
+        }
+        return fallback;
+    }
+    let exact = parent.join(name);
+    fs::symlink_metadata(&exact).is_ok().then_some(exact)
+}
+
+fn resolve_ci_path(base: &Path, parts: &[&str]) -> Option<PathBuf> {
+    let canon_base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let base_exists = fs::symlink_metadata(&canon_base).is_ok();
+    let mut cur = canon_base.clone();
+    let mut missing = !base_exists;
+    for part in parts {
+        if !missing {
+            if let Some(found) = find_ci_child(&cur, part) {
+                let meta = fs::symlink_metadata(&found).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                let canon_found = fs::canonicalize(&found).ok()?;
+                if !canon_found.starts_with(&canon_base) {
+                    return None;
+                }
+                cur = canon_found;
+            } else {
+                let joined = cur.join(part);
+                if fs::symlink_metadata(&joined).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return None;
+                }
+                missing = true;
+                cur = joined;
+            }
+        } else {
+            cur = cur.join(part);
+        }
+    }
+    if !cur.starts_with(&canon_base) {
+        return None;
+    }
+    Some(cur)
+}
+
+/// Lightweight cold-start probe for games that have never been played in Hitode
+/// yet: looks for common in-folder save directories and Silky's Plus installer
+/// state (`HOST-SAVE-5`).
+pub fn static_candidates(
+    game_folder: &Path,
+    exe: &str,
+    drive_c: &Path,
+    now_ms: u64,
+) -> Vec<TrackedCandidate> {
+    let mut out = Vec::new();
+    for name in ["save", "savedata", "sav", "userdata"] {
+        if let Some(found) = find_ci_child(game_folder, name)
+            && fs::symlink_metadata(&found)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+            && let Some(actual) = found.file_name().and_then(|n| n.to_str())
+        {
+            out.push(TrackedCandidate {
+                anchor: Anchor::GameDir,
+                path: normalize_nfc(actual),
+                kind: LocationKind::Directory,
+                reason: CandidateReason::StaticProbe,
+                last_seen_at: now_ms,
+            });
+        }
+    }
+
+    // Silky's Plus `<exe>_inst.xml` template places saves in `%APPDATA%\SilkysPlus\<stem>`.
+    if let Some(stem) = Path::new(exe).file_stem().and_then(|s| s.to_str()) {
+        let stem_nfc = normalize_nfc(stem);
+        let template = format!("{stem_nfc}_inst.xml");
+        if find_ci_child(game_folder, &template).is_some() {
+            let rel = format!("AppData/Roaming/SilkysPlus/{stem_nfc}");
+            if let Some(host) =
+                resolve_host_path(Anchor::UserProfile, &rel, game_folder, drive_c, None)
+                && host.is_dir()
+            {
+                out.push(TrackedCandidate {
+                    anchor: Anchor::UserProfile,
+                    path: rel,
+                    kind: LocationKind::Directory,
+                    reason: CandidateReason::StaticProbe,
+                    last_seen_at: now_ms,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Marks `session_gen` as finished so any late checkpoint from that session
+/// (or an earlier one) is discarded before touching disk.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+pub(crate) fn mark_session_finished(session_gen: u64) {
+    FINISHED_GEN.fetch_max(session_gen, Ordering::SeqCst);
+}
+
+/// Records an observation for `game_id` after a session ends or at a live
+/// pause/background checkpoint.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+pub(crate) fn record_observation(
+    app: &AppHandle,
+    game_id: &str,
+    observation: adv_shell::SaveObservation,
+    mode: MergeMode,
+    is_checkpoint: bool,
+    session_gen: u64,
+) {
+    if mode == MergeMode::Disabled {
+        return;
+    }
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let _guard = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if is_checkpoint && session_gen <= FINISHED_GEN.load(Ordering::SeqCst) {
+        return;
+    }
+    let obs: Observation = observation.into();
+    let mut profile = load_profile(&data_dir, game_id);
+    let now = library::now();
+    if merge_observation(&mut profile, &obs, mode, now, is_checkpoint) {
+        if let Err(error) = save_profile(&data_dir, game_id, &profile) {
+            eprintln!("could not save profile for {game_id}: {error}");
+            return;
+        }
+        if mode == MergeMode::MainGame {
+            let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
+            arbitrate_cross_game(&data_dir, game_id, &games);
+        }
+    }
+}
+
+/// Measures a resolved host file or directory (without following symlinks).
+fn measure_resolved(path: &Path) -> (bool, usize, u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (false, 0, 0);
+    };
+    if meta.file_type().is_symlink() {
+        return (false, 0, 0);
+    }
+    if meta.is_file() {
+        return (true, 1, meta.len());
+    }
+    if !meta.is_dir() {
+        return (false, 0, 0);
+    }
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                count += 1;
+                bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            }
+        }
+    }
+    (true, count, bytes)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedLocationView {
+    #[serde(flatten)]
+    pub location: TrackedLocation,
+    pub exists: bool,
+    pub file_count: usize,
+    pub bytes: u64,
+    pub host_path: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProfileView {
+    pub game_id: String,
+    pub locations: Vec<ResolvedLocationView>,
+    pub registry_keys: Vec<TrackedRegistryKey>,
+    pub candidates: Vec<TrackedCandidate>,
+    pub ignored: Vec<IgnoredRule>,
+    pub updated_at: u64,
+}
+
+fn drive_c_for(app: &AppHandle) -> PathBuf {
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+    if let Ok(drive) = crate::drive::drive(app) {
+        return drive;
+    }
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join("wine/drive_c"))
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SaveProfileView> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let drive_c = drive_c_for(&app);
+    let game = {
+        let state = app.state::<Mutex<Library>>();
+        let lib = state.lock().unwrap();
+        lib.metadata_target(&game_id).map_err(|e| e.to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = load_profile(&data_dir, &game_id);
+        let locations: Vec<ResolvedLocationView> = profile
+            .locations
+            .iter()
+            .map(|loc| {
+                let host = resolve_host_path(
+                    loc.anchor,
+                    &loc.path,
+                    &game.folder,
+                    &drive_c,
+                    game.program_files.as_deref(),
+                );
+                let (exists, file_count, bytes) = host
+                    .as_deref()
+                    .map(measure_resolved)
+                    .unwrap_or((false, 0, 0));
+                ResolvedLocationView {
+                    location: loc.clone(),
+                    exists,
+                    file_count,
+                    bytes,
+                    host_path: host,
+                }
+            })
+            .collect();
+
+        let mut candidates = profile.candidates.clone();
+        if locations.is_empty() {
+            for probed in static_candidates(&game.folder, &game.exe, &drive_c, library::now()) {
+                if !is_ignored(&profile, probed.anchor, &probed.path)
+                    && !candidates
+                        .iter()
+                        .any(|c| c.anchor == probed.anchor && ci_eq(&c.path, &probed.path))
+                {
+                    candidates.push(probed);
+                }
+            }
+        }
+
+        Ok(SaveProfileView {
+            game_id,
+            locations,
+            registry_keys: profile.registry_keys,
+            candidates,
+            ignored: profile.ignored,
+            updated_at: profile.updated_at,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_profile_ignore(
+    app: AppHandle,
+    game_id: String,
+    anchor: Anchor,
+    path: String,
+) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let clean = sanitize_rel_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profile = load_profile(&data_dir, &game_id);
+        if !profile
+            .ignored
+            .iter()
+            .any(|rule| rule.anchor == anchor && ci_eq(&rule.path, &clean))
+        {
+            profile.ignored.push(IgnoredRule {
+                anchor,
+                path: clean.clone(),
+            });
+        }
+        profile
+            .locations
+            .retain(|loc| !(loc.anchor == anchor && ci_is_under(&loc.path, &clean)));
+        profile
+            .candidates
+            .retain(|cand| !(cand.anchor == anchor && ci_is_under(&cand.path, &clean)));
+        profile.updated_at = library::now();
+        save_profile(&data_dir, &game_id, &profile).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_profile_unignore(
+    app: AppHandle,
+    game_id: String,
+    anchor: Anchor,
+    path: String,
+) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let clean = sanitize_rel_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profile = load_profile(&data_dir, &game_id);
+        profile
+            .ignored
+            .retain(|rule| !(rule.anchor == anchor && ci_eq(&rule.path, &clean)));
+        profile.updated_at = library::now();
+        save_profile(&data_dir, &game_id, &profile).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_profile_adopt_candidate(
+    app: AppHandle,
+    game_id: String,
+    anchor: Anchor,
+    path: String,
+    kind: LocationKind,
+) -> Reply<()> {
+    add_manual_location_impl(app, game_id, anchor, path, kind).await
+}
+
+#[tauri::command]
+pub async fn save_profile_add_manual(
+    app: AppHandle,
+    game_id: String,
+    anchor: Anchor,
+    path: String,
+    kind: LocationKind,
+) -> Reply<()> {
+    add_manual_location_impl(app, game_id, anchor, path, kind).await
+}
+
+async fn add_manual_location_impl(
+    app: AppHandle,
+    game_id: String,
+    anchor: Anchor,
+    path: String,
+    kind: LocationKind,
+) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let clean = sanitize_rel_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profile = load_profile(&data_dir, &game_id);
+        let now = library::now();
+        profile
+            .ignored
+            .retain(|rule| !(rule.anchor == anchor && ci_is_under(&clean, &rule.path)));
+        profile.candidates.retain(|cand| {
+            !(cand.anchor == anchor
+                && (ci_eq(&cand.path, &clean)
+                    || (kind == LocationKind::Directory && ci_is_under(&cand.path, &clean))))
+        });
+        if let Some(existing) = profile
+            .locations
+            .iter_mut()
+            .find(|loc| loc.anchor == anchor && ci_eq(&loc.path, &clean))
+        {
+            existing.kind = kind;
+            existing.source = TrackSource::Manual;
+            existing.enabled = true;
+            existing.last_seen_at = now;
+        } else {
+            profile.locations.push(TrackedLocation {
+                anchor,
+                path: clean.clone(),
+                kind,
+                source: TrackSource::Manual,
+                enabled: true,
+                observed_files: if kind == LocationKind::File {
+                    vec![clean]
+                } else {
+                    Vec::new()
+                },
+                last_seen_at: now,
+                write_count: 0,
+                shared_split: false,
+            });
+        }
+        profile
+            .locations
+            .sort_by_key(|a| (a.anchor, a.path.to_ascii_lowercase()));
+        profile.updated_at = now;
+        save_profile(&data_dir, &game_id, &profile).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_profile_remove_location(
+    app: AppHandle,
+    game_id: String,
+    anchor: Anchor,
+    path: String,
+) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let clean = sanitize_rel_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profile = load_profile(&data_dir, &game_id);
+        profile
+            .locations
+            .retain(|loc| !(loc.anchor == anchor && ci_eq(&loc.path, &clean)));
+        profile.updated_at = library::now();
+        save_profile(&data_dir, &game_id, &profile).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_profile_toggle_registry(
+    app: AppHandle,
+    game_id: String,
+    path: String,
+    enabled: bool,
+) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profile = load_profile(&data_dir, &game_id);
+        if let Some(key) = profile
+            .registry_keys
+            .iter_mut()
+            .find(|k| ci_eq(&k.path, &path))
+        {
+            key.enabled = enabled;
+            profile.updated_at = library::now();
+            save_profile(&data_dir, &game_id, &profile).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hitode-saves-{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(&dir).unwrap()
+    }
+
+    fn game(id: &str, folder: PathBuf, vndb_id: Option<&str>) -> LibraryGame {
+        LibraryGame {
+            id: id.into(),
+            title: id.into(),
+            folder,
+            exe: "game.exe".into(),
+            vndb: vndb_id.map(|vid| crate::vndb::Novel {
+                id: vid.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn merges_across_sessions_respects_ignored_and_subsumes_auto_children() {
+        let mut profile = SaveProfile::default();
+        profile.ignored.push(IgnoredRule {
+            anchor: Anchor::GameDir,
+            path: "debug.txt".into(),
+        });
+        profile.locations.push(TrackedLocation {
+            anchor: Anchor::GameDir,
+            path: "savedata/manual.sav".into(),
+            kind: LocationKind::File,
+            source: TrackSource::Manual,
+            enabled: true,
+            observed_files: vec!["savedata/manual.sav".into()],
+            last_seen_at: 100,
+            write_count: 0,
+            shared_split: false,
+        });
+
+        let first = Observation {
+            entries: vec![
+                ObservationEntry {
+                    anchor: Anchor::GameDir,
+                    path: "config.ini".into(),
+                    kind: LocationKind::File,
+                    observed_files: vec!["config.ini".into()],
+                },
+                ObservationEntry {
+                    anchor: Anchor::GameDir,
+                    path: "savedata/slot01.sav".into(),
+                    kind: LocationKind::File,
+                    observed_files: vec!["savedata/slot01.sav".into()],
+                },
+                ObservationEntry {
+                    anchor: Anchor::GameDir,
+                    path: "debug.txt".into(),
+                    kind: LocationKind::File,
+                    observed_files: vec!["debug.txt".into()],
+                },
+            ],
+            candidates: vec![],
+            registry_keys: vec![r"HKCU\Software\Brand\Game\Audio".into()],
+        };
+        assert!(merge_observation(
+            &mut profile,
+            &first,
+            MergeMode::MainGame,
+            200,
+            false
+        ));
+        assert_eq!(profile.locations.len(), 3);
+        assert!(profile.locations.iter().all(|l| l.path != "debug.txt"));
+
+        // Second session promotes `savedata` to Directory: auto child `slot01.sav`
+        // is absorbed while `manual.sav` stays intact, and ancestor registry key
+        // absorbs its auto child key.
+        let second = Observation {
+            entries: vec![ObservationEntry {
+                anchor: Anchor::GameDir,
+                path: "savedata".into(),
+                kind: LocationKind::Directory,
+                observed_files: vec!["savedata/slot02.sav".into()],
+            }],
+            candidates: vec![],
+            registry_keys: vec![r"HKCU\Software\Brand\Game".into()],
+        };
+        assert!(merge_observation(
+            &mut profile,
+            &second,
+            MergeMode::MainGame,
+            300,
+            false
+        ));
+        assert!(profile.locations.iter().any(|l| {
+            l.path == "savedata"
+                && l.kind == LocationKind::Directory
+                && l.observed_files == vec!["savedata/slot01.sav", "savedata/slot02.sav"]
+        }));
+        assert!(
+            profile
+                .locations
+                .iter()
+                .any(|l| l.path == "savedata/manual.sav" && l.source == TrackSource::Manual)
+        );
+        assert!(
+            !profile
+                .locations
+                .iter()
+                .any(|l| l.path == "savedata/slot01.sav")
+        );
+        assert_eq!(profile.registry_keys.len(), 1);
+        assert_eq!(profile.registry_keys[0].path, r"HKCU\Software\Brand\Game");
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn aux_program_mode_holds_new_writes_as_candidates_only() {
+        let mut profile = SaveProfile::default();
+        let obs = Observation {
+            entries: vec![ObservationEntry {
+                anchor: Anchor::GameDir,
+                path: "patch_output".into(),
+                kind: LocationKind::Directory,
+                observed_files: vec!["patch_output/a.dat".into()],
+            }],
+            candidates: vec![],
+            registry_keys: vec![r"HKCU\Software\Patcher".into()],
+        };
+        assert!(merge_observation(
+            &mut profile,
+            &obs,
+            MergeMode::AuxProgram,
+            100,
+            false
+        ));
+        assert!(profile.locations.is_empty());
+        assert!(profile.registry_keys.is_empty());
+        assert_eq!(profile.candidates.len(), 1);
+        assert_eq!(profile.candidates[0].reason, CandidateReason::AuxProgram);
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn cross_game_arbitration_splits_overlapping_shared_dirs_but_exempts_same_vndb() {
+        let data = unique_dir("arbitrate");
+        let g1 = game("game1", data.join("g1"), Some("v100"));
+        let g2 = game("game2", data.join("g2"), Some("v200"));
+        let g3 = game("game3", data.join("g3"), Some("v100"));
+
+        let mut p1 = SaveProfile::default();
+        merge_observation(
+            &mut p1,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/SharedEngine".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec!["AppData/Roaming/SharedEngine/g1.sav".into()],
+                }],
+                candidates: vec![],
+                registry_keys: vec![r"HKCU\Software\SharedEngine".into()],
+            },
+            MergeMode::MainGame,
+            10,
+            false,
+        );
+        save_profile(&data, "game1", &p1).unwrap();
+
+        let mut p2 = SaveProfile::default();
+        merge_observation(
+            &mut p2,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/SharedEngine".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec!["AppData/Roaming/SharedEngine/g2.sav".into()],
+                }],
+                candidates: vec![],
+                registry_keys: vec![r"HKCU\Software\SharedEngine".into()],
+            },
+            MergeMode::MainGame,
+            20,
+            false,
+        );
+        save_profile(&data, "game2", &p2).unwrap();
+
+        // Game 3 shares VNDB v100 with Game 1 and uses its own unrelated dir.
+        let mut p3 = SaveProfile::default();
+        merge_observation(
+            &mut p3,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/SharedEngine".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec!["AppData/Roaming/SharedEngine/g3.sav".into()],
+                }],
+                candidates: vec![],
+                registry_keys: vec![],
+            },
+            MergeMode::MainGame,
+            30,
+            false,
+        );
+        save_profile(&data, "game3", &p3).unwrap();
+
+        // Arbitrating game1 against [g1, g2] splits both g1 and g2 into File entries.
+        arbitrate_cross_game(&data, "game1", &[g1.clone(), g2.clone()]);
+        let after1 = load_profile(&data, "game1");
+        let after2 = load_profile(&data, "game2");
+        assert_eq!(after1.locations.len(), 1);
+        assert_eq!(after1.locations[0].kind, LocationKind::File);
+        assert_eq!(
+            after1.locations[0].path,
+            "AppData/Roaming/SharedEngine/g1.sav"
+        );
+        assert!(after1.locations[0].shared_split);
+        assert!(after1.registry_keys[0].shared_conflict);
+
+        assert_eq!(after2.locations.len(), 1);
+        assert_eq!(after2.locations[0].kind, LocationKind::File);
+        assert_eq!(
+            after2.locations[0].path,
+            "AppData/Roaming/SharedEngine/g2.sav"
+        );
+        assert!(after2.locations[0].shared_split);
+        assert!(after2.registry_keys[0].shared_conflict);
+
+        // Arbitrating game3 against game1 alone (same VNDB v100) keeps game3's directory intact.
+        arbitrate_cross_game(&data, "game3", &[g1, g3]);
+        let after3 = load_profile(&data, "game3");
+        assert_eq!(after3.locations[0].kind, LocationKind::Directory);
+        assert!(!after3.locations[0].shared_split);
+
+        let _ = fs::remove_dir_all(data);
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn arbitration_preserves_clean_child_dirs_and_flags_registry_prefix_overlaps() {
+        let data = unique_dir("arbitrate-clean-child");
+        let g1 = game("game1", data.join("g1"), Some("v1"));
+        let g2 = game("game2", data.join("g2"), Some("v2"));
+        let g3 = game("game3", data.join("g3"), Some("v3"));
+
+        let mut p1 = SaveProfile::default();
+        merge_observation(
+            &mut p1,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/Brand".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec!["AppData/Roaming/Brand/Game1/a.sav".into()],
+                }],
+                candidates: vec![],
+                registry_keys: vec![r"HKCU\Software\Brand".into()],
+            },
+            MergeMode::MainGame,
+            10,
+            false,
+        );
+        save_profile(&data, "game1", &p1).unwrap();
+
+        let mut p2 = SaveProfile::default();
+        merge_observation(
+            &mut p2,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/Brand/Game2".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec!["AppData/Roaming/Brand/Game2/b.sav".into()],
+                }],
+                candidates: vec![],
+                registry_keys: vec![r"HKCU\Software\Brand\Game2".into()],
+            },
+            MergeMode::MainGame,
+            20,
+            false,
+        );
+        save_profile(&data, "game2", &p2).unwrap();
+
+        let mut p3 = SaveProfile::default();
+        merge_observation(
+            &mut p3,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/Brand/Game3".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec!["AppData/Roaming/Brand/Game3/c.sav".into()],
+                }],
+                candidates: vec![],
+                registry_keys: vec![],
+            },
+            MergeMode::MainGame,
+            30,
+            false,
+        );
+        save_profile(&data, "game3", &p3).unwrap();
+
+        arbitrate_cross_game(&data, "game2", &[g1.clone(), g2.clone(), g3.clone()]);
+        let after1 = load_profile(&data, "game1");
+        let after2 = load_profile(&data, "game2");
+        let after3 = load_profile(&data, "game3");
+
+        // Overly broad parent `Brand` splits into its concrete file.
+        assert_eq!(after1.locations.len(), 1);
+        assert_eq!(after1.locations[0].kind, LocationKind::File);
+        assert_eq!(
+            after1.locations[0].path,
+            "AppData/Roaming/Brand/Game1/a.sav"
+        );
+        assert!(after1.locations[0].shared_split);
+        // Clean child directories `Brand/Game2` and `Brand/Game3` stay intact!
+        assert_eq!(after2.locations[0].kind, LocationKind::Directory);
+        assert_eq!(after2.locations[0].path, "AppData/Roaming/Brand/Game2");
+        assert!(!after2.locations[0].shared_split);
+        assert_eq!(after3.locations[0].kind, LocationKind::Directory);
+        assert_eq!(after3.locations[0].path, "AppData/Roaming/Brand/Game3");
+        // Ancestor/descendant registry keys are both marked conflicted.
+        assert!(after1.registry_keys[0].shared_conflict);
+        assert!(after2.registry_keys[0].shared_conflict);
+
+        // Subsequent session of game1 observing `Brand` again must NOT re-promote
+        // it back into a Directory; new files stay split.
+        let mut p1_next = after1;
+        merge_observation(
+            &mut p1_next,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/Brand".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec![
+                        "AppData/Roaming/Brand/Game1/a.sav".into(),
+                        "AppData/Roaming/Brand/Game1/b.sav".into(),
+                    ],
+                }],
+                candidates: vec![],
+                registry_keys: vec![],
+            },
+            MergeMode::MainGame,
+            40,
+            false,
+        );
+        assert_eq!(p1_next.locations.len(), 2);
+        assert!(
+            p1_next
+                .locations
+                .iter()
+                .all(|l| l.kind == LocationKind::File && l.shared_split)
+        );
+
+        let _ = fs::remove_dir_all(data);
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn checkpoint_does_not_inflate_write_count_or_rewrite_unchanged_profile() {
+        let mut profile = SaveProfile::default();
+        let obs = Observation {
+            entries: vec![ObservationEntry {
+                anchor: Anchor::GameDir,
+                path: "save".into(),
+                kind: LocationKind::Directory,
+                observed_files: vec!["save/slot01.sav".into()],
+            }],
+            candidates: vec![],
+            registry_keys: vec![r"HKCU\Software\Game".into()],
+        };
+        assert!(merge_observation(
+            &mut profile,
+            &obs,
+            MergeMode::MainGame,
+            100,
+            false
+        ));
+        assert_eq!(profile.locations[0].write_count, 1);
+
+        // Unchanged pause checkpoint returns false and preserves write_count.
+        assert!(!merge_observation(
+            &mut profile,
+            &obs,
+            MergeMode::MainGame,
+            200,
+            true
+        ));
+        assert_eq!(profile.locations[0].write_count, 1);
+        assert_eq!(profile.updated_at, 100);
+
+        // Checkpoint with a brand-new observed file updates observed_files without bumping write_count.
+        let obs2 = Observation {
+            entries: vec![ObservationEntry {
+                anchor: Anchor::GameDir,
+                path: "save".into(),
+                kind: LocationKind::Directory,
+                observed_files: vec!["save/slot01.sav".into(), "save/slot02.sav".into()],
+            }],
+            candidates: vec![],
+            registry_keys: vec![r"HKCU\Software\Game".into()],
+        };
+        assert!(merge_observation(
+            &mut profile,
+            &obs2,
+            MergeMode::MainGame,
+            300,
+            true
+        ));
+        assert_eq!(profile.locations[0].write_count, 1);
+        assert_eq!(
+            profile.locations[0].observed_files,
+            vec!["save/slot01.sav", "save/slot02.sav"]
+        );
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn resolve_host_path_rejects_symlink_escapes_outside_anchor_root() {
+        let root = unique_dir("symlink-escape");
+        let game_dir = root.join("game");
+        let outside = root.join("outside");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        fs::write(outside.join("secret.txt"), b"nope").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, game_dir.join("save")).unwrap();
+            assert_eq!(
+                resolve_host_path(
+                    Anchor::GameDir,
+                    "save/secret.txt",
+                    &game_dir,
+                    &drive_c,
+                    None
+                ),
+                None
+            );
+            assert_eq!(
+                resolve_host_path(Anchor::GameDir, "save", &game_dir, &drive_c, None),
+                None
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn static_probe_finds_game_save_dir_and_silkys_profile_and_rejects_traversal() {
+        let root = unique_dir("probe");
+        let game_dir = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(game_dir.join("SaveData")).unwrap();
+        fs::write(game_dir.join("demo_inst.xml"), "<xml/>").unwrap();
+        fs::create_dir_all(drive_c.join("users/player/AppData/Roaming/SilkysPlus/demo")).unwrap();
+
+        let probed = static_candidates(&game_dir, "demo.exe", &drive_c, 42);
+        assert_eq!(probed.len(), 2);
+        assert_eq!(probed[0].anchor, Anchor::GameDir);
+        assert_eq!(probed[0].path, "SaveData");
+        assert_eq!(probed[1].anchor, Anchor::UserProfile);
+        assert_eq!(probed[1].path, "AppData/Roaming/SilkysPlus/demo");
+
+        assert!(sanitize_rel_path("../escape").is_err());
+        assert!(sanitize_rel_path("save/../other").is_err());
+        assert!(sanitize_rel_path("").is_err());
+        assert_eq!(
+            sanitize_rel_path(r"save\slot01.dat").unwrap(),
+            "save/slot01.dat"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn corrupt_profile_moves_aside_and_recovers_empty() {
+        let data = unique_dir("corrupt");
+        let path = profile_path(&data, "broken").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{not valid json").unwrap();
+
+        let loaded = load_profile(&data, "broken");
+        assert!(loaded.locations.is_empty());
+        assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(data);
+    }
+}

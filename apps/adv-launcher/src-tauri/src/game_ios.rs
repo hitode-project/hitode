@@ -40,6 +40,9 @@ struct Host {
     view: Option<Rc<GameView>>,
     session: Option<Session>,
     game_id: Option<String>,
+    app: Option<AppHandle>,
+    save_mode: Option<crate::saves::MergeMode>,
+    session_gen: u64,
     playback: Option<Playback>,
     /// Shared lifecycle, audio focus and overlay pause gates.
     lifecycle: adv_shell::mobile::Lifecycle,
@@ -50,6 +53,20 @@ struct Host {
 }
 
 impl Host {
+    fn checkpoint_saves(&self) {
+        if let (Some(app), Some(session), Some(game_id), Some(mode)) =
+            (&self.app, &self.session, &self.game_id, self.save_mode)
+        {
+            crate::play::checkpoint_saves(
+                app.clone(),
+                game_id.clone(),
+                session.save_snapshot(),
+                mode,
+                self.session_gen,
+            );
+        }
+    }
+
     /// The game runs only while active, with audio focus and no overlay pause.
     fn apply_pause(&self) {
         if let Some(session) = &self.session {
@@ -193,6 +210,9 @@ fn lifecycle(active: bool) {
         claim_audio();
     }
     HOST.with_borrow_mut(|host| {
+        if !active {
+            host.checkpoint_saves();
+        }
         host.lifecycle.set_resumed(active);
         if let Some(session) = &host.session {
             session.set_active(active);
@@ -355,7 +375,7 @@ pub async fn start_game(
         .await?;
     let exe = folder.join(exe.file_name().unwrap());
     let script = playback.script();
-    let (options, console) = playback
+    let (options, console, save_mode) = playback
         .prepare(
             window.app_handle(),
             &id,
@@ -385,6 +405,7 @@ pub async fn start_game(
             let finished_window = host_window.clone();
             let started_at = Instant::now();
             let game_id_for_host = id.clone();
+            let session_gen = crate::play::next_session_gen();
             let session = Session::new_with_execution(
                 view,
                 options,
@@ -394,6 +415,7 @@ pub async fn start_game(
                     let ended = HOST.with_borrow_mut(|host| {
                         host.playback.take();
                         host.game_id = None;
+                        host.save_mode = None;
                         if let Some(container) = &host.container {
                             container.set_game(None);
                         }
@@ -402,7 +424,15 @@ pub async fn start_game(
                     drop(ended);
                     crate::gamepad::on_pause_or_stop();
                     set_game_mode(false);
-                    crate::play::finished(&finished_window, id, result, started_at);
+                    crate::play::finished(
+                        &finished_window,
+                        id,
+                        result,
+                        started_at,
+                        save_mode,
+                        session_gen,
+                        None,
+                    );
                 }),
                 &host_window.state::<adv_shell::Execution>(),
             );
@@ -429,6 +459,9 @@ pub async fn start_game(
             crate::play::started(console);
             host.session = Some(session);
             host.game_id = Some(game_id_for_host);
+            host.app = Some(host_window.app_handle().clone());
+            host.save_mode = Some(save_mode);
+            host.session_gen = session_gen;
             host.playback = Some(playback);
             host.lifecycle.set_overlay_pause(false);
             host.apply_pause();
@@ -501,7 +534,19 @@ pub async fn post_text(window: WebviewWindow, text: String) -> Result<usize, Str
 #[tauri::command]
 pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), String> {
     on_ui(window.app_handle(), move || {
-        with_session(|host, _| {
+        with_session(|host, session| {
+            if paused
+                && let (Some(app), Some(game_id), Some(mode)) =
+                    (&host.app, &host.game_id, host.save_mode)
+            {
+                crate::play::checkpoint_saves(
+                    app.clone(),
+                    game_id.clone(),
+                    session.save_snapshot(),
+                    mode,
+                    host.session_gen,
+                );
+            }
             host.lifecycle.set_overlay_pause(paused);
         })?;
         HOST.with_borrow(Host::apply_pause);

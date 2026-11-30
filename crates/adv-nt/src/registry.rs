@@ -447,6 +447,7 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if disposition != 0 {
             write_u32(env, disposition, created)?;
         }
+        crate::journal::on_registry_create(env, reply.hkey, options);
         Ok(())
     })())
 }
@@ -546,7 +547,9 @@ pub fn set_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&name, &value], &mut [])?;
-        status::check(reply.header.error)
+        status::check(reply.header.error)?;
+        crate::journal::on_registry_write(env, key);
+        Ok(())
     })())
 }
 
@@ -688,7 +691,9 @@ pub fn delete_value(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&bytes(&name)], &mut [])?;
-        status::check(reply.header.error)
+        status::check(reply.header.error)?;
+        crate::journal::on_registry_write(env, key);
+        Ok(())
     })())
 }
 
@@ -887,7 +892,9 @@ pub fn rename(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[&name], &mut [])?;
-        status::check(reply.header.error)
+        status::check(reply.header.error)?;
+        crate::journal::on_registry_rename(env, args[0]);
+        Ok(())
     })())
 }
 
@@ -1214,6 +1221,55 @@ impl<'a> Client<'a> {
         let result = self.list_subkeys(hkey);
         let _ = self.close(hkey);
         result
+    }
+
+    /// Returns true if `root_key` or any descendant subkey contains at least
+    /// one value, without reading value payloads.
+    pub fn has_any_value(&mut self, root_key: &str) -> Result<bool, Error> {
+        let hkey = match self.open_key(0, KEY_READ, root_key) {
+            Ok(hkey) => hkey,
+            Err(Error::Status(status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND)) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut request = EnumKeyRequest {
+            hkey,
+            index: -1,
+            info_class: KEY_FULL_INFORMATION,
+            ..Default::default()
+        };
+        let info = self.call(&mut request, &[], &mut []);
+        let (values, subkeys_count) = match info {
+            Ok((reply, _)) => match reply.header.error {
+                status::SUCCESS | BUFFER_OVERFLOW => (reply.values, reply.subkeys),
+                error => {
+                    let _ = self.close(hkey);
+                    return Err(error.into());
+                }
+            },
+            Err(error) => {
+                let _ = self.close(hkey);
+                return Err(error);
+            }
+        };
+        if values > 0 {
+            let _ = self.close(hkey);
+            return Ok(true);
+        }
+        if subkeys_count <= 0 {
+            let _ = self.close(hkey);
+            return Ok(false);
+        }
+        let subkeys = self.list_subkeys(hkey);
+        let _ = self.close(hkey);
+        for sub in subkeys? {
+            let child = format!("{root_key}\\{sub}");
+            if self.has_any_value(&child)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Snapshots every key and value beneath `root_key`, or empty if absent.

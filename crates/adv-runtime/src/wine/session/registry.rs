@@ -184,7 +184,7 @@ struct WatchedSnapshot {
     hkcu_vendor: BTreeMap<String, TreeSnapshot>,
 }
 
-const SKIPPED_SOFTWARE_SUBKEYS: &[&str] = &[
+pub(super) const SKIPPED_SOFTWARE_SUBKEYS: &[&str] = &[
     "classes",
     "clients",
     "microsoft",

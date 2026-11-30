@@ -22,6 +22,7 @@ pub mod file;
 pub mod identity;
 pub mod image;
 pub mod information;
+pub mod journal;
 pub mod kuser;
 pub mod memory;
 pub mod native;
