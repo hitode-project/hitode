@@ -83,8 +83,9 @@ struct Entry {
     debug: TextDebug,
 }
 
-enum Submission {
+enum Submission<'a> {
     Sentence(Entry),
+    Drawing(Entry, Vec<&'a Placement>),
     Playback(u64, Playback),
 }
 
@@ -443,7 +444,7 @@ impl Output {
             ..
         } in placed.values()
         {
-            let mut group: Vec<_> = placed
+            let group: Vec<_> = placed
                 .values()
                 .filter(|p| p.caller == *caller && p.window == *window && p.rect[0] == rect[0])
                 .collect();
@@ -451,9 +452,6 @@ impl Output {
                 continue;
             }
             let stream = key(images, *caller, TextSource::Host);
-            if self.observe_recall(stream, &mut group) {
-                continue;
-            }
             let assigned = role(Signals {
                 group: group.len(),
                 page: dialogue == Some(*rect),
@@ -469,24 +467,27 @@ impl Output {
             });
             submissions.push((
                 *last_line,
-                Submission::Sentence(Entry {
-                    stream,
-                    source: TextSource::Host,
-                    role: assigned,
-                    text: text.clone(),
-                    visible: (!visible.is_empty()).then(|| visible.clone()),
-                    ruby: Vec::new(),
-                    choices: if assigned == Role::Choice {
-                        group.into_iter().map(|p| p.text.clone()).collect()
-                    } else {
-                        Vec::new()
+                Submission::Drawing(
+                    Entry {
+                        stream,
+                        source: TextSource::Host,
+                        role: assigned,
+                        text: text.clone(),
+                        visible: (!visible.is_empty()).then(|| visible.clone()),
+                        ruby: Vec::new(),
+                        choices: if assigned == Role::Choice {
+                            group.iter().map(|p| p.text.clone()).collect()
+                        } else {
+                            Vec::new()
+                        },
+                        rect: Some(*rect),
+                        debug: TextDebug {
+                            source_chain: &["host font", "drawing coordinates"],
+                            ..TextDebug::default()
+                        },
                     },
-                    rect: Some(*rect),
-                    debug: TextDebug {
-                        source_chain: &["host font", "drawing coordinates"],
-                        ..TextDebug::default()
-                    },
-                }),
+                    group,
+                ),
             ));
         }
         for capture in captures {
@@ -626,6 +627,11 @@ impl Output {
         for (_, submission) in submissions {
             match submission {
                 Submission::Sentence(entry) => self.deliver(entry),
+                Submission::Drawing(entry, mut group) => {
+                    if !self.observe_recall(entry.stream, &mut group) {
+                        self.deliver(entry);
+                    }
+                }
                 Submission::Playback(source, event) => self.observe_playback(source, event),
             }
         }
@@ -797,8 +803,7 @@ mod tests {
 
     // spec: WINE-UNIX-15
     #[test]
-    fn recall_corrects_existing_roles_without_reexporting() {
-        let mut output = Output::default();
+    fn recall_detects_both_append_times_and_excludes_dictionary_entries() {
         let submit = |output: &mut Output, id, role, text: &str| {
             output.deliver(Entry {
                 stream: id,
@@ -812,32 +817,50 @@ mod tests {
                 debug: TextDebug::default(),
             });
         };
-        submit(&mut output, 2, Role::Aside, "あえ。");
-        submit(&mut output, 2, Role::Aside, "あお。");
-        submit(&mut output, 3, Role::Dictionary, "説明");
-        let rows = ["あえ。", "あお。"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, text)| Placement {
+        for append_on_page in [false, true] {
+            let mut output = Output::default();
+            let mut view = Vec::new();
+            let row = |index: i64, text: &str| Placement {
                 caller: 4,
-                rect: [0, index as i64 * 10, 30, (index + 1) as i64 * 10],
+                rect: [0, index * 10, 30, (index + 1) * 10],
                 text: text.into(),
                 visible: text.into(),
                 last_line: index as u64,
                 window: 4,
                 viewport_height: 100,
-            })
-            .collect::<Vec<_>>();
-        assert!(output.observe_recall(4, &mut [&rows[0], &rows[1]]));
-        assert_eq!(output.history(2).len(), 2);
-        assert!(
-            output
-                .history(2)
-                .iter()
-                .all(|entry| entry.role == Role::Dialogue)
-        );
-        assert_eq!(output.history(3)[0].role, Role::Dictionary);
-        assert!(output.take().is_empty());
+            };
+
+            for (index, line) in [(0, "あえ。"), (1, "あお。")] {
+                submit(&mut output, 2, Role::Aside, line);
+                let entry = row(index, line);
+                if append_on_page {
+                    // A separate active block supplies the page heuristic.
+                    submit(
+                        &mut output,
+                        10 + index as u64,
+                        Role::Aside,
+                        "Selected panel",
+                    );
+                    assert_eq!(view.len(), index as usize);
+                    output.input(0x100, 0x22, None);
+                }
+                view.push(entry);
+            }
+            submit(&mut output, 3, Role::Dictionary, "説明");
+            let dictionary = row(1, "説明");
+            assert!(!output.observe_recall(4, &mut [&view[0], &dictionary]));
+            assert_eq!(output.history(2)[0].role, Role::Aside);
+            assert!(output.observe_recall(4, &mut [&view[1], &view[0]]));
+            assert_eq!(output.history(2).len(), 2);
+            assert!(
+                output
+                    .history(2)
+                    .iter()
+                    .all(|entry| entry.role == Role::Dialogue)
+            );
+            assert_eq!(output.history(3)[0].role, Role::Dictionary);
+            assert!(output.take().is_empty());
+        }
     }
 
     // spec: WINE-UNIX-15
