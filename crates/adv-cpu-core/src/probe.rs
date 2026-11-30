@@ -323,7 +323,7 @@ pub struct Counts {
     /// Started REP instructions the thread left before they completed.
     pub abandoned: u64,
     pub stale: u64,
-    /// Bytes read, including those after a found terminator in a sampled span.
+    /// Bytes read, including a terminator when found.
     pub bytes: u64,
     /// Bytes verified when admitting learned code dependencies.
     pub dependency_bytes: u64,

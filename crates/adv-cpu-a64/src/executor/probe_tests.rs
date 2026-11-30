@@ -1,4 +1,4 @@
-//! Authored programs run probed instructions in the interpreter
+//! Authored programs run probed instructions in the interpreter and native code
 //! (EXEC-PROBE-1): one hit per committed instruction, in order with host
 //! calls, none for faulting attempts, and one for a REP across slices.
 use super::*;
@@ -381,7 +381,7 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
                 CODE,
                 &code[..5],
                 Timing::Outputs,
-                at(Some(ESI), 0, Length::Bytes(2)),
+                at(Some(ESI), 0, Length::Terminated { unit: 1 }),
             )
         } else {
             probe(1, selection, &[0x8b, 0x06], Timing::Outputs, None)
@@ -390,7 +390,7 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
         let compilations = cpu.stats.compilations;
         #[cfg(native)]
         let learning_calls = cpu.native.as_ref().unwrap().diagnostics.probe_calls;
-        let (hits, bytes) = if whole { (1, 2) } else { (12, 0) };
+        let (hits, bytes) = if whole { (1, 3) } else { (12, 0) };
         for _ in 0..4 {
             log.borrow_mut().clear();
             cpu.state.eip = CODE;
@@ -410,7 +410,7 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
                 panic!("{log:?}");
             };
             assert_eq!(hit.bytes(0), b"Hi");
-            assert_eq!(hit.spans[0].unwrap().end, End::Complete);
+            assert_eq!(hit.spans[0].unwrap().end, End::Terminated);
         }
         #[cfg(native)]
         {
@@ -426,6 +426,10 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
         #[cfg(not(native))]
         assert_eq!(cpu.stats.compilations, compilations);
         let compilations = cpu.stats.compilations;
+        let invalidations = cpu.stats.invalidations;
+        let faults = cpu.faults.values().sum::<u64>();
+        #[cfg(native)]
+        let interpreted = cpu.stats.interpreter_instructions;
         #[cfg(native)]
         let calls = cpu.native.as_ref().unwrap().diagnostics.probe_calls;
         cpu.state.eip = CODE;
@@ -451,6 +455,12 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
             hits
         );
         assert_eq!(cpu.stats.compilations, compilations);
+        assert_eq!(cpu.stats.invalidations, invalidations);
+        assert_eq!(cpu.faults.values().sum::<u64>(), faults);
+        assert_eq!(after.failed, counts.failed);
+        assert_eq!(after.lost, counts.lost);
+        #[cfg(native)]
+        assert_eq!(cpu.stats.interpreter_instructions, interpreted);
         assert_eq!(cpu.memory.epoch, epochs);
         assert_eq!(cpu.memory.learning_writes(), windows);
     }
