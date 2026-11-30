@@ -128,6 +128,7 @@ static int control_case(void)
 }
 
 unsigned first_sample(const WCHAR *text, const BYTE *alpha, const RECT *rect);
+void submit_glyphs(const WCHAR *text, BYTE *command, const RECT *rect);
 __asm__(".text\n"
         ".globl _first_sample\n"
         "_first_sample:\n"
@@ -139,13 +140,20 @@ __asm__(".text\n"
         "  movzbl (%edx), %eax\n"
         "  popl %edi\n"
         "  popl %esi\n"
+        "  ret\n"
+        ".globl _submit_glyphs\n"
+        "_submit_glyphs:\n"
+        "  movl 4(%esp), %eax\n"
+        "  movl 8(%esp), %edx\n"
+        "  movl 12(%esp), %ecx\n"
+        "  movb $4, 8(%edx)\n"
         "  ret\n");
 
-static void paint_glyph_line(const WCHAR *text, const BYTE *alpha, DWORD *pixels, const RECT *rect,
+static void paint_glyph_line(unsigned glyphs, const BYTE *alpha, DWORD *pixels, const RECT *rect,
                              const GLYPHMETRICS *metrics, unsigned sample)
 {
     const unsigned stride = (metrics->gmBlackBoxX + 3) & ~3u;
-    for (unsigned i = 0; text[i]; ++i) {
+    for (unsigned i = 0; i < glyphs; ++i) {
         for (unsigned y = 0; y < metrics->gmBlackBoxY; ++y) {
             for (unsigned x = 0; x < metrics->gmBlackBoxX; ++x) {
                 unsigned coverage = x || y ? alpha[y * stride + x] : sample;
@@ -155,7 +163,34 @@ static void paint_glyph_line(const WCHAR *text, const BYTE *alpha, DWORD *pixels
     }
 }
 
-static int glyph_case(BOOL prewarm)
+struct render_queue {
+    HANDLE ready, done;
+    BYTE *command;
+    DWORD *pixels;
+    HDC drawing, visible;
+    RECT rect;
+    GLYPHMETRICS metrics;
+};
+
+static DWORD WINAPI render_commands(void *arg)
+{
+    const struct render_queue *queue = arg;
+    for (int frame = -1; frame < 2; ++frame) {
+        if (WaitForSingleObject(queue->ready, INFINITE) != WAIT_OBJECT_0) return 32;
+        BYTE sample = *(volatile BYTE *)queue->command;
+        if (frame >= 0) {
+            PatBlt(queue->drawing, 0, 0, 160, 96, BLACKNESS);
+            paint_glyph_line(queue->command[8], queue->command, queue->pixels, &queue->rect,
+                             &queue->metrics, sample);
+            if (!BitBlt(queue->visible, 0, 0, 160, 96, queue->drawing, 0, 0, SRCCOPY)) return 33;
+            GdiFlush();
+        }
+        SetEvent(queue->done);
+    }
+    return 0;
+}
+
+static int glyph_case(BOOL prewarm, BOOL threaded)
 {
     if (!AddFontResourceExW(L"cff.otf", FR_PRIVATE, NULL)) return 24;
     HDC dc = CreateCompatibleDC(NULL);
@@ -182,11 +217,32 @@ static int glyph_case(BOOL prewarm)
     }
     const WCHAR *lines[] = {L"\x3042\x3043\x3042\x3043", L"\x3042\x3042\x3043\x3042"};
     const RECT rect = {4, 55, 80, 75};
+    if (threaded) {
+        struct render_queue queue = {
+            CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL),
+            cache, pixels, drawing, visible, rect, metrics,
+        };
+        if (!queue.ready || !queue.done) return 34;
+        HANDLE renderer = CreateThread(NULL, 0, render_commands, &queue, 0, NULL);
+        if (!renderer) return 35;
+        for (int step = -1; step < 2; ++step) {
+            if (step >= 0) submit_glyphs(lines[step], cache, &rect);
+            if (!SetEvent(queue.ready) || WaitForSingleObject(queue.done, 5000) != WAIT_OBJECT_0)
+                return 36;
+        }
+        DWORD result;
+        if (WaitForSingleObject(renderer, 5000) != WAIT_OBJECT_0 ||
+            !GetExitCodeThread(renderer, &result)) return 37;
+        CloseHandle(renderer);
+        CloseHandle(queue.ready);
+        CloseHandle(queue.done);
+        return result;
+    }
     const BYTE *alpha = prewarm ? cache : glyph;
     for (unsigned i = 0; i < ARRAYSIZE(lines); ++i) {
         PatBlt(drawing, 0, 0, 160, 96, BLACKNESS);
         unsigned coverage = first_sample(lines[i], alpha, &rect);
-        paint_glyph_line(lines[i], alpha, pixels, &rect, &metrics, coverage);
+        paint_glyph_line(lstrlenW(lines[i]), alpha, pixels, &rect, &metrics, coverage);
         if (!BitBlt(visible, 0, 0, 160, 96, drawing, 0, 0, SRCCOPY)) return 28;
         GdiFlush();
         Sleep(1);
@@ -200,8 +256,9 @@ int main(void)
     if (GetFileAttributesA("text-hook-host-draw") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE, FALSE);
     if (GetFileAttributesA("text-hook-host-blocks") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE, TRUE);
     if (GetFileAttributesA("text-hook-host-control") != INVALID_FILE_ATTRIBUTES) return control_case();
-    if (GetFileAttributesA("text-hook-host-glyph") != INVALID_FILE_ATTRIBUTES) return glyph_case(FALSE);
-    if (GetFileAttributesA("text-hook-host-glyph-copy") != INVALID_FILE_ATTRIBUTES) return glyph_case(TRUE);
+    if (GetFileAttributesA("text-hook-host-glyph") != INVALID_FILE_ATTRIBUTES) return glyph_case(FALSE, FALSE);
+    if (GetFileAttributesA("text-hook-host-glyph-copy") != INVALID_FILE_ATTRIBUTES) return glyph_case(TRUE, FALSE);
+    if (GetFileAttributesA("text-hook-host-glyph-queue") != INVALID_FILE_ATTRIBUTES) return glyph_case(TRUE, TRUE);
     struct out out;
     DWORD *pixels;
     HDC dc = dib_dc(160, 96, &pixels);

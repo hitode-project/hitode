@@ -53,7 +53,16 @@ impl GlyphCode {
 
 enum Source {
     Cmap(Vec<u8>),
-    Glyph { code: GlyphCode, copied: bool },
+    Glyph {
+        code: GlyphCode,
+        copied: Option<ObservationCount>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ObservationCount {
+    stops: u32,
+    faults: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +98,7 @@ enum WriteTarget {
         len: u32,
         code: GlyphCode,
         anchor: u32,
+        reads: ObservationCount,
     },
     Buffer {
         address: u32,
@@ -501,10 +511,7 @@ pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: Glyph
             env.cpu,
             address,
             len,
-            Source::Glyph {
-                code,
-                copied: false,
-            },
+            Source::Glyph { code, copied: None },
             anchor,
         );
     }
@@ -628,24 +635,38 @@ impl Learning {
             .flatten();
         let copy = if read.matched
             && captured.is_none()
-            && let Source::Glyph {
-                code,
-                copied: false,
-            } = &watch.source
+            && let Source::Glyph { code, copied: None } = &watch.source
         {
-            copied_to(cpu, watch, read).map(|(to, len)| (to, len, code.clone()))
+            copied_to(cpu, watch, read).map(|(to, len)| {
+                (
+                    to,
+                    len,
+                    code.clone(),
+                    ObservationCount {
+                        stops: watch.stops,
+                        faults: watch.faults,
+                    },
+                )
+            })
         } else {
             None
         };
         let queue = if read.matched
             && captured.is_none()
-            && let Source::Glyph { code, copied: true } = &watch.source
+            && let Source::Glyph {
+                code,
+                copied: Some(copy),
+            } = &watch.source
         {
             Some(WriteTarget::Queue {
                 address: watch.address,
                 len: watch.len,
                 code: code.clone(),
                 anchor,
+                reads: ObservationCount {
+                    stops: copy.stops + watch.stops,
+                    faults: copy.faults + watch.faults,
+                },
             })
         } else {
             None
@@ -657,8 +678,17 @@ impl Learning {
             cpu.unwatch_reads(watch.id);
             self.watched.swap_remove(index);
         }
-        if let Some((to, len, code)) = copy {
-            self.watch(cpu, to, len, Source::Glyph { code, copied: true }, anchor);
+        if let Some((to, len, code, count)) = copy {
+            self.watch(
+                cpu,
+                to,
+                len,
+                Source::Glyph {
+                    code,
+                    copied: Some(count),
+                },
+                anchor,
+            );
         }
         if let Some(queue) = queue {
             self.watch_write(cpu, queue);
@@ -738,6 +768,10 @@ impl Learning {
         let copy_fault = match target {
             WriteTarget::Buffer { copy_fault, .. } => copy_fault,
             _ => None,
+        };
+        let reads = match target {
+            WriteTarget::Queue { reads, .. } => reads,
+            _ => ObservationCount::default(),
         };
         let (source, pointer, codes, stream_site, anchor) = match target {
             WriteTarget::Field {
@@ -837,9 +871,10 @@ impl Learning {
                     text,
                     ruby: Vec::new(),
                     source,
-                    learning_stops: 1 + advances + u32::from(copy_fault.is_some()),
+                    learning_stops: 1 + advances + reads.stops + u32::from(copy_fault.is_some()),
                     learning_faults: u32::from(write.fault)
                         + advance_faults
+                        + reads.faults
                         + u32::from(copy_fault == Some(true)),
                 });
             }
@@ -1129,12 +1164,16 @@ fn layout(
         }
         Source::Glyph { copied, .. } => (
             [None; 6],
-            if *copied {
+            if copied.is_some() {
                 LayoutSource::GlyphCopy
             } else {
                 LayoutSource::Glyph
             },
         ),
+    };
+    let copied = match &watch.source {
+        Source::Glyph { copied, .. } => copied.unwrap_or_default(),
+        Source::Cmap(_) => ObservationCount::default(),
     };
     let matches = |unit| match &watch.source {
         Source::Glyph { code, .. } => code.contains(unit),
@@ -1174,8 +1213,8 @@ fn layout(
                     text,
                     ruby: Vec::new(),
                     source,
-                    learning_stops: watch.stops,
-                    learning_faults: watch.faults,
+                    learning_stops: watch.stops + copied.stops,
+                    learning_faults: watch.faults + copied.faults,
                 };
                 return Some((captured, field));
             }
@@ -1490,7 +1529,7 @@ mod tests {
             16,
             Source::Glyph {
                 code: GlyphCode::Mapped(Rc::from([0x3043, 0x3042])),
-                copied: false,
+                copied: None,
             },
             0,
         );
@@ -1625,7 +1664,7 @@ mod tests {
             16,
             Source::Glyph {
                 code: GlyphCode::Unicode(0x3042),
-                copied: false,
+                copied: None,
             },
             0,
         );
@@ -1706,7 +1745,7 @@ mod tests {
             32,
             Source::Glyph {
                 code: GlyphCode::Unicode(0x3042),
-                copied: true,
+                copied: Some(ObservationCount::default()),
             },
             0,
         );

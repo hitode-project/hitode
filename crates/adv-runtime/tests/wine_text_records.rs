@@ -442,6 +442,7 @@ fn recorded_during(
                 | "dwrite"
                 | "glyph"
                 | "glyph-copy"
+                | "glyph-queue"
                 | "control"
                 | "vertex"
                 | "texture"
@@ -985,43 +986,50 @@ fn directwrite_exports_a_drawn_layout_without_exporting_measurement_child() {
 // spec: WINE-UNIX-8 WINE-UNIX-15
 #[test]
 fn glyph_output_and_its_preloaded_copy_learn_from_the_first_line() {
+    for form in ["glyph", "glyph-copy"] {
+        glyph_fixture(form);
+    }
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn threaded_glyph_queue_learns_on_the_producer() {
+    glyph_fixture("glyph-queue");
+}
+
+fn glyph_fixture(form: &str) {
     if wine::dist().is_none() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("adv-glyph-hooks-{}", std::process::id()));
-    for form in ["glyph", "glyph-copy"] {
-        for run in ["cold", "warm", "off"] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "glyph_output_and_its_preloaded_copy_learn_from_the_first_line_child",
-                    "--nocapture",
-                ])
-                .env("ADV_TEXT_TEST_HOST_FORM", form)
-                .env("ADV_TEXT_TEST_RUN", run)
-                .env("ADV_TEXT_TEST_PREFIX", root.join(form))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{form}/{run}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+    let prefix = std::env::temp_dir().join(format!("adv-text-{form}-{}", std::process::id()));
+    let failure = ["cold", "warm", "off"].into_iter().find_map(|run| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "glyph_fixture_child", "--nocapture"])
+            .env("ADV_TEXT_TEST_HOST_FORM", form)
+            .env("ADV_TEXT_TEST_RUN", run)
+            .env("ADV_TEXT_TEST_PREFIX", &prefix)
+            .output()
+            .unwrap();
+        (!output.status.success()).then_some((run, output.stderr))
+    });
+    if prefix.exists() {
+        std::fs::remove_dir_all(prefix).unwrap();
     }
-    std::fs::remove_dir_all(root).unwrap();
+    if let Some((run, stderr)) = failure {
+        panic!("{form}/{run}: {}", String::from_utf8_lossy(&stderr));
+    }
 }
 
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
-fn glyph_output_and_its_preloaded_copy_learn_from_the_first_line_child() {
+fn glyph_fixture_child() {
     use adv_runtime::wine::session::Role;
 
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
     let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
     let enabled = run != "off";
+    let queued = form == "glyph-queue";
     let batch = recorded_at(
         "text-records.exe",
         false,
@@ -1031,7 +1039,12 @@ fn glyph_output_and_its_preloaded_copy_learn_from_the_first_line_child() {
         |session| {
             let output = session.take_text_output();
             let executor = session.machine.cpu.executor();
-            assert_eq!(executor.memory().learning_writes().opened, 0);
+            let writes = executor.memory().learning_writes();
+            let observations = u64::from(queued && run == "cold");
+            assert_eq!(
+                (writes.opened, writes.consumed, writes.protection_switches),
+                (observations, observations, observations * 2)
+            );
             if !enabled {
                 assert_eq!(session.exhausted_text_observations(), 0);
                 assert!(output.is_empty());
@@ -1060,12 +1073,22 @@ fn glyph_output_and_its_preloaded_copy_learn_from_the_first_line_child() {
             );
             if run == "cold" {
                 assert_eq!((first.debug.steady_hits, second.debug.steady_hits), (0, 1));
-                assert!((1..=32).contains(&first.debug.learning_stops));
+                let bounds = if queued {
+                    3..=65
+                } else if form == "glyph-copy" {
+                    2..=64
+                } else {
+                    1..=32
+                };
+                assert!(bounds.contains(&first.debug.learning_stops));
                 assert!(first.debug.learning_faults <= first.debug.learning_stops);
                 assert_eq!(
                     first.debug.source_chain.contains(&"guest copy"),
                     form == "glyph-copy"
                 );
+                if queued {
+                    assert_eq!(first.debug.source_chain, ["command slot", "producer store"]);
+                }
             } else {
                 assert_eq!((first.debug.steady_hits, second.debug.steady_hits), (1, 2));
                 assert_eq!(
