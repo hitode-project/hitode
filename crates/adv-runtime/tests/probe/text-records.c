@@ -224,7 +224,7 @@ struct render_queue {
 static DWORD WINAPI render_commands(void *arg)
 {
     const struct render_queue *queue = arg;
-    for (int frame = -1; frame < 2; ++frame) {
+    for (int frame = -1; frame < 3; ++frame) {
         if (WaitForSingleObject(queue->ready, INFINITE) != WAIT_OBJECT_0) return 32;
         BYTE sample = *(volatile BYTE *)queue->command;
         if (frame >= 0) {
@@ -265,7 +265,8 @@ static int glyph_case(BOOL prewarm, BOOL threaded)
         DWORD count = bytes;
         __asm__ volatile ("cld; rep movsb" : "+S" (source), "+D" (destination), "+c" (count) : : "memory");
     }
-    const WCHAR *lines[] = {L"\x3042\x3043\x3042\x3043", L"\x3042\x3042\x3043\x3042"};
+    const WCHAR *lines[] = {L"\x3042\x3043\x3042\x3043", L"\x3042\x3042\x3043\x3042",
+                            L"\x3043\x3042\x3043\x3042"};
     const RECT rect = {4, 55, 80, 75};
     if (threaded) {
         struct render_queue queue = {
@@ -275,7 +276,7 @@ static int glyph_case(BOOL prewarm, BOOL threaded)
         if (!queue.ready || !queue.done) return 34;
         HANDLE renderer = CreateThread(NULL, 0, render_commands, &queue, 0, NULL);
         if (!renderer) return 35;
-        for (int step = -1; step < 2; ++step) {
+        for (int step = -1; step < (int)ARRAYSIZE(lines); ++step) {
             if (step >= 0) submit_glyphs(lines[step], cache, &rect);
             if (!SetEvent(queue.ready) || WaitForSingleObject(queue.done, 5000) != WAIT_OBJECT_0)
                 return 36;

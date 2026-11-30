@@ -413,7 +413,7 @@ fn recorded_during(
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap_or_default();
     let host_frames = match form.as_str() {
         "out" | "draw" | "control" | "dwrite" => 1,
-        "glyph" | "glyph-copy" | "glyph-queue" => 2,
+        "glyph" | "glyph-copy" | "glyph-queue" => 3,
         "recall-display" | "recall-page" => 6,
         _ => 0,
     };
@@ -549,6 +549,14 @@ fn recorded_during(
     inspect(&mut session);
     let batch = session.take_text_records();
     assert_eq!(batch.dropped, 0);
+    drop(session);
+    drop(stdout);
+    if let Err(error) = std::fs::remove_dir_all(&root) {
+        eprintln!(
+            "could not remove synthetic fixture {}: {error}",
+            root.display()
+        );
+    }
     batch
 }
 
@@ -586,6 +594,47 @@ fn at_host_frames(
             }
             return stop;
         }
+    }
+}
+
+struct PhaseRecompilations {
+    learning_end: u64,
+    learning_limit: u64,
+    before_learning: u64,
+    previous: u64,
+}
+
+impl PhaseRecompilations {
+    fn start(
+        session: &mut adv_runtime::wine::session::Session,
+        learning_end: u64,
+        learning_limit: u64,
+    ) -> Self {
+        session.machine.cpu.set_async_compilation(false);
+        let executor = session.machine.cpu.executor_mut();
+        executor.count_probe_recompilations();
+        let before_learning = executor.probe_recompilations();
+        Self {
+            learning_end,
+            learning_limit,
+            before_learning,
+            previous: before_learning,
+        }
+    }
+
+    fn display(&mut self, session: &adv_runtime::wine::session::Session, frame: u64) {
+        let after = session.machine.cpu.executor().probe_recompilations();
+        if frame == self.learning_end {
+            let count = after - self.before_learning;
+            assert!(
+                count <= self.learning_limit,
+                "learning rebuilt {count} units"
+            );
+            println!("Probe recompilations during learning: {count}");
+        } else if frame > self.learning_end {
+            assert_eq!(after - self.previous, 0, "steady display {frame}");
+        }
+        self.previous = after;
     }
 }
 
@@ -1095,6 +1144,11 @@ fn fixture_phases(form: &str, child: &str) {
             .env("ADV_TEXT_TEST_PREFIX", &prefix)
             .output()
             .unwrap();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if line.starts_with("Probe recompilations during learning:") {
+                println!("{form}/{run}: {line}");
+            }
+        }
         (!output.status.success()).then_some((run, output.stderr))
     });
     if prefix.exists() {
@@ -1252,8 +1306,10 @@ fn host_submission_phase_child() {
             Some(&prefix),
             false,
             |session| {
+                let mut costs = PhaseRecompilations::start(session, 0, 0);
                 if form != "d3dx" {
-                    return at_host_frames(session, 1, |_, session| {
+                    return at_host_frames(session, 1, |frame, session| {
+                        costs.display(session, frame);
                         shown.borrow_mut().extend(session.take_text_output());
                     });
                 }
@@ -1261,6 +1317,7 @@ fn host_submission_phase_child() {
                 loop {
                     let stop = session.run_ui(deadline);
                     if session.presented_frames() == 1 && shown.borrow().is_empty() {
+                        costs.display(session, 1);
                         shown.borrow_mut().extend(session.take_text_output());
                     }
                     if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
@@ -1340,7 +1397,10 @@ fn glyph_fixture_child() {
         Some(&prefix),
         false,
         |session| {
-            at_host_frames(session, 2, |frame, session| {
+            let mut costs =
+                PhaseRecompilations::start(session, if run == "cold" { 2 } else { 0 }, 8);
+            at_host_frames(session, 3, |frame, session| {
+                costs.display(session, frame);
                 let output = session.take_text_output();
                 assert_eq!(output.len(), usize::from(enabled), "display frame {frame}");
                 shown.borrow_mut().extend(output);
@@ -1363,17 +1423,27 @@ fn glyph_fixture_child() {
                 assert!(!executor.memory().has_read_watches());
                 return;
             }
-            let [first, second] = output.as_slice() else {
+            let [first, second, third] = output.as_slice() else {
                 panic!("{output:?}");
             };
             assert_eq!(
-                [first.text.as_str(), second.text.as_str()],
-                ["あぃあぃ", "ああぃあ"]
+                [
+                    first.text.as_str(),
+                    second.text.as_str(),
+                    third.text.as_str()
+                ],
+                ["あぃあぃ", "ああぃあ", "ぃあぃあ"]
             );
             assert_eq!(first.rect, Some([4, 55, 80, 75]));
             assert_eq!(second.rect, first.rect);
             assert_eq!(first.role, Role::Dialogue);
             assert_eq!(second.stream, first.stream);
+            assert_eq!(third.stream, first.stream);
+            assert_eq!(
+                (third.debug.learning_stops, third.debug.learning_faults),
+                (0, 0)
+            );
+            assert_eq!(third.debug.steady_hits, second.debug.steady_hits + 1);
             assert_eq!(
                 session
                     .text_streams()
@@ -1445,10 +1515,20 @@ fn cmap_phase_child() {
         Some(&prefix),
         false,
         |session| {
+            let mut costs = PhaseRecompilations::start(
+                session,
+                if run == "cold" { 3 } else { 0 },
+                if private_font { 24 } else { 8 },
+            );
+            let mut previous = 0;
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let stop = session.run_ui(deadline);
                 let frame = session.presented_frames();
+                if frame > previous {
+                    costs.display(session, frame);
+                    previous = frame;
+                }
                 presented.borrow_mut().extend(
                     session
                         .take_text_output()
@@ -1809,7 +1889,12 @@ fn rebuilt_drawing_buffer_child() {
             Some(&prefix),
             false,
             |session| {
-                session.machine.cpu.set_async_compilation(false);
+                let learn_at = if run == "cold" {
+                    ((expected.len() - 1) * frames_per_line + 1) as u64
+                } else {
+                    0
+                };
+                let mut costs = PhaseRecompilations::start(session, learn_at, 8);
                 let deadline = Instant::now() + Duration::from_secs(60);
                 let first_frame = session.presented_frames();
                 let mut checked = 0;
@@ -1824,7 +1909,8 @@ fn rebuilt_drawing_buffer_child() {
                             .into_iter()
                             .map(|entry| (entry, frames as u64)),
                     );
-                    if enabled && frames > previous_frame {
+                    if frames > previous_frame {
+                        costs.display(session, frames as u64);
                         let executor = session.machine.cpu.executor();
                         let counts = (
                             executor.stats.compilations,
@@ -1834,7 +1920,8 @@ fn rebuilt_drawing_buffer_child() {
                         );
                         if frames == (expected.len() - 1) * frames_per_line + 1 {
                             steady_counts = Some(counts);
-                        } else if frames == (expected.len() - 1) * frames_per_line + 2
+                        } else if enabled
+                            && frames == (expected.len() - 1) * frames_per_line + 2
                             && let Some(before) = steady_counts
                         {
                             assert_eq!(counts, before, "steady redraw at frame {frames}");

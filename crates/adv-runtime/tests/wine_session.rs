@@ -506,6 +506,13 @@ fn message_box_child() {
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
     drop(stdout);
     session.set_text_capture(enabled);
+    session.machine.cpu.set_async_compilation(false);
+    session
+        .machine
+        .cpu
+        .executor_mut()
+        .count_probe_recompilations();
+    let before = session.machine.cpu.executor().probe_recompilations();
     let until = Instant::now() + Duration::from_secs(60);
     let mut answered = false;
     let mut exported = false;
@@ -526,6 +533,10 @@ fn message_box_child() {
                 .collect();
             assert!(unsupported.is_empty(), "{unsupported:?}");
             if !answered {
+                assert_eq!(
+                    session.machine.cpu.executor().probe_recompilations() - before,
+                    0
+                );
                 if enabled && !exported {
                     let entries = session.take_text_output();
                     let [first] = entries.as_slice() else {
@@ -568,6 +579,10 @@ fn message_box_child() {
             stop => break stop,
         }
     };
+    assert_eq!(
+        session.machine.cpu.executor().probe_recompilations() - before,
+        0
+    );
     assert_eq!(exported, enabled);
     let after_answer = session.take_text_output();
     assert!(after_answer.is_empty(), "{after_answer:?}");
