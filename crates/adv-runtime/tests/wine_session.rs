@@ -470,6 +470,7 @@ fn a_message_box_is_projected_natively_from_its_first_frame() {
 #[ignore = "subprocess entry for the message box session test"]
 fn message_box_child() {
     use adv_runtime::DialogEvent;
+    use adv_runtime::wine::session::Role;
 
     let Some(wine::Wine { dist, probes }) = wine::wine() else {
         return;
@@ -495,6 +496,7 @@ fn message_box_child() {
     session.set_text_capture(true);
     let until = Instant::now() + Duration::from_secs(60);
     let mut answered = false;
+    let mut exported = false;
     let stop = loop {
         assert!(Instant::now() < until, "the message box was not answered");
         session.refresh_ui();
@@ -512,6 +514,32 @@ fn message_box_child() {
                 .collect();
             assert!(unsupported.is_empty(), "{unsupported:?}");
             if !answered {
+                if !exported {
+                    let entries = session.take_text_output();
+                    let [first] = entries.as_slice() else {
+                        panic!("{entries:?}")
+                    };
+                    assert_eq!(
+                        (first.role, first.text.as_str()),
+                        (Role::Dialogue, "Quit the game?")
+                    );
+                    let default: Vec<_> = session
+                        .text_streams()
+                        .into_iter()
+                        .filter(|stream| stream.exporting)
+                        .collect();
+                    assert_eq!(default.len(), 1);
+                    assert_eq!(
+                        (default[0].role, default[0].id),
+                        (Role::Dialogue, first.stream)
+                    );
+                    assert_eq!(first.debug.steady_hits, 1);
+                    assert_eq!(
+                        (first.debug.learning_stops, first.debug.learning_faults),
+                        (0, 0)
+                    );
+                    exported = true;
+                }
                 let ok = dialog
                     .controls
                     .iter()
@@ -525,6 +553,11 @@ fn message_box_child() {
             stop => break stop,
         }
     };
+    assert!(exported);
+    assert!(session.take_text_output().is_empty());
+    let memory = session.machine.cpu.executor().memory();
+    assert!(!memory.has_read_watches());
+    assert_eq!(memory.learning_writes().opened, 0);
     let streams = session.text_streams();
     let controls: Vec<_> = streams
         .iter()
