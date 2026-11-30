@@ -176,7 +176,7 @@ unsafe extern "C-unwind" fn wake_callback(
             unsafe { &*fd }.enable_call_backs(kCFFileDescriptorReadCallBack);
             driver.drive();
         }
-        Err(error) => driver.finish(Err(error.to_string())),
+        Err(error) => driver.finish(Err(super::RunError::from(error.to_string()))),
     }
 }
 unsafe extern "C-unwind" fn timer_callback(_: *mut CFRunLoopTimer, info: *mut c_void) {
