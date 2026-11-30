@@ -403,7 +403,7 @@ fn recorded_at(
         }
     }
     if let Ok(form) = std::env::var("ADV_TEXT_TEST_HOST_FORM") {
-        assert!(matches!(form.as_str(), "out" | "draw"));
+        assert!(matches!(form.as_str(), "out" | "draw" | "d3dx"));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
     let local_prefix = root.join("prefix");
@@ -728,6 +728,46 @@ fn text_out_and_draw_text_export_one_sentence_and_name_child() {
             (line.debug.learning_stops, line.debug.learning_faults),
             (0, 0)
         );
+    });
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn d3dx_font_exports_the_counted_draw_and_skips_measurement() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "d3dx_font_exports_the_counted_draw_and_skips_measurement_child",
+            "--nocapture",
+        ])
+        .env("ADV_TEXT_TEST_HOST_FORM", "d3dx")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn d3dx_font_exports_the_counted_draw_and_skips_measurement_child() {
+    use adv_runtime::wine::session::Role;
+
+    recorded_with("text-records-d3d9.exe", true, true, |session| {
+        let output = session.take_text_output();
+        let [line] = output.as_slice() else {
+            panic!("{output:?}");
+        };
+        assert_eq!(line.text, "A synthetic sentence.");
+        assert_eq!(line.rect, Some([2, 30, 126, 62]));
+        assert_eq!(line.role, Role::Dialogue);
+        assert_eq!(line.debug.source_chain, ["D3DX Font DrawText"]);
+        assert_eq!(
+            (line.debug.learning_stops, line.debug.learning_faults),
+            (0, 0)
+        );
+        assert_eq!(line.debug.steady_hits, 1);
     });
 }
 

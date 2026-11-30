@@ -226,10 +226,10 @@ pub(super) fn configured(ext: &Ext) -> Option<&Recipes> {
     ext.try_get::<Option<Recipes>>()?.as_ref()
 }
 
-/// Standard USER32 entries observed only while local capture is active.
-pub(super) struct ObserveControls;
+/// Host text entry points observed only while local capture is active.
+pub(super) struct ObserveHostText;
 
-pub(super) fn refresh_controls(ext: &mut Ext) {
+pub(super) fn refresh_host_text(ext: &mut Ext) {
     if let Some(recipes) = ext
         .try_get_mut::<Option<Recipes>>()
         .and_then(Option::as_mut)
@@ -238,29 +238,41 @@ pub(super) fn refresh_controls(ext: &mut Ext) {
     }
 }
 
-pub(super) fn control_image(image: &adv_nt::identity::Module) -> bool {
-    image
-        .path
-        .as_deref()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("user32.dll"))
+pub(super) fn host_text_image(image: &adv_nt::identity::Module) -> bool {
+    image.name == "user32.dll" || d3dx(image)
 }
 
-fn controls(
+fn d3dx(image: &adv_nt::identity::Module) -> bool {
+    image.is_distribution() && image.name.starts_with("d3dx9_")
+}
+
+fn host_text(
     cpu: &dyn Guest,
     image: &adv_nt::identity::Module,
+    mut id: u32,
 ) -> impl Iterator<Item = probes::Learned> {
+    let table = d3dx(image).then(|| image.table()).flatten();
     [
         ("SetWindowTextW", ControlKind::WindowText, true),
         ("SetWindowTextA", ControlKind::WindowText, false),
         ("MessageBoxW", ControlKind::MessageBox, true),
         ("MessageBoxA", ControlKind::MessageBox, false),
+        ("ID3DXFontImpl_DrawTextW", ControlKind::D3dxFont, true),
+        ("ID3DXFontImpl_DrawTextA", ControlKind::D3dxFont, false),
     ]
     .into_iter()
-    .enumerate()
-    .filter_map(move |(index, (name, kind, wide))| {
-        let pc = adv_nt::process::module_export(cpu, image.base, name)?;
+    .filter_map(move |(name, kind, wide)| {
+        let (pc, bytes) = if kind == ControlKind::D3dxFont {
+            (
+                image.base.checked_add(table.as_ref()?.named(name)?.rva)?,
+                28,
+            )
+        } else {
+            if image.name != "user32.dll" {
+                return None;
+            }
+            (adv_nt::process::module_export(cpu, image.base, name)?, 12)
+        };
         let code = Recipe::code(cpu, pc)?;
         let instruction = Decoder::with_ip(32, &code, u64::from(pc), DecoderOptions::NONE).decode();
         if instruction.is_invalid() {
@@ -280,11 +292,12 @@ fn controls(
                 fs: false,
             },
             operand: false,
-            length: Length::Bytes(12),
+            length: Length::Bytes(bytes),
         };
+        id += 1;
         Some(probes::Learned {
             request: Request {
-                id: 0xd000_0000 + index as u32,
+                id,
                 image: Some((image.base, image.size)),
                 rva: pc - image.base,
                 bytes: code[..instruction.len()].to_vec(),
@@ -308,7 +321,7 @@ pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
         return;
     }
     super::super::text_hooks::retire(&mut machine.ext);
-    let observe_controls = machine.ext.try_get::<ObserveControls>().is_some();
+    let observe_host_text = machine.ext.try_get::<ObserveHostText>().is_some();
     let sites = super::super::text_hooks::take_sites(&mut machine.ext);
     let Some((recipes, images)) = machine
         .ext
@@ -325,9 +338,12 @@ pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
     recipes.remember(&machine.cpu, images, sites);
     let mut learned = Vec::new();
     let mut id = 0xc000_0000;
+    let mut host_id = 0xd000_0000;
     for image in images.0.values() {
-        if observe_controls && control_image(image) {
-            learned.extend(controls(&machine.cpu, image));
+        if observe_host_text && host_text_image(image) {
+            let before = learned.len();
+            learned.extend(host_text(&machine.cpu, image, host_id));
+            host_id += (learned.len() - before) as u32;
         }
         let key = image.candidate_key();
         for (&(_, rva), &recipe) in recipes.saved.range((key, 0)..=(key, u32::MAX)) {
@@ -536,7 +552,7 @@ mod tests {
                 .try_get::<Option<adv_nt::file::ReadObserver>>()
                 .is_none()
         );
-        assert!(env.ext.try_get::<ObserveControls>().is_none());
+        assert!(env.ext.try_get::<ObserveHostText>().is_none());
         for machine in [&mut baseline, &mut disabled] {
             machine.cpu.set_async_compilation(false);
             for _ in 0..8 {

@@ -461,14 +461,18 @@ impl Output {
                     ControlText::Wide(text) => text,
                     ControlText::Ansi(bytes) => super::super::fonts::control_text(ext, &bytes),
                 };
-                let (assigned, source_chain): (_, &'static [&'static str]) = match control.kind {
-                    ControlKind::WindowText => (Role::Hint, &["SetWindowText"]),
-                    ControlKind::MessageBox => (Role::Dialogue, &["MessageBox"]),
-                };
                 let rect = (control.kind == ControlKind::WindowText)
                     .then(|| adv_drv::user::window(ext, control.window))
                     .flatten()
-                    .map(|window| window.client.map(i64::from));
+                    .map(|window| window.client.map(i64::from))
+                    .or_else(|| control.position.map(|rect| rect.map(i64::from)));
+                let (assigned, source_chain): (_, &'static [&'static str]) = match control.kind {
+                    ControlKind::WindowText => (Role::Hint, &["SetWindowText"]),
+                    ControlKind::MessageBox => (Role::Dialogue, &["MessageBox"]),
+                    ControlKind::D3dxFont => {
+                        (guest_role(&text, rect, dialogue), &["D3DX Font DrawText"])
+                    }
+                };
                 self.deliver(Entry {
                     stream: key(images, control.caller, TextSource::Host),
                     source: TextSource::Host,

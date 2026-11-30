@@ -1654,15 +1654,15 @@ impl Session {
                 .insert(adv_nt::identity::ImageOwnerBoundary(|ext, module| {
                     text_recipes::configured(ext)
                         .is_some_and(|recipes| recipes.names_image(module.candidate_key()))
-                        || (text_recipes::control_image(module)
-                            && ext.try_get::<text_recipes::ObserveControls>().is_some())
+                        || (text_recipes::host_text_image(module)
+                            && ext.try_get::<text_recipes::ObserveHostText>().is_some())
                 }));
         } else {
             self.machine.ext.remove::<Option<text_recipes::Recipes>>();
             self.machine
                 .ext
                 .remove::<adv_nt::identity::ImageOwnerBoundary>();
-            self.machine.ext.remove::<text_recipes::ObserveControls>();
+            self.machine.ext.remove::<text_recipes::ObserveHostText>();
             probes::clear(&mut self.machine);
         }
         let machine = &mut self.machine;
@@ -1677,8 +1677,8 @@ impl Session {
     pub fn set_text_capture(&mut self, enabled: bool) {
         self.set_text_records(enabled);
         if enabled && self.text_output.is_none() {
-            self.machine.ext.insert(text_recipes::ObserveControls);
-            text_recipes::refresh_controls(&mut self.machine.ext);
+            self.machine.ext.insert(text_recipes::ObserveHostText);
+            text_recipes::refresh_host_text(&mut self.machine.ext);
             self.text_output = Some(Box::new(text_output::Output::new(
                 self.audio.playback_starts(),
             )));

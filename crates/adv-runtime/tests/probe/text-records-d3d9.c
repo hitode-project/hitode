@@ -7,11 +7,34 @@
 #define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
+#include <d3dx9core.h>
 
 struct vertex
 {
     float x, y, z, rhw, u, v;
 };
+
+static int font_case(IDirect3DDevice9 *device)
+{
+    HMODULE d3dx = LoadLibraryW(L"d3dx9_43.dll");
+    if (!d3dx) return 7;
+    __typeof__(&D3DXCreateFontW) create_font = (void *)GetProcAddress(d3dx, "D3DXCreateFontW");
+    ID3DXFont *font;
+    if (!create_font || FAILED(create_font(device, 14, 0, FW_NORMAL, 1, FALSE, DEFAULT_CHARSET,
+                                           OUT_DEFAULT_PRECIS, DEFAULT_QUALITY, 0, L"Arial", &font)))
+        return 8;
+    RECT measure = {2, 30, 126, 62};
+    if (!ID3DXFont_DrawTextW(font, NULL, L"Measure only", -1, &measure, DT_CALCRECT, ~0u)) return 9;
+    RECT rect = {2, 30, 126, 62};
+    const WCHAR text[] = L"A synthetic sentence.unused";
+    if (FAILED(IDirect3DDevice9_BeginScene(device)) ||
+        !ID3DXFont_DrawTextW(font, NULL, text, 21, &rect, DT_LEFT, ~0u) ||
+        FAILED(IDirect3DDevice9_EndScene(device)) ||
+        FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL)))
+        return 10;
+    ID3DXFont_Release(font);
+    return 0;
+}
 
 int main(void)
 {
@@ -30,6 +53,7 @@ int main(void)
     if (FAILED(IDirect3D9_CreateDevice(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device)))
         return 2;
+    if (GetFileAttributesA("text-hook-host-d3dx") != INVALID_FILE_ATTRIBUTES) return font_case(device);
 
     IDirect3DTexture9 *texture;
     IDirect3DSurface9 *level;

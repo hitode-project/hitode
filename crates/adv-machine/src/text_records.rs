@@ -267,6 +267,7 @@ pub struct StaleProbe {
 pub enum ControlKind {
     WindowText,
     MessageBox,
+    D3dxFont,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +292,7 @@ pub struct Control {
     pub kind: ControlKind,
     pub caller: u32,
     pub window: u32,
+    pub position: Option<[i32; 4]>,
     pub text: ControlText,
 }
 
@@ -684,23 +686,47 @@ impl probe::Publish for Shared {
         };
         let kind = records.text_probes.get(&hit.probe).copied();
         if let Some(TextProbeKind::Control { kind, wide, image }) = kind {
-            let [caller, window, pointer] = hit.bytes(0).as_chunks::<4>().0 else {
+            let words = hit.bytes(0).as_chunks::<4>().0;
+            let Some(&caller) = words.first() else {
                 return true;
             };
-            let (caller, window, pointer) = (
-                u32::from_le_bytes(*caller),
-                u32::from_le_bytes(*window),
-                u32::from_le_bytes(*pointer),
-            );
+            let caller = u32::from_le_bytes(caller);
             // An ANSI wrapper can call the wide API in the same module.
             if caller.wrapping_sub(image.0) < image.1 {
                 return true;
             }
             let read = |address, bytes: &mut [u8]| memory.peek(address, bytes).0;
-            let text = if wide {
-                peek_line(pointer, read).map(ControlText::Wide)
+            let (window, position, pointer, count) = if kind == ControlKind::D3dxFont {
+                let &[_, _, _, pointer, count, position, flags] = words else {
+                    return true;
+                };
+                let [pointer, count, position, flags] =
+                    [pointer, count, position, flags].map(u32::from_le_bytes);
+                const DT_CALCRECT: u32 = 0x400;
+                if flags & DT_CALCRECT != 0 || (count as i32) < -1 {
+                    return true;
+                }
+                (
+                    0,
+                    peek_position(position, read),
+                    pointer,
+                    (count != u32::MAX).then_some(count),
+                )
             } else {
-                peek_ansi(pointer, read).map(ControlText::Ansi)
+                let &[_, window, pointer] = words else {
+                    return true;
+                };
+                (
+                    u32::from_le_bytes(window),
+                    None,
+                    u32::from_le_bytes(pointer),
+                    None,
+                )
+            };
+            let text = if wide {
+                peek_utf16(pointer, count, read).map(ControlText::Wide)
+            } else {
+                peek_ansi(pointer, count, read).map(ControlText::Ansi)
             };
             if let Some(text) = text {
                 let sequence = records.sequence();
@@ -709,6 +735,7 @@ impl probe::Publish for Shared {
                     kind,
                     caller,
                     window,
+                    position,
                     text,
                 }));
             }
@@ -727,9 +754,14 @@ impl probe::Publish for Shared {
     }
 }
 
-fn peek_ansi(mut pointer: u32, mut peek: impl FnMut(u32, &mut [u8]) -> usize) -> Option<Vec<u8>> {
+fn peek_ansi(
+    mut pointer: u32,
+    count: Option<u32>,
+    mut peek: impl FnMut(u32, &mut [u8]) -> usize,
+) -> Option<Vec<u8>> {
+    let bound = 1024 * 1024;
     let mut text = Vec::new();
-    for _ in 0..1024 * 1024 {
+    for _ in 0..count.unwrap_or(bound).min(bound) {
         let mut byte = [0];
         if peek(pointer, &mut byte) != 1 {
             return None;
@@ -740,7 +772,7 @@ fn peek_ansi(mut pointer: u32, mut peek: impl FnMut(u32, &mut [u8]) -> usize) ->
         text.push(byte[0]);
         pointer = pointer.checked_add(1)?;
     }
-    None
+    count.is_some_and(|count| count <= bound).then_some(text)
 }
 
 fn probe_pointer(hit: &probe::Hit, span: usize) -> Option<u32> {
@@ -759,11 +791,18 @@ pub fn peek_position(pointer: u32, peek: impl FnOnce(u32, &mut [u8]) -> usize) -
 }
 
 /// Peek a complete UTF-16 string without affecting guest memory state.
-pub fn peek_line(
+pub fn peek_line(pointer: u32, peek: impl FnMut(u32, &mut [u8]) -> usize) -> Option<String> {
+    peek_utf16(pointer, None, peek)
+}
+
+fn peek_utf16(
     mut pointer: u32,
+    count: Option<u32>,
     mut peek: impl FnMut(u32, &mut [u8]) -> usize,
 ) -> Option<String> {
-    const MAX_UNITS: usize = 512 * 1024;
+    const MAX_UNITS: u32 = 512 * 1024;
+    let limit = count.unwrap_or(MAX_UNITS).min(MAX_UNITS);
+    let mut read = 0;
     let mut ended = false;
     let units = std::iter::from_fn(|| {
         let mut bytes = [0; 2];
@@ -775,11 +814,16 @@ pub fn peek_line(
             ended = true;
             return None;
         }
+        read += 1;
         pointer = pointer.checked_add(2)?;
         Some(unit)
     });
-    let text = char::decode_utf16(units.take(MAX_UNITS)).collect::<Result<String, _>>();
-    if ended { text.ok() } else { None }
+    let text = char::decode_utf16(units.take(limit as usize)).collect::<Result<String, _>>();
+    if ended || count == Some(read) {
+        text.ok()
+    } else {
+        None
+    }
 }
 
 /// The calling guest thread's ID, from its TEB client ID.
