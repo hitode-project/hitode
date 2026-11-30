@@ -403,9 +403,7 @@ fn recorded_during(
 ) -> TextBatch {
     use adv_runtime::wine::session::Session;
     let wine::Wine { dist, probes } = wine::wine().unwrap();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/text-records-session")
-        .join(std::process::id().to_string());
+    let root = fixture_root();
     if root.exists() {
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -413,6 +411,18 @@ fn recorded_during(
     std::fs::create_dir_all(&game).unwrap();
     std::fs::copy(probes.join(exe), game.join(exe)).unwrap();
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap_or_default();
+    if prefix.is_some()
+        && matches!(
+            form.as_str(),
+            "out" | "draw" | "control" | "dwrite" | "glyph" | "glyph-copy" | "glyph-queue"
+        )
+    {
+        std::fs::write(game.join("text-hook-frame-check"), []).unwrap();
+        std::fs::write(game.join("text-hook-resume-1"), [0]).unwrap();
+        if form.starts_with("glyph") {
+            std::fs::write(game.join("text-hook-resume-2"), [0]).unwrap();
+        }
+    }
     if exe == "text-probes.exe" {
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         if form == "compressed" {
@@ -538,6 +548,43 @@ fn recorded_during(
     let batch = session.take_text_records();
     assert_eq!(batch.dropped, 0);
     batch
+}
+
+fn fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/text-records-session")
+        .join(std::process::id().to_string())
+}
+
+fn at_host_frames(
+    session: &mut adv_runtime::wine::session::Session,
+    frames: u64,
+    mut inspect: impl FnMut(u64, &mut adv_runtime::wine::session::Session),
+) -> Stop {
+    use std::io::Write;
+
+    let game = fixture_root().join("game");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut frame = 1;
+    loop {
+        let stop = session.run((Instant::now() + Duration::from_millis(20)).min(deadline));
+        if frame <= frames && game.join(format!("text-hook-shown-{frame}")).exists() {
+            inspect(frame, session);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(game.join(format!("text-hook-resume-{frame}")))
+                .unwrap()
+                .write_all(&[1])
+                .unwrap();
+            frame += 1;
+        }
+        if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
+            if matches!(stop, Stop::Exited(0)) {
+                assert_eq!(frame, frames + 1);
+            }
+            return stop;
+        }
+    }
 }
 
 /// The text of each run all of `store` shows after `batch`, and its place.
@@ -1070,6 +1117,7 @@ fn host_submission_engines_keep_phase_counts_across_restart_and_disable() {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn host_submission_phase_child() {
     use adv_runtime::wine::session::Role;
+    use std::cell::RefCell;
 
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
@@ -1085,15 +1133,35 @@ fn host_submission_phase_child() {
         "d3dx" => ("text-records-d3d9.exe", &["A synthetic sentence."]),
         _ => unreachable!(),
     };
+    let shown = RefCell::new(Vec::new());
     let batch =
-        recorded_at(
+        recorded_during(
             exe,
             form == "d3dx",
             enabled,
             Some(&prefix),
             false,
             |session| {
-                let output = session.take_text_output();
+                if form != "d3dx" {
+                    return at_host_frames(session, 1, |_, session| {
+                        shown.borrow_mut().extend(session.take_text_output());
+                    });
+                }
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let stop = session.run_ui(deadline);
+                    if session.presented_frames() == 1 && shown.borrow().is_empty() {
+                        shown.borrow_mut().extend(session.take_text_output());
+                    }
+                    if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
+                        assert_eq!(session.presented_frames(), 1);
+                        return stop;
+                    }
+                }
+            },
+            |session| {
+                assert!(session.take_text_output().is_empty());
+                let output = shown.borrow();
                 let executor = session.machine.cpu.executor();
                 assert_eq!(executor.memory().learning_writes(), Default::default());
                 if !enabled {
@@ -1147,20 +1215,30 @@ fn host_submission_phase_child() {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn glyph_fixture_child() {
     use adv_runtime::wine::session::Role;
+    use std::cell::RefCell;
 
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
     let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
     let enabled = run != "off";
     let queued = form == "glyph-queue";
-    let batch = recorded_at(
+    let shown = RefCell::new(Vec::new());
+    let batch = recorded_during(
         "text-records.exe",
         false,
         enabled,
         Some(&prefix),
         false,
         |session| {
-            let output = session.take_text_output();
+            at_host_frames(session, 2, |frame, session| {
+                let output = session.take_text_output();
+                assert_eq!(output.len(), usize::from(enabled), "display frame {frame}");
+                shown.borrow_mut().extend(output);
+            })
+        },
+        |session| {
+            assert!(session.take_text_output().is_empty());
+            let output = shown.borrow();
             let executor = session.machine.cpu.executor();
             let writes = executor.memory().learning_writes();
             let observations = u64::from(queued && run == "cold");

@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <dwrite.h>
+#include "text-phase.h"
 
 static BYTE glyph[8192];
 static BYTE converted[160 * 96 * 3];
@@ -106,6 +107,7 @@ static int host_case(BOOL paragraph, BOOL blocks)
         }
     }
     GdiFlush();
+    text_phase_frame(1);
     Sleep(1);
     ReleaseDC(window, dc);
     DeleteObject(font);
@@ -123,6 +125,7 @@ static int control_case(void)
     if (!SetWindowTextW(window, L"Window title") ||
         !SetWindowTextW(label, L"A sentence in a native control.")) return 30;
     UpdateWindow(label);
+    text_phase_frame(1);
     Sleep(1);
     return 0;
 }
@@ -184,6 +187,7 @@ static DWORD WINAPI render_commands(void *arg)
                              &queue->metrics, sample);
             if (!BitBlt(queue->visible, 0, 0, 160, 96, queue->drawing, 0, 0, SRCCOPY)) return 33;
             GdiFlush();
+            text_phase_frame(frame + 1);
         }
         SetEvent(queue->done);
     }
@@ -245,6 +249,7 @@ static int glyph_case(BOOL prewarm, BOOL threaded)
         paint_glyph_line(lstrlenW(lines[i]), alpha, pixels, &rect, &metrics, coverage);
         if (!BitBlt(visible, 0, 0, 160, 96, drawing, 0, 0, SRCCOPY)) return 28;
         GdiFlush();
+        text_phase_frame(i + 1);
         Sleep(1);
     }
     return 0;

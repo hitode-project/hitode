@@ -6,8 +6,8 @@
 
 Each `crates/*/tests/probe/*.c` names its outputs in its leading comment, one
 `Build: i686-w64-mingw32-gcc ... -o NAME ...` line per output, run in the
-source's directory. The cache key includes the command, source, embedded files
-and compiler. The printed directory holds exactly the current outputs.
+source's directory. The cache key includes the command, source, local includes,
+embedded files and compiler. The printed directory holds exactly the outputs.
 
 Tests take the installation and this directory from `common/wine.rs` in
 `adv-nt`, the only code that reads `ADV_WINE_DIST`.
@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 COMPILER = "i686-w64-mingw32-gcc"
 BUILD = re.compile(r"^[\s/*]*Build:\s*(.*?)\s*(?:\*/)?\s*$")
 INCBIN = re.compile(rb'\.incbin\s+\\"([^"\\]+)\\"')
+INCLUDE = re.compile(rb'^#include\s+"([^"\n]+)"', re.MULTILINE)
 HELPER = "crates/adv-nt/tests/common/wine.rs"
 READ = re.compile(r'var(?:_os)?\(\s*"ADV_WINE_(?:DIST|PROBES)"')
 
@@ -105,7 +106,7 @@ def build() -> Path:
         source, output, words = probe
         body = source.read_bytes()
         key = hashlib.sha256(version + "\0".join(words).encode() + body)
-        for path in INCBIN.findall(body):
+        for path in INCBIN.findall(body) + INCLUDE.findall(body):
             key.update((source.parent / os.fsdecode(path)).read_bytes())
         target = cache / "objects" / key.hexdigest()[:24] / output
         if not target.exists():

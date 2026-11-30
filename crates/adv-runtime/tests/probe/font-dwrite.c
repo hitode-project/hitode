@@ -6,6 +6,7 @@
 #include <d2d1.h>
 #include <dwrite_3.h>
 #include <stdio.h>
+#include "text-phase.h"
 static UINT points,figures;
 static HRESULT WINAPI query(IUnknown *self,REFIID iid,void **out){(void)iid;*out=self;return S_OK;}
 static ULONG WINAPI ref(IUnknown *self){(void)self;return 2;}
@@ -100,6 +101,7 @@ static int layout_case(IDWriteFactory *factory)
     if (!window || !screen || !BitBlt(screen, 0, 0, 180, 80, memory, 0, 0, SRCCOPY))
         return 24;
     GdiFlush();
+    text_phase_frame(1);
     Sleep(1);
     ReleaseDC(window, screen);
     DestroyWindow(window);
