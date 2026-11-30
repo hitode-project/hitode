@@ -381,6 +381,26 @@ fn recorded_at(
     new_font: bool,
     inspect: impl FnOnce(&mut adv_runtime::wine::session::Session),
 ) -> TextBatch {
+    recorded_during(
+        exe,
+        gpu,
+        capture,
+        prefix,
+        new_font,
+        |session| session.run(Instant::now() + Duration::from_secs(60)),
+        inspect,
+    )
+}
+
+fn recorded_during(
+    exe: &str,
+    gpu: bool,
+    capture: bool,
+    prefix: Option<&std::path::Path>,
+    new_font: bool,
+    run: impl FnOnce(&mut adv_runtime::wine::session::Session) -> Stop,
+    inspect: impl FnOnce(&mut adv_runtime::wine::session::Session),
+) -> TextBatch {
     use adv_runtime::wine::session::Session;
     let wine::Wine { dist, probes } = wine::wine().unwrap();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -473,7 +493,7 @@ fn recorded_at(
     } else if std::env::var("ADV_TEXT_TEST_RUN").as_deref() != Ok("off") {
         session.set_text_records(true);
     }
-    let stop = session.run(Instant::now() + Duration::from_secs(60));
+    let stop = run(&mut session);
     assert!(
         matches!(stop, Stop::Exited(0)),
         "{stop:?}: {}",
@@ -1109,83 +1129,122 @@ fn rebuilt_drawing_buffer_child() {
         "text-records-d3d9.exe"
     };
     let enabled = run != "off";
-    let batch = recorded_at(exe, true, enabled, Some(&prefix), false, |session| {
-        let output = session.take_text_output();
-        let memory = session.machine.cpu.executor().memory();
-        let writes = memory.learning_writes();
-        if !enabled {
-            assert!(output.is_empty());
-            assert!(!memory.has_read_watches());
-            assert_eq!(writes.opened, 0);
-            assert_eq!(
-                session.machine.cpu.executor().probe_counts(),
-                Default::default()
-            );
-            return;
-        }
-        let [first, second, third] = output.as_slice() else {
-            panic!("{output:?}");
-        };
-        assert_eq!(
-            [
-                first.text.as_str(),
-                second.text.as_str(),
-                third.text.as_str()
-            ],
-            ["あい。", "あう。", "あえ。"]
+    let batch =
+        recorded_during(
+            exe,
+            true,
+            enabled,
+            Some(&prefix),
+            false,
+            |session| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let first_frame = session.presented_frames();
+                let mut checked = 0;
+                let expected = ["あい。", "あう。", "あえ。"];
+                loop {
+                    let stop = session.run_ui(deadline);
+                    let frames = (session.presented_frames() - first_frame) as usize;
+                    if enabled && checked < expected.len() && frames > checked * 2 {
+                        assert_eq!(frames, checked * 2 + 1);
+                        let defaults: Vec<_> = session
+                            .text_streams()
+                            .into_iter()
+                            .filter(|stream| stream.exporting)
+                            .collect();
+                        assert_eq!(defaults.len(), 1, "at display frame {}", checked * 2 + 1);
+                        assert_eq!(defaults[0].role, Role::Dialogue);
+                        let seen = session.text_history(defaults[0].id);
+                        assert_eq!(
+                            seen.get(checked).map(|line| line.text.as_str()),
+                            Some(expected[checked]),
+                            "at display frame {}",
+                            checked * 2 + 1
+                        );
+                        checked += 1;
+                    }
+                    if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
+                        assert_eq!(checked, if enabled { 3 } else { 0 });
+                        return stop;
+                    }
+                }
+            },
+            |session| {
+                let output = session.take_text_output();
+                let memory = session.machine.cpu.executor().memory();
+                let writes = memory.learning_writes();
+                if !enabled {
+                    assert!(output.is_empty());
+                    assert!(!memory.has_read_watches());
+                    assert_eq!(writes.opened, 0);
+                    assert_eq!(
+                        session.machine.cpu.executor().probe_counts(),
+                        Default::default()
+                    );
+                    return;
+                }
+                let [first, second, third] = output.as_slice() else {
+                    panic!("{output:?}");
+                };
+                assert_eq!(
+                    [
+                        first.text.as_str(),
+                        second.text.as_str(),
+                        third.text.as_str()
+                    ],
+                    ["あい。", "あう。", "あえ。"]
+                );
+                assert!(
+                    output
+                        .iter()
+                        .all(|line| line.stream == first.stream && line.role == Role::Dialogue)
+                );
+                assert_eq!(
+                    session
+                        .text_streams()
+                        .iter()
+                        .filter(|stream| stream.exporting)
+                        .count(),
+                    1
+                );
+                assert!(session.presented_frames() >= 6);
+                if run == "cold" {
+                    assert_eq!(first.debug.source_chain, ["drawing buffer", "guest store"]);
+                    assert_eq!(
+                        second.debug.source_chain,
+                        ["guest text field", "guest store"]
+                    );
+                    assert_eq!(
+                        (writes.opened, writes.consumed, writes.protection_switches),
+                        (2, 2, 4)
+                    );
+                    assert_eq!(
+                        [
+                            first.debug.steady_hits,
+                            second.debug.steady_hits,
+                            third.debug.steady_hits
+                        ],
+                        [0, 0, 1]
+                    );
+                } else {
+                    assert_eq!(
+                        (writes.opened, writes.consumed, writes.protection_switches),
+                        (0, 0, 0)
+                    );
+                    assert_eq!(
+                        [
+                            first.debug.steady_hits,
+                            second.debug.steady_hits,
+                            third.debug.steady_hits
+                        ],
+                        [1, 2, 3]
+                    );
+                    assert!(
+                        output.iter().all(|line| line.debug.learning_stops == 0
+                            && line.debug.learning_faults == 0)
+                    );
+                }
+            },
         );
-        assert!(
-            output
-                .iter()
-                .all(|line| line.stream == first.stream && line.role == Role::Dialogue)
-        );
-        assert_eq!(
-            session
-                .text_streams()
-                .iter()
-                .filter(|stream| stream.exporting)
-                .count(),
-            1
-        );
-        assert!(session.presented_frames() >= 6);
-        if run == "cold" {
-            assert_eq!(first.debug.source_chain, ["drawing buffer", "guest store"]);
-            assert_eq!(
-                second.debug.source_chain,
-                ["guest text field", "guest store"]
-            );
-            assert_eq!(
-                (writes.opened, writes.consumed, writes.protection_switches),
-                (2, 2, 4)
-            );
-            assert_eq!(
-                [
-                    first.debug.steady_hits,
-                    second.debug.steady_hits,
-                    third.debug.steady_hits
-                ],
-                [0, 0, 1]
-            );
-        } else {
-            assert_eq!(
-                (writes.opened, writes.consumed, writes.protection_switches),
-                (0, 0, 0)
-            );
-            assert_eq!(
-                [
-                    first.debug.steady_hits,
-                    second.debug.steady_hits,
-                    third.debug.steady_hits
-                ],
-                [1, 2, 3]
-            );
-            assert!(
-                output
-                    .iter()
-                    .all(|line| line.debug.learning_stops == 0 && line.debug.learning_faults == 0)
-            );
-        }
-    });
     if !enabled {
         assert!(batch.records.is_empty());
     }
