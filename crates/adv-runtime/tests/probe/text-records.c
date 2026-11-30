@@ -110,10 +110,79 @@ static int host_case(BOOL paragraph)
     return 0;
 }
 
+unsigned first_sample(const WCHAR *text, const BYTE *alpha, const RECT *rect);
+__asm__(".text\n"
+        ".globl _first_sample\n"
+        "_first_sample:\n"
+        "  pushl %esi\n"
+        "  pushl %edi\n"
+        "  movl 12(%esp), %esi\n"
+        "  movl 16(%esp), %edx\n"
+        "  movl 20(%esp), %edi\n"
+        "  movzbl (%edx), %eax\n"
+        "  popl %edi\n"
+        "  popl %esi\n"
+        "  ret\n");
+
+static void paint_glyph_line(const WCHAR *text, const BYTE *alpha, DWORD *pixels, const RECT *rect,
+                             const GLYPHMETRICS *metrics, unsigned sample)
+{
+    const unsigned stride = (metrics->gmBlackBoxX + 3) & ~3u;
+    for (unsigned i = 0; text[i]; ++i) {
+        for (unsigned y = 0; y < metrics->gmBlackBoxY; ++y) {
+            for (unsigned x = 0; x < metrics->gmBlackBoxX; ++x) {
+                unsigned coverage = x || y ? alpha[y * stride + x] : sample;
+                if (coverage) pixels[(rect->top + y) * 160 + rect->left + i * 19 + x] = ~0u;
+            }
+        }
+    }
+}
+
+static int glyph_case(BOOL prewarm)
+{
+    if (!AddFontResourceExW(L"cff.otf", FR_PRIVATE, NULL)) return 24;
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT font = CreateFontW(-18, 0, 0, 0, FW_NORMAL, 0, 0, 0, SHIFTJIS_CHARSET, 0, 0,
+                             ANTIALIASED_QUALITY, 0, L"ADV Japanese CFF Fixture");
+    if (!dc || !font || !SelectObject(dc, font)) return 25;
+    DWORD *pixels;
+    HDC drawing = dib_dc(160, 96, &pixels);
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                  0, 0, 160, 96, NULL, NULL, NULL, NULL);
+    HDC visible = GetDC(window);
+    if (!window || !visible) return 27;
+    GLYPHMETRICS metrics;
+    MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    DWORD bytes = GetGlyphOutlineW(dc, 0x3042, GGO_GRAY8_BITMAP, &metrics, sizeof glyph, glyph,
+                                   &identity);
+    if (bytes == GDI_ERROR || !bytes || !metrics.gmBlackBoxX || !metrics.gmBlackBoxY) return 26;
+    static BYTE cache[8192];
+    if (prewarm) {
+        const BYTE *source = glyph;
+        BYTE *destination = cache;
+        DWORD count = bytes;
+        __asm__ volatile ("cld; rep movsb" : "+S" (source), "+D" (destination), "+c" (count) : : "memory");
+    }
+    const WCHAR *lines[] = {L"\x3042\x3043\x3042\x3043", L"\x3042\x3042\x3043\x3042"};
+    const RECT rect = {4, 55, 80, 75};
+    const BYTE *alpha = prewarm ? cache : glyph;
+    for (unsigned i = 0; i < ARRAYSIZE(lines); ++i) {
+        PatBlt(drawing, 0, 0, 160, 96, BLACKNESS);
+        unsigned coverage = first_sample(lines[i], alpha, &rect);
+        paint_glyph_line(lines[i], alpha, pixels, &rect, &metrics, coverage);
+        if (!BitBlt(visible, 0, 0, 160, 96, drawing, 0, 0, SRCCOPY)) return 28;
+        GdiFlush();
+        Sleep(1);
+    }
+    return 0;
+}
+
 int main(void)
 {
     if (GetFileAttributesA("text-hook-host-out") != INVALID_FILE_ATTRIBUTES) return host_case(FALSE);
     if (GetFileAttributesA("text-hook-host-draw") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE);
+    if (GetFileAttributesA("text-hook-host-glyph") != INVALID_FILE_ATTRIBUTES) return glyph_case(FALSE);
+    if (GetFileAttributesA("text-hook-host-glyph-copy") != INVALID_FILE_ATTRIBUTES) return glyph_case(TRUE);
     struct out out;
     DWORD *pixels;
     HDC dc = dib_dc(160, 96, &pixels);

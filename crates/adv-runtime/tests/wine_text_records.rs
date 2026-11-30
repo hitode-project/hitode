@@ -402,14 +402,18 @@ fn recorded_at(
             std::fs::write(game.join("text-hook-new-font.otf"), font).unwrap();
         }
     }
-    if let Ok(form) = std::env::var("ADV_TEXT_TEST_HOST_FORM") {
-        assert!(matches!(form.as_str(), "out" | "draw" | "d3dx" | "dwrite"));
+    let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap_or_default();
+    if !form.is_empty() {
+        assert!(matches!(
+            form.as_str(),
+            "out" | "draw" | "d3dx" | "dwrite" | "glyph" | "glyph-copy"
+        ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
     let local_prefix = root.join("prefix");
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
-    if exe == "font-dwrite.exe" {
+    if exe == "font-dwrite.exe" || form.starts_with("glyph") {
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         std::fs::write(game.join("cff.otf"), font).unwrap();
     }
@@ -448,7 +452,7 @@ fn recorded_at(
     .unwrap();
     if capture {
         session.set_text_capture(true);
-    } else {
+    } else if std::env::var("ADV_TEXT_TEST_RUN").as_deref() != Ok("off") {
         session.set_text_records(true);
     }
     let stop = session.run(Instant::now() + Duration::from_secs(60));
@@ -812,6 +816,108 @@ fn directwrite_exports_a_drawn_layout_without_exporting_measurement_child() {
         );
         assert_eq!(line.debug.steady_hits, 1);
     });
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn glyph_output_and_its_preloaded_copy_learn_from_the_first_line() {
+    if wine::dist().is_none() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("adv-glyph-hooks-{}", std::process::id()));
+    for form in ["glyph", "glyph-copy"] {
+        for run in ["cold", "warm", "off"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "glyph_output_and_its_preloaded_copy_learn_from_the_first_line_child",
+                    "--nocapture",
+                ])
+                .env("ADV_TEXT_TEST_HOST_FORM", form)
+                .env("ADV_TEXT_TEST_RUN", run)
+                .env("ADV_TEXT_TEST_PREFIX", root.join(form))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{form}/{run}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn glyph_output_and_its_preloaded_copy_learn_from_the_first_line_child() {
+    use adv_runtime::wine::session::Role;
+
+    let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
+    let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
+    let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
+    let enabled = run != "off";
+    let batch = recorded_at(
+        "text-records.exe",
+        false,
+        enabled,
+        Some(&prefix),
+        false,
+        |session| {
+            let output = session.take_text_output();
+            let executor = session.machine.cpu.executor();
+            assert_eq!(executor.memory().learning_writes().opened, 0);
+            if !enabled {
+                assert_eq!(session.exhausted_text_observations(), 0);
+                assert!(output.is_empty());
+                assert_eq!(executor.probe_counts(), Default::default());
+                assert!(!executor.memory().has_read_watches());
+                return;
+            }
+            let [first, second] = output.as_slice() else {
+                panic!("{output:?}");
+            };
+            assert_eq!(
+                [first.text.as_str(), second.text.as_str()],
+                ["あぃあぃ", "ああぃあ"]
+            );
+            assert_eq!(first.rect, Some([4, 55, 80, 75]));
+            assert_eq!(second.rect, first.rect);
+            assert_eq!(first.role, Role::Dialogue);
+            assert_eq!(second.stream, first.stream);
+            assert_eq!(
+                session
+                    .text_streams()
+                    .iter()
+                    .filter(|stream| stream.exporting)
+                    .count(),
+                1
+            );
+            if run == "cold" {
+                assert_eq!((first.debug.steady_hits, second.debug.steady_hits), (0, 1));
+                assert!((1..=32).contains(&first.debug.learning_stops));
+                assert!(first.debug.learning_faults <= first.debug.learning_stops);
+                assert_eq!(
+                    first.debug.source_chain.contains(&"guest copy"),
+                    form == "glyph-copy"
+                );
+            } else {
+                assert_eq!((first.debug.steady_hits, second.debug.steady_hits), (1, 2));
+                assert_eq!(
+                    (first.debug.learning_stops, first.debug.learning_faults),
+                    (0, 0)
+                );
+            }
+            assert_eq!(
+                (second.debug.learning_stops, second.debug.learning_faults),
+                (0, 0)
+            );
+        },
+    );
+    if !enabled {
+        assert!(batch.records.is_empty());
+    }
 }
 
 fn moves(batch: &TextBatch) -> Vec<&MovedPixels> {
