@@ -81,8 +81,39 @@ static HDC dib_dc(int width, int height, DWORD **bits)
     return dc;
 }
 
+static int host_case(BOOL paragraph)
+{
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                  0, 0, 300, 140, NULL, NULL, NULL, NULL);
+    if (!window) return 1;
+    HDC dc = GetDC(window);
+    if (!dc) return 2;
+    HFONT font = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                             ANTIALIASED_QUALITY, 0, L"Arial");
+    SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    if (!TextOutW(dc, 14, 70, L"Aki", 3)) return 3;
+    const WCHAR body[] = L"The whole synthetic sentence spans one submission.";
+    for (int offset = 0; offset < 2; offset++) {
+        if (paragraph) {
+            RECT rect = {14 + offset, 88 + offset, 205 + offset, 139};
+            if (!DrawTextW(dc, body, -1, &rect, DT_WORDBREAK)) return 4;
+        } else {
+            if (!TextOutW(dc, 14 + offset, 88 + offset, body, ARRAYSIZE(body) - 1)) return 5;
+        }
+    }
+    GdiFlush();
+    Sleep(1);
+    ReleaseDC(window, dc);
+    DeleteObject(font);
+    DestroyWindow(window);
+    return 0;
+}
+
 int main(void)
 {
+    if (GetFileAttributesA("text-hook-host-out") != INVALID_FILE_ATTRIBUTES) return host_case(FALSE);
+    if (GetFileAttributesA("text-hook-host-draw") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE);
     struct out out;
     DWORD *pixels;
     HDC dc = dib_dc(160, 96, &pixels);

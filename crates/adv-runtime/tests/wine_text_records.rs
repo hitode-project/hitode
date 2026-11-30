@@ -402,6 +402,10 @@ fn recorded_at(
             std::fs::write(game.join("text-hook-new-font.otf"), font).unwrap();
         }
     }
+    if let Ok(form) = std::env::var("ADV_TEXT_TEST_HOST_FORM") {
+        assert!(matches!(form.as_str(), "out" | "draw"));
+        std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
+    }
     let local_prefix = root.join("prefix");
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
@@ -657,6 +661,74 @@ fn restarting_skips_the_learned_anchor_child() {
         assert_eq!(learned_text, ["あい。", "あう。"]);
         assert_eq!(steady, ["あえ。"]);
     }
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn text_out_and_draw_text_export_one_sentence_and_name() {
+    for form in ["out", "draw"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "text_out_and_draw_text_export_one_sentence_and_name_child",
+                "--nocapture",
+            ])
+            .env("ADV_TEXT_TEST_HOST_FORM", form)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{form}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn text_out_and_draw_text_export_one_sentence_and_name_child() {
+    use adv_runtime::wine::session::Role;
+
+    recorded_with("text-records.exe", false, true, |session| {
+        let output = session.take_text_output();
+        let [name, line] = output.as_slice() else {
+            panic!("{output:?}")
+        };
+        assert_eq!((name.text.as_str(), name.role), ("Aki", Role::Name));
+        assert_eq!(
+            (line.text.as_str(), line.role),
+            (
+                "The whole synthetic sentence spans one submission.",
+                Role::Dialogue
+            )
+        );
+        assert_eq!(line.speaker.as_deref(), Some("Aki"));
+        let defaults: Vec<_> = session
+            .text_streams()
+            .into_iter()
+            .filter(|stream| stream.exporting)
+            .collect();
+        assert_eq!(defaults.len(), 2);
+        assert_eq!(
+            defaults
+                .iter()
+                .filter(|stream| stream.role == Role::Name)
+                .count(),
+            1
+        );
+        assert_eq!(
+            defaults
+                .iter()
+                .filter(|stream| stream.role == Role::Dialogue)
+                .count(),
+            1
+        );
+        assert_eq!(
+            (line.debug.learning_stops, line.debug.learning_faults),
+            (0, 0)
+        );
+    });
 }
 
 fn moves(batch: &TextBatch) -> Vec<&MovedPixels> {

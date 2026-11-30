@@ -86,6 +86,8 @@ struct Placement {
     text: String,
     visible: String,
     last_line: u64,
+    window: u32,
+    viewport_height: u32,
 }
 
 fn enclosing(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
@@ -309,22 +311,25 @@ impl Output {
                 for run in self.geometry.runs(Store::Memory(plane), clip) {
                     let [l, t, r, b] = run.rect;
                     let (x, y) = (i64::from(x), i64::from(y));
-                    host.push((run.line, window.hwnd, [l - x, t - y, r - x, b - y]));
+                    host.push((run.line, window.hwnd, [l - x, t - y, r - x, b - y], height));
                 }
             }
             for window in self.geometry.windows() {
+                let viewport_height = adv_drv::user::window(ext, window).map_or(height, |window| {
+                    (window.client[3] - window.client[1]).max(0) as u32
+                });
                 for run in self.geometry.runs(
                     Store::Window(window),
                     [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
                 ) {
-                    host.push((run.line, window, run.rect));
+                    host.push((run.line, window, run.rect, viewport_height));
                 }
             }
         }
         host.sort_unstable();
         host.dedup();
         let mut placed: BTreeMap<(u64, u32), Placement> = BTreeMap::new();
-        for (seq, window, rect) in host {
+        for (seq, window, rect, viewport_height) in host {
             let Some(line) = self.drawn.get(&seq) else {
                 continue;
             };
@@ -356,12 +361,14 @@ impl Output {
                         text,
                         visible,
                         last_line: seq,
+                        window,
+                        viewport_height,
                     });
             }
         }
         let dialogue = placed
             .values()
-            .filter(|p| p.rect[1] > i64::from(height) / 2 && p.text.chars().count() > 3)
+            .filter(|p| p.rect[1] > i64::from(p.viewport_height) / 2 && p.text.chars().count() > 3)
             .max_by_key(|p| p.text.len())
             .map(|p| p.rect);
         for Placement {
@@ -369,12 +376,13 @@ impl Output {
             rect,
             text,
             visible,
+            window,
             ..
         } in placed.values()
         {
             let mut group: Vec<_> = placed
                 .values()
-                .filter(|p| p.caller == *caller && p.rect[0] == rect[0])
+                .filter(|p| p.caller == *caller && p.window == *window && p.rect[0] == rect[0])
                 .collect();
             if group.len() > 1 && group.iter().any(|p| p.rect[1] < rect[1]) {
                 continue;
@@ -669,6 +677,8 @@ mod tests {
                 text: text.into(),
                 visible: text.into(),
                 last_line: index as u64,
+                window: 4,
+                viewport_height: 100,
             })
             .collect::<Vec<_>>();
         assert!(output.observe_recall(4, &mut [&rows[0], &rows[1]]));
