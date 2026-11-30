@@ -445,6 +445,7 @@ fn recorded_during(
                 | "control"
                 | "vertex"
                 | "texture"
+                | "cursor"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -1086,6 +1087,13 @@ fn rewriting_d3d11_textures_uses_the_text_setter_after_learning() {
     rebuilt_drawing_buffer("texture");
 }
 
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn a_script_cursor_exports_before_all_characters_are_appended() {
+    rebuilt_drawing_buffer("cursor");
+}
+
 #[cfg(feature = "gpu")]
 fn rebuilt_drawing_buffer(form: &str) {
     if wine::dist().is_none() {
@@ -1129,6 +1137,8 @@ fn rebuilt_drawing_buffer_child() {
         "text-records-d3d9.exe"
     };
     let enabled = run != "off";
+    let cursor = form == "cursor";
+    let frames_per_line = if cursor { 3 } else { 2 };
     let batch =
         recorded_during(
             exe,
@@ -1144,21 +1154,26 @@ fn rebuilt_drawing_buffer_child() {
                 loop {
                     let stop = session.run_ui(deadline);
                     let frames = (session.presented_frames() - first_frame) as usize;
-                    if enabled && checked < expected.len() && frames > checked * 2 {
-                        assert_eq!(frames, checked * 2 + 1);
+                    if enabled && checked < expected.len() && frames > checked * frames_per_line {
+                        assert_eq!(frames, checked * frames_per_line + 1);
                         let defaults: Vec<_> = session
                             .text_streams()
                             .into_iter()
                             .filter(|stream| stream.exporting)
                             .collect();
-                        assert_eq!(defaults.len(), 1, "at display frame {}", checked * 2 + 1);
+                        assert_eq!(
+                            defaults.len(),
+                            1,
+                            "at display frame {}",
+                            checked * frames_per_line + 1
+                        );
                         assert_eq!(defaults[0].role, Role::Dialogue);
                         let seen = session.text_history(defaults[0].id);
                         assert_eq!(
                             seen.get(checked).map(|line| line.text.as_str()),
                             Some(expected[checked]),
                             "at display frame {}",
-                            checked * 2 + 1
+                            checked * frames_per_line + 1
                         );
                         checked += 1;
                     }
@@ -1206,17 +1221,19 @@ fn rebuilt_drawing_buffer_child() {
                         .count(),
                     1
                 );
-                assert!(session.presented_frames() >= 6);
+                assert_eq!(session.presented_frames(), 3 * frames_per_line as u64);
                 if run == "cold" {
                     assert_eq!(first.debug.source_chain, ["drawing buffer", "guest store"]);
                     assert_eq!(
                         second.debug.source_chain,
                         ["guest text field", "guest store"]
                     );
+                    let observations = if cursor { 4 } else { 2 };
                     assert_eq!(
                         (writes.opened, writes.consumed, writes.protection_switches),
-                        (2, 2, 4)
+                        (observations, observations, observations * 2)
                     );
+                    assert_eq!(second.debug.learning_stops, if cursor { 3 } else { 1 });
                     assert_eq!(
                         [
                             first.debug.steady_hits,

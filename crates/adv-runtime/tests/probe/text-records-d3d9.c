@@ -50,7 +50,7 @@ __asm__(".text\n"
         "  popl %ebx\n"
         "  ret\n");
 
-static int vertex_case(IDirect3DDevice9 *device)
+static int vertex_case(IDirect3DDevice9 *device, BOOL cursor)
 {
     IDirect3DVertexBuffer9 *buffer;
     const UINT fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
@@ -64,14 +64,17 @@ static int vertex_case(IDirect3DDevice9 *device)
     static const RECT rect = {8, 34, 68, 54};
     for (UINT i = 0; i < ARRAYSIZE(lines); ++i) {
         assign_dialogue(lines[i], &model, &rect);
-        for (UINT frame = 0; frame < 2; ++frame) {
+        WCHAR message[3] = {0};
+        for (UINT frame = 0; frame < (cursor ? glyphs : 2); ++frame) {
+            if (cursor) message[frame] = *model.line;
             struct color_vertex *verts;
             if (FAILED(IDirect3DVertexBuffer9_Lock(buffer, 0, 0, (void **)&verts, D3DLOCK_DISCARD)))
                 return 15;
             first_color(model.line, &model, &rect, verts);
             for (UINT glyph = 0; glyph < glyphs; ++glyph) {
                 float x = rect.left + 20 * glyph - 0.5f, y = rect.top - 0.5f;
-                D3DCOLOR color = glyph ? 0xffff0000u | model.line[glyph] : verts[0].color;
+                WCHAR unit = cursor ? message[glyph] : model.line[glyph];
+                D3DCOLOR color = !cursor && !glyph ? verts[0].color : 0xffff0000u | unit;
                 verts[4 * glyph]     = (struct color_vertex){x,      y,      0, 1, color};
                 verts[4 * glyph + 1] = (struct color_vertex){x + 15, y,      0, 1, color};
                 verts[4 * glyph + 2] = (struct color_vertex){x,      y + 16, 0, 1, color};
@@ -82,12 +85,13 @@ static int vertex_case(IDirect3DDevice9 *device)
                 FAILED(IDirect3DDevice9_BeginScene(device)) ||
                 FAILED(IDirect3DDevice9_SetFVF(device, fvf)) ||
                 FAILED(IDirect3DDevice9_SetStreamSource(device, 0, buffer, 0, stride))) return 16;
-            UINT revealed = frame == 0 ? 1 : glyphs;
+            UINT revealed = cursor ? frame + 1 : frame == 0 ? 1 : glyphs;
             for (UINT glyph = 0; glyph < revealed; ++glyph)
                 if (FAILED(IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 4 * glyph, 2)))
                     return 17;
             if (FAILED(IDirect3DDevice9_EndScene(device)) ||
                 FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 18;
+            if (cursor && frame + 1 < glyphs) ++model.line;
             Sleep(1);
         }
     }
@@ -135,7 +139,8 @@ int main(void)
                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device)))
         return 2;
     if (GetFileAttributesA("text-hook-host-d3dx") != INVALID_FILE_ATTRIBUTES) return font_case(device);
-    if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device);
+    if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, FALSE);
+    if (GetFileAttributesA("text-hook-host-cursor") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, TRUE);
 
     IDirect3DTexture9 *texture;
     IDirect3DSurface9 *level;

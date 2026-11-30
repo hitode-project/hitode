@@ -57,9 +57,30 @@ enum Source {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct TextField {
+    address: u32,
+    cursor: u32,
+    terminator: u32,
+    advances: u32,
+    faults: u32,
+}
+
+impl TextField {
+    fn new(address: u32, pointer: u32, text: &str) -> Self {
+        Self {
+            address,
+            cursor: pointer,
+            terminator: pointer.saturating_add(text.encode_utf16().count() as u32 * 2),
+            advances: 0,
+            faults: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum WriteTarget {
     Field {
-        address: u32,
+        field: TextField,
         stream_site: u32,
         anchor: u32,
     },
@@ -79,9 +100,11 @@ enum WriteTarget {
 
 impl WriteTarget {
     fn span(&self) -> (u32, u32) {
-        match *self {
-            Self::Field { address, .. } => (address, 4),
-            Self::Queue { address, len, .. } | Self::Buffer { address, len, .. } => (address, len),
+        match self {
+            Self::Field { field, .. } => (field.address, 4),
+            Self::Queue { address, len, .. } | Self::Buffer { address, len, .. } => {
+                (*address, *len)
+            }
         }
     }
 }
@@ -645,7 +668,7 @@ impl Learning {
                 self.watch_write(
                     cpu,
                     WriteTarget::Field {
-                        address: field,
+                        field,
                         stream_site: capture.stream_site,
                         anchor,
                     },
@@ -692,28 +715,42 @@ impl Learning {
         write: WriteStop,
         inputs: [u32; 8],
     ) -> Option<LayoutCapture> {
-        let target = self.writes.remove(&write.watch)?;
+        let mut target = self.writes.remove(&write.watch)?;
+        let mut advances = 0;
+        let mut advance_faults = 0;
+        if let WriteTarget::Field { field, .. } = &mut target {
+            if write.address != field.address || write.len != 4 {
+                return None;
+            }
+            let pointer = cpu.read_u32(field.address).ok()?;
+            if (field.cursor < pointer && pointer <= field.terminator)
+                && (pointer - field.cursor).is_multiple_of(2)
+            {
+                field.cursor = pointer;
+                field.advances += 1;
+                field.faults += u32::from(write.fault);
+                self.watch_write(cpu, target);
+                return None;
+            }
+            advances = field.advances;
+            advance_faults = field.faults;
+        }
         let copy_fault = match target {
             WriteTarget::Buffer { copy_fault, .. } => copy_fault,
             _ => None,
         };
         let (source, pointer, codes, stream_site, anchor) = match target {
             WriteTarget::Field {
-                address: field,
+                ref field,
                 stream_site,
                 anchor,
-            } => {
-                if write.address != field || write.len != 4 {
-                    return None;
-                }
-                (
-                    LayoutSource::TextChange,
-                    Some(cpu.read_u32(field).ok()?),
-                    None,
-                    stream_site,
-                    anchor,
-                )
-            }
+            } => (
+                LayoutSource::TextChange,
+                Some(cpu.read_u32(field.address).ok()?),
+                None,
+                stream_site,
+                anchor,
+            ),
             WriteTarget::Queue {
                 ref code, anchor, ..
             } => (LayoutSource::Queue, None, Some(code), write.writer, anchor),
@@ -766,7 +803,7 @@ impl Learning {
                             self.watch_write(
                                 cpu,
                                 WriteTarget::Field {
-                                    address: field,
+                                    field: TextField::new(field, candidate, &text),
                                     stream_site: caller,
                                     anchor,
                                 },
@@ -800,8 +837,10 @@ impl Learning {
                     text,
                     ruby: Vec::new(),
                     source,
-                    learning_stops: 1 + u32::from(copy_fault.is_some()),
-                    learning_faults: u32::from(write.fault) + u32::from(copy_fault == Some(true)),
+                    learning_stops: 1 + advances + u32::from(copy_fault.is_some()),
+                    learning_faults: u32::from(write.fault)
+                        + advance_faults
+                        + u32::from(copy_fault == Some(true)),
                 });
             }
         }
@@ -1075,7 +1114,7 @@ fn layout(
     watch: &Watched,
     read: ReadObservation,
     extent: [u32; 2],
-) -> Option<(LayoutCapture, Option<u32>)> {
+) -> Option<(LayoutCapture, Option<TextField>)> {
     let regs = [Reg::Eax, Reg::Ecx, Reg::Edx, Reg::Ebx, Reg::Esi, Reg::Edi].map(|reg| cpu.reg(reg));
     let (codes, source) = match &watch.source {
         Source::Cmap(bytes) => {
@@ -1120,6 +1159,8 @@ fn layout(
                 matches(u32::from(unit)) && regs.contains(&ptr.wrapping_add(offset))
             }) {
                 let position = position(cpu, arguments, &regs, ptr, extent);
+                let field = object_field(cpu, ptr, stack, &regs)
+                    .map(|address| TextField::new(address, ptr, &text));
                 let captured = LayoutCapture {
                     sequence: 0,
                     thread,
@@ -1136,7 +1177,7 @@ fn layout(
                     learning_stops: watch.stops,
                     learning_faults: watch.faults,
                 };
-                return Some((captured, object_field(cpu, ptr, stack, &regs)));
+                return Some((captured, field));
             }
         }
     }
@@ -1600,7 +1641,7 @@ mod tests {
         assert_eq!(
             learning.writes.values().cloned().collect::<Vec<_>>(),
             [WriteTarget::Field {
-                address: object + 4,
+                field: TextField::new(object + 4, cpu.read_u32(object + 4).unwrap(), "あい。"),
                 stream_site: first.stream_site,
                 anchor: 0,
             }]
