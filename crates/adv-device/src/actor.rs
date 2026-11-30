@@ -672,15 +672,6 @@ impl AudioControl {
             reader.engine.service(&reader.shared);
         }
     }
-    /// Count starts already observed by the audio actor.
-    pub fn playback_starts(&self) -> u64 {
-        self.stream
-            .shared
-            .counters
-            .playback_starts
-            .load(Ordering::Relaxed)
-    }
-
     pub fn active(&self) -> bool {
         self.stream.active()
     }

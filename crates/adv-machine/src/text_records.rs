@@ -306,6 +306,12 @@ pub struct Control {
     pub text: ControlText,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Playback {
+    Start { looping: bool },
+    Stop { interrupted: bool },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextRecord {
     Line(DrawnLine),
@@ -317,6 +323,11 @@ pub enum TextRecord {
     Probe(ProbeHit),
     Stale(StaleProbe),
     Control(Control),
+    Playback {
+        sequence: u64,
+        source: u64,
+        event: Playback,
+    },
 }
 
 impl TextRecord {
@@ -331,6 +342,7 @@ impl TextRecord {
             TextRecord::Probe(hit) => hit.sequence,
             TextRecord::Stale(stale) => stale.sequence,
             TextRecord::Control(control) => control.sequence,
+            TextRecord::Playback { sequence, .. } => *sequence,
         }
     }
 }

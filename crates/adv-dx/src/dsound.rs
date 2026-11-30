@@ -3,6 +3,7 @@ use crate::argument::CallError;
 use adv_abi::{GuestPtr, Registry, guest::check_range, win32};
 use adv_cpu::backend::{Backend, Guest, GuestExt, Prot};
 use adv_device::{AudioControl, AudioEvent, RingState, ring::RingConfig};
+use adv_machine::text_records::{self, Playback, TextRecord};
 use adv_machine::{Conv, Env, Machine, Objects, Outcome, Wait};
 use adv_os::Heaps;
 use adv_os::com::{Com, ComIdentity, QueryError};
@@ -1008,6 +1009,18 @@ fn release(e: &mut Env<'_>, ptr: u32) -> u32 {
     retire(e, destroyed);
     0
 }
+
+fn record_playback(e: &Env<'_>, source: u64, event: Playback) {
+    if let Some(mut records) = text_records::records(e.ext) {
+        let sequence = records.sequence();
+        records.push(TextRecord::Playback {
+            sequence,
+            source,
+            event,
+        });
+    }
+}
+
 /// Free what a destroyed object held. A device ends its primary buffer.
 fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
     let primary = destroyed.value.primary;
@@ -1019,8 +1032,14 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
             retire(e, ended);
         }
     }
-    let s = e.ext.get_mut::<Sound>();
     if let Some(buffer) = destroyed.value.buffer {
+        if e.ext.text_learning() {
+            let now = e.sys.clock.now_us();
+            let interrupted =
+                buffer.playing && !buffer.looping && buffer.progress(now) < u64::from(buffer.len);
+            record_playback(e, buffer.audio_id, Playback::Stop { interrupted });
+        }
+        let s = e.ext.get_mut::<Sound>();
         s.buffer_ids.remove(&buffer.audio_id);
         if let Some(storage) = buffer.storage {
             let queued = s.audio.remove_pcm(buffer.audio_id);
@@ -2011,6 +2030,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
     }
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
+    let observe_playback = e.ext.text_learning();
+    let mut playback = None;
     let s = e.ext.get_mut::<Sound>();
     let buf = com
         .get_mut::<Object>(&mut e.sys.objects, a)
@@ -2281,6 +2302,13 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             {
                 return Ok(INVALID_CALL);
             }
+            if observe_playback {
+                if starting {
+                    playback = Some((buf.audio_id, Playback::Start { looping }));
+                } else if looping != buf.looping {
+                    playback = Some((buf.audio_id, Playback::Stop { interrupted: false }));
+                }
+            }
             if starting {
                 buf.base = base;
                 buf.anchor = now;
@@ -2300,6 +2328,11 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             let generation = buf.generation.wrapping_add(1);
             if !s.audio.stop_ring_generation(buf.audio_id, generation) {
                 return Ok(INVALID_CALL);
+            }
+            if observe_playback {
+                let interrupted =
+                    buf.playing && !buf.looping && buf.progress(now) < u64::from(buf.len);
+                playback = Some((buf.audio_id, Playback::Stop { interrupted }));
             }
             buf.stop(now, s.audio.device_connected());
             buf.generation = generation;
@@ -2457,6 +2490,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
     };
     let ready = std::mem::take(&mut s.ready_notices);
+    if let Some((source, event)) = playback {
+        record_playback(e, source, event);
+    }
     notify(e, ready)?;
     Ok(value)
 }

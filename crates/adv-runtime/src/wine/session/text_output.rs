@@ -4,7 +4,7 @@ use super::super::text_hooks::{self, LayoutSource};
 use super::super::text_lines::{Assembly, Role, Ruby, Signals, role};
 use adv_machine::Ext;
 use adv_machine::text_records::{
-    self, Code, DrawnLine, Plane, Store, TextRecord, geometry::Geometry,
+    self, Code, DrawnLine, Plane, Playback, Store, TextRecord, geometry::Geometry,
 };
 use adv_nt::identity::{Images, fnv1a64};
 use std::collections::BTreeMap;
@@ -64,7 +64,9 @@ pub(super) struct Output {
     pointer: Option<[i32; 2]>,
     speaker: Option<String>,
     current_dialogue_candidate: Option<u64>,
-    playback_starts: u64,
+    voice_candidate: Option<u64>,
+    before_input: BTreeMap<u64, u64>,
+    during_page: BTreeMap<u64, u64>,
     recall_views: BTreeMap<u64, (u64, u64, bool)>,
     history_revision: u64,
 }
@@ -79,6 +81,11 @@ struct Entry {
     choices: Vec<String>,
     rect: Option<[i64; 4]>,
     debug: TextDebug,
+}
+
+enum Submission {
+    Sentence(Entry),
+    Playback(u64, Playback),
 }
 
 struct Placement {
@@ -101,16 +108,21 @@ fn enclosing(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
 }
 
 impl Output {
-    pub fn new(playback_starts: u64) -> Self {
-        Self {
-            playback_starts,
-            ..Self::default()
-        }
-    }
-
-    pub fn observe_audio(&mut self, starts: u64) {
-        if std::mem::replace(&mut self.playback_starts, starts) != starts {
-            self.confirm_current_dialogue();
+    fn observe_playback(&mut self, source: u64, event: Playback) {
+        self.before_input.remove(&source);
+        let previous = self.during_page.remove(&source);
+        match event {
+            Playback::Start { looping: false } => {
+                if let Some(candidate) = self.voice_candidate {
+                    self.before_input.insert(source, candidate);
+                }
+            }
+            Playback::Stop { interrupted: true } => {
+                if let Some(id) = previous {
+                    self.confirm_dialogue(id, false);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -142,7 +154,20 @@ impl Output {
 
     pub fn input(&mut self, message: u32, key: u32, pointer: Option<[i32; 2]>) {
         self.pointer = pointer.or(self.pointer);
-        if message == 0x201 || message == 0x100 && matches!(key, 0x0d | 0x20 | 0x22) {
+        let page = message == 0x201 || message == 0x100 && matches!(key, 0x0d | 0x20 | 0x22);
+        if matches!(
+            message,
+            0x100 | 0x104 | 0x201 | 0x204 | 0x207 | 0x20a | 0x20b | 0x20e
+        ) {
+            self.voice_candidate = None;
+            self.during_page.clear();
+            if page {
+                std::mem::swap(&mut self.before_input, &mut self.during_page);
+            } else {
+                self.before_input.clear();
+            }
+        }
+        if page {
             self.page = self.page.wrapping_add(1);
             self.confirm_current_dialogue();
         }
@@ -150,19 +175,19 @@ impl Output {
 
     fn confirm_current_dialogue(&mut self) {
         if let Some(id) = self.current_dialogue_candidate {
-            self.confirm_dialogue(id);
+            self.confirm_dialogue(id, true);
         }
     }
 
-    fn confirm_dialogue(&mut self, id: u64) {
+    fn confirm_dialogue(&mut self, id: u64, select: bool) {
         let stream = self.streams.get_mut(&id).unwrap();
+        if select && !stream.explicitly_selected {
+            stream.info.exporting = true;
+        }
         if std::mem::replace(&mut stream.dialogue_confirmed, true) {
             return;
         }
         stream.info.role = Role::Dialogue;
-        if !stream.explicitly_selected {
-            stream.info.exporting = true;
-        }
         for entry in &mut stream.history {
             entry.role = Role::Dialogue;
         }
@@ -204,7 +229,7 @@ impl Output {
         self.recall_views
             .insert(viewer, (signature, self.history_revision, source.is_some()));
         if let Some(source) = source {
-            self.confirm_dialogue(source);
+            self.confirm_dialogue(source, true);
         }
         source.is_some()
     }
@@ -246,6 +271,7 @@ impl Output {
         ) && sentence.text.chars().count() >= 3
         {
             self.current_dialogue_candidate = Some(input.stream);
+            self.voice_candidate = Some(input.stream);
         }
         if stream.info.role == Role::Name {
             self.speaker = Some(sentence.text.clone());
@@ -401,6 +427,7 @@ impl Output {
                     });
             }
         }
+        let mut submissions = Vec::new();
         let dialogue = placed
             .values()
             .filter(|p| p.rect[1] > i64::from(p.viewport_height) / 2 && p.text.chars().count() > 3)
@@ -412,6 +439,7 @@ impl Output {
             text,
             visible,
             window,
+            last_line,
             ..
         } in placed.values()
         {
@@ -439,24 +467,27 @@ impl Output {
                 length: text.chars().count(),
                 ..Signals::default()
             });
-            self.deliver(Entry {
-                stream,
-                source: TextSource::Host,
-                role: assigned,
-                text: text.clone(),
-                visible: (!visible.is_empty()).then(|| visible.clone()),
-                ruby: Vec::new(),
-                choices: if assigned == Role::Choice {
-                    group.into_iter().map(|p| p.text.clone()).collect()
-                } else {
-                    Vec::new()
-                },
-                rect: Some(*rect),
-                debug: TextDebug {
-                    source_chain: &["host font", "drawing coordinates"],
-                    ..TextDebug::default()
-                },
-            });
+            submissions.push((
+                *last_line,
+                Submission::Sentence(Entry {
+                    stream,
+                    source: TextSource::Host,
+                    role: assigned,
+                    text: text.clone(),
+                    visible: (!visible.is_empty()).then(|| visible.clone()),
+                    ruby: Vec::new(),
+                    choices: if assigned == Role::Choice {
+                        group.into_iter().map(|p| p.text.clone()).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    rect: Some(*rect),
+                    debug: TextDebug {
+                        source_chain: &["host font", "drawing coordinates"],
+                        ..TextDebug::default()
+                    },
+                }),
+            ));
         }
         for capture in captures {
             let chain: &'static [&'static str] = match capture.source {
@@ -473,24 +504,36 @@ impl Output {
                 .find(|p| p.text == capture.text)
                 .map(|p| p.rect)
                 .or_else(|| capture.position.map(|rect| rect.map(i64::from)));
-            self.deliver(Entry {
-                stream: key(images, capture.stream_site, TextSource::Guest),
-                source: TextSource::Guest,
-                role: guest_role(&capture.text, rect, dialogue),
-                text: capture.text,
-                visible: None,
-                ruby: capture.ruby,
-                choices: Vec::new(),
-                rect,
-                debug: TextDebug {
-                    source_chain: chain,
-                    learning_stops: capture.learning_stops,
-                    learning_faults: capture.learning_faults,
-                    steady_hits: 0,
-                },
-            });
+            submissions.push((
+                capture.sequence,
+                Submission::Sentence(Entry {
+                    stream: key(images, capture.stream_site, TextSource::Guest),
+                    source: TextSource::Guest,
+                    role: guest_role(&capture.text, rect, dialogue),
+                    text: capture.text,
+                    visible: None,
+                    ruby: capture.ruby,
+                    choices: Vec::new(),
+                    rect,
+                    debug: TextDebug {
+                        source_chain: chain,
+                        learning_stops: capture.learning_stops,
+                        learning_faults: capture.learning_faults,
+                        steady_hits: 0,
+                    },
+                }),
+            ));
         }
         for record in batch.records {
+            if let TextRecord::Playback {
+                sequence,
+                source,
+                event,
+            } = record
+            {
+                submissions.push((sequence, Submission::Playback(source, event)));
+                continue;
+            }
             if let TextRecord::Control(control) = record {
                 use text_records::{ControlKind, ControlText};
                 let text = match control.text {
@@ -527,21 +570,24 @@ impl Output {
                         &["DirectWrite TextLayout Draw"],
                     ),
                 };
-                self.deliver(Entry {
-                    stream: key(images, control.caller, TextSource::Host),
-                    source: TextSource::Host,
-                    role: assigned,
-                    text,
-                    visible: None,
-                    ruby: Vec::new(),
-                    choices: Vec::new(),
-                    rect,
-                    debug: TextDebug {
-                        source_chain,
-                        steady_hits: 1,
-                        ..TextDebug::default()
-                    },
-                });
+                submissions.push((
+                    control.sequence,
+                    Submission::Sentence(Entry {
+                        stream: key(images, control.caller, TextSource::Host),
+                        source: TextSource::Host,
+                        role: assigned,
+                        text,
+                        visible: None,
+                        ruby: Vec::new(),
+                        choices: Vec::new(),
+                        rect,
+                        debug: TextDebug {
+                            source_chain,
+                            steady_hits: 1,
+                            ..TextDebug::default()
+                        },
+                    }),
+                ));
                 continue;
             }
             if let TextRecord::Probe(hit) = record
@@ -552,25 +598,35 @@ impl Output {
                     .find(|p| p.text == text)
                     .map(|p| p.rect)
                     .or_else(|| hit.position.map(|rect| rect.map(i64::from)));
-                self.deliver(Entry {
-                    stream: key(
-                        images,
-                        text_hooks::stream_site(ext, hit.pc),
-                        TextSource::Guest,
-                    ),
-                    source: TextSource::Guest,
-                    role: guest_role(&text, rect, dialogue),
-                    text,
-                    visible: None,
-                    ruby: Vec::new(),
-                    choices: Vec::new(),
-                    rect,
-                    debug: TextDebug {
-                        source_chain: &["saved stack slot", "guest probe"],
-                        steady_hits: 1,
-                        ..TextDebug::default()
-                    },
-                });
+                submissions.push((
+                    hit.sequence,
+                    Submission::Sentence(Entry {
+                        stream: key(
+                            images,
+                            text_hooks::stream_site(ext, hit.pc),
+                            TextSource::Guest,
+                        ),
+                        source: TextSource::Guest,
+                        role: guest_role(&text, rect, dialogue),
+                        text,
+                        visible: None,
+                        ruby: Vec::new(),
+                        choices: Vec::new(),
+                        rect,
+                        debug: TextDebug {
+                            source_chain: &["saved stack slot", "guest probe"],
+                            steady_hits: 1,
+                            ..TextDebug::default()
+                        },
+                    }),
+                ));
+            }
+        }
+        submissions.sort_by_key(|(sequence, _)| *sequence);
+        for (_, submission) in submissions {
+            match submission {
+                Submission::Sentence(entry) => self.deliver(entry),
+                Submission::Playback(source, event) => self.observe_playback(source, event),
             }
         }
     }
@@ -698,8 +754,51 @@ mod tests {
 
     // spec: WINE-UNIX-15
     #[test]
-    fn playback_and_recall_correct_existing_roles_without_reexporting() {
-        let mut output = Output::new(10);
+    fn playback_requires_a_nonlooping_start_between_submission_and_page() {
+        for (early, looping, page, interrupted, expected) in [
+            (true, false, true, true, Role::Aside),
+            (false, true, true, true, Role::Aside),
+            (false, false, false, true, Role::Aside),
+            (false, false, true, false, Role::Aside),
+            (false, false, true, true, Role::Dialogue),
+        ] {
+            let mut output = Output::default();
+            let start = Playback::Start { looping };
+            if early {
+                output.observe_playback(5, start);
+            }
+            for id in [1, 2] {
+                output.deliver(Entry {
+                    stream: id,
+                    source: TextSource::Guest,
+                    role: Role::Aside,
+                    text: format!("あい{id}。"),
+                    visible: None,
+                    ruby: Vec::new(),
+                    choices: Vec::new(),
+                    rect: None,
+                    debug: TextDebug::default(),
+                });
+                if id == 1 && !early {
+                    output.observe_playback(5, start);
+                }
+            }
+            assert_eq!(output.history(1)[0].role, Role::Aside);
+            // The most recent stream is different from the sound's candidate.
+            output.input(0x100, if page { 0x22 } else { 0x41 }, None);
+            assert_eq!(output.history(1)[0].role, Role::Aside);
+            output.observe_playback(5, Playback::Stop { interrupted });
+            assert_eq!(output.history(1)[0].role, expected);
+            assert_eq!(output.history(1).len(), 1);
+            assert!(!output.streams[&1].info.exporting);
+            assert!(output.take().is_empty());
+        }
+    }
+
+    // spec: WINE-UNIX-15
+    #[test]
+    fn recall_corrects_existing_roles_without_reexporting() {
+        let mut output = Output::default();
         let submit = |output: &mut Output, id, role, text: &str| {
             output.deliver(Entry {
                 stream: id,
@@ -713,16 +812,6 @@ mod tests {
                 debug: TextDebug::default(),
             });
         };
-        submit(&mut output, 1, Role::Aside, "あい。");
-        output.export(1, true);
-        submit(&mut output, 1, Role::Aside, "あう。");
-        assert_eq!(output.take().len(), 1);
-        output.observe_audio(10);
-        assert_eq!(output.history(1)[1].role, Role::Aside);
-        output.observe_audio(11);
-        assert_eq!(output.history(1)[1].role, Role::Dialogue);
-        assert!(output.take().is_empty());
-
         submit(&mut output, 2, Role::Aside, "あえ。");
         submit(&mut output, 2, Role::Aside, "あお。");
         submit(&mut output, 3, Role::Dictionary, "説明");

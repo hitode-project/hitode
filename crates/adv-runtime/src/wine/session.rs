@@ -1027,7 +1027,6 @@ impl Session {
             self.metrics.run_time += started.elapsed();
             if let Some(output) = &mut self.text_output {
                 output.ingest(&mut self.machine.ext, self.settings.height);
-                output.observe_audio(self.audio.playback_starts());
             }
             // Finished host work can wake a waiting guest; it must run now,
             // not after the next unrelated wake or deadline. A context that is
@@ -1679,9 +1678,7 @@ impl Session {
         if enabled && self.text_output.is_none() {
             self.machine.ext.insert(text_recipes::ObserveHostText);
             text_recipes::refresh_host_text(&mut self.machine.ext);
-            self.text_output = Some(Box::new(text_output::Output::new(
-                self.audio.playback_starts(),
-            )));
+            self.text_output = Some(Box::new(text_output::Output::default()));
         }
     }
 
