@@ -7,7 +7,7 @@ use adv_machine::text_records::{
     self, Code, DrawnLine, Plane, Playback, Store, TextRecord, geometry::Geometry,
 };
 use adv_nt::identity::{Images, fnv1a64};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +58,7 @@ pub(super) struct Output {
     streams: BTreeMap<u64, Stream>,
     ready: Vec<TextDelivery>,
     drawn: BTreeMap<u64, DrawnLine>,
+    submitted_drawings: BTreeSet<(u64, u32)>,
     control_text: BTreeMap<u32, String>,
     geometry: Geometry,
     page: u64,
@@ -85,7 +86,7 @@ struct Entry {
 
 enum Submission<'a> {
     Sentence(Entry),
-    Drawing(Entry, Vec<&'a Placement>),
+    Drawing(Entry, Vec<&'a Placement>, (u64, u32)),
     Playback(u64, Playback),
 }
 
@@ -337,7 +338,14 @@ impl Output {
         self.control_text
             .retain(|&hwnd, _| adv_drv::user::window(ext, hwnd).is_some());
         while self.drawn.len() > text_records::TextRecords::CAPACITY {
-            self.drawn.pop_first();
+            let (retired, _) = self.drawn.pop_first().unwrap();
+            while self
+                .submitted_drawings
+                .first()
+                .is_some_and(|&(sequence, _)| sequence <= retired)
+            {
+                self.submitted_drawings.pop_first();
+            }
         }
         self.geometry.take(&batch);
         let mut host = Vec::new();
@@ -450,16 +458,19 @@ impl Output {
             })
             .max_by_key(|p| p.text.len())
             .map(|p| p.rect);
-        for Placement {
-            caller,
-            rect,
-            text,
-            visible,
-            window,
-            last_line,
-            button,
-            ..
-        } in placed.values()
+        for (
+            &draw,
+            Placement {
+                caller,
+                rect,
+                text,
+                visible,
+                window,
+                last_line,
+                button,
+                ..
+            },
+        ) in &placed
         {
             let group: Vec<_> = placed
                 .values()
@@ -508,6 +519,7 @@ impl Output {
                         },
                     },
                     group,
+                    draw,
                 ),
             ));
         }
@@ -649,8 +661,10 @@ impl Output {
         for (_, submission) in submissions {
             match submission {
                 Submission::Sentence(entry) => self.deliver(entry),
-                Submission::Drawing(entry, mut group) => {
-                    if !self.observe_recall(entry.stream, &mut group) {
+                Submission::Drawing(entry, mut group, draw) => {
+                    if !self.observe_recall(entry.stream, &mut group)
+                        && self.submitted_drawings.insert(draw)
+                    {
                         self.deliver(entry);
                     }
                 }

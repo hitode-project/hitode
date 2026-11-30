@@ -82,6 +82,52 @@ static HDC dib_dc(int width, int height, DWORD **bits)
     return dc;
 }
 
+static __attribute__((noinline)) void show_recall_rows(HDC dc, const WCHAR *const *rows, int x)
+{
+    for (unsigned i = 0; i < 2; ++i)
+        if (!TextOutW(dc, x, 15 + 24 * i, rows[i], lstrlenW(rows[i]))) ExitProcess(42);
+}
+
+static void show_recall_frame(HDC visible, HDC drawing, unsigned frame)
+{
+    if (!BitBlt(visible, 0, 0, 360, 140, drawing, 0, 0, SRCCOPY)) ExitProcess(43);
+    GdiFlush();
+    text_phase_frame(frame);
+    if (!PatBlt(drawing, 0, 0, 360, 140, WHITENESS)) ExitProcess(44);
+}
+
+static int recall_case(BOOL append_on_page)
+{
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                  0, 0, 360, 140, NULL, NULL, NULL, NULL);
+    HDC visible = GetDC(window), drawing = dib_dc(360, 140, NULL);
+    if (!window || !visible) return 45;
+    const WCHAR *script[] = {L"The first sentence stays in recall.", L"The second sentence follows it."};
+    const WCHAR *dictionary[] = {L"Dictionary entry for the first word.",
+                                  L"Dictionary entry for the second word."};
+    const WCHAR *history[2];
+    if (!PatBlt(drawing, 0, 0, 360, 140, WHITENESS)) return 44;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!TextOutW(drawing, 12, 100, script[i], lstrlenW(script[i]))) return 42;
+        if (!append_on_page) history[i] = script[i];
+        /* The host posts Page Down before it releases this frame. */
+        show_recall_frame(visible, drawing, i + 1);
+        if (append_on_page) history[i] = script[i];
+    }
+    show_recall_rows(drawing, history, 20);
+    show_recall_frame(visible, drawing, 3);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!TextOutW(drawing, 12, 18, dictionary[i], lstrlenW(dictionary[i]))) return 42;
+        show_recall_frame(visible, drawing, i + 4);
+    }
+    show_recall_rows(drawing, dictionary, 20);
+    show_recall_frame(visible, drawing, 6);
+    ReleaseDC(window, visible);
+    DeleteDC(drawing);
+    DestroyWindow(window);
+    return 0;
+}
+
 static int host_case(BOOL paragraph, BOOL blocks)
 {
     HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
@@ -257,6 +303,8 @@ static int glyph_case(BOOL prewarm, BOOL threaded)
 
 int main(void)
 {
+    if (GetFileAttributesA("text-hook-host-recall-display") != INVALID_FILE_ATTRIBUTES) return recall_case(FALSE);
+    if (GetFileAttributesA("text-hook-host-recall-page") != INVALID_FILE_ATTRIBUTES) return recall_case(TRUE);
     if (GetFileAttributesA("text-hook-host-out") != INVALID_FILE_ATTRIBUTES) return host_case(FALSE, FALSE);
     if (GetFileAttributesA("text-hook-host-draw") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE, FALSE);
     if (GetFileAttributesA("text-hook-host-blocks") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE, TRUE);

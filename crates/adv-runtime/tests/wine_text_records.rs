@@ -411,16 +411,16 @@ fn recorded_during(
     std::fs::create_dir_all(&game).unwrap();
     std::fs::copy(probes.join(exe), game.join(exe)).unwrap();
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap_or_default();
-    if prefix.is_some()
-        && matches!(
-            form.as_str(),
-            "out" | "draw" | "control" | "dwrite" | "glyph" | "glyph-copy" | "glyph-queue"
-        )
-    {
+    let host_frames = match form.as_str() {
+        "out" | "draw" | "control" | "dwrite" => 1,
+        "glyph" | "glyph-copy" | "glyph-queue" => 2,
+        "recall-display" | "recall-page" => 6,
+        _ => 0,
+    };
+    if prefix.is_some() && host_frames != 0 {
         std::fs::write(game.join("text-hook-frame-check"), []).unwrap();
-        std::fs::write(game.join("text-hook-resume-1"), [0]).unwrap();
-        if form.starts_with("glyph") {
-            std::fs::write(game.join("text-hook-resume-2"), [0]).unwrap();
+        for frame in 1..=host_frames {
+            std::fs::write(game.join(format!("text-hook-resume-{frame}")), [0]).unwrap();
         }
     }
     if exe == "text-probes.exe" {
@@ -473,6 +473,8 @@ fn recorded_during(
                 | "cmap-prewarm"
                 | "embedded"
                 | "tiles"
+                | "recall-display"
+                | "recall-page"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -1100,6 +1102,114 @@ fn fixture_phases(form: &str, child: &str) {
     }
     if let Some((run, stderr)) = failure {
         panic!("{form}/{run}: {}", String::from_utf8_lossy(&stderr));
+    }
+}
+
+// spec: WINE-UNIX-15
+#[test]
+fn recall_excludes_dictionary_entries_for_both_append_times() {
+    for form in ["recall-display", "recall-page"] {
+        fixture_phases(form, "recall_phase_child");
+    }
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn recall_phase_child() {
+    use adv_runtime::wine::session::Role;
+
+    let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
+    let enabled = std::env::var("ADV_TEXT_TEST_RUN").as_deref() != Ok("off");
+    let dialogue = [
+        "The first sentence stays in recall.",
+        "The second sentence follows it.",
+    ];
+    let dictionary = [
+        "Dictionary entry for the first word.",
+        "Dictionary entry for the second word.",
+    ];
+    let batch = recorded_during(
+        "text-records.exe",
+        false,
+        enabled,
+        Some(&prefix),
+        false,
+        |session| {
+            let mut source = None;
+            let mut definitions = None;
+            at_host_frames(session, 6, |frame, session| {
+                let output = session.take_text_output();
+                let streams = session.text_streams();
+                if enabled {
+                    if frame <= 2 {
+                        let [line] = output.as_slice() else {
+                            panic!("{output:?}");
+                        };
+                        assert_eq!(line.text, dialogue[frame as usize - 1]);
+                        assert_eq!(line.role, Role::Dialogue);
+                        assert_eq!(line.stream, *source.get_or_insert(line.stream));
+                    } else {
+                        assert!(output.is_empty(), "frame {frame}: {output:?}");
+                        assert_eq!(session.text_history(source.unwrap()).len(), 2);
+                        match frame {
+                            3 => assert_eq!(streams.len(), 1, "recall must reuse the source"),
+                            4 | 5 => {
+                                let stream = streams
+                                    .iter()
+                                    .find(|s| s.role == Role::Dictionary)
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "frame {frame}: {streams:?} {:?}",
+                                            streams
+                                                .iter()
+                                                .map(|s| session.text_history(s.id))
+                                                .collect::<Vec<_>>()
+                                        )
+                                    });
+                                definitions = Some(stream.id);
+                                let history = session.text_history(stream.id);
+                                assert_eq!(history.len(), frame as usize - 3);
+                                assert_eq!(
+                                    history.last().unwrap().text,
+                                    dictionary[frame as usize - 4]
+                                );
+                            }
+                            6 => {
+                                let id = definitions.unwrap();
+                                assert_eq!(
+                                    streams.iter().find(|s| s.id == id).unwrap().role,
+                                    Role::Dictionary
+                                );
+                                let viewer =
+                                    streams.iter().find(|s| s.role == Role::Choice).unwrap();
+                                let [rows] = session.text_history(viewer.id) else {
+                                    panic!("{streams:?}");
+                                };
+                                assert_eq!(rows.choices, dictionary);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                } else {
+                    assert!(output.is_empty() && streams.is_empty());
+                }
+                if frame <= 2 {
+                    session.input(0x100, 0x22, 1).unwrap();
+                } else if frame == 3 {
+                    session.input(0x200, 0, 12 | (18 << 16)).unwrap();
+                }
+            })
+        },
+        |session| {
+            assert!(session.take_text_output().is_empty());
+            let executor = session.machine.cpu.executor();
+            assert_eq!(executor.probe_counts(), Default::default());
+            assert_eq!(executor.memory().learning_writes(), Default::default());
+            assert!(!executor.memory().has_read_watches());
+        },
+    );
+    if !enabled {
+        assert!(batch.records.is_empty());
     }
 }
 
