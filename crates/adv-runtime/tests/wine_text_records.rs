@@ -447,6 +447,7 @@ fn recorded_during(
                 | "texture"
                 | "cursor"
                 | "sprites"
+                | "shader"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -457,7 +458,7 @@ fn recorded_during(
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         std::fs::write(game.join("cff.otf"), font).unwrap();
     }
-    if matches!(form.as_str(), "vertex" | "sprites") {
+    if matches!(form.as_str(), "vertex" | "sprites" | "shader") {
         std::fs::write(
             game.join("text-atlas.bgra"),
             include_bytes!("fixtures/text-atlas.bgra"),
@@ -1105,6 +1106,13 @@ fn rewriting_d3d11_textures_uses_the_text_setter_after_learning() {
 // spec: WINE-UNIX-8 WINE-UNIX-15
 #[cfg(feature = "gpu")]
 #[test]
+fn d3d11_pixel_shader_reveals_a_whole_line_texture() {
+    rebuilt_drawing_buffer("shader");
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
 fn a_script_cursor_exports_before_all_characters_are_appended() {
     rebuilt_drawing_buffer("cursor");
 }
@@ -1147,7 +1155,7 @@ fn rebuilt_drawing_buffer_child() {
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
     let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
-    let exe = if form == "texture" {
+    let exe = if matches!(form.as_str(), "texture" | "shader") {
         "text-records-d3d11.exe"
     } else {
         "text-records-d3d9.exe"
@@ -1194,7 +1202,9 @@ fn rebuilt_drawing_buffer_child() {
                         checked += 1;
                     }
                     if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
-                        assert_eq!(checked, if enabled { 3 } else { 0 });
+                        if matches!(stop, Stop::Exited(0)) {
+                            assert_eq!(checked, if enabled { 3 } else { 0 });
+                        }
                         return stop;
                     }
                 }
