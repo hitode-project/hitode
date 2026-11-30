@@ -17,6 +17,7 @@ struct vertex
 struct color_vertex {
     float x, y, z, rhw;
     D3DCOLOR color;
+    float u, v;
 };
 
 struct dialogue {
@@ -50,10 +51,49 @@ __asm__(".text\n"
         "  popl %ebx\n"
         "  ret\n");
 
-static int vertex_case(IDirect3DDevice9 *device, BOOL cursor)
+static IDirect3DTexture9 *load_atlas(IDirect3DDevice9 *device)
 {
+    DWORD pixels[64 * 8], size;
+    HANDLE file = CreateFileW(L"text-atlas.bgra", GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    BOOL loaded = ReadFile(file, pixels, sizeof pixels, &size, NULL);
+    CloseHandle(file);
+    if (!loaded || size != sizeof pixels) return NULL;
+    IDirect3DTexture9 *atlas;
+    IDirect3DSurface9 *source, *surface;
+    HDC dc;
+    if (FAILED(IDirect3DDevice9_CreateTexture(device, 64, 8, 1, 0, D3DFMT_X8R8G8B8,
+                                              D3DPOOL_DEFAULT, &atlas, NULL)) ||
+        FAILED(IDirect3DTexture9_GetSurfaceLevel(atlas, 0, &surface)) ||
+        FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(device, 64, 8, D3DFMT_X8R8G8B8,
+                                                            D3DPOOL_SYSTEMMEM, &source, NULL)) ||
+        FAILED(IDirect3DSurface9_GetDC(source, &dc))) return NULL;
+    BITMAPINFO info = {0};
+    info.bmiHeader.biSize = sizeof info.bmiHeader;
+    info.bmiHeader.biWidth = 64;
+    info.bmiHeader.biHeight = -8;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    BOOL uploaded = SetDIBitsToDevice(dc, 0, 0, 64, 8, 0, 0, 0, 8, pixels, &info, DIB_RGB_COLORS);
+    HRESULT released = IDirect3DSurface9_ReleaseDC(source, dc);
+    BOOL copied = uploaded && SUCCEEDED(released) &&
+        SUCCEEDED(IDirect3DDevice9_UpdateSurface(device, source, NULL, surface, NULL));
+    IDirect3DSurface9_Release(source);
+    IDirect3DSurface9_Release(surface);
+    if (!copied) {
+        IDirect3DTexture9_Release(atlas);
+        return NULL;
+    }
+    return atlas;
+}
+
+static int vertex_case(IDirect3DDevice9 *device, BOOL cursor, BOOL scrambled)
+{
+    IDirect3DTexture9 *atlas = cursor ? NULL : load_atlas(device);
+    if (!cursor && !atlas) return 19;
     IDirect3DVertexBuffer9 *buffer;
-    const UINT fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+    const UINT fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | (atlas ? D3DFVF_TEX1 : 0);
     const UINT glyphs = 3;
     const UINT stride = sizeof(struct color_vertex);
     if (FAILED(IDirect3DDevice9_CreateVertexBuffer(device, 4 * glyphs * stride,
@@ -75,20 +115,25 @@ static int vertex_case(IDirect3DDevice9 *device, BOOL cursor)
                 float x = rect.left + 20 * glyph - 0.5f, y = rect.top - 0.5f;
                 WCHAR unit = cursor ? message[glyph] : model.line[glyph];
                 D3DCOLOR color = !cursor && !glyph ? verts[0].color : 0xffff0000u | unit;
-                verts[4 * glyph]     = (struct color_vertex){x,      y,      0, 1, color};
-                verts[4 * glyph + 1] = (struct color_vertex){x + 15, y,      0, 1, color};
-                verts[4 * glyph + 2] = (struct color_vertex){x,      y + 16, 0, 1, color};
-                verts[4 * glyph + 3] = (struct color_vertex){x + 15, y + 16, 0, 1, color};
+                unsigned tile = !atlas ? 0 : unit == 0x3002 ? 4 : (unit - 0x3042) / 2;
+                float u = (float)tile / 8.0f;
+                verts[4 * glyph]     = (struct color_vertex){x,      y,      0, 1, color, u,        0};
+                verts[4 * glyph + 1] = (struct color_vertex){x + 15, y,      0, 1, color, u + 0.125f, 0};
+                verts[4 * glyph + 2] = (struct color_vertex){x,      y + 16, 0, 1, color, u,        1};
+                verts[4 * glyph + 3] = (struct color_vertex){x + 15, y + 16, 0, 1, color, u + 0.125f, 1};
             }
             if (FAILED(IDirect3DVertexBuffer9_Unlock(buffer)) ||
                 FAILED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0, 1, 0)) ||
                 FAILED(IDirect3DDevice9_BeginScene(device)) ||
                 FAILED(IDirect3DDevice9_SetFVF(device, fvf)) ||
+                FAILED(IDirect3DDevice9_SetTexture(device, 0, (IDirect3DBaseTexture9 *)atlas)) ||
                 FAILED(IDirect3DDevice9_SetStreamSource(device, 0, buffer, 0, stride))) return 16;
             UINT revealed = cursor ? frame + 1 : frame == 0 ? 1 : glyphs;
-            for (UINT glyph = 0; glyph < revealed; ++glyph)
+            for (UINT draw = 0; draw < revealed; ++draw) {
+                UINT glyph = scrambled ? revealed - draw - 1 : draw;
                 if (FAILED(IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 4 * glyph, 2)))
                     return 17;
+            }
             if (FAILED(IDirect3DDevice9_EndScene(device)) ||
                 FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 18;
             if (cursor && frame + 1 < glyphs) ++model.line;
@@ -96,6 +141,7 @@ static int vertex_case(IDirect3DDevice9 *device, BOOL cursor)
         }
     }
     IDirect3DVertexBuffer9_Release(buffer);
+    if (atlas) IDirect3DTexture9_Release(atlas);
     return 0;
 }
 
@@ -139,8 +185,9 @@ int main(void)
                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device)))
         return 2;
     if (GetFileAttributesA("text-hook-host-d3dx") != INVALID_FILE_ATTRIBUTES) return font_case(device);
-    if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, FALSE);
-    if (GetFileAttributesA("text-hook-host-cursor") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, TRUE);
+    if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, FALSE, FALSE);
+    if (GetFileAttributesA("text-hook-host-sprites") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, FALSE, TRUE);
+    if (GetFileAttributesA("text-hook-host-cursor") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, TRUE, FALSE);
 
     IDirect3DTexture9 *texture;
     IDirect3DSurface9 *level;

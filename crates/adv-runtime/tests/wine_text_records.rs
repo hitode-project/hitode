@@ -446,6 +446,7 @@ fn recorded_during(
                 | "vertex"
                 | "texture"
                 | "cursor"
+                | "sprites"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -455,6 +456,13 @@ fn recorded_during(
     if exe == "font-dwrite.exe" || form.starts_with("glyph") {
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         std::fs::write(game.join("cff.otf"), font).unwrap();
+    }
+    if matches!(form.as_str(), "vertex" | "sprites") {
+        std::fs::write(
+            game.join("text-atlas.bgra"),
+            include_bytes!("fixtures/text-atlas.bgra"),
+        )
+        .unwrap();
     }
     let config = Config {
         dist: &dist,
@@ -1076,8 +1084,15 @@ fn a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock_child() {
 // spec: WINE-UNIX-8 WINE-UNIX-15
 #[cfg(feature = "gpu")]
 #[test]
-fn rebuilding_d3d9_vertices_uses_the_text_setter_after_learning() {
+fn d3d9_atlas_rebuilds_vertices_without_reexporting() {
     rebuilt_drawing_buffer("vertex");
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn d3d9_atlas_preserves_source_order_across_reversed_sprites() {
+    rebuilt_drawing_buffer("sprites");
 }
 
 // spec: WINE-UNIX-8 WINE-UNIX-15
@@ -1099,8 +1114,8 @@ fn rebuilt_drawing_buffer(form: &str) {
     if wine::dist().is_none() {
         return;
     }
-    let prefix = std::env::temp_dir().join(format!("adv-vertex-hooks-{}", std::process::id()));
-    for run in ["cold", "warm", "off"] {
+    let prefix = std::env::temp_dir().join(format!("adv-text-{form}-{}", std::process::id()));
+    let failure = ["cold", "warm", "off"].into_iter().find_map(|run| {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -1113,13 +1128,14 @@ fn rebuilt_drawing_buffer(form: &str) {
             .env("ADV_TEXT_TEST_PREFIX", &prefix)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{run}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        (!output.status.success()).then_some((run, output.stderr))
+    });
+    if prefix.exists() {
+        std::fs::remove_dir_all(prefix).unwrap();
     }
-    std::fs::remove_dir_all(prefix).unwrap();
+    if let Some((run, stderr)) = failure {
+        panic!("{run}: {}", String::from_utf8_lossy(&stderr));
+    }
 }
 
 #[cfg(feature = "gpu")]
