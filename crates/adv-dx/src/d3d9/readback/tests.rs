@@ -704,3 +704,18 @@ fn r5g6b5_render_targets_sample_opaque_and_read_back_packed() {
     assert_eq!(f.m.cpu.read_u16(locked.pBits + 2).unwrap(), 0xf81f);
     f.okay("IDirect3DSurface9::UnlockRect", &[standalone]);
 }
+
+// spec: GFX-SWAP-1
+#[test]
+fn system_memory_offscreen_surface_ignores_discard_lock_flag() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let surface = f.surface(8, 8, 22, 2);
+    // D3DLOCK_DISCARD (0x2000) is ignored on non-dynamic surfaces, matching Texture::LockRect.
+    let locked = f.lock(surface, 0, 0x2000);
+    assert_eq!(locked.Pitch, 32);
+    f.m.cpu.write_u32(locked.pBits, 0xff112233).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let locked = f.lock(surface, 0, 0x10);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff112233);
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+}

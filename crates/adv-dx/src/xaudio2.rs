@@ -1203,6 +1203,19 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                 if kind == 0 { saved[5] } else { 0 },
                 state,
             );
+            if kind == 0 && voice.format.len() >= 14 {
+                let align = u16::from_le_bytes([voice.format[12], voice.format[13]]);
+                if align != 0 {
+                    device_voice.block_align = u32::from(align);
+                }
+                let tag = u16::from_le_bytes([voice.format[0], voice.format[1]]);
+                if tag == 2 && voice.format.len() >= 20 {
+                    let spb = u16::from_le_bytes([voice.format[18], voice.format[19]]);
+                    if spb != 0 {
+                        device_voice.samples_per_block = u32::from(spb);
+                    }
+                }
+            }
             device_voice.generation = generation;
             device_voice.filter_enabled = voice.flags & 8 != 0 && kind != 2;
             device_voice.sends = sends;
