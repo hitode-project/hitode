@@ -252,6 +252,7 @@ impl Output {
             dialogue_confirmed: false,
         });
         stream.steady_hits += input.debug.steady_hits;
+        let was_exporting = stream.info.exporting;
         if input.role != Role::Unknown && !stream.dialogue_confirmed {
             stream.info.role = input.role;
             if !stream.explicitly_selected {
@@ -263,6 +264,20 @@ impl Output {
                 .assembly
                 .submit(&input.text, input.visible.as_deref(), self.page)
         else {
+            // A line seen alone can take a role that does not export, then
+            // turn out to be a name once its dialogue appears. It was never
+            // delivered, so it is delivered now, once, with its new role.
+            if !was_exporting
+                && stream.info.exporting
+                && let Some(last) = stream.history.last_mut()
+                && last.text == input.text
+            {
+                last.role = stream.info.role;
+                if last.role == Role::Name {
+                    self.speaker = Some(last.text.clone());
+                }
+                self.ready.push(last.clone());
+            }
             return;
         };
         if !input.ruby.is_empty() {
@@ -748,6 +763,40 @@ mod tests {
             guest_role("あい。", Some([10, 10, 40, 20]), Some([10, 25, 40, 40])),
             Role::Name
         );
+    }
+
+    // spec: WINE-UNIX-15
+    #[test]
+    fn a_line_that_becomes_a_name_is_delivered_once_with_its_new_role() {
+        let mut output = Output::default();
+        let id = key(None, 9, TextSource::Host);
+        let line = |role| Entry {
+            stream: id,
+            source: TextSource::Host,
+            role,
+            text: "Aki".into(),
+            visible: None,
+            ruby: Vec::new(),
+            choices: Vec::new(),
+            rect: Some([14, 70, 40, 86]),
+            debug: TextDebug::default(),
+        };
+        // Alone on screen, the line does not export.
+        output.deliver(line(Role::Hint));
+        assert!(output.take().is_empty());
+        // Its dialogue appears in a later batch and the line becomes a name.
+        output.deliver(line(Role::Name));
+        let delivered = output.take();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            (delivered[0].text.as_str(), delivered[0].role),
+            ("Aki", Role::Name)
+        );
+        assert_eq!(output.speaker.as_deref(), Some("Aki"));
+        assert_eq!(output.history(id)[0].role, Role::Name);
+        // Seeing it again delivers nothing more.
+        output.deliver(line(Role::Name));
+        assert!(output.take().is_empty());
     }
 
     // spec: WINE-UNIX-15
