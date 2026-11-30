@@ -52,7 +52,10 @@ impl GlyphCode {
 }
 
 enum Source {
-    Cmap(Vec<u8>),
+    Cmap {
+        bytes: Vec<u8>,
+        copied: Option<ObservationCount>,
+    },
     Glyph {
         code: GlyphCode,
         copied: Option<ObservationCount>,
@@ -132,6 +135,7 @@ struct Watched {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutSource {
     Cmap,
+    CmapCopy,
     Glyph,
     GlyphCopy,
     TextChange,
@@ -317,7 +321,10 @@ fn file_read(env: &mut Env<'_>, address: u32, len: u32) {
         env.cpu,
         address + offset,
         bytes.len() as u32,
-        Source::Cmap(bytes),
+        Source::Cmap {
+            bytes,
+            copied: None,
+        },
         anchor,
     );
 }
@@ -572,7 +579,10 @@ impl Learning {
                         cpu,
                         address + offset,
                         bytes.len() as u32,
-                        Source::Cmap(bytes),
+                        Source::Cmap {
+                            bytes,
+                            copied: None,
+                        },
                         anchor,
                     );
                 }
@@ -592,7 +602,10 @@ impl Learning {
             cpu,
             map,
             bytes.len() as u32,
-            Source::Cmap(bytes.to_vec()),
+            Source::Cmap {
+                bytes: bytes.to_vec(),
+                copied: None,
+            },
             anchor,
         );
     }
@@ -642,21 +655,39 @@ impl Learning {
             .matched
             .then(|| layout(cpu, thread, watch, read, self.extent))
             .flatten();
-        let copy = if read.matched
-            && captured.is_none()
-            && let Source::Glyph { code, copied: None } = &watch.source
-        {
-            copied_to(cpu, watch, read).map(|(to, len)| {
-                (
-                    to,
-                    len,
-                    code.clone(),
-                    ObservationCount {
-                        stops: watch.stops,
-                        faults: watch.faults,
-                    },
-                )
-            })
+        let copy = if read.matched && captured.is_none() {
+            let copied = Some(ObservationCount {
+                stops: watch.stops,
+                faults: watch.faults,
+            });
+            match &watch.source {
+                Source::Cmap {
+                    bytes,
+                    copied: None,
+                } => copied_to(cpu, watch, read).map(|(to, len)| {
+                    (
+                        to,
+                        len,
+                        Source::Cmap {
+                            bytes: bytes.clone(),
+                            copied,
+                        },
+                    )
+                }),
+                Source::Glyph { code, copied: None } => {
+                    copied_to(cpu, watch, read).map(|(to, len)| {
+                        (
+                            to,
+                            len,
+                            Source::Glyph {
+                                code: code.clone(),
+                                copied,
+                            },
+                        )
+                    })
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -687,17 +718,8 @@ impl Learning {
             cpu.unwatch_reads(watch.id);
             self.watched.swap_remove(index);
         }
-        if let Some((to, len, code, count)) = copy {
-            self.watch(
-                cpu,
-                to,
-                len,
-                Source::Glyph {
-                    code,
-                    copied: Some(count),
-                },
-                anchor,
-            );
+        if let Some((to, len, source)) = copy {
+            self.watch(cpu, to, len, source, anchor);
         }
         if let Some(queue) = queue {
             self.watch_write(cpu, queue);
@@ -1161,7 +1183,7 @@ fn layout(
 ) -> Option<(LayoutCapture, Option<TextField>)> {
     let regs = [Reg::Eax, Reg::Ecx, Reg::Edx, Reg::Ebx, Reg::Esi, Reg::Edi].map(|reg| cpu.reg(reg));
     let (codes, source) = match &watch.source {
-        Source::Cmap(bytes) => {
+        Source::Cmap { bytes, copied } => {
             let offset = read.address.checked_sub(watch.address)? as usize;
             let codes = regs.map(|code| {
                 (japanese(code) && coordinates(bytes, offset, code).is_some()).then_some(code)
@@ -1169,7 +1191,14 @@ fn layout(
             if codes.iter().all(Option::is_none) {
                 return None;
             }
-            (codes, LayoutSource::Cmap)
+            (
+                codes,
+                if copied.is_some() {
+                    LayoutSource::CmapCopy
+                } else {
+                    LayoutSource::Cmap
+                },
+            )
         }
         Source::Glyph { copied, .. } => (
             [None; 6],
@@ -1181,12 +1210,11 @@ fn layout(
         ),
     };
     let copied = match &watch.source {
-        Source::Glyph { copied, .. } => copied.unwrap_or_default(),
-        Source::Cmap(_) => ObservationCount::default(),
+        Source::Glyph { copied, .. } | Source::Cmap { copied, .. } => copied.unwrap_or_default(),
     };
     let matches = |unit| match &watch.source {
         Source::Glyph { code, .. } => code.contains(unit),
-        Source::Cmap(_) => codes.contains(&Some(unit)),
+        Source::Cmap { .. } => codes.contains(&Some(unit)),
     };
     let stack = cpu.reg(Reg::Esp);
     let (words, len) = stack_words(cpu, stack);

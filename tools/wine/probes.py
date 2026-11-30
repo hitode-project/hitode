@@ -6,9 +6,8 @@
 
 Each `crates/*/tests/probe/*.c` names its outputs in its leading comment, one
 `Build: i686-w64-mingw32-gcc ... -o NAME ...` line per output, run in the
-source's directory. Outputs are cached by their command, source and compiler, so
-a changed source is always rebuilt and an unchanged one never is. The printed
-directory holds exactly the current outputs.
+source's directory. The cache key includes the command, source, embedded files
+and compiler. The printed directory holds exactly the current outputs.
 
 Tests take the installation and this directory from `common/wine.rs` in
 `adv-nt`, the only code that reads `ADV_WINE_DIST`.
@@ -29,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 COMPILER = "i686-w64-mingw32-gcc"
 BUILD = re.compile(r"^[\s/*]*Build:\s*(.*?)\s*(?:\*/)?\s*$")
+INCBIN = re.compile(rb'\.incbin\s+\\"([^"\\]+)\\"')
 HELPER = "crates/adv-nt/tests/common/wine.rs"
 READ = re.compile(r'var(?:_os)?\(\s*"ADV_WINE_(?:DIST|PROBES)"')
 
@@ -103,7 +103,10 @@ def build() -> Path:
 
     def one(probe: tuple[Path, str, list[str]]) -> Path:
         source, output, words = probe
-        key = hashlib.sha256(version + "\0".join(words).encode() + source.read_bytes())
+        body = source.read_bytes()
+        key = hashlib.sha256(version + "\0".join(words).encode() + body)
+        for path in INCBIN.findall(body):
+            key.update((source.parent / os.fsdecode(path)).read_bytes())
         target = cache / "objects" / key.hexdigest()[:24] / output
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)

@@ -493,6 +493,7 @@ impl Output {
         for capture in captures {
             let chain: &'static [&'static str] = match capture.source {
                 LayoutSource::Cmap => &["font character map", "guest layout"],
+                LayoutSource::CmapCopy => &["font character map", "guest copy", "guest layout"],
                 LayoutSource::Glyph => &["host glyph", "guest layout"],
                 LayoutSource::GlyphCopy => &["host glyph", "guest copy", "guest layout"],
                 LayoutSource::TextChange => &["guest text field", "guest store"],

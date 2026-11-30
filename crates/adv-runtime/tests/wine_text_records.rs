@@ -416,6 +416,7 @@ fn recorded_during(
     if exe == "text-probes.exe" {
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         if form == "compressed" {
+            let font = include_bytes!("fixtures/text-engine.ttf");
             let mut packed = Vec::new();
             for run in font.chunk_by(|left, right| left == right) {
                 for chunk in run.chunks(255) {
@@ -423,7 +424,13 @@ fn recorded_during(
                 }
             }
             std::fs::write(game.join("text-hook-font.rle"), packed).unwrap();
-        } else {
+        } else if form == "cmap-prewarm" {
+            std::fs::write(
+                game.join("text-hook-font.otf"),
+                include_bytes!("fixtures/text-engine.ttf"),
+            )
+            .unwrap();
+        } else if form != "embedded" {
             std::fs::write(game.join("text-hook-font.otf"), font).unwrap();
         }
         if capture || prefix.is_some() {
@@ -453,6 +460,8 @@ fn recorded_during(
                 | "heap"
                 | "atlas11"
                 | "heap-vertices"
+                | "cmap-prewarm"
+                | "embedded"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -1206,59 +1215,173 @@ fn glyph_fixture_child() {
 // spec: WINE-UNIX-8 WINE-UNIX-15
 #[cfg(feature = "gpu")]
 #[test]
-fn a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock() {
-    if wine::dist().is_none() {
-        return;
-    }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock_child",
-            "--nocapture",
-        ])
-        .env("ADV_TEXT_TEST_HOST_FORM", "compressed")
-        .status()
-        .unwrap();
-    assert!(status.success());
+fn a_prewarmed_character_map_spends_its_read_budget_before_first_display() {
+    fixture_phases("cmap-prewarm", "cmap_phase_child");
 }
 
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
-fn a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock_child() {
+fn cmap_phase_child() {
     use adv_runtime::wine::session::Role;
+    use std::cell::RefCell;
 
-    // The file has no sfnt signature. The font exists only in private guest memory.
-    recorded_with("text-probes.exe", true, true, |session| {
-        let output = session.take_text_output();
-        let [first, second, third] = output.as_slice() else {
-            panic!("{output:?}");
-        };
-        assert_eq!(
-            [
-                first.text.as_str(),
-                second.text.as_str(),
-                third.text.as_str()
-            ],
-            ["あい。", "あう。", "あえ。"]
-        );
-        assert!(
-            output
-                .iter()
-                .all(|line| line.stream == first.stream && line.role == Role::Dialogue)
-        );
-        assert_eq!(
-            first.debug.source_chain,
-            ["font character map", "guest layout"]
-        );
-        assert!((1..=32).contains(&first.debug.learning_stops));
-        assert!(first.debug.learning_faults <= first.debug.learning_stops);
-        assert_eq!(
-            (third.debug.steady_hits, third.debug.learning_faults),
-            (1, 0)
-        );
-    });
+    let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
+    let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
+    let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
+    let private_font = matches!(form.as_str(), "embedded" | "compressed");
+    let enabled = run != "off";
+    let presented = RefCell::new(Vec::new());
+    let batch = recorded_during(
+        "text-probes.exe",
+        true,
+        enabled,
+        Some(&prefix),
+        false,
+        |session| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let stop = session.run_ui(deadline);
+                let frame = session.presented_frames();
+                presented.borrow_mut().extend(
+                    session
+                        .take_text_output()
+                        .into_iter()
+                        .map(|entry| (entry, frame)),
+                );
+                if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
+                    return stop;
+                }
+            }
+        },
+        |session| {
+            assert!(session.take_text_output().is_empty());
+            assert_eq!(session.presented_frames(), 3);
+            let observed = presented.borrow();
+            let output = observed.iter().map(|(line, _)| line).collect::<Vec<_>>();
+            let executor = session.machine.cpu.executor();
+            let writes = executor.memory().learning_writes();
+            let observations = u64::from(run == "cold") * (1 + u64::from(private_font));
+            assert_eq!(writes.opened, observations);
+            assert_eq!(writes.consumed, observations);
+            assert_eq!(writes.protection_switches, observations * 2);
+            assert_eq!(session.exhausted_text_observations(), 0);
+            if !enabled {
+                assert!(output.is_empty());
+                assert_eq!(executor.probe_counts(), Default::default());
+                assert!(!executor.memory().has_read_watches());
+                return;
+            }
+            let [first, second, third] = output.as_slice() else {
+                panic!("{output:?}");
+            };
+            assert_eq!(
+                [
+                    first.text.as_str(),
+                    second.text.as_str(),
+                    third.text.as_str()
+                ],
+                ["あい。", "あう。", "あえ。"]
+            );
+            assert!(
+                output
+                    .iter()
+                    .all(|line| line.role == Role::Dialogue && line.stream == first.stream)
+            );
+            assert_eq!(
+                session
+                    .text_streams()
+                    .iter()
+                    .filter(|stream| stream.exporting)
+                    .count(),
+                1
+            );
+            assert_eq!(third.debug.learning_stops, 0);
+            assert_eq!(third.debug.learning_faults, 0);
+            {
+                let expected =
+                    [("あい。", 1), ("あう。", 2), ("あえ。", 3)].map(|(text, frame)| Sentence {
+                        stream: first.stream,
+                        text,
+                        frame,
+                    });
+                let captures = observed
+                    .iter()
+                    .map(|(line, frame)| {
+                        (
+                            Sentence {
+                                stream: line.stream,
+                                text: &line.text,
+                                frame: *frame,
+                            },
+                            0,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    text_metrics(
+                        &expected,
+                        &captures,
+                        &[first.stream],
+                        &[],
+                        &[first.stream],
+                        &[]
+                    ),
+                    TextMetrics {
+                        first_operations: Some(0),
+                        dialogue_defaults: 1,
+                        name_defaults: 0,
+                        defaults: 1,
+                        missed: 0,
+                        garbage: 0,
+                        lag_frames: 0,
+                        unavailable_at_first_frame: 0,
+                    }
+                );
+            }
+            let hits = [first, second, third].map(|line| line.debug.steady_hits);
+            if run == "cold" {
+                let (chain, stops): (&[&str], _) = if private_font {
+                    (&["font character map", "guest layout"], 2..=32)
+                } else {
+                    (
+                        &["font character map", "guest copy", "guest layout"],
+                        2..=64,
+                    )
+                };
+                assert_eq!(first.debug.source_chain, chain);
+                assert!(stops.contains(&first.debug.learning_stops));
+                assert!(first.debug.learning_faults <= first.debug.learning_stops);
+                assert_eq!(second.debug.learning_stops, 1);
+                assert_eq!(hits, [0, 0, 1]);
+            } else {
+                assert!(
+                    output
+                        .iter()
+                        .all(|line| line.debug.learning_stops == 0
+                            && line.debug.learning_faults == 0)
+                );
+                assert_eq!(hits, [1, 2, 3]);
+            }
+        },
+    );
+    if !enabled {
+        assert!(batch.records.is_empty());
+    }
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock() {
+    fixture_phases("compressed", "cmap_phase_child");
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn an_embedded_truetype_font_learns_from_its_first_rasterized_line() {
+    fixture_phases("embedded", "cmap_phase_child");
 }
 
 // spec: WINE-UNIX-8 WINE-UNIX-15
