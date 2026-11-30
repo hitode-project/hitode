@@ -81,7 +81,7 @@ static HDC dib_dc(int width, int height, DWORD **bits)
     return dc;
 }
 
-static int host_case(BOOL paragraph)
+static int host_case(BOOL paragraph, BOOL blocks)
 {
     HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
                                   0, 0, 300, 140, NULL, NULL, NULL, NULL);
@@ -92,14 +92,17 @@ static int host_case(BOOL paragraph)
                              ANTIALIASED_QUALITY, 0, L"Arial");
     SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
+    if (blocks && !TextOutW(dc, 180, 18, L"Side note", 9)) return 31;
     if (!TextOutW(dc, 14, 70, L"Aki", 3)) return 3;
-    const WCHAR body[] = L"The whole synthetic sentence spans one submission.";
+    const WCHAR *body = blocks
+        ? L"This is " L"\xfff9\x672c\xfffa\x307b\x3093\xfffb" L" in the main block."
+        : L"The whole synthetic sentence spans one submission.";
     for (int offset = 0; offset < 2; offset++) {
         if (paragraph) {
             RECT rect = {14 + offset, 88 + offset, 205 + offset, 139};
             if (!DrawTextW(dc, body, -1, &rect, DT_WORDBREAK)) return 4;
         } else {
-            if (!TextOutW(dc, 14 + offset, 88 + offset, body, ARRAYSIZE(body) - 1)) return 5;
+            if (!TextOutW(dc, 14 + offset, 88 + offset, body, lstrlenW(body))) return 5;
         }
     }
     GdiFlush();
@@ -193,8 +196,9 @@ static int glyph_case(BOOL prewarm)
 
 int main(void)
 {
-    if (GetFileAttributesA("text-hook-host-out") != INVALID_FILE_ATTRIBUTES) return host_case(FALSE);
-    if (GetFileAttributesA("text-hook-host-draw") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE);
+    if (GetFileAttributesA("text-hook-host-out") != INVALID_FILE_ATTRIBUTES) return host_case(FALSE, FALSE);
+    if (GetFileAttributesA("text-hook-host-draw") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE, FALSE);
+    if (GetFileAttributesA("text-hook-host-blocks") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE, TRUE);
     if (GetFileAttributesA("text-hook-host-control") != INVALID_FILE_ATTRIBUTES) return control_case();
     if (GetFileAttributesA("text-hook-host-glyph") != INVALID_FILE_ATTRIBUTES) return glyph_case(FALSE);
     if (GetFileAttributesA("text-hook-host-glyph-copy") != INVALID_FILE_ATTRIBUTES) return glyph_case(TRUE);

@@ -448,6 +448,7 @@ fn recorded_during(
                 | "cursor"
                 | "sprites"
                 | "shader"
+                | "blocks"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -781,6 +782,64 @@ fn text_out_and_draw_text_export_one_sentence_and_name_child() {
         assert_eq!(
             (line.debug.learning_stops, line.debug.learning_faults),
             (0, 0)
+        );
+    });
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn simultaneous_blocks_keep_ruby_on_the_dialogue() {
+    if wine::dist().is_none() {
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "simultaneous_blocks_keep_ruby_on_the_dialogue_child",
+            "--nocapture",
+        ])
+        .env("ADV_TEXT_TEST_HOST_FORM", "blocks")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn simultaneous_blocks_keep_ruby_on_the_dialogue_child() {
+    use adv_runtime::wine::session::Role;
+    recorded_with("text-records.exe", false, true, |session| {
+        let output = session.take_text_output();
+        let [name, dialogue] = output.as_slice() else {
+            panic!("{output:?}");
+        };
+        assert_eq!((name.text.as_str(), name.role), ("Aki", Role::Name));
+        assert_eq!(
+            (dialogue.text.as_str(), dialogue.role),
+            ("This is 本 in the main block.", Role::Dialogue)
+        );
+        assert_eq!(dialogue.speaker.as_deref(), Some("Aki"));
+        let [ruby] = dialogue.ruby.as_slice() else {
+            panic!("{dialogue:?}");
+        };
+        assert_eq!((ruby.start, ruby.end, ruby.text.as_str()), (8, 9, "ほん"));
+        let streams = session.text_streams();
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams.iter().filter(|stream| stream.exporting).count(), 2);
+        let aside = streams
+            .iter()
+            .find(|stream| stream.role == Role::Aside)
+            .unwrap();
+        assert!(!aside.exporting);
+        let [entry] = session.text_history(aside.id) else {
+            panic!("expected one aside");
+        };
+        assert_eq!(entry.text, "Side note");
+        assert!(
+            output
+                .iter()
+                .all(|line| line.debug.learning_stops == 0 && line.debug.learning_faults == 0)
         );
     });
 }
