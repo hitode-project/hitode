@@ -14,6 +14,86 @@ struct vertex
     float x, y, z, rhw, u, v;
 };
 
+struct color_vertex {
+    float x, y, z, rhw;
+    D3DCOLOR color;
+};
+
+struct dialogue {
+    const WCHAR *line;
+};
+
+void assign_dialogue(const WCHAR *line, struct dialogue *model, const RECT *rect);
+void first_color(const WCHAR *line, struct dialogue *model, const RECT *rect, struct color_vertex *out);
+__asm__(".text\n"
+        ".globl _assign_dialogue\n"
+        "_assign_dialogue:\n"
+        "  movl 4(%esp), %eax\n"
+        "  movl 8(%esp), %edx\n"
+        "  movl 12(%esp), %ecx\n"
+        "  movl %eax, (%edx)\n"
+        "  ret\n"
+        ".globl _first_color\n"
+        "_first_color:\n"
+        "  pushl %ebx\n"
+        "  pushl %esi\n"
+        "  pushl %edi\n"
+        "  movl 16(%esp), %esi\n"
+        "  movl 20(%esp), %ebx\n"
+        "  movl 24(%esp), %edi\n"
+        "  movl 28(%esp), %edx\n"
+        "  movzwl (%esi), %eax\n"
+        "  leal 0xffff0000(%eax), %ecx\n"
+        "  movl %ecx, 16(%edx)\n"
+        "  popl %edi\n"
+        "  popl %esi\n"
+        "  popl %ebx\n"
+        "  ret\n");
+
+static int vertex_case(IDirect3DDevice9 *device)
+{
+    IDirect3DVertexBuffer9 *buffer;
+    const UINT fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+    const UINT glyphs = 3;
+    const UINT stride = sizeof(struct color_vertex);
+    if (FAILED(IDirect3DDevice9_CreateVertexBuffer(device, 4 * glyphs * stride,
+                                                   D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, fvf,
+                                                   D3DPOOL_DEFAULT, &buffer, NULL))) return 14;
+    static struct dialogue model;
+    static const WCHAR *lines[] = {L"\x3042\x3044\x3002", L"\x3042\x3046\x3002", L"\x3042\x3048\x3002"};
+    static const RECT rect = {8, 34, 68, 54};
+    for (UINT i = 0; i < ARRAYSIZE(lines); ++i) {
+        assign_dialogue(lines[i], &model, &rect);
+        for (UINT frame = 0; frame < 2; ++frame) {
+            struct color_vertex *verts;
+            if (FAILED(IDirect3DVertexBuffer9_Lock(buffer, 0, 0, (void **)&verts, D3DLOCK_DISCARD)))
+                return 15;
+            first_color(model.line, &model, &rect, verts);
+            for (UINT glyph = 0; glyph < glyphs; ++glyph) {
+                float x = rect.left + 20 * glyph - 0.5f, y = rect.top - 0.5f;
+                D3DCOLOR color = glyph ? 0xffff0000u | model.line[glyph] : verts[0].color;
+                verts[4 * glyph]     = (struct color_vertex){x,      y,      0, 1, color};
+                verts[4 * glyph + 1] = (struct color_vertex){x + 15, y,      0, 1, color};
+                verts[4 * glyph + 2] = (struct color_vertex){x,      y + 16, 0, 1, color};
+                verts[4 * glyph + 3] = (struct color_vertex){x + 15, y + 16, 0, 1, color};
+            }
+            if (FAILED(IDirect3DVertexBuffer9_Unlock(buffer)) ||
+                FAILED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0, 1, 0)) ||
+                FAILED(IDirect3DDevice9_BeginScene(device)) ||
+                FAILED(IDirect3DDevice9_SetFVF(device, fvf)) ||
+                FAILED(IDirect3DDevice9_SetStreamSource(device, 0, buffer, 0, stride))) return 16;
+            for (UINT glyph = 0; glyph < glyphs; ++glyph)
+                if (FAILED(IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 4 * glyph, 2)))
+                    return 17;
+            if (FAILED(IDirect3DDevice9_EndScene(device)) ||
+                FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 18;
+            Sleep(1);
+        }
+    }
+    IDirect3DVertexBuffer9_Release(buffer);
+    return 0;
+}
+
 static int font_case(IDirect3DDevice9 *device)
 {
     HMODULE d3dx = LoadLibraryW(L"d3dx9_43.dll");
@@ -54,6 +134,7 @@ int main(void)
                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device)))
         return 2;
     if (GetFileAttributesA("text-hook-host-d3dx") != INVALID_FILE_ATTRIBUTES) return font_case(device);
+    if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device);
 
     IDirect3DTexture9 *texture;
     IDirect3DSurface9 *level;
