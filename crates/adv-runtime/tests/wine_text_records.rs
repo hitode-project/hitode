@@ -392,9 +392,20 @@ fn recorded_at(
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
     std::fs::copy(probes.join(exe), game.join(exe)).unwrap();
+    let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap_or_default();
     if exe == "text-probes.exe" {
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
-        std::fs::write(game.join("text-hook-font.otf"), font).unwrap();
+        if form == "compressed" {
+            let mut packed = Vec::new();
+            for run in font.chunk_by(|left, right| left == right) {
+                for chunk in run.chunks(255) {
+                    packed.extend([chunk.len() as u8, chunk[0]]);
+                }
+            }
+            std::fs::write(game.join("text-hook-font.rle"), packed).unwrap();
+        } else {
+            std::fs::write(game.join("text-hook-font.otf"), font).unwrap();
+        }
         if capture || prefix.is_some() {
             std::fs::write(game.join("text-hook-guest-only"), []).unwrap();
         }
@@ -402,8 +413,7 @@ fn recorded_at(
             std::fs::write(game.join("text-hook-new-font.otf"), font).unwrap();
         }
     }
-    let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap_or_default();
-    if !form.is_empty() {
+    if !form.is_empty() && form != "compressed" {
         assert!(matches!(
             form.as_str(),
             "out" | "draw" | "d3dx" | "dwrite" | "glyph" | "glyph-copy"
@@ -918,6 +928,64 @@ fn glyph_output_and_its_preloaded_copy_learn_from_the_first_line_child() {
     if !enabled {
         assert!(batch.records.is_empty());
     }
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock() {
+    if wine::dist().is_none() {
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock_child",
+            "--nocapture",
+        ])
+        .env("ADV_TEXT_TEST_HOST_FORM", "compressed")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn a_font_unpacked_in_private_memory_is_found_at_the_first_buffer_lock_child() {
+    use adv_runtime::wine::session::Role;
+
+    // The file has no sfnt signature. The font exists only in private guest memory.
+    recorded_with("text-probes.exe", true, true, |session| {
+        let output = session.take_text_output();
+        let [first, second, third] = output.as_slice() else {
+            panic!("{output:?}");
+        };
+        assert_eq!(
+            [
+                first.text.as_str(),
+                second.text.as_str(),
+                third.text.as_str()
+            ],
+            ["あい。", "あう。", "あえ。"]
+        );
+        assert!(
+            output
+                .iter()
+                .all(|line| line.stream == first.stream && line.role == Role::Dialogue)
+        );
+        assert_eq!(
+            first.debug.source_chain,
+            ["font character map", "guest layout"]
+        );
+        assert!((1..=32).contains(&first.debug.learning_stops));
+        assert!(first.debug.learning_faults <= first.debug.learning_stops);
+        assert_eq!(
+            (third.debug.steady_hits, third.debug.learning_faults),
+            (1, 0)
+        );
+    });
 }
 
 fn moves(batch: &TextBatch) -> Vec<&MovedPixels> {

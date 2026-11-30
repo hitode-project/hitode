@@ -4,7 +4,9 @@
  * With the authored font present, learn a layout call and its text setter.
  * Neither marker requires input. Exits with 0.
  * Build: i686-w64-mingw32-gcc -O2 -Wall text-probes.c -o text-probes.exe -lgdi32 -luser32 */
+#define COBJMACROS
 #include <windows.h>
+#include <d3d9.h>
 
 __asm__(".text\n"
         ".globl _show\n"
@@ -88,12 +90,8 @@ static int fresh_font_lookup(void)
     return end && layout_lookup(line, end, NULL, &position) ? 0 : 9;
 }
 
-static int font_case(HANDLE file)
+static int render_case(const BYTE *bytes)
 {
-    static BYTE bytes[4096];
-    DWORD size;
-    if (!ReadFile(file, bytes, sizeof bytes, &size, NULL) || size == sizeof bytes) return 1;
-    CloseHandle(file);
     const BYTE *end = font_end_code(bytes);
     if (!end) return 3;
     static const WCHAR line[] = L"\x3042\x3044\x3002";
@@ -127,8 +125,69 @@ static int font_case(HANDLE file)
     return fresh_font_lookup();
 }
 
+static int font_case(HANDLE file)
+{
+    static BYTE bytes[4096];
+    DWORD size;
+    if (!ReadFile(file, bytes, sizeof bytes, &size, NULL) || size == sizeof bytes) return 1;
+    CloseHandle(file);
+    return render_case(bytes);
+}
+
+static BOOL expose_buffer(void)
+{
+    HMODULE module = LoadLibraryW(L"d3d9.dll");
+    if (!module) return FALSE;
+    __typeof__(&Direct3DCreate9) create = (void *)GetProcAddress(module, "Direct3DCreate9");
+    IDirect3D9 *d3d = create ? create(D3D_SDK_VERSION) : NULL;
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                  0, 0, 128, 64, NULL, NULL, NULL, NULL);
+    D3DPRESENT_PARAMETERS params = {0};
+    params.Windowed = TRUE;
+    params.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    params.hDeviceWindow = window;
+    IDirect3DDevice9 *device;
+    IDirect3DVertexBuffer9 *buffer;
+    void *mapped;
+    if (!d3d || !window ||
+        FAILED(IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, window,
+                                       D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device)) ||
+        FAILED(IDirect3DDevice9_CreateVertexBuffer(device, 64, D3DUSAGE_WRITEONLY, 0,
+                                                   D3DPOOL_DEFAULT, &buffer, NULL)) ||
+        FAILED(IDirect3DVertexBuffer9_Lock(buffer, 0, 0, &mapped, 0)) ||
+        FAILED(IDirect3DVertexBuffer9_Unlock(buffer))) return FALSE;
+    IDirect3DVertexBuffer9_Release(buffer);
+    IDirect3DDevice9_Release(device);
+    IDirect3D9_Release(d3d);
+    DestroyWindow(window);
+    FreeLibrary(module);
+    return TRUE;
+}
+
+static int compressed_font_case(HANDLE file)
+{
+    static BYTE packed[8192];
+    DWORD size;
+    if (!ReadFile(file, packed, sizeof packed, &size, NULL) || size % 2 || size == sizeof packed)
+        return 10;
+    CloseHandle(file);
+    BYTE *font = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!font) return 11;
+    unsigned expanded = 0;
+    for (unsigned i = 0; i < size; i += 2) {
+        if (expanded + packed[i] > 4096) return 12;
+        memset(font + expanded, packed[i + 1], packed[i]);
+        expanded += packed[i];
+    }
+    if (!expose_buffer()) return 13;
+    return render_case(font);
+}
+
 int main(void)
 {
+    HANDLE packed = CreateFileA("text-hook-font.rle", GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (packed != INVALID_HANDLE_VALUE) return compressed_font_case(packed);
     HANDLE font = CreateFileA("text-hook-font.otf", GENERIC_READ, FILE_SHARE_READ, NULL,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (font != INVALID_HANDLE_VALUE) return font_case(font);
