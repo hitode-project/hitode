@@ -93,6 +93,7 @@ pub fn listener(
         ViewEvent::Keyboard => {
             let _ = window.emit("game_keyboard", ());
         }
+        ViewEvent::Haptic => crate::haptics::tick(window.app_handle()),
         ViewEvent::Cursor(point) => cursor(point),
         ViewEvent::Dialogs(set) => {
             let _ = window.emit("game_dialogs", &dialogs(&set));

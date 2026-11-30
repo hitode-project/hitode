@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.os.Build
+import android.util.SparseArray
 import android.util.SparseIntArray
 import android.view.MotionEvent
 import android.view.RoundedCorner
@@ -17,6 +18,7 @@ import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.core.graphics.Insets
 import androidx.core.view.WindowInsetsCompat
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private const val TARGET_OVERLAY = 0
@@ -26,9 +28,12 @@ private const val TARGET_EDGE = 2
 /** Native game surface below the transparent overlay, with one target per pointer. */
 class GameContainer(private val activity: MainActivity, val webView: WebView) :
     FrameLayout(activity), SurfaceHolder.Callback {
+    private data class EdgeTouch(val x: Float, val y: Float, var moved: Boolean = false)
+
     private val surfaceView = SurfaceView(activity)
     private val cursor = Cursor(activity)
     private val pointerTargets = SparseIntArray()
+    private val edgeTouches = SparseArray<EdgeTouch>()
     private var overlayDownTime = 0L
     private var gestureInsets = Insets.NONE
     private var imeVisible = false
@@ -136,6 +141,7 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         val action = event.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
             pointerTargets.clear()
+            edgeTouches.clear()
         }
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             val idx = event.actionIndex
@@ -153,24 +159,88 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
             )
         }
 
+        // AND-APP-18: touches starting in system gesture or transient bar strips
+        // never send motion to Wine, but a stationary completed tap still reaches
+        // small buttons along the screen edges (such as the game's bottom toolbar).
+        val edgeSlop = 10f * resources.displayMetrics.density
+        fun forwardEdgeTap(pointerId: Int, x: Float, y: Float) {
+            activity.nativeTouch(
+                pointerId, MotionEvent.ACTION_DOWN,
+                x - surfaceView.left, y - surfaceView.top,
+            )
+            activity.nativeTouch(
+                pointerId, MotionEvent.ACTION_UP,
+                x - surfaceView.left, y - surfaceView.top,
+            )
+        }
+
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
-                if (targetOf(idx) == TARGET_GAME) forwardGame(idx, MotionEvent.ACTION_DOWN)
+                when (targetOf(idx)) {
+                    TARGET_GAME -> forwardGame(idx, MotionEvent.ACTION_DOWN)
+                    TARGET_EDGE -> {
+                        val x = event.getX(idx)
+                        val y = event.getY(idx)
+                        // Only defer edge taps that land on the game surface itself;
+                        // touches in outer letterbox margins remain ignored.
+                        if (x >= surfaceView.left && x < surfaceView.right &&
+                            y >= surfaceView.top && y < surfaceView.bottom
+                        ) {
+                            edgeTouches.put(event.getPointerId(idx), EdgeTouch(x, y))
+                        }
+                    }
+                }
             }
             MotionEvent.ACTION_MOVE -> {
                 for (index in 0 until event.pointerCount) {
-                    if (targetOf(index) == TARGET_GAME) forwardGame(index, MotionEvent.ACTION_MOVE)
+                    when (targetOf(index)) {
+                        TARGET_GAME -> forwardGame(index, MotionEvent.ACTION_MOVE)
+                        TARGET_EDGE -> {
+                            val edge = edgeTouches.get(event.getPointerId(index))
+                            if (edge != null && !edge.moved &&
+                                hypot(event.getX(index) - edge.x, event.getY(index) - edge.y) > edgeSlop
+                            ) {
+                                edge.moved = true
+                            }
+                        }
+                    }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
-                if (targetOf(idx) == TARGET_GAME) forwardGame(idx, MotionEvent.ACTION_UP)
+                // API 29+ reports single-pointer cancellation during multi-touch via
+                // ACTION_POINTER_UP (and defensively ACTION_UP) with MotionEvent.FLAG_CANCELED (0x20).
+                val canceled = (event.flags and 0x20) != 0
+                when (targetOf(idx)) {
+                    TARGET_GAME -> forwardGame(
+                        idx,
+                        if (canceled) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP,
+                    )
+                    TARGET_EDGE -> {
+                        val pointerId = event.getPointerId(idx)
+                        val edge = edgeTouches.get(pointerId)
+                        edgeTouches.remove(pointerId)
+                        var otherGameActive = false
+                        for (index in 0 until event.pointerCount) {
+                            if (index != idx && targetOf(index) == TARGET_GAME) {
+                                otherGameActive = true
+                                break
+                            }
+                        }
+                        if (!canceled && !otherGameActive && edge != null && !edge.moved &&
+                            hypot(event.getX(idx) - edge.x, event.getY(idx) - edge.y) <= edgeSlop
+                        ) {
+                            forwardEdgeTap(pointerId, edge.x, edge.y)
+                        }
+                    }
+                }
             }
             MotionEvent.ACTION_CANCEL -> {
                 for (index in 0 until event.pointerCount) {
                     if (targetOf(index) == TARGET_GAME) forwardGame(index, MotionEvent.ACTION_CANCEL)
                 }
+                edgeTouches.clear()
             }
         }
 
@@ -194,6 +264,7 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
             pointerTargets.delete(event.getPointerId(event.actionIndex))
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             pointerTargets.clear()
+            edgeTouches.clear()
         }
         return handled
     }

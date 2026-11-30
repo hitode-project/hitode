@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { tap } from "./tap.ts";
+import { attachControl, suppressLongPress, tap } from "./tap.ts";
 import { arrange, drawerEdgeInset, preferredDrawerSide } from "./touch-layout.ts";
 import type { GameLayout } from "./screen.svelte.ts";
 
@@ -99,4 +99,143 @@ test("preferredDrawerSide avoids a right-edge camera and computes cutout clearan
   assert.equal(preferredDrawerSide(leftCam), "right");
   assert.equal(drawerEdgeInset(leftCam, "left"), 59);
   assert.equal(drawerEdgeInset(leftCam, "right"), 0);
+});
+
+test("attachControl handles holds, edge promotion, tap-only mode, and unmount cleanup", async () => {
+  const listeners = new Map<string, (event: Event) => void>();
+  let touchStartPassive: boolean | undefined;
+  const dataset: Record<string, string> = {};
+  const captured = new Set<number>();
+  const fakeNode = {
+    dataset,
+    isConnected: true,
+    setPointerCapture(id: number) { captured.add(id); },
+    hasPointerCapture(id: number) { return captured.has(id); },
+    addEventListener(type: string, fn: (event: Event) => void, opts?: AddEventListenerOptions) {
+      listeners.set(type, fn);
+      if (type === "touchstart") touchStartPassive = opts?.passive;
+    },
+    removeEventListener(type: string, fn: (event: Event) => void) {
+      if (listeners.get(type) === fn) listeners.delete(type);
+    },
+  } as unknown as Element;
+
+  const fire = (type: string, id: number, x: number, y = 20) => {
+    const fn = listeners.get(type);
+    assert.ok(fn, `listener for ${type} should be attached`);
+    fn({
+      pointerId: id,
+      pointerType: "touch",
+      isPrimary: true,
+      clientX: x,
+      clientY: y,
+      preventDefault() {},
+    } as unknown as Event);
+  };
+
+  const states: boolean[] = [];
+  let tapOnly = false;
+  let taps = 0;
+  const detach = attachControl({
+    isEdge: (event) => event.clientX < 24,
+    isTapOnly: () => tapOnly,
+    onTap: () => taps++,
+    onChange: (down) => states.push(down),
+    edgeHoldMs: 25,
+    tapPulseMs: 20,
+  })(fakeNode);
+
+  assert.equal(touchStartPassive, false);
+
+  // Outside the Android gesture strip: presses immediately and releases on lift.
+  fire("pointerdown", 1, 40);
+  assert.deepEqual(states, [true]);
+  assert.equal(dataset.pressed, "true");
+  fire("pointerup", 1, 40);
+  assert.deepEqual(states, [true, false]);
+  assert.equal(dataset.pressed, undefined);
+
+  // Inside the Android gesture strip: an inward swipe sends nothing.
+  states.length = 0;
+  fire("pointerdown", 2, 6);
+  assert.deepEqual(states, []);
+  fire("pointermove", 2, 24);
+  await new Promise((r) => setTimeout(r, 40));
+  fire("pointerup", 2, 24);
+  assert.deepEqual(states, []);
+
+  // Inside the Android gesture strip: a quick stationary tap pulses on lift.
+  fire("pointerdown", 3, 6);
+  fire("pointerup", 3, 8);
+  assert.deepEqual(states, [true]);
+  await new Promise((r) => setTimeout(r, 35));
+  assert.deepEqual(states, [true, false]);
+
+  // Inside the Android gesture strip: holding stationary promotes to a sustained hold.
+  states.length = 0;
+  fire("pointerdown", 4, 6);
+  assert.deepEqual(states, []);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(states, [true]);
+  assert.equal(dataset.pressed, "true");
+  fire("pointermove", 4, 30);
+  assert.deepEqual(states, [true]);
+  fire("pointerup", 4, 30);
+  assert.deepEqual(states, [true, false]);
+  assert.equal(dataset.pressed, undefined);
+
+  // Losing pointer capture during the edge-hold delay cancels promotion cleanly.
+  states.length = 0;
+  fire("pointerdown", 5, 6);
+  captured.delete(5);
+  fire("lostpointercapture", 5, 6);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(states, []);
+
+  // Tap-only mode activates on completed tap and ignores swipes.
+  tapOnly = true;
+  fire("pointerdown", 6, 40);
+  assert.equal(taps, 0);
+  fire("pointerup", 6, 42);
+  assert.equal(taps, 1);
+  fire("pointerdown", 7, 6);
+  fire("pointermove", 7, 30);
+  fire("pointerup", 7, 30);
+  assert.equal(taps, 1);
+
+  // Unmounting while a button is held releases it cleanly and removes all listeners.
+  tapOnly = false;
+  states.length = 0;
+  fire("pointerdown", 8, 40);
+  assert.deepEqual(states, [true]);
+  detach();
+  assert.deepEqual(states, [true, false]);
+  assert.equal(dataset.pressed, undefined);
+  assert.equal(listeners.size, 0);
+});
+
+test("suppressLongPress attaches a non-passive touchstart preventDefault handler", () => {
+  let registeredType = "";
+  let registeredPassive: boolean | undefined;
+  let handler: ((event: Event) => void) | null = null;
+  let removed = false;
+  const fakeNode = {
+    addEventListener(type: string, fn: (event: Event) => void, opts?: AddEventListenerOptions) {
+      registeredType = type;
+      handler = fn;
+      registeredPassive = opts?.passive;
+    },
+    removeEventListener(type: string, fn: (event: Event) => void) {
+      if (type === registeredType && fn === handler) removed = true;
+    },
+  } as unknown as Element;
+
+  const cleanup = suppressLongPress(fakeNode);
+  assert.equal(registeredType, "touchstart");
+  assert.equal(registeredPassive, false);
+  let prevented = false;
+  handler!({ preventDefault() { prevented = true; } } as Event);
+  assert.equal(prevented, true);
+  cleanup();
+  assert.equal(removed, true);
 });
