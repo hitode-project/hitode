@@ -138,18 +138,37 @@ static BOOL reveal(ID3D11DeviceContext *context, ID3D11Texture2D *back,
     return visible;
 }
 
+static __attribute__((noinline, noclone)) BOOL upload_heap(
+    ID3D11DeviceContext *context, ID3D11Texture2D *drawing, const DWORD *heap)
+{
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)drawing, 0,
+                                       D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return FALSE;
+    if (mapped.RowPitch != 64 * sizeof(DWORD)) return FALSE;
+    void *destination = mapped.pData;
+    unsigned count = 64 * 20;
+    __asm__ volatile ("cld; rep movsl" : "+S" (heap), "+D" (destination), "+c" (count) : : "memory");
+    ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)drawing, 0);
+    return TRUE;
+}
+
 static int texture_case(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap,
-                        BOOL shader_reveal)
+                        BOOL shader_reveal, BOOL heap_surface)
 {
     ID3D11Texture2D *drawing, *back;
     D3D11_TEXTURE2D_DESC desc = texture(64, 20, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE,
                                        D3D11_CPU_ACCESS_WRITE);
     if (FAILED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &drawing)) ||
         FAILED(IDXGISwapChain_GetBuffer(swap, 0, &IID_ID3D11Texture2D, (void **)&back))) return 7;
+    DWORD *heap = NULL;
+    if (heap_surface) {
+        heap = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 64 * 20 * sizeof(*heap));
+        if (!heap || !upload_heap(context, drawing, heap)) return 14;
+    }
     struct reveal_shader shader;
     DWORD atlas[64 * 8];
-    if (shader_reveal) {
-        if (!configure_reveal(device, back, drawing, &shader)) return 10;
+    if (shader_reveal && !configure_reveal(device, back, drawing, &shader)) return 10;
+    if (shader_reveal || heap_surface) {
         HANDLE file = CreateFileW(L"text-atlas.bgra", GENERIC_READ, FILE_SHARE_READ, NULL,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) return 11;
@@ -166,27 +185,33 @@ static int texture_case(ID3D11Device *device, ID3D11DeviceContext *context, IDXG
         for (unsigned frame = 0; frame < 2; ++frame) {
             if (!shader_reveal || !frame) {
                 D3D11_MAPPED_SUBRESOURCE mapped;
-                if (FAILED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)drawing, 0,
+                if (!heap_surface && FAILED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)drawing, 0,
                                                    D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return 8;
-                DWORD *pixels = mapped.pData;
+                DWORD *pixels = heap_surface ? heap : mapped.pData;
+                unsigned pitch = heap_surface ? 64 * sizeof(DWORD) : mapped.RowPitch;
                 write_color(model, &model, &rect, pixels);
                 DWORD first = pixels[0];
                 unsigned revealed = frame == 0 ? 1 : 3;
                 for (unsigned y = 0; y < 20; ++y) {
-                    DWORD *row = (DWORD *)((BYTE *)pixels + mapped.RowPitch * y);
+                    DWORD *row = (DWORD *)((BYTE *)pixels + pitch * y);
                     for (unsigned x = 0; x < 64; ++x) {
                         unsigned cell = x / 20;
-                        if (shader_reveal) {
+                        if (shader_reveal || heap_surface) {
                             unsigned column = x % 20;
                             WCHAR unit = cell < 3 ? model[cell] : 0x3002;
                             unsigned tile = unit == 0x3002 ? 4 : (unit - 0x3042) / 2;
-                            row[x] = cell < 3 && column < 8 && y < 8 ? atlas[y * 64 + tile * 8 + column] : 0xff000000u;
+                            BOOL shown = shader_reveal ? cell < 3 : cell < revealed;
+                            row[x] = shown && column < 8 && y < 8 ? atlas[y * 64 + tile * 8 + column] : 0xff000000u;
                         } else {
                             row[x] = cell == 0 ? first : cell < revealed ? 0xffff0000u | model[cell] : 0xff000000u;
                         }
                     }
                 }
-                ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)drawing, 0);
+                if (heap_surface) {
+                    if (!upload_heap(context, drawing, heap)) return 15;
+                } else {
+                    ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)drawing, 0);
+                }
             }
             if (shader_reveal) {
                 if (!reveal(context, back, &shader, frame, rect)) return 13;
@@ -199,6 +224,7 @@ static int texture_case(ID3D11Device *device, ID3D11DeviceContext *context, IDXG
             Sleep(1);
         }
     }
+    if (heap) HeapFree(GetProcessHeap(), 0, heap);
     if (shader_reveal) {
         ID3D11Texture2D_Release(shader.readback);
         ID3D11Buffer_Release(shader.limit);
@@ -230,7 +256,9 @@ int main(void)
     SetTextColor(dc, RGB(255, 255, 255));
     SetBkMode(dc, TRANSPARENT);
     BOOL shader_reveal = GetFileAttributesA("text-hook-host-shader") != INVALID_FILE_ATTRIBUTES;
-    BOOL dynamic = shader_reveal || GetFileAttributesA("text-hook-host-texture") != INVALID_FILE_ATTRIBUTES;
+    BOOL heap_surface = GetFileAttributesA("text-hook-host-heap") != INVALID_FILE_ATTRIBUTES;
+    BOOL dynamic = shader_reveal || heap_surface ||
+        GetFileAttributesA("text-hook-host-texture") != INVALID_FILE_ATTRIBUTES;
     if (!dynamic && !TextOutW(dc, 4, 4, L"Hi", 2)) return 1;
     GdiFlush();
 
@@ -251,7 +279,7 @@ int main(void)
                                              D3D11_SDK_VERSION, &chain, &swap, &device, NULL,
                                              &context)))
         return 2;
-    if (dynamic) return texture_case(device, context, swap, shader_reveal);
+    if (dynamic) return texture_case(device, context, swap, shader_reveal, heap_surface);
 
     D3D11_TEXTURE2D_DESC desc = texture(64, 32, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
     ID3D11Texture2D *text, *back, *staging;

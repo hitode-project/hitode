@@ -449,6 +449,7 @@ fn recorded_during(
                 | "sprites"
                 | "shader"
                 | "blocks"
+                | "heap"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -459,7 +460,7 @@ fn recorded_during(
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         std::fs::write(game.join("cff.otf"), font).unwrap();
     }
-    if matches!(form.as_str(), "vertex" | "sprites" | "shader") {
+    if matches!(form.as_str(), "vertex" | "sprites" | "shader" | "heap") {
         std::fs::write(
             game.join("text-atlas.bgra"),
             include_bytes!("fixtures/text-atlas.bgra"),
@@ -1172,6 +1173,13 @@ fn d3d11_pixel_shader_reveals_a_whole_line_texture() {
 // spec: WINE-UNIX-8 WINE-UNIX-15
 #[cfg(feature = "gpu")]
 #[test]
+fn a_reused_heap_surface_learns_its_producer_before_display() {
+    rebuilt_drawing_buffer("heap");
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
 fn a_script_cursor_exports_before_all_characters_are_appended() {
     rebuilt_drawing_buffer("cursor");
 }
@@ -1214,7 +1222,7 @@ fn rebuilt_drawing_buffer_child() {
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
     let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
-    let exe = if matches!(form.as_str(), "texture" | "shader") {
+    let exe = if matches!(form.as_str(), "texture" | "shader" | "heap") {
         "text-records-d3d11.exe"
     } else {
         "text-records-d3d9.exe"
@@ -1308,12 +1316,26 @@ fn rebuilt_drawing_buffer_child() {
                 );
                 assert_eq!(session.presented_frames(), 3 * frames_per_line as u64);
                 if run == "cold" {
-                    assert_eq!(first.debug.source_chain, ["drawing buffer", "guest store"]);
+                    if form == "heap" {
+                        assert_eq!(
+                            first.debug.source_chain,
+                            ["drawing buffer", "guest copy", "producer store"]
+                        );
+                        assert_eq!(first.debug.learning_stops, 2);
+                    } else {
+                        assert_eq!(first.debug.source_chain, ["drawing buffer", "guest store"]);
+                    }
                     assert_eq!(
                         second.debug.source_chain,
                         ["guest text field", "guest store"]
                     );
-                    let observations = if cursor { 4 } else { 2 };
+                    let observations = if cursor {
+                        4
+                    } else if form == "heap" {
+                        3
+                    } else {
+                        2
+                    };
                     assert_eq!(
                         (writes.opened, writes.consumed, writes.protection_switches),
                         (observations, observations, observations * 2)
