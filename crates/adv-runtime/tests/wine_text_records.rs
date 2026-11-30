@@ -462,6 +462,7 @@ fn recorded_during(
                 | "heap-vertices"
                 | "cmap-prewarm"
                 | "embedded"
+                | "tiles"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -474,7 +475,14 @@ fn recorded_during(
     }
     if matches!(
         form.as_str(),
-        "vertex" | "sprites" | "shader" | "heap" | "texture" | "atlas11" | "heap-vertices"
+        "vertex"
+            | "sprites"
+            | "shader"
+            | "heap"
+            | "texture"
+            | "atlas11"
+            | "heap-vertices"
+            | "tiles"
     ) {
         std::fs::write(
             game.join("text-atlas.bgra"),
@@ -1539,6 +1547,41 @@ fn a_reused_heap_surface_learns_its_producer_before_display() {
 #[test]
 fn a_script_cursor_exports_before_all_characters_are_appended() {
     rebuilt_drawing_buffer("cursor");
+}
+
+// spec: WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn a_draw_made_only_of_tiles_counts_as_an_unavailable_source() {
+    fixture_phases("tiles", "tile_only_child");
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn tile_only_child() {
+    let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
+    let enabled = std::env::var("ADV_TEXT_TEST_RUN").as_deref() != Ok("off");
+    recorded_at(
+        "text-records-d3d9.exe",
+        true,
+        enabled,
+        Some(&prefix),
+        false,
+        |session| {
+            assert_eq!(session.presented_frames(), 3);
+            let output = session.take_text_output();
+            assert!(output.is_empty());
+            assert!(session.text_streams().is_empty());
+            let expected = [Sentence {
+                stream: 1,
+                text: "えい。",
+                frame: 1,
+            }];
+            let score = text_metrics(&expected, &[], &[], &[], &[], &[0]);
+            assert_eq!((score.missed, score.unavailable_at_first_frame), (0, 1));
+        },
+    );
 }
 
 #[cfg(feature = "gpu")]

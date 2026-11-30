@@ -88,8 +88,11 @@ static IDirect3DTexture9 *load_atlas(IDirect3DDevice9 *device)
     return atlas;
 }
 
-static int vertex_case(IDirect3DDevice9 *device, BOOL cursor, BOOL scrambled)
+enum vertex_mode { ATLAS, SPRITES, CURSOR, TILES };
+
+static int vertex_case(IDirect3DDevice9 *device, enum vertex_mode mode)
 {
+    BOOL cursor = mode == CURSOR;
     IDirect3DTexture9 *atlas = cursor ? NULL : load_atlas(device);
     if (!cursor && !atlas) return 19;
     IDirect3DVertexBuffer9 *buffer;
@@ -102,20 +105,23 @@ static int vertex_case(IDirect3DDevice9 *device, BOOL cursor, BOOL scrambled)
     static struct dialogue model;
     static const WCHAR *lines[] = {L"\x3042\x3044\x3002", L"\x3042\x3046\x3002", L"\x3042\x3048\x3002"};
     static const RECT rect = {8, 34, 68, 54};
-    for (UINT i = 0; i < ARRAYSIZE(lines); ++i) {
-        assign_dialogue(lines[i], &model, &rect);
+    /* This rendering mode carries tile IDs only and never constructs a string. */
+    static const BYTE tiles[] = {3, 1, 4};
+    UINT lines_to_draw = mode == TILES ? 1 : ARRAYSIZE(lines);
+    for (UINT i = 0; i < lines_to_draw; ++i) {
+        if (mode != TILES) assign_dialogue(lines[i], &model, &rect);
         WCHAR message[3] = {0};
         for (UINT frame = 0; frame < glyphs; ++frame) {
             if (cursor) message[frame] = *model.line;
             struct color_vertex *verts;
             if (FAILED(IDirect3DVertexBuffer9_Lock(buffer, 0, 0, (void **)&verts, D3DLOCK_DISCARD)))
                 return 15;
-            first_color(model.line, &model, &rect, verts);
+            if (mode != TILES) first_color(model.line, &model, &rect, verts);
             for (UINT glyph = 0; glyph < glyphs; ++glyph) {
                 float x = rect.left + 20 * glyph - 0.5f, y = rect.top - 0.5f;
-                WCHAR unit = cursor ? message[glyph] : model.line[glyph];
-                D3DCOLOR color = !cursor && !glyph ? verts[0].color : 0xffff0000u | unit;
-                unsigned tile = !atlas ? 0 : unit == 0x3002 ? 4 : (unit - 0x3042) / 2;
+                WCHAR unit = mode == TILES ? 0 : cursor ? message[glyph] : model.line[glyph];
+                D3DCOLOR color = mode != TILES && !cursor && !glyph ? verts[0].color : 0xffff0000u | unit;
+                unsigned tile = mode == TILES ? tiles[glyph] : !atlas ? 0 : unit == 0x3002 ? 4 : (unit - 0x3042) / 2;
                 float u = (float)tile / 8.0f;
                 verts[4 * glyph]     = (struct color_vertex){x,      y,      0, 1, color, u,        0};
                 verts[4 * glyph + 1] = (struct color_vertex){x + 15, y,      0, 1, color, u + 0.125f, 0};
@@ -130,7 +136,7 @@ static int vertex_case(IDirect3DDevice9 *device, BOOL cursor, BOOL scrambled)
                 FAILED(IDirect3DDevice9_SetStreamSource(device, 0, buffer, 0, stride))) return 16;
             UINT revealed = cursor ? frame + 1 : frame == 0 ? 1 : glyphs;
             for (UINT draw = 0; draw < revealed; ++draw) {
-                UINT glyph = scrambled ? revealed - draw - 1 : draw;
+                UINT glyph = mode == SPRITES ? revealed - draw - 1 : draw;
                 if (FAILED(IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 4 * glyph, 2)))
                     return 17;
             }
@@ -185,9 +191,10 @@ int main(void)
                                        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device)))
         return 2;
     if (GetFileAttributesA("text-hook-host-d3dx") != INVALID_FILE_ATTRIBUTES) return font_case(device);
-    if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, FALSE, FALSE);
-    if (GetFileAttributesA("text-hook-host-sprites") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, FALSE, TRUE);
-    if (GetFileAttributesA("text-hook-host-cursor") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, TRUE, FALSE);
+    if (GetFileAttributesA("text-hook-host-vertex") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, ATLAS);
+    if (GetFileAttributesA("text-hook-host-sprites") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, SPRITES);
+    if (GetFileAttributesA("text-hook-host-cursor") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, CURSOR);
+    if (GetFileAttributesA("text-hook-host-tiles") != INVALID_FILE_ATTRIBUTES) return vertex_case(device, TILES);
 
     IDirect3DTexture9 *texture;
     IDirect3DSurface9 *level;
