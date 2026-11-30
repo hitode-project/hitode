@@ -1169,16 +1169,21 @@ fn fixture_phases(form: &str, child: &str) {
 #[cfg(feature = "gpu")]
 #[test]
 fn disabled_host_apis_have_no_text_allocations_or_locks() {
+    disabled_host_apis(&["audit-gdi", "audit-d3d9", "audit-dwrite", "texture"]);
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+/// Kept apart: it builds Direct3D 11 shaders, which need a real Apple GPU.
+#[test]
+fn disabled_d3d11_atlas_has_no_text_allocations_or_locks() {
+    disabled_host_apis(&["atlas11"]);
+}
+
+fn disabled_host_apis(forms: &[&str]) {
     if wine::dist().is_none() {
         return;
     }
-    for form in [
-        "audit-gdi",
-        "audit-d3d9",
-        "audit-dwrite",
-        "texture",
-        "atlas11",
-    ] {
+    for &form in forms {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
