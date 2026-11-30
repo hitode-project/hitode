@@ -8,6 +8,7 @@ use adv_machine::text_records::{
 };
 use adv_nt::identity::{Images, fnv1a64};
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextSource {
@@ -62,6 +63,9 @@ pub(super) struct Output {
     pointer: Option<[i32; 2]>,
     speaker: Option<String>,
     current_dialogue_candidate: Option<u64>,
+    playback_starts: u64,
+    recall_views: BTreeMap<u64, (u64, u64, bool)>,
+    history_revision: u64,
 }
 
 struct Entry {
@@ -94,6 +98,19 @@ fn enclosing(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
 }
 
 impl Output {
+    pub fn new(playback_starts: u64) -> Self {
+        Self {
+            playback_starts,
+            ..Self::default()
+        }
+    }
+
+    pub fn observe_audio(&mut self, starts: u64) {
+        if std::mem::replace(&mut self.playback_starts, starts) != starts {
+            self.confirm_current_dialogue();
+        }
+    }
+
     pub fn streams(&self) -> Vec<TextStream> {
         self.streams.values().map(|stream| stream.info).collect()
     }
@@ -136,7 +153,9 @@ impl Output {
 
     fn confirm_dialogue(&mut self, id: u64) {
         let stream = self.streams.get_mut(&id).unwrap();
-        stream.dialogue_confirmed = true;
+        if std::mem::replace(&mut stream.dialogue_confirmed, true) {
+            return;
+        }
         stream.info.role = Role::Dialogue;
         if !stream.explicitly_selected {
             stream.info.exporting = true;
@@ -147,6 +166,44 @@ impl Output {
         for entry in self.ready.iter_mut().filter(|entry| entry.stream == id) {
             entry.role = Role::Dialogue;
         }
+    }
+
+    fn observe_recall(&mut self, viewer: u64, rows: &mut [&Placement]) -> bool {
+        if rows.len() < 2 || rows.iter().all(|row| row.text == rows[0].text) {
+            return false;
+        }
+        rows.sort_unstable_by_key(|row| row.rect[1]);
+        let mut signature = DefaultHasher::new();
+        for row in &*rows {
+            row.text.hash(&mut signature);
+        }
+        let signature = signature.finish();
+        if let Some(&(previous, revision, matched)) = self.recall_views.get(&viewer)
+            && previous == signature
+            && (matched || revision == self.history_revision)
+        {
+            return matched;
+        }
+        let source = self.streams.iter().find_map(|(&id, stream)| {
+            if id == viewer
+                || !matches!(
+                    stream.info.role,
+                    Role::Dialogue | Role::Aside | Role::Unknown
+                )
+            {
+                return None;
+            }
+            let mut history = stream.history.iter();
+            rows.iter()
+                .all(|row| history.any(|entry| entry.text == row.text))
+                .then_some(id)
+        });
+        self.recall_views
+            .insert(viewer, (signature, self.history_revision, source.is_some()));
+        if let Some(source) = source {
+            self.confirm_dialogue(source);
+        }
+        source.is_some()
     }
 
     fn deliver(&mut self, input: Entry) {
@@ -209,6 +266,7 @@ impl Output {
             self.ready.push(entry.clone());
         }
         stream.history.push(entry);
+        self.history_revision = self.history_revision.wrapping_add(1);
     }
 
     pub fn ingest(&mut self, ext: &mut Ext, height: u32) {
@@ -314,11 +372,15 @@ impl Output {
             ..
         } in placed.values()
         {
-            let group: Vec<_> = placed
+            let mut group: Vec<_> = placed
                 .values()
                 .filter(|p| p.caller == *caller && p.rect[0] == rect[0])
                 .collect();
             if group.len() > 1 && group.iter().any(|p| p.rect[1] < rect[1]) {
+                continue;
+            }
+            let stream = key(images, *caller, TextSource::Host);
+            if self.observe_recall(stream, &mut group) {
                 continue;
             }
             let assigned = role(Signals {
@@ -335,7 +397,7 @@ impl Output {
                 ..Signals::default()
             });
             self.deliver(Entry {
-                stream: key(images, *caller, TextSource::Host),
+                stream,
                 source: TextSource::Host,
                 role: assigned,
                 text: text.clone(),
@@ -566,6 +628,59 @@ mod tests {
             guest_role("あい。", Some([10, 0, 14, 20]), None),
             Role::Unknown
         );
+    }
+
+    // spec: WINE-UNIX-15
+    #[test]
+    fn playback_and_recall_correct_existing_roles_without_reexporting() {
+        let mut output = Output::new(10);
+        let submit = |output: &mut Output, id, role, text: &str| {
+            output.deliver(Entry {
+                stream: id,
+                source: TextSource::Guest,
+                role,
+                text: text.into(),
+                visible: None,
+                ruby: Vec::new(),
+                choices: Vec::new(),
+                rect: None,
+                debug: TextDebug::default(),
+            });
+        };
+        submit(&mut output, 1, Role::Aside, "あい。");
+        output.export(1, true);
+        submit(&mut output, 1, Role::Aside, "あう。");
+        assert_eq!(output.take().len(), 1);
+        output.observe_audio(10);
+        assert_eq!(output.history(1)[1].role, Role::Aside);
+        output.observe_audio(11);
+        assert_eq!(output.history(1)[1].role, Role::Dialogue);
+        assert!(output.take().is_empty());
+
+        submit(&mut output, 2, Role::Aside, "あえ。");
+        submit(&mut output, 2, Role::Aside, "あお。");
+        submit(&mut output, 3, Role::Dictionary, "説明");
+        let rows = ["あえ。", "あお。"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| Placement {
+                caller: 4,
+                rect: [0, index as i64 * 10, 30, (index + 1) as i64 * 10],
+                text: text.into(),
+                visible: text.into(),
+                last_line: index as u64,
+            })
+            .collect::<Vec<_>>();
+        assert!(output.observe_recall(4, &mut [&rows[0], &rows[1]]));
+        assert_eq!(output.history(2).len(), 2);
+        assert!(
+            output
+                .history(2)
+                .iter()
+                .all(|entry| entry.role == Role::Dialogue)
+        );
+        assert_eq!(output.history(3)[0].role, Role::Dictionary);
+        assert!(output.take().is_empty());
     }
 
     // spec: WINE-UNIX-15
