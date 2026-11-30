@@ -257,6 +257,10 @@ pub fn window(ext: &adv_machine::Ext, hwnd: u32) -> Option<Window> {
 }
 
 impl Window {
+    pub fn parent(self) -> Option<u32> {
+        (self.parent != 0).then_some(self.parent)
+    }
+
     pub fn minimized(self) -> bool {
         self.style & 0x2000_0000 != 0
     }

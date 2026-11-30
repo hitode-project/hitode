@@ -58,6 +58,7 @@ pub(super) struct Output {
     streams: BTreeMap<u64, Stream>,
     ready: Vec<TextDelivery>,
     drawn: BTreeMap<u64, DrawnLine>,
+    control_text: BTreeMap<u32, String>,
     geometry: Geometry,
     page: u64,
     pointer: Option<[i32; 2]>,
@@ -287,9 +288,25 @@ impl Output {
                     changed_geometry = true;
                 }
                 TextRecord::Move(_) | TextRecord::Overwrite(_) => changed_geometry = true,
+                TextRecord::Control(control)
+                    if control.kind == text_records::ControlKind::WindowText
+                        && adv_drv::user::window(ext, control.window)
+                            .and_then(|window| window.parent())
+                            .is_some() =>
+                {
+                    let text = match &control.text {
+                        text_records::ControlText::Wide(text) => text.clone(),
+                        text_records::ControlText::Ansi(bytes) => {
+                            super::super::fonts::control_text(ext, bytes)
+                        }
+                    };
+                    self.control_text.insert(control.window, text);
+                }
                 _ => {}
             }
         }
+        self.control_text
+            .retain(|&hwnd, _| adv_drv::user::window(ext, hwnd).is_some());
         while self.drawn.len() > text_records::TextRecords::CAPACITY {
             self.drawn.pop_first();
         }
@@ -345,6 +362,24 @@ impl Output {
                 || (seq, visible.clone()),
                 |submission| (submission.sequence, submission.text.clone()),
             );
+            if self.control_text.iter().any(|(&hwnd, title)| {
+                if *title != text {
+                    return false;
+                }
+                if hwnd == window {
+                    return true;
+                }
+                adv_drv::user::window(ext, hwnd).is_some_and(|child| {
+                    let [left, top, right, bottom] = child.client.map(i64::from);
+                    child.parent() == Some(window)
+                        && rect[0] >= left
+                        && rect[1] >= top
+                        && rect[2] <= right
+                        && rect[3] <= bottom
+                })
+            }) {
+                continue;
+            }
             if !text.is_empty() {
                 placed
                     .entry((id, window))
@@ -462,13 +497,27 @@ impl Output {
                     ControlText::Wide(text) => text,
                     ControlText::Ansi(bytes) => super::super::fonts::control_text(ext, &bytes),
                 };
-                let rect = (control.kind == ControlKind::WindowText)
+                let window = (control.kind == ControlKind::WindowText)
                     .then(|| adv_drv::user::window(ext, control.window))
-                    .flatten()
+                    .flatten();
+                let rect = window
                     .map(|window| window.client.map(i64::from))
                     .or_else(|| control.position.map(|rect| rect.map(i64::from)));
                 let (assigned, source_chain): (_, &'static [&'static str]) = match control.kind {
-                    ControlKind::WindowText => (Role::Hint, &["SetWindowText"]),
+                    ControlKind::WindowText => {
+                        let below_middle = window
+                            .and_then(|child| {
+                                let parent = adv_drv::user::window(ext, child.parent()?)?;
+                                Some(child.client[1] >= (parent.client[3] - parent.client[1]) / 2)
+                            })
+                            .unwrap_or(false);
+                        let role = if below_middle && text.chars().count() > 16 {
+                            Role::Dialogue
+                        } else {
+                            Role::Hint
+                        };
+                        (role, &["SetWindowText"])
+                    }
                     ControlKind::MessageBox => (Role::Dialogue, &["MessageBox"]),
                     ControlKind::D3dxFont => {
                         (guest_role(&text, rect, dialogue), &["D3DX Font DrawText"])

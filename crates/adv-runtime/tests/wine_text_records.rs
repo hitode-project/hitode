@@ -416,7 +416,7 @@ fn recorded_at(
     if !form.is_empty() && form != "compressed" {
         assert!(matches!(
             form.as_str(),
-            "out" | "draw" | "d3dx" | "dwrite" | "glyph" | "glyph-copy"
+            "out" | "draw" | "d3dx" | "dwrite" | "glyph" | "glyph-copy" | "control"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -744,6 +744,62 @@ fn text_out_and_draw_text_export_one_sentence_and_name_child() {
             (line.debug.learning_stops, line.debug.learning_faults),
             (0, 0)
         );
+    });
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn window_text_exports_a_dialogue_control_and_keeps_the_title_as_a_hint() {
+    if wine::dist().is_none() {
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "window_text_exports_a_dialogue_control_and_keeps_the_title_as_a_hint_child",
+            "--nocapture",
+        ])
+        .env("ADV_TEXT_TEST_HOST_FORM", "control")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn window_text_exports_a_dialogue_control_and_keeps_the_title_as_a_hint_child() {
+    use adv_runtime::wine::session::Role;
+
+    recorded_with("text-records.exe", false, true, |session| {
+        let output = session.take_text_output();
+        let [line] = output.as_slice() else {
+            panic!("{output:?}");
+        };
+        assert_eq!(
+            (line.text.as_str(), line.role),
+            ("A sentence in a native control.", Role::Dialogue)
+        );
+        assert_eq!(line.debug.source_chain, ["SetWindowText"]);
+        assert_eq!(line.rect, Some([12, 96, 212, 124]));
+        assert_eq!(
+            (
+                line.debug.learning_stops,
+                line.debug.learning_faults,
+                line.debug.steady_hits
+            ),
+            (0, 0, 1)
+        );
+        let streams = session.text_streams();
+        let title = streams
+            .iter()
+            .find(|stream| stream.role == Role::Hint)
+            .unwrap();
+        assert!(!title.exporting);
+        let [title] = session.text_history(title.id) else {
+            panic!("expected one title");
+        };
+        assert_eq!(title.text, "Window title");
     });
 }
 

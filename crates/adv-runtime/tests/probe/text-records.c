@@ -110,6 +110,20 @@ static int host_case(BOOL paragraph)
     return 0;
 }
 
+static int control_case(void)
+{
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                  0, 0, 300, 140, NULL, NULL, NULL, NULL);
+    HWND label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                                 12, 96, 200, 28, window, NULL, NULL, NULL);
+    if (!window || !label) return 29;
+    if (!SetWindowTextW(window, L"Window title") ||
+        !SetWindowTextW(label, L"A sentence in a native control.")) return 30;
+    UpdateWindow(label);
+    Sleep(1);
+    return 0;
+}
+
 unsigned first_sample(const WCHAR *text, const BYTE *alpha, const RECT *rect);
 __asm__(".text\n"
         ".globl _first_sample\n"
@@ -181,6 +195,7 @@ int main(void)
 {
     if (GetFileAttributesA("text-hook-host-out") != INVALID_FILE_ATTRIBUTES) return host_case(FALSE);
     if (GetFileAttributesA("text-hook-host-draw") != INVALID_FILE_ATTRIBUTES) return host_case(TRUE);
+    if (GetFileAttributesA("text-hook-host-control") != INVALID_FILE_ATTRIBUTES) return control_case();
     if (GetFileAttributesA("text-hook-host-glyph") != INVALID_FILE_ATTRIBUTES) return glyph_case(FALSE);
     if (GetFileAttributesA("text-hook-host-glyph-copy") != INVALID_FILE_ATTRIBUTES) return glyph_case(TRUE);
     struct out out;
