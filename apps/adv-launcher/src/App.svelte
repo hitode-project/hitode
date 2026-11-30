@@ -7,6 +7,7 @@
   import MemoryNotice from "./components/MemoryNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
+  import SelectSheet from "./components/SelectSheet.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import { androidStorage } from "./lib/android-access.svelte";
   import { device } from "./lib/device.svelte";
@@ -117,6 +118,7 @@
 
 {#key locale()}
 <FolderChoice />
+<SelectSheet />
 {#if route.name === "game"}
   <Game gameId={route.gameId} gameView={device.gameView} phone={device.touch} />
 {:else}
