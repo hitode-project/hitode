@@ -335,7 +335,23 @@ fn buffer_exposed(env: &mut Env<'_>, address: u32, len: u32) {
         .ext
         .try_get::<adv_nt::identity::Images>()
         .and_then(|images| images.containing(env.caller()))
-        .is_some_and(|image| image.is_distribution() && image.name.starts_with("d3dx9_"))
+        .filter(|image| image.name.starts_with("d3dx9_"))
+        .is_some_and(|image| {
+            let Some(table) = image.table() else {
+                return false;
+            };
+            let (words, len) = stack_words(env.cpu, env.cpu.reg(Reg::Esp));
+            words[..len].iter().any(|pc| {
+                pc.checked_sub(image.base)
+                    .and_then(|rva| table.at(rva))
+                    .is_some_and(|symbol| {
+                        matches!(
+                            symbol.name.as_ref(),
+                            "ID3DXFontImpl_DrawTextA" | "ID3DXFontImpl_DrawTextW"
+                        )
+                    })
+            })
+        })
     {
         return;
     }

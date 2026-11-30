@@ -953,6 +953,16 @@ fn d3dx_font_exports_the_counted_draw_and_skips_measurement_child() {
             (0, 0)
         );
         assert_eq!(line.debug.steady_hits, 1);
+        assert_eq!(
+            session
+                .machine
+                .cpu
+                .executor()
+                .memory()
+                .learning_writes()
+                .opened,
+            0
+        );
     });
 }
 
