@@ -969,7 +969,10 @@ pub(super) fn texture_lock(
     }
     if flags & 0x10 == 0 {
         recording::invalidate_readback_destination(env, owner, storage);
-        adv_machine::probes::buffer_exposed(env, bits, (rect.h - 1) * pitch + rect.w * bytes);
+        let format = selected.desc.Format;
+        adv_machine::probes::buffer_exposed(env, || {
+            Some((bits, format::span(format, pitch, rect.w, rect.h)?))
+        });
     }
     #[cfg(feature = "d3d9-counters")]
     env.ext.get_mut::<State>().frames.mapped(flags & 0x10 != 0);

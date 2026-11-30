@@ -550,7 +550,7 @@ mod tests {
         measure(&mut || {
             text_hooks::glyph_ready(&mut env, text, 16, text_hooks::GlyphCode::Unicode(0x3042))
         });
-        measure(&mut || adv_machine::probes::buffer_exposed(&mut env, text, 16));
+        measure(&mut || adv_machine::probes::buffer_exposed(&mut env, || Some((text, 16))));
         assert!(!env.ext.text_learning());
         assert!(env.ext.try_get::<adv_nt::file::ReadObserver>().is_none());
         assert!(

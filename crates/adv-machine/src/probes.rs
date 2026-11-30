@@ -26,8 +26,9 @@ pub struct WriteObserver(pub fn(&mut dyn Guest, &mut Ext, CtxId, WriteStop, [u32
 /// A frontend exposes writable drawing storage to guest code.
 pub struct BufferObserver(pub fn(&mut crate::Env<'_>, u32, u32));
 
-pub fn buffer_exposed(env: &mut crate::Env<'_>, address: u32, len: u32) {
+pub fn buffer_exposed(env: &mut crate::Env<'_>, writable: impl FnOnce() -> Option<(u32, u32)>) {
     if env.ext.text_learning()
+        && let Some((address, len)) = writable()
         && let Some(observer) = env.ext.try_get::<BufferObserver>()
     {
         (observer.0)(env, address, len);

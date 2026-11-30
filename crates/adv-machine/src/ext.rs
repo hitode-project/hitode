@@ -4,6 +4,11 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOOKUPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// TypeIds are already hashes; host calls look several up, so skip SipHash.
 #[derive(Default)]
 struct TypeIdHasher(u64);
@@ -70,6 +75,8 @@ impl Ext {
     }
 
     pub fn try_get<T: 'static>(&self) -> Option<&T> {
+        #[cfg(test)]
+        LOOKUPS.set(LOOKUPS.get() + 1);
         self.map
             .get(&TypeId::of::<T>())
             .and_then(|b| b.downcast_ref())

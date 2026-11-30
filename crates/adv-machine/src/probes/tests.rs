@@ -97,6 +97,38 @@ fn run_at(machine: &mut Machine<JitCpu>, destination: u32) {
     assert!(matches!(machine.cpu.run(&mut dispatch), Exit::Parked));
 }
 
+// spec: WINE-UNIX-8
+#[test]
+fn disabled_buffer_exposures_skip_selection_and_observer_lookup() {
+    let mut machine = machine(false);
+    machine.ext.insert(BufferObserver(|env, address, len| {
+        env.cpu.write_u32(DATA + 256, address + len).unwrap();
+    }));
+    let mut env = Env {
+        context: machine.sys.current,
+        cpu: &mut machine.cpu,
+        sys: &mut machine.sys,
+        ext: &mut machine.ext,
+        thunk: 0,
+    };
+    for enabled in [false, true, false] {
+        env.ext.set_text_learning(enabled);
+        env.cpu.write_u32(DATA + 256, 0).unwrap();
+        let mut selections = 0;
+        let lookups = crate::ext::LOOKUPS.get();
+        buffer_exposed(&mut env, || {
+            selections += 1;
+            Some((DATA, 12))
+        });
+        assert_eq!(selections, u32::from(enabled));
+        assert_eq!(crate::ext::LOOKUPS.get() - lookups, u32::from(enabled));
+        assert_eq!(
+            env.cpu.read_u32(DATA + 256).unwrap(),
+            if enabled { DATA + 12 } else { 0 },
+        );
+    }
+}
+
 // spec: EXEC-WATCH-1 WINE-UNIX-8
 #[test]
 fn a_watched_write_joins_host_records_in_commit_order() {

@@ -352,9 +352,9 @@ fn lock(
         return INVALID;
     };
     b.locks = locks;
-    if flags & 0x10 == 0 {
-        adv_machine::probes::buffer_exposed(env, pointer, size.unwrap());
-    }
+    adv_machine::probes::buffer_exposed(env, || {
+        (flags & 0x10 == 0).then(|| (pointer, size.unwrap()))
+    });
     #[cfg(feature = "d3d9-counters")]
     env.ext.get_mut::<State>().frames.mapped(true);
     0
