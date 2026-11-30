@@ -755,22 +755,21 @@ impl probe::Publish for Shared {
 }
 
 fn peek_ansi(
-    mut pointer: u32,
+    pointer: u32,
     count: Option<u32>,
     mut peek: impl FnMut(u32, &mut [u8]) -> usize,
 ) -> Option<Vec<u8>> {
     let bound = 1024 * 1024;
     let mut text = Vec::new();
-    for _ in 0..count.unwrap_or(bound).min(bound) {
+    for offset in 0..count.unwrap_or(bound).min(bound) {
         let mut byte = [0];
-        if peek(pointer, &mut byte) != 1 {
+        if peek(pointer.checked_add(offset)?, &mut byte) != 1 {
             return None;
         }
         if byte[0] == 0 {
             return Some(text);
         }
         text.push(byte[0]);
-        pointer = pointer.checked_add(1)?;
     }
     count.is_some_and(|count| count <= bound).then_some(text)
 }
@@ -796,7 +795,7 @@ pub fn peek_line(pointer: u32, peek: impl FnMut(u32, &mut [u8]) -> usize) -> Opt
 }
 
 fn peek_utf16(
-    mut pointer: u32,
+    pointer: u32,
     count: Option<u32>,
     mut peek: impl FnMut(u32, &mut [u8]) -> usize,
 ) -> Option<String> {
@@ -804,9 +803,9 @@ fn peek_utf16(
     let limit = count.unwrap_or(MAX_UNITS).min(MAX_UNITS);
     let mut read = 0;
     let mut ended = false;
-    let units = std::iter::from_fn(|| {
+    let units = (0..limit).map_while(|offset| {
         let mut bytes = [0; 2];
-        if peek(pointer, &mut bytes) != bytes.len() {
+        if peek(pointer.checked_add(offset * 2)?, &mut bytes) != bytes.len() {
             return None;
         }
         let unit = u16::from_le_bytes(bytes);
@@ -815,10 +814,9 @@ fn peek_utf16(
             return None;
         }
         read += 1;
-        pointer = pointer.checked_add(2)?;
         Some(unit)
     });
-    let text = char::decode_utf16(units.take(limit as usize)).collect::<Result<String, _>>();
+    let text = char::decode_utf16(units).collect::<Result<String, _>>();
     if ended || count == Some(read) {
         text.ok()
     } else {
@@ -964,6 +962,39 @@ pub fn filled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn complete_text_reads_only_to_its_count_or_terminator() {
+        let mut consumed = 0;
+        let result = peek_line(0, |address, out| {
+            let bytes = b"A\0B\0\0\0trailing bytes";
+            let at = address as usize;
+            consumed += out.len();
+            out.copy_from_slice(&bytes[at..at + out.len()]);
+            out.len()
+        });
+        assert_eq!(result.as_deref(), Some("AB"));
+        assert_eq!(consumed, 6);
+        assert_eq!(
+            peek_utf16(u32::MAX - 1, Some(1), |address, out| {
+                assert_eq!(address, u32::MAX - 1);
+                out.copy_from_slice(b"A\0");
+                out.len()
+            })
+            .as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            peek_ansi(u32::MAX, Some(1), |address, out| {
+                assert_eq!(address, u32::MAX);
+                out[0] = b'A';
+                out.len()
+            })
+            .as_deref(),
+            Some(b"A".as_slice())
+        );
+    }
 
     fn plane(bits: u32) -> Plane {
         Plane {
