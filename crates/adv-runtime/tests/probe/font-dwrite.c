@@ -1,4 +1,4 @@
-/* Build: i686-w64-mingw32-gcc -O2 -Wall font-dwrite.c -o font-dwrite.exe -ldwrite -ld2d1 -lole32 -luuid -lgdi32 */
+/* Build: i686-w64-mingw32-gcc -O2 -Wall font-dwrite.c -o font-dwrite.exe -ldwrite -ld2d1 -lole32 -luuid -lgdi32 -luser32 */
 /* CFF outline and glyph-run analysis through Wine's DirectWrite PE frontend. */
 #define COBJMACROS
 #include <windows.h>
@@ -93,6 +93,16 @@ static int layout_case(IDWriteFactory *factory)
                                                format, 150, 32, &layout)) ||
         FAILED(IDWriteTextLayout_Draw(layout, &target, &renderer, 4, 35)) || !target.draws)
         return 22;
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                  0, 0, 180, 80, NULL, NULL, NULL, NULL);
+    HDC screen = GetDC(window);
+    HDC memory = IDWriteBitmapRenderTarget_GetMemoryDC(target.bitmap);
+    if (!window || !screen || !BitBlt(screen, 0, 0, 180, 80, memory, 0, 0, SRCCOPY))
+        return 24;
+    GdiFlush();
+    Sleep(1);
+    ReleaseDC(window, screen);
+    DestroyWindow(window);
     IDWriteTextLayout_Release(layout);
     IDWriteTextLayout_Release(measurement);
     IDWriteBitmapRenderTarget_Release(target.bitmap);

@@ -323,6 +323,15 @@ fn file_read(env: &mut Env<'_>, address: u32, len: u32) {
 }
 
 fn buffer_exposed(env: &mut Env<'_>, address: u32, len: u32) {
+    // The pinned D3DX font API already supplies the complete string.
+    if env
+        .ext
+        .try_get::<adv_nt::identity::Images>()
+        .and_then(|images| images.containing(env.caller()))
+        .is_some_and(|image| image.is_distribution() && image.name.starts_with("d3dx9_"))
+    {
+        return;
+    }
     let caller = host_anchor(env);
     let learning = env
         .ext

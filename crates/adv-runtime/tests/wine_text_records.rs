@@ -1003,13 +1003,17 @@ fn threaded_glyph_queue_learns_on_the_producer() {
 }
 
 fn glyph_fixture(form: &str) {
+    fixture_phases(form, "glyph_fixture_child");
+}
+
+fn fixture_phases(form: &str, child: &str) {
     if wine::dist().is_none() {
         return;
     }
     let prefix = std::env::temp_dir().join(format!("adv-text-{form}-{}", std::process::id()));
     let failure = ["cold", "warm", "off"].into_iter().find_map(|run| {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "glyph_fixture_child", "--nocapture"])
+            .args(["--ignored", "--exact", child, "--nocapture"])
             .env("ADV_TEXT_TEST_HOST_FORM", form)
             .env("ADV_TEXT_TEST_RUN", run)
             .env("ADV_TEXT_TEST_PREFIX", &prefix)
@@ -1022,6 +1026,93 @@ fn glyph_fixture(form: &str) {
     }
     if let Some((run, stderr)) = failure {
         panic!("{form}/{run}: {}", String::from_utf8_lossy(&stderr));
+    }
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn host_submission_engines_keep_phase_counts_across_restart_and_disable() {
+    for form in ["out", "draw", "control", "dwrite", "d3dx"] {
+        fixture_phases(form, "host_submission_phase_child");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn host_submission_phase_child() {
+    use adv_runtime::wine::session::Role;
+
+    let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
+    let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
+    let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
+    let enabled = run != "off";
+    let (exe, expected): (&str, &[&str]) = match form.as_str() {
+        "out" | "draw" => (
+            "text-records.exe",
+            &["Aki", "The whole synthetic sentence spans one submission."],
+        ),
+        "control" => ("text-records.exe", &["A sentence in a native control."]),
+        "dwrite" => ("font-dwrite.exe", &["あぃあぃ"]),
+        "d3dx" => ("text-records-d3d9.exe", &["A synthetic sentence."]),
+        _ => unreachable!(),
+    };
+    let batch =
+        recorded_at(
+            exe,
+            form == "d3dx",
+            enabled,
+            Some(&prefix),
+            false,
+            |session| {
+                let output = session.take_text_output();
+                let executor = session.machine.cpu.executor();
+                assert_eq!(executor.memory().learning_writes(), Default::default());
+                if !enabled {
+                    assert!(output.is_empty());
+                    assert!(!session.machine.ext.text_learning());
+                    assert_eq!(executor.probe_counts(), Default::default());
+                    assert!(!executor.memory().has_read_watches());
+                    return;
+                }
+                assert_eq!(
+                    output
+                        .iter()
+                        .map(|entry| entry.text.as_str())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                let streams = session.text_streams();
+                let defaults = streams
+                    .iter()
+                    .filter(|entry| entry.exporting)
+                    .collect::<Vec<_>>();
+                assert_eq!(defaults.len(), expected.len());
+                assert_eq!(
+                    defaults
+                        .iter()
+                        .filter(|entry| entry.role == Role::Dialogue)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    defaults
+                        .iter()
+                        .filter(|entry| entry.role == Role::Name)
+                        .count(),
+                    expected.len() - 1
+                );
+                assert!(output.iter().all(
+                    |entry| entry.debug.learning_faults == 0 && entry.debug.learning_stops == 0
+                ));
+                if !matches!(form.as_str(), "out" | "draw") {
+                    assert_eq!(output[0].debug.steady_hits, 1);
+                }
+            },
+        );
+    if !enabled {
+        assert!(batch.records.is_empty());
     }
 }
 
@@ -1228,31 +1319,7 @@ fn a_script_cursor_exports_before_all_characters_are_appended() {
 
 #[cfg(feature = "gpu")]
 fn rebuilt_drawing_buffer(form: &str) {
-    if wine::dist().is_none() {
-        return;
-    }
-    let prefix = std::env::temp_dir().join(format!("adv-text-{form}-{}", std::process::id()));
-    let failure = ["cold", "warm", "off"].into_iter().find_map(|run| {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "rebuilt_drawing_buffer_child",
-                "--nocapture",
-            ])
-            .env("ADV_TEXT_TEST_HOST_FORM", form)
-            .env("ADV_TEXT_TEST_RUN", run)
-            .env("ADV_TEXT_TEST_PREFIX", &prefix)
-            .output()
-            .unwrap();
-        (!output.status.success()).then_some((run, output.stderr))
-    });
-    if prefix.exists() {
-        std::fs::remove_dir_all(prefix).unwrap();
-    }
-    if let Some((run, stderr)) = failure {
-        panic!("{run}: {}", String::from_utf8_lossy(&stderr));
-    }
+    fixture_phases(form, "rebuilt_drawing_buffer_child");
 }
 
 #[cfg(feature = "gpu")]
