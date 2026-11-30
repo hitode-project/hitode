@@ -750,6 +750,7 @@ pub(crate) struct Native {
     /// Per-region speculation failure and replay counts, keyed by region head EIP.
     pub(crate) region_speculation: std::collections::BTreeMap<u32, RegionSpeculation>,
     pub(crate) retired_forms: Option<[u64; 5]>,
+    pub(crate) probe_recompilations: Option<ProbeRecompilations>,
     /// The memory epoch last classified, and the all-slow test table.
     classified_epoch: Option<u64>,
     classes: Option<Arc<Vec<u8>>>,
@@ -788,6 +789,12 @@ pub(crate) struct Native {
     want_relocate: bool,
     /// Live timestamp bridge, including runs without a trap handler.
     pub(crate) clock: *mut std::ffi::c_void,
+}
+
+#[derive(Default)]
+pub(crate) struct ProbeRecompilations {
+    pending: rustc_hash::FxHashSet<u32>,
+    pub(crate) rebuilt: u64,
 }
 
 impl Native {
@@ -1179,6 +1186,7 @@ impl Native {
             front_units: 0,
             classes: None,
             retired_forms: None,
+            probe_recompilations: None,
             stops: Vec::new(),
             probes: Vec::new(),
             probe_state: std::ptr::null_mut(),
@@ -1304,7 +1312,7 @@ impl Native {
             .map(|&(pc, _)| pc)
             .collect();
         for pc in changed {
-            self.cut(pc, pc.saturating_add(1));
+            self.cut_units(pc, pc.saturating_add(1), true);
         }
     }
 

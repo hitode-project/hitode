@@ -237,6 +237,26 @@ impl Executor {
         self.interpreter.probes().counts
     }
 
+    /// Start counting translated units rebuilt after a probe changes their page.
+    pub fn count_probe_recompilations(&mut self) {
+        #[cfg(native)]
+        if let Some(native) = &mut self.native {
+            native.probe_recompilations = Some(Default::default());
+        }
+    }
+
+    pub fn probe_recompilations(&self) -> u64 {
+        #[cfg(native)]
+        if let Some(counts) = self
+            .native
+            .as_ref()
+            .and_then(|native| native.probe_recompilations.as_ref())
+        {
+            return counts.rebuilt;
+        }
+        0
+    }
+
     pub fn memory(&self) -> &Memory {
         &self.memory
     }

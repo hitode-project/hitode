@@ -912,11 +912,20 @@ impl Native {
     /// every unit whose trace runs through a new boundary there, and the
     /// unit starting at it, whose dropping restores the links to it.
     pub(super) fn cut(&mut self, start: u32, end: u32) {
+        self.cut_units(start, end, false);
+    }
+
+    pub(super) fn cut_units(&mut self, start: u32, end: u32, probe: bool) {
         let end = u64::from(end).max(u64::from(start) + 1);
         let mut dropped = false;
         for page in (u64::from(start & !0xfff)..end).step_by(4096) {
             for (eip, _) in self.code.pages.remove(&(page as u32)).unwrap_or_default() {
-                dropped |= self.drop_unit(eip);
+                if self.drop_unit(eip) {
+                    dropped = true;
+                    if probe && let Some(counts) = &mut self.probe_recompilations {
+                        counts.pending.insert(eip);
+                    }
+                }
             }
         }
         if dropped {
@@ -1044,6 +1053,9 @@ impl Native {
                 })
             };
             self.code.set_tier1(eip, entry, table_target, chain);
+            if let Some(counts) = &mut self.probe_recompilations {
+                counts.rebuilt += u64::from(counts.pending.remove(&eip));
+            }
             self.code.repoint_resident_fallback(eip, entry.unit);
             if mask != 0 {
                 self.diagnostics.fp.fp_versions += 1;

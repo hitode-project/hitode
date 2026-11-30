@@ -373,6 +373,7 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
                 RunOutcome::ReachedStop
             );
         }
+        cpu.count_probe_recompilations();
         let epochs = cpu.memory.epoch;
         let windows = cpu.memory.learning_writes();
         let recipe = if whole {
@@ -427,6 +428,9 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
         assert_eq!(cpu.stats.compilations, compilations);
         let compilations = cpu.stats.compilations;
         let invalidations = cpu.stats.invalidations;
+        let rebuilt = cpu.probe_recompilations();
+        #[cfg(native)]
+        assert!(rebuilt > 0);
         let faults = cpu.faults.values().sum::<u64>();
         #[cfg(native)]
         let interpreted = cpu.stats.interpreter_instructions;
@@ -456,6 +460,7 @@ fn an_immutable_submission_needs_one_hit_across_repeated_selection() {
         );
         assert_eq!(cpu.stats.compilations, compilations);
         assert_eq!(cpu.stats.invalidations, invalidations);
+        assert_eq!(cpu.probe_recompilations(), rebuilt);
         assert_eq!(cpu.faults.values().sum::<u64>(), faults);
         assert_eq!(after.failed, counts.failed);
         assert_eq!(after.lost, counts.lost);
