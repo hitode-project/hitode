@@ -370,6 +370,17 @@ fn recorded_with(
     capture: bool,
     inspect: impl FnOnce(&mut adv_runtime::wine::session::Session),
 ) -> TextBatch {
+    recorded_at(exe, gpu, capture, None, false, inspect)
+}
+
+fn recorded_at(
+    exe: &str,
+    gpu: bool,
+    capture: bool,
+    prefix: Option<&std::path::Path>,
+    new_font: bool,
+    inspect: impl FnOnce(&mut adv_runtime::wine::session::Session),
+) -> TextBatch {
     use adv_runtime::wine::session::Session;
     let wine::Wine { dist, probes } = wine::wine().unwrap();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -382,20 +393,21 @@ fn recorded_with(
     std::fs::create_dir_all(&game).unwrap();
     std::fs::copy(probes.join(exe), game.join(exe)).unwrap();
     if exe == "text-probes.exe" {
-        std::fs::write(
-            game.join("text-hook-font.otf"),
-            include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf"),
-        )
-        .unwrap();
-        if capture {
+        let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
+        std::fs::write(game.join("text-hook-font.otf"), font).unwrap();
+        if capture || prefix.is_some() {
             std::fs::write(game.join("text-hook-guest-only"), []).unwrap();
         }
+        if new_font {
+            std::fs::write(game.join("text-hook-new-font.otf"), font).unwrap();
+        }
     }
+    let local_prefix = root.join("prefix");
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
     let config = Config {
         dist: &dist,
-        prefix: &root.join("prefix"),
+        prefix: prefix.unwrap_or(&local_prefix),
         drive: None,
         locale: 0x409,
         fonts: "",
@@ -577,6 +589,70 @@ fn learned_guest_sentences_reach_the_local_stream_in_order_child() {
         assert!(session.text_streams().is_empty());
         assert!(session.text_history(first.stream).is_empty());
     });
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn restarting_skips_the_learned_anchor_and_still_learns_a_new_font() {
+    let prefix =
+        std::env::temp_dir().join(format!("adv-text-anchor-fixture-{}", std::process::id()));
+    for run in ["cold", "warm"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "restarting_skips_the_learned_anchor_child",
+                "--nocapture",
+            ])
+            .env("ADV_TEXT_TEST_PREFIX", &prefix)
+            .env("ADV_TEXT_TEST_RUN", run)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{run}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_dir_all(prefix).unwrap();
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn restarting_skips_the_learned_anchor_child() {
+    let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
+    let warm = std::env::var("ADV_TEXT_TEST_RUN").as_deref() == Ok("warm");
+    let mut learned = Vec::new();
+    let batch = recorded_at(
+        "text-probes.exe",
+        false,
+        false,
+        Some(&prefix),
+        warm,
+        |session| {
+            learned = session.take_layout_captures();
+            assert_eq!(session.exhausted_text_observations(), 0);
+            let writes = session.machine.cpu.executor().memory().learning_writes();
+            assert_eq!(writes.opened, u64::from(!warm));
+        },
+    );
+    let learned_text: Vec<_> = learned.iter().map(|line| line.text.as_str()).collect();
+    let steady: Vec<_> = batch
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            TextRecord::Probe(hit) => hit.text.as_deref(),
+            _ => None,
+        })
+        .collect();
+    if warm {
+        assert_eq!(learned_text, ["あお。"]);
+        assert!(learned[0].learning_stops > 0);
+        assert_eq!(steady, ["あい。", "あう。", "あえ。"]);
+    } else {
+        assert_eq!(learned_text, ["あい。", "あう。"]);
+        assert_eq!(steady, ["あえ。"]);
+    }
 }
 
 fn moves(batch: &TextBatch) -> Vec<&MovedPixels> {

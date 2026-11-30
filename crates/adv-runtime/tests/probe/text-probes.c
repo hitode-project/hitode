@@ -58,29 +58,51 @@ static DWORD big_word(const BYTE *bytes)
     return ((DWORD)bytes[0] << 24) | ((DWORD)bytes[1] << 16) | ((DWORD)bytes[2] << 8) | bytes[3];
 }
 
+static const BYTE *font_end_code(const BYTE *bytes)
+{
+    DWORD tables = (bytes[4] << 8) | bytes[5];
+    for (DWORD i = 0; i < tables; ++i) {
+        const BYTE *table = bytes + 12 + i * 16;
+        if (big_word(table) == 0x636d6170) {
+            const BYTE *cmap = bytes + big_word(table + 8);
+            const BYTE *format4 = cmap + big_word(cmap + 8);
+            /* The parser reads the format before the string exists. */
+            if (*(volatile const BYTE *)(format4 + 1) == 4) return format4 + 16;
+        }
+    }
+    return NULL;
+}
+
+static int fresh_font_lookup(void)
+{
+    HANDLE file = CreateFileA("text-hook-new-font.otf", GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    static BYTE bytes[4096];
+    DWORD size;
+    if (!ReadFile(file, bytes, sizeof bytes, &size, NULL) || size == sizeof bytes) return 8;
+    CloseHandle(file);
+    const BYTE *end = font_end_code(bytes);
+    static const WCHAR line[] = L"\x3042\x304a\x3002";
+    static const RECT position = {80, 4, 110, 20};
+    return end && layout_lookup(line, end, NULL, &position) ? 0 : 9;
+}
+
 static int font_case(HANDLE file)
 {
     static BYTE bytes[4096];
     DWORD size;
     if (!ReadFile(file, bytes, sizeof bytes, &size, NULL) || size == sizeof bytes) return 1;
     CloseHandle(file);
-    const BYTE *cmap = NULL;
-    DWORD tables = (bytes[4] << 8) | bytes[5];
-    for (DWORD i = 0; i < tables; ++i) {
-        const BYTE *table = bytes + 12 + i * 16;
-        if (big_word(table) == 0x636d6170) cmap = bytes + big_word(table + 8);
-    }
-    if (!cmap) return 3;
-    const BYTE *format4 = cmap + big_word(cmap + 8);
-    /* The parser reads the format before any string is live. */
-    if (*(volatile const BYTE *)(format4 + 1) != 4) return 2;
+    const BYTE *end = font_end_code(bytes);
+    if (!end) return 3;
     static const WCHAR line[] = L"\x3042\x3044\x3002";
     static const WCHAR second[] = L"\x3042\x3046\x3002";
     static const WCHAR third[] = L"\x3042\x3048\x3002";
     static const WCHAR *object;
     static const RECT positions[] = {{4, 4, 34, 20}, {4, 24, 34, 40}, {4, 44, 34, 60}};
     set_line(line, &object, &positions[0]);
-    if (!layout_lookup(object, format4 + 16, &object, &positions[0])) return 4;
+    if (!layout_lookup(object, end, &object, &positions[0])) return 4;
     BOOL draw = GetFileAttributesA("text-hook-guest-only") == INVALID_FILE_ATTRIBUTES;
     HWND window = NULL;
     HDC dc = NULL;
@@ -91,18 +113,18 @@ static int font_case(HANDLE file)
         if (!window || !dc || !TextOutW(dc, 4, 4, object, 3)) return 5;
     }
     set_line(second, &object, &positions[1]);
-    if (!layout_lookup(object, format4 + 16, &object, &positions[1]) ||
+    if (!layout_lookup(object, end, &object, &positions[1]) ||
         (draw && !TextOutW(dc, 4, 24, object, 3))) return 6;
     Sleep(1);
     set_line(third, &object, &positions[2]);
-    if (!layout_lookup(object, format4 + 16, &object, &positions[2]) ||
+    if (!layout_lookup(object, end, &object, &positions[2]) ||
         (draw && !TextOutW(dc, 4, 44, object, 3))) return 7;
     if (draw) {
         GdiFlush();
         ReleaseDC(window, dc);
         DestroyWindow(window);
     }
-    return 0;
+    return fresh_font_lookup();
 }
 
 int main(void)
