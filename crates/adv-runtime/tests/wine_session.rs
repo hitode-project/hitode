@@ -7,6 +7,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use adv_runtime::wine::session::{Config, Session, Stop};
@@ -453,16 +454,26 @@ fn popup_choice_and_cancel_child() {
 #[test]
 fn a_message_box_is_projected_natively_from_its_first_frame() {
     // The in-process server can start only once in each host process.
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "message_box_child", "--nocapture"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let prefix = std::env::temp_dir().join(format!("adv-wine-box-{}", std::process::id()));
+    let failure = ["cold", "warm", "off"].into_iter().find_map(|phase| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "message_box_child", "--nocapture"])
+            .env("ADV_TEXT_BOX_PREFIX", &prefix)
+            .env("ADV_TEXT_BOX_PHASE", phase)
+            .output()
+            .unwrap();
+        (!output.status.success()).then_some((phase, output))
+    });
+    if prefix.is_dir() {
+        std::fs::remove_dir_all(&prefix).unwrap();
+    }
+    if let Some((phase, output)) = failure {
+        panic!(
+            "{phase}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 // spec: WINE-UI-7 WINE-UNIX-8
@@ -475,7 +486,8 @@ fn message_box_child() {
     let Some(wine::Wine { dist, probes }) = wine::wine() else {
         return;
     };
-    let root = std::env::temp_dir().join(format!("adv-wine-box-{}", std::process::id()));
+    let root = PathBuf::from(std::env::var_os("ADV_TEXT_BOX_PREFIX").unwrap());
+    let enabled = std::env::var("ADV_TEXT_BOX_PHASE").as_deref() != Ok("off");
     let (mut output, stdout) = std::io::pipe().unwrap();
     let config = Config {
         dist: &dist,
@@ -493,7 +505,7 @@ fn message_box_child() {
     let mut session =
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
     drop(stdout);
-    session.set_text_capture(true);
+    session.set_text_capture(enabled);
     let until = Instant::now() + Duration::from_secs(60);
     let mut answered = false;
     let mut exported = false;
@@ -514,7 +526,7 @@ fn message_box_child() {
                 .collect();
             assert!(unsupported.is_empty(), "{unsupported:?}");
             if !answered {
-                if !exported {
+                if enabled && !exported {
                     let entries = session.take_text_output();
                     let [first] = entries.as_slice() else {
                         panic!("{entries:?}")
@@ -540,6 +552,9 @@ fn message_box_child() {
                     );
                     exported = true;
                 }
+                if !enabled {
+                    assert!(session.take_text_output().is_empty());
+                }
                 let ok = dialog
                     .controls
                     .iter()
@@ -553,11 +568,19 @@ fn message_box_child() {
             stop => break stop,
         }
     };
-    assert!(exported);
-    assert!(session.take_text_output().is_empty());
+    assert_eq!(exported, enabled);
+    let after_answer = session.take_text_output();
+    assert!(after_answer.is_empty(), "{after_answer:?}");
     let memory = session.machine.cpu.executor().memory();
     assert!(!memory.has_read_watches());
-    assert_eq!(memory.learning_writes().opened, 0);
+    assert_eq!(memory.learning_writes(), Default::default());
+    if !enabled {
+        assert_eq!(
+            session.machine.cpu.executor().probe_counts(),
+            Default::default()
+        );
+        assert!(session.take_text_records().records.is_empty());
+    }
     let streams = session.text_streams();
     let controls: Vec<_> = streams
         .iter()
@@ -573,7 +596,7 @@ fn message_box_child() {
                 .iter()
                 .filter(|entry| entry.text == text && entry.debug.source_chain == [source])
                 .count(),
-            1,
+            usize::from(enabled),
             "{controls:?}; {:?}",
             session.machine.cpu.executor().probe_counts()
         );
@@ -586,7 +609,6 @@ fn message_box_child() {
     );
     let mut text = String::new();
     let _ = output.read_to_string(&mut text);
-    std::fs::remove_dir_all(root).unwrap();
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
     assert!(text.contains("answer=1"), "{text}");
 }

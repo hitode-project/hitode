@@ -97,6 +97,7 @@ struct Placement {
     last_line: u64,
     window: u32,
     viewport_height: u32,
+    button: bool,
 }
 
 fn enclosing(a: [i64; 4], b: [i64; 4]) -> [i64; 4] {
@@ -418,7 +419,7 @@ impl Output {
                             p.last_line = seq;
                         }
                     })
-                    .or_insert(Placement {
+                    .or_insert_with(|| Placement {
                         caller: line.caller,
                         rect,
                         text,
@@ -426,13 +427,27 @@ impl Output {
                         last_line: seq,
                         window,
                         viewport_height,
+                        button: images
+                            .and_then(|images| images.containing(line.caller))
+                            .filter(|image| image.name == "user32.dll")
+                            .is_some_and(|image| {
+                                image.table().is_some_and(|table| {
+                                    table.at(line.caller - image.base).is_some_and(|symbol| {
+                                        symbol.name.as_ref() == "BUTTON_DrawTextCallback"
+                                    })
+                                })
+                            }),
                     });
             }
         }
         let mut submissions = Vec::new();
         let dialogue = placed
             .values()
-            .filter(|p| p.rect[1] > i64::from(p.viewport_height) / 2 && p.text.chars().count() > 3)
+            .filter(|p| {
+                !p.button
+                    && p.rect[1] > i64::from(p.viewport_height) / 2
+                    && p.text.chars().count() > 3
+            })
             .max_by_key(|p| p.text.len())
             .map(|p| p.rect);
         for Placement {
@@ -442,6 +457,7 @@ impl Output {
             visible,
             window,
             last_line,
+            button,
             ..
         } in placed.values()
         {
@@ -453,19 +469,23 @@ impl Output {
                 continue;
             }
             let stream = key(images, *caller, TextSource::Host);
-            let assigned = role(Signals {
-                group: group.len(),
-                page: dialogue == Some(*rect),
-                beside_dialogue: dialogue.is_some_and(|bounds| {
-                    bounds[0].abs_diff(rect[0]) < 32 && bounds[1].abs_diff(rect[3]) < 24
-                }),
-                above_dialogue: dialogue.is_some_and(|bounds| rect[3] < bounds[1]),
-                near_pointer: self.pointer.is_some_and(|[x, y]| {
-                    rect[0].abs_diff(i64::from(x)) < 48 && rect[1].abs_diff(i64::from(y)) < 48
-                }),
-                length: text.chars().count(),
-                ..Signals::default()
-            });
+            let assigned = if *button {
+                Role::Choice
+            } else {
+                role(Signals {
+                    group: group.len(),
+                    page: dialogue == Some(*rect),
+                    beside_dialogue: dialogue.is_some_and(|bounds| {
+                        bounds[0].abs_diff(rect[0]) < 32 && bounds[1].abs_diff(rect[3]) < 24
+                    }),
+                    above_dialogue: dialogue.is_some_and(|bounds| rect[3] < bounds[1]),
+                    near_pointer: self.pointer.is_some_and(|[x, y]| {
+                        rect[0].abs_diff(i64::from(x)) < 48 && rect[1].abs_diff(i64::from(y)) < 48
+                    }),
+                    length: text.chars().count(),
+                    ..Signals::default()
+                })
+            };
             submissions.push((
                 *last_line,
                 Submission::Drawing(
@@ -835,6 +855,7 @@ mod tests {
                 last_line: index as u64,
                 window: 4,
                 viewport_height: 100,
+                button: false,
             };
 
             for (index, line) in [(0, "あえ。"), (1, "あお。")] {
