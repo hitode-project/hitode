@@ -4474,7 +4474,12 @@ mod tests {
         assert!(text_records::take(&mut m.ext).records.is_empty());
         m.ext.set_text_learning(true);
 
-        for (looping, ended) in [(false, false), (true, false), (false, true)] {
+        for (looping, ended, release) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let voice = buffer(&mut m, format, 1000);
             assert_eq!(
                 invoke(
@@ -4487,7 +4492,12 @@ mod tests {
             if ended {
                 advance(&mut m, 1_000_000);
             }
-            assert_eq!(invoke(&mut m, "IDirectSoundBuffer8::Stop", &[voice]), 0);
+            let method = if release {
+                "IDirectSoundBuffer8::Release"
+            } else {
+                "IDirectSoundBuffer8::Stop"
+            };
+            assert_eq!(invoke(&mut m, method, &[voice]), 0);
             let batch = text_records::take(&mut m.ext);
             let [
                 TextRecord::Playback {
