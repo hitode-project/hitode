@@ -6,7 +6,7 @@ use adv_cpu::backend::{Guest, Prot};
 use adv_machine::probes::{Address, Dependency, Length, Reg, Request, Span, Timing};
 use adv_machine::{
     Ext, Machine,
-    text_records::{ControlKind, TextProbeKind},
+    text_records::{ControlKind, TextLayout, TextProbeKind},
 };
 use adv_nt::identity::{Images, fnv1a64};
 use iced_x86::{Decoder, DecoderOptions};
@@ -239,11 +239,11 @@ pub(super) fn refresh_host_text(ext: &mut Ext) {
 }
 
 pub(super) fn host_text_image(image: &adv_nt::identity::Module) -> bool {
-    image.name == "user32.dll" || d3dx(image)
+    image.name == "user32.dll" || library_font_image(image)
 }
 
-fn d3dx(image: &adv_nt::identity::Module) -> bool {
-    image.is_distribution() && image.name.starts_with("d3dx9_")
+fn library_font_image(image: &adv_nt::identity::Module) -> bool {
+    image.is_distribution() && (image.name.starts_with("d3dx9_") || image.name == "dwrite.dll")
 }
 
 fn host_text(
@@ -251,7 +251,7 @@ fn host_text(
     image: &adv_nt::identity::Module,
     mut id: u32,
 ) -> impl Iterator<Item = probes::Learned> {
-    let table = d3dx(image).then(|| image.table()).flatten();
+    let table = library_font_image(image).then(|| image.table()).flatten();
     [
         ("SetWindowTextW", ControlKind::WindowText, true),
         ("SetWindowTextA", ControlKind::WindowText, false),
@@ -259,19 +259,18 @@ fn host_text(
         ("MessageBoxA", ControlKind::MessageBox, false),
         ("ID3DXFontImpl_DrawTextW", ControlKind::D3dxFont, true),
         ("ID3DXFontImpl_DrawTextA", ControlKind::D3dxFont, false),
+        ("dwritetextlayout_Draw", ControlKind::DirectWrite, true),
     ]
     .into_iter()
     .filter_map(move |(name, kind, wide)| {
-        let (pc, bytes) = if kind == ControlKind::D3dxFont {
-            (
-                image.base.checked_add(table.as_ref()?.named(name)?.rva)?,
-                28,
-            )
-        } else {
-            if image.name != "user32.dll" {
-                return None;
+        let symbol = || image.base.checked_add(table.as_ref()?.named(name)?.rva);
+        let (pc, bytes) = match kind {
+            ControlKind::D3dxFont => (symbol()?, 28),
+            ControlKind::DirectWrite => (symbol()?, 24),
+            _ if image.name == "user32.dll" => {
+                (adv_nt::process::module_export(cpu, image.base, name)?, 12)
             }
-            (adv_nt::process::module_export(cpu, image.base, name)?, 12)
+            _ => return None,
         };
         let code = Recipe::code(cpu, pc)?;
         let instruction = Decoder::with_ip(32, &code, u64::from(pc), DecoderOptions::NONE).decode();
@@ -311,6 +310,11 @@ fn host_text(
                 kind,
                 wide,
                 image: (image.base, image.size),
+                // Verified against the pinned Wine's i386 dwrite_textlayout DWARF.
+                layout: (kind == ControlKind::DirectWrite).then_some(TextLayout {
+                    text: 28,
+                    extent: 312,
+                }),
             },
         })
     })

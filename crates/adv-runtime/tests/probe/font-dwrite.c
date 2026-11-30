@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <d2d1.h>
-#include <dwrite.h>
+#include <dwrite_3.h>
 #include <stdio.h>
 static UINT points,figures;
 static HRESULT WINAPI query(IUnknown *self,REFIID iid,void **out){(void)iid;*out=self;return S_OK;}
@@ -17,10 +17,104 @@ static void WINAPI beziers(ID2D1SimplifiedGeometrySink *self,const D2D1_BEZIER_S
 static void WINAPI end(ID2D1SimplifiedGeometrySink *self,D2D1_FIGURE_END mode){(void)self;(void)mode;}
 static HRESULT WINAPI close_sink(ID2D1SimplifiedGeometrySink *self){(void)self;return S_OK;}
 static const ID2D1SimplifiedGeometrySinkVtbl vtbl={{query,ref,ref},fill,flags,begin,lines,beziers,end,close_sink};
+
+struct text_target {
+    IDWriteBitmapRenderTarget *bitmap;
+    unsigned draws;
+};
+
+static HRESULT WINAPI pixel_snapping(IDWriteTextRenderer *self, void *context, BOOL *disabled)
+{
+    (void)self;
+    (void)context;
+    *disabled = TRUE;
+    return S_OK;
+}
+
+static HRESULT WINAPI draw_run(IDWriteTextRenderer *self, void *context, FLOAT x, FLOAT y,
+                               DWRITE_MEASURING_MODE mode, const DWRITE_GLYPH_RUN *run,
+                               const DWRITE_GLYPH_RUN_DESCRIPTION *description, IUnknown *effect)
+{
+    (void)self;
+    (void)description;
+    (void)effect;
+    struct text_target *target = context;
+    target->draws++;
+    return IDWriteBitmapRenderTarget_DrawGlyphRun(target->bitmap, x, y, mode, run, NULL,
+                                                  RGB(255, 255, 255), NULL);
+}
+
+static int layout_case(IDWriteFactory *factory)
+{
+    static const IDWriteTextRendererVtbl renderer_vtbl = {
+        .IsPixelSnappingDisabled = pixel_snapping,
+        .DrawGlyphRun = draw_run,
+    };
+    IDWriteTextRenderer renderer = {&renderer_vtbl};
+    IDWriteTextFormat *format;
+    IDWriteTextLayout *measurement, *layout;
+    IDWriteGdiInterop *interop;
+    IDWriteFactory5 *factory5;
+    IDWriteFontCollection1 *collection;
+    IDWriteFontSetBuilder1 *builder;
+    IDWriteFontSet *set;
+    IDWriteFontFile *font;
+    WCHAR path[MAX_PATH];
+    GetFullPathNameW(L"cff.otf", MAX_PATH, path, NULL);
+    if (FAILED(IDWriteFactory_QueryInterface(factory, &IID_IDWriteFactory5, (void **)&factory5)) ||
+        FAILED(IDWriteFactory_CreateFontFileReference(factory, path, NULL, &font)) ||
+        FAILED(IDWriteFactory5_CreateFontSetBuilder(factory5, &builder)) ||
+        FAILED(IDWriteFontSetBuilder1_AddFontFile(builder, font)) ||
+        FAILED(IDWriteFontSetBuilder1_CreateFontSet(builder, &set)) ||
+        FAILED(IDWriteFactory3_CreateFontCollectionFromFontSet((IDWriteFactory3 *)factory5,
+                                                                set, &collection)))
+        return 23;
+    struct text_target target = {0};
+    if (FAILED(IDWriteFactory_CreateTextFormat(factory, L"ADV Japanese CFF Fixture",
+                                               (IDWriteFontCollection *)collection, DWRITE_FONT_WEIGHT_NORMAL,
+                                               DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                               14.0f, L"en-us", &format)) ||
+        FAILED(IDWriteFactory_GetGdiInterop(factory, &interop)) ||
+        FAILED(IDWriteGdiInterop_CreateBitmapRenderTarget(interop, NULL, 180, 80, &target.bitmap)))
+        return 20;
+    DWRITE_TEXT_METRICS metrics;
+    HRESULT result = IDWriteFactory_CreateTextLayout(factory, L"\x3043\x3042", 2, format,
+                                                     150, 32, &measurement);
+    if (FAILED(result)) {
+        printf("CreateTextLayout: %08lx\n", (unsigned long)result);
+        return 21;
+    }
+    result = IDWriteTextLayout_GetMetrics(measurement, &metrics);
+    if (FAILED(result) || metrics.width <= 0) {
+        printf("GetMetrics: %08lx, width %.2f\n", (unsigned long)result, metrics.width);
+        return 21;
+    }
+    if (FAILED(IDWriteFactory_CreateTextLayout(factory, L"\x3042\x3043\x3042\x3043Z", 4,
+                                               format, 150, 32, &layout)) ||
+        FAILED(IDWriteTextLayout_Draw(layout, &target, &renderer, 4, 35)) || !target.draws)
+        return 22;
+    IDWriteTextLayout_Release(layout);
+    IDWriteTextLayout_Release(measurement);
+    IDWriteBitmapRenderTarget_Release(target.bitmap);
+    IDWriteGdiInterop_Release(interop);
+    IDWriteTextFormat_Release(format);
+    IDWriteFontCollection1_Release(collection);
+    IDWriteFontSet_Release(set);
+    IDWriteFontSetBuilder1_Release(builder);
+    IDWriteFontFile_Release(font);
+    IDWriteFactory5_Release(factory5);
+    return 0;
+}
+
 int main(void){
  IDWriteFactory *factory=0;IDWriteFontFile *file=0;IDWriteFontFace *face=0;IDWriteGlyphRunAnalysis *analysis=0;
  WCHAR path[MAX_PATH];GetFullPathNameW(L"cff.otf",MAX_PATH,path,0);
  if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED,&IID_IDWriteFactory,(IUnknown**)&factory)))return 1;
+ if (GetFileAttributesA("text-hook-host-dwrite") != INVALID_FILE_ATTRIBUTES) {
+     int result = layout_case(factory);
+     IDWriteFactory_Release(factory);
+     return result;
+ }
  if(FAILED(IDWriteFactory_CreateFontFileReference(factory,path,0,&file)))return 2;
  BOOL supported=FALSE;DWRITE_FONT_FILE_TYPE ft;DWRITE_FONT_FACE_TYPE type;UINT32 count=0;
  if(FAILED(IDWriteFontFile_Analyze(file,&supported,&ft,&type,&count))||!supported)return 3;

@@ -403,12 +403,16 @@ fn recorded_at(
         }
     }
     if let Ok(form) = std::env::var("ADV_TEXT_TEST_HOST_FORM") {
-        assert!(matches!(form.as_str(), "out" | "draw" | "d3dx"));
+        assert!(matches!(form.as_str(), "out" | "draw" | "d3dx" | "dwrite"));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
     let local_prefix = root.join("prefix");
     let output = root.join("stdout");
     let stdout = std::fs::File::create(&output).unwrap();
+    if exe == "font-dwrite.exe" {
+        let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
+        std::fs::write(game.join("cff.otf"), font).unwrap();
+    }
     let config = Config {
         dist: &dist,
         prefix: prefix.unwrap_or(&local_prefix),
@@ -448,15 +452,13 @@ fn recorded_at(
         session.set_text_records(true);
     }
     let stop = session.run(Instant::now() + Duration::from_secs(60));
-    inspect(&mut session);
-    let batch = session.take_text_records();
-    drop(session);
-    drop(stdout);
     assert!(
         matches!(stop, Stop::Exited(0)),
         "{stop:?}: {}",
         std::fs::read_to_string(output).unwrap()
     );
+    inspect(&mut session);
+    let batch = session.take_text_records();
     assert_eq!(batch.dropped, 0);
     batch
 }
@@ -763,6 +765,47 @@ fn d3dx_font_exports_the_counted_draw_and_skips_measurement_child() {
         assert_eq!(line.rect, Some([2, 30, 126, 62]));
         assert_eq!(line.role, Role::Dialogue);
         assert_eq!(line.debug.source_chain, ["D3DX Font DrawText"]);
+        assert_eq!(
+            (line.debug.learning_stops, line.debug.learning_faults),
+            (0, 0)
+        );
+        assert_eq!(line.debug.steady_hits, 1);
+    });
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[test]
+fn directwrite_exports_a_drawn_layout_without_exporting_measurement() {
+    if wine::dist().is_none() {
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "directwrite_exports_a_drawn_layout_without_exporting_measurement_child",
+            "--nocapture",
+        ])
+        .env("ADV_TEXT_TEST_HOST_FORM", "dwrite")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn directwrite_exports_a_drawn_layout_without_exporting_measurement_child() {
+    use adv_runtime::wine::session::Role;
+
+    recorded_with("font-dwrite.exe", false, true, |session| {
+        let output = session.take_text_output();
+        let [line] = output.as_slice() else {
+            panic!("{output:?}");
+        };
+        assert_eq!(line.text, "あぃあぃ");
+        assert_eq!(line.rect, Some([4, 35, 154, 67]));
+        assert_eq!(line.role, Role::Dialogue);
+        assert_eq!(line.debug.source_chain, ["DirectWrite TextLayout Draw"]);
         assert_eq!(
             (line.debug.learning_stops, line.debug.learning_faults),
             (0, 0)

@@ -472,6 +472,10 @@ impl Output {
                     ControlKind::D3dxFont => {
                         (guest_role(&text, rect, dialogue), &["D3DX Font DrawText"])
                     }
+                    ControlKind::DirectWrite => (
+                        guest_role(&text, rect, dialogue),
+                        &["DirectWrite TextLayout Draw"],
+                    ),
                 };
                 self.deliver(Entry {
                     stream: key(images, control.caller, TextSource::Host),

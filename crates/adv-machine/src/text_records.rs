@@ -268,6 +268,7 @@ pub enum ControlKind {
     WindowText,
     MessageBox,
     D3dxFont,
+    DirectWrite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,7 +278,16 @@ pub enum TextProbeKind {
         kind: ControlKind,
         wide: bool,
         image: (u32, u32),
+        layout: Option<TextLayout>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextLayout {
+    /// Offset of the text pointer and the following unit count.
+    pub text: u32,
+    /// Offset of the layout width and the following height in DIPs.
+    pub extent: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -685,7 +695,13 @@ impl probe::Publish for Shared {
             return false;
         };
         let kind = records.text_probes.get(&hit.probe).copied();
-        if let Some(TextProbeKind::Control { kind, wide, image }) = kind {
+        if let Some(TextProbeKind::Control {
+            kind,
+            wide,
+            image,
+            layout,
+        }) = kind
+        {
             let words = hit.bytes(0).as_chunks::<4>().0;
             let Some(&caller) = words.first() else {
                 return true;
@@ -696,7 +712,44 @@ impl probe::Publish for Shared {
                 return true;
             }
             let read = |address, bytes: &mut [u8]| memory.peek(address, bytes).0;
-            let (window, position, pointer, count) = if kind == ControlKind::D3dxFont {
+            let (window, position, pointer, count) = if let Some(layout) = layout {
+                let &[_, object, _, _, x, y] = words else {
+                    return true;
+                };
+                let object = u32::from_le_bytes(object);
+                let pair = |offset| {
+                    let mut bytes = [0; 8];
+                    (read(object.checked_add(offset)?, &mut bytes) == bytes.len()).then(|| {
+                        [
+                            bytes[..4].try_into().unwrap(),
+                            bytes[4..].try_into().unwrap(),
+                        ]
+                        .map(u32::from_le_bytes)
+                    })
+                };
+                let Some([pointer, count]) = pair(layout.text) else {
+                    return true;
+                };
+                let position = pair(layout.extent).and_then(|extent| {
+                    let [x, y] = [x, y].map(f32::from_le_bytes);
+                    let [width, height] = extent.map(f32::from_bits);
+                    let edges = [x, y, x + width, y + height];
+                    edges
+                        .iter()
+                        .all(|edge| edge.is_finite())
+                        .then(|| {
+                            [
+                                edges[0].floor(),
+                                edges[1].floor(),
+                                edges[2].ceil(),
+                                edges[3].ceil(),
+                            ]
+                            .map(|edge| edge as i32)
+                        })
+                        .filter(|rect| !empty(*rect))
+                });
+                (0, position, pointer, Some(count))
+            } else if kind == ControlKind::D3dxFont {
                 let &[_, _, _, pointer, count, position, flags] = words else {
                     return true;
                 };
