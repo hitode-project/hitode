@@ -136,10 +136,11 @@ pub struct Images(pub BTreeMap<u32, Module>, u64);
 pub struct ImageOwnerBoundary(pub fn(&Ext, &Module) -> bool);
 
 pub(crate) fn return_for_image(env: &adv_machine::Env<'_>, base: u32) {
-    let Some(boundary) = env.ext.try_get::<ImageOwnerBoundary>() else {
+    if !env.ext.text_learning() {
         return;
-    };
-    if let Some(image) = env.ext.get::<Images>().0.get(&base)
+    }
+    if let Some(boundary) = env.ext.try_get::<ImageOwnerBoundary>()
+        && let Some(image) = env.ext.get::<Images>().0.get(&base)
         && (boundary.0)(env.ext, image)
         && let Some(wake) = &env.sys.poll_wake
     {
