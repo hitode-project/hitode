@@ -1415,6 +1415,97 @@ fn bitmap_glyphs_pasted_into_a_d3d11_surface_keep_a_single_submission() {
     rebuilt_drawing_buffer("texture");
 }
 
+// spec: EXEC-PROBE-1 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn stream_selection_keeps_capturing_without_touching_guest_code() {
+    fixture_phases("texture", "stream_selection_child");
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "subprocess entry: Wine owns process-global server state"]
+fn stream_selection_child() {
+    let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
+    let enabled = std::env::var("ADV_TEXT_TEST_RUN").as_deref() != Ok("off");
+    recorded_during(
+        "text-records-d3d11.exe",
+        true,
+        enabled,
+        Some(&prefix),
+        false,
+        |session| {
+            let mut stream = None;
+            let mut selected = true;
+            let mut exported = Vec::new();
+            let mut previous_frame = 0;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let stop = session.run_ui(deadline);
+                let frame = session.presented_frames();
+                exported.extend(
+                    session
+                        .take_text_output()
+                        .into_iter()
+                        .map(|entry| entry.text),
+                );
+                if enabled && frame != previous_frame {
+                    let toggle = match frame {
+                        1 => {
+                            let streams = session.text_streams();
+                            let [dialogue] = streams.as_slice() else {
+                                panic!("{streams:?}");
+                            };
+                            assert!(dialogue.exporting);
+                            stream = Some(dialogue.id);
+                            Some(false)
+                        }
+                        3 => {
+                            assert!(!selected);
+                            assert_eq!(session.text_history(stream.unwrap()).len(), 2);
+                            assert_eq!(exported, ["あい。"]);
+                            Some(true)
+                        }
+                        _ => None,
+                    };
+                    if let Some(next) = toggle {
+                        let counts = |session: &adv_runtime::wine::session::Session| {
+                            let executor = session.machine.cpu.executor();
+                            (
+                                executor.stats.compilations,
+                                executor.stats.invalidations,
+                                executor.memory().learning_writes(),
+                                executor.probe_counts(),
+                            )
+                        };
+                        let before = counts(session);
+                        assert!(session.set_text_export(stream.unwrap(), next));
+                        assert_eq!(counts(session), before);
+                        selected = next;
+                    }
+                    previous_frame = frame;
+                }
+                if !matches!(stop, Stop::Paused) || Instant::now() >= deadline {
+                    if matches!(stop, Stop::Exited(0)) && enabled {
+                        let history = session.text_history(stream.unwrap());
+                        assert_eq!(
+                            history
+                                .iter()
+                                .map(|line| line.text.as_str())
+                                .collect::<Vec<_>>(),
+                            ["あい。", "あう。", "あえ。"]
+                        );
+                        assert_eq!(exported, ["あい。", "あえ。"]);
+                        assert!(selected);
+                    }
+                    return stop;
+                }
+            }
+        },
+        |_| {},
+    );
+}
+
 // spec: WINE-UNIX-8 WINE-UNIX-15
 #[cfg(feature = "gpu")]
 #[test]
