@@ -618,8 +618,8 @@ pub async fn live_report_summary(
 ) -> Result<Option<adv_report::RunSummary>, String> {
     let pending = on_ui(window.app_handle(), move || {
         Ok(HOST.with_borrow(|host| {
-            host.as_ref()
-                .and_then(|host| host.session.as_ref())
+            host.session
+                .as_ref()
                 .map(|session| session.report_snapshot())
         }))
     })
