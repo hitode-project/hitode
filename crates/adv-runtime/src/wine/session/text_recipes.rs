@@ -361,6 +361,52 @@ mod tests {
     use adv_cpu::backend::{GuestExt, asm::Asm};
     use adv_machine::{Clock, Env, HostFn, Resolver, layout::PARK_ADDR, text_records};
 
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountAlloc;
+
+    #[global_allocator]
+    static FIXTURE_ALLOCATOR: CountAlloc = CountAlloc;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    fn note_allocation() {
+        let _ = ALLOCATIONS.try_with(|count| {
+            if let Some(previous) = count.get() {
+                count.set(Some(previous + 1));
+            }
+        });
+    }
+
+    // SAFETY: Every operation delegates to the same system allocator.
+    unsafe impl GlobalAlloc for CountAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            // SAFETY: The caller supplies the allocator's valid layout.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            // SAFETY: The caller supplies the allocator's valid layout.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            note_allocation();
+            // SAFETY: The caller supplies a valid allocation and new size.
+            unsafe { System.realloc(pointer, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            // SAFETY: The caller supplies an allocation from this allocator.
+            unsafe { System.dealloc(pointer, layout) }
+        }
+    }
+
     struct Empty;
 
     impl Resolver for Empty {
@@ -376,7 +422,7 @@ mod tests {
         format!("{}い。", "あ".repeat(130))
     }
 
-    fn image(prefix: &Path, shifted: bool) -> (Machine<adv_cpu::Cpu>, u32, u32) {
+    fn image(prefix: &Path, shifted: bool, capture: bool) -> (Machine<adv_cpu::Cpu>, u32, u32) {
         let mut machine = Machine::new(
             adv_cpu::Cpu::new(PARK_ADDR, true).unwrap(),
             Empty,
@@ -428,24 +474,100 @@ mod tests {
             &[0; 4096],
             &[],
         );
-        super::super::super::text_hooks::enable(
-            &mut machine.ext,
-            &mut machine.cpu,
-            &adv_sync::WakeEvent::new().unwrap(),
-            [640, 480],
-            true,
-        );
-        machine.ext.insert(Some(Recipes::new(prefix)));
-        text_records::set(&mut machine.sys, &mut machine.ext, true);
+        if capture {
+            super::super::super::text_hooks::enable(
+                &mut machine.ext,
+                &mut machine.cpu,
+                &adv_sync::WakeEvent::new().unwrap(),
+                [640, 480],
+                true,
+            );
+            machine.ext.insert(Some(Recipes::new(prefix)));
+            text_records::set(&mut machine.sys, &mut machine.ext, true);
+        }
         machine.spawn("text fixture", base, &[], 65536).unwrap();
         (machine, setter, text)
+    }
+
+    // spec: EXEC-PROBE-1 WINE-UNIX-15
+    #[test]
+    fn disabled_text_paths_do_not_allocate_or_change_generated_code() {
+        use super::super::super::text_hooks;
+        use adv_cpu::backend::Reg;
+
+        let prefix = std::env::temp_dir();
+        let (mut baseline, setter, text) = image(&prefix, false, false);
+        let (mut disabled, _, _) = image(&prefix, false, false);
+        let wake = adv_sync::WakeEvent::new().unwrap();
+        let font =
+            include_bytes!("../../../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
+
+        let measure = |action: &mut dyn FnMut()| {
+            ALLOCATIONS.with(|count| count.set(Some(0)));
+            action();
+            ALLOCATIONS.with(|count| assert_eq!(count.replace(None), Some(0)));
+        };
+        measure(&mut || {
+            text_hooks::enable(
+                &mut disabled.ext,
+                &mut disabled.cpu,
+                &wake,
+                [640, 480],
+                false,
+            );
+            probes::clear(&mut disabled);
+            text_records::set(&mut disabled.sys, &mut disabled.ext, false);
+            refresh(&mut disabled);
+        });
+        let mut env = Env {
+            context: disabled.sys.current,
+            cpu: &mut disabled.cpu,
+            sys: &mut disabled.sys,
+            ext: &mut disabled.ext,
+            thunk: 0,
+        };
+        measure(&mut || text_hooks::font_ready(&mut env, text, font));
+        measure(&mut || {
+            text_hooks::glyph_ready(&mut env, text, 16, text_hooks::GlyphCode::Unicode(0x3042))
+        });
+        measure(&mut || adv_machine::probes::buffer_exposed(&mut env, text, 16));
+        assert!(
+            env.ext
+                .try_get::<Option<adv_nt::file::ReadObserver>>()
+                .is_none()
+        );
+        assert!(env.ext.try_get::<ObserveControls>().is_none());
+        for machine in [&mut baseline, &mut disabled] {
+            machine.cpu.set_async_compilation(false);
+            for _ in 0..8 {
+                machine.cpu.set_reg(Reg::Eip, setter - 64);
+                machine.cpu.set_reg(Reg::Esp, text + 4000);
+                assert_eq!(
+                    machine.cpu.executor_mut().run(PARK_ADDR, 64).unwrap(),
+                    adv_cpu::RunOutcome::ReachedStop
+                );
+            }
+            let executor = machine.cpu.executor();
+            assert_eq!(executor.probe_counts().published, 0);
+            assert_eq!(executor.memory().learning_writes().opened, 0);
+            assert!(!executor.memory().has_read_watches());
+            assert!(machine.cpu.stats().native_code_bytes > 0);
+        }
+        assert_eq!(
+            disabled.cpu.stats().native_code_bytes,
+            baseline.cpu.stats().native_code_bytes
+        );
+        assert_eq!(
+            disabled.cpu.stats().compilations,
+            baseline.cpu.stats().compilations
+        );
     }
 
     // spec: EXEC-PROBE-1 WINE-UNIX-8
     #[test]
     fn a_saved_text_slot_binds_before_execution_and_reads_at_commit() {
         let prefix = std::env::temp_dir().join(format!("hitode-text-hooks-{}", std::process::id()));
-        let (first, setter, _) = image(&prefix, false);
+        let (first, setter, _) = image(&prefix, false, true);
         let mut saved = Recipes::new(&prefix);
         saved.remember(
             &first.cpu,
@@ -461,7 +583,7 @@ mod tests {
         assert_eq!(saved.saved.len(), 1);
         drop(first);
 
-        let (mut second, relocated, text) = image(&prefix, true);
+        let (mut second, relocated, text) = image(&prefix, true, true);
         assert_ne!(relocated, setter);
         refresh(&mut second);
         let batch = text_records::take(&mut second.ext);
@@ -508,7 +630,7 @@ mod tests {
         assert!(!expose(&mut second, relocated));
         assert!(expose(&mut second, relocated - 54));
 
-        let (mut changed, relocated, _) = image(&prefix, true);
+        let (mut changed, relocated, _) = image(&prefix, true, true);
         changed.cpu.write(relocated + 10, &[0xcc]).unwrap();
         refresh(&mut changed);
         assert!(text_records::take(&mut changed.ext).records.is_empty());

@@ -464,6 +464,14 @@ pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
 }
 
 pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: GlyphCode) {
+    if env
+        .ext
+        .try_get::<Option<Learning>>()
+        .and_then(Option::as_ref)
+        .is_none()
+    {
+        return;
+    }
     let anchor = host_anchor(env);
     if let Some(learning) = env
         .ext
