@@ -4451,6 +4451,70 @@ mod tests {
         stream.read_stereo(&mut out, 1000);
         assert_eq!(out, [0.25; 20]);
     }
+    // spec: WINE-UNIX-15
+    #[test]
+    fn text_playback_records_explicit_nonlooping_interruptions() {
+        let mut m = machine();
+        let format = Format {
+            rate: 1000,
+            channels: 1,
+            bits: 8,
+            ..Format::default()
+        };
+        text_records::set(&mut m.sys, &mut m.ext, true);
+        let unobserved = buffer(&mut m, format, 1000);
+        assert_eq!(
+            invoke(&mut m, "IDirectSoundBuffer8::Play", &[unobserved, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            invoke(&mut m, "IDirectSoundBuffer8::Stop", &[unobserved]),
+            0
+        );
+        assert!(text_records::take(&mut m.ext).records.is_empty());
+        m.ext.set_text_learning(true);
+
+        for (looping, ended) in [(false, false), (true, false), (false, true)] {
+            let voice = buffer(&mut m, format, 1000);
+            assert_eq!(
+                invoke(
+                    &mut m,
+                    "IDirectSoundBuffer8::Play",
+                    &[voice, 0, 0, u32::from(looping)]
+                ),
+                0
+            );
+            if ended {
+                advance(&mut m, 1_000_000);
+            }
+            assert_eq!(invoke(&mut m, "IDirectSoundBuffer8::Stop", &[voice]), 0);
+            let batch = text_records::take(&mut m.ext);
+            let [
+                TextRecord::Playback {
+                    source,
+                    event: start,
+                    ..
+                },
+                TextRecord::Playback {
+                    source: stopped,
+                    event: stop,
+                    ..
+                },
+            ] = batch.records.as_slice()
+            else {
+                panic!("{batch:?}");
+            };
+            assert_eq!(source, stopped);
+            assert_eq!(*start, Playback::Start { looping });
+            assert_eq!(
+                *stop,
+                Playback::Stop {
+                    interrupted: !looping && !ended
+                }
+            );
+        }
+    }
+
     #[test]
     fn restarting_a_naturally_ended_buffer_discards_its_unconsumed_old_tail() {
         let mut m = machine();
