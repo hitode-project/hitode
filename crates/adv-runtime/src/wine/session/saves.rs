@@ -19,10 +19,14 @@ use super::{Config, Host, Shared, Time};
 
 /// Single-file size ceiling for automatic inclusion (32 MiB).
 const MAX_AUTO_FILE_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum size of any single unwritten file inside an auto-promoted directory (16 MiB).
-const MAX_UNWRITTEN_FILE_BYTES: u64 = 16 * 1024 * 1024;
-/// Maximum combined size of unwritten files inside an auto-promoted directory (64 MiB).
-const MAX_UNWRITTEN_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum size of any single unwritten file inside an auto-promoted directory (4 MiB).
+const MAX_UNWRITTEN_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum combined size of unwritten files inside an auto-promoted directory (16 MiB).
+const MAX_UNWRITTEN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+/// Tighter ceiling for unwritten files inside non-save-named `GameDir` subdirectories (2 MiB).
+const MAX_GAMEDIR_OTHER_UNWRITTEN_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum count of unwritten files inside non-save-named `GameDir` subdirectories.
+const MAX_GAMEDIR_OTHER_UNWRITTEN_FILES: usize = 8;
 /// Maximum total size of an auto-promoted directory (128 MiB).
 const MAX_AUTO_DIR_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum entries inspected before refusing whole-directory promotion.
@@ -330,6 +334,19 @@ fn resolve_event_path(path: &Path, context: &SaveTrackingContext) -> PathBuf {
     context.unreplace(&canon).to_path_buf()
 }
 
+fn resolve_event_path_cached(
+    path: &Path,
+    context: &SaveTrackingContext,
+    cache: &mut HashMap<PathBuf, PathBuf>,
+) -> PathBuf {
+    if let Some(hit) = cache.get(path) {
+        return hit.clone();
+    }
+    let resolved = resolve_event_path(path, context);
+    cache.insert(path.to_path_buf(), resolved.clone());
+    resolved
+}
+
 fn fold_path_key(path: &Path) -> String {
     normalize_nfc(&path.to_string_lossy())
         .trim_end_matches('/')
@@ -352,11 +369,12 @@ fn rebase_child(child: &Path, from_dir: &Path, to_dir: &Path) -> Option<PathBuf>
 fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Replayed {
     let mut state: HashMap<String, FileState> = HashMap::new();
     let mut deleted_existing: HashMap<String, PathBuf> = HashMap::new();
+    let mut path_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut tracked_mapped: Vec<TrackedMapped<'_>> = journal
         .mapped_candidates
         .iter()
         .map(|candidate| {
-            let resolved = resolve_event_path(&candidate.path, context);
+            let resolved = resolve_event_path_cached(&candidate.path, context, &mut path_cache);
             TrackedMapped {
                 key: fold_path_key(&resolved),
                 current_path: resolved,
@@ -371,7 +389,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
     for event in &journal.events {
         match event {
             JournalEvent::CreatedOrOverwritten { path, created } => {
-                let eff = resolve_event_path(path, context);
+                let eff = resolve_event_path_cached(path, context, &mut path_cache);
                 let key = fold_path_key(&eff);
                 let was_deleted_existing = deleted_existing.remove(&key).is_some();
                 if let Some(entry) = state.get_mut(&key) {
@@ -392,7 +410,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                 }
             }
             JournalEvent::Written { path } => {
-                let eff = resolve_event_path(path, context);
+                let eff = resolve_event_path_cached(path, context, &mut path_cache);
                 let key = fold_path_key(&eff);
                 let was_deleted_existing = deleted_existing.remove(&key).is_some();
                 let entry = state.entry(key).or_insert_with(|| FileState {
@@ -407,11 +425,11 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                 }
             }
             JournalEvent::Renamed { from, to } => {
-                let eff_to = resolve_event_path(to, context);
+                let eff_to = resolve_event_path_cached(to, context, &mut path_cache);
                 let to_key = fold_path_key(&eff_to);
                 let to_was_deleted_existing = deleted_existing.remove(&to_key).is_some();
                 if let Some(from_raw) = from {
-                    let eff_from = resolve_event_path(from_raw, context);
+                    let eff_from = resolve_event_path_cached(from_raw, context, &mut path_cache);
                     let from_key = fold_path_key(&eff_from);
                     if from_key == to_key {
                         if let Some(entry) = state.get_mut(&to_key) {
@@ -522,7 +540,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                 }
             }
             JournalEvent::Deleted { path } => {
-                let eff = resolve_event_path(path, context);
+                let eff = resolve_event_path_cached(path, context, &mut path_cache);
                 let key = fold_path_key(&eff);
                 match state.remove(&key) {
                     Some(removed) if removed.created => {}
@@ -888,6 +906,105 @@ enum DirSafety {
     Unsafe,
 }
 
+fn is_executable_or_system_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe"
+            | "dll"
+            | "ocx"
+            | "msi"
+            | "sys"
+            | "so"
+            | "dylib"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "com"
+            | "scr"
+            | "cpl"
+            | "ax"
+            | "asi"
+            | "flt"
+    )
+}
+
+fn is_unwritten_asset_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "ttf"
+            | "otf"
+            | "ttc"
+            | "fon"
+            | "woff"
+            | "woff2"
+            | "xp3"
+            | "arc"
+            | "pck"
+            | "pak"
+            | "ypf"
+            | "cpk"
+            | "rpa"
+            | "ogg"
+            | "wav"
+            | "mp3"
+            | "flac"
+            | "opus"
+            | "wma"
+            | "mpg"
+            | "mpeg"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "wmv"
+            | "ogv"
+            | "webm"
+            | "hlsl"
+            | "fx"
+            | "cso"
+            | "spv"
+    )
+}
+
+fn is_known_save_dir_name(rel_dir: &str) -> bool {
+    let leaf = rel_dir.rsplit('/').next().unwrap_or(rel_dir);
+    matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "save" | "savedata" | "saves" | "sav" | "userdata" | "save_data" | "saved"
+    )
+}
+
+fn all_nonempty_subdirs_have_writes(
+    host_parent: &Path,
+    rel_parent: &str,
+    active_lower: &HashSet<String>,
+) -> bool {
+    let Ok(entries) = fs::read_dir(host_parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        let is_nonempty = fs::read_dir(entry.path())
+            .ok()
+            .and_then(|mut iter| iter.next())
+            .is_some();
+        if !is_nonempty {
+            continue;
+        }
+        let name = normalize_nfc(&entry.file_name().to_string_lossy());
+        let child_prefix = format!("{rel_parent}/{name}/").to_ascii_lowercase();
+        if !active_lower.iter().any(|p| p.starts_with(&child_prefix)) {
+            return false;
+        }
+    }
+    true
+}
+
 fn inspect_directory_safety(
     anchor: SaveAnchor,
     rel_dir: &str,
@@ -909,8 +1026,28 @@ fn inspect_directory_safety(
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    // Never promote a directory that contains untouched non-empty subdirectories
+    // (prevents swallowing sibling games under `Brand/` or untouched asset
+    // subfolders under `GameDir/system/`).
+    if !all_nonempty_subdirs_have_writes(host_dir, rel_dir, &active_lower) {
+        return DirSafety::Unsafe;
+    }
+
+    let dir_prefix = format!("{}/", rel_dir.to_ascii_lowercase());
+    let active_exts: HashSet<String> = active_lower
+        .iter()
+        .filter(|p| p.starts_with(&dir_prefix))
+        .filter_map(|p| {
+            let file_name = p.rsplit('/').next()?;
+            file_name.rsplit_once('.').map(|(_, ext)| ext.to_owned())
+        })
+        .collect();
+    let strict_gamedir_extensions =
+        anchor == SaveAnchor::GameDir && !is_known_save_dir_name(rel_dir);
+
     let mut stack: Vec<(PathBuf, String)> = vec![(host_dir.to_path_buf(), rel_dir.to_owned())];
     let mut visited = 0usize;
+    let mut unwritten_files = 0usize;
     let mut unwritten_bytes = 0u64;
     let mut total_bytes = 0u64;
     let mut too_large = false;
@@ -940,9 +1077,8 @@ fn inspect_directory_safety(
                 stack.push((entry.path(), child_rel));
             } else if kind.is_file() {
                 let lower = name_nfc.to_ascii_lowercase();
-                if let Some((_, ext)) = lower.rsplit_once('.')
-                    && matches!(ext, "exe" | "dll" | "ocx" | "msi" | "sys" | "so" | "dylib")
-                {
+                let ext = lower.rsplit_once('.').map(|(_, ext)| ext);
+                if ext.is_some_and(is_executable_or_system_ext) {
                     return DirSafety::Unsafe;
                 }
                 let Ok(file_meta) = entry.metadata() else {
@@ -950,12 +1086,25 @@ fn inspect_directory_safety(
                 };
                 let len = file_meta.len();
                 if !active_lower.contains(&child_rel.to_ascii_lowercase()) {
+                    if ext.is_some_and(is_unwritten_asset_ext) {
+                        return DirSafety::Unsafe;
+                    }
+                    unwritten_files += 1;
                     if len > MAX_UNWRITTEN_FILE_BYTES {
                         return DirSafety::Unsafe;
                     }
                     unwritten_bytes = unwritten_bytes.saturating_add(len);
                     if unwritten_bytes > MAX_UNWRITTEN_TOTAL_BYTES {
                         return DirSafety::Unsafe;
+                    }
+                    if strict_gamedir_extensions {
+                        let ext_matches = ext.is_some_and(|e| active_exts.contains(e));
+                        if !ext_matches
+                            || unwritten_files > MAX_GAMEDIR_OTHER_UNWRITTEN_FILES
+                            || unwritten_bytes > MAX_GAMEDIR_OTHER_UNWRITTEN_BYTES
+                        {
+                            return DirSafety::Unsafe;
+                        }
                     }
                 }
                 total_bytes = total_bytes.saturating_add(len);
@@ -1060,9 +1209,6 @@ fn rollup_anchor(
             if inspect_directory_safety(anchor, &up, host_up, &active_set) != DirSafety::Safe {
                 continue;
             }
-            if !has_direct_file && !all_nonempty_subdirs_touched(host_up, &up, &children) {
-                continue;
-            }
             let mut combined: BTreeSet<String> = promoted_dirs.remove(&up).unwrap_or_default();
             for child in children {
                 if let Some(child_files) = promoted_dirs.remove(&child) {
@@ -1125,34 +1271,6 @@ fn rollup_anchor(
             observed_files: observed.into_iter().collect(),
         });
     }
-}
-
-fn all_nonempty_subdirs_touched(host_parent: &Path, rel_parent: &str, touched: &[String]) -> bool {
-    let Ok(entries) = fs::read_dir(host_parent) else {
-        return false;
-    };
-    let touched_lower: HashSet<String> = touched.iter().map(|s| s.to_ascii_lowercase()).collect();
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            return false;
-        };
-        if kind.is_symlink() || !kind.is_dir() {
-            continue;
-        }
-        let is_nonempty = fs::read_dir(entry.path())
-            .ok()
-            .and_then(|mut iter| iter.next())
-            .is_some();
-        if !is_nonempty {
-            continue;
-        }
-        let name = normalize_nfc(&entry.file_name().to_string_lossy());
-        let child_rel = format!("{rel_parent}/{name}").to_ascii_lowercase();
-        if !touched_lower.contains(&child_rel) {
-            return false;
-        }
-    }
-    true
 }
 
 /// Verifies observed NT registry keys against the live Wine server and
@@ -1285,22 +1403,27 @@ fn collapse_registry_keys(mut keys: Vec<String>) -> Vec<String> {
     kept
 }
 
-fn find_ci_child(parent: &Path, name: &str) -> Option<PathBuf> {
-    let target_nfc = normalize_nfc(name).to_ascii_lowercase();
+/// Finds a direct child of `parent` matching `name` after NFC normalization,
+/// preferring an exact match over a case-insensitive fallback.
+pub fn find_ci_child(parent: &Path, name: &str) -> Option<PathBuf> {
+    let target_nfc = normalize_nfc(name);
+    let target_lower = target_nfc.to_ascii_lowercase();
+    let mut fallback = None;
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
-            let entry_name =
-                normalize_nfc(&entry.file_name().to_string_lossy()).to_ascii_lowercase();
-            if entry_name == target_nfc {
+            let entry_name = entry.file_name();
+            let text_nfc = normalize_nfc(&entry_name.to_string_lossy());
+            if text_nfc == target_nfc {
                 return Some(entry.path());
             }
+            if fallback.is_none() && text_nfc.to_ascii_lowercase() == target_lower {
+                fallback = Some(entry.path());
+            }
         }
+        return fallback;
     }
     let exact = parent.join(name);
-    if exact.exists() {
-        return Some(exact);
-    }
-    None
+    fs::symlink_metadata(&exact).is_ok().then_some(exact)
 }
 
 fn parent_rel(rel: &str) -> Option<String> {
@@ -1934,5 +2057,68 @@ mod tests {
                 r"\Registry\Machine\Software\WOW6432Node\Brand\Game".to_owned(),
             ]
         );
+    }
+
+    // spec: WINE-SES-16
+    #[test]
+    fn direct_file_in_brand_dir_never_swallows_sibling_game_subdir() {
+        let root = unique_dir("brand-direct");
+        let game = root.join("game");
+        let drive_c = root.join("drive_c");
+        let brand = drive_c.join("users/player/AppData/Roaming/Brand");
+        let other_game = brand.join("OtherGame");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&other_game).unwrap();
+        fs::write(brand.join("common.dat"), b"shared-config").unwrap();
+        fs::write(other_game.join("slot.sav"), b"other-game-save").unwrap();
+
+        let mut journal = WriteJournal::default();
+        journal.record_write(brand.join("common.dat"));
+
+        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let obs = settle_files_and_raw_registry(&journal, &ctx, None);
+
+        assert_eq!(
+            obs.entries,
+            vec![ObservedEntry {
+                anchor: SaveAnchor::UserProfile,
+                path: "AppData/Roaming/Brand/common.dat".into(),
+                kind: SaveEntryKind::File,
+                observed_files: vec!["AppData/Roaming/Brand/common.dat".into()],
+            }]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: WINE-SES-16
+    #[test]
+    fn gamedir_mixed_resource_dir_with_small_assets_never_promotes() {
+        let root = unique_dir("gamedir-system");
+        let game = root.join("game");
+        let drive_c = root.join("drive_c");
+        let system = game.join("system");
+        fs::create_dir_all(&system).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        fs::write(system.join("config.ini"), b"vol=80").unwrap();
+        fs::write(system.join("script01.ks"), b"*start").unwrap();
+        fs::write(system.join("ui.png"), b"png").unwrap();
+        fs::write(system.join("font.ttf"), b"ttf").unwrap();
+
+        let mut journal = WriteJournal::default();
+        journal.record_write(system.join("config.ini"));
+
+        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let obs = settle_files_and_raw_registry(&journal, &ctx, None);
+
+        assert_eq!(
+            obs.entries,
+            vec![ObservedEntry {
+                anchor: SaveAnchor::GameDir,
+                path: "system/config.ini".into(),
+                kind: SaveEntryKind::File,
+                observed_files: vec!["system/config.ini".into()],
+            }]
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

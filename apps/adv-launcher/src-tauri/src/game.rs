@@ -63,6 +63,7 @@ struct Host {
     session: Option<Session>,
     game_id: Option<String>,
     save_mode: crate::saves::MergeMode,
+    save_set_id: Option<String>,
     session_gen: u64,
     playback: Option<Playback>,
     paused: bool,
@@ -229,6 +230,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 session: None,
                 game_id: None,
                 save_mode: crate::saves::MergeMode::Disabled,
+                save_set_id: None,
                 session_gen: 0,
                 playback: None,
                 paused: false,
@@ -298,6 +300,7 @@ pub async fn start_game(
         .installation(&id)
         .map_err(|e| e.to_string())?;
     let script = playback.script();
+    let exe_for_saves = exe.clone();
     let (options, console, save_mode) = playback
         .prepare(
             window.app_handle(),
@@ -308,6 +311,13 @@ pub async fn start_game(
             installation,
         )
         .await?;
+    let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
+        let (sid, revert) =
+            crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?;
+        (Some(sid), revert)
+    } else {
+        (None, None)
+    };
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     let host_window = window.clone();
     window
@@ -324,6 +334,7 @@ pub async fn start_game(
                 let finished_window = host_window.clone();
                 let started_at = Instant::now();
                 let session_gen = crate::play::next_session_gen();
+                let save_set_for_host = save_set_id.clone();
                 let session = Session::new_with_execution(
                     view,
                     options,
@@ -334,6 +345,7 @@ pub async fn start_game(
                             host.session.take();
                             host.game_id = None;
                             host.save_mode = crate::saves::MergeMode::Disabled;
+                            host.save_set_id = None;
                             host.container.set_game(None, false);
                             host.focus(Target::Overlay);
                             host.asked = None;
@@ -346,6 +358,8 @@ pub async fn start_game(
                             result,
                             started_at,
                             save_mode,
+                            save_set_id,
+                            revert_to_set_id,
                             session_gen,
                             exit,
                         );
@@ -391,6 +405,7 @@ pub async fn start_game(
                         host.session = Some(session);
                         host.game_id = Some(damage_id_for_host);
                         host.save_mode = save_mode;
+                        host.save_set_id = save_set_for_host;
                         host.session_gen = session_gen;
                         host.playback = Some(playback);
                         host.paused = false;
@@ -637,6 +652,7 @@ impl Host {
             crate::play::checkpoint_saves(
                 self.app.clone(),
                 game_id.clone(),
+                self.save_set_id.clone(),
                 session.save_snapshot(),
                 self.save_mode,
                 self.session_gen,

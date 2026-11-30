@@ -50,6 +50,31 @@ pub(crate) fn import_registry(
     environment.import_registry(&config, file)
 }
 
+/// Exports portable save-tracked registry subtrees from the Wine prefix.
+pub(crate) fn export_registry_trees(
+    environment: &mut WineHost,
+    options: &Options,
+    dist: &Path,
+    logical_keys: &[String],
+) -> Result<std::collections::BTreeMap<String, adv_runtime::wine::session::RegistryTree>, String> {
+    let (prefix, debug, codepage) = facts(options)?;
+    let config = config(options, dist, &prefix, &debug, codepage, "", None);
+    environment.export_registry_trees(&config, logical_keys)
+}
+
+/// Replaces managed save-tracked registry subtrees in the Wine prefix.
+pub(crate) fn restore_registry_trees(
+    environment: &mut WineHost,
+    options: &Options,
+    dist: &Path,
+    managed_roots: &[String],
+    trees: &std::collections::BTreeMap<String, adv_runtime::wine::session::RegistryTree>,
+) -> Result<usize, String> {
+    let (prefix, debug, codepage) = facts(options)?;
+    let config = config(options, dist, &prefix, &debug, codepage, "", None);
+    environment.restore_registry_trees(&config, managed_roots, trees)
+}
+
 /// Runs `run`, which ends its session, between the registry watch and settle
 /// of the script `options` start (WINE-SES-11), and returns what it wrote.
 fn watching_registry<R, E: From<String>>(
@@ -1003,7 +1028,7 @@ fn drive(
                         let _ = reply.send(snapshot);
                     }
                     window::Event::SaveSnapshot(reply) => {
-                        let _ = reply.send(session.save_snapshot());
+                        let _ = reply.send(session.clone_save_journal());
                     }
                     window::Event::Repaint => {}
                     window::Event::FocusLost => {

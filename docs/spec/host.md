@@ -450,6 +450,11 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 **Rule**: The launcher MUST persist tracked save locations per game under `<app_data_dir>/games/<id>/save-profile.json` using atomic replacement and move corrupt profiles aside. Automatic merges MUST preserve ignored rules and manual entries, holding auxiliary program writes as candidates. Overlapping auto-tracked directories on shared prefix roots across distinct games MUST split into per-game file entries.
 **Verification**: Test
 
+### HOST-SAVE-7 Save sets, backups and archives
+
+**Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Destructive switches, imports and restores MUST capture a verified pre-operation backup and persist a recovery transaction before mutating files or registry keys. Launches MUST block while that game has an interrupted transaction and MUST isolate overlapping physical slots using canonical host paths.
+**Verification**: Test
+
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build

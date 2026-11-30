@@ -34,6 +34,8 @@ mod redist;
 #[cfg(target_os = "ios")]
 mod remote_pairing;
 mod report;
+mod save_archive;
+mod save_sets;
 mod saves;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
@@ -230,7 +232,31 @@ pub fn run() {
                 saves::save_profile_adopt_candidate,
                 saves::save_profile_add_manual,
                 saves::save_profile_remove_location,
-                saves::save_profile_toggle_registry
+                saves::save_profile_toggle_registry,
+                save_sets::save_sets_list,
+                save_sets::save_set_create,
+                save_sets::save_set_rename,
+                save_sets::save_set_delete,
+                save_sets::save_set_switch,
+                save_sets::save_set_bind_launch_key,
+                save_sets::game_launch_save_check,
+                save_sets::save_backup_create,
+                save_sets::save_backup_list,
+                save_sets::save_backup_pin,
+                save_sets::save_backup_restore,
+                save_sets::save_backup_delete,
+                save_sets::save_backup_prune,
+                save_sets::save_sets_overview,
+                save_sets::save_orphan_delete,
+                save_sets::save_export_interactive,
+                save_sets::save_export_batch,
+                save_sets::save_pick_import_sources,
+                save_sets::save_pick_location,
+                save_sets::save_export_package,
+                save_sets::save_import_preview,
+                save_sets::save_import_execute,
+                save_sets::save_tx_status,
+                save_sets::save_tx_recover
             ]);
     #[cfg(all(desktop, not(target_os = "macos")))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -279,7 +305,31 @@ pub fn run() {
         saves::save_profile_adopt_candidate,
         saves::save_profile_add_manual,
         saves::save_profile_remove_location,
-        saves::save_profile_toggle_registry
+        saves::save_profile_toggle_registry,
+        save_sets::save_sets_list,
+        save_sets::save_set_create,
+        save_sets::save_set_rename,
+        save_sets::save_set_delete,
+        save_sets::save_set_switch,
+        save_sets::save_set_bind_launch_key,
+        save_sets::game_launch_save_check,
+        save_sets::save_backup_create,
+        save_sets::save_backup_list,
+        save_sets::save_backup_pin,
+        save_sets::save_backup_restore,
+        save_sets::save_backup_delete,
+        save_sets::save_backup_prune,
+        save_sets::save_sets_overview,
+        save_sets::save_orphan_delete,
+        save_sets::save_export_interactive,
+        save_sets::save_export_batch,
+        save_sets::save_pick_import_sources,
+        save_sets::save_pick_location,
+        save_sets::save_export_package,
+        save_sets::save_import_preview,
+        save_sets::save_import_execute,
+        save_sets::save_tx_status,
+        save_sets::save_tx_recover
     ]);
     #[cfg(target_os = "android")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -357,7 +407,31 @@ pub fn run() {
         saves::save_profile_adopt_candidate,
         saves::save_profile_add_manual,
         saves::save_profile_remove_location,
-        saves::save_profile_toggle_registry
+        saves::save_profile_toggle_registry,
+        save_sets::save_sets_list,
+        save_sets::save_set_create,
+        save_sets::save_set_rename,
+        save_sets::save_set_delete,
+        save_sets::save_set_switch,
+        save_sets::save_set_bind_launch_key,
+        save_sets::game_launch_save_check,
+        save_sets::save_backup_create,
+        save_sets::save_backup_list,
+        save_sets::save_backup_pin,
+        save_sets::save_backup_restore,
+        save_sets::save_backup_delete,
+        save_sets::save_backup_prune,
+        save_sets::save_sets_overview,
+        save_sets::save_orphan_delete,
+        save_sets::save_export_interactive,
+        save_sets::save_export_batch,
+        save_sets::save_pick_import_sources,
+        save_sets::save_pick_location,
+        save_sets::save_export_package,
+        save_sets::save_import_preview,
+        save_sets::save_import_execute,
+        save_sets::save_tx_status,
+        save_sets::save_tx_recover
     ]);
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -439,7 +513,31 @@ pub fn run() {
         saves::save_profile_adopt_candidate,
         saves::save_profile_add_manual,
         saves::save_profile_remove_location,
-        saves::save_profile_toggle_registry
+        saves::save_profile_toggle_registry,
+        save_sets::save_sets_list,
+        save_sets::save_set_create,
+        save_sets::save_set_rename,
+        save_sets::save_set_delete,
+        save_sets::save_set_switch,
+        save_sets::save_set_bind_launch_key,
+        save_sets::game_launch_save_check,
+        save_sets::save_backup_create,
+        save_sets::save_backup_list,
+        save_sets::save_backup_pin,
+        save_sets::save_backup_restore,
+        save_sets::save_backup_delete,
+        save_sets::save_backup_prune,
+        save_sets::save_sets_overview,
+        save_sets::save_orphan_delete,
+        save_sets::save_export_interactive,
+        save_sets::save_export_batch,
+        save_sets::save_pick_import_sources,
+        save_sets::save_pick_location,
+        save_sets::save_export_package,
+        save_sets::save_import_preview,
+        save_sets::save_import_execute,
+        save_sets::save_tx_status,
+        save_sets::save_tx_recover
     ]);
     let app = builder
         .build(tauri::generate_context!())

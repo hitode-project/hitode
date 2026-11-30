@@ -641,6 +641,46 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun saveFile(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(ExportArgs::class.java)
+            val mime = if (args.name.endsWith(".zip", ignoreCase = true)) {
+                "application/zip"
+            } else {
+                "application/octet-stream"
+            }
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(mime)
+                .putExtra(Intent.EXTRA_TITLE, args.name)
+            startActivityForResult(invoke, intent, "saveFileResult")
+        } catch (error: Exception) {
+            invoke.reject(error.message)
+        }
+    }
+
+    @ActivityCallback
+    fun saveFileResult(invoke: Invoke, result: ActivityResult) {
+        if (result.resultCode == Activity.RESULT_CANCELED) {
+            invoke.resolve()
+            return
+        }
+        thread(name = "file-export") {
+            try {
+                val uri = result.data?.data ?: throw IOException("No destination selected")
+                val args = invoke.parseArgs(ExportArgs::class.java)
+                val source = File(args.source)
+                val output = resolver.openOutputStream(uri, "w")
+                    ?: throw IOException("Cannot write exported file")
+                output.use { stream -> source.inputStream().use { it.copyTo(stream) } }
+                invoke.resolve(JSObject().put("label", args.name).put("path", null))
+            } catch (error: Exception) {
+                invoke.reject(error.message)
+            }
+        }
+    }
+
+    @Command
     fun cancelCopy(invoke: Invoke) {
         try {
             val id = invoke.parseArgs(CancelArgs::class.java).id

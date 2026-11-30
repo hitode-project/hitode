@@ -29,10 +29,13 @@ pub use debug::{
 pub use host::Host;
 pub use installed::Installed;
 pub use probes::TextProbe;
-pub use registry::{RegistryReport, RegistryWatch};
+pub use registry::{
+    RegistryReport, RegistryTree, RegistryValue, RegistryWatch, decode_codepage_text,
+    validate_save_registry_root,
+};
 pub use saves::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, SaveAnchor,
-    SaveEntryKind, SaveObservation, SaveTrackingContext, normalize_nfc,
+    SaveEntryKind, SaveObservation, SaveTrackingContext, find_ci_child, normalize_nfc,
 };
 
 /// Whether the in-process Wine server has been started in this process.
@@ -1464,9 +1467,10 @@ impl Session {
         })
     }
 
-    /// Produces a non-destructive snapshot of save locations observed so far
-    /// while the session is still running (used for pause/background checkpoints).
-    pub fn save_snapshot(&self) -> Option<saves::SaveObservation> {
+    /// Clones the raw write journal and anchor context in memory without any
+    /// filesystem I/O so pause/background checkpoints can settle off the
+    /// execution thread.
+    pub fn clone_save_journal(&self) -> Option<saves::PendingSaves> {
         let journal = self.write_journal.as_ref()?;
         let context = self.save_context.as_ref()?;
         let borrowed = journal.borrow();
@@ -1477,7 +1481,17 @@ impl Session {
             return None;
         }
         self.last_snapshot_revision.set(borrowed.revision);
-        let observation = saves::settle_snapshot(&borrowed, context);
+        Some(saves::PendingSaves {
+            journal: borrowed.clone(),
+            context: context.clone(),
+        })
+    }
+
+    /// Produces a non-destructive snapshot of save locations observed so far
+    /// while the session is still running.
+    pub fn save_snapshot(&self) -> Option<saves::SaveObservation> {
+        let pending = self.clone_save_journal()?;
+        let observation = pending.settle_offline();
         (!observation.is_empty()).then_some(observation)
     }
 

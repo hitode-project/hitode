@@ -677,11 +677,11 @@ impl Session {
         self.driver.view.hub().push(Event::ReportSnapshot(reply));
         (result, settings)
     }
-    /// Requests a non-destructive snapshot of save locations discovered so far
-    /// in the active session (used for pause/background checkpoints).
+    /// Clones the live write journal in memory so callers can settle save
+    /// locations off the execution thread (used for pause/background checkpoints).
     pub fn save_snapshot(
         &self,
-    ) -> std::sync::mpsc::Receiver<Option<adv_runtime::wine::session::SaveObservation>> {
+    ) -> std::sync::mpsc::Receiver<Option<adv_runtime::wine::session::PendingSaves>> {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         self.driver.view.hub().push(Event::SaveSnapshot(reply));
         result

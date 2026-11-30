@@ -64,6 +64,25 @@ impl Host {
         registry::import_reg(self, config, file)
     }
 
+    /// Snapshots portable vendor registry subtrees for save archiving or set switching.
+    pub fn export_registry_trees(
+        &mut self,
+        config: &Config<'_>,
+        logical_keys: &[String],
+    ) -> Result<BTreeMap<String, registry::RegistryTree>, String> {
+        registry::export_trees(self, config, logical_keys)
+    }
+
+    /// Clears and writes managed save registry subtrees on the host prefix.
+    pub fn restore_registry_trees(
+        &mut self,
+        config: &Config<'_>,
+        managed_roots: &[String],
+        trees: &BTreeMap<String, registry::RegistryTree>,
+    ) -> Result<usize, String> {
+        registry::restore_trees(self, config, managed_roots, trees)
+    }
+
     /// The registry a script is about to change, when `options` start one.
     pub fn watch_registry(
         &mut self,

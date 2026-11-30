@@ -23,6 +23,7 @@ struct Host {
     game_id: Option<String>,
     app: Option<tauri::AppHandle>,
     save_mode: Option<crate::saves::MergeMode>,
+    save_set_id: Option<String>,
     session_gen: u64,
     playback: Option<Playback>,
     /// True while a `.bat`/`.cmd` script runs behind the run page before
@@ -64,6 +65,7 @@ impl Host {
             crate::play::checkpoint_saves(
                 app.clone(),
                 game_id.clone(),
+                self.save_set_id.clone(),
                 session.save_snapshot(),
                 mode,
                 self.session_gen,
@@ -247,6 +249,7 @@ pub async fn start_game(
         .installation(&id)
         .map_err(|e| e.to_string())?;
     let script = playback.script();
+    let exe_for_saves = exe.clone();
     let (options, console, save_mode) = playback
         .prepare(
             window.app_handle(),
@@ -257,6 +260,13 @@ pub async fn start_game(
             installation,
         )
         .await?;
+    let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
+        let (sid, revert) =
+            crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?;
+        (Some(sid), revert)
+    } else {
+        (None, None)
+    };
     let host_window = window.clone();
     on_ui(&window, move || {
         HOST.with_borrow_mut(|host| {
@@ -285,6 +295,7 @@ pub async fn start_game(
             let started_at = Instant::now();
             let game_id_for_host = id.clone();
             let session_gen = crate::play::next_session_gen();
+            let save_set_for_host = save_set_id.clone();
             // SAFETY: `host.surface` keeps `surface_window` alive across this call
             // and `Session::new_with_execution_surface` acquires its own reference.
             let session = unsafe {
@@ -300,6 +311,7 @@ pub async fn start_game(
                             host.playback.take();
                             host.game_id = None;
                             host.save_mode = None;
+                            host.save_set_id = None;
                             host.script_hidden = false;
                             host.audio_ducked = false;
                             (host.session.take(), host.view.take())
@@ -317,6 +329,8 @@ pub async fn start_game(
                             result,
                             started_at,
                             save_mode,
+                            save_set_id,
+                            revert_to_set_id,
                             session_gen,
                             None,
                         );
@@ -367,6 +381,7 @@ pub async fn start_game(
             host.game_id = Some(game_id_for_host);
             host.app = Some(host_window.app_handle().clone());
             host.save_mode = Some(save_mode);
+            host.save_set_id = save_set_for_host;
             host.session_gen = session_gen;
             host.playback = Some(playback);
             host.script_hidden = script;
@@ -450,6 +465,7 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
                 crate::play::checkpoint_saves(
                     app.clone(),
                     game_id.clone(),
+                    host.save_set_id.clone(),
                     session.save_snapshot(),
                     mode,
                     host.session_gen,

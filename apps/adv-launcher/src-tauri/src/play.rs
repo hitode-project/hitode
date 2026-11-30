@@ -43,22 +43,58 @@ pub(crate) fn next_session_gen() -> u64 {
     SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Persists a live save-tracking checkpoint off the UI thread when pausing or
-/// backgrounding so a crash or mobile OOM kill cannot lose newly discovered
-/// save paths (HOST-SAVE-6).
+/// Persists a live save-tracking checkpoint off both the UI thread and the
+/// execution thread when pausing or backgrounding so a crash or mobile OOM
+/// kill cannot lose newly discovered save paths (HOST-SAVE-6).
 pub(crate) fn checkpoint_saves(
     app: tauri::AppHandle,
     game_id: String,
-    rx: std::sync::mpsc::Receiver<Option<adv_shell::SaveObservation>>,
+    set_id: Option<String>,
+    rx: std::sync::mpsc::Receiver<Option<adv_shell::PendingSaves>>,
     mode: crate::saves::MergeMode,
     session_gen: u64,
 ) {
+    checkpoint_saves_with_done(app, game_id, set_id, rx, mode, session_gen, None);
+}
+
+/// Same as [`checkpoint_saves`], invoking `on_done` once settlement and disk
+/// persistence complete (used on iOS to end a `UIBackgroundTaskIdentifier`).
+pub(crate) fn checkpoint_saves_with_done(
+    app: tauri::AppHandle,
+    game_id: String,
+    set_id: Option<String>,
+    rx: std::sync::mpsc::Receiver<Option<adv_shell::PendingSaves>>,
+    mode: crate::saves::MergeMode,
+    session_gen: u64,
+    on_done: Option<Box<dyn FnOnce() + Send>>,
+) {
+    struct DoneGuard(Option<Box<dyn FnOnce() + Send>>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+    let guard = DoneGuard(on_done);
     if mode == crate::saves::MergeMode::Disabled {
         return;
     }
     tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(Some(observation)) = rx.recv_timeout(std::time::Duration::from_millis(800)) {
-            crate::saves::record_observation(&app, &game_id, observation, mode, true, session_gen);
+        let _guard = guard;
+        if let Ok(Some(pending)) = rx.recv_timeout(std::time::Duration::from_millis(800)) {
+            let observation = pending.settle_offline();
+            if !observation.is_empty() {
+                crate::saves::record_observation(
+                    &app,
+                    &game_id,
+                    set_id.as_deref(),
+                    observation,
+                    mode,
+                    true,
+                    session_gen,
+                );
+            }
         }
     });
 }
@@ -89,13 +125,16 @@ pub(crate) fn shown(window: &WebviewWindow, id: &str) {
 /// Records the play session in the library and emits `game_finished`. A
 /// script counts only from when it showed something, and not at all if it
 /// never did. When `exit_code` is `Some(code)`, exits the app after any
-/// pending save-profile write finishes.
+/// pending save-profile write or temporary save-set revert finishes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finished(
     window: &WebviewWindow,
     id: String,
     result: Result<adv_shell::Finished, adv_shell::RunError>,
     started: Instant,
     save_mode: crate::saves::MergeMode,
+    save_set_id: Option<String>,
+    revert_to_set_id: Option<String>,
     session_gen: u64,
     exit_code: Option<i32>,
 ) {
@@ -146,19 +185,27 @@ pub(crate) fn finished(
         },
     };
     let _ = window.emit("game_finished", payload);
-    if let Some(observation) = saves
-        && save_mode != crate::saves::MergeMode::Disabled
-    {
+    let needs_post_save = (saves.is_some() && save_mode != crate::saves::MergeMode::Disabled)
+        || revert_to_set_id.is_some();
+    if needs_post_save {
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
-            crate::saves::record_observation(
-                &app,
-                &save_id,
-                observation,
-                save_mode,
-                false,
-                session_gen,
-            );
+            if let Some(observation) = saves
+                && save_mode != crate::saves::MergeMode::Disabled
+            {
+                crate::saves::record_observation(
+                    &app,
+                    &save_id,
+                    save_set_id.as_deref(),
+                    observation,
+                    save_mode,
+                    false,
+                    session_gen,
+                );
+            }
+            if let Some(revert_to) = revert_to_set_id {
+                crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
+            }
             if let Some(code) = exit_code {
                 let exit_app = app.clone();
                 let _ = app.run_on_main_thread(move || exit_app.exit(code));

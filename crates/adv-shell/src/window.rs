@@ -44,9 +44,10 @@ pub enum Event {
     /// Captures a read-only live report snapshot while the game is running or paused.
     #[cfg(host_view)]
     ReportSnapshot(std::sync::mpsc::SyncSender<adv_report::RunSummary>),
-    /// Captures a read-only live save-tracking snapshot while the game is running or paused.
+    /// Clones a read-only live save-tracking journal snapshot while the game is
+    /// running or paused so settlement runs off the execution thread.
     #[cfg(host_view)]
-    SaveSnapshot(std::sync::mpsc::SyncSender<Option<adv_runtime::wine::session::SaveObservation>>),
+    SaveSnapshot(std::sync::mpsc::SyncSender<Option<adv_runtime::wine::session::PendingSaves>>),
     Repaint,
 }
 impl Event {
