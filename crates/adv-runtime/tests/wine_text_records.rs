@@ -1648,7 +1648,7 @@ fn text_moved_through_direct3d11_is_recorded_up_to_the_window_and_back_child() {
 
 #[derive(Clone, Copy)]
 struct Sentence<'a> {
-    stream: u32,
+    stream: u64,
     text: &'a str,
     frame: u64,
 }
@@ -1662,14 +1662,16 @@ struct TextMetrics {
     missed: usize,
     garbage: usize,
     lag_frames: u64,
+    unavailable_at_first_frame: usize,
 }
 
 fn text_metrics(
     expected: &[Sentence<'_>],
     captures: &[(Sentence<'_>, u64)],
-    dialogue: &[u32],
-    names: &[u32],
-    defaults: &[u32],
+    dialogue: &[u64],
+    names: &[u64],
+    defaults: &[u64],
+    unavailable: &[usize],
 ) -> TextMetrics {
     let mut seen = vec![false; expected.len()];
     let mut metrics = TextMetrics {
@@ -1677,10 +1679,12 @@ fn text_metrics(
         dialogue_defaults: defaults.iter().filter(|id| dialogue.contains(id)).count(),
         name_defaults: defaults.iter().filter(|id| names.contains(id)).count(),
         defaults: defaults.len(),
-        missed: expected.len(),
+        missed: expected.len() - unavailable.len(),
         garbage: 0,
         lag_frames: 0,
+        unavailable_at_first_frame: unavailable.len(),
     };
+    let first_available = (0..expected.len()).find(|index| !unavailable.contains(index));
     for (ordinal, (capture, operations)) in captures.iter().enumerate() {
         let Some(index) = expected.iter().enumerate().position(|(index, sentence)| {
             !seen[index] && sentence.stream == capture.stream && sentence.text == capture.text
@@ -1689,8 +1693,11 @@ fn text_metrics(
             continue;
         };
         seen[index] = true;
+        if unavailable.contains(&index) {
+            continue;
+        }
         metrics.missed -= 1;
-        if ordinal == 0 && index == 0 {
+        if ordinal == 0 && Some(index) == first_available {
             metrics.first_operations = Some(*operations);
         }
         metrics.lag_frames = metrics
@@ -1698,6 +1705,30 @@ fn text_metrics(
             .max(capture.frame.saturating_sub(expected[index].frame));
     }
     metrics
+}
+
+// spec: WINE-UNIX-15
+#[test]
+fn a_sentence_with_no_complete_source_is_counted_separately() {
+    let expected = [
+        Sentence {
+            stream: 1,
+            text: "One unit at a time.",
+            frame: 0,
+        },
+        Sentence {
+            stream: 1,
+            text: "A complete source.",
+            frame: 1,
+        },
+    ];
+    let accepted = [(expected[1], 0)];
+    let score = text_metrics(&expected, &accepted, &[1], &[], &[1], &[0]);
+    assert_eq!(score.unavailable_at_first_frame, 1);
+    assert_eq!(score.first_operations, Some(0));
+    assert_eq!((score.missed, score.garbage, score.lag_frames), (0, 0, 0));
+    let missing = text_metrics(&expected, &[], &[1], &[], &[1], &[0]);
+    assert_eq!((missing.unavailable_at_first_frame, missing.missed), (1, 1));
 }
 
 // spec: EXEC-PROBE-1 WINE-UNIX-8 WINE-UNIX-15
@@ -1837,7 +1868,7 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
                     assert_eq!(span.end, End::Terminated);
                     captured.push((
                         Sentence {
-                            stream: hit.probe,
+                            stream: hit.probe.into(),
                             text: std::str::from_utf8(&span.bytes).unwrap(),
                             frame,
                         },
@@ -1874,7 +1905,7 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
     ];
     assert_eq!(frame, 2);
     assert_eq!(
-        text_metrics(&expected, &captured, &[1], &[4], &[1, 4]),
+        text_metrics(&expected, &captured, &[1], &[4], &[1, 4], &[]),
         TextMetrics {
             first_operations: Some(0),
             dialogue_defaults: 1,
@@ -1883,6 +1914,7 @@ fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
             missed: 0,
             garbage: 0,
             lag_frames: 0,
+            unavailable_at_first_frame: 0,
         }
     );
 }
