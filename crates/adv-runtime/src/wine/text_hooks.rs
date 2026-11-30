@@ -456,10 +456,9 @@ pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
         .ext
         .try_get_mut::<Option<Learning>>()
         .and_then(Option::as_mut)
+        && !learning.bound_anchor(anchor)
     {
-        if !learning.bound_anchor(anchor) {
-            learning.arm(env.cpu, address, bytes, anchor);
-        }
+        learning.arm(env.cpu, address, bytes, anchor);
     }
 }
 
