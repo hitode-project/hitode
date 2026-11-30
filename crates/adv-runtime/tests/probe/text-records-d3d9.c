@@ -105,7 +105,7 @@ static int vertex_case(IDirect3DDevice9 *device, BOOL cursor, BOOL scrambled)
     for (UINT i = 0; i < ARRAYSIZE(lines); ++i) {
         assign_dialogue(lines[i], &model, &rect);
         WCHAR message[3] = {0};
-        for (UINT frame = 0; frame < (cursor ? glyphs : 2); ++frame) {
+        for (UINT frame = 0; frame < glyphs; ++frame) {
             if (cursor) message[frame] = *model.line;
             struct color_vertex *verts;
             if (FAILED(IDirect3DVertexBuffer9_Lock(buffer, 0, 0, (void **)&verts, D3DLOCK_DISCARD)))

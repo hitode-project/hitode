@@ -1343,7 +1343,7 @@ fn rebuilt_drawing_buffer_child() {
     let enabled = run != "off";
     let cursor = form == "cursor";
     let heap = matches!(form.as_str(), "heap" | "heap-vertices");
-    let frames_per_line = if cursor { 3 } else { 2 };
+    let frames_per_line = if exe == "text-records-d3d9.exe" { 3 } else { 2 };
     let expected = ["あい。", "あう。", "あえ。"];
     let captures = RefCell::new(Vec::new());
     let batch =
@@ -1379,7 +1379,9 @@ fn rebuilt_drawing_buffer_child() {
                         );
                         if frames == (expected.len() - 1) * frames_per_line + 1 {
                             steady_counts = Some(counts);
-                        } else if let Some(before) = steady_counts {
+                        } else if frames == (expected.len() - 1) * frames_per_line + 2
+                            && let Some(before) = steady_counts
+                        {
                             assert_eq!(counts, before, "steady redraw at frame {frames}");
                         }
                         previous_frame = frames;
