@@ -431,6 +431,7 @@ impl Output {
                 LayoutSource::TextChange => &["guest text field", "guest store"],
                 LayoutSource::Queue => &["command slot", "producer store"],
                 LayoutSource::Buffer => &["drawing buffer", "guest store"],
+                LayoutSource::BufferCopy => &["drawing buffer", "guest copy", "producer store"],
             };
             let rect = placed
                 .values()

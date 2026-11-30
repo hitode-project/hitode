@@ -73,6 +73,7 @@ enum WriteTarget {
         address: u32,
         len: u32,
         anchor: u32,
+        copy_fault: Option<bool>,
     },
 }
 
@@ -103,6 +104,7 @@ pub enum LayoutSource {
     TextChange,
     Queue,
     Buffer,
+    BufferCopy,
 }
 
 /// Text and its call frame at the lookup that exposed the layout.
@@ -305,6 +307,7 @@ fn buffer_exposed(env: &mut Env<'_>, address: u32, len: u32) {
             address,
             len,
             anchor: caller,
+            copy_fault: None,
         },
     );
 }
@@ -699,6 +702,10 @@ impl Learning {
         inputs: [u32; 8],
     ) -> Option<LayoutCapture> {
         let target = self.writes.remove(&write.watch)?;
+        let copy_fault = match target {
+            WriteTarget::Buffer { copy_fault, .. } => copy_fault,
+            _ => None,
+        };
         let (source, pointer, codes, stream_site, anchor) = match target {
             WriteTarget::Field {
                 address: field,
@@ -716,12 +723,20 @@ impl Learning {
                     anchor,
                 )
             }
-            WriteTarget::Queue { code, anchor, .. } => {
-                (LayoutSource::Queue, None, Some(code), write.writer, anchor)
-            }
-            WriteTarget::Buffer { anchor, .. } => {
-                (LayoutSource::Buffer, None, None, write.writer, anchor)
-            }
+            WriteTarget::Queue {
+                ref code, anchor, ..
+            } => (LayoutSource::Queue, None, Some(code), write.writer, anchor),
+            WriteTarget::Buffer { anchor, .. } => (
+                if copy_fault.is_some() {
+                    LayoutSource::BufferCopy
+                } else {
+                    LayoutSource::Buffer
+                },
+                None,
+                None,
+                write.writer,
+                anchor,
+            ),
         };
         let (words, len) = stack_words(cpu, inputs[4]);
         for (slot, &caller) in words[..len].iter().enumerate() {
@@ -746,7 +761,7 @@ impl Learning {
                 let Some(text) = text_at(cpu, candidate, |offset, unit| {
                     pointer.is_some()
                         || (inputs.contains(&candidate.wrapping_add(offset))
-                            && codes.as_ref().map_or_else(
+                            && codes.map_or_else(
                                 || japanese(u32::from(unit)) && inputs.contains(&u32::from(unit)),
                                 |code| code.contains(u32::from(unit)),
                             ))
@@ -754,29 +769,30 @@ impl Learning {
                     continue;
                 };
                 let position = position(cpu, arguments, &live, candidate, self.extent);
-                let stream_site = if source == LayoutSource::Buffer {
-                    if let Some(field) = object_field(cpu, candidate, inputs[4], &live) {
-                        self.watch_write(
-                            cpu,
-                            WriteTarget::Field {
-                                address: field,
+                let stream_site =
+                    if matches!(source, LayoutSource::Buffer | LayoutSource::BufferCopy) {
+                        if let Some(field) = object_field(cpu, candidate, inputs[4], &live) {
+                            self.watch_write(
+                                cpu,
+                                WriteTarget::Field {
+                                    address: field,
+                                    stream_site: caller,
+                                    anchor,
+                                },
+                            );
+                        } else {
+                            self.remember(Site {
+                                pc: caller - 5,
+                                text_slot: arg as u32 * 4,
+                                position_slot: position.map(|(arg, _)| arg as u32 * 4),
                                 stream_site: caller,
                                 anchor,
-                            },
-                        );
+                            });
+                        }
+                        caller
                     } else {
-                        self.remember(Site {
-                            pc: caller - 5,
-                            text_slot: arg as u32 * 4,
-                            position_slot: position.map(|(arg, _)| arg as u32 * 4),
-                            stream_site: caller,
-                            anchor,
-                        });
-                    }
-                    caller
-                } else {
-                    stream_site
-                };
+                        stream_site
+                    };
                 if source == LayoutSource::TextChange {
                     self.setter_streams.insert(write.writer, stream_site);
                 }
@@ -793,9 +809,41 @@ impl Learning {
                     text,
                     ruby: Vec::new(),
                     source,
-                    learning_stops: 1,
-                    learning_faults: u32::from(write.fault),
+                    learning_stops: 1 + u32::from(copy_fault.is_some()),
+                    learning_faults: u32::from(write.fault) + u32::from(copy_fault == Some(true)),
                 });
+            }
+        }
+        if let WriteTarget::Buffer {
+            address,
+            len,
+            copy_fault: None,
+            ..
+        } = target
+            && write.address == inputs[7]
+            && let Some(moved) = movs_length(cpu, write.writer, inputs[1], write.len)
+            && let Some(offset) = write.address.checked_sub(address)
+        {
+            let source = inputs[6];
+            let used = moved.min(len - offset);
+            if (source
+                .checked_add(used)
+                .is_some_and(|end| end <= write.address)
+                || write
+                    .address
+                    .checked_add(used)
+                    .is_some_and(|end| end <= source))
+                && cpu.accessible(source, used, Prot::RW)
+            {
+                self.watch_write(
+                    cpu,
+                    WriteTarget::Buffer {
+                        address: source,
+                        len: used,
+                        anchor,
+                        copy_fault: Some(write.fault),
+                    },
+                );
             }
         }
         None
@@ -803,10 +851,25 @@ impl Learning {
 }
 
 fn copied_to(cpu: &dyn Guest, watch: &Watched, read: ReadObservation) -> Option<(u32, u32)> {
-    if read.address != watch.address || cpu.reg(Reg::Eflags) & (1 << 10) != 0 {
+    if read.address != watch.address {
         return None;
     }
-    let pc = cpu.reg(Reg::Eip);
+    let moved = movs_length(cpu, cpu.reg(Reg::Eip), cpu.reg(Reg::Ecx), read.len)?;
+    let to = cpu.reg(Reg::Edi);
+    if moved >= watch.len
+        && (to.checked_add(moved)? <= read.address || read.address.checked_add(moved)? <= to)
+        && cpu.accessible(to, moved, Prot::RW)
+        && cpu.accessible(read.address, moved, Prot::READ)
+    {
+        return Some((to, moved));
+    }
+    None
+}
+
+fn movs_length(cpu: &dyn Guest, pc: u32, count: u32, unit: u32) -> Option<u32> {
+    if cpu.reg(Reg::Eflags) & (1 << 10) != 0 {
+        return None;
+    }
     let mut bytes = [0; 15];
     let len = cpu.peek(pc, &mut bytes);
     let instruction =
@@ -819,21 +882,11 @@ fn copied_to(cpu: &dyn Guest, watch: &Watched, read: ReadObservation) -> Option<
     {
         return None;
     }
-    let count = if instruction.has_rep_prefix() {
-        cpu.reg(Reg::Ecx)
+    unit.checked_mul(if instruction.has_rep_prefix() {
+        count
     } else {
         1
-    };
-    let moved = read.len.checked_mul(count)?;
-    let to = cpu.reg(Reg::Edi);
-    if moved >= watch.len
-        && (to.checked_add(moved)? <= read.address || read.address.checked_add(moved)? <= to)
-        && cpu.accessible(to, moved, Prot::RW)
-        && cpu.accessible(read.address, moved, Prot::READ)
-    {
-        return Some((to, moved));
-    }
-    None
+    })
 }
 
 fn observe(cpu: &mut dyn Guest, ext: &mut Ext, thread: CtxId, read: ReadObservation) {
@@ -1684,7 +1737,7 @@ mod tests {
 
     // spec: EXEC-WATCH-2 WINE-UNIX-8
     #[test]
-    fn a_buffer_store_without_a_text_object_binds_its_call_site() {
+    fn buffer_stores_bind_the_call_site_on_both_sides_of_a_copy() {
         use adv_cpu::backend::{Backend, Exit, TrapAction, TrapHandler};
 
         struct Drawing<'a>(&'a mut Learning, Option<LayoutCapture>);
@@ -1699,73 +1752,118 @@ mod tests {
             }
         }
 
-        let mut machine = machine(false);
-        let cpu = &mut machine.cpu;
-        let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
-        let buffer = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
-        let stack = buffer + 512;
-        let text = buffer + 1024;
-        let bounds = buffer + 2048;
-        let caller = code + 5;
-        let entry = code + 64;
-        let mut call = [0xe8; 5];
-        call[1..].copy_from_slice(&(entry - caller).to_le_bytes());
-        cpu.write(code, &call).unwrap();
-        let mut store = vec![0x89, 0x03, 0xe9]; // mov [ebx], eax; jmp PARK_ADDR
-        store.extend(PARK_ADDR.wrapping_sub(entry + 7).to_le_bytes());
-        cpu.write(entry, &store).unwrap();
-        cpu.write(text, &[0x42, 0x30, 0x44, 0x30, 0x02, 0x30, 0, 0])
-            .unwrap();
-        let rect: [i32; 4] = [4, 8, 40, 24];
-        for (index, edge) in rect.into_iter().enumerate() {
-            cpu.write_u32(bounds + index as u32 * 4, edge as u32)
+        for copied in [false, true] {
+            let mut machine = machine(false);
+            let cpu = &mut machine.cpu;
+            let code = machine.sys.vm.alloc(cpu, 4096, Prot::RWX).unwrap();
+            let buffer = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
+            let heap = machine.sys.vm.alloc(cpu, 4096, Prot::RW).unwrap();
+            let stack = buffer + 512;
+            let text = buffer + 1024;
+            let bounds = buffer + 2048;
+            let caller = code + 5;
+            let entry = code + 64;
+            let mut call = [0xe8; 5];
+            call[1..].copy_from_slice(&(entry - caller).to_le_bytes());
+            cpu.write(code, &call).unwrap();
+            let mut store = vec![0x89, 0x03, 0xe9]; // mov [ebx], eax; jmp PARK_ADDR
+            store.extend(PARK_ADDR.wrapping_sub(entry + 7).to_le_bytes());
+            cpu.write(entry, &store).unwrap();
+            cpu.write(text, &[0x42, 0x30, 0x44, 0x30, 0x02, 0x30, 0, 0])
                 .unwrap();
+            let rect: [i32; 4] = [4, 8, 40, 24];
+            for (index, edge) in rect.into_iter().enumerate() {
+                cpu.write_u32(bounds + index as u32 * 4, edge as u32)
+                    .unwrap();
+            }
+            for (index, word) in [caller, text, bounds].into_iter().enumerate() {
+                cpu.write_u32(stack + index as u32 * 4, word).unwrap();
+            }
+            let mut learning = Learning {
+                extent: [640, 480],
+                ..Learning::default()
+            };
+            learning.watch_write(
+                cpu,
+                WriteTarget::Buffer {
+                    address: buffer,
+                    len: 32,
+                    anchor: caller,
+                    copy_fault: None,
+                },
+            );
+
+            if copied {
+                // The producer slot reaches the owned buffer through one REP copy.
+                let copy = entry + 64;
+                let mut transfer = vec![0xf3, 0xa5, 0xe9];
+                transfer.extend(PARK_ADDR.wrapping_sub(copy + 7).to_le_bytes());
+                cpu.write(copy, &transfer).unwrap();
+                for (register, value) in [
+                    (Reg::Eip, copy),
+                    (Reg::Esi, heap),
+                    (Reg::Edi, buffer),
+                    (Reg::Ecx, 8),
+                ] {
+                    cpu.set_reg(register, value);
+                }
+                let mut drawing = Drawing(&mut learning, None);
+                assert_eq!(cpu.run(&mut drawing), Exit::Parked);
+                assert!(drawing.1.is_none());
+                assert_eq!(
+                    learning
+                        .writes
+                        .values()
+                        .map(WriteTarget::span)
+                        .collect::<Vec<_>>(),
+                    [(heap, 32)]
+                );
+            }
+            for (register, value) in [
+                (Reg::Eip, entry),
+                (Reg::Esp, stack),
+                (Reg::Eax, 0x3042),
+                (Reg::Ebx, if copied { heap } else { buffer }),
+                (Reg::Esi, text),
+                (Reg::Edi, bounds),
+            ] {
+                cpu.set_reg(register, value);
+            }
+            let mut drawing = Drawing(&mut learning, None);
+            assert_eq!(cpu.run(&mut drawing), Exit::Parked);
+            let capture = drawing.1.unwrap();
+            let source = if copied {
+                LayoutSource::BufferCopy
+            } else {
+                LayoutSource::Buffer
+            };
+            assert_eq!(
+                (capture.source, capture.text.as_str(), capture.position),
+                (source, "あい。", Some(rect))
+            );
+            assert_eq!(
+                (capture.learning_stops, capture.stream_site),
+                (1 + u32::from(copied), caller)
+            );
+            assert!(learning.writes.is_empty());
+            let writes = cpu.executor().memory().learning_writes();
+            let observations = 1 + u64::from(copied);
+            assert_eq!(
+                (writes.opened, writes.consumed, writes.protection_switches),
+                (observations, observations, observations * 2)
+            );
+            let [site] = learning.learned.as_slice() else {
+                panic!("expected one drawing site");
+            };
+            assert_eq!(
+                (
+                    site.pc,
+                    site.text_slot,
+                    site.position_slot,
+                    site.stream_site
+                ),
+                (code, 0, Some(4), caller)
+            );
         }
-        for (index, word) in [caller, text, bounds].into_iter().enumerate() {
-            cpu.write_u32(stack + index as u32 * 4, word).unwrap();
-        }
-        for (register, value) in [
-            (Reg::Eip, entry),
-            (Reg::Esp, stack),
-            (Reg::Eax, 0x3042),
-            (Reg::Ebx, buffer),
-            (Reg::Esi, text),
-            (Reg::Edi, bounds),
-        ] {
-            cpu.set_reg(register, value);
-        }
-        let mut learning = Learning {
-            extent: [640, 480],
-            ..Learning::default()
-        };
-        learning.watch_write(
-            cpu,
-            WriteTarget::Buffer {
-                address: buffer,
-                len: 32,
-                anchor: caller,
-            },
-        );
-        let mut drawing = Drawing(&mut learning, None);
-        assert_eq!(cpu.run(&mut drawing), Exit::Parked);
-        let capture = drawing.1.unwrap();
-        assert_eq!(
-            (capture.source, capture.text.as_str(), capture.position),
-            (LayoutSource::Buffer, "あい。", Some(rect))
-        );
-        assert_eq!((capture.learning_stops, capture.stream_site), (1, caller));
-        assert!(learning.writes.is_empty());
-        let [site] = learning.learned.as_slice() else {
-            panic!("expected one drawing site");
-        };
-        assert_eq!(
-            (
-                site.pc,
-                site.text_slot,
-                site.position_slot,
-                site.stream_site
-            ),
-            (code, 0, Some(4), caller)
-        );
     }
 }
