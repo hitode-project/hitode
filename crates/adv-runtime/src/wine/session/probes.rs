@@ -34,7 +34,8 @@ pub(super) struct TextProbes {
 pub(super) struct Learned {
     pub request: Request,
     pub image_instance: u64,
-    pub site: super::super::text_hooks::BoundSite,
+    pub site: Option<super::super::text_hooks::BoundSite>,
+    pub kind: text_records::TextProbeKind,
 }
 
 /// Mapped images as base, size and lowercase file name.
@@ -137,8 +138,9 @@ fn replace<B: adv_cpu::backend::Backend>(
         records.set_text_probes(
             bindings[asked.len()..]
                 .iter()
-                .filter(|binding| binding.at.is_ok())
-                .map(|binding| binding.id),
+                .zip(&learned)
+                .filter(|(binding, _)| binding.at.is_ok())
+                .map(|(binding, learned)| (binding.id, learned.kind)),
         );
     }
     super::super::text_hooks::bound(
@@ -147,7 +149,11 @@ fn replace<B: adv_cpu::backend::Backend>(
             .iter()
             .zip(&learned)
             .filter_map(|(binding, learned)| {
-                Some((binding.id, binding.at.as_ref().ok().copied()?, learned.site))
+                Some((
+                    binding.id,
+                    binding.at.as_ref().ok().copied()?,
+                    learned.site?,
+                ))
             }),
     );
     *machine.ext.get_or_default::<TextProbes>() = TextProbes {

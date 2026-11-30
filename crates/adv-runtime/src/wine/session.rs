@@ -1653,12 +1653,15 @@ impl Session {
                 .insert(adv_nt::identity::ImageOwnerBoundary(|ext, module| {
                     text_recipes::configured(ext)
                         .is_some_and(|recipes| recipes.names_image(module.candidate_key()))
+                        || (text_recipes::control_image(module)
+                            && ext.try_get::<text_recipes::ObserveControls>().is_some())
                 }));
         } else {
             self.machine.ext.remove::<Option<text_recipes::Recipes>>();
             self.machine
                 .ext
                 .remove::<adv_nt::identity::ImageOwnerBoundary>();
+            self.machine.ext.remove::<text_recipes::ObserveControls>();
             probes::clear(&mut self.machine);
         }
         let machine = &mut self.machine;
@@ -1672,8 +1675,10 @@ impl Session {
     /// Enable local stream capture and history for this session.
     pub fn set_text_capture(&mut self, enabled: bool) {
         self.set_text_records(enabled);
-        if enabled {
-            self.text_output.get_or_insert_with(Box::default);
+        if enabled && self.text_output.is_none() {
+            self.machine.ext.insert(text_recipes::ObserveControls);
+            text_recipes::refresh_controls(&mut self.machine.ext);
+            self.text_output = Some(Box::new(text_output::Output::default()));
         }
     }
 

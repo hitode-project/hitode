@@ -26,6 +26,7 @@ int main(void)
     RegisterClassW(&class);
     HWND window = CreateWindowW(L"message_box_probe", L"probe", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                 0, 0, 320, 240, NULL, NULL, class.hInstance, NULL);
+    SetWindowTextW(window, L"Renamed window");
     UpdateWindow(window);
     int answer = MessageBoxW(window, L"Quit the game?", L"probe", MB_OKCANCEL | MB_ICONQUESTION);
     printf("answer=%d\n", answer);

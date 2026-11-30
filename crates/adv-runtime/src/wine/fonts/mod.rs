@@ -44,6 +44,10 @@ pub(super) struct Fonts {
     pub(super) recorded: Vec<FontRequest>,
 }
 
+pub(super) fn control_text(ext: &adv_machine::Ext, bytes: &[u8]) -> String {
+    ext.get::<Fonts>().codec.decode_for_display(bytes)
+}
+
 pub(super) fn install<B: adv_cpu::backend::Backend>(
     machine: &mut adv_machine::Machine<B>,
     text: Text,

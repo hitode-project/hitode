@@ -144,10 +144,37 @@ fn bind<B: Backend>(machine: &Machine<B>, request: &Request) -> Result<u32, Unbo
         .redirects
         .iter()
         .any(|(&entry, (_, original))| pc.wrapping_sub(entry) < original.len().max(1) as u32);
-    if redirected || sys.direct_bodies.contains_key(&pc) || sys.thunks.is_thunk_page(pc) {
+    let fixed_thunk = (crate::layout::THUNK_BASE
+        ..crate::layout::THUNK_BASE + crate::layout::THUNK_SIZE)
+        .contains(&pc);
+    if redirected
+        || sys.direct_bodies.contains_key(&pc)
+        || fixed_thunk
+        || copied_transport(machine, pc, &request.bytes)
+    {
         return Err(Unbound::Replaced);
     }
     Ok(pc)
+}
+
+/// Builtin pages hold ordinary instructions as well as copied host calls.
+fn copied_transport<B: Backend>(machine: &Machine<B>, pc: u32, instruction: &[u8]) -> bool {
+    let at = match instruction {
+        [0x68, ..] => Some(pc),
+        [0xcd, 0x2e] => pc.checked_sub(5),
+        _ => None,
+    };
+    let Some(at) = at else { return false };
+    let thunks = &machine.sys.thunks;
+    let mut pair = [0; 7];
+    thunks.is_thunk_page(at)
+        && thunks.is_thunk_page(at.wrapping_add(5))
+        && machine.cpu.peek(at, &mut pair) == pair.len()
+        && pair[0] == 0x68
+        && pair[5..] == [0xcd, 0x2e]
+        && thunks
+            .transport_index(u32::from_le_bytes(pair[1..5].try_into().unwrap()))
+            .is_some()
 }
 
 #[cfg(test)]

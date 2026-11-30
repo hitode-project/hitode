@@ -4,7 +4,10 @@ use super::super::text_hooks::{BoundSite, Site};
 use super::probes;
 use adv_cpu::backend::{Guest, Prot};
 use adv_machine::probes::{Address, Dependency, Length, Reg, Request, Span, Timing};
-use adv_machine::{Ext, Machine};
+use adv_machine::{
+    Ext, Machine,
+    text_records::{ControlKind, TextProbeKind},
+};
 use adv_nt::identity::{Images, fnv1a64};
 use iced_x86::{Decoder, DecoderOptions};
 use std::collections::BTreeMap;
@@ -223,11 +226,89 @@ pub(super) fn configured(ext: &Ext) -> Option<&Recipes> {
     ext.try_get::<Option<Recipes>>()?.as_ref()
 }
 
+/// Standard USER32 entries observed only while local capture is active.
+pub(super) struct ObserveControls;
+
+pub(super) fn refresh_controls(ext: &mut Ext) {
+    if let Some(recipes) = ext
+        .try_get_mut::<Option<Recipes>>()
+        .and_then(Option::as_mut)
+    {
+        recipes.revision = None;
+    }
+}
+
+pub(super) fn control_image(image: &adv_nt::identity::Module) -> bool {
+    image
+        .path
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("user32.dll"))
+}
+
+fn controls(
+    cpu: &dyn Guest,
+    image: &adv_nt::identity::Module,
+) -> impl Iterator<Item = probes::Learned> {
+    [
+        ("SetWindowTextW", ControlKind::WindowText, true),
+        ("SetWindowTextA", ControlKind::WindowText, false),
+        ("MessageBoxW", ControlKind::MessageBox, true),
+        ("MessageBoxA", ControlKind::MessageBox, false),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(move |(index, (name, kind, wide))| {
+        let pc = adv_nt::process::module_export(cpu, image.base, name)?;
+        let code = Recipe::code(cpu, pc)?;
+        let instruction = Decoder::with_ip(32, &code, u64::from(pc), DecoderOptions::NONE).decode();
+        if instruction.is_invalid() {
+            return None;
+        }
+        let span = Span {
+            address: Address {
+                base: Some(Reg {
+                    index: 4,
+                    shift: 0,
+                    width: 4,
+                }),
+                index: None,
+                scale: 1,
+                displacement: 0,
+                word: false,
+                fs: false,
+            },
+            operand: false,
+            length: Length::Bytes(12),
+        };
+        Some(probes::Learned {
+            request: Request {
+                id: 0xd000_0000 + index as u32,
+                image: Some((image.base, image.size)),
+                rva: pc - image.base,
+                bytes: code[..instruction.len()].to_vec(),
+                dependency: None,
+                timing: Timing::Inputs,
+                spans: [Some(span), None],
+            },
+            image_instance: image.instance,
+            site: None,
+            kind: TextProbeKind::Control {
+                kind,
+                wide,
+                image: (image.base, image.size),
+            },
+        })
+    })
+}
+
 pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
     if configured(&machine.ext).is_none() {
         return;
     }
     super::super::text_hooks::retire(&mut machine.ext);
+    let observe_controls = machine.ext.try_get::<ObserveControls>().is_some();
     let sites = super::super::text_hooks::take_sites(&mut machine.ext);
     let Some((recipes, images)) = machine
         .ext
@@ -245,13 +326,17 @@ pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
     let mut learned = Vec::new();
     let mut id = 0xc000_0000;
     for image in images.0.values() {
+        if observe_controls && control_image(image) {
+            learned.extend(controls(&machine.cpu, image));
+        }
         let key = image.candidate_key();
         for (&(_, rva), &recipe) in recipes.saved.range((key, 0)..=(key, u32::MAX)) {
             if let Some(request) = recipe.request(&machine.cpu, id, (image.base, image.size), rva) {
                 learned.push(probes::Learned {
                     request,
                     image_instance: image.instance,
-                    site: BoundSite {
+                    kind: TextProbeKind::Setter,
+                    site: Some(BoundSite {
                         anchor: recipe
                             .anchor_rva
                             .filter(|&rva| rva < image.size)
@@ -261,7 +346,7 @@ pub(super) fn refresh(machine: &mut Machine<adv_cpu::Cpu>) {
                         } else {
                             image.base + rva
                         },
-                    },
+                    }),
                 });
                 id += 1;
             }

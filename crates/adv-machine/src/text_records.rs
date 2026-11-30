@@ -5,7 +5,7 @@ use crate::{Env, Ext, Sys};
 use adv_cpu::{backend::GuestExt, probe};
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
 };
 
@@ -263,6 +263,37 @@ pub struct StaleProbe {
     pub generation: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlKind {
+    WindowText,
+    MessageBox,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextProbeKind {
+    Setter,
+    Control {
+        kind: ControlKind,
+        wide: bool,
+        image: (u32, u32),
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlText {
+    Wide(String),
+    Ansi(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Control {
+    pub sequence: u64,
+    pub kind: ControlKind,
+    pub caller: u32,
+    pub window: u32,
+    pub text: ControlText,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextRecord {
     Line(DrawnLine),
@@ -273,6 +304,7 @@ pub enum TextRecord {
     Probes(ProbesInstalled),
     Probe(ProbeHit),
     Stale(StaleProbe),
+    Control(Control),
 }
 
 impl TextRecord {
@@ -286,6 +318,7 @@ impl TextRecord {
             TextRecord::Probes(installed) => installed.sequence,
             TextRecord::Probe(hit) => hit.sequence,
             TextRecord::Stale(stale) => stale.sequence,
+            TextRecord::Control(control) => control.sequence,
         }
     }
 }
@@ -315,7 +348,7 @@ pub struct TextRecords {
     generation: u32,
     /// The last write watch named.
     watches: u64,
-    text_probes: HashSet<u32>,
+    text_probes: HashMap<u32, TextProbeKind>,
 }
 
 /// A move between device resources or windows, as a repeat must match it.
@@ -546,7 +579,7 @@ impl TextRecords {
         });
     }
 
-    pub fn set_text_probes(&mut self, ids: impl Iterator<Item = u32>) {
+    pub fn set_text_probes(&mut self, ids: impl Iterator<Item = (u32, TextProbeKind)>) {
         self.text_probes.clear();
         self.text_probes.extend(ids);
     }
@@ -649,7 +682,39 @@ impl probe::Publish for Shared {
         let Ok(mut records) = self.try_borrow_mut() else {
             return false;
         };
-        let (text, position) = if records.text_probes.contains(&hit.probe) {
+        let kind = records.text_probes.get(&hit.probe).copied();
+        if let Some(TextProbeKind::Control { kind, wide, image }) = kind {
+            let [caller, window, pointer] = hit.bytes(0).as_chunks::<4>().0 else {
+                return true;
+            };
+            let (caller, window, pointer) = (
+                u32::from_le_bytes(*caller),
+                u32::from_le_bytes(*window),
+                u32::from_le_bytes(*pointer),
+            );
+            // An ANSI wrapper can call the wide API in the same module.
+            if caller.wrapping_sub(image.0) < image.1 {
+                return true;
+            }
+            let read = |address, bytes: &mut [u8]| memory.peek(address, bytes).0;
+            let text = if wide {
+                peek_line(pointer, read).map(ControlText::Wide)
+            } else {
+                peek_ansi(pointer, read).map(ControlText::Ansi)
+            };
+            if let Some(text) = text {
+                let sequence = records.sequence();
+                records.push(TextRecord::Control(Control {
+                    sequence,
+                    kind,
+                    caller,
+                    window,
+                    text,
+                }));
+            }
+            return true;
+        }
+        let (text, position) = if kind == Some(TextProbeKind::Setter) {
             let read = |at, bytes: &mut [u8]| memory.peek(at, bytes).0;
             let text = probe_pointer(hit, 0).and_then(|pointer| peek_line(pointer, read));
             let position = probe_pointer(hit, 1).and_then(|pointer| peek_position(pointer, read));
@@ -660,6 +725,22 @@ impl probe::Publish for Shared {
         records.probed(thread, probe::Report::Hit(hit), text, position);
         true
     }
+}
+
+fn peek_ansi(mut pointer: u32, mut peek: impl FnMut(u32, &mut [u8]) -> usize) -> Option<Vec<u8>> {
+    let mut text = Vec::new();
+    for _ in 0..1024 * 1024 {
+        let mut byte = [0];
+        if peek(pointer, &mut byte) != 1 {
+            return None;
+        }
+        if byte[0] == 0 {
+            return Some(text);
+        }
+        text.push(byte[0]);
+        pointer = pointer.checked_add(1)?;
+    }
+    None
 }
 
 fn probe_pointer(hit: &probe::Hit, span: usize) -> Option<u32> {

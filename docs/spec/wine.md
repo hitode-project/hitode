@@ -406,7 +406,7 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 
 `text_records::geometry` follows glyph positions across recorded host operations. A line puts each unclipped glyph on its plane. A move carries whole glyphs from its source rectangle and maps their bounds to its destination. A copy replaces the glyphs it touches. A draw or blend covers only the glyphs its own glyphs meet. An overwrite removes every glyph it touches. Planes over the same bytes with the same pitch share glyph positions. Dropped records reset the recorded geometry.
 
-Host paragraph draws retain their full submitted text across wraps and clipping. The drawn glyphs keep their individual bounds.
+USER32 text changes and message boxes capture their submitted strings at entry. Host paragraph draws retain their full submitted text across wraps and clipping. The drawn glyphs keep their individual bounds.
 
 A write watch the records place (EXEC-WATCH-1) ends in a `watch` record. The record names the thread that ran. It holds the bytes written and the guest instruction that wrote them, or says the bytes were unmapped first. It comes before any record of what that instruction causes.
 

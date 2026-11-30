@@ -465,7 +465,7 @@ fn a_message_box_is_projected_natively_from_its_first_frame() {
     );
 }
 
-// spec: WINE-UI-7
+// spec: WINE-UI-7 WINE-UNIX-8
 #[test]
 #[ignore = "subprocess entry for the message box session test"]
 fn message_box_child() {
@@ -492,6 +492,7 @@ fn message_box_child() {
     let mut session =
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
     drop(stdout);
+    session.set_text_capture(true);
     let until = Instant::now() + Duration::from_secs(60);
     let mut answered = false;
     let stop = loop {
@@ -524,6 +525,26 @@ fn message_box_child() {
             stop => break stop,
         }
     };
+    let streams = session.text_streams();
+    let controls: Vec<_> = streams
+        .iter()
+        .flat_map(|stream| session.text_history(stream.id))
+        .filter(|entry| matches!(entry.debug.source_chain, ["SetWindowText"] | ["MessageBox"]))
+        .collect();
+    for (source, text) in [
+        ("SetWindowText", "Renamed window"),
+        ("MessageBox", "Quit the game?"),
+    ] {
+        assert_eq!(
+            controls
+                .iter()
+                .filter(|entry| entry.text == text && entry.debug.source_chain == [source])
+                .count(),
+            1,
+            "{controls:?}; {:?}",
+            session.machine.cpu.executor().probe_counts()
+        );
+    }
     drop(session);
     // SAFETY: output owns the pipe's read descriptor.
     assert_eq!(

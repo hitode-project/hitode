@@ -385,6 +385,37 @@ impl Output {
             });
         }
         for record in batch.records {
+            if let TextRecord::Control(control) = record {
+                use text_records::{ControlKind, ControlText};
+                let text = match control.text {
+                    ControlText::Wide(text) => text,
+                    ControlText::Ansi(bytes) => super::super::fonts::control_text(ext, &bytes),
+                };
+                let (assigned, source_chain): (_, &'static [&'static str]) = match control.kind {
+                    ControlKind::WindowText => (Role::Hint, &["SetWindowText"]),
+                    ControlKind::MessageBox => (Role::Dialogue, &["MessageBox"]),
+                };
+                let rect = (control.kind == ControlKind::WindowText)
+                    .then(|| adv_drv::user::window(ext, control.window))
+                    .flatten()
+                    .map(|window| window.client.map(i64::from));
+                self.deliver(Entry {
+                    stream: key(images, control.caller, TextSource::Host),
+                    source: TextSource::Host,
+                    role: assigned,
+                    text,
+                    visible: None,
+                    ruby: Vec::new(),
+                    choices: Vec::new(),
+                    rect,
+                    debug: TextDebug {
+                        source_chain,
+                        steady_hits: 1,
+                        ..TextDebug::default()
+                    },
+                });
+                continue;
+            }
             if let TextRecord::Probe(hit) = record
                 && let Some(text) = hit.text
             {
