@@ -82,7 +82,8 @@ static int vertex_case(IDirect3DDevice9 *device)
                 FAILED(IDirect3DDevice9_BeginScene(device)) ||
                 FAILED(IDirect3DDevice9_SetFVF(device, fvf)) ||
                 FAILED(IDirect3DDevice9_SetStreamSource(device, 0, buffer, 0, stride))) return 16;
-            for (UINT glyph = 0; glyph < glyphs; ++glyph)
+            UINT revealed = frame == 0 ? 1 : glyphs;
+            for (UINT glyph = 0; glyph < revealed; ++glyph)
                 if (FAILED(IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLESTRIP, 4 * glyph, 2)))
                     return 17;
             if (FAILED(IDirect3DDevice9_EndScene(device)) ||

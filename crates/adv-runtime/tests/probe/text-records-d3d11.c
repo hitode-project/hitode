@@ -71,11 +71,12 @@ static int texture_case(ID3D11Device *device, ID3D11DeviceContext *context, IDXG
             DWORD *pixels = mapped.pData;
             write_color(model, &model, &rect, pixels);
             DWORD first = pixels[0];
+            unsigned revealed = frame == 0 ? 1 : 3;
             for (unsigned y = 0; y < 20; ++y) {
                 DWORD *row = (DWORD *)((BYTE *)pixels + mapped.RowPitch * y);
                 for (unsigned x = 0; x < 64; ++x) {
                     unsigned cell = x / 20;
-                    row[x] = cell == 0 ? first : cell < 3 ? 0xffff0000u | model[cell] : 0xff000000u;
+                    row[x] = cell == 0 ? first : cell < revealed ? 0xffff0000u | model[cell] : 0xff000000u;
                 }
             }
             ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)drawing, 0);
