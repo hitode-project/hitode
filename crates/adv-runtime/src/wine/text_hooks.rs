@@ -178,6 +178,7 @@ pub(super) fn enable(
     extent: [u32; 2],
     enabled: bool,
 ) {
+    ext.set_text_learning(enabled);
     if enabled {
         ext.get_or_default::<Option<Learning>>()
             .get_or_insert_with(|| Learning {
@@ -187,8 +188,8 @@ pub(super) fn enable(
             });
         ext.insert(ReadObserver(observe));
         ext.insert(WriteObserver(observe_write));
-        ext.insert(Some(adv_nt::file::ReadObserver(file_read)));
-        ext.insert(Some(BufferObserver(buffer_exposed)));
+        ext.insert(adv_nt::file::ReadObserver(file_read));
+        ext.insert(BufferObserver(buffer_exposed));
     } else if let Some(learning) = ext.remove::<Option<Learning>>().flatten() {
         for watch in learning.watched {
             cpu.unwatch_reads(watch.id);
@@ -198,8 +199,8 @@ pub(super) fn enable(
         }
         ext.remove::<ReadObserver>();
         ext.remove::<WriteObserver>();
-        ext.remove::<Option<adv_nt::file::ReadObserver>>();
-        ext.remove::<Option<BufferObserver>>();
+        ext.remove::<adv_nt::file::ReadObserver>();
+        ext.remove::<BufferObserver>();
     }
 }
 
@@ -446,12 +447,7 @@ pub(super) fn stream_site(ext: &Ext, setter: u32) -> u32 {
 }
 
 pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
-    if env
-        .ext
-        .try_get::<Option<Learning>>()
-        .and_then(Option::as_ref)
-        .is_none()
-    {
+    if !env.ext.text_learning() {
         return;
     }
     let anchor = host_anchor(env);
@@ -466,12 +462,7 @@ pub(super) fn font_ready(env: &mut Env<'_>, address: u32, bytes: &[u8]) {
 }
 
 pub(super) fn glyph_ready(env: &mut Env<'_>, address: u32, len: u32, code: GlyphCode) {
-    if env
-        .ext
-        .try_get::<Option<Learning>>()
-        .and_then(Option::as_ref)
-        .is_none()
-    {
+    if !env.ext.text_learning() {
         return;
     }
     let anchor = host_anchor(env);

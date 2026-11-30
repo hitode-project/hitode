@@ -551,9 +551,11 @@ mod tests {
             text_hooks::glyph_ready(&mut env, text, 16, text_hooks::GlyphCode::Unicode(0x3042))
         });
         measure(&mut || adv_machine::probes::buffer_exposed(&mut env, text, 16));
+        assert!(!env.ext.text_learning());
+        assert!(env.ext.try_get::<adv_nt::file::ReadObserver>().is_none());
         assert!(
             env.ext
-                .try_get::<Option<adv_nt::file::ReadObserver>>()
+                .try_get::<adv_machine::probes::BufferObserver>()
                 .is_none()
         );
         assert!(env.ext.try_get::<ObserveHostText>().is_none());

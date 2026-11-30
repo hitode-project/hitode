@@ -25,9 +25,18 @@ impl Hasher for TypeIdHasher {
 #[derive(Default)]
 pub struct Ext {
     map: HashMap<TypeId, Box<dyn Any>, BuildHasherDefault<TypeIdHasher>>,
+    text_learning: bool,
 }
 
 impl Ext {
+    pub fn set_text_learning(&mut self, enabled: bool) {
+        self.text_learning = enabled;
+    }
+
+    pub fn text_learning(&self) -> bool {
+        self.text_learning
+    }
+
     pub fn insert<T: 'static>(&mut self, v: T) {
         self.map.insert(TypeId::of::<T>(), Box::new(v));
     }

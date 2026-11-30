@@ -2064,11 +2064,10 @@ mod tests {
             .get_mut::<State>()
             .tables
             .insert("IDirect3DTexture9", 0);
-        e.ext.insert(Some(adv_machine::probes::BufferObserver(
-            |env, address, len| {
+        e.ext
+            .insert(adv_machine::probes::BufferObserver(|env, address, len| {
                 env.ext.get_or_default::<Observed>().0.push((address, len));
-            },
-        )));
+            }));
         let output = GuestPtr::new(alloc(&mut e, 4).unwrap());
         assert!(matches!(
             create_texture(
@@ -2099,6 +2098,13 @@ mod tests {
             )
             .unwrap();
         let mapped = GuestPtr::new(alloc(&mut e, 8).unwrap());
+        assert_eq!(texture_lock(&mut e, texture, 0, mapped, rectangle, 0), 0);
+        assert!(e.ext.try_get::<Observed>().is_none());
+        assert!(matches!(
+            texture_unlock_internal(&mut e, texture, 0),
+            Outcome::Return(0)
+        ));
+        e.ext.set_text_learning(true);
         assert_eq!(texture_lock(&mut e, texture, 0, mapped, rectangle, 0x10), 0);
         assert!(e.ext.try_get::<Observed>().is_none());
         assert!(matches!(

@@ -312,10 +312,8 @@ fn server_read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 fn observe_read(env: &mut Env<'_>, buffer: u32, count: u32) {
-    if let Some(observer) = env
-        .ext
-        .try_get::<Option<ReadObserver>>()
-        .and_then(Option::as_ref)
+    if env.ext.text_learning()
+        && let Some(observer) = env.ext.try_get::<ReadObserver>()
     {
         (observer.0)(env, buffer, count);
     }
