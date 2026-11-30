@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const FINGERPRINT_BYTES: usize = 16;
-const MAGIC: [u8; 4] = *b"TXH3";
+const MAGIC: [u8; 4] = *b"TXH4";
 const ENTRY_BYTES: usize = 26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl Recipe {
         bytes[..4].copy_from_slice(&MAGIC);
         bytes[4..8].copy_from_slice(&self.slot.to_le_bytes());
         bytes[8] = u8::from(self.timing == Timing::Outputs);
-        bytes[9] = self.position_slot.unwrap_or(0) as u8;
+        bytes[9] = self.position_slot.map_or(u8::MAX, |slot| slot as u8);
         bytes[10..18].copy_from_slice(&self.fingerprint.to_le_bytes());
         bytes[18..22].copy_from_slice(&self.stream_rva.to_le_bytes());
         bytes[22..26].copy_from_slice(&self.anchor_rva.unwrap_or(u32::MAX).to_le_bytes());
@@ -56,8 +56,8 @@ impl Recipe {
         if slot >= 256 || !slot.is_multiple_of(4) {
             return None;
         }
-        let position_slot = u32::from(bytes[9]);
-        if !position_slot.is_multiple_of(4) {
+        let position_slot = (bytes[9] != u8::MAX).then_some(u32::from(bytes[9]));
+        if position_slot.is_some_and(|slot| !slot.is_multiple_of(4)) {
             return None;
         }
         let timing = if bytes[8] == 0 {
@@ -68,7 +68,7 @@ impl Recipe {
         let anchor = u32::from_le_bytes(bytes[22..26].try_into().ok()?);
         Some(Self {
             slot,
-            position_slot: (position_slot != 0).then_some(position_slot),
+            position_slot,
             timing,
             fingerprint: u64::from_le_bytes(bytes[10..18].try_into().ok()?),
             stream_rva: u32::from_le_bytes(bytes[18..22].try_into().ok()?),

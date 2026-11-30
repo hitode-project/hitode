@@ -596,7 +596,7 @@ fn learned_guest_sentences_reach_the_local_stream_in_order_child() {
 fn restarting_skips_the_learned_anchor_and_still_learns_a_new_font() {
     let prefix =
         std::env::temp_dir().join(format!("adv-text-anchor-fixture-{}", std::process::id()));
-    for run in ["cold", "warm"] {
+    for run in ["cold", "warm", "reloaded"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -621,19 +621,20 @@ fn restarting_skips_the_learned_anchor_and_still_learns_a_new_font() {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn restarting_skips_the_learned_anchor_child() {
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
-    let warm = std::env::var("ADV_TEXT_TEST_RUN").as_deref() == Ok("warm");
+    let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
+    let cold = run == "cold";
     let mut learned = Vec::new();
     let batch = recorded_at(
         "text-probes.exe",
         false,
         false,
         Some(&prefix),
-        warm,
+        !cold,
         |session| {
             learned = session.take_layout_captures();
             assert_eq!(session.exhausted_text_observations(), 0);
             let writes = session.machine.cpu.executor().memory().learning_writes();
-            assert_eq!(writes.opened, u64::from(!warm));
+            assert_eq!(writes.opened, u64::from(cold));
         },
     );
     let learned_text: Vec<_> = learned.iter().map(|line| line.text.as_str()).collect();
@@ -645,7 +646,10 @@ fn restarting_skips_the_learned_anchor_child() {
             _ => None,
         })
         .collect();
-    if warm {
+    if run == "reloaded" {
+        assert!(learned.is_empty());
+        assert_eq!(steady, ["あい。", "あう。", "あえ。", "あお。"]);
+    } else if !cold {
         assert_eq!(learned_text, ["あお。"]);
         assert!(learned[0].learning_stops > 0);
         assert_eq!(steady, ["あい。", "あう。", "あえ。"]);

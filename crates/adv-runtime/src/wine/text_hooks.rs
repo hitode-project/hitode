@@ -657,9 +657,24 @@ impl Learning {
                         anchor,
                     },
                 );
+            } else {
+                self.remember(Site {
+                    pc: capture.caller - 5,
+                    text_slot: capture.text_slot - 4,
+                    position_slot: capture.position_slot.map(|slot| slot - 4),
+                    stream_site: capture.stream_site,
+                    anchor,
+                });
             }
             capture
         })
+    }
+
+    fn remember(&mut self, site: Site) {
+        self.learned.push(site);
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
     }
 
     fn watch_write(&mut self, cpu: &mut dyn Guest, target: WriteTarget) {
@@ -871,16 +886,13 @@ fn record_capture(ext: &mut Ext, captured: Option<LayoutCapture>) {
             captured.source,
             LayoutSource::TextChange | LayoutSource::Queue
         ) {
-            learning.learned.push(Site {
+            learning.remember(Site {
                 pc: captured.entry,
                 text_slot: captured.text_slot,
                 position_slot: captured.position_slot,
                 stream_site: captured.stream_site,
                 anchor: captured.anchor,
             });
-            if let Some(wake) = &learning.wake {
-                wake.signal();
-            }
         }
         learning.ready.push(captured);
     }
