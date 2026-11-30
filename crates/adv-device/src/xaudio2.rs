@@ -1242,7 +1242,7 @@ mod tests {
             for event in control.events() {
                 if event.object == 0x1000 && event.method == 0 && event.args[0] > 0 {
                     let req_frames = event.args[0] / 4;
-                    assert!(req_frames >= 235 && req_frames <= 441);
+                    assert!((235..=441).contains(&req_frames));
                     let pcm = vec![0.5f32; req_frames as usize * 2];
                     control.send(
                         0,
