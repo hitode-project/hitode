@@ -451,6 +451,8 @@ fn recorded_during(
                 | "shader"
                 | "blocks"
                 | "heap"
+                | "atlas11"
+                | "heap-vertices"
         ));
         std::fs::write(game.join(format!("text-hook-host-{form}")), []).unwrap();
     }
@@ -461,7 +463,10 @@ fn recorded_during(
         let font = include_bytes!("../../adv-device/tests/fixtures/font-resource-japanese-cff.otf");
         std::fs::write(game.join("cff.otf"), font).unwrap();
     }
-    if matches!(form.as_str(), "vertex" | "sprites" | "shader" | "heap") {
+    if matches!(
+        form.as_str(),
+        "vertex" | "sprites" | "shader" | "heap" | "texture" | "atlas11" | "heap-vertices"
+    ) {
         std::fs::write(
             game.join("text-atlas.bgra"),
             include_bytes!("fixtures/text-atlas.bgra"),
@@ -1182,8 +1187,22 @@ fn d3d9_atlas_preserves_source_order_across_reversed_sprites() {
 // spec: WINE-UNIX-8 WINE-UNIX-15
 #[cfg(feature = "gpu")]
 #[test]
-fn rewriting_d3d11_textures_uses_the_text_setter_after_learning() {
+fn bitmap_glyphs_pasted_into_a_d3d11_surface_keep_a_single_submission() {
     rebuilt_drawing_buffer("texture");
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn d3d11_atlas_rebuilds_mapped_vertices_each_frame() {
+    rebuilt_drawing_buffer("atlas11");
+}
+
+// spec: WINE-UNIX-8 WINE-UNIX-15
+#[cfg(feature = "gpu")]
+#[test]
+fn d3d11_atlas_learns_vertices_copied_from_the_heap() {
+    rebuilt_drawing_buffer("heap-vertices");
 }
 
 // spec: WINE-UNIX-8 WINE-UNIX-15
@@ -1245,13 +1264,17 @@ fn rebuilt_drawing_buffer_child() {
     let prefix = PathBuf::from(std::env::var_os("ADV_TEXT_TEST_PREFIX").unwrap());
     let run = std::env::var("ADV_TEXT_TEST_RUN").unwrap();
     let form = std::env::var("ADV_TEXT_TEST_HOST_FORM").unwrap();
-    let exe = if matches!(form.as_str(), "texture" | "shader" | "heap") {
+    let exe = if matches!(
+        form.as_str(),
+        "texture" | "shader" | "heap" | "atlas11" | "heap-vertices"
+    ) {
         "text-records-d3d11.exe"
     } else {
         "text-records-d3d9.exe"
     };
     let enabled = run != "off";
     let cursor = form == "cursor";
+    let heap = matches!(form.as_str(), "heap" | "heap-vertices");
     let frames_per_line = if cursor { 3 } else { 2 };
     let batch =
         recorded_during(
@@ -1339,7 +1362,7 @@ fn rebuilt_drawing_buffer_child() {
                 );
                 assert_eq!(session.presented_frames(), 3 * frames_per_line as u64);
                 if run == "cold" {
-                    if form == "heap" {
+                    if heap {
                         assert_eq!(
                             first.debug.source_chain,
                             ["drawing buffer", "guest copy", "producer store"]
@@ -1354,7 +1377,7 @@ fn rebuilt_drawing_buffer_child() {
                     );
                     let observations = if cursor {
                         4
-                    } else if form == "heap" {
+                    } else if heap {
                         3
                     } else {
                         2
