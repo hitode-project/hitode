@@ -1064,7 +1064,11 @@ pub enum ConflictSide {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "choice")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "choice"
+)]
 pub enum ConflictResolution {
     /// Keep local save active (valid ONLY for `ConflictKind::LocalVsRemote`).
     KeepLocal,
@@ -1109,7 +1113,11 @@ pub struct CompatMismatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "choice")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "choice"
+)]
 pub enum CompatResolution {
     /// Save the incompatible remote revision into a separate save set and keep
     /// the local set untouched (recording `remote_rev_id` as forked so sync does
@@ -1123,7 +1131,11 @@ pub enum CompatResolution {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "action")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "action"
+)]
 pub enum SetSyncOutcome {
     UpToDate {
         sync_set_id: String,
@@ -5294,5 +5306,70 @@ mod tests {
             ..bad_rev
         };
         assert!(validate_remote_revision(&bad_parents).is_err());
+    }
+
+    // spec: HOST-SAVE-8
+    #[test]
+    fn frontend_sync_serde_contract_matches_typescript_wire_shapes() {
+        // Deserialize exact camelCase payloads emitted by SyncConflictPanel.svelte.
+        let keep_both: ConflictResolution = serde_json::from_str(
+            r#"{"choice":"keepBoth","launchSide":"remote","remoteRevId":"rev_r1","forkSetName":"Backup"}"#,
+        )
+        .expect("keepBoth camelCase wire shape");
+        assert_eq!(
+            keep_both,
+            ConflictResolution::KeepBoth {
+                launch_side: ConflictSide::Remote,
+                remote_rev_id: Some("rev_r1".into()),
+                fork_set_name: Some("Backup".into()),
+            }
+        );
+
+        let keep_all: ConflictResolution = serde_json::from_str(
+            r#"{"choice":"keepAllRemote","launchRevId":"rev_r2","forkSetNames":{"rev_r1":"Mac"}}"#,
+        )
+        .expect("keepAllRemote camelCase wire shape");
+        assert!(matches!(
+            keep_all,
+            ConflictResolution::KeepAllRemote { launch_rev_id, .. } if launch_rev_id == "rev_r2"
+        ));
+
+        let use_remote: ConflictResolution =
+            serde_json::from_str(r#"{"choice":"useRemote","revId":"rev_r1"}"#)
+                .expect("useRemote camelCase wire shape");
+        assert_eq!(
+            use_remote,
+            ConflictResolution::UseRemote {
+                rev_id: Some("rev_r1".into())
+            }
+        );
+
+        let fork_compat: CompatResolution =
+            serde_json::from_str(r#"{"choice":"forkRemote","forkSetName":"JP Edition"}"#)
+                .expect("forkRemote camelCase wire shape");
+        assert_eq!(
+            fork_compat,
+            CompatResolution::ForkRemote {
+                fork_set_name: Some("JP Edition".into())
+            }
+        );
+
+        // Serialize SetSyncOutcome and verify exact camelCase keys read by TypeScript.
+        let pulled = serde_json::to_value(SetSyncOutcome::Pulled {
+            sync_set_id: "default".into(),
+            local_set_id: "set_1".into(),
+            rev_id: "rev_2".into(),
+            from_device_name: "iPhone".into(),
+            blobs_downloaded: 3,
+            materialized: true,
+        })
+        .unwrap();
+        assert_eq!(pulled["action"], "pulled");
+        assert_eq!(pulled["syncSetId"], "default");
+        assert_eq!(pulled["localSetId"], "set_1");
+        assert_eq!(pulled["revId"], "rev_2");
+        assert_eq!(pulled["fromDeviceName"], "iPhone");
+        assert_eq!(pulled["blobsDownloaded"], 3);
+        assert_eq!(pulled["materialized"], true);
     }
 }

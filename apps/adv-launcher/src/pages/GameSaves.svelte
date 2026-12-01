@@ -757,7 +757,7 @@
 
           <!-- Section 2.5: Cross-Device Sync (LAN + Cloud) -->
           {#if syncInfo}
-            {@const hasLan = syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox}
+            {@const hasLan = syncInfo.lanEnabled && (syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox)}
             {@const hasCloud = syncInfo.cloudEnabled}
             <section class="sec">
               <div class="sec-head">

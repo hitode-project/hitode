@@ -456,7 +456,7 @@ export class LaunchFlow {
         // Unable to inspect sync state: fall through to local launch.
       }
       if (!this.#alive || this.view !== "prepare") return;
-      if (info && (info.hasPendingInbox || (info.lanEnabled && info.pairedPeerCount > 0))) {
+      if (info && info.lanEnabled && (info.hasPendingInbox || info.pairedPeerCount > 0)) {
         try {
           const summary = await syncGameLan(id, true);
           if (!this.#alive || this.view !== "prepare") return;

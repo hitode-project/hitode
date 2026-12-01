@@ -95,7 +95,11 @@ fn lock_cloud_state() -> std::sync::MutexGuard<'static, ()> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 pub enum CloudBackendConfig {
     None,
     WebDav {
@@ -3580,5 +3584,74 @@ mod tests {
             export_cloud_passphrase(&dev_c.data_dir).unwrap().as_deref(),
             Some(k1.as_str())
         );
+    }
+
+    // spec: HOST-SAVE-10
+    #[test]
+    fn frontend_cloud_serde_contract_matches_typescript_wire_shapes() {
+        // Deserialize exact camelCase WebDAV & S3 CloudConfigureInput sent by SaveSync.svelte.
+        let dav: CloudConfigureInput = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "backend": {
+                    "kind": "webDav",
+                    "url": "http://192.168.1.5:5005/dav",
+                    "username": "alice",
+                    "allowInsecureHttp": true
+                },
+                "encrypt": true,
+                "autoSyncOnLaunch": true,
+                "autoSyncOnExit": false,
+                "webdavPassword": "pw",
+                "s3SecretAccessKey": null,
+                "passphrase": "key",
+                "clearPassphrase": false
+            }"#,
+        )
+        .expect("webDav camelCase wire shape");
+        assert!(matches!(
+            dav.backend,
+            CloudBackendConfig::WebDav {
+                allow_insecure_http: true,
+                ..
+            }
+        ));
+
+        let s3: CloudConfigureInput = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "backend": {
+                    "kind": "s3",
+                    "endpoint": "https://r2.example.com",
+                    "region": "auto",
+                    "bucket": "hitode-saves",
+                    "prefix": "saves",
+                    "accessKeyId": "AKIA123",
+                    "forcePathStyle": false,
+                    "allowInsecureHttp": true
+                },
+                "encrypt": true,
+                "autoSyncOnLaunch": true,
+                "autoSyncOnExit": true,
+                "s3SecretAccessKey": "secret",
+                "passphrase": "key"
+            }"#,
+        )
+        .expect("s3 camelCase wire shape");
+        assert!(matches!(
+            s3.backend,
+            CloudBackendConfig::S3 {
+                ref access_key_id,
+                force_path_style: false,
+                allow_insecure_http: true,
+                ..
+            } if access_key_id == "AKIA123"
+        ));
+
+        let encoded_s3 = serde_json::to_value(&s3.backend).unwrap();
+        assert_eq!(encoded_s3["kind"], "s3");
+        assert_eq!(encoded_s3["accessKeyId"], "AKIA123");
+        assert_eq!(encoded_s3["forcePathStyle"], false);
+        assert_eq!(encoded_s3["allowInsecureHttp"], true);
     }
 }
