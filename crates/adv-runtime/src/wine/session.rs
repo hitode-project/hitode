@@ -35,7 +35,8 @@ pub use registry::{
 };
 pub use saves::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, SaveAnchor,
-    SaveEntryKind, SaveObservation, SaveTrackingContext, find_ci_child, normalize_nfc,
+    SaveEntryKind, SaveObservation, SaveTrackingContext, find_ci_child, is_known_save_dir_name,
+    normalize_nfc,
 };
 
 /// Whether the in-process Wine server has been started in this process.

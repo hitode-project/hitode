@@ -1171,9 +1171,70 @@ fn resolve_ci_path(base: &Path, parts: &[&str]) -> Option<PathBuf> {
     Some(cur)
 }
 
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
+    adv_shell::is_known_save_dir_name(name)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
+    let lower = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "save" | "saves" | "sav" | "saved" | "savedata" | "save_data" | "userdata"
+    ) || lower.starts_with("savedata")
+        || lower.starts_with("save_data")
+        || lower.starts_with("userdata")
+        || lower.starts_with("save_")
+        || lower.starts_with("save-")
+}
+
+/// Checks whether `dir` contains any non-OS-junk file and returns the newest mtime.
+fn inspect_probe_dir(dir: &Path) -> (bool, std::time::SystemTime) {
+    let mut has_files = false;
+    let mut latest = std::time::UNIX_EPOCH;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "thumbs.db" | ".ds_store" | "desktop.ini" | "icon\r"
+                ) {
+                    continue;
+                }
+                has_files = true;
+                if let Ok(mtime) = entry.metadata().and_then(|m| m.modified())
+                    && mtime > latest
+                {
+                    latest = mtime;
+                }
+            }
+        }
+    }
+    (has_files, latest)
+}
+
 /// Lightweight cold-start probe for games that have never been played in Hitode
-/// yet: looks for common in-folder save directories and Silky's Plus installer
-/// state (`HOST-SAVE-5`).
+/// yet: looks for common in-folder save directories (including localized
+/// variants like `savedatacn`) and Silky's Plus installer state (`HOST-SAVE-5`).
 pub fn static_candidates(
     game_folder: &Path,
     exe: &str,
@@ -1181,20 +1242,45 @@ pub fn static_candidates(
     now_ms: u64,
 ) -> Vec<TrackedCandidate> {
     let mut out = Vec::new();
-    for name in ["save", "savedata", "sav", "userdata"] {
-        if let Some(found) = find_ci_child(game_folder, name)
-            && fs::symlink_metadata(&found)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-            && let Some(actual) = found.file_name().and_then(|n| n.to_str())
-        {
-            out.push(TrackedCandidate {
-                anchor: Anchor::GameDir,
-                path: normalize_nfc(actual),
-                kind: LocationKind::Directory,
-                reason: CandidateReason::StaticProbe,
-                last_seen_at: now_ms,
-            });
+    let mut dir_hits: Vec<(bool, std::time::SystemTime, String)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(game_folder) {
+        for entry in entries.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Some(actual) = entry.file_name().to_str().map(normalize_nfc) else {
+                continue;
+            };
+            if !is_known_save_dir_name(&actual) {
+                continue;
+            }
+            let (has_files, latest) = inspect_probe_dir(&entry.path());
+            dir_hits.push((has_files, latest, actual));
         }
+    }
+    // When at least one save folder already holds files (e.g. `savedatacn` in a
+    // CN-patched game beside an empty leftover `savedata`), omit empty siblings
+    // and rank the most recently written save folder first.
+    let any_nonempty = dir_hits.iter().any(|(has_files, _, _)| *has_files);
+    if any_nonempty {
+        dir_hits.retain(|(has_files, _, _)| *has_files);
+    }
+    dir_hits.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+    });
+    for (_, _, name) in dir_hits {
+        out.push(TrackedCandidate {
+            anchor: Anchor::GameDir,
+            path: name,
+            kind: LocationKind::Directory,
+            reason: CandidateReason::StaticProbe,
+            last_seen_at: now_ms,
+        });
     }
 
     // Silky's Plus `<exe>_inst.xml` template places saves in `%APPDATA%\SilkysPlus\<stem>`.
@@ -1536,6 +1622,25 @@ async fn add_manual_location_impl(
                             || (kind == LocationKind::Directory
                                 && ci_is_under(&cand.path, &clean))))
                 });
+                let mut absorbed_files = Vec::new();
+                if kind == LocationKind::Directory {
+                    profile.locations.retain(|loc| {
+                        let absorb = loc.source == TrackSource::Auto
+                            && !loc.shared_split
+                            && loc.anchor == anchor
+                            && !ci_eq(&loc.path, &clean)
+                            && ci_is_under(&loc.path, &clean);
+                        if absorb {
+                            absorbed_files.extend(loc.observed_files.iter().cloned());
+                            if loc.kind == LocationKind::File {
+                                absorbed_files.push(loc.path.clone());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
                 if let Some(existing) = profile
                     .locations
                     .iter_mut()
@@ -1545,18 +1650,21 @@ async fn add_manual_location_impl(
                     existing.source = TrackSource::Manual;
                     existing.enabled = true;
                     existing.last_seen_at = now;
+                    merge_observed_files(&mut existing.observed_files, &absorbed_files);
                 } else {
+                    let mut observed_files = if kind == LocationKind::File {
+                        vec![clean.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    merge_observed_files(&mut observed_files, &absorbed_files);
                     profile.locations.push(TrackedLocation {
                         anchor,
                         path: clean.clone(),
                         kind,
                         source: TrackSource::Manual,
                         enabled: true,
-                        observed_files: if kind == LocationKind::File {
-                            vec![clean.clone()]
-                        } else {
-                            Vec::new()
-                        },
+                        observed_files,
                         last_seen_at: now,
                         write_count: 0,
                         shared_split: false,
@@ -2125,6 +2233,17 @@ mod tests {
         assert_eq!(
             sanitize_rel_path(r"save\slot01.dat").unwrap(),
             "save/slot01.dat"
+        );
+
+        // Populated localized `savedatacn` beats an empty leftover `savedata`.
+        fs::create_dir_all(game_dir.join("savedatacn")).unwrap();
+        fs::write(game_dir.join("savedatacn/slot01.sav"), b"cn-save").unwrap();
+        let probed_cn = static_candidates(&game_dir, "demo.exe", &drive_c, 43);
+        assert_eq!(probed_cn[0].anchor, Anchor::GameDir);
+        assert_eq!(probed_cn[0].path, "savedatacn");
+        assert!(
+            probed_cn.iter().all(|c| !ci_eq(&c.path, "SaveData")),
+            "empty leftover SaveData should not shadow populated savedatacn: {probed_cn:?}"
         );
 
         let _ = fs::remove_dir_all(root);

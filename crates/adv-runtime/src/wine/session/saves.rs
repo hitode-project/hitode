@@ -21,16 +21,22 @@ use super::{Config, Host, Shared, Time};
 const MAX_AUTO_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum size of any single unwritten file inside an auto-promoted directory (4 MiB).
 const MAX_UNWRITTEN_FILE_BYTES: u64 = 4 * 1024 * 1024;
-/// Maximum combined size of unwritten files inside an auto-promoted directory (16 MiB).
+/// Larger single unwritten file ceiling inside explicitly save-named directories (16 MiB).
+const MAX_KNOWN_SAVE_DIR_UNWRITTEN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum combined size of unwritten files inside an auto-promoted `GameDir` directory (16 MiB).
 const MAX_UNWRITTEN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum combined size of unwritten files inside non-`GameDir` prefix save folders (64 MiB).
+const MAX_PREFIX_UNWRITTEN_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Tighter ceiling for unwritten files inside non-save-named `GameDir` subdirectories (2 MiB).
 const MAX_GAMEDIR_OTHER_UNWRITTEN_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum count of unwritten files inside non-save-named `GameDir` subdirectories.
 const MAX_GAMEDIR_OTHER_UNWRITTEN_FILES: usize = 8;
 /// Maximum total size of an auto-promoted directory (128 MiB).
 const MAX_AUTO_DIR_BYTES: u64 = 128 * 1024 * 1024;
-/// Maximum entries inspected before refusing whole-directory promotion.
+/// Maximum entries inspected before refusing whole-directory promotion for generic directories.
 const MAX_DIR_INSPECT_ENTRIES: usize = 512;
+/// Maximum entries inspected for explicitly save-named or prefix directories with many save slots.
+const MAX_SAVE_DIR_INSPECT_ENTRIES: usize = 2048;
 
 /// Portable logical root for a tracked save location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -966,11 +972,96 @@ fn is_unwritten_asset_ext(ext: &str) -> bool {
     )
 }
 
-fn is_known_save_dir_name(rel_dir: &str) -> bool {
+/// Returns `true` when the leaf directory name clearly denotes a save folder,
+/// including localized and fan-patch variants such as `savedatacn`,
+/// `savedata_chs`, `save_cn`, `userdata_cn`, or `krkr_savedata`.
+pub fn is_known_save_dir_name(rel_dir: &str) -> bool {
     let leaf = rel_dir.rsplit('/').next().unwrap_or(rel_dir);
+    let lower = leaf.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "save"
+            | "saves"
+            | "sav"
+            | "saved"
+            | "savedata"
+            | "save_data"
+            | "save-data"
+            | "userdata"
+            | "user_data"
+            | "user-data"
+            | "savedgames"
+            | "saved_games"
+            | "saved-games"
+    ) {
+        return true;
+    }
+    if [
+        "savedata",
+        "save_data",
+        "save-data",
+        "userdata",
+        "user_data",
+        "user-data",
+        "savedgames",
+        "saved_games",
+        "saved-games",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    for stem in ["save", "saves", "sav"] {
+        if let Some(rest) = lower.strip_prefix(stem)
+            && !rest.is_empty()
+            && (rest.starts_with(['_', '-', '.'])
+                || rest.bytes().all(|b| b.is_ascii_digit())
+                || matches!(
+                    rest,
+                    "cn" | "chs"
+                        | "cht"
+                        | "zh"
+                        | "sc"
+                        | "tc"
+                        | "en"
+                        | "eng"
+                        | "jp"
+                        | "jpn"
+                        | "kr"
+                        | "kor"
+                        | "hd"
+                        | "steam"
+                        | "plus"
+                        | "ex"
+                        | "dx"
+                        | "new"
+                        | "data"
+                ))
+        {
+            return true;
+        }
+    }
+    [
+        "_savedata",
+        "-savedata",
+        "_save_data",
+        "-save-data",
+        "_save",
+        "-save",
+        "_saves",
+        "-saves",
+        "_userdata",
+        "-userdata",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+fn is_os_junk_filename(lower_name: &str) -> bool {
     matches!(
-        leaf.to_ascii_lowercase().as_str(),
-        "save" | "savedata" | "saves" | "sav" | "userdata" | "save_data" | "saved"
+        lower_name,
+        "thumbs.db" | ".ds_store" | "desktop.ini" | "icon\r"
     )
 }
 
@@ -1022,14 +1113,16 @@ fn inspect_directory_safety(
         return DirSafety::Unsafe;
     }
 
+    let known_save_dir = is_known_save_dir_name(rel_dir);
     let active_lower: HashSet<String> = active_rel_files
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    // Never promote a directory that contains untouched non-empty subdirectories
-    // (prevents swallowing sibling games under `Brand/` or untouched asset
-    // subfolders under `GameDir/system/`).
-    if !all_nonempty_subdirs_have_writes(host_dir, rel_dir, &active_lower) {
+    // For generic directories (such as `AppData/Roaming/Brand/` or `GameDir/system/`),
+    // never promote when untouched non-empty subdirectories exist. Explicitly save-named
+    // directories (like `savedata` or `savedatacn`) may legitimately contain untouched
+    // slot/thumbnail subfolders; their contents are still recursively inspected below.
+    if !known_save_dir && !all_nonempty_subdirs_have_writes(host_dir, rel_dir, &active_lower) {
         return DirSafety::Unsafe;
     }
 
@@ -1042,8 +1135,24 @@ fn inspect_directory_safety(
             file_name.rsplit_once('.').map(|(_, ext)| ext.to_owned())
         })
         .collect();
-    let strict_gamedir_extensions =
-        anchor == SaveAnchor::GameDir && !is_known_save_dir_name(rel_dir);
+    let strict_gamedir_extensions = anchor == SaveAnchor::GameDir && !known_save_dir;
+    let max_entries = if known_save_dir || anchor != SaveAnchor::GameDir {
+        MAX_SAVE_DIR_INSPECT_ENTRIES
+    } else {
+        MAX_DIR_INSPECT_ENTRIES
+    };
+    let max_unwritten_file = if known_save_dir {
+        MAX_KNOWN_SAVE_DIR_UNWRITTEN_FILE_BYTES
+    } else {
+        MAX_UNWRITTEN_FILE_BYTES
+    };
+    let max_unwritten_total = if known_save_dir {
+        MAX_AUTO_DIR_BYTES
+    } else if anchor != SaveAnchor::GameDir {
+        MAX_PREFIX_UNWRITTEN_TOTAL_BYTES
+    } else {
+        MAX_UNWRITTEN_TOTAL_BYTES
+    };
 
     let mut stack: Vec<(PathBuf, String)> = vec![(host_dir.to_path_buf(), rel_dir.to_owned())];
     let mut visited = 0usize;
@@ -1061,7 +1170,7 @@ fn inspect_directory_safety(
                 return DirSafety::Unsafe;
             };
             visited += 1;
-            if visited > MAX_DIR_INSPECT_ENTRIES {
+            if visited > max_entries {
                 return DirSafety::Unsafe;
             }
             let Ok(kind) = entry.file_type() else {
@@ -1077,6 +1186,9 @@ fn inspect_directory_safety(
                 stack.push((entry.path(), child_rel));
             } else if kind.is_file() {
                 let lower = name_nfc.to_ascii_lowercase();
+                if is_os_junk_filename(&lower) {
+                    continue;
+                }
                 let ext = lower.rsplit_once('.').map(|(_, ext)| ext);
                 if ext.is_some_and(is_executable_or_system_ext) {
                     return DirSafety::Unsafe;
@@ -1090,11 +1202,11 @@ fn inspect_directory_safety(
                         return DirSafety::Unsafe;
                     }
                     unwritten_files += 1;
-                    if len > MAX_UNWRITTEN_FILE_BYTES {
+                    if len > max_unwritten_file {
                         return DirSafety::Unsafe;
                     }
                     unwritten_bytes = unwritten_bytes.saturating_add(len);
-                    if unwritten_bytes > MAX_UNWRITTEN_TOTAL_BYTES {
+                    if unwritten_bytes > max_unwritten_total {
                         return DirSafety::Unsafe;
                     }
                     if strict_gamedir_extensions {
@@ -1200,7 +1312,7 @@ fn rollup_anchor(
         let mut merged_any = false;
         for (up, children) in parent_groups {
             let has_direct_file = by_parent.contains_key(&up);
-            if children.len() < 2 && !has_direct_file {
+            if children.len() < 2 && !has_direct_file && !is_known_save_dir_name(&up) {
                 continue;
             }
             let Some(host_up) = dir_hosts.get(&up) else {
@@ -2117,6 +2229,54 @@ mod tests {
                 path: "system/config.ini".into(),
                 kind: SaveEntryKind::File,
                 observed_files: vec!["system/config.ini".into()],
+            }]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: WINE-SES-16
+    #[test]
+    fn localized_savedatacn_with_many_slots_subfolders_and_ds_store_promotes_to_directory() {
+        assert!(is_known_save_dir_name("savedata"));
+        assert!(is_known_save_dir_name("savedatacn"));
+        assert!(is_known_save_dir_name("SaveData_CHS"));
+        assert!(is_known_save_dir_name("save_cn"));
+        assert!(is_known_save_dir_name("krkr_savedata"));
+        assert!(!is_known_save_dir_name("system"));
+        assert!(!is_known_save_dir_name("data"));
+        assert!(!is_known_save_dir_name("saver"));
+        assert!(!is_known_save_dir_name("saving"));
+
+        let root = unique_dir("savedatacn");
+        let game = root.join("game");
+        let drive_c = root.join("drive_c");
+        let save_cn = game.join("savedatacn");
+        fs::create_dir_all(save_cn.join("slot01")).unwrap();
+        fs::create_dir_all(save_cn.join("slot02")).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+
+        // Populate 12 pre-existing mixed-extension save files + macOS .DS_Store + untouched slot02.
+        fs::write(save_cn.join(".DS_Store"), b"finder").unwrap();
+        for i in 0..12 {
+            fs::write(save_cn.join(format!("save{i:02}.dat")), b"slot").unwrap();
+            fs::write(save_cn.join(format!("thumb{i:02}.bmp")), b"BM").unwrap();
+        }
+        fs::write(save_cn.join("slot02/data.sav"), b"old-slot").unwrap();
+        fs::write(save_cn.join("slot01/data.sav"), b"new-slot").unwrap();
+
+        let mut journal = WriteJournal::default();
+        journal.record_write(save_cn.join("slot01/data.sav"));
+
+        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let obs = settle_files_and_raw_registry(&journal, &ctx, None);
+
+        assert_eq!(
+            obs.entries,
+            vec![ObservedEntry {
+                anchor: SaveAnchor::GameDir,
+                path: "savedatacn".into(),
+                kind: SaveEntryKind::Directory,
+                observed_files: vec!["savedatacn/slot01/data.sav".into()],
             }]
         );
         let _ = fs::remove_dir_all(root);
