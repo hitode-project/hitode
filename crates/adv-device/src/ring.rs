@@ -189,13 +189,19 @@ impl RingVoice {
     pub(crate) fn phase_q32(&self) -> u64 {
         self.phase
     }
-    /// Monotonic source byte frontier committed into host staging and never reread.
+    /// Monotonic source byte frontier committed into host staging (for staged
+    /// rings) or consumed by the resampler (for unbuffered rings), and never
+    /// reread from guest memory.
     pub(crate) fn total_write_position(&self) -> u64 {
-        if self.playing && !self.staged.is_empty() {
-            self.staged_end.max(self.phase >> 32) * u64::from(self.align())
-        } else {
-            self.total_position()
+        let mut frame = self.phase >> 32;
+        if self.playing {
+            frame = if self.staged.is_empty() {
+                frame.max(self.converter_frame)
+            } else {
+                frame.max(self.staged_end)
+            };
         }
+        frame * u64::from(self.align())
     }
     pub fn minimum_position(&self) -> u64 {
         self.minimum_position

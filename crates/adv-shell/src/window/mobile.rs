@@ -18,7 +18,7 @@ pub use input::GameContainer;
 pub use input::TouchAction;
 #[cfg(target_os = "android")]
 type SurfaceSink = Box<dyn Fn(Option<NonNull<ndk_sys::ANativeWindow>>) -> Result<(), String>>;
-use crate::mobile::{Gesture, Gestures, TouchMode};
+use crate::mobile::{Button, ButtonState, Gesture, Gestures, TouchMode};
 
 /// What the game view tells its host.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +27,8 @@ pub enum ViewEvent {
     Layout(crate::mobile::Layout),
     /// A three-finger tap asked for the keyboard.
     Keyboard,
+    /// A long-press drag latched and asks for a light tactile tick.
+    Haptic,
     /// Where the host draws the trackpad cursor, in view pixels; None hides
     /// it. iOS draws it in the game view itself.
     Cursor(Option<(f32, f32)>),
@@ -69,8 +71,8 @@ pub struct GameView {
     cursor: Cell<(f32, f32)>,
     /// True while a gamepad stick moved the cursor, so it renders even in direct touch mode.
     gamepad_cursor: Cell<bool>,
-    /// MK_ flags of buttons held through `mouse_button`.
-    buttons: Cell<u32>,
+    /// MK_ flags of buttons held via overlay buttons and touch gestures.
+    buttons: Cell<ButtonState>,
     listener: RefCell<Option<Listener>>,
     /// The dialogs last sent to the listener.
     dialogs: RefCell<adv_runtime::DialogSet>,
@@ -121,7 +123,7 @@ impl GameView {
             mode: Cell::new(TouchMode::Direct),
             cursor: Cell::new((0.0, 0.0)),
             gamepad_cursor: Cell::new(false),
-            buttons: Cell::new(0),
+            buttons: Cell::new(ButtonState::default()),
             listener: RefCell::new(None),
             dialogs: RefCell::default(),
             menu: RefCell::default(),
@@ -265,12 +267,23 @@ impl GameView {
             self.show_cursor();
         }
         let now = self.now();
+        let before_deadline = self.gestures.borrow().deadline();
+        let before_events = self.events.borrow().len();
         let gestures = self
             .gestures
             .borrow_mut()
             .update(pointer, action, x, y, now);
         for gesture in gestures {
             self.gesture(gesture);
+        }
+        // Arm the main-loop timer when a touch schedules a gesture deadline
+        // (e.g. long press on TouchAction::Down) without emitting an event.
+        let after_deadline = self.gestures.borrow().deadline();
+        if self.events.borrow().len() == before_events
+            && after_deadline.is_some()
+            && after_deadline != before_deadline
+        {
+            self.signal_wake();
         }
     }
     /// View pixels per point, for the gesture distances.
@@ -329,14 +342,14 @@ impl GameView {
             (2, false) => (0x10, 0x208),
             _ => return,
         };
-        let held = self.buttons.get();
-        if down == (held & flag != 0) {
+        let mut state = self.buttons.get();
+        let Some((prev, next)) = state.set_overlay(flag, down) else {
+            self.buttons.set(state);
             return;
-        }
-        let buttons = if down { held | flag } else { held & !flag };
-        self.buttons.set(buttons);
+        };
+        self.buttons.set(state);
         let at = self.cursor_position();
-        for (message, wparam) in [(0x200, held), (message, buttons)] {
+        for (message, wparam) in [(0x200, prev), (message, next)] {
             self.mouse(message, wparam, at);
         }
     }
@@ -384,11 +397,11 @@ impl GameView {
         self.cursor.set((nx, ny));
         self.gamepad_cursor.set(true);
         self.show_cursor();
-        self.mouse(0x200, self.buttons.get(), self.cursor_position());
+        self.mouse(0x200, self.buttons.get().held(), self.cursor_position());
     }
     fn release_buttons(&self) {
         for (flag, button) in [(1, 0), (2, 1), (0x10, 2)] {
-            if self.buttons.get() & flag != 0 {
+            if self.buttons.get().overlay() & flag != 0 {
                 self.mouse_button_code(button, false);
             }
         }
@@ -398,6 +411,7 @@ impl GameView {
         let rectangle = self.frame_rectangle();
         match gesture {
             Gesture::Keyboard => return self.notify(ViewEvent::Keyboard),
+            Gesture::Haptic => return self.notify(ViewEvent::Haptic),
             Gesture::Move(dx, dy) if self.mode.get() == TouchMode::Trackpad => {
                 let (sx, sy) = crate::mobile::touch::magnification_in(rectangle, canvas);
                 let (x, y) = self.cursor.get();
@@ -414,9 +428,24 @@ impl GameView {
             }
             _ => {}
         }
-        let (buttons, message) =
-            crate::mobile::mouse(gesture, self.cursor_position(), self.buttons.get());
-        self.buttons.set(buttons);
+        let prev_held = match gesture {
+            Gesture::Press(button) | Gesture::Release(button) => {
+                let flag = match button {
+                    Button::Left => 1,
+                    Button::Right => 2,
+                };
+                let down = matches!(gesture, Gesture::Press(_));
+                let mut state = self.buttons.get();
+                let changed = state.set_gesture(flag, down);
+                self.buttons.set(state);
+                let Some((prev, _)) = changed else {
+                    return;
+                };
+                prev
+            }
+            _ => self.buttons.get().held(),
+        };
+        let (_, message) = crate::mobile::mouse(gesture, self.cursor_position(), prev_held);
         if let Some((message, wparam, lparam)) = message {
             self.mouse(message, wparam, lparam);
         }
@@ -505,15 +534,18 @@ impl GameView {
     pub(crate) fn hub(&self) -> &Self {
         self
     }
+    fn signal_wake(&self) {
+        if let Some(wake) = self.wake.borrow().as_ref() {
+            wake.signal();
+        }
+    }
     pub(crate) fn push(&self, event: Event) {
         if self.events.borrow().len() == 4096 {
             *self.error.borrow_mut() = Some("mobile input queue capacity exceeded".into());
         } else {
             self.events.borrow_mut().push(event);
         }
-        if let Some(wake) = self.wake.borrow().as_ref() {
-            wake.signal();
-        }
+        self.signal_wake();
     }
     pub(crate) fn activate(&self, active: bool) {
         self.active.set(active);
@@ -529,7 +561,7 @@ impl GameView {
     pub(crate) fn pause(&self, paused: bool) {
         self.paused.set(paused);
         self.gestures.borrow_mut().set_mode(self.mode.get());
-        self.buttons.set(0);
+        self.buttons.set(ButtonState::default());
         self.events.borrow_mut().retain(|event| {
             !matches!(
                 event,

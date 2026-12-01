@@ -176,6 +176,7 @@ export const messages: Record<string, [string, string]> = {
   "找不到文件夹": ["Folder not found", "フォルダーが見つかりません"],
   "找不到游戏文件": ["Game file not found", "ゲームファイルが見つかりません"],
   "缺少 {0}：这是 Hitode 不提供的 Windows 组件。如果这个程序是启动器或正版验证程序，请改为启动游戏本体。": ["Missing {0}: Hitode does not provide this Windows component. If this program is a launcher or license check, start the game itself instead.", "{0} がありません。Hitode が提供していない Windows コンポーネントです。このプログラムがランチャーや認証プログラムの場合は、ゲーム本体を起動してください。"],
+  "需要 .NET 运行时（Wine Mono）：Hitode 不内置 .NET 组件。如果这个程序是启动器，请改为直接启动游戏本体。": ["Requires the .NET runtime (Wine Mono): Hitode does not include .NET. If this program is a launcher, start the game itself instead.", ".NET ランタイム（Wine Mono）が必要です。Hitode には .NET コンポーネントが含まれていません。このプログラムがランチャーの場合は、ゲーム本体を直接起動してください。"],
   "需要 {0} 运行库（缺少 {1}）": ["Requires {0} runtime (missing {1})", "{0} ランタイムが必要です（{1} がありません）"],
   "从微软官方获取并安装到共享环境，所有游戏只需一次。": ["Downloads from Microsoft and installs into the shared environment once for all games.", "Microsoft 公式から取得して共有環境にインストールします。全ゲーム共通で一度だけです。"],
   "正在安装运行库": ["Installing runtime", "ランタイムをインストール中"],

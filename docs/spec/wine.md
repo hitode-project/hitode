@@ -634,7 +634,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-2 Shared mixer
 
-**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow its play cursor and playback clock.
+**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow the mixer's consumed source frontier, including resampler lookahead, rather than trailing downstream playback delay.
 **Verification**: Test
 
 ### WINE-AUD-3 Period waits
@@ -904,7 +904,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-XAUDIO-3 Callback delivery
 
-**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Late callbacks MUST NOT stall device consumption.
+**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes when queued audio falls below streaming headroom. Late callbacks MUST NOT stall device consumption.
 **Verification**: Test
 
 ### WINE-XAUDIO-4 Native volume meter

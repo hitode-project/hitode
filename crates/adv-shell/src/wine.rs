@@ -1299,9 +1299,19 @@ fn drive(
     } else {
         outcome.exit_code.unwrap_or(0) as u8
     };
-    let missing_dll = (outcome.exit_code == Some(STATUS_DLL_NOT_FOUND))
-        .then(|| session.missing_import())
-        .flatten();
+    let missing_dll = if outcome.exit_code == Some(STATUS_DLL_NOT_FOUND) {
+        session.missing_import()
+    } else if !user_closed
+        && !user_force_closed
+        && metrics.performance.run_frames == 0
+        && outcome.failure.is_none()
+        && outcome.exit_code.is_some_and(|code| code != 0)
+        && session.missing_dotnet_runtime(outcome.exit_code)
+    {
+        Some("mscoree.dll".to_owned())
+    } else {
+        None
+    };
     let summary = build_run_summary(
         options,
         &session,

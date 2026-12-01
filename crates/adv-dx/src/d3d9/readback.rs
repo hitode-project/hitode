@@ -204,6 +204,12 @@ pub(super) fn lock_internal(
     };
     let back_buffer = lockable_back_buffer(env, this.addr(), r);
     let gpu_lock = back_buffer || r.lockable || default_offscreen(r);
+    // D3DLOCK_DISCARD is ignored on non-dynamic surfaces, matching Texture::LockRect.
+    let flags = if r.desc.Usage & 0x200 == 0 {
+        flags & !0x2000
+    } else {
+        flags
+    };
     // DONOTWAIT needs a genuinely nonblocking readiness protocol. Until that
     // exists it is rejected, never silently turned into a Machine wait.
     let allowed_flags = if back_buffer { 0x810 | 0x8000 } else { 0x10 };

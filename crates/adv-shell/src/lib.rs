@@ -1141,7 +1141,10 @@ fn report_machine_failure(
 
     if let Some(dll) = missing_dll {
         let mut failure = empty_failure(adv_report::FailureKind::MissingDll, elapsed);
-        failure.code = Some(format!("{STATUS_DLL_NOT_FOUND:#010x}"));
+        failure.code = Some(format!(
+            "{:#010x}",
+            exit_code.unwrap_or(STATUS_DLL_NOT_FOUND)
+        ));
         failure.dlls = sanitize_missing_dll_list(dll);
         return Some(failure);
     }
@@ -1505,6 +1508,10 @@ fn report_failures_are_classified_without_host_text() {
     let missing = report_failure(Some("missing_dll:MFC42.DLL"), None, None, None, minute).unwrap();
     assert_eq!(missing.kind, FailureKind::MissingDll);
     assert_eq!(missing.dlls, ["mfc42.dll"]);
+    let missing_dotnet =
+        report_failure(Some("missing_dll:mscoree.dll"), None, None, None, minute).unwrap();
+    assert_eq!(missing_dotnet.kind, FailureKind::MissingDll);
+    assert_eq!(missing_dotnet.dlls, ["mscoree.dll"]);
     let watcher = report_failure(
         Some("server event watcher: Bad file descriptor (os error 9)"),
         None,

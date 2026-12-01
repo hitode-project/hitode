@@ -35,6 +35,7 @@ import { prefs } from "./prefs.svelte";
 import {
   componentForDll,
   exitedWithoutFrame,
+  isDotnetRuntimeDll,
   missingRuntimeComponent,
   type RuntimeComponent,
 } from "./redist";
@@ -314,6 +315,7 @@ function launchError(message: string): string {
   if (missing?.[1]) {
     const component = componentForDll(missing[1]);
     if (component) return t("需要 {0} 运行库（缺少 {1}）", component.name, component.dll);
+    if (isDotnetRuntimeDll(missing[1])) return t(MISSING_DOTNET);
     return t(MISSING_DLL, missing[1]);
   }
   if (message.includes("no 4 GiB-aligned guest window")) {
@@ -323,6 +325,7 @@ function launchError(message: string): string {
 }
 
 const MISSING_DLL = "缺少 {0}：这是 Hitode 不提供的 Windows 组件。如果这个程序是启动器或正版验证程序，请改为启动游戏本体。";
+const MISSING_DOTNET = "需要 .NET 运行时（Wine Mono）：Hitode 不内置 .NET 组件。如果这个程序是启动器，请改为直接启动游戏本体。";
 
 /**
  * Returns true for cloud sync errors caused by broken credentials, wrong

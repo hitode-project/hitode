@@ -23,6 +23,11 @@ export function componentForDll(dll: string): RuntimeComponent | null {
   return null;
 }
 
+/** Whether a missing DLL names the .NET / CLR runtime shim (`mscoree.dll`). */
+export function isDotnetRuntimeDll(dll: string): boolean {
+  return dll.trim().toLowerCase() === "mscoree.dll";
+}
+
 /** Extracts the known redistributable component from a host `missing_dll:` error. */
 export function missingRuntimeComponent(message: string): RuntimeComponent | null {
   const missing = /^missing_dll:(.+)$/.exec(message);

@@ -197,7 +197,16 @@ fn check_format(
                 3 => matches!(usage, 0 | 0x200),
                 _ => false,
             })
-        || (matches!(check, 28 | super::format::L8) && resource == 3 && matches!(usage, 0 | 0x200))
+        || (matches!(
+            check,
+            28 | super::format::L8
+                | super::format::DXT1
+                | super::format::DXT2
+                | super::format::DXT3
+                | super::format::DXT4
+                | super::format::DXT5
+        ) && resource == 3
+            && matches!(usage, 0 | 0x200))
         || (resource == 1 && usage == 2 && depth::format(check).is_some());
     let supported = supported
         && (!filter || resource == 3 && usage & 0x100000 == 0)
@@ -576,6 +585,10 @@ mod tests {
             (0x20200, 3, 26),
             (0x20000, 3, 28),
             (0x20000, 3, super::super::format::L8),
+            (0, 3, super::super::format::DXT1),
+            (0x200, 3, super::super::format::DXT1),
+            (0x20000, 3, super::super::format::DXT3),
+            (0x20000, 3, super::super::format::DXT5),
             (0x80000, 3, 21),
             (0x80000, 3, 22),
             (0x80000, 3, 23),
@@ -602,6 +615,9 @@ mod tests {
             (0x20001, 3, 26),
             (0x80000, 3, 26),
             (0x80000, 3, 28),
+            (1, 3, super::super::format::DXT1),
+            (0, 1, super::super::format::DXT5),
+            (0x80000, 3, super::super::format::DXT5),
             (0x80200, 3, 21),
             (0x80002, 1, 75),
         ] {

@@ -4,7 +4,7 @@
   import { call } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { tap } from "../lib/tap";
+  import { attachControl, tap } from "../lib/tap";
   import { region } from "../lib/overlay";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area, GameLayout } from "../lib/screen.svelte";
@@ -65,6 +65,7 @@
     label: string;
     action: Action;
   }
+  const leftMouse: Key = { label: "左键", action: { kind: "mouse", right: false } };
   const right: Key = { label: "右键", action: { kind: "mouse", right: true } };
   const enter: Key = { label: "Enter", action: { kind: "key", key: 0x0d } };
   const esc: Key = { label: "Esc", action: { kind: "key", key: 0x1b } };
@@ -92,6 +93,7 @@
         return;
       case "ctrl":
         if (latchCtrl && !held) return;
+        if (!latchCtrl && !held && !ctrl) return;
         ctrl = latchCtrl ? !ctrl : held;
         void call("game_key", { key: 0x11, down: ctrl }, null).catch(() => {});
         return;
@@ -113,63 +115,35 @@
     }
   }
 
-  /** Pointer handlers for a key: pressed while the finger is down on it. */
-  function hold(action: Action) {
-    if (action.kind !== "mouse" && action.kind !== "key" && (action.kind !== "ctrl" || latchCtrl)) {
-      return tap(() => press(action, true));
-    }
-    let down = false;
-    let edge = false;
-    // Wait for a tap to finish in an Android gesture strip. A system swipe
-    // must not send a guest press before Android takes over the touch.
-    const edgeTap = tap(() => {
-      press(action, true);
-      setTimeout(() => press(action, false), 100);
-    });
-    function release() {
-      if (down) press(action, false);
-      down = false;
-    }
-    return {
-      onpointerdown(event: PointerEvent) {
-        const { gestures, width, height } = layout;
-        edge = event.pointerType === "touch" && (
-          event.clientX < gestures.left || event.clientX >= width - gestures.right ||
-          event.clientY < gestures.top || event.clientY >= height - gestures.bottom
-        );
-        if (edge) {
-          if (android) edgeTap.onpointerdown(event);
-          return;
-        }
-        (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-        down = true;
-        press(action, true);
-      },
-      onpointermove(event: PointerEvent) {
-        if (edge && android) edgeTap.onpointermove(event);
-      },
-      onpointerup(event: PointerEvent) {
-        if (edge && android) edgeTap.onpointerup(event);
-        release();
-      },
-      onpointercancel(event: PointerEvent) {
-        if (edge && android) edgeTap.onpointercancel(event);
-        release();
-      },
-      onclick(event: MouseEvent) {
-        if (edge && android) edgeTap.onclick(event);
-      },
-      onlostpointercapture: release,
-      oncontextmenu(event: Event) {
-        event.preventDefault();
-      },
-    };
+  function isHoldAction(action: Action): boolean {
+    return action.kind === "mouse" || action.kind === "key" || (action.kind === "ctrl" && !latchCtrl);
   }
 
-  // A held Ctrl lifts when the controls go away; the pause menu releases
+  function inAndroidGestureStrip(event: PointerEvent): boolean {
+    if (!android || event.pointerType !== "touch") return false;
+    const { gestures, width, height } = layout;
+    return (
+      event.clientX < gestures.left || event.clientX >= width - gestures.right ||
+      event.clientY < gestures.top || event.clientY >= height - gestures.bottom
+    );
+  }
+
+  function keyControl(action: Action) {
+    return attachControl({
+      isEdge: inAndroidGestureStrip,
+      isTapOnly: () => !isHoldAction(action),
+      onTap: () => press(action, true),
+      onChange: (down) => press(action, down),
+    });
+  }
+
+  // A held or latched Ctrl lifts when the controls go away; the pause menu releases
   // the game's keys itself.
   onDestroy(() => {
-    if (ctrl) void call("game_key", { key: 0x11, down: false }, null).catch(() => {});
+    if (ctrl) {
+      ctrl = false;
+      void call("game_key", { key: 0x11, down: false }, null).catch(() => {});
+    }
   });
 
   const leftBar = $derived(arrangement.kind === "band" ? null : arrangement.left);
@@ -199,7 +173,7 @@
 
 {#snippet keyButton(key: Key, height: number)}
   <button class="key" class:hold={key.action.kind === "ctrl" && ctrl} class:on={key.action.kind === "more" && more}
-    style="height: {height}px" {...hold(key.action)}>{t(key.label)}</button>
+    style="height: {height}px" {@attach keyControl(key.action)}>{t(key.label)}</button>
 {/snippet}
 
 {#snippet sideButtons(labels: boolean)}
@@ -223,7 +197,7 @@
     </div>
     {#if trackpad}
       <div class="spacer"></div>
-      <button class="big" {@attach region} {...hold({ kind: "mouse", right: false })}>{t("左键")}</button>
+      <button class="big" {@attach region} {@attach keyControl(leftMouse.action)}>{t("左键")}</button>
     {/if}
   </div>
 {/snippet}
@@ -243,7 +217,7 @@
     </div>
     {#if trackpad}
       <div class="spacer"></div>
-      <button class="big" {@attach region} {...hold({ kind: "mouse", right: true })}>{t("右键")}</button>
+      <button class="big" {@attach region} {@attach keyControl(right.action)}>{t("右键")}</button>
     {/if}
     {#if more && !trackpad}
       <div class="more fade" style="right: {bar.width + 8}px" {@attach region}>
@@ -270,8 +244,8 @@
     </div>
     <div class="row centre fade" style={style(arrangement.bottom)}>
       <div class="group across" {@attach region}>
-        {#each trackpad ? [{ label: "左键", action: { kind: "mouse", right: false } } as Key, ...full] : full as key (key.label)}
-          <button class="key wide" class:hold={key.action.kind === "ctrl" && ctrl} {...hold(key.action)}>{t(key.label)}</button>
+        {#each trackpad ? [leftMouse, ...full] : full as key (key.label)}
+          <button class="key wide" class:hold={key.action.kind === "ctrl" && ctrl} {@attach keyControl(key.action)}>{t(key.label)}</button>
         {/each}
       </div>
     </div>
@@ -291,7 +265,7 @@
           <button class="ico" class:on={name === "perf" && prefs.showFps} aria-label={t(label)} {...tap(action)}>{@render icon(name)}</button>
         {/each}
         {#if trackpad && rightBar}
-          <button class="ico" {...hold({ kind: "mouse", right: false })}>{t("左键")}</button>
+          <button class="ico" {@attach keyControl(leftMouse.action)}>{t("左键")}</button>
         {/if}
       </div>
     {/if}
@@ -301,7 +275,7 @@
       <div class="glass panel fade" style="right: {layout.width - inner.x - inner.width}px; top: {inner.y + inner.height / 2}px" {@attach region}>
         <div class="end"><button class="ico" aria-label={t("收起")} {...tap(toggleOpen)} style="height: 36px">{@render icon("hide")}</button></div>
         <div class="keys two">
-          {#each trackpad && !leftBar ? [{ label: "左键", action: { kind: "mouse", right: false } } as Key, ...full] : full as key (key.label)}
+          {#each trackpad && !leftBar ? [leftMouse, ...full] : full as key (key.label)}
             {@render keyButton(key, 40)}
           {/each}
         </div>
@@ -408,6 +382,7 @@
     height: 44px;
   }
   .key:active,
+  .key[data-pressed="true"],
   .key.on {
     background: rgba(255, 255, 255, 0.18);
   }
@@ -442,7 +417,8 @@
   }
   .side-btn:active,
   .side-icon:active,
-  .ico:active {
+  .ico:active,
+  .ico[data-pressed="true"] {
     background: rgba(255, 255, 255, 0.1);
   }
   .side-btn.on,
@@ -482,7 +458,8 @@
     font-size: 13px;
     font-weight: 500;
   }
-  .big:active {
+  .big:active,
+  .big[data-pressed="true"] {
     background: rgba(255, 255, 255, 0.2);
   }
   .grip {

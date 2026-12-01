@@ -24,8 +24,11 @@ mod macos {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_core_foundation::{CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopDefaultMode};
+    use objc2_io_surface::IOSurfaceRef;
     use objc2_quartz_core::{CALayer, kCAFilterLinear, kCAFilterNearest};
     use smallvec::smallvec;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     const W: u32 = 400;
@@ -210,6 +213,61 @@ mod macos {
         );
         release(out, &mut screen);
         assert_eq!(sublayers(&root).len(), 1);
+
+        // spec: HOST-VIEW-11
+        // A replaced surface still scanned out by WindowServer (`IOSurfaceIsInUse`)
+        // must stay retained after the replacing commit completes, and wake the
+        // owner to release once its system use count drops to zero.
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        compositor.set_waker(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        let b_ref = unsafe { &*(b_surface as *const IOSurfaceRef) };
+        b_ref.increment_use_count();
+        assert!(b_ref.is_in_use());
+        let (c, c_surface) = draw(&mut pool, &mut queue, LayerId::Base);
+        present(
+            &mut compositor,
+            &mut screen,
+            layers(whole, whole, false, None),
+            vec![c],
+            6,
+        );
+        assert!(drain(&mut compositor, 6, 0).is_empty());
+        assert_eq!(contents(base), c_surface);
+        // Drain scheduled a coalesced recheck wake while `b` remains in use.
+        let before = wakes.load(Ordering::Relaxed);
+        let start = Instant::now();
+        while wakes.load(Ordering::Relaxed) == before {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "recheck wake did not fire"
+            );
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.005, true);
+        }
+        compositor.drain(&mut presented, &mut released);
+        assert!(released.is_empty(), "in-use surface released prematurely");
+        // Once WindowServer finishes scanning out `b`, the recheck wake drives
+        // release with no further `present`.
+        b_ref.decrement_use_count();
+        assert!(!b_ref.is_in_use());
+        let before = wakes.load(Ordering::Relaxed);
+        let start = Instant::now();
+        while wakes.load(Ordering::Relaxed) == before {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "post-scanout recheck wake did not fire"
+            );
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.005, true);
+        }
+        compositor.drain(&mut presented, &mut released);
+        let out = std::mem::take(&mut released);
+        assert_eq!(
+            out.iter().map(|r| (r.serial, r.layer)).collect::<Vec<_>>(),
+            [(2, LayerId::Base)]
+        );
+        release(out, &mut screen);
 
         // Drop empties the tree on main; then every image returns to its pool.
         drop(compositor);

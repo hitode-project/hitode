@@ -12,6 +12,7 @@ use crate::server;
 use crate::status::{self, Error};
 
 const PROCESS_DEBUG_PORT: u32 = 7;
+const PROCESS_ACCESS_TOKEN: u32 = 9;
 const PROCESS_DEFAULT_HARD_ERROR_MODE: u32 = 12;
 const PROCESS_WOW64_INFORMATION: u32 = 26;
 const THREAD_WINE_NATIVE_THREAD_NAME: u32 = 1000;
@@ -295,6 +296,21 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         unreachable!()
     };
     status::finish((|| match class {
+        PROCESS_ACCESS_TOKEN => {
+            if size != 8 {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            let bytes = crate::object::read_bytes(env, info, 8)?;
+            let token = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let mut request = crate::protocol::SetProcessInfoRequest {
+                handle: process,
+                token,
+                mask: 0x10,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)
+        }
         18 => {
             if size != 2 {
                 return Err(status::INVALID_PARAMETER.into());

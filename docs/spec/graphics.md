@@ -109,6 +109,18 @@ Failed SetColorKey calls retain the previous key. A destination-keyed Blt return
 **Verification**: Test
 **Basis**: Wine ddraw `ddraw1`–`ddraw7` tests, which pass on Windows.
 
+### GFX-DDRAW-17 Surface private data
+
+**Rule**: `IDirectDrawSurface7::{SetPrivateData, GetPrivateData, FreePrivateData}` MUST store copied bytes or `DDSPD_IUNKNOWNPOINTER` interfaces per surface and GUID. `GetPrivateData` MUST return `DDERR_MOREDATA` with the required size when the buffer is too small, and `DDERR_EXPIRED` after `DDSPD_VOLATILE` data expires. Stored COM interfaces MUST receive `AddRef` on storage and retrieval and `Release` on replacement, freeing, and surface destruction.
+**Verification**: Test
+**Basis**: Microsoft `IDirectDrawSurface7::{SetPrivateData, GetPrivateData, FreePrivateData}`.
+
+### GFX-DDRAW-18 Surface duplication, enumeration and managed texture state
+
+**Rule**: `IDirectDraw7::DuplicateSurface` MUST create a distinct surface sharing the source's memory and reject primary, 3D, overlay and complex surfaces with `DDERR_CANTDUPLICATE`. `IDirectDraw7::EnumSurfaces` MUST validate flags and descriptors, enumerate matching existing surfaces with new references, and support `DDENUMSURFACES_CANBECREATED`. `IDirectDrawSurface7::{SetPriority, GetPriority, SetLOD, GetLOD}` MUST retain priority and mipmap-clamped LOD on managed root textures and return `DDERR_INVALIDOBJECT` otherwise.
+**Verification**: Test
+**Basis**: Microsoft DirectDraw 7 `DuplicateSurface`, `EnumSurfaces`, `SetPriority` and `SetLOD`.
+
 ## DirectDraw 3D
 
 ### GFX-D3D7-1 Interface identity and reachability
@@ -721,6 +733,11 @@ A clipped primitive can execute whole or in pieces. Each invocation sees the cov
 ### GFX-SAMPLER-5 Luminance textures
 
 **Rule**: Sampled `D3DFMT_L8` textures MUST store one byte per guest texel and sample that byte in all three color channels with opaque alpha.
+**Verification**: Test
+
+### GFX-SAMPLER-6 Compressed textures
+
+**Rule**: Sampled `DXT1` through `DXT5` textures MUST use 4×4 block pitch and length in guest memory and decode block updates to BGRA8 on upload.
 **Verification**: Test
 
 ## Bounded buffers

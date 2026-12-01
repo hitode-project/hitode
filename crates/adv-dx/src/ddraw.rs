@@ -73,6 +73,7 @@ pub mod api {
     pub const ADD_ATTACHED: u32 = 251;
     pub const DELETE_ATTACHED: u32 = 252;
     pub const SET_SURFACE_DESC: u32 = 253;
+    pub const DUPLICATE_SURFACE: u32 = 254;
 }
 
 pub const DEVICE_METHODS: &[&str] = &[
@@ -213,6 +214,22 @@ const ALREADY_INITIALIZED: u32 = 0x88760005;
 /// DDCKEY_DESTBLT, DDCKEY_DESTOVERLAY, DDCKEY_SRCBLT and DDCKEY_SRCOVERLAY.
 const KEY_KINDS: [u32; 4] = [2, 4, 8, 0x10];
 const NOT_LOCKED: u32 = 0x88760248;
+const INVALID_OBJECT: u32 = 0x88760082;
+const CANT_DUPLICATE: u32 = 0x88760247;
+const MORE_DATA: u32 = 0x887602b2;
+const EXPIRED: u32 = 0x887602b3;
+
+#[derive(Clone)]
+pub(super) enum PrivateData {
+    Bytes(Vec<u8>),
+    Unknown(u32),
+}
+
+#[derive(Clone)]
+pub(super) struct PrivateEntry {
+    pub(super) value: PrivateData,
+    pub(super) volatile_version: Option<u64>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loss {
@@ -232,7 +249,8 @@ pub struct DirectDraw {
     #[cfg(feature = "gpu")]
     d3d_surface_devices: BTreeMap<u32, d3d::object::Device>,
     /// Non-owning index; all payload and reference ownership lives in Objects.
-    surface_objects: BTreeMap<u32, ComIdentity<ComState>>,
+    /// Duplicated surfaces share one `sid` across distinct COM identities.
+    surface_objects: BTreeMap<u32, Vec<ComIdentity<ComState>>>,
     /// Non-owning index from device_id to live device identity for GetDDInterface.
     device_objects: BTreeMap<u64, ComIdentity<ComState>>,
     /// Leased GDI memory DC -> surface id for IDirectDraw7::GetSurfaceFromDC.
@@ -249,9 +267,10 @@ pub struct DirectDraw {
     color_keys: BTreeMap<(u32, u32), (u32, u32)>,
     /// The completed descriptor each surface was created with.
     described: BTreeMap<u32, creation::Described>,
-    /// The DirectDraw4/7 interface each surface created through it holds a
-    /// reference on until it is destroyed.
-    creators: BTreeMap<u32, u32>,
+    /// Managed texture priority per root surface id.
+    pub(super) priorities: BTreeMap<u32, u32>,
+    /// Managed texture LOD per root surface id.
+    pub(super) lods: BTreeMap<u32, u32>,
     clipper_origins: BTreeMap<u32, (i32, i32)>,
     /// Explicit clip lists by clipper; Blt writes only inside these rectangles.
     clip_lists: BTreeMap<u32, Vec<Rect>>,
@@ -285,6 +304,10 @@ pub struct DirectDraw {
     /// Primary flip chains -> the member holding GDI's memory, which flips
     /// move along the chain.
     gdi: BTreeMap<u32, u32>,
+    /// Surface id -> GUID -> private data attached via SetPrivateData.
+    pub(super) private_data: BTreeMap<u32, BTreeMap<adv_abi::com::Iid, PrivateEntry>>,
+    /// Guest IUnknown pointers whose Release must run outside host borrows.
+    pub(super) private_releases: Vec<u32>,
 }
 
 impl DirectDraw {
@@ -311,7 +334,8 @@ impl DirectDraw {
             surface_clippers: BTreeMap::new(),
             color_keys: BTreeMap::new(),
             described: BTreeMap::new(),
-            creators: BTreeMap::new(),
+            priorities: BTreeMap::new(),
+            lods: BTreeMap::new(),
             clipper_origins: BTreeMap::new(),
             clip_lists: BTreeMap::new(),
             entries,
@@ -329,6 +353,8 @@ impl DirectDraw {
             creation_modes: BTreeMap::new(),
             lost: BTreeMap::new(),
             gdi: BTreeMap::new(),
+            private_data: BTreeMap::new(),
+            private_releases: Vec::new(),
         }
     }
 
@@ -462,6 +488,7 @@ impl DirectDraw {
             | api::TEST_COOPERATIVE_LEVEL
             | api::GET_UNIQUENESS
             | api::SURFACE_CAPS
+            | api::DUPLICATE_SURFACE
             | api::FLIP => return Ok(()),
             api::BLT => self
                 .surface_id(objects, a[0])
@@ -707,6 +734,8 @@ struct ComState {
     cooperative: bool,
     old: u32,
     modern: u32,
+    /// The DirectDraw4/7 interface this surface COM object holds a reference on.
+    creator: u32,
     #[cfg(feature = "gpu")]
     d3d_device_faces: [u32; 2],
     /// Each interface version's pointer, oldest first.
@@ -854,6 +883,17 @@ impl DirectDraw {
         version: u8,
         m: &mut dyn SurfaceMemory,
     ) -> Result<Option<u32>, CallError> {
+        self.com_version_inner(objects, surfaces, kind, version, true, m)
+    }
+    fn com_version_inner<P: Presenter>(
+        &mut self,
+        objects: &mut Objects,
+        surfaces: &mut Surfaces<P>,
+        kind: Kind,
+        version: u8,
+        reuse_surface: bool,
+        m: &mut dyn SurfaceMemory,
+    ) -> Result<Option<u32>, CallError> {
         let legacy = version < 4;
         if self.com.is_none() {
             self.com = CommonCom::new(objects);
@@ -861,8 +901,9 @@ impl DirectDraw {
         let Some(com) = self.com else {
             return Ok(None);
         };
-        if let Kind::Surface(sid) = kind
-            && let Some(&identity) = self.surface_objects.get(&sid)
+        if reuse_surface
+            && let Kind::Surface(sid) = kind
+            && let Some(&identity) = self.surface_objects.get(&sid).and_then(|list| list.first())
             && let Some(value) = com.get_identity(objects, identity)
         {
             let pointer = value.pointer(version);
@@ -964,6 +1005,7 @@ impl DirectDraw {
             cooperative: false,
             old,
             modern,
+            creator: 0,
             #[cfg(feature = "gpu")]
             d3d_device_faces: [0; 2],
             versions: layouts.iter().map(|&(v, _, p)| (v, p)).collect(),
@@ -1008,7 +1050,7 @@ impl DirectDraw {
                 self.device_objects.insert(device_id, identity);
             }
             Kind::Surface(sid) => {
-                self.surface_objects.insert(sid, identity);
+                self.surface_objects.entry(sid).or_default().push(identity);
             }
             Kind::Clipper => (),
         }
@@ -1093,6 +1135,7 @@ impl DirectDraw {
         let Some(com) = self.com else {
             return 0;
         };
+        let identity = com.identity::<ComState>(objects, pointer);
         let Some(released) = com.release::<ComState>(objects, pointer) else {
             return 0;
         };
@@ -1130,52 +1173,77 @@ impl DirectDraw {
                 }
             }
             if let Kind::Surface(sid) = destroyed.value.kind {
-                #[cfg(feature = "gpu")]
-                if let Some(d3d) = &mut self.d3d {
-                    d3d.forget_surface(sid);
+                let last_owner = match self.surface_objects.get_mut(&sid) {
+                    Some(list) => {
+                        list.retain(|&id| Some(id) != identity);
+                        if list.is_empty() {
+                            self.surface_objects.remove(&sid);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => true,
+                };
+                if last_owner {
+                    #[cfg(feature = "gpu")]
+                    if let Some(d3d) = &mut self.d3d {
+                        d3d.forget_surface(sid);
+                    }
+                    if let Some(entries) = self.private_data.remove(&sid) {
+                        for entry in entries.into_values() {
+                            if let PrivateData::Unknown(pointer) = entry.value {
+                                self.private_releases.push(pointer);
+                            }
+                        }
+                    }
+                    self.priorities.remove(&sid);
+                    self.lods.remove(&sid);
+                    self.lost.remove(&sid);
+                    self.creation_modes.remove(&sid);
+                    if let Some(palette) = self.surface_palettes.remove(&sid) {
+                        front::palette::release(com, objects, surfaces, palette);
+                    }
+                    self.surface_owners.remove(&sid);
+                    self.page_locks.remove(&sid);
+                    self.surface_dcs.retain(|_, &mut owner| owner != sid);
+                    // A primary chain hands GDI's memory back to the primary.
+                    if let Some(at) = self.gdi.remove(&sid)
+                        && at != sid
+                        && surfaces.get_mut(at).is_some()
+                    {
+                        let front = surfaces[sid].pixels;
+                        surfaces.get_mut(sid).unwrap().pixels = surfaces[at].pixels;
+                        surfaces.get_mut(at).unwrap().pixels = front;
+                    }
+                    // The root ends its chain; explicit attachments are released.
+                    self.complex.remove(&sid);
+                    let held: Vec<u32> = self
+                        .members
+                        .iter()
+                        .filter(|&(_, &(root, _))| root == sid)
+                        .map(|(_, &(_, pointer))| pointer)
+                        .collect();
+                    self.members.retain(|_, &mut (root, _)| root != sid);
+                    for pointer in held {
+                        self.release_com(objects, surfaces, pointer);
+                    }
+                    for (_, pointer) in self.attachments.remove(&sid).unwrap_or_default() {
+                        self.release_com(objects, surfaces, pointer);
+                    }
+                    if let Some(clipper) = self.surface_clippers.remove(&sid) {
+                        self.release_com(objects, surfaces, clipper);
+                    }
+                    self.color_keys.retain(|&(owner, _), _| owner != sid);
+                    self.described.remove(&sid);
                 }
-                self.lost.remove(&sid);
-                self.creation_modes.remove(&sid);
-                if let Some(palette) = self.surface_palettes.remove(&sid) {
-                    front::palette::release(com, objects, surfaces, palette);
+                if destroyed.value.creator != 0 {
+                    self.release_com(objects, surfaces, destroyed.value.creator);
                 }
-                self.surface_objects.remove(&sid);
-                self.surface_owners.remove(&sid);
-                self.page_locks.remove(&sid);
-                self.surface_dcs.retain(|_, &mut owner| owner != sid);
-                // A primary chain hands GDI's memory back to the primary.
-                if let Some(at) = self.gdi.remove(&sid)
-                    && at != sid
-                    && surfaces.get_mut(at).is_some()
+                if last_owner
+                    && surfaces.primary_id() != Some(sid)
+                    && !self.members.contains_key(&sid)
                 {
-                    let front = surfaces[sid].pixels;
-                    surfaces.get_mut(sid).unwrap().pixels = surfaces[at].pixels;
-                    surfaces.get_mut(at).unwrap().pixels = front;
-                }
-                // The root ends its chain; explicit attachments are released.
-                self.complex.remove(&sid);
-                let held: Vec<u32> = self
-                    .members
-                    .iter()
-                    .filter(|&(_, &(root, _))| root == sid)
-                    .map(|(_, &(_, pointer))| pointer)
-                    .collect();
-                self.members.retain(|_, &mut (root, _)| root != sid);
-                for pointer in held {
-                    self.release_com(objects, surfaces, pointer);
-                }
-                for (_, pointer) in self.attachments.remove(&sid).unwrap_or_default() {
-                    self.release_com(objects, surfaces, pointer);
-                }
-                if let Some(clipper) = self.surface_clippers.remove(&sid) {
-                    self.release_com(objects, surfaces, clipper);
-                }
-                self.color_keys.retain(|&(owner, _), _| owner != sid);
-                self.described.remove(&sid);
-                if let Some(creator) = self.creators.remove(&sid) {
-                    self.release_com(objects, surfaces, creator);
-                }
-                if surfaces.primary_id() != Some(sid) && !self.members.contains_key(&sid) {
                     surfaces.delete(sid);
                 }
             }
@@ -1919,7 +1987,7 @@ impl DirectDraw {
                         self.release_com(objects, surfaces, p);
                         return Ok(0x8007000e);
                     }
-                    self.creators.insert(sid, a[0]);
+                    com.get_mut::<ComState>(objects, p).unwrap().creator = a[0];
                 }
                 let built = self.build_chain(
                     objects,
@@ -2665,6 +2733,54 @@ impl DirectDraw {
                 if surfaces.primary_id() == Some(dst) {
                     self.present(surfaces, dst, m, damage)?;
                 }
+                0
+            }
+            api::DUPLICATE_SURFACE => {
+                use creation::*;
+                if !matches!(kind, Kind::Device) {
+                    return Ok(INVALID);
+                }
+                if a[2] == 0 {
+                    return Ok(INVALID);
+                }
+                m.arg_put_u32(a[2], 0)?;
+                let Some(sid) = self.surface_id(objects, a[1]) else {
+                    return Ok(INVALID);
+                };
+                if self.surface_owners.get(&sid) != Some(&object.device_id) {
+                    return Ok(INVALID_OBJECT);
+                }
+                let caps = self.caps(sid)[0];
+                if caps & (PRIMARY | THREE_D_DEVICE | ZBUFFER | COMPLEX | FLIP | MIPMAP | OVERLAY)
+                    != 0
+                    || self.members.contains_key(&sid)
+                    || self.complex.contains_key(&sid)
+                {
+                    return Ok(CANT_DUPLICATE);
+                }
+                if self.lost.contains_key(&sid) {
+                    return Ok(SURFACE_LOST);
+                }
+                let surface_version = surface_version(version);
+                let Some(dup) = self.com_version_inner(
+                    objects,
+                    surfaces,
+                    Kind::Surface(sid),
+                    surface_version,
+                    false,
+                    m,
+                )?
+                else {
+                    return Ok(0x8007000e);
+                };
+                if version >= 4 {
+                    if com.add_ref::<ComState>(objects, a[0]).is_none() {
+                        self.release_com(objects, surfaces, dup);
+                        return Ok(0x8007000e);
+                    }
+                    com.get_mut::<ComState>(objects, dup).unwrap().creator = a[0];
+                }
+                m.arg_put_u32(a[2], dup)?;
                 0
             }
             _ => return Err(format!("unknown DirectDraw API {id}").into()),

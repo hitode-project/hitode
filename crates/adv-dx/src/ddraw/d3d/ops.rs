@@ -564,10 +564,11 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
         (result, std::mem::take(&mut state.draw.text))
     };
     moves.end(env, front::State::screen_window(env.ext));
-    match result {
+    let outcome = match result {
         Ok(hr) => Outcome::Return(hr),
         Err(error) => error.outcome(env),
-    }
+    };
+    front::finish_private_releases(env, outcome)
 }
 
 struct Calls<'a> {

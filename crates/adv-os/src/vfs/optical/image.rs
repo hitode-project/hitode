@@ -193,9 +193,15 @@ fn append_mdf_parts(path: &Path, files: &mut Vec<File>) {
 }
 
 fn is_iso_descriptor(header: &[u8; 7], allow_terminator: bool) -> bool {
-    &header[1..6] == b"CD001"
+    let iso = &header[1..6] == b"CD001"
         && (header[6] == 1 || (header[0] == 2 && header[6] == 2))
-        && (header[0] <= 3 || (allow_terminator && header[0] == 255))
+        && (header[0] <= 3 || (allow_terminator && header[0] == 255));
+    let udf = header[0] == 0
+        && header[6] == 1
+        && (&header[1..6] == b"BEA01"
+            || (allow_terminator
+                && matches!(&header[1..6], b"NSR02" | b"NSR03" | b"TEA01" | b"BOOT2")));
+    iso || udf
 }
 
 fn has_iso_descriptor_at(media: &mut Media, offset: u64, end: u64, allow_terminator: bool) -> bool {

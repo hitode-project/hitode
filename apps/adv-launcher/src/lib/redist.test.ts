@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { componentForDll, exitedWithoutFrame, missingRuntimeComponent } from "./redist.ts";
+import { componentForDll, exitedWithoutFrame, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist.ts";
 
 test("componentForDll matches VC140 MFC modules regardless of case", () => {
   assert.deepEqual(componentForDll("mfc140u.dll"), {
@@ -23,8 +23,15 @@ test("missingRuntimeComponent parses host missing_dll errors", () => {
     name: "Microsoft Visual C++ 2015–2022",
     dll: "mfc140u.dll",
   });
+  assert.equal(missingRuntimeComponent("missing_dll:mscoree.dll"), null);
   assert.equal(missingRuntimeComponent("missing_dll:unknown.dll"), null);
   assert.equal(missingRuntimeComponent("other error"), null);
+});
+
+test("isDotnetRuntimeDll recognizes mscoree.dll regardless of case", () => {
+  assert.equal(isDotnetRuntimeDll("mscoree.dll"), true);
+  assert.equal(isDotnetRuntimeDll(" MSCOREE.DLL "), true);
+  assert.equal(isDotnetRuntimeDll("mfc140u.dll"), false);
 });
 
 test("exitedWithoutFrame detects silent zero-frame exits only", () => {
