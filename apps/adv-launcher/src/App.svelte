@@ -28,6 +28,7 @@
   import Library from "./pages/Library.svelte";
   import Report from "./pages/Report.svelte";
   import SaveStorage from "./pages/SaveStorage.svelte";
+  import SaveSync from "./pages/SaveSync.svelte";
   import Scan from "./pages/Scan.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
@@ -156,6 +157,8 @@
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
       {:else if route.name === "save-storage"}
         <SaveStorage />
+      {:else if route.name === "save-sync"}
+        <SaveSync />
       {:else if route.name === "game-saves"}
         <GameSaves gameId={route.gameId} />
       {:else if route.name === "wine-env"}

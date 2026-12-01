@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { jit } from "../lib/jit.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
@@ -51,6 +52,19 @@
             <div class="msg">{flow.reason}</div>
             <div class="hint">{t("从微软官方获取并安装到共享环境，所有游戏只需一次。")}</div>
             {#if flow.installError}<div class="chip mono">{flow.installError}</div>{/if}
+          </div>
+        {:else if flow.recovery === "sync-conflict" || flow.recovery === "sync-compat"}
+          <div class="state fade">
+            <SyncConflictPanel
+              conflict={flow.syncConflict}
+              compat={flow.syncCompat}
+              forLaunch
+              busy={flow.recovering}
+              error={flow.installError}
+              onResolveConflict={(res) => flow.resolveSyncConflict(res)}
+              onResolveCompat={(res) => flow.resolveSyncCompat(res)}
+              onCancel={() => nav.back()}
+            />
           </div>
         {:else if flow.recovery === "save-tx"}
           <div class="state fade">
@@ -113,6 +127,8 @@
         <button class="btn quiet" onclick={() => flow.importComponent()}>{t("从本地导入…")}</button>
         <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
       </div>
+    {:else if flow.recovery === "sync-conflict" || flow.recovery === "sync-compat"}
+      <div class="acts"></div>
     {:else if flow.recovery === "save-tx"}
       <div class="acts fade">
         <button class="btn primary" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("rollback")}>{t("回滚原存档")}</button>

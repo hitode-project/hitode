@@ -40,6 +40,7 @@ mod save_sync;
 mod saves;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
+mod sync_lan;
 mod update;
 mod vndb;
 
@@ -99,6 +100,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(overlay::OverlayState::default())
         .manage(game_storage::Activity::default())
+        .manage(sync_lan::LanRuntime::default())
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("cover", |ctx, request| {
             use tauri::Manager;
@@ -137,6 +139,7 @@ pub fn run() {
         drive::apply_pending_reset(app.handle());
         gamepad::init(app.handle().clone(), &data_dir);
         app.manage(std::sync::Mutex::new(library::Library::load(data_dir)?));
+        sync_lan::init_runtime(app.handle());
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(adv_shell::Execution::new(distribution::path(
             &app.path().app_data_dir()?,
@@ -258,7 +261,20 @@ pub fn run() {
                 save_sets::save_import_preview,
                 save_sets::save_import_execute,
                 save_sets::save_tx_status,
-                save_sets::save_tx_recover
+                save_sets::save_tx_recover,
+                sync_lan::save_sync_lan_status,
+                sync_lan::save_sync_rename_device,
+                sync_lan::save_sync_lan_set_enabled,
+                sync_lan::save_sync_lan_start_pairing,
+                sync_lan::save_sync_lan_stop_pairing,
+                sync_lan::save_sync_lan_pair_peer,
+                sync_lan::save_sync_lan_remove_peer,
+                sync_lan::save_sync_lan_discover,
+                sync_lan::save_sync_game_info,
+                sync_lan::save_sync_set_work_key,
+                sync_lan::save_sync_game_lan,
+                sync_lan::save_sync_resolve_conflict,
+                sync_lan::save_sync_resolve_compat
             ]);
     #[cfg(all(desktop, not(target_os = "macos")))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -332,7 +348,20 @@ pub fn run() {
         save_sets::save_import_preview,
         save_sets::save_import_execute,
         save_sets::save_tx_status,
-        save_sets::save_tx_recover
+        save_sets::save_tx_recover,
+        sync_lan::save_sync_lan_status,
+        sync_lan::save_sync_rename_device,
+        sync_lan::save_sync_lan_set_enabled,
+        sync_lan::save_sync_lan_start_pairing,
+        sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_lan_pair_peer,
+        sync_lan::save_sync_lan_remove_peer,
+        sync_lan::save_sync_lan_discover,
+        sync_lan::save_sync_game_info,
+        sync_lan::save_sync_set_work_key,
+        sync_lan::save_sync_game_lan,
+        sync_lan::save_sync_resolve_conflict,
+        sync_lan::save_sync_resolve_compat
     ]);
     #[cfg(target_os = "android")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -435,7 +464,20 @@ pub fn run() {
         save_sets::save_import_preview,
         save_sets::save_import_execute,
         save_sets::save_tx_status,
-        save_sets::save_tx_recover
+        save_sets::save_tx_recover,
+        sync_lan::save_sync_lan_status,
+        sync_lan::save_sync_rename_device,
+        sync_lan::save_sync_lan_set_enabled,
+        sync_lan::save_sync_lan_start_pairing,
+        sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_lan_pair_peer,
+        sync_lan::save_sync_lan_remove_peer,
+        sync_lan::save_sync_lan_discover,
+        sync_lan::save_sync_game_info,
+        sync_lan::save_sync_set_work_key,
+        sync_lan::save_sync_game_lan,
+        sync_lan::save_sync_resolve_conflict,
+        sync_lan::save_sync_resolve_compat
     ]);
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -542,7 +584,20 @@ pub fn run() {
         save_sets::save_import_preview,
         save_sets::save_import_execute,
         save_sets::save_tx_status,
-        save_sets::save_tx_recover
+        save_sets::save_tx_recover,
+        sync_lan::save_sync_lan_status,
+        sync_lan::save_sync_rename_device,
+        sync_lan::save_sync_lan_set_enabled,
+        sync_lan::save_sync_lan_start_pairing,
+        sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_lan_pair_peer,
+        sync_lan::save_sync_lan_remove_peer,
+        sync_lan::save_sync_lan_discover,
+        sync_lan::save_sync_game_info,
+        sync_lan::save_sync_set_work_key,
+        sync_lan::save_sync_game_lan,
+        sync_lan::save_sync_resolve_conflict,
+        sync_lan::save_sync_resolve_compat
     ]);
     let app = builder
         .build(tauri::generate_context!())

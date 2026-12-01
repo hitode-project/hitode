@@ -460,6 +460,11 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 **Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
 **Verification**: Test
 
+### HOST-SAVE-9 Authenticated LAN peer synchronization
+
+**Rule**: LAN save sync MUST authenticate paired peers with Ed25519 signatures and encrypt every session with ephemeral X25519 keys and ChaCha20-Poly1305. Pairing MUST require an active short-lived pairing code bound to the key exchange and revoke the session after failed attempts. Incoming LAN peer writes MUST store only verified blobs, manifests and inbox heads without mutating live game directories.
+**Verification**: Test
+
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build

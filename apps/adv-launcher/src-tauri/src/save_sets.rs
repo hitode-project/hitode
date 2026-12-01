@@ -3622,7 +3622,7 @@ pub fn total_save_store_bytes(data_dir: &Path) -> u64 {
 // Tauri Commands
 // ---------------------------------------------------------------------------
 
-fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame, String> {
+pub(crate) fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame, String> {
     let state = app.state::<Mutex<Library>>();
     let lib = state.lock().unwrap();
     lib.games
@@ -3632,7 +3632,7 @@ fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame, String> {
         .ok_or_else(|| format!("game not found: {game_id}"))
 }
 
-fn drive_c_for(app: &AppHandle) -> PathBuf {
+pub(crate) fn drive_c_for(app: &AppHandle) -> PathBuf {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
     if let Ok(drive) = crate::drive::drive(app) {
         return drive;
@@ -3659,7 +3659,7 @@ pub fn build_roots<'a>(
 }
 
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-fn with_registry_io<R>(
+pub(crate) fn with_registry_io<R>(
     app: &AppHandle,
     data_dir: &Path,
     game: &LibraryGame,
@@ -3674,7 +3674,7 @@ fn with_registry_io<R>(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
-fn with_registry_io<R>(
+pub(crate) fn with_registry_io<R>(
     _app: &AppHandle,
     _data_dir: &Path,
     _game: &LibraryGame,

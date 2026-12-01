@@ -39,8 +39,6 @@
 //!      executable-fingerprint mismatches require explicit `CompatResolution`,
 //!      and single-set failures never abort other sets in the same game.
 
-#![allow(dead_code)]
-
 use crate::library::{self, LibraryGame};
 use crate::save_archive::{
     SnapshotGroup, SnapshotRegistryGroup, is_safe_save_registry_key, is_unsafe_import_target,
@@ -63,7 +61,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-const SYNC_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SYNC_SCHEMA_VERSION: u32 = 1;
 const MAX_PARENT_REVS: usize = 16;
 const MAX_RECENT_ANCESTORS: usize = 64;
 const MAX_PINNED_REVS: usize = 64;
@@ -133,7 +131,7 @@ pub struct SyncLocalState {
     pub forked_compat_revs: BTreeMap<String, BTreeSet<String>>,
 }
 
-fn sync_dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn sync_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("saves-sync")
 }
 
@@ -271,7 +269,7 @@ pub fn valid_work_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
 }
 
-fn valid_sha256(s: &str) -> bool {
+pub(crate) fn valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -495,7 +493,10 @@ pub trait SyncTransport {
 // Remote validation & immutable local manifest cache
 // ---------------------------------------------------------------------------
 
-fn validate_device_heads(doc: &DeviceHeadsDoc, expected_device_id: &str) -> Result<(), String> {
+pub(crate) fn validate_device_heads(
+    doc: &DeviceHeadsDoc,
+    expected_device_id: &str,
+) -> Result<(), String> {
     if doc.version != SYNC_SCHEMA_VERSION {
         return Err(format!(
             "unsupported device heads schema version {}",
@@ -1826,7 +1827,6 @@ fn refresh_active_local_head(
 }
 
 struct LocalSetSnapshot {
-    sync_set_id: String,
     meta: SaveSetMeta,
     is_active: bool,
     head_rev: Option<SaveRevision>,
@@ -1893,9 +1893,8 @@ fn phase1_collect_local(
             .cloned()
             .collect();
         local_sets.insert(
-            ssid.clone(),
+            ssid,
             LocalSetSnapshot {
-                sync_set_id: ssid,
                 is_active: meta.set_id == index.active_set_id,
                 meta,
                 head_rev,
@@ -3811,6 +3810,221 @@ pub fn record_set_tombstone(
             .or_default()
             .insert(sync_set_id.to_owned(), now);
     })
+}
+
+/// Reads an immutable cached `RemoteRevision` by ID, validating its structure.
+pub(crate) fn load_cached_remote_revision(data_dir: &Path, rev_id: &str) -> Option<RemoteRevision> {
+    let path = cached_rev_path(data_dir, rev_id).ok()?;
+    let bytes = fs::read(&path).ok()?;
+    let rev = serde_json::from_slice::<RemoteRevision>(&bytes).ok()?;
+    if rev.rev_id != rev_id || validate_remote_revision(&rev).is_err() {
+        return None;
+    }
+    Some(rev)
+}
+
+/// Validates and stores an immutable `RemoteRevision` into `saves-sync/rev-cache/`.
+pub(crate) fn store_cached_remote_revision(
+    data_dir: &Path,
+    rev: &RemoteRevision,
+) -> Result<(), String> {
+    validate_remote_revision(rev)?;
+    let path = cached_rev_path(data_dir, &rev.rev_id)?;
+    write_json_atomic(&path, rev).map_err(|e| e.to_string())
+}
+
+/// Builds a read-only `DeviceHeadsDoc` describing this device's currently
+/// persisted save-set heads and tombstones across `games`. Never touches live
+/// game directories; safe for passive LAN peer responses.
+pub(crate) fn build_local_device_heads_doc(
+    data_dir: &Path,
+    games: &[LibraryGame],
+) -> Result<DeviceHeadsDoc, String> {
+    let _guard = saves::lock_profiles();
+    let identity = load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
+    let state = load_sync_state(data_dir);
+    let mut works: BTreeMap<String, BTreeMap<String, RemoteSetHead>> = BTreeMap::new();
+    let mut latest_updated = identity.created_at;
+
+    for game in games {
+        let Some(work_key) = resolve_work_key(game, &state, None) else {
+            continue;
+        };
+        let Ok(index) = ensure_game_sets(data_dir, &game.id, Some(work_key.clone())) else {
+            continue;
+        };
+        for set_id in &index.set_ids {
+            if index.temporary_revert_to.is_some() && index.active_set_id == *set_id {
+                continue;
+            }
+            let Some(mut meta) = load_set_meta(data_dir, set_id) else {
+                continue;
+            };
+            let Ok(ssid) = ensure_sync_set_id(data_dir, &index, &mut meta) else {
+                continue;
+            };
+            let Some(head_rev_id) = meta.head_rev.as_deref() else {
+                continue;
+            };
+            let Some(head_rev) = load_revision(data_dir, &meta.set_id, head_rev_id) else {
+                continue;
+            };
+            let pinned_ids: Vec<String> = list_set_revisions(data_dir, &meta.set_id)
+                .into_iter()
+                .filter(|r| r.kind == RevisionKind::Manual && r.pinned)
+                .take(MAX_PINNED_REVS)
+                .map(|r| r.rev_id)
+                .collect();
+            latest_updated = latest_updated.max(meta.updated_at);
+            works.entry(work_key.clone()).or_default().insert(
+                ssid.clone(),
+                build_remote_set_head(
+                    &ssid,
+                    &meta,
+                    &head_rev.rev_id,
+                    &head_rev.content_digest,
+                    pinned_ids,
+                ),
+            );
+        }
+    }
+
+    for (wk, tombs) in &state.tombstones {
+        if !valid_work_key(wk) {
+            continue;
+        }
+        let entry = works.entry(wk.clone()).or_default();
+        for (ssid, del_at) in tombs {
+            if ssid == DEFAULT_SET_NAME || !valid_id(ssid) || entry.contains_key(ssid) {
+                continue;
+            }
+            latest_updated = latest_updated.max(*del_at);
+            entry.insert(
+                ssid.clone(),
+                RemoteSetHead {
+                    sync_set_id: ssid.clone(),
+                    set_name: String::new(),
+                    name_updated_at: 0,
+                    head_rev: String::new(),
+                    content_digest: String::new(),
+                    compat: None,
+                    updated_at: *del_at,
+                    pinned_revs: Vec::new(),
+                    deleted_at: Some(*del_at),
+                },
+            );
+        }
+    }
+
+    Ok(DeviceHeadsDoc {
+        version: SYNC_SCHEMA_VERSION,
+        device_id: identity.device_id,
+        device_name: identity.device_name,
+        platform: identity.platform,
+        updated_at: latest_updated,
+        works,
+    })
+}
+
+/// Resolves a `RemoteRevision` from either the local immutable revision cache
+/// or a local `SaveRevision` belonging to any game in `games`.
+pub(crate) fn load_local_remote_revision(
+    data_dir: &Path,
+    games: &[LibraryGame],
+    rev_id: &str,
+) -> Option<RemoteRevision> {
+    if !valid_id(rev_id) {
+        return None;
+    }
+    if let Some(cached) = load_cached_remote_revision(data_dir, rev_id) {
+        return Some(cached);
+    }
+    let _guard = saves::lock_profiles();
+    let identity = load_or_create_device_identity(data_dir).ok()?;
+    let state = load_sync_state(data_dir);
+    for game in games {
+        let Some(work_key) = resolve_work_key(game, &state, None) else {
+            continue;
+        };
+        let Ok(index) = ensure_game_sets(data_dir, &game.id, Some(work_key.clone())) else {
+            continue;
+        };
+        for set_id in &index.set_ids {
+            let Some(rev) = load_revision(data_dir, set_id, rev_id) else {
+                continue;
+            };
+            let Some(mut meta) = load_set_meta(data_dir, set_id) else {
+                continue;
+            };
+            let Ok(ssid) = ensure_sync_set_id(data_dir, &index, &mut meta) else {
+                continue;
+            };
+            let kind = if rev.kind == RevisionKind::Manual && rev.pinned {
+                SyncRevisionKind::ManualPinned
+            } else {
+                SyncRevisionKind::Head
+            };
+            let parent_refs = collect_parent_refs(data_dir, &meta.set_id, &rev);
+            let known = state
+                .set_ancestors
+                .get(&scope_key(&work_key, &ssid))
+                .cloned()
+                .unwrap_or_default();
+            let recent_ancestors: Vec<AncestorRef> =
+                merge_recent_ancestors(&known, &parent_refs, &[])
+                    .into_iter()
+                    .filter(|a| a.rev_id != rev.rev_id)
+                    .collect();
+            let remote = RemoteRevision {
+                version: SYNC_SCHEMA_VERSION,
+                rev_id: rev.rev_id.clone(),
+                parent_revs: rev.parent_ids().into_iter().map(str::to_owned).collect(),
+                recent_ancestors,
+                work_key: work_key.clone(),
+                sync_set_id: ssid,
+                set_name: meta.name,
+                compat: meta.compat,
+                origin_device_id: rev
+                    .origin_device_id
+                    .unwrap_or_else(|| identity.device_id.clone()),
+                origin_device_name: rev
+                    .origin_device_name
+                    .unwrap_or_else(|| identity.device_name.clone()),
+                kind,
+                label: rev.label,
+                created_at: rev.created_at,
+                groups: rev.groups,
+                registry_groups: rev.registry_groups,
+                total_bytes: rev.total_bytes,
+                content_digest: rev.content_digest,
+            };
+            if validate_remote_revision(&remote).is_ok() {
+                return Some(remote);
+            }
+        }
+    }
+    None
+}
+
+/// Captures the active save set's live files into CAS right after a game exits
+/// so passive LAN peers immediately observe the latest progress.
+pub(crate) fn capture_active_head_after_run(
+    data_dir: &Path,
+    drive_c: &Path,
+    game: &LibraryGame,
+    reg_io: &dyn RegistryIo,
+) {
+    let _guard = saves::lock_profiles();
+    let Ok(identity) = load_or_create_device_identity(data_dir) else {
+        return;
+    };
+    let state = load_sync_state(data_dir);
+    let work_key = resolve_work_key(game, &state, None);
+    let Ok(index) = ensure_game_sets(data_dir, &game.id, work_key) else {
+        return;
+    };
+    let roots = save_sets::build_roots(data_dir, drive_c, game);
+    let _ = refresh_active_local_head(game, &index, &roots, reg_io, &identity);
 }
 
 // ---------------------------------------------------------------------------

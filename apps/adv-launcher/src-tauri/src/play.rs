@@ -185,8 +185,8 @@ pub(crate) fn finished(
         },
     };
     let _ = window.emit("game_finished", payload);
-    let needs_post_save = (saves.is_some() && save_mode != crate::saves::MergeMode::Disabled)
-        || revert_to_set_id.is_some();
+    let needs_post_save =
+        save_mode != crate::saves::MergeMode::Disabled || revert_to_set_id.is_some();
     if needs_post_save {
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -205,6 +205,9 @@ pub(crate) fn finished(
             }
             if let Some(revert_to) = revert_to_set_id {
                 crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
+            }
+            if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
+                crate::sync_lan::push_after_game_exit(&app, &save_id);
             }
             if let Some(code) = exit_code {
                 let exit_app = app.clone();

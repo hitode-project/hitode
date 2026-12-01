@@ -4,7 +4,22 @@
   import Icon from "../components/Icon.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
+  import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { device } from "../lib/device.svelte";
+  import {
+    firstCompatMismatch,
+    firstSyncConflict,
+    getGameSyncInfo,
+    resolveSyncCompat,
+    resolveSyncConflict,
+    setGameWorkKey,
+    syncGameLan,
+    type CompatMismatch,
+    type CompatResolution,
+    type ConflictResolution,
+    type GameSyncInfoView,
+    type SyncConflict,
+  } from "../lib/save-sync.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { canReveal, reveal } from "../lib/reveal";
@@ -80,6 +95,13 @@
   let manualPath = $state("");
   let manualKind = $state<LocationKind>("directory");
 
+  let syncInfo = $state<GameSyncInfoView | null>(null);
+  let syncing = $state(false);
+  let activeConflict = $state<SyncConflict | null>(null);
+  let activeCompat = $state<CompatMismatch | null>(null);
+  let editingWorkKey = $state(false);
+  let workKeyDraft = $state("");
+
   const ANCHORS: Anchor[] = ["gameDir", "userProfile", "programData", "programFiles", "driveCRoot"];
 
   const activeSet = $derived(
@@ -102,15 +124,17 @@
     const id = gameId;
     error = "";
     try {
-      const [sets, revs, prof] = await Promise.all([
+      const [sets, revs, prof, sinfo] = await Promise.all([
         listSaveSets(id),
         listBackups(id, null),
         getSaveProfile(id),
+        getGameSyncInfo(id).catch(() => null),
       ]);
       if (id !== gameId) return;
       setsView = sets;
       backups = revs;
       profile = prof;
+      syncInfo = sinfo;
     } catch (e) {
       error = String(e);
     } finally {
@@ -125,6 +149,9 @@
     openSetMenu = null;
     openBackupMenu = null;
     pendingConfirm = null;
+    activeConflict = null;
+    activeCompat = null;
+    editingWorkKey = false;
     void refresh();
   });
 
@@ -173,6 +200,67 @@
     const ask = pendingConfirm;
     pendingConfirm = null;
     if (ask) await ask.act();
+  }
+
+  async function doLanSync() {
+    if (busy || syncing) return;
+    syncing = true;
+    error = "";
+    status = "";
+    activeConflict = null;
+    activeCompat = null;
+    try {
+      const summary = await syncGameLan(gameId, false);
+      const conflict = firstSyncConflict(summary.report);
+      if (conflict) {
+        activeConflict = conflict;
+        return;
+      }
+      const compat = firstCompatMismatch(summary.report);
+      if (compat) {
+        activeCompat = compat;
+        return;
+      }
+      await refresh();
+      if (summary.syncedPeers.length > 0) {
+        status = t("已与 {0} 同步存档", summary.syncedPeers.join("、"));
+      } else if (summary.appliedFromInbox) {
+        status = t("已应用局域网收件箱中的新存档");
+      } else if (summary.unreachablePeers.length > 0) {
+        status = t("附近设备暂时离线：{0}", summary.unreachablePeers.join("、"));
+      } else {
+        status = t("存档已是最新");
+      }
+    } catch (e) {
+      error = String(e);
+    } finally {
+      syncing = false;
+    }
+  }
+
+  async function handleResolveConflict(resolution: ConflictResolution) {
+    if (!activeConflict) return;
+    const target = activeConflict;
+    await run(async () => {
+      await resolveSyncConflict(gameId, target, resolution);
+      activeConflict = null;
+    }, t("已解决同步冲突"));
+  }
+
+  async function handleResolveCompat(resolution: CompatResolution) {
+    if (!activeCompat) return;
+    const target = activeCompat;
+    await run(async () => {
+      await resolveSyncCompat(gameId, target, resolution);
+      activeCompat = null;
+    }, t("已处理版本差异"));
+  }
+
+  async function saveWorkKey(clear = false) {
+    await run(async () => {
+      await setGameWorkKey(gameId, clear ? null : workKeyDraft.trim() || null);
+      editingWorkKey = false;
+    }, clear ? t("已恢复自动作品标识") : t("已更新作品标识"));
   }
 
   async function doCreateSet() {
@@ -609,6 +697,97 @@
               </div>
             {/if}
           </section>
+
+          <!-- Section 2.5: LAN Sync -->
+          {#if syncInfo}
+            <section class="sec">
+              <div class="sec-head">
+                <h2>{t("局域网同步")}</h2>
+                <div class="head-acts">
+                  {#if syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox}
+                    <button
+                      class="quiet sm accent-text"
+                      disabled={busy || syncing || !syncInfo.workKey}
+                      onclick={() => void doLanSync()}
+                    >
+                      {syncing ? t("正在同步…") : t("立即同步")}
+                    </button>
+                  {:else}
+                    <button class="quiet sm" onclick={() => nav.go({ name: "save-sync" })}>
+                      {t("去配对设备…")}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="rows">
+                <div class="row-block">
+                  <div class="row">
+                    <div class="row-text">
+                      <div class="title">{t("跨设备作品标识")}</div>
+                      <div class="meta mono">
+                        {#if syncInfo.workKey}
+                          {syncInfo.workKey}{#if syncInfo.workKeyOverride} · {t("手动指定")}{/if}
+                        {:else}
+                          {t("未识别（关联 VNDB 或手动指定后可跨设备对齐）")}
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="row-acts">
+                      <button
+                        class="quiet sm"
+                        disabled={busy || syncing}
+                        onclick={() => {
+                          workKeyDraft = syncInfo?.workKeyOverride ?? syncInfo?.workKey ?? "";
+                          editingWorkKey = !editingWorkKey;
+                        }}
+                      >
+                        {editingWorkKey ? t("取消") : t("修改")}
+                      </button>
+                    </div>
+                  </div>
+                  {#if editingWorkKey}
+                    <div class="inline-form">
+                      <div class="inline-row">
+                        <div class="field inline-field">
+                          <input
+                            type="text"
+                            class="mono"
+                            bind:value={workKeyDraft}
+                            placeholder="vndb:v12345"
+                            onkeydown={(e) => e.key === "Enter" && void saveWorkKey(false)}
+                          />
+                        </div>
+                        <button class="primary sm" disabled={busy} onclick={() => void saveWorkKey(false)}>
+                          {t("保存")}
+                        </button>
+                        {#if syncInfo.workKeyOverride}
+                          <button class="quiet sm" disabled={busy} onclick={() => void saveWorkKey(true)}>
+                            {t("恢复自动")}
+                          </button>
+                        {/if}
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              </div>
+
+              {#if activeConflict || activeCompat}
+                <SyncConflictPanel
+                  conflict={activeConflict}
+                  compat={activeCompat}
+                  busy={busy}
+                  error={error}
+                  onResolveConflict={handleResolveConflict}
+                  onResolveCompat={handleResolveCompat}
+                  onCancel={() => {
+                    activeConflict = null;
+                    activeCompat = null;
+                  }}
+                />
+              {/if}
+            </section>
+          {/if}
 
           <!-- Section 3: Collapsible Tracked Locations -->
           {#if profile}

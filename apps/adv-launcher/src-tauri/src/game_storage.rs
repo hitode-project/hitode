@@ -26,6 +26,10 @@ impl Activity {
         }
         Ok(Lease(self.0.clone()))
     }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Lease {

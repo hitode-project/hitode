@@ -43,6 +43,18 @@ import {
   recoverPendingTransaction,
   type RecoveryAction,
 } from "./saves.svelte";
+import {
+  firstCompatMismatch,
+  firstSyncConflict,
+  getGameSyncInfo,
+  resolveSyncCompat as resolveSyncCompatApi,
+  resolveSyncConflict as resolveSyncConflictApi,
+  syncGameLan,
+  type CompatMismatch,
+  type CompatResolution,
+  type ConflictResolution,
+  type SyncConflict,
+} from "./save-sync.svelte";
 
 /**
  * The states of the launch screen; a game that fails to run comes back here as
@@ -318,9 +330,13 @@ export class LaunchFlow {
   view = $state<LaunchState>("prepare");
   /** Why the game stopped or cannot start. */
   reason = $state("");
-  recovery = $state<"missing" | "access" | "permission" | "component" | "registry" | "save-tx" | null>(null);
+  recovery = $state<
+    "missing" | "access" | "permission" | "component" | "registry" | "save-tx" | "sync-conflict" | "sync-compat" | null
+  >(null);
   missingComponent = $state<RuntimeComponent | null>(null);
   registryFiles = $state<string[]>([]);
+  syncConflict = $state<SyncConflict | null>(null);
+  syncCompat = $state<CompatMismatch | null>(null);
   installError = $state("");
   recovering = $state(false);
   #gameId: () => string;
@@ -363,6 +379,8 @@ export class LaunchFlow {
     this.recovery = null;
     this.missingComponent = null;
     this.registryFiles = [];
+    this.syncConflict = null;
+    this.syncCompat = null;
     this.installError = "";
     if (jit.active && !jitDeclined) {
       if (!jit.status) await jit.refresh();
@@ -405,6 +423,30 @@ export class LaunchFlow {
       }
     } catch {
       // Fall through to host start_game which enforces its own pre-launch checks.
+    }
+    try {
+      const info = await getGameSyncInfo(id);
+      if (!this.#alive || this.view !== "prepare") return;
+      if (info.hasPendingInbox || (info.lanEnabled && info.pairedPeerCount > 0)) {
+        const summary = await syncGameLan(id, true);
+        if (!this.#alive || this.view !== "prepare") return;
+        const conflict = firstSyncConflict(summary.report);
+        if (conflict) {
+          this.syncConflict = conflict;
+          this.recovery = "sync-conflict";
+          this.#fail("failed", t("检测到存档同步冲突"));
+          return;
+        }
+        const compat = firstCompatMismatch(summary.report);
+        if (compat) {
+          this.syncCompat = compat;
+          this.recovery = "sync-compat";
+          this.#fail("failed", t("远端主程序版本与本机不同"));
+          return;
+        }
+      }
+    } catch {
+      // Offline or unreachable LAN peers degrade cleanly to local launch.
     }
     runs.start(id).then(
       () => {
@@ -548,6 +590,36 @@ export class LaunchFlow {
     this.installError = "";
     try {
       await recoverPendingTransaction(this.#gameId(), action);
+      if (this.#alive) this.retry();
+    } catch (error) {
+      if (this.#alive) this.installError = String(error);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /** Resolves a pre-launch save sync conflict, then launches. */
+  async resolveSyncConflict(resolution: ConflictResolution): Promise<void> {
+    if (!this.syncConflict || this.recovering) return;
+    this.recovering = true;
+    this.installError = "";
+    try {
+      await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
+      if (this.#alive) this.retry();
+    } catch (error) {
+      if (this.#alive) this.installError = String(error);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /** Resolves a pre-launch save compatibility mismatch, then launches. */
+  async resolveSyncCompat(resolution: CompatResolution): Promise<void> {
+    if (!this.syncCompat || this.recovering) return;
+    this.recovering = true;
+    this.installError = "";
+    try {
+      await resolveSyncCompatApi(this.#gameId(), this.syncCompat, resolution);
       if (this.#alive) this.retry();
     } catch (error) {
       if (this.#alive) this.installError = String(error);

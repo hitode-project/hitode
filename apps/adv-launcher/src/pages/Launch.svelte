@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import ReportBackdrop from "../components/ReportBackdrop.svelte";
+  import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -41,6 +42,19 @@
             <button class="btn quiet" onclick={() => flow.importComponent()}>{t("从本地导入…")}</button>
             <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
           </div>
+        </div>
+      {:else if flow.recovery === "sync-conflict" || flow.recovery === "sync-compat"}
+        <div class="state fade">
+          <SyncConflictPanel
+            conflict={flow.syncConflict}
+            compat={flow.syncCompat}
+            forLaunch
+            busy={flow.recovering}
+            error={flow.installError}
+            onResolveConflict={(res) => flow.resolveSyncConflict(res)}
+            onResolveCompat={(res) => flow.resolveSyncCompat(res)}
+            onCancel={() => nav.back()}
+          />
         </div>
       {:else if flow.recovery === "save-tx"}
         <div class="state fade">
