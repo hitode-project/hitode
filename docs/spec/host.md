@@ -455,6 +455,11 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 **Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Switches, imports and restores MUST back up overwritten data and persist a recovery transaction first, and MUST NOT write executables, game assets or system folders. Launches MUST block only on that game's interrupted transaction, and swaps MUST touch only same-game slots keyed by canonical host path.
 **Verification**: Test
 
+### HOST-SAVE-8 Cross-device save synchronization model
+
+**Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
+**Verification**: Test
+
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build

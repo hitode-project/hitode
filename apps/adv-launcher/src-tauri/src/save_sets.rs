@@ -54,13 +54,13 @@ type Reply<T> = Result<T, String>;
 const SETS_INDEX_FILE: &str = "save-sets.json";
 const PHYSICAL_SLOTS_FILE: &str = "physical-slots.json";
 const PENDING_TX_FILE: &str = "pending-save-tx.json";
-const STORE_VERSION: u32 = 1;
-const DEFAULT_SET_NAME: &str = "default";
+pub(crate) const STORE_VERSION: u32 = 1;
+pub(crate) const DEFAULT_SET_NAME: &str = "default";
 
 const BLOB_HEADER_RAW: u8 = 0x00;
 const BLOB_HEADER_DEFLATE: u8 = 0x01;
-const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SNAPSHOT_FILES: usize = 4096;
+pub(crate) const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT_FILES: usize = 4096;
 const MAX_AUTO_BACKUPS_PER_GAME: usize = 5;
 const AUTO_BACKUP_SOFT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 const GC_GRACE_SECS: u64 = 600;
@@ -97,6 +97,7 @@ pub enum RevisionKind {
     PreImport,
     PreSwitch,
     PreRestore,
+    PreSync,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,8 +108,15 @@ pub struct SaveSetMeta {
     pub game_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_key: Option<String>,
+    /// Stable cross-device save-set identifier (`"default"` for the initial set,
+    /// random `"sset_..."` for user-created sets so renames stay aligned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_set_id: Option<String>,
     /// User-chosen display name, or `"default"` for the initial set (localized by UI).
     pub name: String,
+    /// Last time `name` was explicitly changed, used to propagate pure renames across devices.
+    #[serde(default)]
+    pub name_updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<LaunchFingerprint>,
     #[serde(default)]
@@ -140,6 +148,10 @@ pub struct SaveRevision {
     pub rev_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_rev: Option<String>,
+    /// Additional causal parent revisions (e.g. the superseded branch when
+    /// resolving a cross-device sync conflict so all devices converge cleanly).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_parents: Vec<String>,
     pub set_id: String,
     pub kind: RevisionKind,
     #[serde(default)]
@@ -147,6 +159,10 @@ pub struct SaveRevision {
     /// Optional user-supplied note; automatic backups leave this `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_device_name: Option<String>,
     pub created_at: u64,
     #[serde(default)]
     pub groups: Vec<SnapshotGroup>,
@@ -154,6 +170,26 @@ pub struct SaveRevision {
     pub registry_groups: Vec<SnapshotRegistryGroup>,
     pub total_bytes: u64,
     pub content_digest: String,
+}
+
+impl SaveRevision {
+    /// Returns all unique causal parent revision IDs (`parent_rev` followed by
+    /// `extra_parents`).
+    pub fn parent_ids(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.extra_parents.len());
+        if let Some(p) = self.parent_rev.as_deref()
+            && !p.is_empty()
+        {
+            out.push(p);
+        }
+        for p in &self.extra_parents {
+            let p = p.as_str();
+            if !p.is_empty() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,7 +530,7 @@ pub struct HostRoots<'a> {
 // Path helpers, atomic fsync (file + parent dir), cached exe fingerprinting
 // ---------------------------------------------------------------------------
 
-fn new_random_id(prefix: &str) -> String {
+pub(crate) fn new_random_id(prefix: &str) -> String {
     let mut bytes = [0u8; 8];
     let _ = getrandom::fill(&mut bytes);
     let mut out = format!("{prefix}_{}", library::now());
@@ -506,7 +542,7 @@ fn new_random_id(prefix: &str) -> String {
     out
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
@@ -597,7 +633,7 @@ fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     write_atomic_fsync(path, &bytes)
 }
@@ -793,11 +829,64 @@ impl<'a> CasStore<'a> {
     pub fn get_blob(&self, expected_sha: &str) -> Result<Vec<u8>, String> {
         let path = self.blob_path(expected_sha)?;
         let raw = fs::read(&path).map_err(|e| format!("read blob {expected_sha}: {e}"))?;
+        Self::verify_encoded_blob(expected_sha, &raw)
+    }
+
+    /// Returns true if `expected_sha` exists on disk AND passes integrity verification,
+    /// so a corrupted local blob is re-fetched instead of failing at staging time.
+    pub fn has_valid_blob(&self, expected_sha: &str) -> bool {
+        self.blob_path(expected_sha)
+            .ok()
+            .and_then(|p| fs::read(p).ok())
+            .is_some_and(|raw| Self::verify_encoded_blob(expected_sha, &raw).is_ok())
+    }
+
+    /// Reads the raw CAS-encoded blob bytes after verifying the decoded payload
+    /// matches `expected_sha` (so transports can relay CAS blocks directly
+    /// without re-compressing).
+    pub fn get_raw_blob(&self, expected_sha: &str) -> Result<Vec<u8>, String> {
+        let path = self.blob_path(expected_sha)?;
+        let raw = fs::read(&path).map_err(|e| format!("read blob {expected_sha}: {e}"))?;
+        Self::verify_encoded_blob(expected_sha, &raw)?;
+        Ok(raw)
+    }
+
+    /// Verifies an untrusted raw CAS-encoded blob (checking header, size limit
+    /// and decoded SHA-256 against `expected_sha`) before writing it atomically.
+    /// Overwrites an existing file if the on-disk copy is corrupt.
+    pub fn put_raw_blob(&self, expected_sha: &str, encoded: &[u8]) -> Result<u64, String> {
+        Self::verify_encoded_blob(expected_sha, encoded)?;
+        let path = self.blob_path(expected_sha)?;
+        if let Ok(existing_raw) = fs::read(&path)
+            && Self::verify_encoded_blob(expected_sha, &existing_raw).is_ok()
+        {
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&path) {
+                let _ = f.set_modified(SystemTime::now());
+            }
+            return Ok(existing_raw.len() as u64);
+        }
+        write_atomic_fsync(&path, encoded)
+            .map_err(|e| format!("write blob {expected_sha}: {e}"))?;
+        Ok(encoded.len() as u64)
+    }
+
+    fn verify_encoded_blob(expected_sha: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+        if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid blob sha256: {expected_sha}"));
+        }
         let (&header, payload) = raw
             .split_first()
             .ok_or_else(|| format!("empty corrupt blob {expected_sha}"))?;
         let plain = match header {
-            BLOB_HEADER_RAW => payload.to_vec(),
+            BLOB_HEADER_RAW => {
+                if payload.len() > MAX_BLOB_BYTES {
+                    return Err(format!(
+                        "blob {expected_sha} exceeds single-blob limit ({} bytes)",
+                        payload.len()
+                    ));
+                }
+                payload.to_vec()
+            }
             BLOB_HEADER_DEFLATE => {
                 miniz_oxide::inflate::decompress_to_vec_with_limit(payload, MAX_BLOB_BYTES)
                     .map_err(|e| format!("inflate blob {expected_sha}: {e:?}"))?
@@ -840,7 +929,7 @@ pub fn load_revision(data_dir: &Path, set_id: &str, rev_id: &str) -> Option<Save
     serde_json::from_slice(&bytes).ok()
 }
 
-fn save_revision(data_dir: &Path, rev: &SaveRevision) -> io::Result<()> {
+pub(crate) fn save_revision(data_dir: &Path, rev: &SaveRevision) -> io::Result<()> {
     let path = rev_path(data_dir, &rev.set_id, &rev.rev_id)?;
     write_json_atomic(&path, rev)
 }
@@ -1000,7 +1089,9 @@ pub fn ensure_game_sets(
         set_id: set_id.clone(),
         game_id: game_id.to_owned(),
         work_key,
+        sync_set_id: Some(DEFAULT_SET_NAME.into()),
         name: DEFAULT_SET_NAME.into(),
+        name_updated_at: 0,
         compat: None,
         profile: existing_profile,
         head_rev: None,
@@ -1020,7 +1111,11 @@ pub fn ensure_game_sets(
     Ok(index)
 }
 
-fn save_game_sets(data_dir: &Path, game_id: &str, index: &GameSaveSets) -> io::Result<()> {
+pub(crate) fn save_game_sets(
+    data_dir: &Path,
+    game_id: &str,
+    index: &GameSaveSets,
+) -> io::Result<()> {
     let idx_path = game_sets_path(data_dir, game_id)?;
     write_json_atomic(&idx_path, index)
 }
@@ -1096,7 +1191,11 @@ fn slot_reg_key(key: &str) -> String {
     format!("reg:{}", key.to_ascii_lowercase())
 }
 
-fn record_set_slots_in_ledger(data_dir: &Path, meta: &SaveSetMeta, roots: &HostRoots<'_>) {
+pub(crate) fn record_set_slots_in_ledger(
+    data_dir: &Path,
+    meta: &SaveSetMeta,
+    roots: &HostRoots<'_>,
+) {
     let mut ledger = load_physical_slots(data_dir);
     ledger.version = STORE_VERSION;
     // Purge legacy unprefixed keys from pre-hardening builds if any exist.
@@ -1146,7 +1245,7 @@ fn record_set_slots_in_ledger(data_dir: &Path, meta: &SaveSetMeta, roots: &HostR
 // Live snapshot capture & deterministic content digest
 // ---------------------------------------------------------------------------
 
-fn compute_content_digest(
+pub(crate) fn compute_content_digest(
     groups: &[SnapshotGroup],
     registry_groups: &[SnapshotRegistryGroup],
 ) -> String {
@@ -1438,10 +1537,13 @@ pub fn capture_live_snapshot(
         version: STORE_VERSION,
         rev_id: new_random_id("rev"),
         parent_rev: meta.head_rev.clone(),
+        extra_parents: Vec::new(),
         set_id: meta.set_id.clone(),
         kind,
         pinned,
         label,
+        origin_device_id: None,
+        origin_device_name: None,
         created_at: now,
         groups,
         registry_groups,
@@ -1576,12 +1678,12 @@ pub fn validate_save_location(
     Ok(())
 }
 
-fn revision_file_count(rev: &SaveRevision) -> usize {
+pub(crate) fn revision_file_count(rev: &SaveRevision) -> usize {
     rev.groups.iter().map(|g| g.files.len()).sum()
 }
 
 /// The anchor-relative path a snapshot file materializes at.
-fn group_file_rel(group: &SnapshotGroup, file: &SnapshotFile) -> String {
+pub(crate) fn group_file_rel(group: &SnapshotGroup, file: &SnapshotFile) -> String {
     match group.hint.kind {
         LocationKind::Directory => format!("{}/{}", group.hint.path, file.rel),
         LocationKind::File => group.hint.path.clone(),
@@ -1998,7 +2100,11 @@ pub fn apply_revision_transactional(
     }
     clear_pending_tx(roots.data_dir, game_id);
     let _ = fs::remove_dir_all(&stage_dir);
-    prune_game_revisions(roots.data_dir, game_id);
+    prune_game_revisions_keeping(
+        roots.data_dir,
+        game_id,
+        Some((target_meta.set_id.as_str(), target_rev.rev_id.as_str())),
+    );
 
     Ok((rollback_rev, reg_entries_written))
 }
@@ -2255,10 +2361,13 @@ fn empty_revision(set_id: &str) -> SaveRevision {
         version: STORE_VERSION,
         rev_id: new_random_id("rev_empty"),
         parent_rev: None,
+        extra_parents: Vec::new(),
         set_id: set_id.to_owned(),
         kind: RevisionKind::ActiveHead,
         pinned: false,
         label: None,
+        origin_device_id: None,
+        origin_device_name: None,
         created_at: library::now(),
         groups: Vec::new(),
         registry_groups: Vec::new(),
@@ -2545,7 +2654,9 @@ pub fn create_save_set_core(
         set_id: new_random_id("set"),
         game_id: game_id.to_owned(),
         work_key,
+        sync_set_id: Some(new_random_id("sset")),
         name: trimmed.to_owned(),
+        name_updated_at: now,
         compat,
         profile: base_profile,
         head_rev: None,
@@ -2885,10 +2996,13 @@ pub fn execute_import_core(
             version: STORE_VERSION,
             rev_id: new_random_id("rev"),
             parent_rev: occupant.head_rev.clone(),
+            extra_parents: Vec::new(),
             set_id: occupant.set_id.clone(),
             kind: RevisionKind::ActiveHead,
             pinned: false,
             label: None,
+            origin_device_id: None,
+            origin_device_name: None,
             created_at: now,
             content_digest: compute_content_digest(&groups, &registry_groups),
             groups,
@@ -3135,10 +3249,13 @@ fn compose_import_revision(
         version: STORE_VERSION,
         rev_id: new_random_id("rev"),
         parent_rev: parent.map(|p| p.rev_id.clone()),
+        extra_parents: Vec::new(),
         set_id: set_id.to_owned(),
         kind: RevisionKind::ActiveHead,
         pinned: false,
         label: None,
+        origin_device_id: None,
+        origin_device_name: None,
         created_at: now,
         content_digest: compute_content_digest(&groups, &registry_groups),
         groups,
@@ -3148,7 +3265,7 @@ fn compose_import_revision(
 }
 
 /// Removes a save set from its game's index, the slot ledger and the store.
-fn remove_set_storage(data_dir: &Path, game_id: &str, set_id: &str) {
+pub(crate) fn remove_set_storage(data_dir: &Path, game_id: &str, set_id: &str) {
     if let Ok(mut index) = ensure_game_sets(data_dir, game_id, None) {
         index.set_ids.retain(|id| id != set_id);
         index.by_launch_key.retain(|_, v| v != set_id);
@@ -3165,7 +3282,7 @@ fn remove_set_storage(data_dir: &Path, game_id: &str, set_id: &str) {
 
 /// Tracks every registry subtree an import wrote, so switching sets later
 /// swaps it like the keys the runtime observed.
-fn ensure_registry_in_profile<'a>(
+pub(crate) fn ensure_registry_in_profile<'a>(
     profile: &mut SaveProfile,
     keys: impl Iterator<Item = &'a str>,
     now: u64,
@@ -3188,7 +3305,11 @@ fn ensure_registry_in_profile<'a>(
     }
 }
 
-fn ensure_groups_in_profile(profile: &mut SaveProfile, groups: &[SnapshotGroup], now: u64) {
+pub(crate) fn ensure_groups_in_profile(
+    profile: &mut SaveProfile,
+    groups: &[SnapshotGroup],
+    now: u64,
+) {
     for g in groups {
         if is_unsafe_import_target(g.hint.anchor, &g.hint.path) {
             continue;
@@ -3277,8 +3398,19 @@ fn game_set_ids(data_dir: &Path, game_id: &str) -> Vec<String> {
 /// never take the places of the auto-backups players see. Returns the number
 /// of revisions removed.
 fn prune_game_revisions(data_dir: &Path, game_id: &str) -> usize {
+    prune_game_revisions_keeping(data_dir, game_id, None)
+}
+
+fn prune_game_revisions_keeping(
+    data_dir: &Path,
+    game_id: &str,
+    keep_target: Option<(&str, &str)>,
+) -> usize {
     let set_ids = game_set_ids(data_dir, game_id);
     let mut protected: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some((set_id, rev_id)) = keep_target {
+        protected.insert((set_id.to_owned(), rev_id.to_owned()));
+    }
     if let Some(tx) = load_pending_tx(data_dir, game_id) {
         protected.insert((tx.rollback_set_id, tx.rollback_rev_id));
         protected.insert((tx.target_set_id, tx.target_rev_id));
@@ -3717,6 +3849,64 @@ pub async fn save_set_create(
     .map_err(|e| e.to_string())?
 }
 
+pub(crate) fn rename_save_set_core(
+    data_dir: &Path,
+    game_id: &str,
+    set_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("save set name cannot be empty".into());
+    }
+    let index = ensure_game_sets(data_dir, game_id, None).map_err(|e| e.to_string())?;
+    if !index.set_ids.iter().any(|id| id == set_id) {
+        return Err("save set does not belong to this game".into());
+    }
+    let mut meta =
+        load_set_meta(data_dir, set_id).ok_or_else(|| "save set not found".to_owned())?;
+    let now = library::now();
+    meta.name = trimmed.to_owned();
+    meta.name_updated_at = now;
+    meta.updated_at = now;
+    save_set_meta(data_dir, &meta).map_err(|e| e.to_string())
+}
+
+pub(crate) fn delete_save_set_core(
+    data_dir: &Path,
+    game_id: &str,
+    set_id: &str,
+) -> Result<(), String> {
+    let index = ensure_game_sets(data_dir, game_id, None).map_err(|e| e.to_string())?;
+    if index.active_set_id == set_id {
+        return Err("cannot delete the active save set; switch to another set first".into());
+    }
+    if index.set_ids.len() <= 1 {
+        return Err("cannot delete the last remaining save set".into());
+    }
+    if !index.set_ids.iter().any(|id| id == set_id) {
+        return Err("save set does not belong to this game".into());
+    }
+    let locked = list_set_revisions(data_dir, set_id)
+        .iter()
+        .filter(|r| r.pinned)
+        .count();
+    if locked > 0 {
+        return Err(format!(
+            "this save set has {locked} locked backup(s); unlock them before deleting the set"
+        ));
+    }
+    if let Some(meta) = load_set_meta(data_dir, set_id)
+        && let (Some(work_key), Some(sync_set_id)) =
+            (meta.work_key.as_deref(), meta.sync_set_id.as_deref())
+    {
+        let _ = crate::save_sync::record_set_tombstone(data_dir, work_key, sync_set_id);
+    }
+    remove_set_storage(data_dir, game_id, set_id);
+    let _ = prune_and_gc(data_dir, Some(game_id), Duration::from_secs(GC_GRACE_SECS));
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn save_set_rename(
     app: AppHandle,
@@ -3725,21 +3915,9 @@ pub async fn save_set_rename(
     name: String,
 ) -> Reply<()> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let trimmed = name.trim().to_owned();
-    if trimmed.is_empty() {
-        return Err("save set name cannot be empty".into());
-    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let index = ensure_game_sets(&data_dir, &game_id, None).map_err(|e| e.to_string())?;
-        if !index.set_ids.iter().any(|id| id == &set_id) {
-            return Err("save set does not belong to this game".into());
-        }
-        let mut meta =
-            load_set_meta(&data_dir, &set_id).ok_or_else(|| "save set not found".to_owned())?;
-        meta.name = trimmed;
-        meta.updated_at = library::now();
-        save_set_meta(&data_dir, &meta).map_err(|e| e.to_string())
+        rename_save_set_core(&data_dir, &game_id, &set_id, &name)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3751,32 +3929,7 @@ pub async fn save_set_delete(app: AppHandle, game_id: String, set_id: String) ->
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let index = ensure_game_sets(&data_dir, &game_id, None).map_err(|e| e.to_string())?;
-        if index.active_set_id == set_id {
-            return Err("cannot delete the active save set; switch to another set first".into());
-        }
-        if index.set_ids.len() <= 1 {
-            return Err("cannot delete the last remaining save set".into());
-        }
-        if !index.set_ids.iter().any(|id| id == &set_id) {
-            return Err("save set does not belong to this game".into());
-        }
-        let locked = list_set_revisions(&data_dir, &set_id)
-            .iter()
-            .filter(|r| r.pinned)
-            .count();
-        if locked > 0 {
-            return Err(format!(
-                "this save set has {locked} locked backup(s); unlock them before deleting the set"
-            ));
-        }
-        remove_set_storage(&data_dir, &game_id, &set_id);
-        let _ = prune_and_gc(
-            &data_dir,
-            Some(&game_id),
-            Duration::from_secs(GC_GRACE_SECS),
-        );
-        Ok(())
+        delete_save_set_core(&data_dir, &game_id, &set_id)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -7183,6 +7336,7 @@ mod tests {
                     RevisionKind::PreImport,
                     RevisionKind::PreSwitch,
                     RevisionKind::PreRestore,
+                    RevisionKind::PreSync,
                 ]),
                 "ImportSourceKind": values(&[
                     ImportSourceKind::HitodePackage,

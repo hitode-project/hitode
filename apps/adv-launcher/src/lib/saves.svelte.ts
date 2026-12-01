@@ -119,7 +119,7 @@ export interface GameSaveSetsView {
   backupBytes: number;
 }
 
-export type RevisionKind = "activeHead" | "manual" | "preSwitch" | "preImport" | "preRestore";
+export type RevisionKind = "activeHead" | "manual" | "preSwitch" | "preImport" | "preRestore" | "preSync";
 
 export interface SaveRevisionSummary {
   revId: string;
@@ -294,6 +294,8 @@ export function formatRevisionKind(kind: RevisionKind): string {
       return t("导入存档前");
     case "preRestore":
       return t("还原备份前");
+    case "preSync":
+      return t("同步覆盖前");
     case "activeHead":
       return t("当前快照");
   }

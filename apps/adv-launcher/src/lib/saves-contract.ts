@@ -237,7 +237,7 @@ export const saveContract = {
     LocationKind: values<LocationKind>()(["directory", "file"]),
     RecoveryAction: values<RecoveryAction>()(["retry", "rollback"]),
     RemoveScope: values<RemoveScope>()(["all", "keep", "overlapping"]),
-    RevisionKind: values<RevisionKind>()(["activeHead", "manual", "preImport", "preRestore", "preSwitch"]),
+    RevisionKind: values<RevisionKind>()(["activeHead", "manual", "preImport", "preRestore", "preSwitch", "preSync"]),
     TrackSource: values<TrackSource>()(["auto", "manual"]),
   },
 };

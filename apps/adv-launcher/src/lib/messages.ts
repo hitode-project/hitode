@@ -921,4 +921,5 @@ export const messages: Record<string, [string, string]> = {
   "系统附加文件，默认跳过": ["System metadata, skipped by default", "システム付随ファイルのため既定でスキップ"],
   "非存档文件，默认跳过": ["Not a save file, skipped by default", "セーブ以外のファイルのため既定でスキップ"],
   "选择": ["Choose", "選択"],
+  "同步覆盖前": ["Before sync", "同期の上書き前"],
 };

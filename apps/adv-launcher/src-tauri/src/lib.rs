@@ -36,6 +36,7 @@ mod remote_pairing;
 mod report;
 mod save_archive;
 mod save_sets;
+mod save_sync;
 mod saves;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
