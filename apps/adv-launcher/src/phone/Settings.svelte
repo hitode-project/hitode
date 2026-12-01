@@ -170,13 +170,17 @@
       </section>
     {/if}
 
+    <section class="sec" aria-labelledby="p-saves">
+      <h2 id="p-saves">{t("存档")}</h2>
+      <SaveStorageSetting />
+      <SaveSyncSetting />
+    </section>
+
     <section class="sec" aria-labelledby="p-store">
       <h2 id="p-store">{t("存储")}</h2>
       <StorageUsage />
       <AndroidStorageSetting />
       <GameStorageSetting />
-      <SaveStorageSetting />
-      <SaveSyncSetting />
       <WineEnvironmentSetting />
       <ClearCacheSetting />
     </section>

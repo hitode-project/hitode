@@ -72,6 +72,7 @@
   let cloudPassphrase = $state("");
   let showPassphrase = $state(false);
   let revealedPassphrase = $state<string | null>(null);
+  let editingPassphrase = $state(false);
   let cloudAutoLaunch = $state(true);
   let cloudAutoExit = $state(true);
   let cloudHydrated = $state(false);
@@ -104,6 +105,12 @@
           : { kind: "none" };
     return sameCloudBackendIdentity(cloudView.backend, draft);
   });
+  const passphraseLocked = $derived(
+    Boolean(cloudView?.hasPassphrase && sameSavedCloudBackend && !editingPassphrase),
+  );
+  const canGeneratePassphrase = $derived(
+    !passphraseLocked && !(sameSavedCloudBackend && cloudView?.knownRepoId),
+  );
   const unpairedDiscovered = $derived(
     discovered.filter(
       (d) =>
@@ -311,7 +318,12 @@
   }
 
   async function saveCloudSettings() {
-    if (cloudKind !== "none" && cloudEncrypt && !cloudPassphrase.trim() && !cloudView?.hasPassphrase) {
+    if (
+      cloudKind !== "none" &&
+      cloudEncrypt &&
+      !cloudPassphrase.trim() &&
+      !(cloudView?.hasPassphrase && sameSavedCloudBackend)
+    ) {
       error = t("开启端到端加密前，请输入加密口令");
       return;
     }
@@ -324,6 +336,7 @@
       cloudPassphrase = "";
       showPassphrase = false;
       revealedPassphrase = null;
+      editingPassphrase = false;
       exportedBundle = "";
     }, cloudKind === "none" ? t("已关闭云端同步") : t("已保存云端同步配置"));
   }
@@ -429,6 +442,7 @@
       cloudPassphrase = "";
       showPassphrase = false;
       revealedPassphrase = null;
+      editingPassphrase = false;
       closeImportCloud();
     }, t("已导入云端同步配置"));
   }
@@ -477,6 +491,7 @@
           cloudPassphrase = "";
           showPassphrase = false;
           revealedPassphrase = null;
+          editingPassphrase = false;
           closeExportCloud();
           hydrateCloudForm(cleared);
         }, t("已清除云端同步配置")),
@@ -591,7 +606,7 @@
               error = "";
             }}
           >
-            {addingPeer ? t("收起添加") : t("添加设备…")}
+            {addingPeer ? t("收起") : t("添加设备…")}
           </button>
           <button class="quiet" disabled={discovering || busy} onclick={() => void scanNearby()}>
             {discovering ? t("正在扫描…") : t("扫描附近设备")}
@@ -763,7 +778,7 @@
                 error = "";
               }}
             >
-              {exportingCloud ? t("收起导出") : t("导出配置…")}
+              {exportingCloud ? t("收起") : t("导出配置…")}
             </button>
           {/if}
           <button
@@ -776,7 +791,7 @@
               error = "";
             }}
           >
-            {importingCloud ? t("收起导入") : t("导入配置…")}
+            {importingCloud ? t("收起") : t("导入配置…")}
           </button>
         </div>
 
@@ -983,34 +998,74 @@
                 <div class="field-head">
                   <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
                   <div class="field-links">
-                    <button class="link-btn" type="button" onclick={() => void generateKey()}>
-                      {t("随机生成")}
-                    </button>
-                    {#if cloudPassphrase.length > 0 || cloudView?.hasPassphrase}
+                    {#if passphraseLocked}
                       <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
-                        {showPassphrase || revealedPassphrase ? t("隐藏") : t("查看")}
+                        {revealedPassphrase ? t("隐藏") : t("查看")}
                       </button>
                       <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
                         {t("复制")}
                       </button>
+                      <button
+                        class="link-btn"
+                        type="button"
+                        onclick={() => {
+                          editingPassphrase = true;
+                          revealedPassphrase = null;
+                          cloudPassphrase = "";
+                          showPassphrase = false;
+                        }}
+                      >
+                        {t("重新输入")}
+                      </button>
+                    {:else}
+                      {#if canGeneratePassphrase}
+                        <button class="link-btn" type="button" onclick={() => void generateKey()}>
+                          {t("随机生成")}
+                        </button>
+                      {/if}
+                      {#if cloudPassphrase.length > 0}
+                        <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
+                          {showPassphrase ? t("隐藏") : t("查看")}
+                        </button>
+                        <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
+                          {t("复制")}
+                        </button>
+                      {/if}
+                      {#if editingPassphrase && cloudView?.hasPassphrase && sameSavedCloudBackend}
+                        <button
+                          class="link-btn"
+                          type="button"
+                          onclick={() => {
+                            editingPassphrase = false;
+                            cloudPassphrase = "";
+                            showPassphrase = false;
+                          }}
+                        >
+                          {t("取消")}
+                        </button>
+                      {/if}
                     {/if}
                   </div>
                 </div>
-                <input
-                  id="cloud-e2ee-passphrase"
-                  name="hitode-e2ee-passphrase"
-                  class="field"
-                  class:mono={showPassphrase}
-                  type={showPassphrase ? "text" : "password"}
-                  autocomplete="new-password"
-                  placeholder={cloudView?.hasPassphrase ? t("已保存（留空保持不变）") : t("输入或随机生成加密口令")}
-                  bind:value={cloudPassphrase}
-                  oninput={() => {
-                    if (revealedPassphrase) revealedPassphrase = null;
-                  }}
-                />
-                {#if revealedPassphrase && !cloudPassphrase}
-                  <div class="saved-key mono">{revealedPassphrase}</div>
+                {#if passphraseLocked}
+                  <div class="saved-key" class:mono={Boolean(revealedPassphrase)} class:muted={!revealedPassphrase}>
+                    {revealedPassphrase ?? t("已保存")}
+                  </div>
+                {:else}
+                  <input
+                    id="cloud-e2ee-passphrase"
+                    name="hitode-e2ee-passphrase"
+                    class="field"
+                    class:mono={showPassphrase}
+                    type={showPassphrase ? "text" : "password"}
+                    autocomplete="new-password"
+                    placeholder={
+                      sameSavedCloudBackend && cloudView?.knownRepoId
+                        ? t("输入该仓库原有的加密口令")
+                        : t("输入或随机生成加密口令")
+                    }
+                    bind:value={cloudPassphrase}
+                  />
                 {/if}
               </div>
             {/if}
@@ -1266,6 +1321,7 @@
     text-decoration: underline;
   }
   .saved-key {
+    min-height: 36px;
     padding: 8px 10px;
     border-radius: 8px;
     background: var(--field);
@@ -1274,6 +1330,14 @@
     letter-spacing: 0.04em;
     user-select: all;
     word-break: break-all;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+  }
+  .saved-key.muted {
+    color: var(--fg3);
+    letter-spacing: normal;
+    user-select: none;
   }
   .bundle-box {
     height: auto;
