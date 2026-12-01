@@ -1608,6 +1608,33 @@ impl Request for GetTokenInfoRequest {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct CreateLinkedTokenRequest {
+    pub header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(size_of::<CreateLinkedTokenRequest>() == 16);
+const _: () = assert!(std::mem::offset_of!(CreateLinkedTokenRequest, handle) == 12);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateLinkedTokenReply {
+    pub header: ReplyHeader,
+    pub linked: u32,
+    pub _pad0: [u8; 4],
+}
+const _: () = assert!(size_of::<CreateLinkedTokenReply>() == 16);
+const _: () = assert!(std::mem::offset_of!(CreateLinkedTokenReply, linked) == 8);
+
+impl Request for CreateLinkedTokenRequest {
+    const NUMBER: i32 = 262;
+    type Reply = CreateLinkedTokenReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OpenDirectoryRequest {
     pub header: RequestHeader,
     pub access: u32,

@@ -4,8 +4,8 @@ use adv_machine::{Env, Outcome};
 
 use crate::object::{read_bytes, read_u32, write_bytes, write_u32};
 use crate::protocol::{
-    AllocateLocallyUniqueIdRequest, GetTokenGroupsRequest, GetTokenInfoRequest,
-    GetTokenPrivilegesRequest, GetTokenSidRequest,
+    AllocateLocallyUniqueIdRequest, CreateLinkedTokenRequest, GetTokenGroupsRequest,
+    GetTokenInfoRequest, GetTokenPrivilegesRequest, GetTokenSidRequest,
 };
 use crate::server;
 use crate::status::{self, Error};
@@ -17,6 +17,7 @@ const TOKEN_TYPE: u32 = 8;
 const TOKEN_IMPERSONATION_LEVEL: u32 = 9;
 const TOKEN_SESSION_ID: u32 = 12;
 const TOKEN_ELEVATION_TYPE: u32 = 18;
+const TOKEN_LINKED_TOKEN: u32 = 19;
 const TOKEN_ELEVATION: u32 = 20;
 const TOKEN_LOGON_SID: u32 = 28;
 const SE_GROUP_LOGON_ID: u32 = 0xc000_0000;
@@ -53,6 +54,9 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     }
     if class == TOKEN_PRIVILEGES {
         return status::finish(privileges(env, token, info, length, result_length));
+    }
+    if class == TOKEN_LINKED_TOKEN {
+        return status::finish(linked_token(env, token, info, length, result_length));
     }
     if matches!(
         class,
@@ -182,6 +186,32 @@ fn privileges(
     status::check(error)?;
     write_u32(env, info, reply.len / 12)?;
     Ok(write_bytes(env, info + 4, &data[..size])?)
+}
+
+/// TOKEN_LINKED_TOKEN: handle to the paired full or limited admin token.
+fn linked_token(
+    env: &mut Env<'_>,
+    token: u32,
+    info: u32,
+    length: u32,
+    result_length: u32,
+) -> Result<(), Error> {
+    if result_length != 0 {
+        write_u32(env, result_length, 4)?;
+    }
+    if length < 4 {
+        return Err(Error::Status(status::BUFFER_TOO_SMALL));
+    }
+    let mut request = CreateLinkedTokenRequest {
+        handle: token,
+        ..Default::default()
+    };
+    let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+    status::check(reply.header.error)?;
+    if reply.linked == 0 {
+        return Err(Error::Status(status::NO_SUCH_LOGON_SESSION));
+    }
+    Ok(write_u32(env, info, reply.linked)?)
 }
 
 /// Fixed 4-byte token queries answered by `get_token_info`.

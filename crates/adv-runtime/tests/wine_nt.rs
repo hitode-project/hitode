@@ -322,6 +322,13 @@ fn k_security() {
         "invalid_primary_group",
         "reserve_object",
         "reserve_invalid",
+        "token_linked_short",
+        "token_linked",
+        "token_linked_type",
+        "token_linked_dup",
+        "process_access_token_short",
+        "process_access_token",
+        "process_access_token_applied",
     ];
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines, expected.map(|name| format!("{name} ok")), "{text}");
