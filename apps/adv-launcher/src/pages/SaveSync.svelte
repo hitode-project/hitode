@@ -2,29 +2,40 @@
   import { onMount } from "svelte";
   import Icon from "../components/Icon.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
+  import SettingsSeg from "../components/SettingsSeg.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
   import { formatSaveTime } from "../lib/saves.svelte";
   import {
+    clearCloudConfig,
+    cloudSync,
+    configureCloud,
     discoverLanPeers,
     formatPlatform,
     lanSync,
     pairLanPeer,
     removeLanPeer,
     renameSyncDevice,
+    sameCloudBackendIdentity,
     setLanSyncEnabled,
     startLanPairing,
     stopLanPairing,
+    testCloudConnection,
+    type CloudBackendConfig,
+    type CloudConfigureInput,
+    type CloudStatusView,
     type DiscoveredPeer,
     type LanStatusView,
   } from "../lib/save-sync.svelte";
 
   let statusView = $state<LanStatusView | null>(null);
+  let cloudView = $state<CloudStatusView | null>(null);
   let loading = $state(true);
   let busy = $state(false);
   let discovering = $state(false);
+  let testingCloud = $state(false);
   let error = $state("");
   let notice = $state("");
 
@@ -37,9 +48,48 @@
   let discovered = $state<DiscoveredPeer[]>([]);
   let scannedOnce = $state(false);
 
+  // Cloud form state (end-to-end encryption defaults to ON).
+  let cloudKind = $state<"none" | "webDav" | "s3">("none");
+  let davUrl = $state("");
+  let davUser = $state("");
+  let davPass = $state("");
+  let davAllowHttp = $state(false);
+
+  let s3Endpoint = $state("");
+  let s3Region = $state("auto");
+  let s3Bucket = $state("");
+  let s3Prefix = $state("");
+  let s3AccessKey = $state("");
+  let s3SecretKey = $state("");
+  let s3PathStyle = $state(true);
+  let s3AllowHttp = $state(false);
+
+  let cloudEncrypt = $state(true);
+  let cloudPassphrase = $state("");
+  let cloudAutoLaunch = $state(true);
+  let cloudAutoExit = $state(true);
+  let cloudHydrated = $state(false);
+
   let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
 
   const isUriInput = $derived(peerAddress.trim().startsWith("hitode-pair://"));
+  const sameSavedCloudBackend = $derived.by(() => {
+    if (!cloudView) return false;
+    const draft: CloudBackendConfig =
+      cloudKind === "webDav"
+        ? { kind: "webDav", url: davUrl, username: davUser }
+        : cloudKind === "s3"
+          ? {
+              kind: "s3",
+              endpoint: s3Endpoint,
+              region: s3Region,
+              bucket: s3Bucket,
+              prefix: s3Prefix,
+              accessKeyId: s3AccessKey,
+            }
+          : { kind: "none" };
+    return sameCloudBackendIdentity(cloudView.backend, draft);
+  });
   const unpairedDiscovered = $derived(
     discovered.filter(
       (d) =>
@@ -50,10 +100,70 @@
     ),
   );
 
+  function hydrateCloudForm(view: CloudStatusView) {
+    cloudKind = view.backend.kind;
+    if (view.backend.kind === "webDav") {
+      davUrl = view.backend.url;
+      davUser = view.backend.username;
+      davAllowHttp = Boolean(view.backend.allowInsecureHttp);
+    } else if (view.backend.kind === "s3") {
+      s3Endpoint = view.backend.endpoint;
+      s3Region = view.backend.region || "auto";
+      s3Bucket = view.backend.bucket;
+      s3Prefix = view.backend.prefix ?? "";
+      s3AccessKey = view.backend.accessKeyId;
+      s3PathStyle = view.backend.forcePathStyle ?? true;
+      s3AllowHttp = Boolean(view.backend.allowInsecureHttp);
+    }
+    cloudEncrypt = view.encrypt;
+    cloudAutoLaunch = view.autoSyncOnLaunch;
+    cloudAutoExit = view.autoSyncOnExit;
+    cloudHydrated = true;
+  }
+
+  function buildCloudInput(): CloudConfigureInput {
+    let backend: CloudBackendConfig;
+    if (cloudKind === "webDav") {
+      backend = {
+        kind: "webDav",
+        url: davUrl.trim(),
+        username: davUser.trim(),
+        allowInsecureHttp: davAllowHttp,
+      };
+    } else if (cloudKind === "s3") {
+      backend = {
+        kind: "s3",
+        endpoint: s3Endpoint.trim(),
+        region: s3Region.trim() || "auto",
+        bucket: s3Bucket.trim(),
+        prefix: s3Prefix.trim(),
+        accessKeyId: s3AccessKey.trim(),
+        forcePathStyle: s3PathStyle,
+        allowInsecureHttp: s3AllowHttp,
+      };
+    } else {
+      backend = { kind: "none" };
+    }
+    return {
+      enabled: cloudKind !== "none",
+      backend,
+      encrypt: cloudEncrypt,
+      autoSyncOnLaunch: cloudAutoLaunch,
+      autoSyncOnExit: cloudAutoExit,
+      webdavPassword: davPass.trim() ? davPass : null,
+      s3SecretAccessKey: s3SecretKey.trim() ? s3SecretKey : null,
+      passphrase: cloudPassphrase.trim() ? cloudPassphrase : null,
+      clearPassphrase: !cloudEncrypt,
+    };
+  }
+
   async function refresh() {
     error = "";
     try {
-      statusView = await lanSync.refresh();
+      const [lan, cloud] = await Promise.all([lanSync.refresh(), cloudSync.refresh()]);
+      statusView = lan;
+      cloudView = cloud;
+      if (!cloudHydrated) hydrateCloudForm(cloud);
     } catch (e) {
       error = String(e);
     } finally {
@@ -184,6 +294,68 @@
     const ask = pendingConfirm;
     pendingConfirm = null;
     if (ask) await ask.act();
+  }
+
+  async function saveCloudSettings() {
+    if (cloudKind !== "none" && cloudEncrypt && !cloudPassphrase.trim() && !cloudView?.hasPassphrase) {
+      error = t("开启端到端加密前，请输入加密口令");
+      return;
+    }
+    await run(async () => {
+      const updated = await configureCloud(buildCloudInput());
+      cloudView = updated;
+      hydrateCloudForm(updated);
+      davPass = "";
+      s3SecretKey = "";
+      cloudPassphrase = "";
+    }, cloudKind === "none" ? t("已关闭云端同步") : t("已保存云端同步配置"));
+  }
+
+  async function testCloud() {
+    if (testingCloud || busy || cloudKind === "none") return;
+    testingCloud = true;
+    error = "";
+    notice = "";
+    try {
+      const res = await testCloudConnection(buildCloudInput());
+      if (!res.repoExisted) {
+        notice = t("连接成功 · 尚未初始化同步仓库（保存后首次同步将创建）");
+      } else if (res.repoEncrypted) {
+        notice = t("连接成功 · 端到端加密仓库（{0} 台设备）", res.deviceCount);
+      } else {
+        notice = t("连接成功 · 未加密仓库（{0} 台设备）", res.deviceCount);
+      }
+    } catch (e) {
+      error = String(e);
+    } finally {
+      testingCloud = false;
+    }
+  }
+
+  function confirmClearCloud() {
+    pendingConfirm = {
+      text: t("清除本机的云端同步配置与凭据？云端已上传的存档不会被删除。"),
+      label: t("清除"),
+      act: () =>
+        run(async () => {
+          const cleared = await clearCloudConfig();
+          cloudView = cleared;
+          davUrl = "";
+          davUser = "";
+          davPass = "";
+          davAllowHttp = false;
+          s3Endpoint = "";
+          s3Region = "auto";
+          s3Bucket = "";
+          s3Prefix = "";
+          s3AccessKey = "";
+          s3SecretKey = "";
+          s3PathStyle = true;
+          s3AllowHttp = false;
+          cloudPassphrase = "";
+          hydrateCloudForm(cleared);
+        }, t("已清除云端同步配置")),
+    };
   }
 </script>
 
@@ -441,6 +613,214 @@
           {/each}
         {/if}
       </section>
+
+      <section class="sec" aria-labelledby="sync-cloud">
+        <h2 id="sync-cloud">{t("云端同步")}</h2>
+        <div class="row">
+          <span class="t two">
+            <span>{t("云端服务")}</span>
+            <span class="meta">
+              {#if cloudView?.enabled && cloudView.lastSyncedAt}
+                {t("最近同步 {0}", formatSaveTime(cloudView.lastSyncedAt))}
+              {:else}
+                {t("支持 WebDAV 与 S3 兼容对象存储")}
+              {/if}
+            </span>
+          </span>
+          <SettingsSeg
+            variant={device.phone ? "phone" : "page"}
+            label={t("云端服务")}
+            value={cloudKind}
+            onpick={(v) => {
+              cloudKind = v as "none" | "webDav" | "s3";
+              error = "";
+              notice = "";
+            }}
+            options={[
+              { value: "none", label: t("关闭") },
+              { value: "webDav", label: "WebDAV" },
+              { value: "s3", label: t("S3 兼容") },
+            ]}
+          />
+        </div>
+
+        {#if cloudKind !== "none"}
+          <div class="pair-card">
+            {#if cloudKind === "webDav"}
+              <div class="form-stack">
+                <label class="form-row">
+                  <span class="meta">{t("WebDAV 地址")}</span>
+                  <input
+                    class="field"
+                    type="url"
+                    placeholder="https://dav.example.com/hitode/"
+                    bind:value={davUrl}
+                  />
+                </label>
+                <div class="form-grid">
+                  <label class="form-row">
+                    <span class="meta">{t("用户名")}</span>
+                    <input class="field" type="text" autocomplete="username" bind:value={davUser} />
+                  </label>
+                  <label class="form-row">
+                    <span class="meta">{t("密码或应用专用密码")}</span>
+                    <input
+                      class="field"
+                      type="password"
+                      autocomplete="current-password"
+                      placeholder={cloudView?.hasPassword && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
+                      bind:value={davPass}
+                    />
+                  </label>
+                </div>
+              </div>
+              <div class="row compact">
+                <span class="t two">
+                  <span>{t("允许非 HTTPS 连接")}</span>
+                  <span class="meta">{t("仅建议用于自建局域网 NAS")}</span>
+                </span>
+                <SettingsSwitch
+                  touch={device.touch}
+                  label={t("允许非 HTTPS 连接")}
+                  checked={davAllowHttp}
+                  onchange={(v) => (davAllowHttp = v)}
+                />
+              </div>
+            {:else if cloudKind === "s3"}
+              <div class="form-stack">
+                <label class="form-row">
+                  <span class="meta">{t("Endpoint 地址")}</span>
+                  <input
+                    class="field"
+                    type="url"
+                    placeholder="https://<account>.r2.cloudflarestorage.com"
+                    bind:value={s3Endpoint}
+                  />
+                </label>
+                <div class="form-grid">
+                  <label class="form-row">
+                    <span class="meta">Bucket</span>
+                    <input class="field" type="text" placeholder="hitode-saves" bind:value={s3Bucket} />
+                  </label>
+                  <label class="form-row">
+                    <span class="meta">Region</span>
+                    <input class="field" type="text" placeholder="auto" bind:value={s3Region} />
+                  </label>
+                </div>
+                <label class="form-row">
+                  <span class="meta">{t("目录前缀（可选）")}</span>
+                  <input class="field" type="text" placeholder="saves" bind:value={s3Prefix} />
+                </label>
+                <div class="form-grid">
+                  <label class="form-row">
+                    <span class="meta">Access Key ID</span>
+                    <input class="field mono" type="text" bind:value={s3AccessKey} />
+                  </label>
+                  <label class="form-row">
+                    <span class="meta">Secret Access Key</span>
+                    <input
+                      class="field mono"
+                      type="password"
+                      placeholder={cloudView?.hasSecretKey && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
+                      bind:value={s3SecretKey}
+                    />
+                  </label>
+                </div>
+              </div>
+              <div class="row compact">
+                <span class="t two">
+                  <span>{t("路径风格地址（Path-Style）")}</span>
+                  <span class="meta">{t("Cloudflare R2、MinIO 等兼容服务通常需要开启")}</span>
+                </span>
+                <SettingsSwitch
+                  touch={device.touch}
+                  label={t("路径风格地址（Path-Style）")}
+                  checked={s3PathStyle}
+                  onchange={(v) => (s3PathStyle = v)}
+                />
+              </div>
+              <div class="row compact">
+                <span class="t two">
+                  <span>{t("允许非 HTTPS 连接")}</span>
+                  <span class="meta">{t("仅建议用于自建局域网对象存储")}</span>
+                </span>
+                <SettingsSwitch
+                  touch={device.touch}
+                  label={t("允许非 HTTPS 连接")}
+                  checked={s3AllowHttp}
+                  onchange={(v) => (s3AllowHttp = v)}
+                />
+              </div>
+            {/if}
+
+            <div class="row compact">
+              <span class="t two">
+                <span>{t("端到端加密")}</span>
+                <span class="meta">
+                  {t("默认开启。存档在本机加密后再上传，请务必牢记口令，忘记后无法找回。")}
+                </span>
+              </span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("端到端加密")}
+                checked={cloudEncrypt}
+                onchange={(v) => (cloudEncrypt = v)}
+              />
+            </div>
+
+            {#if cloudEncrypt}
+              <label class="form-row">
+                <span class="meta">{t("加密口令")}</span>
+                <input
+                  class="field"
+                  type="password"
+                  placeholder={cloudView?.hasPassphrase ? t("已保存（留空保持不变）") : t("输入所有设备共用的加密口令")}
+                  bind:value={cloudPassphrase}
+                />
+              </label>
+            {/if}
+
+            <div class="row compact">
+              <span class="t">{t("启动游戏前自动检查云端")}</span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("启动游戏前自动检查云端")}
+                checked={cloudAutoLaunch}
+                onchange={(v) => (cloudAutoLaunch = v)}
+              />
+            </div>
+            <div class="row compact last">
+              <span class="t">{t("退出游戏后自动上传到云端")}</span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("退出游戏后自动上传到云端")}
+                checked={cloudAutoExit}
+                onchange={(v) => (cloudAutoExit = v)}
+              />
+            </div>
+
+            <div class="pair-acts">
+              <button class="primary" disabled={busy || testingCloud} onclick={() => void saveCloudSettings()}>
+                {t("保存配置")}
+              </button>
+              <button class="quiet" disabled={busy || testingCloud} onclick={() => void testCloud()}>
+                {testingCloud ? t("正在测试…") : t("测试连接")}
+              </button>
+              {#if cloudView?.enabled || cloudView?.backend.kind !== "none"}
+                <button class="quiet" disabled={busy || testingCloud} onclick={confirmClearCloud}>
+                  {t("清除配置")}
+                </button>
+              {/if}
+            </div>
+          </div>
+        {:else if cloudView?.enabled}
+          <div class="toolbar">
+            <button class="primary" disabled={busy} onclick={() => void saveCloudSettings()}>
+              {t("保存并关闭云端同步")}
+            </button>
+          </div>
+        {/if}
+      </section>
     {/if}
   </div>
 </main>
@@ -597,6 +977,19 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+    min-width: 0;
+  }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+  }
+  .row.compact {
+    min-height: 46px;
+    padding: 4px 0;
+  }
+  .row.compact.last {
+    border-bottom: none;
   }
   .field {
     width: 100%;

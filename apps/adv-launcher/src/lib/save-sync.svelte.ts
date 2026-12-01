@@ -51,7 +51,63 @@ export type GameSyncInfoView = {
   lanEnabled: boolean;
   pairedPeerCount: number;
   hasPendingInbox: boolean;
+  cloudEnabled: boolean;
+  cloudBackendKind: "none" | "webdav" | "s3";
+  cloudAutoSyncOnLaunch: boolean;
 };
+
+export type CloudBackendConfig =
+  | { kind: "none" }
+  | {
+      kind: "webDav";
+      url: string;
+      username: string;
+      allowInsecureHttp?: boolean;
+    }
+  | {
+      kind: "s3";
+      endpoint: string;
+      region: string;
+      bucket: string;
+      prefix?: string;
+      accessKeyId: string;
+      forcePathStyle?: boolean;
+      allowInsecureHttp?: boolean;
+    };
+
+export type CloudStatusView = {
+  enabled: boolean;
+  backend: CloudBackendConfig;
+  encrypt: boolean;
+  autoSyncOnLaunch: boolean;
+  autoSyncOnExit: boolean;
+  hasPassword: boolean;
+  hasSecretKey: boolean;
+  hasPassphrase: boolean;
+  knownRepoId: string | null;
+  lastSyncedAt: number | null;
+};
+
+export type CloudConfigureInput = {
+  enabled: boolean;
+  backend: CloudBackendConfig;
+  encrypt: boolean;
+  autoSyncOnLaunch: boolean;
+  autoSyncOnExit: boolean;
+  webdavPassword?: string | null;
+  s3SecretAccessKey?: string | null;
+  passphrase?: string | null;
+  clearPassphrase?: boolean;
+};
+
+export type CloudTestResult = {
+  ok: boolean;
+  repoExisted: boolean;
+  repoEncrypted: boolean;
+  deviceCount: number;
+};
+
+export type SyncSource = "lan" | "cloud";
 
 export type ConflictKind = "localVsRemote" | "remoteDivergence";
 export type ConflictSide = "local" | "remote";
@@ -230,6 +286,25 @@ let mockStatus: LanStatusView = {
 
 let mockWorkKeyOverrides: Record<string, string> = {};
 let mockSyncCount = 0;
+let mockCloudStatus: CloudStatusView = {
+  enabled: false,
+  backend: { kind: "none" },
+  encrypt: true,
+  autoSyncOnLaunch: true,
+  autoSyncOnExit: true,
+  hasPassword: false,
+  hasSecretKey: false,
+  hasPassphrase: false,
+  knownRepoId: null,
+  lastSyncedAt: null,
+};
+
+function cloneCloudStatus(): CloudStatusView {
+  return {
+    ...mockCloudStatus,
+    backend: { ...mockCloudStatus.backend },
+  };
+}
 
 function cloneStatus(): LanStatusView {
   return {
@@ -358,6 +433,12 @@ export async function discoverLanPeers(timeoutMs = 1200): Promise<DiscoveredPeer
 export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView> {
   if (!inTauri) {
     const override = mockWorkKeyOverrides[gameId] ?? null;
+    const cloudBackendKind =
+      mockCloudStatus.backend.kind === "webDav"
+        ? "webdav"
+        : mockCloudStatus.backend.kind === "s3"
+          ? "s3"
+          : "none";
     return {
       gameId,
       workKey: override ?? `vndb:v${gameId.replace(/\D/g, "") || "17"}`,
@@ -365,6 +446,9 @@ export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView>
       lanEnabled: mockStatus.enabled,
       pairedPeerCount: mockStatus.peers.length,
       hasPendingInbox: false,
+      cloudEnabled: mockCloudStatus.enabled,
+      cloudBackendKind,
+      cloudAutoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
     };
   }
   return call<GameSyncInfoView>("save_sync_game_info", { gameId }, {
@@ -374,6 +458,9 @@ export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView>
     lanEnabled: false,
     pairedPeerCount: 0,
     hasPendingInbox: false,
+    cloudEnabled: false,
+    cloudBackendKind: "none",
+    cloudAutoSyncOnLaunch: true,
   });
 }
 
@@ -394,6 +481,9 @@ export async function setGameWorkKey(
     lanEnabled: false,
     pairedPeerCount: 0,
     hasPendingInbox: false,
+    cloudEnabled: false,
+    cloudBackendKind: "none",
+    cloudAutoSyncOnLaunch: true,
   });
 }
 
@@ -507,7 +597,168 @@ export async function resolveSyncCompat(
 }
 
 // ---------------------------------------------------------------------------
-// Reactive LAN status store (used by Settings row and SaveSync page)
+// Cloud Sync API wrappers (WebDAV / S3 + default-on E2EE)
+// ---------------------------------------------------------------------------
+
+export function sameCloudBackendIdentity(
+  a: CloudBackendConfig | undefined,
+  b: CloudBackendConfig | undefined,
+): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "none" && b.kind === "none") return true;
+  if (a.kind === "webDav" && b.kind === "webDav") {
+    return (
+      a.url.trim().replace(/\/+$/, "") === b.url.trim().replace(/\/+$/, "") &&
+      a.username.trim() === b.username.trim()
+    );
+  }
+  if (a.kind === "s3" && b.kind === "s3") {
+    return (
+      a.endpoint.trim().replace(/\/+$/, "") === b.endpoint.trim().replace(/\/+$/, "") &&
+      a.bucket.trim() === b.bucket.trim() &&
+      (a.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") ===
+        (b.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") &&
+      a.accessKeyId.trim() === b.accessKeyId.trim()
+    );
+  }
+  return false;
+}
+
+export async function getCloudStatus(): Promise<CloudStatusView> {
+  if (!inTauri) return cloneCloudStatus();
+  return call<CloudStatusView>("save_sync_cloud_status", {}, mockCloudStatus);
+}
+
+export async function configureCloud(config: CloudConfigureInput): Promise<CloudStatusView> {
+  if (!inTauri) {
+    const same = sameCloudBackendIdentity(mockCloudStatus.backend, config.backend);
+    const hasPw =
+      config.backend.kind === "webDav"
+        ? Boolean(config.webdavPassword?.trim()) || (same && mockCloudStatus.hasPassword)
+        : false;
+    const hasSk =
+      config.backend.kind === "s3"
+        ? Boolean(config.s3SecretAccessKey?.trim()) || (same && mockCloudStatus.hasSecretKey)
+        : false;
+    const hasPp = config.clearPassphrase
+      ? false
+      : Boolean(config.passphrase?.trim()) || mockCloudStatus.hasPassphrase;
+    if (config.enabled && config.backend.kind !== "none" && config.encrypt && !hasPp) {
+      throw new Error("encryption requires a non-empty passphrase");
+    }
+    mockCloudStatus = {
+      enabled: config.enabled && config.backend.kind !== "none",
+      backend: { ...config.backend },
+      encrypt: config.encrypt,
+      autoSyncOnLaunch: config.autoSyncOnLaunch,
+      autoSyncOnExit: config.autoSyncOnExit,
+      hasPassword: hasPw,
+      hasSecretKey: hasSk,
+      hasPassphrase: hasPp,
+      knownRepoId: same ? mockCloudStatus.knownRepoId : null,
+      lastSyncedAt: same ? mockCloudStatus.lastSyncedAt : null,
+    };
+    return cloneCloudStatus();
+  }
+  return call<CloudStatusView>("save_sync_cloud_configure", { config }, mockCloudStatus);
+}
+
+export async function clearCloudConfig(): Promise<CloudStatusView> {
+  if (!inTauri) {
+    mockCloudStatus = {
+      enabled: false,
+      backend: { kind: "none" },
+      encrypt: true,
+      autoSyncOnLaunch: true,
+      autoSyncOnExit: true,
+      hasPassword: false,
+      hasSecretKey: false,
+      hasPassphrase: false,
+      knownRepoId: null,
+      lastSyncedAt: null,
+    };
+    return cloneCloudStatus();
+  }
+  return call<CloudStatusView>("save_sync_cloud_clear", {}, mockCloudStatus);
+}
+
+export async function testCloudConnection(
+  config?: CloudConfigureInput | null,
+): Promise<CloudTestResult> {
+  if (!inTauri) {
+    const encrypt = config ? config.encrypt : mockCloudStatus.encrypt;
+    const existed =
+      mockCloudStatus.enabled &&
+      (!config || sameCloudBackendIdentity(mockCloudStatus.backend, config.backend));
+    return {
+      ok: true,
+      repoExisted: existed,
+      repoEncrypted: existed ? encrypt : false,
+      deviceCount: existed ? 2 : 0,
+    };
+  }
+  return call<CloudTestResult>("save_sync_cloud_test", { config: config ?? null }, {
+    ok: false,
+    repoExisted: false,
+    repoEncrypted: false,
+    deviceCount: 0,
+  });
+}
+
+export async function syncGameCloud(gameId: string, quick = false): Promise<GameSyncReport> {
+  if (!inTauri) {
+    mockCloudStatus.lastSyncedAt = Date.now();
+    return {
+      gameId,
+      workKey: `vndb:v${gameId.replace(/\D/g, "") || "17"}`,
+      headPublished: true,
+      outcomes: [{ action: "upToDate", syncSetId: "default", revId: "rev_cloud_1" }],
+    };
+  }
+  return call<GameSyncReport>("save_sync_game_cloud", { gameId, quick }, {
+    gameId,
+    workKey: null,
+    outcomes: [],
+    headPublished: false,
+  });
+}
+
+export async function resolveSyncConflictCloud(
+  gameId: string,
+  conflict: SyncConflict,
+  resolution: ConflictResolution,
+): Promise<ConflictResolutionResult> {
+  if (!inTauri) {
+    return {
+      mergedRevId: "rev_merged_cloud",
+      activeSetId: conflict.localSetId ?? "set_default",
+      forkSetIds: [],
+    };
+  }
+  return call<ConflictResolutionResult>(
+    "save_sync_resolve_conflict_cloud",
+    { gameId, conflict, resolution },
+    { mergedRevId: "", activeSetId: "" },
+  );
+}
+
+export async function resolveSyncCompatCloud(
+  gameId: string,
+  mismatch: CompatMismatch,
+  resolution: CompatResolution,
+): Promise<SetSyncOutcome> {
+  if (!inTauri) {
+    return { action: "upToDate", syncSetId: mismatch.syncSetId, revId: mismatch.remoteRevId };
+  }
+  return call<SetSyncOutcome>(
+    "save_sync_resolve_compat_cloud",
+    { gameId, mismatch, resolution },
+    { action: "upToDate", syncSetId: mismatch.syncSetId, revId: null },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Reactive LAN & Cloud status stores (used by Settings row and SaveSync page)
 // ---------------------------------------------------------------------------
 
 class LanSyncStore {
@@ -530,4 +781,28 @@ class LanSyncStore {
   }
 }
 
+class CloudSyncStore {
+  status = $state<CloudStatusView | null>(null);
+  loaded = $state(false);
+
+  async refresh(): Promise<CloudStatusView> {
+    const view = await getCloudStatus();
+    this.status = view;
+    this.loaded = true;
+    return view;
+  }
+
+  get enabled(): boolean {
+    return this.status?.enabled ?? false;
+  }
+
+  get backendLabel(): string {
+    const kind = this.status?.backend.kind;
+    if (kind === "webDav") return "WebDAV";
+    if (kind === "s3") return "S3";
+    return "";
+  }
+}
+
 export const lanSync = new LanSyncStore();
+export const cloudSync = new CloudSyncStore();

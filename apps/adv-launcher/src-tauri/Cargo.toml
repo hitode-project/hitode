@@ -26,8 +26,9 @@ adv-shell = { path = "../../../crates/adv-shell" }
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
 getrandom = "0.3"
-ed25519-dalek = { version = "2.2", default-features = false }
-x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets"] }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 hkdf = "0.12.4"
 hmac = "0.12.1"

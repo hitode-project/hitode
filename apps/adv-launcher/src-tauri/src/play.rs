@@ -208,6 +208,7 @@ pub(crate) fn finished(
             }
             if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
                 crate::sync_lan::push_after_game_exit(&app, &save_id);
+                crate::sync_cloud::push_after_game_exit(&app, &save_id);
             }
             if let Some(code) = exit_code {
                 let exit_app = app.clone();

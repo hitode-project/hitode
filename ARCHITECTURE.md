@@ -296,7 +296,7 @@ messages and block ends; error-message addresses resolve when the module binds.
 ## Front ends
 
 - **`adv-run`** is the command-line runner used for development and testing, with or without a window.
-- **`apps/adv-launcher`** is the player front end, built with Tauri and Svelte. It shows the game library, and draws its overlay as a transparent webview on top of the native game view. The overlay publishes the regions it wants input for, and the shell routes each pointer or key to the overlay or to the game.
+- **`apps/adv-launcher`** is the player front end, built with Tauri and Svelte. It shows the game library, and draws its overlay as a transparent webview on top of the native game view. The overlay publishes the regions it wants input for, and the shell routes each pointer or key to the overlay or to the game. Save-set snapshots and cross-device synchronization live in [`save_sets.rs`](apps/adv-launcher/src-tauri/src/save_sets.rs), [`save_sync.rs`](apps/adv-launcher/src-tauri/src/save_sync.rs), [`sync_lan.rs`](apps/adv-launcher/src-tauri/src/sync_lan.rs) and [`sync_cloud.rs`](apps/adv-launcher/src-tauri/src/sync_cloud.rs) (HOST-SAVE-7, HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-10).
 - **`apps/adv-jit-helper`** runs in the iOS player's embedded extension. It uses idevice to connect to the paired local device, mount its developer disk image and prepare the player's JIT pool as a separate debugger process (IOS-JIT-2). It has no runtime crate dependencies.
 - On Android, the same launcher runs in a Tauri Android app. Its webview sits above a SurfaceView that adv-shell presents into ([docs/spec/android.md](docs/spec/android.md)).
 

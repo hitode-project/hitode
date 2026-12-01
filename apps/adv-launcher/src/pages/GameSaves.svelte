@@ -11,14 +11,18 @@
     firstSyncConflict,
     getGameSyncInfo,
     resolveSyncCompat,
+    resolveSyncCompatCloud,
     resolveSyncConflict,
+    resolveSyncConflictCloud,
     setGameWorkKey,
+    syncGameCloud,
     syncGameLan,
     type CompatMismatch,
     type CompatResolution,
     type ConflictResolution,
     type GameSyncInfoView,
     type SyncConflict,
+    type SyncSource,
   } from "../lib/save-sync.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -97,6 +101,7 @@
 
   let syncInfo = $state<GameSyncInfoView | null>(null);
   let syncing = $state(false);
+  let conflictSource = $state<SyncSource>("lan");
   let activeConflict = $state<SyncConflict | null>(null);
   let activeCompat = $state<CompatMismatch | null>(null);
   let editingWorkKey = $state(false);
@@ -213,11 +218,13 @@
       const summary = await syncGameLan(gameId, false);
       const conflict = firstSyncConflict(summary.report);
       if (conflict) {
+        conflictSource = "lan";
         activeConflict = conflict;
         return;
       }
       const compat = firstCompatMismatch(summary.report);
       if (compat) {
+        conflictSource = "lan";
         activeCompat = compat;
         return;
       }
@@ -238,11 +245,56 @@
     }
   }
 
+  async function doCloudSync() {
+    if (busy || syncing) return;
+    syncing = true;
+    error = "";
+    status = "";
+    activeConflict = null;
+    activeCompat = null;
+    try {
+      const report = await syncGameCloud(gameId, false);
+      const conflict = firstSyncConflict(report);
+      if (conflict) {
+        conflictSource = "cloud";
+        activeConflict = conflict;
+        return;
+      }
+      const compat = firstCompatMismatch(report);
+      if (compat) {
+        conflictSource = "cloud";
+        activeCompat = compat;
+        return;
+      }
+      await refresh();
+      const pulled = report.outcomes.some(
+        (o) => o.action === "pulled" || o.action === "createdLocalSet",
+      );
+      const pushed = report.outcomes.some((o) => o.action === "pushed");
+      if (pulled) {
+        status = t("已从云端拉取最新存档");
+      } else if (pushed || report.headPublished) {
+        status = t("已与云端同步存档");
+      } else {
+        status = t("云端存档已是最新");
+      }
+    } catch (e) {
+      error = String(e);
+    } finally {
+      syncing = false;
+    }
+  }
+
   async function handleResolveConflict(resolution: ConflictResolution) {
     if (!activeConflict) return;
     const target = activeConflict;
+    const source = conflictSource;
     await run(async () => {
-      await resolveSyncConflict(gameId, target, resolution);
+      if (source === "cloud") {
+        await resolveSyncConflictCloud(gameId, target, resolution);
+      } else {
+        await resolveSyncConflict(gameId, target, resolution);
+      }
       activeConflict = null;
     }, t("已解决同步冲突"));
   }
@@ -250,8 +302,13 @@
   async function handleResolveCompat(resolution: CompatResolution) {
     if (!activeCompat) return;
     const target = activeCompat;
+    const source = conflictSource;
     await run(async () => {
-      await resolveSyncCompat(gameId, target, resolution);
+      if (source === "cloud") {
+        await resolveSyncCompatCloud(gameId, target, resolution);
+      } else {
+        await resolveSyncCompat(gameId, target, resolution);
+      }
       activeCompat = null;
     }, t("已处理版本差异"));
   }
@@ -698,23 +755,35 @@
             {/if}
           </section>
 
-          <!-- Section 2.5: LAN Sync -->
+          <!-- Section 2.5: Cross-Device Sync (LAN + Cloud) -->
           {#if syncInfo}
+            {@const hasLan = syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox}
+            {@const hasCloud = syncInfo.cloudEnabled}
             <section class="sec">
               <div class="sec-head">
-                <h2>{t("局域网同步")}</h2>
+                <h2>{t("跨设备同步")}</h2>
                 <div class="head-acts">
-                  {#if syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox}
+                  {#if hasLan}
                     <button
                       class="quiet sm accent-text"
                       disabled={busy || syncing || !syncInfo.workKey}
                       onclick={() => void doLanSync()}
                     >
-                      {syncing ? t("正在同步…") : t("立即同步")}
+                      {syncing ? t("正在同步…") : hasCloud ? t("同步局域网") : t("立即同步")}
                     </button>
-                  {:else}
+                  {/if}
+                  {#if hasCloud}
+                    <button
+                      class="quiet sm accent-text"
+                      disabled={busy || syncing || !syncInfo.workKey}
+                      onclick={() => void doCloudSync()}
+                    >
+                      {syncing ? t("正在同步…") : t("同步云端")}
+                    </button>
+                  {/if}
+                  {#if !hasLan && !hasCloud}
                     <button class="quiet sm" onclick={() => nav.go({ name: "save-sync" })}>
-                      {t("去配对设备…")}
+                      {t("去配置同步…")}
                     </button>
                   {/if}
                 </div>

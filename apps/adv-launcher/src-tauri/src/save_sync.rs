@@ -74,6 +74,15 @@ const MAX_REG_VALUES_PER_REV: usize = 4096;
 
 /// Serializes read-modify-write updates to `saves-sync/state.json` and `device.json`.
 static SYNC_STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// Serializes full sync/resolve operations so concurrent game syncs never
+/// clobber each other's `DeviceHeadsDoc` entries.
+static SYNC_OP_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn lock_sync_op() -> std::sync::MutexGuard<'static, ()> {
+    SYNC_OP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 // ---------------------------------------------------------------------------
 // Local sync identity & persistent state
@@ -382,10 +391,22 @@ fn cache_key(transport_id: &str, device_id: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RepoEncryptionMeta {
+    pub kdf: String,
+    pub iterations: u32,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    pub wrapped_master_key_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteRepoMeta {
     pub version: u32,
     pub repo_id: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<RepoEncryptionMeta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +476,9 @@ pub struct DeviceHeadsDoc {
     pub device_id: String,
     pub device_name: String,
     pub platform: String,
+    /// Monotonically increasing publish sequence number for anti-rollback checks.
+    #[serde(default)]
+    pub seq: u64,
     pub updated_at: u64,
     #[serde(default)]
     pub works: BTreeMap<String, BTreeMap<String, RemoteSetHead>>,
@@ -705,7 +729,7 @@ fn fetch_remote_revision_cached(
         ));
     }
     validate_remote_revision_for_scope(&remote_rev, expected_work_key, expected_sync_set_id)?;
-    let _ = write_json_atomic(&cache_path, &remote_rev);
+    let _ = store_cached_remote_revision(data_dir, &remote_rev);
     Ok(Some(remote_rev))
 }
 
@@ -1307,31 +1331,42 @@ fn fetch_all_device_heads(
             continue;
         }
         let ckey = cache_key(&tid, &dev_id);
+        let prev_seq = head_cache.get(&ckey).map(|c| c.doc.seq).unwrap_or(0);
         let cached_etag = head_cache.get(&ckey).and_then(|c| c.etag.clone());
-        let fetched = match transport.get_device_heads(&dev_id, cached_etag.as_deref())? {
+        // Isolate per-device fetch/decode failures so one corrupt peer never blocks others.
+        let Ok(res) = transport.get_device_heads(&dev_id, cached_etag.as_deref()) else {
+            if let Some(cached) = head_cache.get(&ckey) {
+                docs.push(cached.doc.clone());
+            }
+            continue;
+        };
+        let fetched = match res {
             HeadFetchResult::NotFound => {
-                head_cache.remove(&ckey);
-                None
+                // Keep cached copy if peer had published a positive sequence before (anti-rollback).
+                if prev_seq > 0 {
+                    head_cache.get(&ckey).map(|c| c.doc.clone())
+                } else {
+                    head_cache.remove(&ckey);
+                    None
+                }
             }
             HeadFetchResult::NotModified => {
                 if let Some(cached) = head_cache.get(&ckey) {
                     Some(cached.doc.clone())
                 } else {
-                    // Fallback: re-fetch without ETag if cache entry disappeared.
-                    match transport.get_device_heads(&dev_id, None)? {
-                        HeadFetchResult::Fetched { doc, etag } => {
-                            if validate_device_heads(&doc, &dev_id).is_ok() {
-                                head_cache.insert(
-                                    ckey,
-                                    CachedDeviceHeads {
-                                        etag,
-                                        doc: doc.clone(),
-                                    },
-                                );
-                                Some(doc)
-                            } else {
-                                None
-                            }
+                    match transport.get_device_heads(&dev_id, None) {
+                        Ok(HeadFetchResult::Fetched { doc, etag })
+                            if validate_device_heads(&doc, &dev_id).is_ok()
+                                && doc.seq >= prev_seq =>
+                        {
+                            head_cache.insert(
+                                ckey,
+                                CachedDeviceHeads {
+                                    etag,
+                                    doc: doc.clone(),
+                                },
+                            );
+                            Some(doc)
                         }
                         _ => None,
                     }
@@ -1339,16 +1374,21 @@ fn fetch_all_device_heads(
             }
             HeadFetchResult::Fetched { doc, etag } => {
                 if validate_device_heads(&doc, &dev_id).is_ok() {
-                    head_cache.insert(
-                        ckey,
-                        CachedDeviceHeads {
-                            etag,
-                            doc: doc.clone(),
-                        },
-                    );
-                    Some(doc)
+                    if doc.seq < prev_seq {
+                        // Reject rolled-back heads document; retain newer cached doc.
+                        head_cache.get(&ckey).map(|c| c.doc.clone())
+                    } else {
+                        head_cache.insert(
+                            ckey,
+                            CachedDeviceHeads {
+                                etag,
+                                doc: doc.clone(),
+                            },
+                        );
+                        Some(doc)
+                    }
                 } else {
-                    None
+                    head_cache.get(&ckey).map(|c| c.doc.clone())
                 }
             }
         };
@@ -1365,10 +1405,12 @@ fn fetch_self_device_heads(
     head_cache: &mut BTreeMap<String, CachedDeviceHeads>,
 ) -> Result<DeviceHeadsDoc, String> {
     let ckey = cache_key(transport.transport_id(), &identity.device_id);
+    let cached_doc = head_cache.get(&ckey).map(|c| c.doc.clone());
+    let prev_seq = cached_doc.as_ref().map(|d| d.seq).unwrap_or(0);
     let cached_etag = head_cache.get(&ckey).and_then(|c| c.etag.clone());
     match transport.get_device_heads(&identity.device_id, cached_etag.as_deref())? {
         HeadFetchResult::Fetched { doc, etag }
-            if validate_device_heads(&doc, &identity.device_id).is_ok() =>
+            if validate_device_heads(&doc, &identity.device_id).is_ok() && doc.seq >= prev_seq =>
         {
             head_cache.insert(
                 ckey,
@@ -1380,8 +1422,8 @@ fn fetch_self_device_heads(
             Ok(doc)
         }
         HeadFetchResult::NotModified => {
-            if let Some(cached) = head_cache.get(&ckey) {
-                Ok(cached.doc.clone())
+            if let Some(cached) = cached_doc {
+                Ok(cached)
             } else {
                 match transport.get_device_heads(&identity.device_id, None)? {
                     HeadFetchResult::Fetched { doc, etag }
@@ -1400,7 +1442,8 @@ fn fetch_self_device_heads(
                 }
             }
         }
-        _ => Ok(empty_device_heads(identity)),
+        // On 404 or rollback, preserve local cached self_doc so other games' entries are not wiped.
+        _ => Ok(cached_doc.unwrap_or_else(|| empty_device_heads(identity))),
     }
 }
 
@@ -1410,6 +1453,7 @@ fn empty_device_heads(identity: &DeviceIdentity) -> DeviceHeadsDoc {
         device_id: identity.device_id.clone(),
         device_name: identity.device_name.clone(),
         platform: identity.platform.clone(),
+        seq: 0,
         updated_at: library::now(),
         works: BTreeMap::new(),
     }
@@ -2126,6 +2170,14 @@ fn phase2_process_one_set(
         }
         match fetch_remote_revision_cached(data_dir, transport, &rc.rev_id, work_key, ssid) {
             Ok(Some(rrev)) => {
+                // Prevent rev-cache poisoning: manifest digest MUST match what the peer's head advertised.
+                if !rc.content_digest.is_empty() && rrev.content_digest != rc.content_digest {
+                    invalid_reasons.push(format!(
+                        "remote revision {} digest mismatch against peer head",
+                        rc.rev_id
+                    ));
+                    continue;
+                }
                 graph.add_remote_rev(&rrev);
                 valid_remote_cands.push(rc);
             }
@@ -2495,6 +2547,7 @@ fn phase3_commit_one_set(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
     is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
     working_state: &mut SyncLocalState,
     self_doc: &mut DeviceHeadsDoc,
     dirty_self_doc: &mut bool,
@@ -2627,6 +2680,18 @@ fn phase3_commit_one_set(
             blobs_downloaded,
         } => {
             let _guard = saves::lock_profiles();
+            let _lease = match activity {
+                Some(act) => match act.acquire() {
+                    Ok(l) => Some(l),
+                    Err(_) => {
+                        return Ok(SetSyncOutcome::Skipped {
+                            sync_set_id,
+                            reason: "game or file operation started during sync; skipped materialization".into(),
+                        });
+                    }
+                },
+                None => None,
+            };
             if is_game_running() {
                 return Ok(SetSyncOutcome::Skipped {
                     sync_set_id,
@@ -2849,6 +2914,7 @@ fn phase3_commit_one_set(
 
 /// Synchronizes one installed game against `transport` using the three-phase
 /// (locked capture -> unlocked network -> locked commit) model.
+#[cfg(test)]
 pub fn sync_game_core(
     game: &LibraryGame,
     roots: &HostRoots<'_>,
@@ -2856,6 +2922,20 @@ pub fn sync_game_core(
     transport: &dyn SyncTransport,
     is_game_running: &dyn Fn() -> bool,
 ) -> Result<GameSyncReport, String> {
+    sync_game_core_with_activity(game, roots, reg_io, transport, is_game_running, None)
+}
+
+/// Same as [`sync_game_core`], acquiring a real `Activity` lease around Phase 3
+/// disk materialization so a game cannot launch concurrently with writes.
+pub(crate) fn sync_game_core_with_activity(
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    transport: &dyn SyncTransport,
+    is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
+) -> Result<GameSyncReport, String> {
+    let _op_guard = lock_sync_op();
     let data_dir = roots.data_dir;
 
     // Phase 1 (locked): capture active snapshot and planning inputs.
@@ -2972,6 +3052,7 @@ pub fn sync_game_core(
             roots,
             reg_io,
             is_game_running,
+            activity,
             &mut working_state,
             &mut self_doc,
             &mut dirty_self_doc,
@@ -2988,6 +3069,7 @@ pub fn sync_game_core(
     let mut head_published = false;
     let mut published_etag: Option<String> = None;
     if dirty_self_doc {
+        self_doc.seq = self_doc.seq.saturating_add(1);
         self_doc.updated_at = library::now();
         published_etag = transport.put_device_heads(&self_doc)?;
         head_published = true;
@@ -3143,6 +3225,7 @@ pub fn resolve_conflict_core(
     transport: &dyn SyncTransport,
     is_game_running: &dyn Fn() -> bool,
 ) -> Result<ConflictResolutionResult, String> {
+    let _op_guard = lock_sync_op();
     let data_dir = roots.data_dir;
 
     if conflict.kind == ConflictKind::RemoteDivergence
@@ -3544,6 +3627,7 @@ pub fn resolve_conflict_core(
         fork_set_ids.push(forked_meta.set_id);
     }
 
+    self_doc.seq = self_doc.seq.saturating_add(1);
     self_doc.updated_at = library::now();
     let etag = transport.put_device_heads(&self_doc)?;
     let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
@@ -3578,6 +3662,7 @@ pub fn resolve_compat_mismatch_core(
     transport: &dyn SyncTransport,
     is_game_running: &dyn Fn() -> bool,
 ) -> Result<SetSyncOutcome, String> {
+    let _op_guard = lock_sync_op();
     let data_dir = roots.data_dir;
 
     // Phase 1 (locked): check game not running & staleness.
@@ -3676,6 +3761,7 @@ pub fn resolve_compat_mismatch_core(
                         Vec::new(),
                     ),
                 );
+            self_doc.seq = self_doc.seq.saturating_add(1);
             self_doc.updated_at = library::now();
             let etag = transport.put_device_heads(&self_doc)?;
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
@@ -3764,6 +3850,7 @@ pub fn resolve_compat_mismatch_core(
                         Vec::new(),
                     ),
                 );
+            self_doc.seq = self_doc.seq.saturating_add(1);
             self_doc.updated_at = library::now();
             let etag = transport.put_device_heads(&self_doc)?;
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
@@ -3823,14 +3910,56 @@ pub(crate) fn load_cached_remote_revision(data_dir: &Path, rev_id: &str) -> Opti
     Some(rev)
 }
 
-/// Validates and stores an immutable `RemoteRevision` into `saves-sync/rev-cache/`.
+/// Validates and stores an immutable `RemoteRevision` into `saves-sync/rev-cache/`
+/// using write-once semantics so an already-cached revision ID can never be
+/// overwritten/poisoned by another peer.
 pub(crate) fn store_cached_remote_revision(
     data_dir: &Path,
     rev: &RemoteRevision,
 ) -> Result<(), String> {
     validate_remote_revision(rev)?;
     let path = cached_rev_path(data_dir, &rev.rev_id)?;
+    let _guard = lock_sync_state();
+    if let Ok(existing_bytes) = fs::read(&path)
+        && let Ok(existing) = serde_json::from_slice::<RemoteRevision>(&existing_bytes)
+        && existing.rev_id == rev.rev_id
+    {
+        if existing.content_digest == rev.content_digest
+            && existing.work_key == rev.work_key
+            && existing.sync_set_id == rev.sync_set_id
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "refusing to overwrite cached revision {} with different content",
+            rev.rev_id
+        ));
+    }
     write_json_atomic(&path, rev).map_err(|e| e.to_string())
+}
+
+/// Marks every CAS blob referenced by cached remote revisions (`saves-sync/rev-cache/`)
+/// as reachable so `save_sets::prune_and_gc` never deletes pending LAN inbox blobs.
+pub(crate) fn collect_sync_reachable_blobs(data_dir: &Path, reachable: &mut BTreeSet<String>) {
+    let dir = rev_cache_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(rev) = serde_json::from_slice::<RemoteRevision>(&bytes)
+        {
+            for g in rev.groups {
+                for f in g.files {
+                    reachable.insert(f.sha256);
+                }
+            }
+        }
+    }
 }
 
 /// Builds a read-only `DeviceHeadsDoc` describing this device's currently
@@ -3921,6 +4050,7 @@ pub(crate) fn build_local_device_heads_doc(
         device_id: identity.device_id,
         device_name: identity.device_name,
         platform: identity.platform,
+        seq: latest_updated,
         updated_at: latest_updated,
         works,
     })
@@ -4128,6 +4258,7 @@ mod tests {
                 version: SYNC_SCHEMA_VERSION,
                 repo_id: new_random_id("repo"),
                 created_at: library::now(),
+                encryption: None,
             };
             g.repo = Some(repo.clone());
             Ok(repo)
@@ -4558,6 +4689,7 @@ mod tests {
         upload_revision_and_blobs(&b_ctx, &b_rev, &b_meta, b_parents, SyncRevisionKind::Head)
             .unwrap();
         let mut b_doc = empty_device_heads(&b_id);
+        b_doc.seq = 2;
         b_doc.works.entry("vndb:v310".into()).or_default().insert(
             DEFAULT_SET_NAME.into(),
             build_remote_set_head(
@@ -4784,6 +4916,7 @@ mod tests {
             device_id: "dev_rogue".into(),
             device_name: "Rogue".into(),
             platform: "linux".into(),
+            seq: 1,
             updated_at: 10,
             works: BTreeMap::new(),
         };

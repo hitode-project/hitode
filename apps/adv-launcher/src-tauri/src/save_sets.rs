@@ -3510,7 +3510,9 @@ pub fn prune_and_gc(
         report.removed_revisions += prune_game_revisions(data_dir, game_id);
     }
 
-    // Mark phase: collect all reachable blob hashes across EVERY surviving revision.
+    // Mark phase: collect all reachable blob hashes across EVERY surviving revision,
+    // including cached remote revisions and LAN inbox heads so offline-pending pulls
+    // are never prematurely swept.
     let mut reachable: BTreeSet<String> = BTreeSet::new();
     if let Ok(entries) = fs::read_dir(sets_root(data_dir)) {
         for entry in entries.flatten() {
@@ -3525,6 +3527,7 @@ pub fn prune_and_gc(
             }
         }
     }
+    crate::save_sync::collect_sync_reachable_blobs(data_dir, &mut reachable);
 
     // Sweep phase: delete unreachable blobs older than the safety grace window.
     let now = SystemTime::now();

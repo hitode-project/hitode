@@ -303,7 +303,6 @@ pub async fn start_game(
                     size,
                     options,
                     Box::new(move |result| {
-                        let _files = files;
                         // Dropped after the borrow: teardown must not run inside it.
                         let ended = HOST.with_borrow_mut(|host| {
                             host.playback.take();
@@ -315,6 +314,7 @@ pub async fn start_game(
                             (host.session.take(), host.view.take())
                         });
                         drop(ended);
+                        drop(files);
                         crate::gamepad::on_pause_or_stop();
                         if let Err(error) =
                             android::set_game_mode(finished_window.app_handle(), false)

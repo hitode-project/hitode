@@ -456,7 +456,6 @@ pub async fn start_game(
                 view,
                 options,
                 Box::new(move |result| {
-                    let _files = files;
                     // Dropped after the borrow: teardown must not run inside it.
                     let ended = HOST.with_borrow_mut(|host| {
                         host.playback.take();
@@ -469,6 +468,7 @@ pub async fn start_game(
                         (host.session.take(), host.view.take())
                     });
                     drop(ended);
+                    drop(files);
                     crate::gamepad::on_pause_or_stop();
                     set_game_mode(false);
                     crate::play::finished(

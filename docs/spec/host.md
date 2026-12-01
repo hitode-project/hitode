@@ -462,7 +462,12 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 
 ### HOST-SAVE-9 Authenticated LAN peer synchronization
 
-**Rule**: LAN save sync MUST authenticate paired peers with Ed25519 signatures and encrypt every session with ephemeral X25519 keys and ChaCha20-Poly1305. Pairing MUST require an active short-lived pairing code bound to the key exchange and revoke the session after failed attempts. Incoming LAN peer writes MUST store only verified blobs, manifests and inbox heads without mutating live game directories.
+**Rule**: LAN save sync MUST authenticate paired peers with Ed25519 signatures and encrypt sessions with ephemeral X25519 keys and ChaCha20-Poly1305. Pairing MUST use a short-lived CPace exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
+**Verification**: Test
+
+### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
+
+**Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with PBKDF2-HMAC-SHA256, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
 **Verification**: Test
 
 ## macOS packaging

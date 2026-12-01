@@ -1,18 +1,25 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { lanSync } from "../lib/save-sync.svelte";
+  import { cloudSync, lanSync } from "../lib/save-sync.svelte";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
 
   onMount(() => {
-    void lanSync.refresh().catch(console.error);
+    void Promise.all([lanSync.refresh(), cloudSync.refresh()]).catch(console.error);
   });
 
   const summary = $derived.by(() => {
-    if (!lanSync.loaded) return "";
-    if (!lanSync.enabled) return t("已关闭");
-    if (lanSync.peerCount > 0) return t("{0} 台设备", lanSync.peerCount);
-    return t("未配对");
+    if (!lanSync.loaded && !cloudSync.loaded) return "";
+    const parts: string[] = [];
+    if (lanSync.enabled && lanSync.peerCount > 0) {
+      parts.push(t("{0} 台设备", lanSync.peerCount));
+    }
+    if (cloudSync.enabled && cloudSync.backendLabel) {
+      parts.push(cloudSync.backendLabel);
+    }
+    if (parts.length > 0) return parts.join(" · ");
+    if (!lanSync.enabled && !cloudSync.enabled) return t("已关闭");
+    return t("未配置");
   });
 </script>
 

@@ -549,11 +549,11 @@ class MainActivity : TauriActivity() {
                 serviceName = "hitode-${spec.fingerprint}"
                 serviceType = "_hitode-sync._tcp."
                 port = spec.port
-                setAttribute("v", "1")
-                setAttribute("id", spec.deviceId)
+                setAttribute("v", "2")
                 setAttribute("fp", spec.fingerprint)
-                setAttribute("n", spec.deviceName.take(48))
-                setAttribute("p", spec.platform)
+                if (spec.deviceId.isNotEmpty()) setAttribute("id", spec.deviceId)
+                if (spec.deviceName.isNotEmpty()) setAttribute("n", spec.deviceName.take(48))
+                if (spec.platform.isNotEmpty()) setAttribute("p", spec.platform)
             }
             val listener = object : NsdManager.RegistrationListener {
                 override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
@@ -595,9 +595,10 @@ class MainActivity : TauriActivity() {
 
         fun recordInfo(info: NsdServiceInfo) {
             val attrs = info.attributes ?: return
-            val idBytes = attrs["id"] ?: return
-            val deviceId = String(idBytes, Charsets.UTF_8)
-            if (deviceId.isEmpty() || info.port <= 0) return
+            val fp = attrs["fp"]?.let { String(it, Charsets.UTF_8) } ?: ""
+            val deviceId = attrs["id"]?.let { String(it, Charsets.UTF_8) } ?: ""
+            val dedupKey = fp.ifEmpty { deviceId }
+            if (dedupKey.isEmpty() || info.port <= 0) return
             val ipv4 = if (Build.VERSION.SDK_INT >= 34) {
                 info.hostAddresses.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
             } else {
@@ -609,12 +610,12 @@ class MainActivity : TauriActivity() {
                 put("deviceId", deviceId)
                 put("deviceName", attrs["n"]?.let { String(it, Charsets.UTF_8) }?.ifEmpty { "Hitode" } ?: "Hitode")
                 put("platform", attrs["p"]?.let { String(it, Charsets.UTF_8) } ?: "unknown")
-                put("fingerprint", attrs["fp"]?.let { String(it, Charsets.UTF_8) } ?: "")
+                put("fingerprint", fp)
                 put("addr", "$host:${info.port}")
                 put("paired", false)
             }
             synchronized(foundLock) {
-                found[deviceId] = obj
+                found[dedupKey] = obj
             }
         }
 

@@ -6,10 +6,12 @@
   <exclude domain="root" path="games" />
   <exclude domain="root" path="wine" />
   <exclude domain="root" path="covers" />
+  <exclude domain="root" path="saves-sync" />
   <exclude domain="file" path="runtime" />
   <exclude domain="file" path="imports" />
   <exclude domain="file" path="files" />
   <exclude domain="file" path="games" />
   <exclude domain="file" path="wine" />
   <exclude domain="file" path="covers" />
+  <exclude domain="file" path="saves-sync" />
 </full-backup-content>

@@ -40,6 +40,7 @@ mod save_sync;
 mod saves;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
+mod sync_cloud;
 mod sync_lan;
 mod update;
 mod vndb;
@@ -274,7 +275,14 @@ pub fn run() {
                 sync_lan::save_sync_set_work_key,
                 sync_lan::save_sync_game_lan,
                 sync_lan::save_sync_resolve_conflict,
-                sync_lan::save_sync_resolve_compat
+                sync_lan::save_sync_resolve_compat,
+                sync_cloud::save_sync_cloud_status,
+                sync_cloud::save_sync_cloud_configure,
+                sync_cloud::save_sync_cloud_clear,
+                sync_cloud::save_sync_cloud_test,
+                sync_cloud::save_sync_game_cloud,
+                sync_cloud::save_sync_resolve_conflict_cloud,
+                sync_cloud::save_sync_resolve_compat_cloud
             ]);
     #[cfg(all(desktop, not(target_os = "macos")))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -361,7 +369,14 @@ pub fn run() {
         sync_lan::save_sync_set_work_key,
         sync_lan::save_sync_game_lan,
         sync_lan::save_sync_resolve_conflict,
-        sync_lan::save_sync_resolve_compat
+        sync_lan::save_sync_resolve_compat,
+        sync_cloud::save_sync_cloud_status,
+        sync_cloud::save_sync_cloud_configure,
+        sync_cloud::save_sync_cloud_clear,
+        sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_game_cloud,
+        sync_cloud::save_sync_resolve_conflict_cloud,
+        sync_cloud::save_sync_resolve_compat_cloud
     ]);
     #[cfg(target_os = "android")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -477,7 +492,14 @@ pub fn run() {
         sync_lan::save_sync_set_work_key,
         sync_lan::save_sync_game_lan,
         sync_lan::save_sync_resolve_conflict,
-        sync_lan::save_sync_resolve_compat
+        sync_lan::save_sync_resolve_compat,
+        sync_cloud::save_sync_cloud_status,
+        sync_cloud::save_sync_cloud_configure,
+        sync_cloud::save_sync_cloud_clear,
+        sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_game_cloud,
+        sync_cloud::save_sync_resolve_conflict_cloud,
+        sync_cloud::save_sync_resolve_compat_cloud
     ]);
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -597,7 +619,14 @@ pub fn run() {
         sync_lan::save_sync_set_work_key,
         sync_lan::save_sync_game_lan,
         sync_lan::save_sync_resolve_conflict,
-        sync_lan::save_sync_resolve_compat
+        sync_lan::save_sync_resolve_compat,
+        sync_cloud::save_sync_cloud_status,
+        sync_cloud::save_sync_cloud_configure,
+        sync_cloud::save_sync_cloud_clear,
+        sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_game_cloud,
+        sync_cloud::save_sync_resolve_conflict_cloud,
+        sync_cloud::save_sync_resolve_compat_cloud
     ]);
     let app = builder
         .build(tauri::generate_context!())

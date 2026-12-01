@@ -337,7 +337,6 @@ pub async fn start_game(
                     view,
                     options,
                     Box::new(move |result| {
-                        let _files = files;
                         let exit = HOST.with_borrow_mut(|host| {
                             let host = host.as_mut().unwrap();
                             host.session.take();
@@ -349,6 +348,8 @@ pub async fn start_game(
                             host.asked = None;
                             host.exit.take()
                         });
+                        // Release the Activity lease before play::finished spawns post-exit sync.
+                        drop(files);
                         crate::gamepad::on_pause_or_stop();
                         crate::play::finished(
                             &finished_window,

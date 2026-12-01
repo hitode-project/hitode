@@ -56,6 +56,18 @@
             onCancel={() => nav.back()}
           />
         </div>
+      {:else if flow.recovery === "sync-error"}
+        <div class="state fade">
+          <div class="msg">{flow.reason}</div>
+          <div class="hint">{t("同步凭据、加密口令或云端仓库状态异常，仍可先使用本机存档启动。")}</div>
+          {#if flow.installError}<div class="mono why">{flow.installError}</div>{/if}
+          <div class="acts">
+            <button class="btn primary" onclick={() => flow.launchWithoutSync()}>{t("使用本机存档启动")}</button>
+            <button class="btn quiet" onclick={() => flow.openSyncSettings()}>{t("存档同步设置…")}</button>
+            <button class="btn quiet" onclick={() => flow.retry()}>{t("再试一次")}</button>
+            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
+          </div>
+        </div>
       {:else if flow.recovery === "save-tx"}
         <div class="state fade">
           <div class="msg">{flow.reason}</div>
