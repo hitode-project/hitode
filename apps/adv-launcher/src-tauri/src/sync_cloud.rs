@@ -38,7 +38,7 @@ use crate::save_sync::{
     RepoEncryptionMeta, SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
 };
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use chrono::Utc;
@@ -62,6 +62,11 @@ use zeroize::Zeroize;
 type HmacSha256 = Hmac<Sha256>;
 
 const CLOUD_CONFIG_VERSION: u32 = 1;
+const CLOUD_BUNDLE_VERSION: u32 = 1;
+const BUNDLE_KDF_ITERATIONS: u32 = 100_000;
+const BUNDLE_AAD: &[u8] = b"hitode-cloud-bundle:v1";
+const MAX_BUNDLE_URI_BYTES: usize = 32 * 1024;
+const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const KDF_NAME: &str = "pbkdf2-sha256";
 const DEFAULT_KDF_ITERATIONS: u32 = 600_000;
 const MIN_KDF_ITERATIONS: u32 = 10_000;
@@ -471,6 +476,253 @@ pub fn clear_cloud_config(data_dir: &Path) -> Result<CloudStatusView, String> {
         has_passphrase: false,
         known_repo_id: None,
         last_synced_at: None,
+    })
+}
+
+/// Generates a 120-bit CSPRNG recovery key formatted as six 4-character Crockford Base32 groups.
+pub fn generate_cloud_passphrase() -> Result<String, String> {
+    let mut raw = [0u8; 15];
+    getrandom::fill(&mut raw).map_err(|e| format!("generate passphrase: {e}"))?;
+    let mut out = String::with_capacity(29);
+    let mut bit_buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut emitted = 0usize;
+    for &b in &raw {
+        bit_buf = (bit_buf << 8) | (b as u32);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((bit_buf >> bits) & 0x1f) as usize;
+            if emitted > 0 && emitted.is_multiple_of(4) {
+                out.push(' ');
+            }
+            out.push(CROCKFORD_ALPHABET[idx] as char);
+            emitted += 1;
+        }
+    }
+    raw.zeroize();
+    Ok(out)
+}
+
+/// Explicitly reads the locally saved E2EE passphrase on user request (never exposed by status).
+pub fn export_cloud_passphrase(data_dir: &Path) -> Result<Option<String>, String> {
+    let _guard = lock_cloud_state();
+    let sec = load_cloud_secrets_unlocked(data_dir);
+    Ok(sec.passphrase.clone().filter(|s| !s.is_empty()))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudConfigBundle {
+    v: u32,
+    backend: CloudBackendConfig,
+    encrypt: bool,
+    auto_sync_on_launch: bool,
+    auto_sync_on_exit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    webdav_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    s3_secret_access_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    known_repo_id: Option<String>,
+}
+
+impl Drop for CloudConfigBundle {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.webdav_password {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.s3_secret_access_key {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.passphrase {
+            s.zeroize();
+        }
+    }
+}
+
+/// Exports the saved cloud configuration (including credentials, passphrase, and pinned `repo_id`)
+/// as a portable `hitode-cloud://` transfer string for setting up another device.
+/// When `protect_code` is non-empty, the bundle is encrypted with PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305.
+pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Result<String, String> {
+    let (cfg, sec) = {
+        let _guard = lock_cloud_state();
+        (
+            load_cloud_config_unlocked(data_dir),
+            load_cloud_secrets_unlocked(data_dir),
+        )
+    };
+    if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
+        return Err("cloud sync is not configured".into());
+    }
+    let bundle = CloudConfigBundle {
+        v: CLOUD_BUNDLE_VERSION,
+        backend: cfg.backend,
+        encrypt: cfg.encrypt,
+        auto_sync_on_launch: cfg.auto_sync_on_launch,
+        auto_sync_on_exit: cfg.auto_sync_on_exit,
+        webdav_password: sec.webdav_password.clone().filter(|s| !s.is_empty()),
+        s3_secret_access_key: sec.s3_secret_access_key.clone().filter(|s| !s.is_empty()),
+        passphrase: if cfg.encrypt {
+            sec.passphrase.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        },
+        known_repo_id: cfg.known_repo_id,
+    };
+    let mut json = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
+    let code = protect_code.map(str::trim).filter(|s| !s.is_empty());
+    let encoded = if let Some(pin) = code {
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::fill(&mut salt).map_err(|e| format!("generate bundle salt: {e}"))?;
+        getrandom::fill(&mut nonce_bytes).map_err(|e| format!("generate bundle nonce: {e}"))?;
+        let mut key_bytes = pbkdf2_hmac_sha256(pin.as_bytes(), &salt, BUNDLE_KDF_ITERATIONS);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        key_bytes.zeroize();
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &json,
+                    aad: BUNDLE_AAD,
+                },
+            )
+            .map_err(|_| "encrypt cloud config bundle failed".to_owned())?;
+        json.zeroize();
+        let mut blob = Vec::with_capacity(16 + 12 + ct.len());
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ct);
+        format!("hitode-cloud://v1e#{}", B64URL.encode(&blob))
+    } else {
+        let out = format!("hitode-cloud://v1#{}", B64URL.encode(&json));
+        json.zeroize();
+        out
+    };
+    Ok(encoded)
+}
+
+/// Imports a `hitode-cloud://` configuration bundle onto this device, validating backend rules
+/// and saving configuration, secrets, and pinned `known_repo_id` atomically.
+pub fn import_cloud_bundle(
+    data_dir: &Path,
+    bundle_uri: &str,
+    protect_code: Option<&str>,
+) -> Result<CloudStatusView, String> {
+    let trimmed = bundle_uri.trim();
+    if trimmed.is_empty() {
+        return Err("config string cannot be empty".into());
+    }
+    if trimmed.len() > MAX_BUNDLE_URI_BYTES {
+        return Err("config string exceeds size limit".into());
+    }
+    let mut json = if let Some(rest) = trimmed.strip_prefix("hitode-cloud://v1e#") {
+        let pin = protect_code
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("this config bundle requires a transfer protection code")?;
+        let raw = B64URL
+            .decode(rest)
+            .map_err(|_| "invalid Hitode cloud config string".to_owned())?;
+        if raw.len() < 16 + 12 + 16 {
+            return Err("invalid Hitode cloud config string".into());
+        }
+        let salt = &raw[..16];
+        let nonce_bytes = &raw[16..28];
+        let ct = &raw[28..];
+        let mut key_bytes = pbkdf2_hmac_sha256(pin.as_bytes(), salt, BUNDLE_KDF_ITERATIONS);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        key_bytes.zeroize();
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ct,
+                    aad: BUNDLE_AAD,
+                },
+            )
+            .map_err(|_| "invalid transfer protection code or corrupted config bundle".to_owned())?
+    } else if let Some(rest) = trimmed.strip_prefix("hitode-cloud://v1#") {
+        B64URL
+            .decode(rest)
+            .map_err(|_| "invalid Hitode cloud config string".to_owned())?
+    } else {
+        return Err("invalid Hitode cloud config string".into());
+    };
+
+    let bundle_res = serde_json::from_slice::<CloudConfigBundle>(&json);
+    json.zeroize();
+    let bundle = bundle_res.map_err(|e| format!("invalid cloud config bundle: {e}"))?;
+    if bundle.v != CLOUD_BUNDLE_VERSION {
+        return Err(format!(
+            "unsupported cloud config bundle version {}",
+            bundle.v
+        ));
+    }
+    let normalized_backend = validate_and_normalize_backend(bundle.backend.clone())?;
+    if matches!(normalized_backend, CloudBackendConfig::None) {
+        return Err("cloud config bundle has no backend configured".into());
+    }
+    let secrets = CloudSecrets {
+        webdav_password: bundle.webdav_password.clone().filter(|s| !s.is_empty()),
+        s3_secret_access_key: bundle
+            .s3_secret_access_key
+            .clone()
+            .filter(|s| !s.is_empty()),
+        passphrase: if bundle.encrypt {
+            bundle.passphrase.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        },
+    };
+    if bundle.encrypt && secrets.passphrase.as_deref().is_none_or(str::is_empty) {
+        return Err("encrypted cloud config bundle is missing its passphrase".into());
+    }
+    if matches!(normalized_backend, CloudBackendConfig::S3 { .. })
+        && secrets
+            .s3_secret_access_key
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return Err("S3 config bundle is missing its secret access key".into());
+    }
+    let known_repo_id = bundle.known_repo_id.clone().filter(|id| valid_id(id));
+
+    let cfg = CloudConfig {
+        version: CLOUD_CONFIG_VERSION,
+        enabled: true,
+        backend: normalized_backend,
+        encrypt: bundle.encrypt,
+        auto_sync_on_launch: bundle.auto_sync_on_launch,
+        auto_sync_on_exit: bundle.auto_sync_on_exit,
+        known_repo_id,
+        last_synced_at: None,
+    };
+
+    let _guard = lock_cloud_state();
+    write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
+    write_secrets_atomic(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+
+    Ok(CloudStatusView {
+        enabled: cfg.enabled,
+        backend: cfg.backend,
+        encrypt: cfg.encrypt,
+        auto_sync_on_launch: cfg.auto_sync_on_launch,
+        auto_sync_on_exit: cfg.auto_sync_on_exit,
+        has_password: secrets
+            .webdav_password
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        has_secret_key: secrets
+            .s3_secret_access_key
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        has_passphrase: secrets.passphrase.as_deref().is_some_and(|s| !s.is_empty()),
+        known_repo_id: cfg.known_repo_id,
+        last_synced_at: cfg.last_synced_at,
     })
 }
 
@@ -2292,9 +2544,6 @@ pub fn test_cloud_connection(
         ObjectGet::NotFound | ObjectGet::NotModified => {
             // Read-only probe: verify auth & reachability without writing repo.json!
             store.probe_auth_readonly()?;
-            if cfg.encrypt && secrets.passphrase.as_deref().is_none_or(str::is_empty) {
-                return Err("encryption requires a non-empty passphrase".into());
-            }
             Ok(CloudTestResult {
                 ok: true,
                 repo_existed: false,
@@ -2405,6 +2654,51 @@ pub async fn save_sync_cloud_test(
     tauri::async_runtime::spawn_blocking(move || test_cloud_connection(&data_dir, config))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_generate_passphrase() -> Result<String, String> {
+    generate_cloud_passphrase()
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_export_passphrase(
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || export_cloud_passphrase(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_export_bundle(
+    app: tauri::AppHandle,
+    protect_code: Option<String>,
+) -> Result<String, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        export_cloud_bundle(&data_dir, protect_code.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_import_bundle(
+    app: tauri::AppHandle,
+    bundle: String,
+    protect_code: Option<String>,
+) -> Result<CloudStatusView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        import_cloud_bundle(&data_dir, &bundle, protect_code.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3188,6 +3482,103 @@ mod tests {
             auths
                 .iter()
                 .all(|h| h.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"))
+        );
+    }
+
+    // spec: HOST-SAVE-10
+    #[test]
+    fn cloud_passphrase_generation_and_bundle_transfer_round_trip() {
+        let k1 = generate_cloud_passphrase().unwrap();
+        let k2 = generate_cloud_passphrase().unwrap();
+        assert_ne!(k1, k2);
+        let groups: Vec<&str> = k1.split(' ').collect();
+        assert_eq!(groups.len(), 6);
+        assert!(groups.iter().all(|g| g.len() == 4));
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.bytes().all(|b| CROCKFORD_ALPHABET.contains(&b)))
+        );
+
+        let srv = MockHttpServer::start(MockKind::WebDav);
+        let url = format!("http://127.0.0.1:{}/dav", srv.port);
+        let dev_a = TestCloudDevice::new("bundle_a", "Mac", "v601");
+        let dev_b = TestCloudDevice::new("bundle_b", "iPhone", "v601");
+
+        // Configure and sync Device A with generated recovery key.
+        configure_cloud(
+            &dev_a.data_dir,
+            CloudConfigureInput {
+                enabled: true,
+                backend: CloudBackendConfig::WebDav {
+                    url: url.clone(),
+                    username: "alice".into(),
+                    allow_insecure_http: false,
+                },
+                encrypt: true,
+                auto_sync_on_launch: true,
+                auto_sync_on_exit: true,
+                webdav_password: Some("dav-secret-1".into()),
+                s3_secret_access_key: None,
+                passphrase: Some(k1.clone()),
+                clear_passphrase: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            export_cloud_passphrase(&dev_a.data_dir).unwrap().as_deref(),
+            Some(k1.as_str())
+        );
+
+        dev_a.write_save("slot01.sav", b"from-mac-with-recovery-key");
+        let report_a = sync_game_over_cloud_with_activity(
+            &dev_a.game,
+            &dev_a.roots(),
+            &NoopRegistryIo,
+            &|| false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(report_a.head_published);
+        let status_a = get_cloud_status(&dev_a.data_dir);
+        assert!(status_a.known_repo_id.is_some());
+
+        // Export encrypted bundle with transfer PIN and verify wrong/missing PIN fails.
+        let enc_bundle = export_cloud_bundle(&dev_a.data_dir, Some("246810")).unwrap();
+        assert!(enc_bundle.starts_with("hitode-cloud://v1e#"));
+        assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, None).is_err());
+        assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, Some("wrong")).is_err());
+
+        // Import onto Device B with right PIN: preserves credentials, passphrase, and known_repo_id.
+        let status_b = import_cloud_bundle(&dev_b.data_dir, &enc_bundle, Some("246810")).unwrap();
+        assert!(status_b.enabled);
+        assert!(status_b.encrypt);
+        assert!(status_b.has_password);
+        assert!(status_b.has_passphrase);
+        assert_eq!(status_b.known_repo_id, status_a.known_repo_id);
+
+        // Device B immediately syncs and decrypts Device A's save with zero manual typing!
+        sync_game_over_cloud_with_activity(
+            &dev_b.game,
+            &dev_b.roots(),
+            &NoopRegistryIo,
+            &|| false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(dev_b.read_save("slot01.sav"), b"from-mac-with-recovery-key");
+
+        // Plaintext bundle also round-trips cleanly.
+        let plain_bundle = export_cloud_bundle(&dev_a.data_dir, None).unwrap();
+        assert!(plain_bundle.starts_with("hitode-cloud://v1#"));
+        let dev_c = TestCloudDevice::new("bundle_c", "Android", "v601");
+        let status_c = import_cloud_bundle(&dev_c.data_dir, &plain_bundle, None).unwrap();
+        assert_eq!(status_c.known_repo_id, status_a.known_repo_id);
+        assert_eq!(
+            export_cloud_passphrase(&dev_c.data_dir).unwrap().as_deref(),
+            Some(k1.as_str())
         );
     }
 }

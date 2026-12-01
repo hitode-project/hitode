@@ -13,7 +13,11 @@
     cloudSync,
     configureCloud,
     discoverLanPeers,
+    exportCloudBundle,
+    exportCloudPassphrase,
     formatPlatform,
+    generateCloudPassphrase,
+    importCloudBundle,
     lanSync,
     pairLanPeer,
     removeLanPeer,
@@ -66,13 +70,23 @@
 
   let cloudEncrypt = $state(true);
   let cloudPassphrase = $state("");
+  let showPassphrase = $state(false);
+  let revealedPassphrase = $state<string | null>(null);
   let cloudAutoLaunch = $state(true);
   let cloudAutoExit = $state(true);
   let cloudHydrated = $state(false);
 
+  let exportingCloud = $state(false);
+  let exportProtectCode = $state("");
+  let exportedBundle = $state("");
+  let importingCloud = $state(false);
+  let importBundleText = $state("");
+  let importProtectCode = $state("");
+
   let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
 
   const isUriInput = $derived(peerAddress.trim().startsWith("hitode-pair://"));
+  const importNeedsCode = $derived(importBundleText.trim().startsWith("hitode-cloud://v1e#"));
   const sameSavedCloudBackend = $derived.by(() => {
     if (!cloudView) return false;
     const draft: CloudBackendConfig =
@@ -308,7 +322,115 @@
       davPass = "";
       s3SecretKey = "";
       cloudPassphrase = "";
+      showPassphrase = false;
+      revealedPassphrase = null;
+      exportedBundle = "";
     }, cloudKind === "none" ? t("已关闭云端同步") : t("已保存云端同步配置"));
+  }
+
+  async function generateKey() {
+    error = "";
+    notice = "";
+    try {
+      cloudPassphrase = await generateCloudPassphrase();
+      showPassphrase = true;
+      revealedPassphrase = null;
+      notice = t("已生成恢复密钥，请妥善保存");
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function togglePassphraseView() {
+    error = "";
+    if (cloudPassphrase.length > 0) {
+      showPassphrase = !showPassphrase;
+      return;
+    }
+    if (revealedPassphrase !== null) {
+      revealedPassphrase = null;
+      return;
+    }
+    if (!cloudView?.hasPassphrase) return;
+    try {
+      const saved = await exportCloudPassphrase();
+      if (saved) {
+        revealedPassphrase = saved;
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function copyPassphrase() {
+    error = "";
+    notice = "";
+    try {
+      const text =
+        cloudPassphrase.trim() ||
+        revealedPassphrase ||
+        (cloudView?.hasPassphrase ? await exportCloudPassphrase() : null);
+      if (!text) return;
+      await navigator.clipboard.writeText(text);
+      notice = t("已复制加密口令");
+    } catch {
+      error = t("无法写入剪贴板，请手动复制");
+    }
+  }
+
+  function fillRandomProtectCode() {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    exportProtectCode = String((buf[0] ?? 0) % 1_000_000).padStart(6, "0");
+    exportedBundle = "";
+  }
+
+  async function copyCloudBundle() {
+    if (busy) return;
+    error = "";
+    notice = "";
+    try {
+      const bundle = await exportCloudBundle(exportProtectCode);
+      exportedBundle = bundle;
+      try {
+        await navigator.clipboard.writeText(bundle);
+        notice = exportProtectCode.trim()
+          ? t("已复制加密后的云端配置，请将保护码另行告知另一台设备")
+          : t("已复制云端配置");
+      } catch {
+        notice = t("已生成云端配置，请从下方手动复制");
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function closeExportCloud() {
+    exportingCloud = false;
+    exportProtectCode = "";
+    exportedBundle = "";
+  }
+
+  function closeImportCloud() {
+    importingCloud = false;
+    importBundleText = "";
+    importProtectCode = "";
+  }
+
+  async function submitImportCloud() {
+    const raw = importBundleText.trim();
+    if (!raw) return;
+    await run(async () => {
+      const updated = await importCloudBundle(raw, importProtectCode);
+      cloudView = updated;
+      hydrateCloudForm(updated);
+      davPass = "";
+      s3SecretKey = "";
+      cloudPassphrase = "";
+      showPassphrase = false;
+      revealedPassphrase = null;
+      closeImportCloud();
+    }, t("已导入云端同步配置"));
   }
 
   async function testCloud() {
@@ -353,6 +475,9 @@
           s3PathStyle = true;
           s3AllowHttp = false;
           cloudPassphrase = "";
+          showPassphrase = false;
+          revealedPassphrase = null;
+          closeExportCloud();
           hydrateCloudForm(cleared);
         }, t("已清除云端同步配置")),
     };
@@ -371,9 +496,6 @@
 
     <div class="head">
       <h1>{t("存档同步")}</h1>
-      {#if statusView}
-        <span class="sub mono">{statusView.fingerprint}</span>
-      {/if}
     </div>
 
     {#if error}
@@ -442,18 +564,7 @@
       <section class="sec" aria-labelledby="sync-lan">
         <h2 id="sync-lan">{t("局域网同步")}</h2>
         <div class="row">
-          <span class="t two">
-            <span>{t("启用局域网同步")}</span>
-            <span class="meta">
-              {#if statusView.listening && statusView.port}
-                {t("端到端加密 · 正在监听端口 {0}", statusView.port)}
-              {:else if statusView.enabled}
-                {t("配对设备后自动在同一 Wi-Fi 下加密同步")}
-              {:else}
-                {t("已关闭，不会监听局域网连接")}
-              {/if}
-            </span>
-          </span>
+          <span class="t">{t("启用局域网同步")}</span>
           <SettingsSwitch
             touch={device.touch}
             label={t("启用局域网同步")}
@@ -537,7 +648,7 @@
                   <input
                     class="field mono"
                     type="text"
-                    placeholder="XXXX-XXXX"
+                    placeholder={t("不区分大小写")}
                     bind:value={peerCode}
                     onkeydown={(e) => {
                       if (e.key === "Enter") void submitPair();
@@ -581,7 +692,7 @@
           </div>
         {:else if scannedOnce && !discovering}
           <p class="hint">
-            {t("未发现新的局域网设备。如果路由器开启了 AP 隔离，可直接输入对方 IP 与端口配对。")}
+            {t("未发现附近设备，可手动输入地址配对")}
           </p>
         {/if}
       </section>
@@ -589,9 +700,7 @@
       <section class="sec" aria-labelledby="sync-peers">
         <h2 id="sync-peers">{t("已配对设备")}</h2>
         {#if statusView.peers.length === 0}
-          <p class="empty">
-            {t("还没有已配对的设备。在同一 Wi-Fi 下配对 Mac、iPhone 或 Android 设备，无需账号即可加密同步存档。")}
-          </p>
+          <p class="empty">{t("暂无已配对设备")}</p>
         {:else}
           {#each statusView.peers as peer (peer.deviceId)}
             <div class="row">
@@ -617,16 +726,14 @@
       <section class="sec" aria-labelledby="sync-cloud">
         <h2 id="sync-cloud">{t("云端同步")}</h2>
         <div class="row">
-          <span class="t two">
-            <span>{t("云端服务")}</span>
-            <span class="meta">
-              {#if cloudView?.enabled && cloudView.lastSyncedAt}
-                {t("最近同步 {0}", formatSaveTime(cloudView.lastSyncedAt))}
-              {:else}
-                {t("支持 WebDAV 与 S3 兼容对象存储")}
-              {/if}
+          {#if cloudView?.enabled && cloudView.lastSyncedAt}
+            <span class="t two">
+              <span>{t("云端服务")}</span>
+              <span class="meta">{t("最近同步 {0}", formatSaveTime(cloudView.lastSyncedAt))}</span>
             </span>
-          </span>
+          {:else}
+            <span class="t">{t("云端服务")}</span>
+          {/if}
           <SettingsSeg
             variant={device.phone ? "phone" : "page"}
             label={t("云端服务")}
@@ -643,6 +750,116 @@
             ]}
           />
         </div>
+
+        <div class="toolbar">
+          {#if cloudView?.enabled}
+            <button
+              class="quiet"
+              disabled={busy}
+              onclick={() => {
+                exportingCloud = !exportingCloud;
+                if (exportingCloud) closeImportCloud();
+                else closeExportCloud();
+                error = "";
+              }}
+            >
+              {exportingCloud ? t("收起导出") : t("导出配置…")}
+            </button>
+          {/if}
+          <button
+            class="quiet"
+            disabled={busy}
+            onclick={() => {
+              importingCloud = !importingCloud;
+              if (importingCloud) closeExportCloud();
+              else closeImportCloud();
+              error = "";
+            }}
+          >
+            {importingCloud ? t("收起导入") : t("导入配置…")}
+          </button>
+        </div>
+
+        {#if exportingCloud}
+          <div class="pair-card">
+            <div class="pair-title">{t("导出云端配置")}</div>
+            <div class="form-row">
+              <span class="meta">{t("传输保护码（可选）")}</span>
+              <div class="inline-form">
+                <input
+                  class="field mono"
+                  type="text"
+                  placeholder={t("经聊天软件发送时建议填写")}
+                  bind:value={exportProtectCode}
+                  oninput={() => (exportedBundle = "")}
+                />
+                <button class="quiet" type="button" onclick={fillRandomProtectCode}>
+                  {t("随机 6 位码")}
+                </button>
+              </div>
+            </div>
+            {#if exportedBundle}
+              <textarea
+                class="field mono bundle-box"
+                rows="3"
+                readonly
+                value={exportedBundle}
+                onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
+              ></textarea>
+            {/if}
+            <div class="pair-acts">
+              <button class="primary" disabled={busy} onclick={() => void copyCloudBundle()}>
+                {t("复制配置")}
+              </button>
+              <button class="quiet" disabled={busy} onclick={closeExportCloud}>
+                {t("关闭")}
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if importingCloud}
+          <div class="pair-card">
+            <div class="pair-title">{t("导入云端配置")}</div>
+            <div class="form-stack">
+              <label class="form-row">
+                <span class="meta">{t("配置内容")}</span>
+                <textarea
+                  class="field mono bundle-box"
+                  rows="3"
+                  placeholder="hitode-cloud://..."
+                  bind:value={importBundleText}
+                ></textarea>
+              </label>
+              {#if importNeedsCode}
+                <label class="form-row">
+                  <span class="meta">{t("传输保护码")}</span>
+                  <input
+                    class="field mono"
+                    type="text"
+                    placeholder={t("输入导出时设置的保护码")}
+                    bind:value={importProtectCode}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter") void submitImportCloud();
+                    }}
+                  />
+                </label>
+              {/if}
+            </div>
+            <div class="pair-acts">
+              <button
+                class="primary"
+                disabled={busy || !importBundleText.trim() || (importNeedsCode && !importProtectCode.trim())}
+                onclick={() => void submitImportCloud()}
+              >
+                {t("导入并保存")}
+              </button>
+              <button class="quiet" disabled={busy} onclick={closeImportCloud}>
+                {t("取消")}
+              </button>
+            </div>
+          </div>
+        {/if}
 
         {#if cloudKind !== "none"}
           <div class="pair-card">
@@ -675,10 +892,7 @@
                 </div>
               </div>
               <div class="row compact">
-                <span class="t two">
-                  <span>{t("允许非 HTTPS 连接")}</span>
-                  <span class="meta">{t("仅建议用于自建局域网 NAS")}</span>
-                </span>
+                <span class="t">{t("允许非 HTTPS 连接")}</span>
                 <SettingsSwitch
                   touch={device.touch}
                   label={t("允许非 HTTPS 连接")}
@@ -728,10 +942,7 @@
                 </div>
               </div>
               <div class="row compact">
-                <span class="t two">
-                  <span>{t("路径风格地址（Path-Style）")}</span>
-                  <span class="meta">{t("Cloudflare R2、MinIO 等兼容服务通常需要开启")}</span>
-                </span>
+                <span class="t">{t("路径风格地址（Path-Style）")}</span>
                 <SettingsSwitch
                   touch={device.touch}
                   label={t("路径风格地址（Path-Style）")}
@@ -740,10 +951,7 @@
                 />
               </div>
               <div class="row compact">
-                <span class="t two">
-                  <span>{t("允许非 HTTPS 连接")}</span>
-                  <span class="meta">{t("仅建议用于自建局域网对象存储")}</span>
-                </span>
+                <span class="t">{t("允许非 HTTPS 连接")}</span>
                 <SettingsSwitch
                   touch={device.touch}
                   label={t("允许非 HTTPS 连接")}
@@ -754,12 +962,14 @@
             {/if}
 
             <div class="row compact">
-              <span class="t two">
-                <span>{t("端到端加密")}</span>
-                <span class="meta">
-                  {t("默认开启。存档在本机加密后再上传，请务必牢记口令，忘记后无法找回。")}
+              {#if cloudEncrypt}
+                <span class="t two">
+                  <span>{t("端到端加密")}</span>
+                  <span class="meta">{t("忘记口令无法恢复云端存档")}</span>
                 </span>
-              </span>
+              {:else}
+                <span class="t">{t("端到端加密")}</span>
+              {/if}
               <SettingsSwitch
                 touch={device.touch}
                 label={t("端到端加密")}
@@ -769,15 +979,40 @@
             </div>
 
             {#if cloudEncrypt}
-              <label class="form-row">
-                <span class="meta">{t("加密口令")}</span>
+              <div class="form-row">
+                <div class="field-head">
+                  <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
+                  <div class="field-links">
+                    <button class="link-btn" type="button" onclick={() => void generateKey()}>
+                      {t("随机生成")}
+                    </button>
+                    {#if cloudPassphrase.length > 0 || cloudView?.hasPassphrase}
+                      <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
+                        {showPassphrase || revealedPassphrase ? t("隐藏") : t("查看")}
+                      </button>
+                      <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
+                        {t("复制")}
+                      </button>
+                    {/if}
+                  </div>
+                </div>
                 <input
+                  id="cloud-e2ee-passphrase"
+                  name="hitode-e2ee-passphrase"
                   class="field"
-                  type="password"
-                  placeholder={cloudView?.hasPassphrase ? t("已保存（留空保持不变）") : t("输入所有设备共用的加密口令")}
+                  class:mono={showPassphrase}
+                  type={showPassphrase ? "text" : "password"}
+                  autocomplete="new-password"
+                  placeholder={cloudView?.hasPassphrase ? t("已保存（留空保持不变）") : t("输入或随机生成加密口令")}
                   bind:value={cloudPassphrase}
+                  oninput={() => {
+                    if (revealedPassphrase) revealedPassphrase = null;
+                  }}
                 />
-              </label>
+                {#if revealedPassphrase && !cloudPassphrase}
+                  <div class="saved-key mono">{revealedPassphrase}</div>
+                {/if}
+              </div>
             {/if}
 
             <div class="row compact">
@@ -871,10 +1106,6 @@
     margin: 12px 0 4px;
     font-size: 12px;
     font-weight: 500;
-    color: var(--fg3);
-  }
-  .sub {
-    font-size: 12px;
     color: var(--fg3);
   }
   .sec {
@@ -1010,6 +1241,48 @@
   }
   .field:focus {
     border-color: var(--accent);
+  }
+  .field-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .field-links {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .link-btn {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font-size: 12px;
+    cursor: pointer;
+    line-height: 1.4;
+  }
+  .link-btn:hover {
+    text-decoration: underline;
+  }
+  .saved-key {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--field);
+    color: var(--fg);
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    user-select: all;
+    word-break: break-all;
+  }
+  .bundle-box {
+    height: auto;
+    min-height: 68px;
+    padding: 8px 10px;
+    resize: vertical;
+    font-size: 12px;
+    line-height: 1.45;
+    word-break: break-all;
   }
   .alert,
   .status {

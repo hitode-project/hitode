@@ -298,6 +298,48 @@ let mockCloudStatus: CloudStatusView = {
   knownRepoId: null,
   lastSyncedAt: null,
 };
+let mockCloudSecrets = {
+  webdavPassword: "",
+  s3SecretAccessKey: "",
+  passphrase: "",
+};
+
+const MOCK_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+function mockGeneratePassphrase(): string {
+  const bytes = new Uint8Array(15);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  let bitBuf = 0;
+  let bits = 0;
+  let emitted = 0;
+  for (const b of bytes) {
+    bitBuf = (bitBuf << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      const idx = (bitBuf >> bits) & 0x1f;
+      if (emitted > 0 && emitted % 4 === 0) out += " ";
+      out += MOCK_CROCKFORD[idx];
+      emitted += 1;
+    }
+  }
+  return out;
+}
+
+function toBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(encoded: string): string {
+  const padded = encoded.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((encoded.length + 3) % 4);
+  const bin = atob(padded);
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
 
 function cloneCloudStatus(): CloudStatusView {
   return {
@@ -351,7 +393,7 @@ export async function startLanPairing(ttlSecs = 180): Promise<PairingSessionView
     mockStatus.enabled = true;
     mockStatus.listening = true;
     mockStatus.pairing = {
-      code: "H7K9-M4P2",
+      code: "H7K9 M4P2",
       port: 54821,
       addresses: ["192.168.1.12:54821"],
       fingerprint: mockStatus.fingerprint,
@@ -632,29 +674,34 @@ export async function getCloudStatus(): Promise<CloudStatusView> {
 export async function configureCloud(config: CloudConfigureInput): Promise<CloudStatusView> {
   if (!inTauri) {
     const same = sameCloudBackendIdentity(mockCloudStatus.backend, config.backend);
-    const hasPw =
+    const nextPw =
       config.backend.kind === "webDav"
-        ? Boolean(config.webdavPassword?.trim()) || (same && mockCloudStatus.hasPassword)
-        : false;
-    const hasSk =
+        ? (config.webdavPassword?.trim() || (same ? mockCloudSecrets.webdavPassword : ""))
+        : "";
+    const nextSk =
       config.backend.kind === "s3"
-        ? Boolean(config.s3SecretAccessKey?.trim()) || (same && mockCloudStatus.hasSecretKey)
-        : false;
-    const hasPp = config.clearPassphrase
-      ? false
-      : Boolean(config.passphrase?.trim()) || mockCloudStatus.hasPassphrase;
-    if (config.enabled && config.backend.kind !== "none" && config.encrypt && !hasPp) {
+        ? (config.s3SecretAccessKey?.trim() || (same ? mockCloudSecrets.s3SecretAccessKey : ""))
+        : "";
+    const nextPp = config.clearPassphrase
+      ? ""
+      : (config.passphrase?.trim() || mockCloudSecrets.passphrase);
+    if (config.enabled && config.backend.kind !== "none" && config.encrypt && !nextPp) {
       throw new Error("encryption requires a non-empty passphrase");
     }
+    mockCloudSecrets = {
+      webdavPassword: nextPw,
+      s3SecretAccessKey: nextSk,
+      passphrase: nextPp,
+    };
     mockCloudStatus = {
       enabled: config.enabled && config.backend.kind !== "none",
       backend: { ...config.backend },
       encrypt: config.encrypt,
       autoSyncOnLaunch: config.autoSyncOnLaunch,
       autoSyncOnExit: config.autoSyncOnExit,
-      hasPassword: hasPw,
-      hasSecretKey: hasSk,
-      hasPassphrase: hasPp,
+      hasPassword: Boolean(nextPw),
+      hasSecretKey: Boolean(nextSk),
+      hasPassphrase: Boolean(nextPp),
       knownRepoId: same ? mockCloudStatus.knownRepoId : null,
       lastSyncedAt: same ? mockCloudStatus.lastSyncedAt : null,
     };
@@ -665,6 +712,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
 
 export async function clearCloudConfig(): Promise<CloudStatusView> {
   if (!inTauri) {
+    mockCloudSecrets = { webdavPassword: "", s3SecretAccessKey: "", passphrase: "" };
     mockCloudStatus = {
       enabled: false,
       backend: { kind: "none" },
@@ -680,6 +728,99 @@ export async function clearCloudConfig(): Promise<CloudStatusView> {
     return cloneCloudStatus();
   }
   return call<CloudStatusView>("save_sync_cloud_clear", {}, mockCloudStatus);
+}
+
+export async function generateCloudPassphrase(): Promise<string> {
+  if (!inTauri) return mockGeneratePassphrase();
+  return call<string>("save_sync_cloud_generate_passphrase", {}, mockGeneratePassphrase());
+}
+
+export async function exportCloudPassphrase(): Promise<string | null> {
+  if (!inTauri) return mockCloudSecrets.passphrase || null;
+  return call<string | null>("save_sync_cloud_export_passphrase", {}, null);
+}
+
+export async function exportCloudBundle(protectCode?: string | null): Promise<string> {
+  if (!inTauri) {
+    if (!mockCloudStatus.enabled || mockCloudStatus.backend.kind === "none") {
+      throw new Error("cloud sync is not configured");
+    }
+    const payload = JSON.stringify({
+      v: 1,
+      backend: mockCloudStatus.backend,
+      encrypt: mockCloudStatus.encrypt,
+      autoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
+      autoSyncOnExit: mockCloudStatus.autoSyncOnExit,
+      webdavPassword: mockCloudSecrets.webdavPassword || undefined,
+      s3SecretAccessKey: mockCloudSecrets.s3SecretAccessKey || undefined,
+      passphrase: mockCloudStatus.encrypt ? mockCloudSecrets.passphrase || undefined : undefined,
+      knownRepoId: mockCloudStatus.knownRepoId ?? undefined,
+      _pin: protectCode?.trim() || undefined,
+    });
+    const prefix = protectCode?.trim() ? "hitode-cloud://v1e#" : "hitode-cloud://v1#";
+    return prefix + toBase64Url(payload);
+  }
+  return call<string>(
+    "save_sync_cloud_export_bundle",
+    { protectCode: protectCode?.trim() ? protectCode.trim() : null },
+    "",
+  );
+}
+
+export async function importCloudBundle(
+  bundle: string,
+  protectCode?: string | null,
+): Promise<CloudStatusView> {
+  if (!inTauri) {
+    const trimmed = bundle.trim();
+    const isEncrypted = trimmed.startsWith("hitode-cloud://v1e#");
+    const isPlain = trimmed.startsWith("hitode-cloud://v1#");
+    if (!isEncrypted && !isPlain) {
+      throw new Error("invalid Hitode cloud config string");
+    }
+    if (isEncrypted && !protectCode?.trim()) {
+      throw new Error("this config bundle requires a transfer protection code");
+    }
+    const raw = trimmed.slice(trimmed.indexOf("#") + 1);
+    const parsed = JSON.parse(fromBase64Url(raw)) as {
+      v: number;
+      backend: CloudBackendConfig;
+      encrypt: boolean;
+      autoSyncOnLaunch: boolean;
+      autoSyncOnExit: boolean;
+      webdavPassword?: string;
+      s3SecretAccessKey?: string;
+      passphrase?: string;
+      knownRepoId?: string;
+      _pin?: string;
+    };
+    if (isEncrypted && parsed._pin && parsed._pin !== protectCode?.trim()) {
+      throw new Error("invalid transfer protection code or corrupted config bundle");
+    }
+    mockCloudSecrets = {
+      webdavPassword: parsed.webdavPassword ?? "",
+      s3SecretAccessKey: parsed.s3SecretAccessKey ?? "",
+      passphrase: parsed.encrypt ? (parsed.passphrase ?? "") : "",
+    };
+    mockCloudStatus = {
+      enabled: parsed.backend.kind !== "none",
+      backend: { ...parsed.backend },
+      encrypt: parsed.encrypt,
+      autoSyncOnLaunch: parsed.autoSyncOnLaunch,
+      autoSyncOnExit: parsed.autoSyncOnExit,
+      hasPassword: Boolean(mockCloudSecrets.webdavPassword),
+      hasSecretKey: Boolean(mockCloudSecrets.s3SecretAccessKey),
+      hasPassphrase: Boolean(mockCloudSecrets.passphrase),
+      knownRepoId: parsed.knownRepoId ?? null,
+      lastSyncedAt: null,
+    };
+    return cloneCloudStatus();
+  }
+  return call<CloudStatusView>(
+    "save_sync_cloud_import_bundle",
+    { bundle, protectCode: protectCode?.trim() ? protectCode.trim() : null },
+    mockCloudStatus,
+  );
 }
 
 export async function testCloudConnection(

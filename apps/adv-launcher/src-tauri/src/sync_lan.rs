@@ -329,7 +329,7 @@ fn touch_peer_seen(data_dir: &Path, device_id: &str, name: &str, addr: Option<&s
 
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// Generates an 8-character Crockford Base32 pairing code (`XXXX-XXXX`, 40 bits).
+/// Generates an 8-character Crockford Base32 pairing code (`XXXX XXXX`, 40 bits).
 fn generate_pair_code() -> Result<String, String> {
     let mut raw = [0u8; 5];
     getrandom::fill(&mut raw).map_err(|e| format!("generate pair code: {e}"))?;
@@ -345,7 +345,7 @@ fn generate_pair_code() -> Result<String, String> {
         *slot = CROCKFORD_ALPHABET[idx];
     }
     Ok(format!(
-        "{}-{}",
+        "{} {}",
         std::str::from_utf8(&chars[..4]).unwrap(),
         std::str::from_utf8(&chars[4..]).unwrap()
     ))
@@ -368,7 +368,7 @@ pub(crate) fn normalize_pair_code(input: &str) -> Result<String, String> {
         out.push(mapped);
     }
     if out.len() != 8 {
-        return Err("pairing code must be 8 characters (XXXX-XXXX)".into());
+        return Err("pairing code must be 8 characters".into());
     }
     Ok(out)
 }

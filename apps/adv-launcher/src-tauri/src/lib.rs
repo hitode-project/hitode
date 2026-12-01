@@ -280,6 +280,10 @@ pub fn run() {
                 sync_cloud::save_sync_cloud_configure,
                 sync_cloud::save_sync_cloud_clear,
                 sync_cloud::save_sync_cloud_test,
+                sync_cloud::save_sync_cloud_generate_passphrase,
+                sync_cloud::save_sync_cloud_export_passphrase,
+                sync_cloud::save_sync_cloud_export_bundle,
+                sync_cloud::save_sync_cloud_import_bundle,
                 sync_cloud::save_sync_game_cloud,
                 sync_cloud::save_sync_resolve_conflict_cloud,
                 sync_cloud::save_sync_resolve_compat_cloud
@@ -374,6 +378,10 @@ pub fn run() {
         sync_cloud::save_sync_cloud_configure,
         sync_cloud::save_sync_cloud_clear,
         sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_cloud_generate_passphrase,
+        sync_cloud::save_sync_cloud_export_passphrase,
+        sync_cloud::save_sync_cloud_export_bundle,
+        sync_cloud::save_sync_cloud_import_bundle,
         sync_cloud::save_sync_game_cloud,
         sync_cloud::save_sync_resolve_conflict_cloud,
         sync_cloud::save_sync_resolve_compat_cloud
@@ -497,6 +505,10 @@ pub fn run() {
         sync_cloud::save_sync_cloud_configure,
         sync_cloud::save_sync_cloud_clear,
         sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_cloud_generate_passphrase,
+        sync_cloud::save_sync_cloud_export_passphrase,
+        sync_cloud::save_sync_cloud_export_bundle,
+        sync_cloud::save_sync_cloud_import_bundle,
         sync_cloud::save_sync_game_cloud,
         sync_cloud::save_sync_resolve_conflict_cloud,
         sync_cloud::save_sync_resolve_compat_cloud
@@ -624,6 +636,10 @@ pub fn run() {
         sync_cloud::save_sync_cloud_configure,
         sync_cloud::save_sync_cloud_clear,
         sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_cloud_generate_passphrase,
+        sync_cloud::save_sync_cloud_export_passphrase,
+        sync_cloud::save_sync_cloud_export_bundle,
+        sync_cloud::save_sync_cloud_import_bundle,
         sync_cloud::save_sync_game_cloud,
         sync_cloud::save_sync_resolve_conflict_cloud,
         sync_cloud::save_sync_resolve_compat_cloud
