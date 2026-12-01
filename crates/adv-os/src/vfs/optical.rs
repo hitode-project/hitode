@@ -1,11 +1,13 @@
-//! Userland ISO9660/Joliet optical media. The image is one read-only host file,
-//! reached through the disc-image container in `image`; guest streams retain
-//! only bounded extent metadata and independent cursors.
-//! hadris-iso is the only ISO parser, built with just the read features.
+//! Userland ISO9660/Joliet and UDF optical media. The image is one read-only
+//! host file, reached through the disc-image container in `image`; guest
+//! streams retain only bounded extent metadata and independent cursors.
+//! hadris-iso is the only ISO parser, built with just the read features; `udf`
+//! parses OSTA UDF (ECMA-167) volumes, preferred over ISO9660 on bridge discs
+//! as Windows does.
 //! CDFS volume serials follow Wine's mountmgr
 //! (https://github.com/wine-mirror/wine/blob/master/dlls/mountmgr.sys/device.c),
-//! and volume flags and name limits follow the MS-FSA CDFS definitions instead
-//! of the ISO authoring limits.
+//! and volume flags and name limits follow the MS-FSA CDFS/UDFS definitions
+//! instead of the ISO authoring limits.
 use super::{DirEntry, FileIdentity, FileStream, Vfs};
 use hadris_iso::file::EntryType;
 use hadris_iso::sync::directory::{DirectoryRecord, DirectoryRef};
@@ -16,13 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 mod image;
+mod udf;
 use image::Disc;
 
-const SECTOR: u64 = 2048;
-const MAX_DESCRIPTORS: u64 = 64;
-const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ENTRIES: usize = 65_536;
-const MAX_EXTENTS: usize = 4096;
+pub(super) const SECTOR: u64 = 2048;
+pub(super) const MAX_DESCRIPTORS: u64 = 64;
+pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_ENTRIES: usize = 65_536;
+pub(super) const MAX_EXTENTS: usize = 4096;
 
 /// Shared volume facts used by all guest personalities, without native mounts.
 #[derive(Clone, Debug)]
@@ -36,23 +39,40 @@ pub struct OpticalDriveInfo {
     pub max_component_length: u32,
 }
 
-pub(super) struct OpticalMedia {
+struct IsoMedia {
     image: IsoImage<Disc>,
     root: DirectoryRef,
     joliet: bool,
     codepage: u32,
+    total_bytes: u64,
+}
+
+enum MediaBackend {
+    Iso(IsoMedia),
+    Udf(udf::UdfMedia),
+}
+
+pub(super) struct OpticalMedia {
+    backend: MediaBackend,
     pub(super) info: OpticalDriveInfo,
 }
 
 #[derive(Clone)]
-struct Extent {
-    image_offset: u64,
-    length: u64,
+pub(super) struct Extent {
+    /// Physical byte offset in the logical disc track, or `None` for sparse/zeroed extents.
+    pub(super) image_offset: Option<u64>,
+    pub(super) length: u64,
 }
 
-struct Entry {
+struct IsoEntry {
     metadata: DirEntry,
     record: DirectoryRecord,
+    extents: Vec<Extent>,
+    identity: u64,
+}
+
+struct ResolvedEntry {
+    metadata: DirEntry,
     extents: Vec<Extent>,
     identity: u64,
 }
@@ -69,7 +89,7 @@ pub struct OpticalFile {
     identity: u64,
 }
 
-fn invalid(message: &'static str) -> io::Error {
+pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
@@ -93,7 +113,7 @@ fn both_u32(bytes: &[u8]) -> io::Result<u32> {
     Ok(little)
 }
 
-fn range(offset: u64, length: u64, image_len: u64) -> io::Result<()> {
+pub(super) fn range(offset: u64, length: u64, image_len: u64) -> io::Result<()> {
     if offset.checked_add(length).is_none_or(|end| end > image_len) {
         return Err(invalid("ISO extent exceeds volume bounds"));
     }
@@ -220,7 +240,67 @@ fn inspect(file: &mut Disc, codepage: u32) -> io::Result<OpticalDriveInfo> {
 impl OpticalMedia {
     fn open(path: &Path, codepage: u32) -> io::Result<Arc<Self>> {
         let mut file = Disc::open(path)?;
+        if udf::has_vrs(&mut file)? {
+            match udf::UdfMedia::open(file) {
+                Ok((udf_media, info)) => {
+                    return Ok(Arc::new(Self {
+                        backend: MediaBackend::Udf(udf_media),
+                        info,
+                    }));
+                }
+                Err(udf_error) => {
+                    let fallback = Disc::open(path)?;
+                    if let Ok((iso, info)) = IsoMedia::open(fallback, codepage) {
+                        return Ok(Arc::new(Self {
+                            backend: MediaBackend::Iso(iso),
+                            info,
+                        }));
+                    }
+                    return Err(udf_error);
+                }
+            }
+        }
+        let (iso, info) = IsoMedia::open(file, codepage)?;
+        Ok(Arc::new(Self {
+            backend: MediaBackend::Iso(iso),
+            info,
+        }))
+    }
+
+    fn find(&self, path: &str) -> io::Result<Option<ResolvedEntry>> {
+        match &self.backend {
+            MediaBackend::Iso(iso) => Ok(iso.find(path)?.map(|entry| ResolvedEntry {
+                metadata: entry.metadata,
+                extents: entry.extents,
+                identity: entry.identity,
+            })),
+            MediaBackend::Udf(udf) => Ok(udf.find(path)?.map(|entry| ResolvedEntry {
+                metadata: entry.metadata,
+                extents: entry.extents,
+                identity: entry.identity,
+            })),
+        }
+    }
+
+    fn list(&self, path: &str) -> io::Result<Vec<DirEntry>> {
+        match &self.backend {
+            MediaBackend::Iso(iso) => iso.list(path),
+            MediaBackend::Udf(udf) => udf.list(path),
+        }
+    }
+
+    fn read_bytes_at(&self, offset: u64, output: &mut [u8]) -> io::Result<()> {
+        match &self.backend {
+            MediaBackend::Iso(iso) => iso.image.read_bytes_at(offset, output).map_err(iso_error),
+            MediaBackend::Udf(udf) => udf.read_bytes_at(offset, output),
+        }
+    }
+}
+
+impl IsoMedia {
+    fn open(mut file: Disc, codepage: u32) -> io::Result<(Self, OpticalDriveInfo)> {
         let info = inspect(&mut file, codepage)?;
+        let total_bytes = info.total_bytes;
         let image = IsoImage::open(file).map_err(iso_error)?;
         // Windows sees Joliet Unicode names ahead of the primary short names.
         let selected = image
@@ -244,13 +324,16 @@ impl OpticalMedia {
                 false,
             ),
         };
-        Ok(Arc::new(Self {
-            image,
-            root,
-            joliet,
-            codepage,
+        Ok((
+            Self {
+                image,
+                root,
+                joliet,
+                codepage,
+                total_bytes,
+            },
             info,
-        }))
+        ))
     }
 
     fn check_directory(&self, directory: DirectoryRef) -> io::Result<()> {
@@ -260,7 +343,7 @@ impl OpticalMedia {
         range(
             directory.extent.0 as u64 * SECTOR,
             directory.size as u64,
-            self.info.total_bytes,
+            self.total_bytes,
         )
     }
 
@@ -305,9 +388,9 @@ impl OpticalMedia {
         let image_offset =
             (u64::from(header.extent.read()) + u64::from(header.extended_attr_record)) * SECTOR;
         let length = u64::from(header.data_len.read());
-        range(image_offset, length, self.info.total_bytes)?;
+        range(image_offset, length, self.total_bytes)?;
         Ok(Extent {
-            image_offset,
+            image_offset: Some(image_offset),
             length,
         })
     }
@@ -315,7 +398,7 @@ impl OpticalMedia {
     fn scan(
         &self,
         directory: DirectoryRef,
-        mut visit: impl FnMut(Entry) -> bool,
+        mut visit: impl FnMut(IsoEntry) -> bool,
     ) -> io::Result<()> {
         self.check_directory(directory)?;
         let dir = self.image.open_dir(directory);
@@ -389,7 +472,7 @@ impl OpticalMedia {
                     | if record.header().flags & 1 != 0 { 2 } else { 0 },
             };
             let identity = directory.extent.0 as u64 * SECTOR + record_offset as u64;
-            if !visit(Entry {
+            if !visit(IsoEntry {
                 metadata,
                 record,
                 extents,
@@ -401,7 +484,7 @@ impl OpticalMedia {
         Ok(())
     }
 
-    fn directory_ref(&self, entry: &Entry) -> io::Result<DirectoryRef> {
+    fn directory_ref(&self, entry: &IsoEntry) -> io::Result<DirectoryRef> {
         let mut reference = entry
             .record
             .as_dir_ref()
@@ -411,7 +494,7 @@ impl OpticalMedia {
         Ok(reference)
     }
 
-    fn find(&self, path: &str) -> io::Result<Option<Entry>> {
+    fn find(&self, path: &str) -> io::Result<Option<IsoEntry>> {
         let mut directory = self.root;
         let mut components = path.split('\\').filter(|part| !part.is_empty()).peekable();
         while let Some(component) = components.next() {
@@ -448,18 +531,20 @@ impl OpticalMedia {
     }
 }
 
-fn record_time(record: &DirectoryRecord) -> Option<SystemTime> {
-    let date = &record.to_bytes()[18..25];
-    let (year, month, day) = (
-        i64::from(date[0]) + 1900,
-        i64::from(date[1]),
-        i64::from(date[2]),
-    );
+pub(super) fn civil_to_system_time(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    tz_offset_seconds: i64,
+) -> Option<SystemTime> {
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
-        || date[3] > 23
-        || date[4] > 59
-        || date[5] > 59
+        || hour > 23
+        || minute > 59
+        || second > 59
     {
         return None;
     }
@@ -469,13 +554,26 @@ fn record_time(record: &DirectoryRecord) -> Option<SystemTime> {
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
     let seconds =
-        days * 86400 + i64::from(date[3]) * 3600 + i64::from(date[4]) * 60 + i64::from(date[5])
-            - i64::from(date[6] as i8) * 900;
+        days * 86400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+            - tz_offset_seconds;
     if seconds < 0 {
         SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs()))
     } else {
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
     }
+}
+
+fn record_time(record: &DirectoryRecord) -> Option<SystemTime> {
+    let date = &record.to_bytes()[18..25];
+    civil_to_system_time(
+        i64::from(date[0]) + 1900,
+        i64::from(date[1]),
+        i64::from(date[2]),
+        date[3],
+        date[4],
+        date[5],
+        i64::from(date[6] as i8) * 900,
+    )
 }
 
 impl OpticalFile {
@@ -512,15 +610,23 @@ impl OpticalFile {
             }
             let within = (offset + written as u64).saturating_sub(logical);
             let count = (extent.length - within).min((wanted - written) as u64) as usize;
-            self.media
-                .image
-                .read_bytes_at(
-                    extent.image_offset + within,
-                    &mut output[written..written + count],
-                )
-                .map_err(iso_error)?;
+            match extent.image_offset {
+                Some(image_offset) => {
+                    self.media.read_bytes_at(
+                        image_offset + within,
+                        &mut output[written..written + count],
+                    )?;
+                }
+                None => {
+                    output[written..written + count].fill(0);
+                }
+            }
             written += count;
             logical += extent.length;
+        }
+        if written < wanted {
+            output[written..wanted].fill(0);
+            written = wanted;
         }
         Ok(written)
     }

@@ -16,6 +16,12 @@ NTSYSAPI NTSTATUS NTAPI NtMakePermanentObject(HANDLE);
 NTSYSAPI NTSTATUS NTAPI NtMakeTemporaryObject(HANDLE);
 NTSYSAPI NTSTATUS NTAPI NtOpenProcessTokenEx(HANDLE, ACCESS_MASK, ULONG, PHANDLE);
 NTSYSAPI NTSTATUS NTAPI NtOpenThreadTokenEx(HANDLE, ACCESS_MASK, BOOLEAN, ULONG, PHANDLE);
+NTSYSAPI NTSTATUS NTAPI NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG);
+
+typedef struct {
+    HANDLE Token;
+    HANDLE Thread;
+} PROBE_PROCESS_ACCESS_TOKEN;
 
 static void check(const char *name, BOOL result)
 {
@@ -242,6 +248,39 @@ int main(void)
     check("reserve_object", !NtAllocateReserveObject(&reserve, NULL, 1) && reserve != NULL);
     CloseHandle(reserve);
     check("reserve_invalid", NtAllocateReserveObject(&reserve, NULL, 2) == (NTSTATUS)0xc000000d && !reserve);
+    {
+        TOKEN_LINKED_TOKEN linked = {0};
+        TOKEN_ELEVATION_TYPE linked_type = 0, updated_type = 0;
+        TOKEN_ELEVATION updated_elev = {0};
+        HANDLE elevated_primary = NULL, reopened = NULL;
+        PROBE_PROCESS_ACCESS_TOKEN pat = {0};
+
+        size = 0;
+        check("token_linked_short", !GetTokenInformation(token, TokenLinkedToken, &linked, 2, &size)
+              && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size == sizeof(linked));
+        check("token_linked", GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size)
+              && size == sizeof(linked) && linked.LinkedToken != NULL);
+        check("token_linked_type", GetTokenInformation(linked.LinkedToken, TokenElevationType,
+              &linked_type, sizeof(linked_type), &size)
+              && size == sizeof(linked_type)
+              && ((elevation_type == TokenElevationTypeLimited && linked_type == TokenElevationTypeFull)
+                  || (elevation_type == TokenElevationTypeFull && linked_type == TokenElevationTypeLimited)));
+        check("token_linked_dup", DuplicateTokenEx(linked.LinkedToken, TOKEN_ALL_ACCESS, NULL,
+              SecurityImpersonation, TokenPrimary, &elevated_primary));
+        pat.Token = elevated_primary;
+        check("process_access_token_short", NtSetInformationProcess(GetCurrentProcess(),
+              (PROCESSINFOCLASS)9, &pat, 4) == (NTSTATUS)0xc0000004);
+        check("process_access_token", !NtSetInformationProcess(GetCurrentProcess(),
+              (PROCESSINFOCLASS)9, &pat, sizeof(pat)));
+        check("process_access_token_applied", OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &reopened)
+              && GetTokenInformation(reopened, TokenElevationType, &updated_type, sizeof(updated_type), &size)
+              && updated_type == linked_type
+              && GetTokenInformation(reopened, TokenElevation, &updated_elev, sizeof(updated_elev), &size)
+              && updated_elev.TokenIsElevated == (linked_type == TokenElevationTypeFull ? 1u : 0u));
+        CloseHandle(reopened);
+        CloseHandle(elevated_primary);
+        CloseHandle(linked.LinkedToken);
+    }
     FreeSid(world);
     CloseHandle(imp);
     CloseHandle(token);

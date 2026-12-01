@@ -292,7 +292,7 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 
 ### DEV-DISC-4 Supported image data
 
-**Rule**: Optical media MUST support ISO9660 and Joliet with 2048-byte logical sectors, including noncontiguous multi-extent files. Reads MUST honor file bounds and independent cursors. The volume MUST be the first track of a container below, and a first track without data MUST fail the mount.
+**Rule**: Optical media MUST support ISO9660, Joliet, and read-only UDF with 2048-byte logical sectors, including noncontiguous multi-extent files. Reads MUST honor file bounds and independent cursors. The volume MUST be the first track of a container below, and a first track without data MUST fail the mount.
 **Verification**: Test
 
 | Container | First track |
@@ -306,12 +306,12 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 
 ### DEV-DISC-5 Bounded image access
 
-**Rule**: Optical access MUST reuse the shared ISO parser without unpacking images or loading an entire image into memory. Section mappings MUST read pages on demand.
+**Rule**: Optical access MUST reuse the shared ISO and UDF parsers without unpacking images or loading an entire image into memory. Section mappings MUST read pages on demand.
 **Verification**: Test
 
 ### DEV-DISC-6 Volume identity
 
-**Rule**: A/W drive, DOS-device, volume, and capacity queries MUST use shared medium metadata. CDFS serials MUST use the selected descriptor's byte-column checksum, and volume flags and name limits MUST follow MS-FSA CDFS definitions.
+**Rule**: A/W drive, DOS-device, volume, and capacity queries MUST use shared medium metadata. Volume serials MUST use the selected descriptor's byte-column checksum, and volume flags and name limits MUST follow MS-FSA CDFS or UDFS definitions.
 **Verification**: Test
 
 ### DEV-DISC-7 Read-only files
@@ -321,7 +321,7 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 
 ### DEV-DISC-8 Unsupported media operations
 
-**Rule**: UDF, sessions after the first track, subchannel data, raw device IOCTLs, CD audio, and physical-medium information MUST NOT be inferred from ISO data support. Runtime eject and media-change notifications MUST remain unavailable.
+**Rule**: Sessions after the first track, subchannel data, raw device IOCTLs, CD audio, and physical-medium information MUST NOT be inferred from optical data support. Runtime eject and media-change notifications MUST remain unavailable.
 **Verification**: Review — no test enumerates all unsupported formats and device operations or runtime media-change requests.
 
 Withdrawn: DEV-CODEC-2

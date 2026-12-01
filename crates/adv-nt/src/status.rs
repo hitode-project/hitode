@@ -30,6 +30,7 @@ pub const OBJECT_TYPE_MISMATCH: Status = 0xc000_0024;
 pub const OBJECT_NAME_INVALID: Status = 0xc000_0033;
 pub const OBJECT_NAME_NOT_FOUND: Status = 0xc000_0034;
 pub const OBJECT_PATH_NOT_FOUND: Status = 0xc000_003a;
+pub const NO_SUCH_LOGON_SESSION: Status = 0xc000_005f;
 pub const INVALID_IMAGE_FORMAT: Status = 0xc000_007b;
 pub const BAD_DEVICE_TYPE: Status = 0xc000_00cb;
 pub const STACK_OVERFLOW: Status = 0xc000_00fd;

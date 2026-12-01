@@ -668,3 +668,324 @@ fn optical_reader_handles_evd_nonzero_terminator_truncated_tail_and_shift_jis_pr
     drop(vfs);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+fn udf_set_tag(buf: &mut [u8], tag_id: u16, location: u32) {
+    buf[0..2].copy_from_slice(&tag_id.to_le_bytes());
+    buf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    buf[12..16].copy_from_slice(&location.to_le_bytes());
+    let mut sum = 0u8;
+    for (i, &b) in buf[..16].iter().enumerate() {
+        if i != 4 {
+            sum = sum.wrapping_add(b);
+        }
+    }
+    buf[4] = sum;
+}
+
+fn udf_encode_cs0(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        let mut out = Vec::with_capacity(1 + text.len());
+        out.push(8);
+        out.extend_from_slice(text.as_bytes());
+        out
+    } else {
+        let mut out = vec![16u8];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn udf_write_dstring(field: &mut [u8], text: &str) {
+    field.fill(0);
+    let encoded = udf_encode_cs0(text);
+    assert!(encoded.len() < field.len());
+    field[..encoded.len()].copy_from_slice(&encoded);
+    *field.last_mut().unwrap() = encoded.len() as u8;
+}
+
+fn udf_fid(location: u32, chars: u8, icb_loc: u32, name: &str) -> Vec<u8> {
+    let encoded = if name.is_empty() {
+        Vec::new()
+    } else {
+        udf_encode_cs0(name)
+    };
+    let len = (38 + encoded.len() + 3) & !3;
+    let mut rec = vec![0u8; len];
+    rec[16..18].copy_from_slice(&1u16.to_le_bytes());
+    rec[18] = chars;
+    rec[19] = encoded.len() as u8;
+    rec[20..24].copy_from_slice(&2048u32.to_le_bytes());
+    rec[24..28].copy_from_slice(&icb_loc.to_le_bytes());
+    rec[28..30].copy_from_slice(&0u16.to_le_bytes());
+    rec[38..38 + encoded.len()].copy_from_slice(&encoded);
+    udf_set_tag(&mut rec, 257, location);
+    rec
+}
+
+fn udf_fe(
+    tag_id: u16,
+    block: u32,
+    file_type: u8,
+    ad_type: u16,
+    info_len: u64,
+    ads: &[u8],
+) -> [u8; 2048] {
+    let mut sec = [0u8; 2048];
+    sec[16 + 11] = file_type;
+    sec[16 + 18..16 + 20].copy_from_slice(&ad_type.to_le_bytes());
+    sec[56..64].copy_from_slice(&info_len.to_le_bytes());
+    // Timestamp: 2026-05-01 12:34:56 UTC
+    let ts: [u8; 12] = [0x00, 0x10, 0xea, 0x07, 5, 1, 12, 34, 56, 0, 0, 0];
+    sec[72..84].copy_from_slice(&ts);
+    sec[84..96].copy_from_slice(&ts);
+    if tag_id == 266 {
+        sec[96..108].copy_from_slice(&ts);
+        sec[212..216].copy_from_slice(&(ads.len() as u32).to_le_bytes());
+        sec[216..216 + ads.len()].copy_from_slice(ads);
+    } else {
+        sec[172..176].copy_from_slice(&(ads.len() as u32).to_le_bytes());
+        sec[176..176 + ads.len()].copy_from_slice(ads);
+    }
+    udf_set_tag(&mut sec, tag_id, block);
+    sec
+}
+
+/// Builds a synthetic UDF 1.50/2.01 image with inline, multi-extent, AED,
+/// sparse, Extended File Entry (tag 266), hidden, deleted, and Japanese entries.
+fn build_udf_image(vrs_start: usize, label: &str, include_iso_bridge: bool) -> Vec<u8> {
+    let total_sectors = 280usize;
+    let part_start = 260usize;
+    let part_len = (total_sectors - part_start) as u32;
+    let mut img = vec![0u8; total_sectors * 2048];
+
+    if include_iso_bridge {
+        // Copy primary ISO 9660 volume from FIXTURE and terminate at sector 17
+        // (no Joliet), placing UDF VRS at sectors 18..20.
+        img[..17 * 2048].copy_from_slice(&FIXTURE[..17 * 2048]);
+        // Keep the fixture's root/file data sectors (after sector 19) only if non-overlapping;
+        // FIXTURE is < 32 sectors so copy up to FIXTURE len into sectors 21.. if needed.
+        img[17 * 2048..17 * 2048 + 7].copy_from_slice(&[255, b'C', b'D', b'0', b'0', b'1', 1]);
+        let declared = total_sectors as u32;
+        img[16 * 2048 + 80..16 * 2048 + 84].copy_from_slice(&declared.to_le_bytes());
+        img[16 * 2048 + 84..16 * 2048 + 88].copy_from_slice(&declared.to_be_bytes());
+        let tail_start = (vrs_start + 3) * 2048;
+        if FIXTURE.len() > tail_start {
+            img[tail_start..FIXTURE.len()].copy_from_slice(&FIXTURE[tail_start..]);
+        }
+    }
+
+    // Volume Recognition Sequence: BEA01, NSR03, TEA01
+    for (i, id) in [b"BEA01", b"NSR03", b"TEA01"].iter().enumerate() {
+        let base = (vrs_start + i) * 2048;
+        img[base] = 0;
+        img[base + 1..base + 6].copy_from_slice(*id);
+        img[base + 6] = 1;
+    }
+
+    // Main Volume Descriptor Sequence at sector 32 (4 sectors)
+    {
+        let pvd = &mut img[32 * 2048..33 * 2048];
+        pvd[16..20].copy_from_slice(&1u32.to_le_bytes());
+        udf_write_dstring(&mut pvd[24..56], "PVD_FALLBACK");
+        udf_set_tag(pvd, 1, 32);
+
+        let pd = &mut img[33 * 2048..34 * 2048];
+        pd[22..24].copy_from_slice(&0u16.to_le_bytes());
+        pd[188..192].copy_from_slice(&(part_start as u32).to_le_bytes());
+        pd[192..196].copy_from_slice(&part_len.to_le_bytes());
+        udf_set_tag(pd, 5, 33);
+
+        let lvd = &mut img[34 * 2048..35 * 2048];
+        lvd[16..20].copy_from_slice(&1u32.to_le_bytes());
+        udf_write_dstring(&mut lvd[84..212], label);
+        lvd[212..216].copy_from_slice(&2048u32.to_le_bytes());
+        // FSD long_ad at 248: len=2048, loc=0, part=0
+        lvd[248..252].copy_from_slice(&2048u32.to_le_bytes());
+        lvd[252..256].copy_from_slice(&0u32.to_le_bytes());
+        lvd[256..258].copy_from_slice(&0u16.to_le_bytes());
+        // One Type 1 partition map (6 bytes)
+        lvd[264..268].copy_from_slice(&6u32.to_le_bytes());
+        lvd[268..272].copy_from_slice(&1u32.to_le_bytes());
+        lvd[440] = 1;
+        lvd[441] = 6;
+        lvd[444..446].copy_from_slice(&0u16.to_le_bytes());
+        udf_set_tag(lvd, 6, 34);
+
+        let td = &mut img[35 * 2048..36 * 2048];
+        udf_set_tag(td, 8, 35);
+    }
+
+    // AVDP at sector 256
+    {
+        let avdp = &mut img[256 * 2048..257 * 2048];
+        avdp[16..20].copy_from_slice(&(4 * 2048u32).to_le_bytes());
+        avdp[20..24].copy_from_slice(&32u32.to_le_bytes());
+        udf_set_tag(avdp, 2, 256);
+    }
+
+    // Partition blocks (relative to part_start = 260):
+    // 0: FSD -> root ICB at block 1
+    {
+        let fsd = &mut img[part_start * 2048..(part_start + 1) * 2048];
+        fsd[400..404].copy_from_slice(&2048u32.to_le_bytes());
+        fsd[404..408].copy_from_slice(&1u32.to_le_bytes());
+        fsd[408..410].copy_from_slice(&0u16.to_le_bytes());
+        udf_set_tag(fsd, 256, 0);
+    }
+
+    // Root directory entries (inline in block 1):
+    // - parent (chars=0x0a)
+    // - deleted (chars=0x04, should be skipped)
+    // - "LongFileName_Alpha.bin" -> block 2 (inline FE tag 261)
+    // - "SubFolder_Long" -> block 3 (dir EFE tag 266, short_ad -> block 4)
+    // - "hidden.txt" -> block 5 (chars=0x01, inline EFE tag 266)
+    let mut root_dir = Vec::new();
+    root_dir.extend_from_slice(&udf_fid(1, 0x0a, 1, ""));
+    root_dir.extend_from_slice(&udf_fid(1, 0x04, 2, "deleted.bin"));
+    root_dir.extend_from_slice(&udf_fid(1, 0x00, 2, "LongFileName_Alpha.bin"));
+    root_dir.extend_from_slice(&udf_fid(1, 0x02, 3, "SubFolder_Long"));
+    root_dir.extend_from_slice(&udf_fid(1, 0x01, 5, "hidden.txt"));
+    let root_fe = udf_fe(261, 1, 4, 3, root_dir.len() as u64, &root_dir);
+    img[(part_start + 1) * 2048..(part_start + 2) * 2048].copy_from_slice(&root_fe);
+
+    // Block 2: inline regular file (FE tag 261)
+    let inline_bytes = b"udf-inline-payload";
+    let file2_fe = udf_fe(261, 2, 5, 3, inline_bytes.len() as u64, inline_bytes);
+    img[(part_start + 2) * 2048..(part_start + 3) * 2048].copy_from_slice(&file2_fe);
+
+    // Block 3: SubFolder_Long (EFE tag 266) -> short_ad pointing to block 4
+    let mut sub_dir = Vec::new();
+    sub_dir.extend_from_slice(&udf_fid(4, 0x0a, 1, ""));
+    sub_dir.extend_from_slice(&udf_fid(4, 0x00, 6, "日本語ファイル.dat"));
+    let mut sub_ad = [0u8; 8];
+    sub_ad[0..4].copy_from_slice(&(sub_dir.len() as u32).to_le_bytes());
+    sub_ad[4..8].copy_from_slice(&4u32.to_le_bytes());
+    let sub_fe = udf_fe(266, 3, 4, 0, sub_dir.len() as u64, &sub_ad);
+    img[(part_start + 3) * 2048..(part_start + 4) * 2048].copy_from_slice(&sub_fe);
+    img[(part_start + 4) * 2048..(part_start + 4) * 2048 + sub_dir.len()].copy_from_slice(&sub_dir);
+
+    // Block 5: hidden inline file (EFE tag 266)
+    let hidden_bytes = b"secret";
+    let hidden_fe = udf_fe(266, 5, 5, 3, hidden_bytes.len() as u64, hidden_bytes);
+    img[(part_start + 5) * 2048..(part_start + 6) * 2048].copy_from_slice(&hidden_fe);
+
+    // Block 6: multi-extent + sparse + AED-chained file "日本語ファイル.dat"
+    // Extent 1 (recorded): block 8 (2048 bytes of 0x41)
+    // Extent 2 (sparse unallocated, type 2): 1024 zero bytes
+    // Continuation (type 3): AED at block 7 -> Extent 3 (recorded): block 9 (5 bytes "END!!")
+    let mut fe6_ads = Vec::new();
+    fe6_ads.extend_from_slice(&2048u32.to_le_bytes());
+    fe6_ads.extend_from_slice(&8u32.to_le_bytes());
+    fe6_ads.extend_from_slice(&(1024u32 | (2u32 << 30)).to_le_bytes());
+    fe6_ads.extend_from_slice(&0u32.to_le_bytes());
+    fe6_ads.extend_from_slice(&(2048u32 | (3u32 << 30)).to_le_bytes());
+    fe6_ads.extend_from_slice(&7u32.to_le_bytes());
+    let file6_fe = udf_fe(261, 6, 5, 0, 2048 + 1024 + 5, &fe6_ads);
+    img[(part_start + 6) * 2048..(part_start + 7) * 2048].copy_from_slice(&file6_fe);
+
+    // Block 7: Allocation Extent Descriptor (tag 258) -> block 9, 5 bytes
+    {
+        let aed = &mut img[(part_start + 7) * 2048..(part_start + 8) * 2048];
+        aed[20..24].copy_from_slice(&8u32.to_le_bytes());
+        aed[24..28].copy_from_slice(&5u32.to_le_bytes());
+        aed[28..32].copy_from_slice(&9u32.to_le_bytes());
+        udf_set_tag(aed, 258, 7);
+    }
+    img[(part_start + 8) * 2048..(part_start + 9) * 2048].fill(b'A');
+    img[(part_start + 9) * 2048..(part_start + 9) * 2048 + 5].copy_from_slice(b"END!!");
+
+    img
+}
+
+#[test]
+// spec: DEV-DISC-4, DEV-DISC-5, DEV-DISC-6, DEV-DISC-7
+fn optical_reader_mounts_pure_udf_and_iso_udf_bridge_discs() {
+    let (_, directory) = fixture("udf");
+    let cfg = crate::OsConfig::new(directory.join("game"), "game.exe", directory.join("data"));
+    let mut vfs = Vfs::new(&cfg);
+
+    // 1. Pure UDF image (no ISO 9660 descriptor).
+    let pure = build_udf_image(16, "UDF_PURE_VOL", false);
+    let pure_path = directory.join("pure.iso");
+    std::fs::write(&pure_path, &pure).unwrap();
+    vfs.mount_disc('D', &pure_path).unwrap();
+    let info = vfs.optical_drive('D').unwrap();
+    assert_eq!(info.filesystem, "UDF");
+    assert_eq!(info.label, "UDF_PURE_VOL");
+    assert_eq!(info.filesystem_flags, 0x80007);
+    assert_eq!(info.max_component_length, 255);
+    assert_eq!(info.bytes_per_sector, 2048);
+    assert_eq!(info.total_bytes, pure.len() as u64);
+
+    let root_names: Vec<_> = vfs
+        .list("D:/") // privacy: allow authored guest optical path
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(
+        root_names,
+        ["hidden.txt", "LongFileName_Alpha.bin", "SubFolder_Long"]
+    );
+    assert_eq!(vfs.file_attributes("D:/hidden.txt").unwrap(), 0x23); // privacy: allow authored guest optical path
+    assert_eq!(vfs.file_attributes("D:/SubFolder_Long").unwrap(), 0x11); // privacy: allow authored guest optical path
+    assert_eq!(
+        vfs.set_file_normal("D:/LongFileName_Alpha.bin") // privacy: allow authored guest optical path
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    let mut inline = vfs.open_optical_file("D:/longfilename_alpha.bin").unwrap(); // privacy: allow authored guest optical path
+    let mut buf = Vec::new();
+    inline.read_to_end(&mut buf).unwrap();
+    assert_eq!(buf, b"udf-inline-payload");
+
+    // Multi-extent + sparse + AED-chained Unicode file in subdirectory.
+    let mut chained = vfs
+        .open_optical_file("D:/SubFolder_Long/日本語ファイル.dat") // privacy: allow authored guest optical path
+        .unwrap();
+    let mut chained_bytes = Vec::new();
+    chained.read_to_end(&mut chained_bytes).unwrap();
+    assert_eq!(chained_bytes.len(), 2048 + 1024 + 5);
+    assert!(chained_bytes[..2048].iter().all(|&b| b == b'A'));
+    assert!(chained_bytes[2048..3072].iter().all(|&b| b == 0));
+    assert_eq!(&chained_bytes[3072..], b"END!!");
+
+    // 2. ISO 9660 (8.3 only) + UDF bridge disc: UDF takes precedence over 8.3 names.
+    let bridge = build_udf_image(18, "BRIDGE_UDF", true);
+    let bridge_path = directory.join("bridge.iso");
+    std::fs::write(&bridge_path, &bridge).unwrap();
+    vfs.mount_disc('E', &bridge_path).unwrap();
+    assert_eq!(vfs.optical_drive('E').unwrap().filesystem, "UDF");
+    assert_eq!(vfs.optical_drive('E').unwrap().label, "BRIDGE_UDF");
+    assert!(vfs.open_optical_file("E:/LongFileName_Alpha.bin").is_ok()); // privacy: allow authored guest optical path
+
+    // 3. Bridge disc with corrupt UDF AVDP falls back cleanly to ISO 9660.
+    let mut broken_bridge = bridge;
+    broken_bridge[256 * 2048..257 * 2048].fill(0);
+    let fallback_path = directory.join("broken_bridge.iso");
+    std::fs::write(&fallback_path, &broken_bridge).unwrap();
+    vfs.mount_disc('F', &fallback_path).unwrap();
+    assert_eq!(vfs.optical_drive('F').unwrap().filesystem, "CDFS");
+
+    // 4. Raw 2352-byte Mode 1 pure UDF image detects raw stride and mounts.
+    let mut raw = Vec::with_capacity((pure.len() / 2048) * 2352);
+    for chunk in pure.as_chunks::<2048>().0 {
+        let mut sector = [0u8; 2352];
+        sector[..12].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0]);
+        sector[15] = 1;
+        sector[16..16 + 2048].copy_from_slice(chunk);
+        raw.extend_from_slice(&sector);
+    }
+    let raw_path = directory.join("pure_raw.bin");
+    std::fs::write(&raw_path, &raw).unwrap();
+    vfs.mount_disc('G', &raw_path).unwrap();
+    assert_eq!(vfs.optical_drive('G').unwrap().filesystem, "UDF");
+    assert!(vfs.open_optical_file("G:/LongFileName_Alpha.bin").is_ok()); // privacy: allow authored guest optical path
+
+    drop(vfs);
+    std::fs::remove_dir_all(directory).unwrap();
+}
