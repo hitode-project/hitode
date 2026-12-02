@@ -54,6 +54,42 @@ pub(crate) fn session_panics() -> Vec<adv_report::HostPanic> {
         .clone()
 }
 
+#[cfg(test)]
+pub(crate) struct TestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        clear();
+    }
+}
+
+/// Serializes unit tests that install or read the process-global panic state
+/// and clears it on entry and exit.
+#[cfg(test)]
+pub(crate) fn test_guard() -> TestGuard {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    clear();
+    TestGuard { _lock: guard }
+}
+
+#[cfg(test)]
+fn clear() {
+    *SESSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *LAST_PANIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    SESSION_PANICS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 fn sanitize_location(location: &std::panic::Location<'_>) -> Option<String> {
     let normalized = location.file().replace('\\', "/");
     let relative = normalized
@@ -149,6 +185,14 @@ fn report(info: &std::panic::PanicHookInfo<'_>) {
     if let Some(text) = &translating {
         eprint!("a64: {text}");
     }
+    // A panic outside an active watched session (or while the session is being
+    // replaced) records nothing and writes no report.
+    let Ok(session) = SESSION.try_lock() else {
+        return;
+    };
+    let Some((folder, session)) = session.as_ref() else {
+        return;
+    };
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("unnamed");
     let safe_thread: String = name
@@ -175,13 +219,6 @@ fn report(info: &std::panic::PanicHookInfo<'_>) {
     if let Ok(mut slot) = LAST_PANIC.try_lock() {
         *slot = Some((panic_meta, host_frames));
     }
-    // A panic while the session is being replaced writes no report.
-    let Ok(session) = SESSION.try_lock() else {
-        return;
-    };
-    let Some((folder, session)) = session.as_ref() else {
-        return;
-    };
     let text = format!(
         "== info\n{session}\n\n== panic\nthread {name}\n{info}\n\n== translating\n{}\n== backtrace\n{}\n",
         translating.as_deref().unwrap_or("nothing\n"),
@@ -209,6 +246,7 @@ mod tests {
     // spec: WINE-UI-11
     #[test]
     fn a_panic_on_any_thread_leaves_a_report_in_the_debug_folder() {
+        let _guard = super::test_guard();
         let data = std::env::temp_dir().join(format!("adv-panic-report-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let options = crate::Options::new("game.exe".into(), data.clone());

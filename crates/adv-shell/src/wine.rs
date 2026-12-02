@@ -1971,6 +1971,7 @@ mod tests {
     // spec: REPORT-GAP-1, REPORT-FAIL-1, REPORT-TIME-1, REPORT-SITE-1
     #[test]
     fn report_wine_stubs_locate_the_failure() {
+        let _guard = crate::panic_report::test_guard();
         let Some(wine::Wine { dist, probes }) = wine::wine() else {
             return;
         };

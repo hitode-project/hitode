@@ -1479,6 +1479,7 @@ fn report_crash_sites_use_anonymous_module_names() {
 // spec: REPORT-FAIL-1
 #[test]
 fn report_failures_are_classified_without_host_text() {
+    let _guard = crate::panic_report::test_guard();
     use adv_report::{FailureAfter, FailureKind};
     let minute = Duration::from_secs(90);
     let fault = || Some("read 0x00000000 at 0x00401a2c".to_owned());
