@@ -103,8 +103,8 @@
 
   onDestroy(() => {
     remembered = { searching, query, scrollTop };
-    // A window growing to the sidebar layout selects the open game there.
-    if (!device.phone && openId) library.focus = openId;
+    // Keep the open game focused across sub-pages and layout changes.
+    if (!library.focus && openId) library.focus = openId;
   });
 
   // The back gesture closes the detail page, then the search field; the

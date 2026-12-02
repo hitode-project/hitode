@@ -1,5 +1,9 @@
+<script lang="ts" module>
+  let rememberedScroll: { id: string | null; top: number } = { id: null, top: 0 };
+</script>
+
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import VndbLink from "../components/VndbLink.svelte";
   import DetailSaveRow from "../components/DetailSaveRow.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
@@ -117,9 +121,17 @@
     });
   });
 
-  // A window shrinking to the phone layout opens the picked game there.
+  onMount(() => {
+    if (size.scroller && selectedId && rememberedScroll.id === selectedId) {
+      size.scroller.scrollTop = rememberedScroll.top;
+    }
+  });
+
+  // Preserve the selected game and grid scroll across sub-pages and layout changes.
   onDestroy(() => {
-    if (device.phone && selectedId) library.focus = selectedId;
+    const id = device.phone ? selectedId : (selectedId ?? current?.id ?? null);
+    rememberedScroll = { id, top: size.scroller?.scrollTop ?? 0 };
+    if (!library.focus && id) library.focus = id;
   });
 
   /** A press outside the menu and its button closes the menu. */
