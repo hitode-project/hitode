@@ -21,16 +21,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.util.ArrayDeque
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
+import android.provider.Settings
 import java.io.File
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -81,12 +81,18 @@ class MainActivity : TauriActivity() {
     private val safeNsdExecutor by lazy {
         Executor { task ->
             try {
-                nsdExecutor.execute(task)
+                nsdExecutor.execute {
+                    try {
+                        task.run()
+                    } catch (_: Throwable) {
+                    }
+                }
             } catch (_: Throwable) {
             }
         }
     }
     private val nsdLock = Any()
+    private val activeLanScans = LinkedHashMap<Long, Runnable>()
     private val legacyResolveLock = Any()
     private val legacyResolveQueue = ArrayDeque<Pair<Long, NsdServiceInfo>>()
     private var legacyResolving = false
@@ -287,10 +293,20 @@ class MainActivity : TauriActivity() {
         nativeAudioFocus(false)
     }
 
+    private fun readSystemDeviceName(): String {
+        val candidates = listOfNotNull(
+            runCatching { Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME) }.getOrNull(),
+            runCatching { Settings.Secure.getString(contentResolver, "bluetooth_name") }.getOrNull(),
+            Build.MODEL,
+        )
+        return candidates.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    }
+
     override fun onResume() {
         super.onResume()
         resumed = true
         if (gameMode) requestAudioFocus()
+        runCatching { nativeSystemDeviceName(readSystemDeviceName()) }
         nativeResume()
         scanGamepads()
         syncLanNsdRegistration()
@@ -324,6 +340,18 @@ class MainActivity : TauriActivity() {
     override fun onDestroy() {
         desiredLanNsd = null
         stopLanNsdRegistration()
+        val pendingScans = synchronized(nsdLock) {
+            val copy = ArrayList(activeLanScans.values)
+            activeLanScans.clear()
+            copy
+        }
+        for (finish in pendingScans) {
+            try {
+                mainHandler.removeCallbacks(finish)
+                finish.run()
+            } catch (_: Throwable) {
+            }
+        }
         synchronized(legacyResolveLock) {
             legacyActiveScanId += 1
             legacyResolveSink = null
@@ -620,19 +648,22 @@ class MainActivity : TauriActivity() {
                 if (spec.platform.isNotEmpty()) setAttribute("p", spec.platform)
             }
             val listener = object : NsdManager.RegistrationListener {
-                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
-                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                    synchronized(nsdLock) {
-                        if (lanNsdRegListener === this) {
-                            lanNsdRegListener = null
-                            registeredLanNsdSpec = null
-                            releaseMulticastLock(lanNsdMulticastLock)
-                            lanNsdMulticastLock = null
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo?) {}
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {
+                    try {
+                        synchronized(nsdLock) {
+                            if (lanNsdRegListener === this) {
+                                lanNsdRegListener = null
+                                registeredLanNsdSpec = null
+                                releaseMulticastLock(lanNsdMulticastLock)
+                                lanNsdMulticastLock = null
+                            }
                         }
+                    } catch (_: Throwable) {
                     }
                 }
-                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
-                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo?) {}
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo?, errorCode: Int) {}
             }
             lanNsdMulticastLock = acquireMulticastLock("hitode-lan-advertise")
             try {
@@ -693,36 +724,44 @@ class MainActivity : TauriActivity() {
         val (scanId, token, target) = dispatched
         // Watchdog in case a disappearing service never triggers a legacy resolve callback.
         mainHandler.postDelayed({
-            val timedOut = synchronized(legacyResolveLock) {
-                if (legacyResolving && legacyResolveToken == token) {
-                    legacyResolving = false
-                    legacyResolveToken += 1
-                    true
-                } else {
-                    false
+            try {
+                val timedOut = synchronized(legacyResolveLock) {
+                    if (legacyResolving && legacyResolveToken == token) {
+                        legacyResolving = false
+                        legacyResolveToken += 1
+                        true
+                    } else {
+                        false
+                    }
                 }
+                if (timedOut) pumpLegacyResolve(manager)
+            } catch (_: Throwable) {
             }
-            if (timedOut) pumpLegacyResolve(manager)
         }, LEGACY_RESOLVE_TIMEOUT_MS)
         @Suppress("DEPRECATION")
         try {
             manager.resolveService(target, object : NsdManager.ResolveListener {
-                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                    synchronized(legacyResolveLock) {
-                        if (legacyResolveToken == token) legacyResolving = false
-                    }
-                    pumpLegacyResolve(manager)
-                }
-                override fun onServiceResolved(resolved: NsdServiceInfo) {
-                    val sink = synchronized(legacyResolveLock) {
-                        if (legacyResolveToken == token) legacyResolving = false
-                        if (scanId == legacyActiveScanId) legacyResolveSink else null
-                    }
+                override fun onResolveFailed(info: NsdServiceInfo?, errorCode: Int) {
                     try {
-                        sink?.invoke(resolved)
+                        synchronized(legacyResolveLock) {
+                            if (legacyResolveToken == token) legacyResolving = false
+                        }
+                        pumpLegacyResolve(manager)
                     } catch (_: Throwable) {
                     }
-                    pumpLegacyResolve(manager)
+                }
+                override fun onServiceResolved(resolved: NsdServiceInfo?) {
+                    try {
+                        val sink = synchronized(legacyResolveLock) {
+                            if (legacyResolveToken == token) legacyResolving = false
+                            if (scanId == legacyActiveScanId) legacyResolveSink else null
+                        }
+                        if (resolved != null) {
+                            sink?.invoke(resolved)
+                        }
+                        pumpLegacyResolve(manager)
+                    } catch (_: Throwable) {
+                    }
                 }
             })
         } catch (_: Throwable) {
@@ -733,17 +772,22 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    /** Discovers nearby `_hitode-sync._tcp` services within `timeoutMs` and returns JSON. */
-    fun discoverLanSyncPeers(timeoutMs: Int): String {
+    /**
+     * Starts a non-blocking `_hitode-sync._tcp` NSD scan on the UI thread and
+     * delivers the JSON result asynchronously via `nativeLanDiscoveryComplete`.
+     */
+    fun startLanSyncDiscovery(scanId: Long, timeoutMs: Int): Boolean {
         return try {
-            discoverLanSyncPeersInner(timeoutMs)
+            startLanSyncDiscoveryInner(scanId, timeoutMs)
         } catch (_: Throwable) {
-            "[]"
+            false
         }
     }
 
-    private fun discoverLanSyncPeersInner(timeoutMs: Int): String {
-        val manager = nsdManager ?: return "[]"
+    private fun startLanSyncDiscoveryInner(scanId: Long, timeoutMs: Int): Boolean {
+        if (isDestroyed || isFinishing) return false
+        val manager = nsdManager ?: return false
+        val clampedMs = timeoutMs.coerceIn(200, 4000).toLong()
         val found = LinkedHashMap<String, JSONObject>()
         val seenKeys = HashSet<String>()
         val foundLock = Any()
@@ -756,34 +800,39 @@ class MainActivity : TauriActivity() {
             null
         }
         var discoveryClosed = false
+        val discoveryFailed = AtomicBoolean(false)
+        val finished = AtomicBoolean(false)
 
         fun recordInfo(info: NsdServiceInfo) {
-            val attrs = info.attributes ?: return
-            val ver = attrs["v"]?.let { String(it, Charsets.UTF_8) } ?: ""
-            if (ver != "2") return
-            val fp = attrs["fp"]?.let { String(it, Charsets.UTF_8) } ?: ""
-            val deviceId = attrs["id"]?.let { String(it, Charsets.UTF_8) } ?: ""
-            val dedupKey = fp.ifEmpty { deviceId }
-            if (dedupKey.isEmpty() || info.port <= 0) return
-            val ipv4 = if (Build.VERSION.SDK_INT >= 34) {
-                NsdApi34.extractIpv4(info)
-            } else {
-                @Suppress("DEPRECATION")
-                info.host?.takeIf { it is Inet4Address && !it.isLoopbackAddress } as? Inet4Address
-            } ?: return
-            val host = ipv4.hostAddress ?: return
-            val obj = JSONObject().apply {
-                put("deviceId", deviceId)
-                put("deviceName", attrs["n"]?.let { String(it, Charsets.UTF_8) }?.ifEmpty { "Hitode" } ?: "Hitode")
-                put("platform", attrs["p"]?.let { String(it, Charsets.UTF_8) } ?: "unknown")
-                put("fingerprint", fp)
-                put("addr", "$host:${info.port}")
-                put("paired", false)
-            }
-            synchronized(foundLock) {
-                if (!discoveryClosed) {
-                    found[dedupKey] = obj
+            try {
+                val attrs = info.attributes ?: return
+                val ver = attrs["v"]?.let { String(it, Charsets.UTF_8) } ?: ""
+                if (ver != "2") return
+                val fp = attrs["fp"]?.let { String(it, Charsets.UTF_8) } ?: ""
+                val deviceId = attrs["id"]?.let { String(it, Charsets.UTF_8) } ?: ""
+                val dedupKey = fp.ifEmpty { deviceId }
+                if (dedupKey.isEmpty() || info.port <= 0) return
+                val ipv4 = if (Build.VERSION.SDK_INT >= 34) {
+                    NsdApi34.extractIpv4(info)
+                } else {
+                    @Suppress("DEPRECATION")
+                    info.host?.takeIf { it is Inet4Address && !it.isLoopbackAddress } as? Inet4Address
+                } ?: return
+                val host = ipv4.hostAddress ?: return
+                val obj = JSONObject().apply {
+                    put("deviceId", deviceId)
+                    put("deviceName", attrs["n"]?.let { String(it, Charsets.UTF_8) }?.ifEmpty { "Hitode" } ?: "Hitode")
+                    put("platform", attrs["p"]?.let { String(it, Charsets.UTF_8) } ?: "unknown")
+                    put("fingerprint", fp)
+                    put("addr", "$host:${info.port}")
+                    put("paired", false)
                 }
+                synchronized(foundLock) {
+                    if (!discoveryClosed) {
+                        found[dedupKey] = obj
+                    }
+                }
+            } catch (_: Throwable) {
             }
         }
 
@@ -797,41 +846,99 @@ class MainActivity : TauriActivity() {
             0L
         }
 
+        var finishRunnableRef: Runnable? = null
         val discoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {}
-            override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                val name = serviceInfo.serviceName ?: return
-                if (selfName != null && name.equals(selfName, ignoreCase = true)) {
-                    return
+            override fun onDiscoveryStarted(regType: String?) {}
+            override fun onDiscoveryStopped(serviceType: String?) {}
+            override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                try {
+                    discoveryFailed.set(true)
+                    finishRunnableRef?.let { mainHandler.post(it) }
+                } catch (_: Throwable) {
                 }
-                val candidateKey = "$name|${serviceInfo.serviceType.orEmpty()}"
-                val isNew = synchronized(foundLock) {
-                    if (discoveryClosed) false else seenKeys.add(candidateKey)
-                }
-                if (!isNew) return
-                if (api34Session != null) {
-                    api34Session.register(serviceInfo, ::recordInfo)
-                } else {
-                    synchronized(legacyResolveLock) {
-                        if (legacyActiveScanId == legacyScanId) {
-                            legacyResolveQueue.addLast(legacyScanId to serviceInfo)
-                        }
+            }
+            override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
+                try {
+                    val info = serviceInfo ?: return
+                    val name = info.serviceName ?: return
+                    if (selfName != null && name.equals(selfName, ignoreCase = true)) {
+                        return
                     }
-                    pumpLegacyResolve(manager)
+                    val candidateKey = "$name|${info.serviceType.orEmpty()}"
+                    val isNew = synchronized(foundLock) {
+                        if (discoveryClosed) false else seenKeys.add(candidateKey)
+                    }
+                    if (!isNew) return
+                    if (api34Session != null) {
+                        api34Session.register(info, ::recordInfo)
+                    } else {
+                        synchronized(legacyResolveLock) {
+                            if (legacyActiveScanId == legacyScanId) {
+                                legacyResolveQueue.addLast(legacyScanId to info)
+                            }
+                        }
+                        pumpLegacyResolve(manager)
+                    }
+                } catch (_: Throwable) {
                 }
             }
         }
 
         val multicastLock = acquireMulticastLock("hitode-lan-discover")
+        val finishRunnable = Runnable {
+            if (!finished.compareAndSet(false, true)) return@Runnable
+            try {
+                synchronized(nsdLock) {
+                    activeLanScans.remove(scanId)
+                }
+                synchronized(foundLock) {
+                    discoveryClosed = true
+                }
+                if (api34Session == null) {
+                    synchronized(legacyResolveLock) {
+                        if (legacyActiveScanId == legacyScanId) {
+                            legacyResolveSink = null
+                        }
+                        legacyResolveQueue.removeIf { it.first == legacyScanId }
+                    }
+                }
+                if (!discoveryFailed.get()) {
+                    try {
+                        manager.stopServiceDiscovery(discoveryListener)
+                    } catch (_: Throwable) {
+                    }
+                }
+                try {
+                    api34Session?.close()
+                } catch (_: Throwable) {
+                }
+                releaseMulticastLock(multicastLock)
+                val arr = JSONArray()
+                synchronized(foundLock) {
+                    for (obj in found.values) arr.put(obj)
+                }
+                nativeLanDiscoveryComplete(scanId, arr.toString())
+            } catch (_: Throwable) {
+                try {
+                    nativeLanDiscoveryComplete(scanId, "[]")
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        finishRunnableRef = finishRunnable
+
+        synchronized(nsdLock) {
+            activeLanScans[scanId] = finishRunnable
+        }
         try {
             manager.discoverServices(LAN_NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-            CountDownLatch(1).await(timeoutMs.coerceIn(200, 4000).toLong(), TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
-        } finally {
+            finished.set(true)
+            synchronized(nsdLock) {
+                activeLanScans.remove(scanId)
+            }
             synchronized(foundLock) {
                 discoveryClosed = true
             }
@@ -844,18 +951,14 @@ class MainActivity : TauriActivity() {
                 }
             }
             try {
-                manager.stopServiceDiscovery(discoveryListener)
+                api34Session?.close()
             } catch (_: Throwable) {
             }
-            api34Session?.close()
             releaseMulticastLock(multicastLock)
+            return false
         }
-
-        val arr = JSONArray()
-        synchronized(foundLock) {
-            for (obj in found.values) arr.put(obj)
-        }
-        return arr.toString()
+        mainHandler.postDelayed(finishRunnable, clampedMs)
+        return true
     }
 
     /** Isolated API 34+ NSD helpers so ART on API 29-33 never verifies `ServiceInfoCallback`. */
@@ -863,8 +966,12 @@ class MainActivity : TauriActivity() {
     @RequiresApi(34)
     private object NsdApi34 {
         fun extractIpv4(info: NsdServiceInfo): Inet4Address? {
-            return info.hostAddresses
-                .firstOrNull { it is Inet4Address && !it.isLoopbackAddress } as? Inet4Address
+            return try {
+                info.hostAddresses
+                    .firstOrNull { it is Inet4Address && !it.isLoopbackAddress } as? Inet4Address
+            } catch (_: Throwable) {
+                null
+            }
         }
 
         @Keep
@@ -881,11 +988,17 @@ class MainActivity : TauriActivity() {
                     if (closed) return
                     val cb = object : NsdManager.ServiceInfoCallback {
                         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                            synchronized(lock) { callbacks.remove(this) }
+                            try {
+                                synchronized(lock) { callbacks.remove(this) }
+                            } catch (_: Throwable) {
+                            }
                         }
                         override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                            if (synchronized(lock) { closed }) return
-                            onUpdate(resolved)
+                            try {
+                                if (synchronized(lock) { closed }) return
+                                onUpdate(resolved)
+                            } catch (_: Throwable) {
+                            }
                         }
                         override fun onServiceLost() {}
                         override fun onServiceInfoCallbackUnregistered() {}
@@ -933,6 +1046,8 @@ class MainActivity : TauriActivity() {
     external fun nativeBack(edge: Int)
     external fun nativeResume()
     external fun nativeDestroy()
+    external fun nativeSystemDeviceName(name: String)
+    external fun nativeLanDiscoveryComplete(scanId: Long, json: String)
     external fun nativeGamepadConnected(id: String, name: String, style: Int)
     external fun nativeGamepadDisconnected(id: String)
     external fun nativeGamepadButton(id: String, buttonIdx: Int, down: Boolean)

@@ -13,15 +13,19 @@ use crate::overlay::OverlayState;
 use adv_shell::mobile::{Insets, Occlusion, Rect};
 use adv_shell::overlay::Target;
 use jni::objects::{GlobalRef, JFloatArray, JObject, JValue};
-use jni::sys::{jboolean, jfloat, jfloatArray, jint};
+use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use ndk_sys::ANativeWindow;
+use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
-/// MainActivity, for the trackpad cursor and LAN NSD bridge; set by `nativeScreen`.
+/// MainActivity, for the trackpad cursor and UI-thread LAN NSD replay; set by `nativeScreen`/`nativeResume`.
 static ACTIVITY: Mutex<Option<(JavaVM, GlobalRef)>> = Mutex::new(None);
 /// Desired LAN NSD registration persisted across startup races and Activity recreation.
 static DESIRED_LAN_SERVICE: Mutex<DesiredLanService> = Mutex::new(DesiredLanService {
@@ -29,9 +33,9 @@ static DESIRED_LAN_SERVICE: Mutex<DesiredLanService> = Mutex::new(DesiredLanServ
     delivered: false,
     generation: 0,
 });
-/// Serializes non-blocking `registerLanSyncService` / `unregisterLanSyncService` JNI calls
-/// so a delayed replay can never overwrite a newer unregister or re-register.
-static LAN_NSD_JNI_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_LAN_SCAN_ID: AtomicI64 = AtomicI64::new(1);
+static PENDING_LAN_SCANS: LazyLock<Mutex<HashMap<i64, SyncSender<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, PartialEq, Eq)]
 struct LanServiceSpec {
@@ -48,8 +52,39 @@ struct DesiredLanService {
     generation: u64,
 }
 
+struct PendingLanScanGuard(i64);
+
+impl Drop for PendingLanScanGuard {
+    fn drop(&mut self) {
+        PENDING_LAN_SCANS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn finish_lan_scan(scan_id: i64, json: String) {
+    let sender = PENDING_LAN_SCANS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&scan_id);
+    if let Some(tx) = sender {
+        let _ = tx.try_send(json);
+    }
+}
+
+fn fail_all_lan_scans() {
+    let pending: Vec<SyncSender<String>> = {
+        let mut map = PENDING_LAN_SCANS.lock().unwrap_or_else(|p| p.into_inner());
+        map.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in pending {
+        let _ = tx.try_send("[]".into());
+    }
+}
+
 /// Logs and clears any pending Java exception so ART never aborts on subsequent
-/// JNI calls, `DeleteGlobalRef`, or `DetachCurrentThread`.
+/// JNI calls.
 fn clear_jni_exception(env: &mut JNIEnv<'_>, context: &str) {
     if env.exception_check().unwrap_or(false) {
         log::error!("{context}: clearing pending Java exception");
@@ -58,26 +93,26 @@ fn clear_jni_exception(env: &mut JNIEnv<'_>, context: &str) {
     }
 }
 
-/// Runs `f` on an attached JNI environment with a cloned `GlobalRef` to
-/// `MainActivity`, releasing `ACTIVITY` before attaching/calling `f` and
-/// dropping the `GlobalRef` while the thread is still attached with no pending exception.
-fn with_activity<R>(
-    context: &str,
-    f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> R,
-) -> Option<R> {
-    let (vm_ptr, activity) = {
-        let guard = ACTIVITY.lock().unwrap_or_else(|p| p.into_inner());
-        let (vm, act) = guard.as_ref()?;
-        (vm.get_java_vm_pointer(), act.clone())
+/// Schedules `f` onto MainActivity's UI thread via Wry's JNI pipe, avoiding
+/// manual `AttachCurrentThread`/`DetachCurrentThread` on Tokio blocking threads.
+fn dispatch_on_ui_thread(
+    context: &'static str,
+    f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) + Send + 'static,
+) -> bool {
+    let Some(app) = APP.get() else {
+        return false;
     };
-    // SAFETY: `vm_ptr` came from a live `JavaVM` retained in `ACTIVITY`.
-    let vm = unsafe { JavaVM::from_raw(vm_ptr) }.ok()?;
-    let mut env = vm.attach_current_thread().ok()?;
-    let result = f(&mut env, activity.as_obj());
-    clear_jni_exception(&mut env, context);
-    drop(activity);
-    drop(env);
-    Some(result)
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
+    };
+    window
+        .with_webview(move |webview| {
+            webview.jni_handle().exec(move |env, activity, _| {
+                f(env, activity);
+                clear_jni_exception(env, context);
+            });
+        })
+        .is_ok()
 }
 
 fn new_jstring<'local>(
@@ -131,6 +166,51 @@ fn call_register_lan_service(
     true
 }
 
+fn call_unregister_lan_service(env: &mut JNIEnv<'_>, activity: &JObject<'_>) {
+    if let Err(error) = env.call_method(activity, "unregisterLanSyncService", "()V", &[]) {
+        log::error!("unregisterLanSyncService: {error}");
+        clear_jni_exception(env, "unregisterLanSyncService");
+    }
+}
+
+/// Applies the latest `DESIRED_LAN_SERVICE` on the Android UI thread.
+/// Always called on the UI Looper thread (from `nativeScreen`/`nativeResume`
+/// or Wry's `MainPipe`), so registration/unregistration updates are naturally serialized.
+fn apply_desired_lan_service_on_ui_thread(
+    env: &mut JNIEnv<'_>,
+    activity: &JObject<'_>,
+    force_replay: bool,
+) {
+    let action = {
+        let desired = DESIRED_LAN_SERVICE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !force_replay && desired.delivered {
+            None
+        } else {
+            Some((desired.generation, desired.spec.clone()))
+        }
+    };
+    let Some((expected_gen, spec)) = action else {
+        return;
+    };
+    let ok = match spec {
+        Some(spec) => call_register_lan_service(env, activity, &spec),
+        None => {
+            call_unregister_lan_service(env, activity);
+            true
+        }
+    };
+    if ok {
+        let mut desired = DESIRED_LAN_SERVICE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if desired.generation == expected_gen {
+            desired.delivered = true;
+        }
+    }
+}
+
 fn remember_activity_and_replay(env: &mut JNIEnv<'_>, activity: &JObject<'_>) {
     let mut activity_changed = false;
     match (env.get_java_vm(), env.new_global_ref(activity)) {
@@ -146,36 +226,7 @@ fn remember_activity_and_replay(env: &mut JNIEnv<'_>, activity: &JObject<'_>) {
             clear_jni_exception(env, "remember_activity");
         }
     }
-    let _jni_guard = LAN_NSD_JNI_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let replay = {
-        let desired = DESIRED_LAN_SERVICE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if (activity_changed || !desired.delivered)
-            && let Some(spec) = desired.spec.clone()
-        {
-            Some((desired.generation, spec))
-        } else {
-            None
-        }
-    };
-    if let Some((expected_gen, spec)) = replay
-        && call_register_lan_service(env, activity, &spec)
-    {
-        let mut desired = DESIRED_LAN_SERVICE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if desired.generation == expected_gen {
-            desired.delivered = true;
-        }
-    }
-}
-
-fn call_unregister_lan_service(env: &mut JNIEnv<'_>, activity: &JObject<'_>) {
-    if let Err(error) = env.call_method(activity, "unregisterLanSyncService", "()V", &[]) {
-        log::error!("unregisterLanSyncService: {error}");
-        clear_jni_exception(env, "unregisterLanSyncService");
-    }
+    apply_desired_lan_service_on_ui_thread(env, activity, activity_changed);
 }
 
 pub(crate) fn setup(app: AppHandle) {
@@ -376,84 +427,118 @@ pub(crate) fn register_lan_service(
         device_name: device_name.to_owned(),
         platform: platform.to_owned(),
     };
-    let _jni_guard = LAN_NSD_JNI_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let expected_gen = {
+    {
         let mut desired = DESIRED_LAN_SERVICE
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         desired.generation = desired.generation.wrapping_add(1);
-        desired.spec = Some(spec.clone());
+        desired.spec = Some(spec);
         desired.delivered = false;
-        desired.generation
-    };
-    let ok = with_activity("registerLanSyncService", |env, activity| {
-        call_register_lan_service(env, activity, &spec)
-    })
-    .unwrap_or(false);
-    if ok {
-        let mut desired = DESIRED_LAN_SERVICE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if desired.generation == expected_gen {
-            desired.delivered = true;
-        }
     }
+    let _ = dispatch_on_ui_thread("registerLanSyncService", |env, activity| {
+        apply_desired_lan_service_on_ui_thread(env, activity, false);
+    });
 }
 
 /// Unregisters the `_hitode-sync._tcp` NSD service on MainActivity.
 pub(crate) fn unregister_lan_service() {
-    let _jni_guard = LAN_NSD_JNI_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     {
         let mut desired = DESIRED_LAN_SERVICE
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         desired.generation = desired.generation.wrapping_add(1);
         desired.spec = None;
-        desired.delivered = true;
+        desired.delivered = false;
     }
-    let _ = with_activity("unregisterLanSyncService", |env, activity| {
-        call_unregister_lan_service(env, activity);
+    let _ = dispatch_on_ui_thread("unregisterLanSyncService", |env, activity| {
+        apply_desired_lan_service_on_ui_thread(env, activity, false);
     });
 }
 
 /// Discovers nearby `_hitode-sync._tcp` services via Android's `NsdManager`.
+/// Dispatches non-blocking discovery start on the Activity UI thread via Wry's
+/// JNI pipe and awaits the asynchronous JNI callback, so no Tokio blocking
+/// thread ever attaches/detaches ART or calls `NsdManager` off-Looper.
 pub(crate) fn discover_lan_peers_json(timeout_ms: u32) -> String {
-    with_activity("discoverLanSyncPeers", |env, activity| {
-        let val = match env.call_method(
-            activity,
-            "discoverLanSyncPeers",
-            "(I)Ljava/lang/String;",
-            &[JValue::Int(timeout_ms.min(4000) as i32)],
-        ) {
-            Ok(v) => v,
+    let clamped_ms = timeout_ms.clamp(200, 4000);
+    let scan_id = NEXT_LAN_SCAN_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = sync_channel(1);
+    PENDING_LAN_SCANS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(scan_id, tx);
+    let _guard = PendingLanScanGuard(scan_id);
+
+    let scheduled = dispatch_on_ui_thread("startLanSyncDiscovery", move |env, activity| {
+        let started = match env
+            .call_method(
+                activity,
+                "startLanSyncDiscovery",
+                "(JI)Z",
+                &[JValue::Long(scan_id), JValue::Int(clamped_ms as i32)],
+            )
+            .and_then(|v| v.z())
+        {
+            Ok(ok) => ok,
             Err(error) => {
-                log::error!("discoverLanSyncPeers: {error}");
-                clear_jni_exception(env, "discoverLanSyncPeers");
-                return "[]".into();
+                log::error!("startLanSyncDiscovery: {error}");
+                clear_jni_exception(env, "startLanSyncDiscovery");
+                false
             }
         };
-        let obj = match val.l() {
-            Ok(o) => o,
-            Err(error) => {
-                log::error!("discoverLanSyncPeers: result unpack: {error}");
-                clear_jni_exception(env, "discoverLanSyncPeers:unpack");
-                return "[]".into();
-            }
-        };
-        if obj.is_null() {
-            return "[]".into();
+        if !started {
+            finish_lan_scan(scan_id, "[]".into());
         }
-        let jstr = jni::objects::JString::from(obj);
-        match env.get_string(&jstr) {
+    });
+    if !scheduled {
+        return "[]".into();
+    }
+
+    rx.recv_timeout(Duration::from_millis(u64::from(clamped_ms) + 1000))
+        .unwrap_or_else(|_| "[]".into())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeSystemDeviceName(
+    mut env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    name: jni::objects::JString<'_>,
+) {
+    if name.is_null() {
+        return;
+    }
+    match env.get_string(&name) {
+        Ok(s) => {
+            let text: String = s.into();
+            crate::save_sync::set_system_device_name(&text);
+        }
+        Err(error) => {
+            log::error!("nativeSystemDeviceName: get_string: {error}");
+            clear_jni_exception(&mut env, "nativeSystemDeviceName");
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeLanDiscoveryComplete(
+    mut env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    scan_id: jlong,
+    json: jni::objects::JString<'_>,
+) {
+    let payload = if json.is_null() {
+        "[]".to_owned()
+    } else {
+        match env.get_string(&json) {
             Ok(s) => s.into(),
             Err(error) => {
-                log::error!("discoverLanSyncPeers: get_string: {error}");
-                clear_jni_exception(env, "discoverLanSyncPeers:get_string");
-                "[]".into()
+                log::error!("nativeLanDiscoveryComplete: get_string: {error}");
+                clear_jni_exception(&mut env, "nativeLanDiscoveryComplete");
+                "[]".to_owned()
             }
         }
-    })
-    .unwrap_or_else(|| "[]".into())
+    };
+    finish_lan_scan(scan_id, payload);
 }
 
 fn with_surface(
@@ -643,6 +728,7 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeDestroy(
     });
     if same {
         *slot = None;
+        fail_all_lan_scans();
     }
 }
 
