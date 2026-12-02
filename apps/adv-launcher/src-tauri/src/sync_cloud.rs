@@ -202,12 +202,51 @@ impl Default for CloudConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CloudSecrets {
+    /// Hash binding server credentials to one specific normalized backend identity
+    /// so an interrupted backend switch can never leak old credentials to a new endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backend_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     webdav_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     s3_secret_access_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     passphrase: Option<String>,
+}
+
+fn backend_identity_tag(backend: &CloudBackendConfig) -> Option<String> {
+    match backend {
+        CloudBackendConfig::None => None,
+        CloudBackendConfig::WebDav { url, username, .. } => {
+            Some(short_hash_id("dav", &format!("{url}\n{username}")))
+        }
+        CloudBackendConfig::S3 {
+            endpoint,
+            region,
+            bucket,
+            prefix,
+            access_key_id,
+            ..
+        } => Some(short_hash_id(
+            "s3",
+            &format!("{endpoint}\n{region}\n{bucket}\n{prefix}\n{access_key_id}"),
+        )),
+    }
+}
+
+fn secrets_for_backend(backend: &CloudBackendConfig, secrets: &CloudSecrets) -> CloudSecrets {
+    let expected = backend_identity_tag(backend);
+    if let (Some(bound), Some(exp)) = (secrets.backend_id.as_deref(), expected.as_deref())
+        && bound != exp
+    {
+        return CloudSecrets {
+            backend_id: expected,
+            webdav_password: None,
+            s3_secret_access_key: None,
+            passphrase: secrets.passphrase.clone(),
+        };
+    }
+    secrets.clone()
 }
 
 impl Drop for CloudSecrets {
@@ -327,7 +366,7 @@ pub struct CloudStatusView {
 pub fn get_cloud_status(data_dir: &Path) -> CloudStatusView {
     let _guard = lock_cloud_state();
     let cfg = load_cloud_config_unlocked(data_dir);
-    let sec = load_cloud_secrets_unlocked(data_dir);
+    let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(data_dir));
     CloudStatusView {
         enabled: cfg.enabled,
         backend: cfg.backend,
@@ -376,14 +415,18 @@ fn resolve_effective_secrets(
     input: &CloudConfigureInput,
 ) -> CloudSecrets {
     let same_backend = backend_identity_matches(prev_backend, next_backend);
+    let scoped_prev = secrets_for_backend(prev_backend, prev_secrets);
     // Security: NEVER reuse saved credentials when the target URL/endpoint/user/bucket/key changed!
     let mut secrets = if same_backend {
-        prev_secrets.clone()
+        let mut s = scoped_prev;
+        s.backend_id = backend_identity_tag(next_backend);
+        s
     } else {
         CloudSecrets {
+            backend_id: backend_identity_tag(next_backend),
             webdav_password: None,
             s3_secret_access_key: None,
-            passphrase: prev_secrets.passphrase.clone(),
+            passphrase: scoped_prev.passphrase.clone(),
         }
     };
     if let Some(pw) = input.webdav_password.as_ref().filter(|s| !s.is_empty()) {
@@ -452,8 +495,8 @@ pub fn configure_cloud(
             None
         },
     };
-    write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     write_secrets_atomic(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
 
     Ok(CloudStatusView {
         enabled: cfg.enabled,
@@ -564,10 +607,9 @@ impl Drop for CloudConfigBundle {
 pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Result<String, String> {
     let (cfg, sec) = {
         let _guard = lock_cloud_state();
-        (
-            load_cloud_config_unlocked(data_dir),
-            load_cloud_secrets_unlocked(data_dir),
-        )
+        let cfg = load_cloud_config_unlocked(data_dir);
+        let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(data_dir));
+        (cfg, sec)
     };
     if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
         return Err("cloud sync is not configured".into());
@@ -682,6 +724,7 @@ pub fn import_cloud_bundle(
         return Err("cloud config bundle has no backend configured".into());
     }
     let secrets = CloudSecrets {
+        backend_id: backend_identity_tag(&normalized_backend),
         webdav_password: bundle.webdav_password.clone().filter(|s| !s.is_empty()),
         s3_secret_access_key: bundle
             .s3_secret_access_key
@@ -718,8 +761,8 @@ pub fn import_cloud_bundle(
     };
 
     let _guard = lock_cloud_state();
-    write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     write_secrets_atomic(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
 
     Ok(CloudStatusView {
         enabled: cfg.enabled,
@@ -1467,11 +1510,14 @@ fn build_http_client(
             attempt.error("blocked cross-origin or scheme-downgrade redirect")
         }
     });
-    Client::builder()
+    let builder = Client::builder()
         .redirect(policy)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
-        .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")));
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(crate::vndb::system_certificates()?);
+    builder
         .build()
         .map_err(|e| format!("init HTTP client: {e}"))
 }
@@ -2431,6 +2477,7 @@ fn build_transport_from(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<ActiveCloudTransport, String> {
+    let secrets = secrets_for_backend(&cfg.backend, secrets);
     match &cfg.backend {
         CloudBackendConfig::None => Err("no cloud backend configured".into()),
         CloudBackendConfig::WebDav {
@@ -2551,6 +2598,14 @@ pub fn test_cloud_connection(
             if meta.version != SYNC_SCHEMA_VERSION {
                 return Err(format!("unsupported remote repo version {}", meta.version));
             }
+            if let Some(ref pinned) = cfg.known_repo_id
+                && meta.repo_id != *pinned
+            {
+                return Err(format!(
+                    "remote repository ID mismatch (expected {pinned}, got {}); refusing to trust replaced repository",
+                    meta.repo_id
+                ));
+            }
             match &meta.encryption {
                 Some(enc) => {
                     let pp = secrets.passphrase.as_deref().unwrap_or("");
@@ -2576,6 +2631,11 @@ pub fn test_cloud_connection(
         ObjectGet::NotFound | ObjectGet::NotModified => {
             // Read-only probe: verify auth & reachability without writing repo.json!
             store.probe_auth_readonly()?;
+            if let Some(ref pinned) = cfg.known_repo_id {
+                return Err(format!(
+                    "pinned remote repository {pinned} is missing (repo.json not found); verify the folder or clear and reconfigure cloud sync"
+                ));
+            }
             Ok(CloudTestResult {
                 ok: true,
                 repo_existed: false,

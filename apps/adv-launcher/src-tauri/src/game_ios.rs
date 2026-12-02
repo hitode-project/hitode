@@ -175,15 +175,30 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
             });
         }
-        for name in unsafe {
-            [
-                UIApplicationDidEnterBackgroundNotification,
-                UIApplicationDidReceiveMemoryWarningNotification,
-            ]
-        } {
+        {
+            let bg_app = handle.clone();
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                trim_memory();
+                crate::sync_lan::on_background(&bg_app);
+            });
+            observers.push(unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(UIApplicationDidEnterBackgroundNotification),
+                    None,
+                    None,
+                    &block,
+                )
+            });
+        }
+        {
             let block = RcBlock::new(|_: NonNull<NSNotification>| trim_memory());
             observers.push(unsafe {
-                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(UIApplicationDidReceiveMemoryWarningNotification),
+                    None,
+                    None,
+                    &block,
+                )
             });
         }
         // Audio interruptions are posted off the main thread.
@@ -203,6 +218,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         }
         HOST.with_borrow_mut(|host| {
             host.container = Some(container);
+            host.app = Some(handle.clone());
             host.observers = observers;
         });
         crate::gamepad_apple::setup();
@@ -248,7 +264,7 @@ fn lifecycle(active: bool) {
     if active {
         claim_audio();
     }
-    HOST.with_borrow_mut(|host| {
+    let resume_app = HOST.with_borrow_mut(|host| {
         if !active {
             host.checkpoint_saves();
         }
@@ -257,7 +273,11 @@ fn lifecycle(active: bool) {
             session.set_active(active);
         }
         host.apply_pause();
+        if active { host.app.clone() } else { None }
     });
+    if let Some(app) = resume_app {
+        crate::sync_lan::on_foreground(&app);
+    }
 }
 
 /// Activates the audio session; audio focus follows whether it is ours. Its

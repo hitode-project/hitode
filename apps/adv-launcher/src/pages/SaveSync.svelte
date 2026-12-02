@@ -194,6 +194,11 @@
 
   onMount(() => {
     void refresh();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   });
 
   async function run(work: () => Promise<void>, okMsg?: string) {

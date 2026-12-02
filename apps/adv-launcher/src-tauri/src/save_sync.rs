@@ -2728,14 +2728,16 @@ fn phase3_commit_one_set(
                         });
                     }
                 },
-                None => None,
+                None => {
+                    if is_game_running() {
+                        return Ok(SetSyncOutcome::Skipped {
+                            sync_set_id,
+                            reason: "game started during sync; skipped materialization".into(),
+                        });
+                    }
+                    None
+                }
             };
-            if is_game_running() {
-                return Ok(SetSyncOutcome::Skipped {
-                    sync_set_id,
-                    reason: "game started during sync; skipped materialization".into(),
-                });
-            }
             if load_pending_tx(roots.data_dir, &game.id).is_some() {
                 return Ok(SetSyncOutcome::Skipped {
                     sync_set_id,

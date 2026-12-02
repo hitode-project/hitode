@@ -191,8 +191,12 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 NSWorkspaceWillPowerOffNotification,
             ]
         } {
+            let wake_app = handle.clone();
             let block = block2::RcBlock::new(
                 move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                    if name == unsafe { NSWorkspaceDidWakeNotification } {
+                        crate::sync_lan::on_wake(&wake_app);
+                    }
                     HOST.with_borrow(|host| {
                         if let Some(host) = host.as_ref()
                             && let Some(session) = host.session.as_ref()

@@ -45,9 +45,10 @@ targets:
       path: adv-launcher_iOS/Info.plist
       properties:
         LSRequiresIPhoneOS: true
-        # iOS 27 advertises the RemotePairing port, which changes at each boot.
-        NSBonjourServices: [_remotepairing._tcp]
-        NSLocalNetworkUsageDescription: Connect to this device through LocalDevVPN to enable JIT.
+        # iOS 27 advertises the RemotePairing port, which changes at each boot;
+        # LAN save sync advertises and discovers `_hitode-sync._tcp`.
+        NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp]
+        NSLocalNetworkUsageDescription: Connect on the local network for LocalDevVPN JIT and LAN save sync.
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]
         UISupportedInterfaceOrientations:
