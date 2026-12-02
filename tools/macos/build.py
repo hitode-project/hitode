@@ -37,7 +37,8 @@ PROFILE = Path(__file__).with_name('ffmpeg.json')
 
 
 def ndk_toolchain() -> Path:
-    return Path(os.environ['ANDROID_NDK_HOME']) / 'toolchains/llvm/prebuilt/darwin-x86_64'
+    host = 'linux-x86_64' if platform.system() == 'Linux' else 'darwin-x86_64'
+    return Path(os.environ['ANDROID_NDK_HOME']) / 'toolchains/llvm/prebuilt' / host
 
 
 def configure(profile: dict, prefix: Path, mobile: str | None = None) -> list[str]:
@@ -100,7 +101,7 @@ def remap_flags() -> list[str]:
 
 def static_ffmpeg(jobs: int, mobile: str | None = None) -> tuple[Path, str, dict]:
     """The installed static FFmpeg prefix for macOS or `mobile`, built once per checkout."""
-    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
+    if mobile != 'android' and (platform.system() != 'Darwin' or platform.machine() != 'arm64'):
         raise ValueError('this build targets ARM macOS')
     profile = json.loads(PROFILE.read_text())
     # Isolate Cargo's native dependency cache from dynamic development builds.
@@ -156,10 +157,11 @@ def build(jobs: int, ffmpeg_only: bool, mobile: str | None = None) -> dict:
             wine_dist = os.environ.get('ADV_WINE_DIST')
             wine = (f"export ADV_WINE_DIST={shlex.quote(str(Path(wine_dist).resolve()))}\n"
                     if wine_dist else '')
+            libclang = os.environ.get('LIBCLANG_PATH', '/Library/Developer/CommandLineTools/usr/lib')
             wrapper.write_text('#!/bin/sh\n'
                                f"export FFMPEG_DIR='{prefix}'\n"
                                f"{wine}"
-                               "export LIBCLANG_PATH='/Library/Developer/CommandLineTools/usr/lib'\n"
+                               f"export LIBCLANG_PATH={shlex.quote(libclang)}\n"
                                "export CARGO_PROFILE_RELEASE_STRIP=\"${CARGO_PROFILE_RELEASE_STRIP:-symbols}\"\n"
                                "if [ \"$CARGO_PROFILE_RELEASE_STRIP\" = 'symbols' ]; then\n"
                                "  export CARGO_PROFILE_RELEASE_DEBUG=\"${CARGO_PROFILE_RELEASE_DEBUG:-0}\"\n"
