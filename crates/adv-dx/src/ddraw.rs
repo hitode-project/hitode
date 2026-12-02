@@ -1549,6 +1549,7 @@ impl DirectDraw {
                         }
                     }
                     if leaving && let Some(display) = &mut self.display {
+                        surfaces.flush(m, surface::FlushReason::Immediate)?;
                         display.requested = display.desktop;
                         display.suspended = false;
                         front::modes::set_current(surfaces, display.desktop);
@@ -1569,6 +1570,15 @@ impl DirectDraw {
                         } else {
                             surfaces.delete(sid);
                         }
+                    }
+                    if exclusive
+                        && let Some(display) = &self.display
+                        && !display.suspended
+                        && surfaces.primary_id().is_none()
+                        && front::modes::current(surfaces) != display.requested
+                    {
+                        surfaces.flush(m, surface::FlushReason::Immediate)?;
+                        front::modes::set_current(surfaces, display.requested);
                     }
                     0
                 } else {
@@ -1766,13 +1776,16 @@ impl DirectDraw {
                             _ => PixelFormat::Bgra32,
                         },
                     );
-                    if mode != display.requested {
+                    let requested_changed = mode != display.requested;
+                    if requested_changed || mode != front::modes::current(surfaces) {
                         surfaces.flush(m, surface::FlushReason::Immediate)?;
                         display.requested = mode;
                         front::modes::set_current(surfaces, mode);
-                        com.get_mut::<ComState>(objects, a[0])
-                            .unwrap()
-                            .changed_exclusive_mode = true;
+                        if requested_changed {
+                            com.get_mut::<ComState>(objects, a[0])
+                                .unwrap()
+                                .changed_exclusive_mode = true;
+                        }
                         self.lose_video_surfaces(Loss::Mode);
                     }
                     surfaces.set_exclusive_display_mode(true);
@@ -1802,8 +1815,10 @@ impl DirectDraw {
                 }
                 if self.exclusive_owner == Some(object.device_id)
                     && let Some(display) = &mut self.display
-                    && display.requested != display.desktop
+                    && (display.requested != display.desktop
+                        || front::modes::current(surfaces) != display.desktop)
                 {
+                    surfaces.flush(m, surface::FlushReason::Immediate)?;
                     display.requested = display.desktop;
                     front::modes::set_current(surfaces, display.desktop);
                     self.lose_video_surfaces(Loss::Mode);
