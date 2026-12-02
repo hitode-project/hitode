@@ -348,8 +348,6 @@ pub async fn start_game(
                             host.asked = None;
                             host.exit.take()
                         });
-                        // Release the Activity lease before play::finished spawns post-exit sync.
-                        drop(files);
                         crate::gamepad::on_pause_or_stop();
                         crate::play::finished(
                             &finished_window,
@@ -361,6 +359,7 @@ pub async fn start_game(
                             revert_to_set_id,
                             session_gen,
                             exit,
+                            Some(files),
                         );
                     }),
                     &host_window.state::<adv_shell::Execution>(),

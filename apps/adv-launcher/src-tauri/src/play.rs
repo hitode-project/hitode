@@ -137,6 +137,7 @@ pub(crate) fn finished(
     revert_to_set_id: Option<String>,
     session_gen: u64,
     exit_code: Option<i32>,
+    activity_lease: Option<crate::game_storage::Lease>,
 ) {
     let elapsed = started.elapsed();
     let played = match SCRIPT.lock().unwrap().take() {
@@ -190,6 +191,7 @@ pub(crate) fn finished(
     if needs_post_save {
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let mut lease = activity_lease;
             if let Some(observation) = saves
                 && save_mode != crate::saves::MergeMode::Disabled
             {
@@ -206,6 +208,9 @@ pub(crate) fn finished(
             if let Some(revert_to) = revert_to_set_id {
                 crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
             }
+            // Hold the Activity lease across local save settlement and temporary-set
+            // revert so a fast relaunch cannot race them, then release before sync.
+            drop(lease.take());
             if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
                 crate::sync_lan::push_after_game_exit(&app, &save_id);
                 crate::sync_cloud::push_after_game_exit(&app, &save_id);
@@ -215,8 +220,11 @@ pub(crate) fn finished(
                 let _ = app.run_on_main_thread(move || exit_app.exit(code));
             }
         });
-    } else if let Some(code) = exit_code {
-        window.app_handle().exit(code);
+    } else {
+        drop(activity_lease);
+        if let Some(code) = exit_code {
+            window.app_handle().exit(code);
+        }
     }
 }
 

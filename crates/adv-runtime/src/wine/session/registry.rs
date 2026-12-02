@@ -166,12 +166,20 @@ pub(super) fn restore_trees(
             } else {
                 format!("{SOFTWARE_ROOT}\\{rest}")
             };
+            let mut primary_had_entries = false;
             if !is_protected_root(&nt_path, &user_key) {
+                if !is_hkcu {
+                    primary_had_entries =
+                        client.snapshot(&nt_path).is_ok_and(|snap| !snap.is_empty());
+                }
                 client
                     .delete_key_tree(&nt_path)
                     .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
             }
-            if !is_hkcu {
+            // Mirror `export_trees`: only clear WOW6432Node when the native 32-bit
+            // tree had no entries, so a populated WOW64 view is never wiped without
+            // having been backed up.
+            if !is_hkcu && !primary_had_entries {
                 let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
                 if !is_protected_root(&wow64_nt, &user_key) {
                     let _ = client.delete_key_tree(&wow64_nt);

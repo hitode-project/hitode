@@ -275,6 +275,15 @@ pub fn write_zip(entries: &[ZipWriteEntry]) -> io::Result<Vec<u8>> {
             "too many entries for standard ZIP archive",
         ));
     }
+    let total_uncompressed: u64 = entries
+        .iter()
+        .try_fold(0u64, |acc, e| acc.checked_add(e.data.len() as u64))
+        .ok_or_else(|| io::Error::other("archive exceeds maximum export size"))?;
+    if total_uncompressed > MAX_ZIP_TOTAL_BYTES {
+        return Err(io::Error::other(format!(
+            "archive total size ({total_uncompressed} bytes) exceeds importable limit ({MAX_ZIP_TOTAL_BYTES} bytes)"
+        )));
+    }
     let mut out = Vec::new();
     let mut central = Vec::new();
 

@@ -447,7 +447,12 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if disposition != 0 {
             write_u32(env, disposition, created)?;
         }
-        crate::journal::on_registry_create(env, reply.hkey, options);
+        crate::journal::on_registry_create(
+            env,
+            reply.hkey,
+            options,
+            created == REG_CREATED_NEW_KEY,
+        );
         Ok(())
     })())
 }

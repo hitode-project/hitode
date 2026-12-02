@@ -381,8 +381,9 @@ pub fn create_mapping(
     let (reply, _) = server::request(env, &mut request, &[&objattr], &mut [])?;
     match reply.header.error {
         status::SUCCESS | status::OBJECT_NAME_EXISTS => {
-            let journal_candidate = prepared_candidate
-                .and_then(|candidate| crate::journal::commit_writable_section(env, candidate));
+            let journal_candidate = prepared_candidate.and_then(|candidate| {
+                crate::journal::commit_writable_section(env, candidate, size)
+            });
             if flags & SEC_IMAGE == 0 && reply.header.error == status::SUCCESS {
                 env.ext.get_or_default::<SectionProtections>().0.insert(
                     reply.handle,

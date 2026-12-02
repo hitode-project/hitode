@@ -1272,31 +1272,61 @@ pub(crate) fn compute_content_digest(
     groups: &[SnapshotGroup],
     registry_groups: &[SnapshotRegistryGroup],
 ) -> String {
-    let mut hasher = Sha256::new();
+    // Hash a canonical map of portable destinations -> content SHA-256 so
+    // identical files hash identically whether tracked as a Directory or
+    // individual Files, while distinct destinations never collide.
+    let mut canonical_files: BTreeMap<(Anchor, String), String> = BTreeMap::new();
     for group in groups {
-        hasher.update(b"G:");
-        hasher.update(group.group_id.as_bytes());
-        hasher.update(b"\n");
         for file in &group.files {
-            hasher.update(file.rel.as_bytes());
-            hasher.update(b"=");
-            hasher.update(file.sha256.as_bytes());
-            hasher.update(b"\n");
+            let full_rel = normalize_nfc(&group_file_rel(group, file)).to_ascii_lowercase();
+            canonical_files.insert((group.hint.anchor, full_rel), file.sha256.clone());
         }
     }
+    type CanonicalRegSubkeys = BTreeMap<String, Vec<(String, u32, String)>>;
+    let mut canonical_reg: BTreeMap<String, CanonicalRegSubkeys> = BTreeMap::new();
     for reg in registry_groups {
-        hasher.update(b"R:");
-        hasher.update(reg.group_id.as_bytes());
-        hasher.update(b"\n");
+        let root_key = reg.hint_key.to_ascii_lowercase();
+        let tree_map = canonical_reg.entry(root_key).or_default();
         for (sub, vals) in &reg.tree {
+            let mut entries: Vec<(String, u32, String)> = vals
+                .iter()
+                .map(|v| (v.name.to_ascii_lowercase(), v.kind, v.data_b64.clone()))
+                .collect();
+            entries.sort();
+            tree_map.insert(sub.to_ascii_lowercase(), entries);
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    for ((anchor, full_rel), sha) in canonical_files {
+        let anchor_tag = match anchor {
+            Anchor::GameDir => "gameDir",
+            Anchor::UserProfile => "userProfile",
+            Anchor::ProgramData => "programData",
+            Anchor::ProgramFiles => "programFiles",
+            Anchor::DriveCRoot => "driveCRoot",
+        };
+        hasher.update(b"F:");
+        hasher.update(anchor_tag.as_bytes());
+        hasher.update(b":");
+        hasher.update(full_rel.as_bytes());
+        hasher.update(b"=");
+        hasher.update(sha.as_bytes());
+        hasher.update(b"\n");
+    }
+    for (root_key, subkeys) in canonical_reg {
+        hasher.update(b"R:");
+        hasher.update(root_key.as_bytes());
+        hasher.update(b"\n");
+        for (sub, vals) in subkeys {
             hasher.update(sub.as_bytes());
             hasher.update(b"\n");
-            for v in vals {
-                hasher.update(v.name.as_bytes());
+            for (name, kind, data_b64) in vals {
+                hasher.update(name.as_bytes());
                 hasher.update(b":");
-                hasher.update(v.kind.to_le_bytes());
+                hasher.update(kind.to_le_bytes());
                 hasher.update(b":");
-                hasher.update(v.data_b64.as_bytes());
+                hasher.update(data_b64.as_bytes());
                 hasher.update(b"\n");
             }
         }
@@ -1477,6 +1507,7 @@ pub fn capture_live_snapshot(
     let mut total_bytes = 0u64;
     let strict_limits = kind == RevisionKind::Manual;
 
+    let primary_count = meta.profile.locations.iter().filter(|l| l.enabled).count();
     let enabled_locs: Vec<TrackedLocation> = meta
         .profile
         .locations
@@ -1487,14 +1518,15 @@ pub fn capture_live_snapshot(
         .collect();
 
     for (idx, loc) in enabled_locs.iter().enumerate() {
+        let is_extra = idx >= primary_count;
         let files = collect_files_for_location(
             loc,
-            &meta.profile.ignored,
+            if is_extra { &[] } else { &meta.profile.ignored },
             roots,
             &cas,
             &mut total_files,
             &mut total_bytes,
-            strict_limits,
+            strict_limits || is_extra,
         )?;
         let group_id = if idx == 0 {
             "primary".to_owned()
@@ -1840,13 +1872,18 @@ fn plan_removals(
     Ok(out)
 }
 
-fn apply_removals(removals: &[Removal]) {
+fn apply_removals(removals: &[Removal]) -> Result<(), String> {
     for removal in removals {
-        let _ = fs::remove_file(&removal.host);
+        if let Err(err) = fs::remove_file(&removal.host)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(format!("remove {}: {err}", removal.host.display()));
+        }
         if let (Some(parent), Some(stop)) = (removal.host.parent(), &removal.prune_stop) {
             prune_empty_dirs_up_to(parent, stop);
         }
     }
+    Ok(())
 }
 
 /// Optional filtered external `.reg` files to apply inside Step 4 of a
@@ -1895,7 +1932,8 @@ pub struct TxOptions<'a> {
 /// The backup also covers every file the target would overwrite outside the
 /// occupant's tracked locations and every registry subtree the target
 /// replaces, so a rollback restores the exact pre-operation state.
-pub fn apply_revision_transactional(
+#[allow(clippy::too_many_arguments)]
+pub fn apply_revision_transactional<F>(
     game_id: &str,
     occupant_meta: &mut SaveSetMeta,
     target_meta: &SaveSetMeta,
@@ -1903,7 +1941,11 @@ pub fn apply_revision_transactional(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
     opts: &TxOptions<'_>,
-) -> Result<(SaveRevision, usize), String> {
+    commit_meta: F,
+) -> Result<(SaveRevision, usize), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
     if load_pending_tx(roots.data_dir, game_id).is_some() {
         return Err(
             "a previous save operation for this game did not finish; recover it before continuing"
@@ -1916,7 +1958,9 @@ pub fn apply_revision_transactional(
     check_disk_space(roots.game_folder, target_rev.total_bytes)?;
     check_disk_space(roots.drive_c, target_rev.total_bytes)?;
 
-    // Resolve every destination before touching anything.
+    // Resolve every destination before touching anything, and abort up front if
+    // any existing destination file exceeds the single-blob backup limit so we
+    // never overwrite bytes that cannot be captured into the rollback snapshot.
     let mut destinations: Vec<(usize, usize, PathBuf, Anchor, String)> = Vec::new();
     for (g_idx, group) in target_rev.groups.iter().enumerate() {
         for (f_idx, file) in group.files.iter().enumerate() {
@@ -1940,6 +1984,16 @@ pub fn apply_revision_transactional(
                     group.hint.anchor
                 )
             })?;
+            if let Ok(meta) = fs::symlink_metadata(&dest_host)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.len() > MAX_BLOB_BYTES as u64
+            {
+                return Err(format!(
+                    "refusing to overwrite {dest_rel}: existing file exceeds single-blob backup limit ({} bytes)",
+                    meta.len()
+                ));
+            }
             destinations.push((g_idx, f_idx, dest_host, group.hint.anchor, dest_rel));
         }
     }
@@ -1995,8 +2049,10 @@ pub fn apply_revision_transactional(
     let untracked: Vec<TrackedLocation> = destinations
         .iter()
         .filter(|(_, _, host, anchor, rel)| {
-            !tracked.iter().any(|g| group_covers(g, *anchor, rel))
-                && fs::symlink_metadata(host).is_ok_and(|m| m.is_file())
+            (!tracked.iter().any(|g| group_covers(g, *anchor, rel))
+                || is_ignored_in(&occupant_meta.profile.ignored, *anchor, rel))
+                && fs::symlink_metadata(host)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
         })
         .map(|(_, _, _, anchor, rel)| TrackedLocation {
             anchor: *anchor,
@@ -2106,7 +2162,7 @@ pub fn apply_revision_transactional(
     }
 
     // Step 4 (Swap Files & Registry).
-    apply_removals(&removals);
+    apply_removals(&removals)?;
     for (staged, dest, rel) in &staged_ops {
         install_staged_file(staged, dest).map_err(|e| format!("install {rel}: {e}"))?;
     }
@@ -2118,10 +2174,12 @@ pub fn apply_revision_transactional(
     // rollback restores any modified vendor keys on failure or crash.
     reg_entries_written += import_staged_regs(&stage_dir, reg_io)?;
 
-    // Step 5 (Commit): update ledger, clear TX journal and staging dir, prune.
+    // Step 5 (Commit): update ledger and active metadata BEFORE clearing the
+    // crash-recovery journal so a crash mid-commit still prompts recovery.
     if opts.remove_scope == RemoveScope::All {
         record_set_slots_in_ledger(roots.data_dir, target_meta, roots);
     }
+    commit_meta()?;
     clear_pending_tx(roots.data_dir, game_id);
     let _ = fs::remove_dir_all(&stage_dir);
     prune_game_revisions_keeping(
@@ -2277,8 +2335,54 @@ fn purge_ledger(data_dir: &Path, stale: impl Fn(&PhysicalSlotEntry) -> bool) {
     }
 }
 
+/// Returns `true` when `physical-slots.json` already records `meta.set_id` at
+/// `meta.head_rev` for every enabled file and registry location of `meta`.
+fn is_set_materialized_in_ledger(
+    data_dir: &Path,
+    meta: &SaveSetMeta,
+    roots: &HostRoots<'_>,
+) -> bool {
+    let Some(head_rev) = meta.head_rev.as_deref() else {
+        return true;
+    };
+    let ledger = load_physical_slots(data_dir);
+    let mut checked_any = false;
+    for loc in meta.profile.locations.iter().filter(|l| l.enabled) {
+        let Some(key) = host_slot_key(loc.anchor, &loc.path, roots) else {
+            continue;
+        };
+        checked_any = true;
+        let matches = ledger
+            .file_slots
+            .get(&key)
+            .is_some_and(|e| e.set_id == meta.set_id && e.rev_id.as_deref() == Some(head_rev));
+        if !matches {
+            return false;
+        }
+    }
+    for reg in meta
+        .profile
+        .registry_keys
+        .iter()
+        .filter(|r| r.enabled && !r.shared_conflict)
+    {
+        checked_any = true;
+        let key = slot_reg_key(&reg.path);
+        let matches = ledger
+            .reg_slots
+            .get(&key)
+            .is_some_and(|e| e.set_id == meta.set_id && e.rev_id.as_deref() == Some(head_rev));
+        if !matches {
+            return false;
+        }
+    }
+    checked_any
+}
+
 /// Switches a game's active save set to `target_set_id`, performing a
-/// crash-safe transactional slot swap ONLY when physical slots overlap.
+/// crash-safe transactional slot swap whenever physical slots overlap OR when
+/// `target_set_id` has an unmaterialized snapshot (e.g. an inactive import or
+/// inactive sync pull with disjoint paths).
 ///
 /// - `allow_empty_target`: ONLY honored for a brand-new uninitialized save set
 ///   (`head_rev.is_none()`). Automatic launch swaps MUST pass `false` so empty
@@ -2333,33 +2437,6 @@ pub fn switch_active_set_core(
         )?;
     }
 
-    let mut swapped = false;
-    if let Some(mut occ_meta) = occupant {
-        let target_rev = target_meta
-            .head_rev
-            .as_deref()
-            .and_then(|rev_id| load_revision(roots.data_dir, target_set_id, rev_id))
-            .unwrap_or_else(|| empty_revision(target_set_id));
-        apply_revision_transactional(
-            game_id,
-            &mut occ_meta,
-            &target_meta,
-            &target_rev,
-            roots,
-            reg_io,
-            &TxOptions {
-                op: "switch",
-                backup_kind: RevisionKind::PreSwitch,
-                allow_empty_overwrite: allow_empty_target && target_meta.head_rev.is_none(),
-                remove_scope: RemoveScope::All,
-                extra_reg_imports: &[],
-            },
-        )?;
-        swapped = true;
-    } else {
-        record_set_slots_in_ledger(roots.data_dir, &target_meta, roots);
-    }
-
     let previous_active = index.active_set_id.clone();
     index.active_set_id = target_set_id.to_owned();
     if revert_after_run && previous_active != target_set_id {
@@ -2375,8 +2452,82 @@ pub fn switch_active_set_core(
                 .insert(fp.key(), target_set_id.to_owned());
         }
     }
-    save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
-    sync_legacy_profile_mirror(roots.data_dir, game_id, &target_meta.profile);
+    let commit_index = || -> Result<(), String> {
+        save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
+        sync_legacy_profile_mirror(roots.data_dir, game_id, &target_meta.profile);
+        Ok(())
+    };
+
+    let mut swapped = false;
+    if let Some(mut occ_meta) = occupant {
+        let target_rev = match target_meta
+            .head_rev
+            .as_deref()
+            .and_then(|rev_id| load_revision(roots.data_dir, target_set_id, rev_id))
+        {
+            Some(rev) => rev,
+            None => {
+                let empty = empty_revision(target_set_id);
+                if allow_empty_target && target_meta.head_rev.is_none() {
+                    // Persist the synthetic empty revision so Retry of an
+                    // interrupted switch can always reload `tx.target_rev_id`.
+                    save_revision(roots.data_dir, &empty)
+                        .map_err(|e| format!("persist empty target snapshot: {e}"))?;
+                }
+                empty
+            }
+        };
+        apply_revision_transactional(
+            game_id,
+            &mut occ_meta,
+            &target_meta,
+            &target_rev,
+            roots,
+            reg_io,
+            &TxOptions {
+                op: "switch",
+                backup_kind: RevisionKind::PreSwitch,
+                allow_empty_overwrite: allow_empty_target && target_meta.head_rev.is_none(),
+                remove_scope: RemoveScope::All,
+                extra_reg_imports: &[],
+            },
+            commit_index,
+        )?;
+        swapped = true;
+    } else if let Some(target_rev) = target_meta
+        .head_rev
+        .as_deref()
+        .and_then(|rev_id| load_revision(roots.data_dir, target_set_id, rev_id))
+        .filter(|rev| {
+            (revision_file_count(rev) > 0 || !rev.registry_groups.is_empty())
+                && !is_set_materialized_in_ledger(roots.data_dir, &target_meta, roots)
+        })
+    {
+        // Target set holds a non-empty snapshot (e.g. inactive import or sync pull)
+        // on disjoint paths not yet materialized onto disk: install it atomically.
+        let mut self_occ = target_meta.clone();
+        apply_revision_transactional(
+            game_id,
+            &mut self_occ,
+            &target_meta,
+            &target_rev,
+            roots,
+            reg_io,
+            &TxOptions {
+                op: "switch",
+                backup_kind: RevisionKind::PreSwitch,
+                allow_empty_overwrite: false,
+                remove_scope: RemoveScope::All,
+                extra_reg_imports: &[],
+            },
+            commit_index,
+        )?;
+        swapped = true;
+    } else {
+        record_set_slots_in_ledger(roots.data_dir, &target_meta, roots);
+        commit_index()?;
+    }
+
     Ok(swapped)
 }
 
@@ -2424,7 +2575,7 @@ pub fn recover_pending_tx_core(
                 .ok_or_else(|| format!("recovery snapshot missing: {}", tx.target_rev_id))?,
         ),
     };
-    let apply_meta = load_set_meta(roots.data_dir, apply_set_id)
+    let mut apply_meta = load_set_meta(roots.data_dir, apply_set_id)
         .ok_or_else(|| format!("recovery save set missing: {apply_set_id}"))?;
 
     let mut destinations = Vec::new();
@@ -2467,7 +2618,7 @@ pub fn recover_pending_tx_core(
     let cas = CasStore::new(roots.data_dir);
     let staged_ops = stage_target(&cas, &apply_rev, &destinations, &tx.staging_dir, &[])?;
 
-    apply_removals(&removals);
+    apply_removals(&removals)?;
     for (staged, dest, rel) in &staged_ops {
         install_staged_file(staged, dest).map_err(|e| format!("recover {rel}: {e}"))?;
     }
@@ -2501,17 +2652,44 @@ pub fn recover_pending_tx_core(
     }
 
     let whole_set = action == RecoveryAction::Rollback || tx.remove_scope == RemoveScope::All;
+    if action == RecoveryAction::Retry {
+        let now = library::now();
+        let mut meta_dirty = false;
+        if tx.op == "restore" || tx.op.starts_with("sync") {
+            apply_meta.head_rev = Some(apply_rev.rev_id.clone());
+            meta_dirty = true;
+        }
+        if tx.op.starts_with("sync") || tx.op == "import" {
+            ensure_groups_in_profile(&mut apply_meta.profile, &apply_rev.groups, now);
+            ensure_registry_in_profile(
+                &mut apply_meta.profile,
+                apply_rev
+                    .registry_groups
+                    .iter()
+                    .map(|g| g.hint_key.as_str())
+                    .chain(tx.extra_reg_roots.iter().map(String::as_str)),
+                now,
+            );
+            meta_dirty = true;
+        }
+        if meta_dirty {
+            apply_meta.updated_at = now;
+            save_set_meta(roots.data_dir, &apply_meta).map_err(|e| e.to_string())?;
+        }
+    }
     if whole_set {
         record_set_slots_in_ledger(roots.data_dir, &apply_meta, roots);
     }
     if let Ok(mut idx) = ensure_game_sets(roots.data_dir, &tx.game_id, None)
         && idx.set_ids.iter().any(|id| id == apply_set_id)
-        && idx.active_set_id != *apply_set_id
-        && whole_set
     {
-        idx.active_set_id = apply_set_id.clone();
-        let _ = save_game_sets(roots.data_dir, &tx.game_id, &idx);
-        sync_legacy_profile_mirror(roots.data_dir, &tx.game_id, &apply_meta.profile);
+        if idx.active_set_id != *apply_set_id && whole_set {
+            idx.active_set_id = apply_set_id.clone();
+            save_game_sets(roots.data_dir, &tx.game_id, &idx).map_err(|e| e.to_string())?;
+        }
+        if idx.active_set_id == *apply_set_id {
+            sync_legacy_profile_mirror(roots.data_dir, &tx.game_id, &apply_meta.profile);
+        }
     }
     clear_pending_tx(roots.data_dir, game_id);
     let _ = fs::remove_dir_all(&tx.staging_dir);
@@ -2709,7 +2887,7 @@ pub fn restore_backup_core(
     }
     let mut occupant = load_set_meta(roots.data_dir, &index.active_set_id)
         .ok_or_else(|| "active save set missing".to_owned())?;
-    let mut target_meta = load_set_meta(roots.data_dir, set_id)
+    let target_meta = load_set_meta(roots.data_dir, set_id)
         .ok_or_else(|| "target save set missing".to_owned())?;
     let target_rev = load_revision(roots.data_dir, set_id, rev_id)
         .ok_or_else(|| "backup snapshot not found".to_owned())?;
@@ -2720,10 +2898,13 @@ pub fn restore_backup_core(
     } else {
         RevisionKind::PreRestore
     };
+    let mut next_target_meta = target_meta.clone();
+    next_target_meta.head_rev = Some(target_rev.rev_id.clone());
+    next_target_meta.updated_at = library::now();
     let (pre_backup, _) = apply_revision_transactional(
         game_id,
         &mut occupant,
-        &target_meta,
+        &next_target_meta,
         &target_rev,
         roots,
         reg_io,
@@ -2734,23 +2915,22 @@ pub fn restore_backup_core(
             remove_scope: RemoveScope::All,
             extra_reg_imports: &[],
         },
+        || {
+            save_set_meta(roots.data_dir, &next_target_meta).map_err(|e| e.to_string())?;
+            // Keep active_set_id and launch binding synchronized with what is now on disk!
+            if switching_set {
+                index.active_set_id = set_id.to_owned();
+                index.temporary_revert_to = None;
+                let exe_path = roots.game_folder.join(roots.exe);
+                if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
+                    index.by_launch_key.insert(fp.key(), set_id.to_owned());
+                }
+                save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
+                sync_legacy_profile_mirror(roots.data_dir, game_id, &next_target_meta.profile);
+            }
+            Ok(())
+        },
     )?;
-
-    target_meta.head_rev = Some(target_rev.rev_id.clone());
-    target_meta.updated_at = library::now();
-    save_set_meta(roots.data_dir, &target_meta).map_err(|e| e.to_string())?;
-
-    // Keep active_set_id and launch binding synchronized with what is now on disk!
-    if switching_set {
-        index.active_set_id = set_id.to_owned();
-        index.temporary_revert_to = None;
-        let exe_path = roots.game_folder.join(roots.exe);
-        if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-            index.by_launch_key.insert(fp.key(), set_id.to_owned());
-        }
-        save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
-        sync_legacy_profile_mirror(roots.data_dir, game_id, &target_meta.profile);
-    }
 
     Ok(pre_backup)
 }
@@ -2834,7 +3014,7 @@ pub fn execute_import_core(
         return Err("cannot import while a previous save transaction needs recovery".into());
     }
     let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
-    let mut index =
+    let index =
         ensure_game_sets(roots.data_dir, &game.id, work_key.clone()).map_err(|e| e.to_string())?;
     let base_set_id = req.target_set_id.as_deref().unwrap_or(&index.active_set_id);
     if !index.set_ids.iter().any(|id| id == base_set_id) {
@@ -3034,6 +3214,22 @@ pub fn execute_import_core(
             total_bytes,
         };
         save_revision(roots.data_dir, &import_rev).map_err(|e| e.to_string())?;
+        let mut committed_meta = occupant.clone();
+        ensure_groups_in_profile(&mut committed_meta.profile, &import_rev.groups, now);
+        ensure_registry_in_profile(
+            &mut committed_meta.profile,
+            import_rev
+                .registry_groups
+                .iter()
+                .map(|g| g.hint_key.as_str())
+                .chain(
+                    tx_reg_imports
+                        .iter()
+                        .flat_map(|t| t.allowed_keys.iter().map(String::as_str)),
+                ),
+            now,
+        );
+        committed_meta.updated_at = now;
         let (backup_rev, registry_entries) = apply_revision_transactional(
             &game.id,
             &mut occupant,
@@ -3051,27 +3247,15 @@ pub fn execute_import_core(
                 },
                 extra_reg_imports: &tx_reg_imports,
             },
+            || {
+                save_set_meta(roots.data_dir, &committed_meta).map_err(|e| e.to_string())?;
+                sync_legacy_profile_mirror(roots.data_dir, &game.id, &committed_meta.profile);
+                record_set_slots_in_ledger(roots.data_dir, &committed_meta, roots);
+                Ok(())
+            },
         )?;
-        ensure_groups_in_profile(&mut occupant.profile, &import_rev.groups, now);
-        ensure_registry_in_profile(
-            &mut occupant.profile,
-            import_rev
-                .registry_groups
-                .iter()
-                .map(|g| g.hint_key.as_str())
-                .chain(
-                    tx_reg_imports
-                        .iter()
-                        .flat_map(|t| t.allowed_keys.iter().map(String::as_str)),
-                ),
-            now,
-        );
-        occupant.updated_at = now;
-        save_set_meta(roots.data_dir, &occupant).map_err(|e| e.to_string())?;
-        sync_legacy_profile_mirror(roots.data_dir, &game.id, &occupant.profile);
-        record_set_slots_in_ledger(roots.data_dir, &occupant, roots);
         return Ok(ImportResult {
-            set_id: occupant.set_id,
+            set_id: committed_meta.set_id,
             rev_id: import_rev.rev_id,
             backup_rev_id: Some(backup_rev.rev_id),
             files_written,
@@ -3157,6 +3341,26 @@ pub fn execute_import_core(
             remove_scope: RemoveScope::All,
             extra_reg_imports: &tx_reg_imports,
         },
+        || {
+            let mut next_index =
+                ensure_game_sets(roots.data_dir, &game.id, None).map_err(|e| e.to_string())?;
+            let prev = next_index.active_set_id.clone();
+            next_index.active_set_id = target_meta.set_id.clone();
+            if req.revert_after_run && prev != target_meta.set_id {
+                next_index.temporary_revert_to = Some(prev);
+            } else {
+                next_index.temporary_revert_to = None;
+                let exe_path = roots.game_folder.join(roots.exe);
+                if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
+                    next_index
+                        .by_launch_key
+                        .insert(fp.key(), target_meta.set_id.clone());
+                }
+            }
+            save_game_sets(roots.data_dir, &game.id, &next_index).map_err(|e| e.to_string())?;
+            sync_legacy_profile_mirror(roots.data_dir, &game.id, &target_meta.profile);
+            Ok(())
+        },
     );
     let (backup_rev, registry_entries) = match applied {
         Ok(done) => done,
@@ -3174,23 +3378,6 @@ pub fn execute_import_core(
             return Err(e);
         }
     };
-
-    index = ensure_game_sets(roots.data_dir, &game.id, None).map_err(|e| e.to_string())?;
-    let prev = index.active_set_id.clone();
-    index.active_set_id = target_meta.set_id.clone();
-    if req.revert_after_run && prev != target_meta.set_id {
-        index.temporary_revert_to = Some(prev);
-    } else {
-        index.temporary_revert_to = None;
-        let exe_path = roots.game_folder.join(roots.exe);
-        if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-            index
-                .by_launch_key
-                .insert(fp.key(), target_meta.set_id.clone());
-        }
-    }
-    save_game_sets(roots.data_dir, &game.id, &index).map_err(|e| e.to_string())?;
-    sync_legacy_profile_mirror(roots.data_dir, &game.id, &target_meta.profile);
 
     Ok(ImportResult {
         set_id: target_meta.set_id,
@@ -3635,6 +3822,7 @@ pub fn prune_and_gc(
         }
     }
     crate::save_sync::collect_sync_reachable_blobs(data_dir, &mut reachable);
+    crate::sync_lan::collect_inflight_blobs(&mut reachable);
 
     // Sweep phase: delete unreachable blobs older than the safety grace window.
     let now = SystemTime::now();
@@ -6030,6 +6218,7 @@ mod tests {
                 remove_scope: RemoveScope::All,
                 extra_reg_imports: &[],
             },
+            || Ok(()),
         );
         assert!(err.is_err());
         assert!(load_pending_tx(&data, "g1").is_none());
@@ -7592,5 +7781,171 @@ mod tests {
                 .iter()
                 .all(|l| l.kind == LocationKind::File && l.shared_split)
         );
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn batch1_tx_commit_order_ignored_overwrite_backup_and_disjoint_switch_materialization() {
+        let root = unique_dir("batch1-durability");
+        let data = root.join("data");
+        let game_dir = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(game_dir.join("save")).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        fs::write(game_dir.join("game.exe"), b"MZ-test").unwrap();
+        fs::write(game_dir.join("save/slot.sav"), b"original-ignored-bytes").unwrap();
+
+        let roots = HostRoots {
+            data_dir: &data,
+            game_folder: &game_dir,
+            drive_c: &drive_c,
+            program_files: None,
+            exe: "game.exe",
+            codepage: 932,
+        };
+
+        // 1. Overwriting an ignored file under a tracked directory MUST still back up
+        // its original bytes into rollback_rev AND keep pending-save-tx if commit_meta fails.
+        let mut idx = ensure_game_sets(&data, "g1", None).unwrap();
+        let set_a_id = idx.active_set_id.clone();
+        let mut set_a = load_set_meta(&data, &set_a_id).unwrap();
+        set_a.profile.locations.push(TrackedLocation {
+            anchor: Anchor::GameDir,
+            path: "save".into(),
+            kind: LocationKind::Directory,
+            source: TrackSource::Auto,
+            enabled: true,
+            observed_files: vec!["save/slot.sav".into()],
+            last_seen_at: 1,
+            write_count: 1,
+            shared_split: false,
+        });
+        set_a.profile.ignored.push(IgnoredRule {
+            anchor: Anchor::GameDir,
+            path: "save/slot.sav".into(),
+        });
+        save_set_meta(&data, &set_a).unwrap();
+
+        let cas = CasStore::new(&data);
+        let (new_sha, _) = cas.put_blob("slot.sav", b"replacement-bytes").unwrap();
+        let groups = vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::GameDir,
+                path: "save/slot.sav".into(),
+                kind: LocationKind::File,
+            },
+            files: vec![SnapshotFile {
+                rel: "slot.sav".into(),
+                sha256: new_sha,
+                size: 17,
+                mtime_ms: 2,
+            }],
+        }];
+        let target_rev = SaveRevision {
+            version: STORE_VERSION,
+            rev_id: new_random_id("rev"),
+            parent_rev: None,
+            extra_parents: Vec::new(),
+            set_id: set_a_id.clone(),
+            kind: RevisionKind::ActiveHead,
+            pinned: false,
+            label: None,
+            origin_device_id: None,
+            origin_device_name: None,
+            created_at: 2,
+            content_digest: compute_content_digest(&groups, &[]),
+            groups,
+            registry_groups: Vec::new(),
+            total_bytes: 17,
+        };
+        save_revision(&data, &target_rev).unwrap();
+
+        let target_meta = set_a.clone();
+        let err = apply_revision_transactional(
+            "g1",
+            &mut set_a,
+            &target_meta,
+            &target_rev,
+            &roots,
+            &NoopRegistryIo,
+            &TxOptions {
+                op: "import",
+                backup_kind: RevisionKind::PreImport,
+                allow_empty_overwrite: false,
+                remove_scope: RemoveScope::Keep,
+                extra_reg_imports: &[],
+            },
+            || Err("simulated crash before metadata commit".into()),
+        );
+        assert!(err.is_err());
+        assert!(load_pending_tx(&data, "g1").is_some());
+        assert_eq!(
+            fs::read(game_dir.join("save/slot.sav")).unwrap(),
+            b"replacement-bytes"
+        );
+
+        // Rollback MUST restore the original bytes of the ignored file!
+        recover_pending_tx_core("g1", RecoveryAction::Rollback, &roots, &NoopRegistryIo).unwrap();
+        assert!(load_pending_tx(&data, "g1").is_none());
+        assert_eq!(
+            fs::read(game_dir.join("save/slot.sav")).unwrap(),
+            b"original-ignored-bytes"
+        );
+
+        // 2. Switching to an inactive set with disjoint paths (`edition-b/slot.sav`)
+        // MUST materialize its snapshot onto disk.
+        let mut set_b =
+            create_save_set_core(&data, "g1", None, "Edition B".into(), None, None).unwrap();
+        let (b_sha, _) = cas.put_blob("slot.sav", b"edition-b-payload").unwrap();
+        let b_groups = vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::GameDir,
+                path: "edition-b/slot.sav".into(),
+                kind: LocationKind::File,
+            },
+            files: vec![SnapshotFile {
+                rel: "slot.sav".into(),
+                sha256: b_sha,
+                size: 17,
+                mtime_ms: 3,
+            }],
+        }];
+        let b_rev = SaveRevision {
+            version: STORE_VERSION,
+            rev_id: new_random_id("rev"),
+            parent_rev: None,
+            extra_parents: Vec::new(),
+            set_id: set_b.set_id.clone(),
+            kind: RevisionKind::ActiveHead,
+            pinned: false,
+            label: None,
+            origin_device_id: None,
+            origin_device_name: None,
+            created_at: 3,
+            content_digest: compute_content_digest(&b_groups, &[]),
+            groups: b_groups,
+            registry_groups: Vec::new(),
+            total_bytes: 17,
+        };
+        save_revision(&data, &b_rev).unwrap();
+        ensure_groups_in_profile(&mut set_b.profile, &b_rev.groups, 3);
+        set_b.head_rev = Some(b_rev.rev_id.clone());
+        save_set_meta(&data, &set_b).unwrap();
+
+        let swapped =
+            switch_active_set_core("g1", &set_b.set_id, false, false, &roots, &NoopRegistryIo)
+                .unwrap();
+        assert!(swapped);
+        assert_eq!(
+            fs::read(game_dir.join("edition-b/slot.sav")).unwrap(),
+            b"edition-b-payload"
+        );
+        idx = ensure_game_sets(&data, "g1", None).unwrap();
+        assert_eq!(idx.active_set_id, set_b.set_id);
+
+        let _ = fs::remove_dir_all(root);
     }
 }

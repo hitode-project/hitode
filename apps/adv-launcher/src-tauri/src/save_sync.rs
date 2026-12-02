@@ -886,36 +886,21 @@ impl LineageGraph {
         false
     }
 
-    /// Returns true if `cand_a` is causally superseded by `cand_b`, either by
-    /// `rev_id` ancestry OR because `cand_b` has a strict causal ancestor whose
-    /// `content_digest` equals `cand_a.content_digest` (resolving independent
-    /// identical initial saves when one side advances before the other syncs).
-    fn is_superseded_by(&self, cand_a: &HeadCandidate, cand_b: &HeadCandidate) -> bool {
-        if cand_a.rev_id == cand_b.rev_id {
-            return false;
-        }
-        if self.is_ancestor(&cand_a.rev_id, &cand_b.rev_id) {
-            return true;
-        }
-        if cand_a.content_digest == cand_b.content_digest {
-            return false;
-        }
+    fn has_strict_ancestor_digest(&self, descendant: &str, digest: &str) -> bool {
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
-        queue.push_back(cand_b.rev_id.clone());
-        visited.insert(cand_b.rev_id.clone());
+        queue.push_back(descendant.to_owned());
+        visited.insert(descendant.to_owned());
         let mut hops = 0usize;
         while let Some(cur) = queue.pop_front() {
             if let Some(digs) = self.ancestor_digests.get(&cur)
-                && digs.contains(&cand_a.content_digest)
+                && digs.contains(digest)
             {
                 return true;
             }
             if let Some(ps) = self.parents.get(&cur) {
                 for p in ps {
-                    if self.rev_digest.get(p).map(String::as_str)
-                        == Some(cand_a.content_digest.as_str())
-                    {
+                    if self.rev_digest.get(p).map(String::as_str) == Some(digest) {
                         return true;
                     }
                     if hops < MAX_LINEAGE_HOPS && visited.insert(p.clone()) {
@@ -926,6 +911,24 @@ impl LineageGraph {
             }
         }
         false
+    }
+
+    /// Returns true if `cand_a` is causally superseded by `cand_b`, either by
+    /// `rev_id` ancestry OR because `cand_b` has a strict causal ancestor whose
+    /// `content_digest` equals `cand_a.content_digest` AND the reverse does NOT
+    /// hold (so `X -> Y` vs `Y -> X` never mutually annihilates the frontier).
+    fn is_superseded_by(&self, cand_a: &HeadCandidate, cand_b: &HeadCandidate) -> bool {
+        if cand_a.rev_id == cand_b.rev_id {
+            return false;
+        }
+        if self.is_ancestor(&cand_a.rev_id, &cand_b.rev_id) {
+            return true;
+        }
+        if cand_a.content_digest == cand_b.content_digest {
+            return false;
+        }
+        self.has_strict_ancestor_digest(&cand_b.rev_id, &cand_a.content_digest)
+            && !self.has_strict_ancestor_digest(&cand_a.rev_id, &cand_b.content_digest)
     }
 
     /// Finds a recent common ancestor of `a` and `b` if one is reachable.
@@ -1222,7 +1225,8 @@ fn decide_set_sync(
         }
     }
 
-    // Prune candidates strictly superseded by another candidate (by rev_id or digest ancestry).
+    // Prune candidates strictly superseded by another candidate (by rev_id or
+    // strictly one-way digest ancestry). Never allow a cycle to empty the frontier.
     let mut frontier: Vec<HeadCandidate> = Vec::new();
     for (i, cand) in all.iter().enumerate() {
         let strictly_dominated = all
@@ -1232,6 +1236,9 @@ fn decide_set_sync(
         if !strictly_dominated {
             frontier.push(cand.clone());
         }
+    }
+    if frontier.is_empty() && !all.is_empty() {
+        frontier = all.clone();
     }
 
     // Collapse distinct revisions with identical content_digest (prefer local).
@@ -1642,6 +1649,8 @@ fn apply_local_synced_revision(
             remove_scope: RemoveScope::All,
             extra_reg_imports: &[],
         };
+        target_meta.head_rev = Some(local_rev.rev_id.clone());
+        target_meta.updated_at = remote_rev.created_at.max(now);
         apply_revision_transactional(
             ctx.game_id,
             &mut occupant,
@@ -1650,12 +1659,13 @@ fn apply_local_synced_revision(
             ctx.roots,
             ctx.reg_io,
             &opts,
+            || {
+                save_set_meta(data_dir, &target_meta).map_err(|e| e.to_string())?;
+                sync_legacy_profile_mirror(data_dir, ctx.game_id, &target_meta.profile);
+                record_set_slots_in_ledger(data_dir, &target_meta, ctx.roots);
+                Ok(())
+            },
         )?;
-        target_meta.head_rev = Some(local_rev.rev_id.clone());
-        target_meta.updated_at = remote_rev.created_at.max(now);
-        save_set_meta(data_dir, &target_meta).map_err(|e| e.to_string())?;
-        sync_legacy_profile_mirror(data_dir, ctx.game_id, &target_meta.profile);
-        record_set_slots_in_ledger(data_dir, &target_meta, ctx.roots);
         *meta = target_meta;
         materialized = true;
     } else {
@@ -1802,11 +1812,7 @@ fn refresh_active_local_head(
     let Some(mut meta) = load_set_meta(roots.data_dir, &index.active_set_id) else {
         return Ok(());
     };
-    let has_tracked = meta
-        .profile
-        .locations
-        .iter()
-        .any(|l| l.enabled && !l.shared_split)
+    let has_tracked = meta.profile.locations.iter().any(|l| l.enabled)
         || meta
             .profile
             .registry_keys
@@ -1818,12 +1824,7 @@ fn refresh_active_local_head(
     let prev_head = meta.head_rev.clone();
     if prev_head.is_none() {
         let mut has_live_data = false;
-        for loc in meta
-            .profile
-            .locations
-            .iter()
-            .filter(|l| l.enabled && !l.shared_split)
-        {
+        for loc in meta.profile.locations.iter().filter(|l| l.enabled) {
             if let Some(host_p) = saves::resolve_host_path(
                 loc.anchor,
                 &loc.path,
@@ -1924,6 +1925,8 @@ fn phase1_collect_local(
     let has_pending_tx = load_pending_tx(data_dir, &game.id).is_some();
     let is_temporary_active = index.temporary_revert_to.is_some();
 
+    let live_compat =
+        compute_launch_fingerprint(&roots.game_folder.join(roots.exe), roots.codepage).ok();
     let mut local_sets = BTreeMap::new();
     for set_id in &index.set_ids {
         let Some(mut meta) = load_set_meta(data_dir, set_id) else {
@@ -1932,6 +1935,15 @@ fn phase1_collect_local(
         if meta.work_key.as_deref() != Some(work_key.as_str()) {
             meta.work_key = Some(work_key.clone());
             save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
+        }
+        // Populate active set's launch fingerprint even before first play so a
+        // fresh install of edition B detects an executable mismatch against
+        // edition A before pulling.
+        if meta.set_id == index.active_set_id
+            && meta.compat.is_none()
+            && let Some(ref fp) = live_compat
+        {
+            meta.compat = Some(fp.clone());
         }
         let ssid = ensure_sync_set_id(data_dir, &index, &mut meta)?;
         let all_revs = list_set_revisions(data_dir, &meta.set_id);
@@ -2076,11 +2088,25 @@ fn phase2_process_one_set(
         }));
     }
 
-    // Remote tombstone propagation for non-default inactive sets without locked backups.
+    // Remote tombstone propagation for non-default inactive sets without locked
+    // backups or unpublished offline local progress.
+    let has_unpublished_local_progress = local_snap
+        .and_then(|snap| snap.head_rev.as_ref())
+        .is_some_and(|local_rev| {
+            self_doc
+                .works
+                .get(work_key)
+                .and_then(|w| w.get(ssid))
+                .is_none_or(|published| {
+                    published.head_rev != local_rev.rev_id
+                        && published.content_digest != local_rev.content_digest
+                })
+        });
     if let (Some(snap), Some(del_at)) = (local_snap, remote_tombstone)
         && ssid != DEFAULT_SET_NAME
         && !snap.is_active
         && snap.pinned_revs.is_empty()
+        && !has_unpublished_local_progress
         && del_at > snap.meta.updated_at
         && remote_cands.iter().all(|r| r.updated_at <= del_at)
     {
@@ -5371,5 +5397,201 @@ mod tests {
         assert_eq!(pulled["fromDeviceName"], "iPhone");
         assert_eq!(pulled["blobsDownloaded"], 3);
         assert_eq!(pulled["materialized"], true);
+    }
+
+    // spec: HOST-SAVE-8
+    #[test]
+    fn batch2_canonical_digest_frontier_cycle_compat_and_offline_tombstone_protection() {
+        // 1. Canonical digest equates Directory vs File grouping for the same
+        // destination and distinguishes identical bytes at different destinations.
+        let sha = "a".repeat(64);
+        let dir_groups = vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::GameDir,
+                path: "save".into(),
+                kind: LocationKind::Directory,
+            },
+            files: vec![SnapshotFile {
+                rel: "slot01.sav".into(),
+                sha256: sha.clone(),
+                size: 4,
+                mtime_ms: 1,
+            }],
+        }];
+        let file_groups = vec![SnapshotGroup {
+            group_id: "group-3".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::GameDir,
+                path: "save/slot01.sav".into(),
+                kind: LocationKind::File,
+            },
+            files: vec![SnapshotFile {
+                rel: "slot01.sav".into(),
+                sha256: sha.clone(),
+                size: 4,
+                mtime_ms: 1,
+            }],
+        }];
+        let other_dest_groups = vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::GameDir,
+                path: "edition-b/slot01.sav".into(),
+                kind: LocationKind::File,
+            },
+            files: vec![SnapshotFile {
+                rel: "slot01.sav".into(),
+                sha256: sha,
+                size: 4,
+                mtime_ms: 1,
+            }],
+        }];
+        assert_eq!(
+            crate::save_sets::compute_content_digest(&dir_groups, &[]),
+            crate::save_sets::compute_content_digest(&file_groups, &[])
+        );
+        assert_ne!(
+            crate::save_sets::compute_content_digest(&file_groups, &[]),
+            crate::save_sets::compute_content_digest(&other_dest_groups, &[])
+        );
+
+        // 2. Mutual digest-ancestry cycle (A: X -> Y, B: Y -> X) MUST surface
+        // LocalVsRemoteConflict rather than emptying the frontier.
+        let mut graph = LineageGraph::default();
+        graph.add_chain_ancestors(
+            "rev_a",
+            &[AncestorRef {
+                rev_id: "rev_a0".into(),
+                content_digest: "digest_x".into(),
+            }],
+        );
+        graph.add_chain_ancestors(
+            "rev_b",
+            &[AncestorRef {
+                rev_id: "rev_b0".into(),
+                content_digest: "digest_y".into(),
+            }],
+        );
+        let cand_a = HeadCandidate {
+            rev_id: "rev_a".into(),
+            content_digest: "digest_y".into(),
+            device_id: "dev_a".into(),
+            device_name: "A".into(),
+            set_name: "default".into(),
+            name_updated_at: 1,
+            compat: None,
+            updated_at: 2,
+            is_local: true,
+            pinned_revs: Vec::new(),
+        };
+        let cand_b = HeadCandidate {
+            rev_id: "rev_b".into(),
+            content_digest: "digest_x".into(),
+            device_id: "dev_b".into(),
+            device_name: "B".into(),
+            set_name: "default".into(),
+            name_updated_at: 1,
+            compat: None,
+            updated_at: 2,
+            is_local: false,
+            pinned_revs: Vec::new(),
+        };
+        assert!(matches!(
+            decide_set_sync(Some(&cand_a), &[cand_b], &graph, true, None),
+            SetDecision::LocalVsRemoteConflict { .. }
+        ));
+
+        // 3. Fresh install of Edition B (no tracked locations yet) MUST detect
+        // executable mismatch against Edition A before pulling.
+        let remote = MemorySyncTransport::new();
+        let ed_a = TestDevice::new("DevA", "g_a", Some("v991"), b"EDITION_A_EXE", 932);
+        let ed_b = TestDevice::new("DevB", "g_b", Some("v991"), b"EDITION_B_EXE", 936);
+        ed_a.write_save("slot01.sav", b"ed-a-data");
+        ed_a.sync(&remote).unwrap();
+        let rep_b = ed_b.sync(&remote).unwrap();
+        assert!(
+            rep_b
+                .outcomes
+                .iter()
+                .any(|o| matches!(o, SetSyncOutcome::CompatForkRequired { .. })),
+            "expected CompatForkRequired for fresh different exe, got {:?}",
+            rep_b.outcomes
+        );
+
+        // 4. Remote tombstone MUST NOT erase an inactive set that advanced offline.
+        let remote2 = MemorySyncTransport::new();
+        let mac = TestDevice::new("Mac", "g_m", Some("v992"), b"SAME_EXE", 932);
+        let phone = TestDevice::new("Phone", "g_p", Some("v992"), b"SAME_EXE", 932);
+        mac.write_save("slot01.sav", b"main");
+        mac.sync(&remote2).unwrap();
+        phone.sync(&remote2).unwrap();
+        let side = mac.create_populated_set("vndb:v992", "Side", "s.sav", b"v1");
+        mac.sync(&remote2).unwrap();
+        phone.sync(&remote2).unwrap();
+
+        // Phone advances its inactive `Side` set offline (new head_rev never published).
+        let phone_idx = ensure_game_sets(&phone.data_dir, &phone.game.id, None).unwrap();
+        let phone_side_id = phone_idx
+            .set_ids
+            .iter()
+            .find(|id| **id != phone_idx.active_set_id)
+            .unwrap()
+            .clone();
+        let mut phone_side = load_set_meta(&phone.data_dir, &phone_side_id).unwrap();
+        let cas = CasStore::new(&phone.data_dir);
+        let (v2_sha, _) = cas.put_blob("s.sav", b"v2-offline-progress").unwrap();
+        let v2_groups = vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::GameDir,
+                path: "s.sav".into(),
+                kind: LocationKind::File,
+            },
+            files: vec![SnapshotFile {
+                rel: "s.sav".into(),
+                sha256: v2_sha,
+                size: 19,
+                mtime_ms: 10,
+            }],
+        }];
+        let v2_rev = SaveRevision {
+            version: 1,
+            rev_id: new_random_id("rev"),
+            parent_rev: phone_side.head_rev.clone(),
+            extra_parents: Vec::new(),
+            set_id: phone_side_id.clone(),
+            kind: RevisionKind::ActiveHead,
+            pinned: false,
+            label: None,
+            origin_device_id: None,
+            origin_device_name: None,
+            created_at: 10,
+            content_digest: crate::save_sets::compute_content_digest(&v2_groups, &[]),
+            groups: v2_groups,
+            registry_groups: Vec::new(),
+            total_bytes: 19,
+        };
+        save_revision(&phone.data_dir, &v2_rev).unwrap();
+        phone_side.head_rev = Some(v2_rev.rev_id);
+        phone_side.updated_at = library::now();
+        save_set_meta(&phone.data_dir, &phone_side).unwrap();
+
+        // Mac deletes `Side` at a strictly later timestamp without seeing Phone's offline v2.
+        std::thread::sleep(Duration::from_millis(5));
+        delete_save_set_core(&mac.data_dir, &mac.game.id, &side.set_id).unwrap();
+        mac.sync(&remote2).unwrap();
+
+        let phone_rep = phone.sync(&remote2).unwrap();
+        assert!(
+            phone_rep
+                .outcomes
+                .iter()
+                .all(|o| !matches!(o, SetSyncOutcome::DeletedLocalSet { .. })),
+            "offline-advanced inactive set must NOT be deleted by remote tombstone: {:?}",
+            phone_rep.outcomes
+        );
+        let phone_idx_after = ensure_game_sets(&phone.data_dir, &phone.game.id, None).unwrap();
+        assert_eq!(phone_idx_after.set_ids.len(), 2);
     }
 }

@@ -229,7 +229,10 @@
         return;
       }
       await refresh();
-      if (summary.syncedPeers.length > 0) {
+      const skipped = summary.report.outcomes.find((o) => o.action === "skipped");
+      if (skipped && skipped.action === "skipped") {
+        error = skipped.reason;
+      } else if (summary.syncedPeers.length > 0) {
         status = t("已与 {0} 同步存档", summary.syncedPeers.join("、"));
       } else if (summary.appliedFromInbox) {
         status = t("已应用局域网收件箱中的新存档");
@@ -267,11 +270,14 @@
         return;
       }
       await refresh();
+      const skipped = report.outcomes.find((o) => o.action === "skipped");
       const pulled = report.outcomes.some(
         (o) => o.action === "pulled" || o.action === "createdLocalSet",
       );
       const pushed = report.outcomes.some((o) => o.action === "pushed");
-      if (pulled) {
+      if (skipped && skipped.action === "skipped") {
+        error = skipped.reason;
+      } else if (pulled) {
         status = t("已从云端拉取最新存档");
       } else if (pushed || report.headPublished) {
         status = t("已与云端同步存档");

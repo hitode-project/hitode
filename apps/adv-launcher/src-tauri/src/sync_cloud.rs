@@ -282,9 +282,20 @@ fn write_secrets_atomic(path: &Path, secrets: &CloudSecrets) -> io::Result<()> {
     res
 }
 
-fn record_known_repo_id(data_dir: &Path, repo_id: &str) {
+fn record_known_repo_id(
+    data_dir: &Path,
+    expected_backend: Option<&CloudBackendConfig>,
+    repo_id: &str,
+) {
     let _guard = lock_cloud_state();
     let mut cfg = load_cloud_config_unlocked(data_dir);
+    if let Some(expected) = expected_backend
+        && !backend_identity_matches(&cfg.backend, expected)
+    {
+        // Cloud settings changed to a different endpoint while this request was
+        // in flight; never pin the new endpoint to the old repository ID.
+        return;
+    }
     if cfg.known_repo_id.as_deref() != Some(repo_id) {
         cfg.known_repo_id = Some(repo_id.to_owned());
         let _ = write_json_atomic(&cloud_config_path(data_dir), &cfg);
@@ -1128,6 +1139,7 @@ trait CloudObjectStore {
 struct CloudSyncTransport<S: CloudObjectStore> {
     store: S,
     data_dir: Option<PathBuf>,
+    expected_backend: Option<CloudBackendConfig>,
     known_repo_id: Option<String>,
     want_encrypt: bool,
     passphrase: Option<String>,
@@ -1159,6 +1171,7 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
         Self {
             store,
             data_dir,
+            expected_backend: None,
             known_repo_id,
             want_encrypt,
             passphrase,
@@ -1166,6 +1179,11 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
             cipher: Mutex::new(None),
             effective_transport_id,
         }
+    }
+
+    fn with_expected_backend(mut self, backend: CloudBackendConfig) -> Self {
+        self.expected_backend = Some(backend);
+        self
     }
 
     #[cfg(test)]
@@ -1219,7 +1237,7 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
             }
         }
         if let Some(ref dir) = self.data_dir {
-            record_known_repo_id(dir, &meta.repo_id);
+            record_known_repo_id(dir, self.expected_backend.as_ref(), &meta.repo_id);
         }
         Ok(meta)
     }
@@ -1294,7 +1312,7 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
                     ConditionalPut::Created => {
                         self.set_cipher(cipher);
                         if let Some(ref dir) = self.data_dir {
-                            record_known_repo_id(dir, &repo_id);
+                            record_known_repo_id(dir, self.expected_backend.as_ref(), &repo_id);
                         }
                         Ok(meta)
                     }
@@ -1429,6 +1447,7 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
 fn build_http_client(
     expected_host: String,
     expected_scheme: String,
+    expected_port: Option<u16>,
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<Client, String> {
@@ -1441,7 +1460,8 @@ fn build_http_client(
             .host_str()
             .is_some_and(|h| h.eq_ignore_ascii_case(&expected_host));
         let same_scheme = attempt.url().scheme() == expected_scheme;
-        if same_host && same_scheme {
+        let same_port = attempt.url().port_or_known_default() == expected_port;
+        if same_host && same_scheme && same_port {
             attempt.follow()
         } else {
             attempt.error("blocked cross-origin or scheme-downgrade redirect")
@@ -1518,12 +1538,13 @@ impl WebDavStore {
         let parsed = validate_endpoint_url(url, allow_insecure_http)?;
         let host = parsed.host_str().unwrap_or_default().to_owned();
         let scheme = parsed.scheme().to_owned();
+        let port = parsed.port_or_known_default();
         let base_path = parsed.path().trim_end_matches('/').to_owned();
         let mut base = parsed.to_string();
         while base.ends_with('/') {
             base.pop();
         }
-        let client = build_http_client(host, scheme, connect_timeout, read_timeout)?;
+        let client = build_http_client(host, scheme, port, connect_timeout, read_timeout)?;
         let transport_id = short_hash_id("webdav", &format!("{base}|{username}"));
         Ok(Self {
             transport_id,
@@ -1937,8 +1958,9 @@ impl S3Store {
             Some(p) => format!("{eff_host}:{p}"),
             None => eff_host.clone(),
         };
+        let eff_port = parsed.port_or_known_default();
         let base_origin = format!("{scheme}://{host_header}");
-        let client = build_http_client(eff_host, scheme, connect_timeout, read_timeout)?;
+        let client = build_http_client(eff_host, scheme, eff_port, connect_timeout, read_timeout)?;
         let clean_prefix = prefix.trim().trim_matches('/').to_owned();
         let transport_id = short_hash_id(
             "s3",
@@ -2424,13 +2446,16 @@ fn build_transport_from(
                 connect_timeout,
                 read_timeout,
             )?;
-            Ok(ActiveCloudTransport::WebDav(CloudSyncTransport::new(
-                store,
-                data_dir,
-                cfg.known_repo_id.clone(),
-                cfg.encrypt,
-                secrets.passphrase.clone(),
-            )))
+            Ok(ActiveCloudTransport::WebDav(
+                CloudSyncTransport::new(
+                    store,
+                    data_dir,
+                    cfg.known_repo_id.clone(),
+                    cfg.encrypt,
+                    secrets.passphrase.clone(),
+                )
+                .with_expected_backend(cfg.backend.clone()),
+            ))
         }
         CloudBackendConfig::S3 {
             endpoint,
@@ -2458,13 +2483,16 @@ fn build_transport_from(
                 connect_timeout,
                 read_timeout,
             )?;
-            Ok(ActiveCloudTransport::S3(CloudSyncTransport::new(
-                store,
-                data_dir,
-                cfg.known_repo_id.clone(),
-                cfg.encrypt,
-                secrets.passphrase.clone(),
-            )))
+            Ok(ActiveCloudTransport::S3(
+                CloudSyncTransport::new(
+                    store,
+                    data_dir,
+                    cfg.known_repo_id.clone(),
+                    cfg.encrypt,
+                    secrets.passphrase.clone(),
+                )
+                .with_expected_backend(cfg.backend.clone()),
+            ))
         }
     }
 }

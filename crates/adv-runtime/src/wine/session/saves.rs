@@ -342,6 +342,7 @@ struct FileState {
     host: PathBuf,
     created: bool,
     written: bool,
+    had_delete_intent: bool,
 }
 
 struct TrackedMapped<'a> {
@@ -424,6 +425,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                     entry.written = true;
                     if was_deleted_existing {
                         entry.created = false;
+                        entry.had_delete_intent = true;
                     }
                 } else {
                     state.insert(
@@ -432,6 +434,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                             host: eff,
                             created: *created && !was_deleted_existing,
                             written: true,
+                            had_delete_intent: was_deleted_existing,
                         },
                     );
                 }
@@ -444,11 +447,13 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                     host: eff.clone(),
                     created: false,
                     written: false,
+                    had_delete_intent: false,
                 });
                 entry.host = eff;
                 entry.written = true;
                 if was_deleted_existing {
                     entry.created = false;
+                    entry.had_delete_intent = true;
                 }
             }
             JournalEvent::Renamed { from, to } => {
@@ -504,6 +509,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                         if let Some(target) = state.get_mut(&to_key) {
                             target.host = eff_to.clone();
                             target.written |= from_state.written;
+                            target.had_delete_intent |= from_state.had_delete_intent;
                             if to_was_deleted_existing {
                                 target.created = false;
                             }
@@ -514,6 +520,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                                     host: eff_to.clone(),
                                     created: from_state.created && !to_was_deleted_existing,
                                     written: from_state.written,
+                                    had_delete_intent: from_state.had_delete_intent,
                                 },
                             );
                         }
@@ -535,6 +542,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                                     host: eff_to.clone(),
                                     created: !to_was_deleted_existing,
                                     written: true,
+                                    had_delete_intent: false,
                                 },
                             );
                         }
@@ -549,6 +557,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                             if let Some(target) = state.get_mut(&new_key) {
                                 target.host = new_host;
                                 target.written |= child_state.written;
+                                target.had_delete_intent |= child_state.had_delete_intent;
                                 if child_deleted_existing {
                                     target.created = false;
                                 }
@@ -559,6 +568,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                                         host: new_host,
                                         created: child_state.created && !child_deleted_existing,
                                         written: child_state.written,
+                                        had_delete_intent: child_state.had_delete_intent,
                                     },
                                 );
                             }
@@ -583,6 +593,7 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                         host: eff_to.clone(),
                         created: false,
                         written: false,
+                        had_delete_intent: false,
                     });
                     entry.host = eff_to;
                     entry.written = true;
@@ -617,21 +628,30 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                 host: tm.current_path.clone(),
                 created: false,
                 written: false,
+                had_delete_intent: false,
             });
             entry.host = tm.current_path;
             entry.written = true;
         }
     }
 
-    let surviving_files = state
-        .into_values()
-        .filter(|entry| entry.written && fs::symlink_metadata(&entry.host).is_ok())
-        .map(|entry| entry.host)
-        .collect();
-    let deleted_existing = deleted_existing
+    let mut surviving_files = Vec::new();
+    let mut deleted_paths: Vec<PathBuf> = deleted_existing
         .into_values()
         .filter(|path| fs::symlink_metadata(path).is_err())
         .collect();
+    for entry in state.into_values() {
+        if fs::symlink_metadata(&entry.host).is_ok() {
+            if entry.written {
+                surviving_files.push(entry.host);
+            }
+        } else if !entry.created && entry.had_delete_intent {
+            // Pre-existing file opened with FILE_DELETE_ON_CLOSE, written, and
+            // deleted on close: keep its deletion evidence for settlement.
+            deleted_paths.push(entry.host);
+        }
+    }
+    let deleted_existing = deleted_paths;
     let created_dirs = created_dirs
         .into_values()
         .filter(|path| {
@@ -1946,7 +1966,7 @@ mod tests {
         // Pre-existing save slot deleted during the run.
         journal.record_delete(old_slot);
 
-        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let ctx = SaveTrackingContext::new(Some(game.clone()), drive_c, None, vec![]);
         let obs = settle_files_and_raw_registry(&journal, &ctx, None);
 
         assert_eq!(obs.entries.len(), 1);
@@ -1958,6 +1978,22 @@ mod tests {
             vec![AnchorPath {
                 anchor: SaveAnchor::GameDir,
                 path: "save/slot02.sav".into(),
+            }]
+        );
+
+        // Pre-existing file opened with FILE_DELETE_ON_CLOSE, written, then deleted on close
+        // must still report `deleted_existing` at settlement.
+        let mut del_write_journal = WriteJournal::default();
+        let vanished = game.join("save/vanished.sav");
+        del_write_journal.record_delete(vanished.clone());
+        del_write_journal.record_write(vanished);
+        let del_obs = settle_files_and_raw_registry(&del_write_journal, &ctx, None);
+        assert!(del_obs.entries.is_empty());
+        assert_eq!(
+            del_obs.deleted_existing,
+            vec![AnchorPath {
+                anchor: SaveAnchor::GameDir,
+                path: "save/vanished.sav".into(),
             }]
         );
         let _ = fs::remove_dir_all(root);

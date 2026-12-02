@@ -93,6 +93,7 @@ impl WriteJournal {
             return;
         }
         if self.dir_created_count >= MAX_DIR_CREATED_EVENTS {
+            self.record_overflow(&path);
             return;
         }
         self.dir_created_count += 1;
@@ -322,8 +323,25 @@ pub(crate) fn on_rename(
     };
     journal
         .borrow_mut()
-        .record_rename(old_path, new_path.clone());
+        .record_rename(old_path.clone(), new_path.clone());
     let marks = env.ext.get_or_default::<ProcessMarks>();
+    // Rebase any duplicated handles to the same file or child handles beneath a
+    // renamed directory so subsequent writes record against the new path.
+    if let Some(ref old) = old_path {
+        let mut rebased_handles = Vec::new();
+        for (&other_handle, cached) in &mut marks.opened_paths {
+            if *cached == *old {
+                *cached = new_path.clone();
+                rebased_handles.push(other_handle);
+            } else if let Ok(rel) = cached.strip_prefix(old) {
+                *cached = new_path.join(rel);
+                rebased_handles.push(other_handle);
+            }
+        }
+        for h in rebased_handles {
+            marks.written_handles.remove(&h);
+        }
+    }
     marks.opened_paths.insert(handle, new_path);
     // Clear the write mark so subsequent writes through the same handle record
     // against the new path.
@@ -374,13 +392,20 @@ pub(crate) fn prepare_writable_section(
 }
 
 /// Commits a prepared writable section candidate once `CreateMappingRequest`
-/// succeeds (including `OBJECT_NAME_EXISTS`).
+/// succeeds (including `OBJECT_NAME_EXISTS`). If Wine extended the file beyond
+/// its pre-section EOF (`section_size > baseline_size`), record the mutation
+/// immediately even if the guest never maps a view.
 pub(crate) fn commit_writable_section(
     env: &mut Env<'_>,
     candidate: MappedCandidate,
+    section_size: u64,
 ) -> Option<usize> {
     let journal = env.ext.try_get::<SharedJournal>()?;
-    journal.borrow_mut().record_mapped_candidate(candidate)
+    let mut journal = journal.borrow_mut();
+    if section_size > candidate.baseline_size {
+        journal.record_write(candidate.path.clone());
+    }
+    journal.record_mapped_candidate(candidate)
 }
 
 /// Returns `(dev, ino)` for a live regular file descriptor.
@@ -417,11 +442,11 @@ pub(crate) fn on_map_writable_section(
     }
 }
 
-/// Called after `NtCreateKey` succeeds. Only tracks `REG_OPTION_VOLATILE` keys;
-/// actual save keys are recorded on value or rename mutations so intermediate
-/// vendor parent keys created by `RegCreateKeyEx` never swallow sibling games.
-pub(crate) fn on_registry_create(env: &mut Env<'_>, hkey: u32, options: u32) {
-    if options & REG_OPTION_VOLATILE == 0 {
+/// Called after `NtCreateKey` succeeds. Only marks a key volatile when a NEW
+/// key was created with `REG_OPTION_VOLATILE` (reopening an existing persistent
+/// key with `REG_OPTION_VOLATILE` preserves its persistent flag in Wine).
+pub(crate) fn on_registry_create(env: &mut Env<'_>, hkey: u32, options: u32, created_new: bool) {
+    if !created_new || options & REG_OPTION_VOLATILE == 0 {
         return;
     }
     let Some(journal) = env.ext.try_get::<SharedJournal>().cloned() else {

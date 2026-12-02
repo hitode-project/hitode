@@ -1036,8 +1036,8 @@ pub fn has_inbox_heads(data_dir: &Path) -> bool {
     !list_inbox_device_ids(data_dir, &trusted).is_empty()
 }
 
-/// Returns true only when LAN sync is enabled AND a trusted peer's inbox holds a
-/// head for `work_key` whose `head_rev` is not already matched locally.
+/// Returns true only when LAN sync is enabled AND a trusted peer's inbox holds
+/// an unapplied revision or an applicable remote tombstone for `work_key`.
 pub fn has_pending_inbox_for_work(data_dir: &Path, game_id: &str, work_key: Option<&str>) -> bool {
     let Some(wk) = work_key else {
         return false;
@@ -1049,24 +1049,59 @@ pub fn has_pending_inbox_for_work(data_dir: &Path, game_id: &str, work_key: Opti
         return false;
     }
     let trusted: BTreeSet<String> = cfg.peers.into_iter().map(|p| p.device_id).collect();
-    let local_heads: BTreeSet<String> = crate::save_sets::ensure_game_sets(data_dir, game_id, None)
-        .ok()
-        .map(|idx| {
-            idx.set_ids
-                .iter()
-                .filter_map(|id| crate::save_sets::load_set_meta(data_dir, id))
-                .filter_map(|m| m.head_rev)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut local_sync_set_ids: BTreeSet<String> = BTreeSet::new();
+    let mut known_revs: BTreeSet<String> = BTreeSet::new();
+    if let Ok(idx) = crate::save_sets::ensure_game_sets(data_dir, game_id, None) {
+        for id in &idx.set_ids {
+            if let Some(meta) = crate::save_sets::load_set_meta(data_dir, id) {
+                let ssid = meta.sync_set_id.unwrap_or_else(|| {
+                    if *id == idx.active_set_id {
+                        crate::save_sets::DEFAULT_SET_NAME.to_owned()
+                    } else {
+                        id.clone()
+                    }
+                });
+                local_sync_set_ids.insert(ssid);
+                if let Some(h) = meta.head_rev {
+                    known_revs.insert(h);
+                }
+            }
+            for rev in crate::save_sets::list_set_revisions(data_dir, id) {
+                known_revs.insert(rev.rev_id);
+                if let Some(p) = rev.parent_rev {
+                    known_revs.insert(p);
+                }
+                for ep in rev.extra_parents {
+                    known_revs.insert(ep);
+                }
+            }
+        }
+    }
+    let sync_state = save_sync::load_sync_state(data_dir);
+    let wk_prefix = format!("{wk}::");
+    for (key, list) in &sync_state.set_ancestors {
+        if key.starts_with(&wk_prefix) {
+            for a in list {
+                if !a.rev_id.is_empty() {
+                    known_revs.insert(a.rev_id.clone());
+                }
+            }
+        }
+    }
+    let local_tombs = sync_state.tombstones.get(wk);
     for peer_id in list_inbox_device_ids(data_dir, &trusted) {
         if let Some(doc) = load_inbox_heads(data_dir, &peer_id)
             && let Some(sets) = doc.works.get(wk)
         {
-            for rhead in sets.values() {
-                if rhead.deleted_at.is_some()
-                    || (!rhead.head_rev.is_empty() && !local_heads.contains(&rhead.head_rev))
-                {
+            for (ssid, rhead) in sets {
+                if let Some(del_at) = rhead.deleted_at {
+                    let already_tombstoned = local_tombs
+                        .and_then(|m| m.get(ssid))
+                        .is_some_and(|t| *t >= del_at);
+                    if !already_tombstoned && local_sync_set_ids.contains(ssid) {
+                        return true;
+                    }
+                } else if !rhead.head_rev.is_empty() && !known_revs.contains(&rhead.head_rev) {
                     return true;
                 }
             }
@@ -2227,6 +2262,7 @@ fn handle_incoming_sync(
 
     let mut channel = EncryptedChannel::new(stream, s2c, c2s);
     let cas = CasStore::new(data_dir);
+    let inflight = InflightBlobGuard::new();
 
     while !server_stop.load(Ordering::Acquire) {
         let Ok((req, tail)) = channel.recv_message::<LanRequest>() else {
@@ -2249,6 +2285,7 @@ fn handle_incoming_sync(
             &identity.device_id,
             &client_id,
             games_provider,
+            &inflight,
             req,
             &tail,
         );
@@ -2259,12 +2296,54 @@ fn handle_incoming_sync(
     Ok(())
 }
 
+static INFLIGHT_LAN_BLOBS: std::sync::OnceLock<Mutex<BTreeMap<u64, BTreeSet<String>>>> =
+    std::sync::OnceLock::new();
+static NEXT_LAN_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct InflightBlobGuard(u64);
+
+impl InflightBlobGuard {
+    fn new() -> Self {
+        Self(NEXT_LAN_CONN_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn record(&self, sha256: &str) {
+        let map = INFLIGHT_LAN_BLOBS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(self.0).or_default().insert(sha256.to_owned());
+    }
+}
+
+impl Drop for InflightBlobGuard {
+    fn drop(&mut self) {
+        if let Some(map) = INFLIGHT_LAN_BLOBS.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.0);
+        }
+    }
+}
+
+/// Adds every blob currently uploaded on an active LAN sync connection to `out`
+/// so manual zero-grace GC cannot sweep a blob between `PutBlob` and `PutRev`.
+pub(crate) fn collect_inflight_blobs(out: &mut BTreeSet<String>) {
+    if let Some(map) = INFLIGHT_LAN_BLOBS.get() {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        for set in guard.values() {
+            for sha in set {
+                out.insert(sha.clone());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_rpc_request(
     data_dir: &Path,
     cas: &CasStore,
     self_device_id: &str,
     authenticated_peer_id: &str,
     games_provider: &GamesProvider,
+    inflight: &InflightBlobGuard,
     req: LanRequest,
     tail: &[u8],
 ) -> (LanResponse, Vec<u8>) {
@@ -2327,6 +2406,20 @@ fn handle_rpc_request(
             }
         }
         LanRequest::PutRev { rev } => {
+            // Verify every blob referenced by the manifest is present in CAS
+            // before publishing the revision to rev-cache.
+            for g in &rev.groups {
+                for f in &g.files {
+                    if !save_sync::valid_sha256(&f.sha256) || !cas.has_valid_blob(&f.sha256) {
+                        return (
+                            LanResponse::Err {
+                                message: format!("missing or corrupt blob {}", f.sha256),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
             // Write-once rev-cache prevents overwriting an existing cached revision ID.
             match save_sync::store_cached_remote_revision(data_dir, &rev) {
                 Ok(()) => (LanResponse::PutRevOk, Vec::new()),
@@ -2371,6 +2464,7 @@ fn handle_rpc_request(
                     Vec::new(),
                 );
             }
+            inflight.record(&sha256);
             match cas.put_raw_blob(&sha256, tail) {
                 Ok(_) => (LanResponse::PutBlobOk, Vec::new()),
                 Err(message) => (LanResponse::Err { message }, Vec::new()),

@@ -314,7 +314,6 @@ pub async fn start_game(
                             (host.session.take(), host.view.take())
                         });
                         drop(ended);
-                        drop(files);
                         crate::gamepad::on_pause_or_stop();
                         if let Err(error) =
                             android::set_game_mode(finished_window.app_handle(), false)
@@ -331,6 +330,7 @@ pub async fn start_game(
                             revert_to_set_id,
                             session_gen,
                             None,
+                            Some(files),
                         );
                     }),
                     &host_window.state::<adv_shell::Execution>(),

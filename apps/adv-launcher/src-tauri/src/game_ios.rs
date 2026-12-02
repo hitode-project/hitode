@@ -468,7 +468,6 @@ pub async fn start_game(
                         (host.session.take(), host.view.take())
                     });
                     drop(ended);
-                    drop(files);
                     crate::gamepad::on_pause_or_stop();
                     set_game_mode(false);
                     crate::play::finished(
@@ -481,6 +480,7 @@ pub async fn start_game(
                         revert_to_set_id,
                         session_gen,
                         None,
+                        Some(files),
                     );
                 }),
                 &host_window.state::<adv_shell::Execution>(),
