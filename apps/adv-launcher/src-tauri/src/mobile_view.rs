@@ -10,7 +10,7 @@ use adv_shell::window::{
     MenuBar, MenuCommand, MenuEvent, MenuItem, ViewEvent,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, WebviewWindow};
+use tauri::{Emitter, Manager, WebviewWindow};
 
 #[derive(Clone, Serialize)]
 struct Area {
