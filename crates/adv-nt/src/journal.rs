@@ -22,6 +22,9 @@ use crate::status;
 /// Maximum chronological file events retained before additional mutations
 /// collapse to their parent directories.
 const MAX_EVENTS: usize = 16_384;
+/// Maximum `DirCreated` events retained independently of [`MAX_EVENTS`] so late
+/// directory creation is never dropped after heavy earlier I/O.
+const MAX_DIR_CREATED_EVENTS: usize = 256;
 /// Maximum overflow parent directories recorded beyond [`MAX_EVENTS`].
 const MAX_OVERFLOW_DIRS: usize = 256;
 /// Maximum writable file-section candidates retained in one session.
@@ -42,6 +45,8 @@ const WRITE_OR_DELETE_ACCESS: u32 = 0x5001_0156;
 /// One chronological file-system mutation observed on a host path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalEvent {
+    /// `NtCreateFile(FILE_DIRECTORY_FILE)` created a new directory (`FILE_CREATED`).
+    DirCreated { path: PathBuf },
     /// `NtCreateFile` created (`created == true`), superseded, or overwrote the file.
     CreatedOrOverwritten { path: PathBuf, created: bool },
     /// `NtWriteFile`, `NtWriteFileGather`, or `FILE_END_OF_FILE_INFORMATION`.
@@ -75,12 +80,26 @@ pub struct WriteJournal {
     pub volatile_registry_keys: HashSet<String>,
     pub overflowed_dirs: HashSet<PathBuf>,
     pub revision: u64,
+    dir_created_count: usize,
 }
 
 /// Shared handle placed in `Machine::ext` for the main process and children.
 pub type SharedJournal = Rc<RefCell<WriteJournal>>;
 
 impl WriteJournal {
+    pub fn record_dir_created(&mut self, path: PathBuf) {
+        if matches!(self.events.last(), Some(JournalEvent::DirCreated { path: last }) if *last == path)
+        {
+            return;
+        }
+        if self.dir_created_count >= MAX_DIR_CREATED_EVENTS {
+            return;
+        }
+        self.dir_created_count += 1;
+        self.events.push(JournalEvent::DirCreated { path });
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn record_created_or_overwritten(&mut self, path: PathBuf, created: bool) {
         self.push_event(JournalEvent::CreatedOrOverwritten { path, created });
     }
@@ -171,9 +190,10 @@ impl WriteJournal {
     }
 
     fn push_event(&mut self, event: JournalEvent) {
-        if self.events.len() >= MAX_EVENTS {
+        if self.events.len().saturating_sub(self.dir_created_count) >= MAX_EVENTS {
             let path = match &event {
-                JournalEvent::CreatedOrOverwritten { path, .. }
+                JournalEvent::DirCreated { path }
+                | JournalEvent::CreatedOrOverwritten { path, .. }
                 | JournalEvent::Written { path }
                 | JournalEvent::Deleted { path } => path,
                 JournalEvent::Renamed { to, .. } => to,
@@ -240,6 +260,9 @@ pub(crate) fn on_open(
     }
     let is_dir = options & FILE_DIRECTORY_FILE != 0 || host.is_dir();
     if is_dir {
+        if information == 2 {
+            journal.borrow_mut().record_dir_created(host.to_path_buf());
+        }
         return;
     }
     if created_or_overwritten {
@@ -637,6 +660,16 @@ mod tests {
         journal.record_write(PathBuf::from("/game/extra/overflow.dat"));
         assert_eq!(journal.events.len(), MAX_EVENTS);
         assert!(journal.overflowed_dirs.contains(Path::new("/game/extra")));
+
+        // DirCreated keeps its own small budget so late save-dir creation survives overflow.
+        journal.record_dir_created(PathBuf::from("/game/CustomTitle"));
+        assert_eq!(journal.events.len(), MAX_EVENTS + 1);
+        assert_eq!(
+            journal.events.last(),
+            Some(&JournalEvent::DirCreated {
+                path: PathBuf::from("/game/CustomTitle"),
+            })
+        );
     }
 
     // spec: NT-FILE-6

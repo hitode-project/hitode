@@ -1136,6 +1136,29 @@ pub fn load_active_profile(data_dir: &Path, game_id: &str) -> SaveProfile {
     saves::load_profile(data_dir, game_id)
 }
 
+/// Returns the existing `GameSaveSets` index without creating files on disk.
+fn read_existing_game_sets(data_dir: &Path, game_id: &str) -> Option<GameSaveSets> {
+    let idx_path = game_sets_path(data_dir, game_id).ok()?;
+    let bytes = fs::read(idx_path).ok()?;
+    serde_json::from_slice::<GameSaveSets>(&bytes).ok()
+}
+
+/// Returns the active save set's metadata without creating new files on disk.
+pub fn load_existing_active_set_meta(data_dir: &Path, game_id: &str) -> Option<SaveSetMeta> {
+    let index = read_existing_game_sets(data_dir, game_id)?;
+    load_set_meta(data_dir, &index.active_set_id)
+}
+
+/// Returns the active save set's identifier if a game index exists.
+pub fn active_set_id(data_dir: &Path, game_id: &str) -> Option<String> {
+    read_existing_game_sets(data_dir, game_id).map(|idx| idx.active_set_id)
+}
+
+/// Returns `true` when the game has a pending temporary-set revert pointer.
+pub fn has_temporary_revert(data_dir: &Path, game_id: &str) -> bool {
+    read_existing_game_sets(data_dir, game_id).is_some_and(|idx| idx.temporary_revert_to.is_some())
+}
+
 /// Updates the `SaveProfile` of a specific save set (or active set if `set_id` is None),
 /// keeping the legacy mirror and physical slot ledger (when `roots` provided) up to date.
 pub fn update_set_profile<F>(
@@ -1619,6 +1642,7 @@ fn min_location_depth(anchor: Anchor, path: &str) -> usize {
     };
     let base = match rest {
         [a, b, ..] if a == "appdata" && matches!(b.as_str(), "roaming" | "local" | "locallow") => 3,
+        [a, b, ..] if matches!(a.as_str(), "documents" | "my documents") && b == "my games" => 3,
         [a, ..]
             if matches!(
                 a.as_str(),
@@ -3314,7 +3338,65 @@ pub(crate) fn ensure_groups_in_profile(
         if is_unsafe_import_target(g.hint.anchor, &g.hint.path) {
             continue;
         }
-        let already = profile.locations.iter().any(|l| {
+        let dir_prefix = format!("{}/", g.hint.path.to_ascii_lowercase());
+        let mut absorbed_files: Vec<String> = Vec::new();
+        if g.hint.kind == LocationKind::Directory {
+            let has_split_child = profile.locations.iter().any(|l| {
+                l.shared_split
+                    && l.anchor == g.hint.anchor
+                    && l.path.to_ascii_lowercase().starts_with(&dir_prefix)
+            });
+            if has_split_child {
+                // Keep a cross-game split directory as per-file entries instead of
+                // pushing a Manual Directory that would swallow sibling games and
+                // duplicate snapshots.
+                for f in &g.files {
+                    let full = format!("{}/{}", g.hint.path, f.rel);
+                    if is_unsafe_import_target(g.hint.anchor, &full) {
+                        continue;
+                    }
+                    let exists = profile
+                        .locations
+                        .iter()
+                        .any(|l| l.anchor == g.hint.anchor && l.path.eq_ignore_ascii_case(&full));
+                    if !exists {
+                        profile.locations.push(TrackedLocation {
+                            anchor: g.hint.anchor,
+                            path: full.clone(),
+                            kind: LocationKind::File,
+                            source: TrackSource::Auto,
+                            enabled: true,
+                            observed_files: vec![full],
+                            last_seen_at: now,
+                            write_count: 1,
+                            shared_split: true,
+                        });
+                    }
+                }
+                continue;
+            }
+            profile.locations.retain(|l| {
+                let absorb = l.source == TrackSource::Auto
+                    && !l.shared_split
+                    && l.anchor == g.hint.anchor
+                    && l.path.to_ascii_lowercase().starts_with(&dir_prefix);
+                if absorb {
+                    absorbed_files.extend(l.observed_files.iter().cloned());
+                    if l.kind == LocationKind::File {
+                        absorbed_files.push(l.path.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            profile.candidates.retain(|c| {
+                !(c.anchor == g.hint.anchor
+                    && (c.path.eq_ignore_ascii_case(&g.hint.path)
+                        || c.path.to_ascii_lowercase().starts_with(&dir_prefix)))
+            });
+        }
+        if let Some(existing) = profile.locations.iter_mut().find(|l| {
             l.anchor == g.hint.anchor
                 && (l.path.eq_ignore_ascii_case(&g.hint.path)
                     || (l.kind == LocationKind::Directory
@@ -3322,9 +3404,24 @@ pub(crate) fn ensure_groups_in_profile(
                             .path
                             .to_ascii_lowercase()
                             .starts_with(&format!("{}/", l.path.to_ascii_lowercase()))))
-        });
-        if !already {
-            let observed: Vec<String> = g
+        }) {
+            if !absorbed_files.is_empty() {
+                let mut seen: BTreeSet<String> = existing
+                    .observed_files
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                for f in absorbed_files {
+                    if seen.insert(f.to_ascii_lowercase()) {
+                        existing.observed_files.push(f);
+                    }
+                }
+                existing
+                    .observed_files
+                    .sort_by_key(|a| a.to_ascii_lowercase());
+            }
+        } else {
+            let mut observed: Vec<String> = g
                 .files
                 .iter()
                 .map(|f| match g.hint.kind {
@@ -3332,6 +3429,16 @@ pub(crate) fn ensure_groups_in_profile(
                     LocationKind::File => g.hint.path.clone(),
                 })
                 .collect();
+            if !absorbed_files.is_empty() {
+                let mut seen: BTreeSet<String> =
+                    observed.iter().map(|s| s.to_ascii_lowercase()).collect();
+                for f in absorbed_files {
+                    if seen.insert(f.to_ascii_lowercase()) {
+                        observed.push(f);
+                    }
+                }
+                observed.sort_by_key(|a| a.to_ascii_lowercase());
+            }
             profile.locations.push(TrackedLocation {
                 anchor: g.hint.anchor,
                 path: g.hint.path.clone(),
@@ -7373,6 +7480,117 @@ mod tests {
         assert!(
             actual == expected,
             "save types changed; rerun with UPDATE_SAVE_CONTRACT=1, then update src/lib/saves.svelte.ts and saves-contract.ts"
+        );
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn ensure_groups_in_profile_absorbs_auto_child_files_and_validates_my_games_depth() {
+        let mut profile = SaveProfile {
+            locations: vec![
+                TrackedLocation {
+                    anchor: Anchor::GameDir,
+                    path: "savedatacn/slot01.dat".into(),
+                    kind: LocationKind::File,
+                    source: TrackSource::Auto,
+                    enabled: true,
+                    observed_files: vec!["savedatacn/slot01.dat".into()],
+                    last_seen_at: 1,
+                    write_count: 1,
+                    shared_split: false,
+                },
+                TrackedLocation {
+                    anchor: Anchor::GameDir,
+                    path: "savedatacn/sys.dat".into(),
+                    kind: LocationKind::File,
+                    source: TrackSource::Auto,
+                    enabled: true,
+                    observed_files: vec!["savedatacn/sys.dat".into()],
+                    last_seen_at: 1,
+                    write_count: 1,
+                    shared_split: false,
+                },
+            ],
+            ..SaveProfile::default()
+        };
+        let groups = vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::GameDir,
+                path: "savedatacn".into(),
+                kind: LocationKind::Directory,
+            },
+            files: vec![SnapshotFile {
+                rel: "slot01.dat".into(),
+                sha256: "0".repeat(64),
+                size: 4,
+                mtime_ms: 1,
+            }],
+        }];
+        ensure_groups_in_profile(&mut profile, &groups, 42);
+        assert_eq!(profile.locations.len(), 1);
+        assert_eq!(profile.locations[0].path, "savedatacn");
+        assert_eq!(profile.locations[0].kind, LocationKind::Directory);
+        assert_eq!(
+            profile.locations[0].observed_files,
+            vec!["savedatacn/slot01.dat", "savedatacn/sys.dat"]
+        );
+
+        // Documents/My Games is a shared container requiring depth 3.
+        assert_eq!(
+            min_location_depth(Anchor::UserProfile, "Documents/My Games"),
+            3
+        );
+        assert_eq!(
+            min_location_depth(Anchor::UserProfile, "Public/Documents/My Games"),
+            4
+        );
+
+        // When a shared_split child already exists under the incoming Directory,
+        // keep per-file shared_split entries instead of pushing a Manual Directory.
+        let mut split_profile = SaveProfile {
+            locations: vec![TrackedLocation {
+                anchor: Anchor::UserProfile,
+                path: "AppData/Roaming/StudioX/g1.sav".into(),
+                kind: LocationKind::File,
+                source: TrackSource::Auto,
+                enabled: true,
+                observed_files: vec!["AppData/Roaming/StudioX/g1.sav".into()],
+                last_seen_at: 1,
+                write_count: 1,
+                shared_split: true,
+            }],
+            ..SaveProfile::default()
+        };
+        let split_groups = vec![SnapshotGroup {
+            group_id: "primary".into(),
+            hint: crate::save_archive::GroupHint {
+                anchor: Anchor::UserProfile,
+                path: "AppData/Roaming/StudioX".into(),
+                kind: LocationKind::Directory,
+            },
+            files: vec![
+                SnapshotFile {
+                    rel: "g1.sav".into(),
+                    sha256: "0".repeat(64),
+                    size: 4,
+                    mtime_ms: 1,
+                },
+                SnapshotFile {
+                    rel: "g1_extra.sav".into(),
+                    sha256: "1".repeat(64),
+                    size: 4,
+                    mtime_ms: 1,
+                },
+            ],
+        }];
+        ensure_groups_in_profile(&mut split_profile, &split_groups, 99);
+        assert_eq!(split_profile.locations.len(), 2);
+        assert!(
+            split_profile
+                .locations
+                .iter()
+                .all(|l| l.kind == LocationKind::File && l.shared_split)
         );
     }
 }

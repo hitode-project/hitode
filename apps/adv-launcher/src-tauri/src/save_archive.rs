@@ -727,6 +727,12 @@ pub fn is_protected_asset_path(path: &str) -> bool {
                 | "rpa"
                 | "pck"
                 | "pak"
+                | "nsa"
+                | "sar"
+                | "ns2"
+                | "pfs"
+                | "pack"
+                | "int"
         )
     })
 }

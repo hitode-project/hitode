@@ -19,24 +19,12 @@ use super::{Config, Host, Shared, Time};
 
 /// Single-file size ceiling for automatic inclusion (32 MiB).
 const MAX_AUTO_FILE_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum size of any single unwritten file inside an auto-promoted directory (4 MiB).
-const MAX_UNWRITTEN_FILE_BYTES: u64 = 4 * 1024 * 1024;
-/// Larger single unwritten file ceiling inside explicitly save-named directories (16 MiB).
-const MAX_KNOWN_SAVE_DIR_UNWRITTEN_FILE_BYTES: u64 = 16 * 1024 * 1024;
-/// Maximum combined size of unwritten files inside an auto-promoted `GameDir` directory (16 MiB).
-const MAX_UNWRITTEN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
-/// Maximum combined size of unwritten files inside non-`GameDir` prefix save folders (64 MiB).
-const MAX_PREFIX_UNWRITTEN_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-/// Tighter ceiling for unwritten files inside non-save-named `GameDir` subdirectories (2 MiB).
-const MAX_GAMEDIR_OTHER_UNWRITTEN_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum count of unwritten files inside non-save-named `GameDir` subdirectories.
-const MAX_GAMEDIR_OTHER_UNWRITTEN_FILES: usize = 8;
+/// Maximum size of any single unwritten file inside an auto-promoted directory (16 MiB).
+const MAX_UNWRITTEN_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum total size of an auto-promoted directory (128 MiB).
 const MAX_AUTO_DIR_BYTES: u64 = 128 * 1024 * 1024;
-/// Maximum entries inspected before refusing whole-directory promotion for generic directories.
-const MAX_DIR_INSPECT_ENTRIES: usize = 512;
-/// Maximum entries inspected for explicitly save-named or prefix directories with many save slots.
-const MAX_SAVE_DIR_INSPECT_ENTRIES: usize = 2048;
+/// Maximum entries inspected before truncating directory safety inspection.
+const MAX_DIR_INSPECT_ENTRIES: usize = 2048;
 
 /// Portable logical root for a tracked save location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -294,9 +282,35 @@ pub fn settle_files_and_raw_registry(
         }
     }
 
+    // Map surviving directories created during this session to their anchor-relative paths.
+    let mut created_dirs_by_anchor: BTreeMap<SaveAnchor, HashSet<String>> = BTreeMap::new();
+    for dir in replayed.created_dirs {
+        let canon = canon_or_keep(dir);
+        let canon = context.unreplace(&canon).to_path_buf();
+        if let Some(anchor_path) = map_to_anchor(&canon, context)
+            && !anchor_path.path.is_empty()
+            && !is_system_or_temp_dir(anchor_path.anchor, &anchor_path.path)
+        {
+            created_dirs_by_anchor
+                .entry(anchor_path.anchor)
+                .or_default()
+                .insert(anchor_path.path.to_ascii_lowercase());
+        }
+    }
+
     // Stage 5: Directory safety inspection and promotion per anchor.
+    let empty_created = HashSet::new();
     for (anchor, files) in active_by_anchor {
-        rollup_anchor(anchor, &files, &mut observation.entries, &mut candidate_set);
+        let created_dirs = created_dirs_by_anchor
+            .get(&anchor)
+            .unwrap_or(&empty_created);
+        rollup_anchor(
+            anchor,
+            &files,
+            created_dirs,
+            &mut observation.entries,
+            &mut candidate_set,
+        );
     }
 
     // Sort entries deterministically.
@@ -321,6 +335,7 @@ pub fn settle_files_and_raw_registry(
 struct Replayed {
     surviving_files: Vec<PathBuf>,
     deleted_existing: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
 }
 
 struct FileState {
@@ -375,6 +390,7 @@ fn rebase_child(child: &Path, from_dir: &Path, to_dir: &Path) -> Option<PathBuf>
 fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Replayed {
     let mut state: HashMap<String, FileState> = HashMap::new();
     let mut deleted_existing: HashMap<String, PathBuf> = HashMap::new();
+    let mut created_dirs: HashMap<String, PathBuf> = HashMap::new();
     let mut path_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut tracked_mapped: Vec<TrackedMapped<'_>> = journal
         .mapped_candidates
@@ -394,6 +410,11 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
     // commits, and directory renames resolve without losing state.
     for event in &journal.events {
         match event {
+            JournalEvent::DirCreated { path } => {
+                let eff = resolve_event_path_cached(path, context, &mut path_cache);
+                let key = fold_path_key(&eff);
+                created_dirs.insert(key, eff);
+            }
             JournalEvent::CreatedOrOverwritten { path, created } => {
                 let eff = resolve_event_path_cached(path, context, &mut path_cache);
                 let key = fold_path_key(&eff);
@@ -439,11 +460,36 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
                     let from_key = fold_path_key(&eff_from);
                     if from_key == to_key {
                         if let Some(entry) = state.get_mut(&to_key) {
-                            entry.host = eff_to;
+                            entry.host = eff_to.clone();
+                        }
+                        if let Some(dir) = created_dirs.get_mut(&to_key) {
+                            *dir = eff_to;
                         }
                         continue;
                     }
                     let from_prefix = format!("{from_key}/");
+                    let to_prefix = format!("{to_key}/");
+                    // Clear any stale created-dir provenance at the destination before
+                    // moving `from_key`'s provenance over so renaming a pre-existing dir
+                    // onto a previously created path never falsely inherits `DirCreated`.
+                    created_dirs.retain(|k, _| k != &to_key && !k.starts_with(&to_prefix));
+                    if created_dirs.remove(&from_key).is_some() {
+                        created_dirs.insert(to_key.clone(), eff_to.clone());
+                    }
+                    let moved_created_dirs: Vec<PathBuf> = created_dirs
+                        .keys()
+                        .filter(|k| k.starts_with(&from_prefix))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .filter_map(|k| created_dirs.remove(&k))
+                        .collect();
+                    for old_dir in moved_created_dirs {
+                        if let Some(new_dir) = rebase_child(&old_dir, &eff_from, &eff_to) {
+                            let new_key = fold_path_key(&new_dir);
+                            created_dirs.insert(new_key, new_dir);
+                        }
+                    }
                     let moved_children: Vec<(String, FileState)> = state
                         .keys()
                         .filter(|k| k.starts_with(&from_prefix))
@@ -548,8 +594,12 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
             JournalEvent::Deleted { path } => {
                 let eff = resolve_event_path_cached(path, context, &mut path_cache);
                 let key = fold_path_key(&eff);
+                let was_created_dir = created_dirs.remove(&key).is_some();
+                let dir_prefix = format!("{key}/");
+                created_dirs.retain(|k, _| !k.starts_with(&dir_prefix));
                 match state.remove(&key) {
                     Some(removed) if removed.created => {}
+                    _ if was_created_dir => {}
                     _ => {
                         deleted_existing.insert(key, eff);
                     }
@@ -582,10 +632,18 @@ fn replay_events(journal: &WriteJournal, context: &SaveTrackingContext) -> Repla
         .into_values()
         .filter(|path| fs::symlink_metadata(path).is_err())
         .collect();
+    let created_dirs = created_dirs
+        .into_values()
+        .filter(|path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        })
+        .collect();
 
     Replayed {
         surviving_files,
         deleted_existing,
+        created_dirs,
     }
 }
 
@@ -884,17 +942,26 @@ fn min_dir_depth(anchor: SaveAnchor, dir: &str) -> usize {
             } else {
                 (0, &parts[..])
             };
-            let base = if trimmed
+            let is_appdata_sub = trimmed
                 .first()
                 .is_some_and(|p| p.eq_ignore_ascii_case("appdata"))
                 && trimmed.get(1).is_some_and(|p| {
                     p.eq_ignore_ascii_case("roaming")
                         || p.eq_ignore_ascii_case("local")
                         || p.eq_ignore_ascii_case("locallow")
-                }) {
+                });
+            let is_my_games = trimmed.first().is_some_and(|p| {
+                p.eq_ignore_ascii_case("documents") || p.eq_ignore_ascii_case("my documents")
+            }) && trimmed
+                .get(1)
+                .is_some_and(|p| p.eq_ignore_ascii_case("my games"));
+            let base = if is_appdata_sub || is_my_games {
                 3
             } else if trimmed.first().is_some_and(|p| {
-                p.eq_ignore_ascii_case("documents") || p.eq_ignore_ascii_case("saved games")
+                p.eq_ignore_ascii_case("appdata")
+                    || p.eq_ignore_ascii_case("documents")
+                    || p.eq_ignore_ascii_case("my documents")
+                    || p.eq_ignore_ascii_case("saved games")
             }) {
                 2
             } else {
@@ -951,6 +1018,12 @@ fn is_unwritten_asset_ext(ext: &str) -> bool {
             | "ypf"
             | "cpk"
             | "rpa"
+            | "nsa"
+            | "sar"
+            | "ns2"
+            | "pfs"
+            | "pack"
+            | "int"
             | "ogg"
             | "wav"
             | "mp3"
@@ -965,6 +1038,7 @@ fn is_unwritten_asset_ext(ext: &str) -> bool {
             | "wmv"
             | "ogv"
             | "webm"
+            | "omv"
             | "hlsl"
             | "fx"
             | "cso"
@@ -972,90 +1046,53 @@ fn is_unwritten_asset_ext(ext: &str) -> bool {
     )
 }
 
-/// Returns `true` when the leaf directory name clearly denotes a save folder,
-/// including localized and fan-patch variants such as `savedatacn`,
-/// `savedata_chs`, `save_cn`, `userdata_cn`, or `krkr_savedata`.
+/// Script extensions rejected when unwritten ONLY if the game did not itself
+/// write that extension in the inspected directory (preserves rare engines
+/// that serialize saves as `.tjs` or `.lua`).
+fn is_unwritten_script_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "ks" | "tjs" | "lua" | "py" | "rpy" | "rpyc" | "js" | "ts"
+    )
+}
+
+/// Transient noise extensions dropped by `classify_file` and ignored when
+/// checking unwritten files during directory inspection.
+fn is_transient_noise_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "tmp" | "temp" | "log" | "dmp" | "mdmp" | "lock" | "lck"
+    )
+}
+
+/// Returns `true` when the leaf directory name unambiguously denotes a save
+/// folder (e.g. `savedata`, `savedatacn`, `save_cn`, `svdata`, `userdata`,
+/// `krkr_savedata`, `存档`, `セーブデータ`).
 pub fn is_known_save_dir_name(rel_dir: &str) -> bool {
     let leaf = rel_dir.rsplit('/').next().unwrap_or(rel_dir);
-    let lower = leaf.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "save"
-            | "saves"
-            | "sav"
-            | "saved"
-            | "savedata"
-            | "save_data"
-            | "save-data"
-            | "userdata"
-            | "user_data"
-            | "user-data"
-            | "savedgames"
-            | "saved_games"
-            | "saved-games"
-    ) {
+    if leaf.contains("存档") || leaf.contains("存檔") || leaf.contains("セーブ") {
         return true;
     }
-    if [
-        "savedata",
-        "save_data",
-        "save-data",
-        "userdata",
-        "user_data",
-        "user-data",
-        "savedgames",
-        "saved_games",
-        "saved-games",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
+    let lower = leaf.to_ascii_lowercase();
+    if lower == "sav"
+        || lower.starts_with("sav_")
+        || lower.starts_with("sav-")
+        || lower.contains("savedat")
+        || lower.contains("save_data")
+        || lower.contains("save-data")
+        || lower.contains("svdata")
+        || lower.contains("userdata")
+        || lower.contains("user_data")
+        || lower.contains("user-data")
+        || lower.contains("savedgames")
+        || lower.contains("saved_games")
+        || lower.contains("saved-games")
+        || lower.ends_with("save")
+        || lower.ends_with("saves")
     {
         return true;
     }
-    for stem in ["save", "saves", "sav"] {
-        if let Some(rest) = lower.strip_prefix(stem)
-            && !rest.is_empty()
-            && (rest.starts_with(['_', '-', '.'])
-                || rest.bytes().all(|b| b.is_ascii_digit())
-                || matches!(
-                    rest,
-                    "cn" | "chs"
-                        | "cht"
-                        | "zh"
-                        | "sc"
-                        | "tc"
-                        | "en"
-                        | "eng"
-                        | "jp"
-                        | "jpn"
-                        | "kr"
-                        | "kor"
-                        | "hd"
-                        | "steam"
-                        | "plus"
-                        | "ex"
-                        | "dx"
-                        | "new"
-                        | "data"
-                ))
-        {
-            return true;
-        }
-    }
-    [
-        "_savedata",
-        "-savedata",
-        "_save_data",
-        "-save-data",
-        "_save",
-        "-save",
-        "_saves",
-        "-saves",
-        "_userdata",
-        "-userdata",
-    ]
-    .iter()
-    .any(|suffix| lower.ends_with(suffix))
+    lower.starts_with("save") && !lower.starts_with("saver") && !lower.starts_with("saving")
 }
 
 fn is_os_junk_filename(lower_name: &str) -> bool {
@@ -1063,6 +1100,22 @@ fn is_os_junk_filename(lower_name: &str) -> bool {
         lower_name,
         "thumbs.db" | ".ds_store" | "desktop.ini" | "icon\r"
     )
+}
+
+/// Normalizes a lowercased filename's extension for type-closure comparison:
+/// pure-digit slot extensions (`.000`, `.001`, `.099`) share one equivalence
+/// class, and extensionless files map to `""`.
+fn ext_family_key(lower_name: &str) -> String {
+    match lower_name.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() => {
+            if ext.bytes().all(|b| b.is_ascii_digit()) {
+                "<digits>".to_owned()
+            } else {
+                ext.to_owned()
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 fn all_nonempty_subdirs_have_writes(
@@ -1096,14 +1149,31 @@ fn all_nonempty_subdirs_have_writes(
     true
 }
 
+/// Returns `true` when `(anchor, rel_dir)` on disk satisfies all physical
+/// safety invariants (`WINE-SES-16`) and at least one ownership principle
+/// (zero-risk provenance, explicit save-folder stem, or multi-file write-type
+/// closure) to be promoted or consolidated as a whole-directory save location.
+pub fn is_safe_save_directory(
+    anchor: SaveAnchor,
+    rel_dir: &str,
+    host_dir: &Path,
+    active_rel_files: &HashSet<String>,
+    dir_created: bool,
+) -> bool {
+    inspect_directory_safety(anchor, rel_dir, host_dir, active_rel_files, dir_created)
+        == DirSafety::Safe
+}
+
 fn inspect_directory_safety(
     anchor: SaveAnchor,
     rel_dir: &str,
     host_dir: &Path,
     active_rel_files: &HashSet<String>,
+    dir_created: bool,
 ) -> DirSafety {
     let depth = rel_dir.split('/').filter(|s| !s.is_empty()).count();
-    if depth < min_dir_depth(anchor, rel_dir) {
+    let min_depth = min_dir_depth(anchor, rel_dir);
+    if depth < min_depth {
         return DirSafety::Unsafe;
     }
     let Ok(meta) = fs::symlink_metadata(host_dir) else {
@@ -1113,53 +1183,63 @@ fn inspect_directory_safety(
         return DirSafety::Unsafe;
     }
 
+    let external_user_anchor = matches!(anchor, SaveAnchor::UserProfile | SaveAnchor::ProgramData);
     let known_save_dir = is_known_save_dir_name(rel_dir);
     let active_lower: HashSet<String> = active_rel_files
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    // For generic directories (such as `AppData/Roaming/Brand/` or `GameDir/system/`),
-    // never promote when untouched non-empty subdirectories exist. Explicitly save-named
-    // directories (like `savedata` or `savedatacn`) may legitimately contain untouched
-    // slot/thumbnail subfolders; their contents are still recursively inspected below.
-    if !known_save_dir && !all_nonempty_subdirs_have_writes(host_dir, rel_dir, &active_lower) {
+    let dir_prefix = format!("{}/", rel_dir.to_ascii_lowercase());
+    let written_in_dir = active_lower
+        .iter()
+        .filter(|p| p.starts_with(&dir_prefix))
+        .count();
+    if written_in_dir == 0 {
         return DirSafety::Unsafe;
     }
 
-    let dir_prefix = format!("{}/", rel_dir.to_ascii_lowercase());
-    let active_exts: HashSet<String> = active_lower
-        .iter()
-        .filter(|p| p.starts_with(&dir_prefix))
-        .filter_map(|p| {
-            let file_name = p.rsplit('/').next()?;
-            file_name.rsplit_once('.').map(|(_, ext)| ext.to_owned())
-        })
-        .collect();
-    let strict_gamedir_extensions = anchor == SaveAnchor::GameDir && !known_save_dir;
-    let max_entries = if known_save_dir || anchor != SaveAnchor::GameDir {
-        MAX_SAVE_DIR_INSPECT_ENTRIES
+    let any_child_subdir_has_writes = active_lower.iter().any(|p| {
+        p.strip_prefix(&dir_prefix)
+            .is_some_and(|rest| rest.contains('/'))
+    });
+    // Subdirectory isolation:
+    // - Shared prefix roots at `depth == min_depth` (e.g. `AppData/Roaming/Brand`
+    //   or `Documents/SaveData`) NEVER swallow untouched sibling subdirs.
+    // - Deeper external dirs (`depth > min_depth`) allow untouched slot subdirs
+    //   when created at runtime, explicitly save-named, or another child subdir
+    //   was written.
+    // - `GameDir`/`ProgramFiles`/`DriveCRoot` allow untouched slot subdirs only
+    //   when created at runtime, explicitly save-named, or part of a multi-file
+    //   write that already touched a sibling subdir.
+    let allow_untouched_subdirs = if external_user_anchor {
+        depth > min_depth && (dir_created || known_save_dir || any_child_subdir_has_writes)
     } else {
-        MAX_DIR_INSPECT_ENTRIES
+        dir_created || known_save_dir || (written_in_dir >= 2 && any_child_subdir_has_writes)
     };
-    let max_unwritten_file = if known_save_dir {
-        MAX_KNOWN_SAVE_DIR_UNWRITTEN_FILE_BYTES
-    } else {
-        MAX_UNWRITTEN_FILE_BYTES
-    };
-    let max_unwritten_total = if known_save_dir {
-        MAX_AUTO_DIR_BYTES
-    } else if anchor != SaveAnchor::GameDir {
-        MAX_PREFIX_UNWRITTEN_TOTAL_BYTES
-    } else {
-        MAX_UNWRITTEN_TOTAL_BYTES
-    };
+    if !allow_untouched_subdirs
+        && !all_nonempty_subdirs_have_writes(host_dir, rel_dir, &active_lower)
+    {
+        return DirSafety::Unsafe;
+    }
+
+    let mut active_ext_keys: HashSet<String> = HashSet::new();
+    let mut active_raw_exts: HashSet<String> = HashSet::new();
+    for p in active_lower.iter().filter(|p| p.starts_with(&dir_prefix)) {
+        if let Some(file_name) = p.rsplit('/').next() {
+            active_ext_keys.insert(ext_family_key(file_name));
+            if let Some((_, ext)) = file_name.rsplit_once('.') {
+                active_raw_exts.insert(ext.to_owned());
+            }
+        }
+    }
 
     let mut stack: Vec<(PathBuf, String)> = vec![(host_dir.to_path_buf(), rel_dir.to_owned())];
     let mut visited = 0usize;
     let mut unwritten_files = 0usize;
-    let mut unwritten_bytes = 0u64;
+    let mut all_unwritten_covered = true;
     let mut total_bytes = 0u64;
     let mut too_large = false;
+    let mut truncated = false;
 
     while let Some((dir, rel_prefix)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -1170,8 +1250,9 @@ fn inspect_directory_safety(
                 return DirSafety::Unsafe;
             };
             visited += 1;
-            if visited > max_entries {
-                return DirSafety::Unsafe;
+            if visited > MAX_DIR_INSPECT_ENTRIES {
+                truncated = true;
+                break;
             }
             let Ok(kind) = entry.file_type() else {
                 return DirSafety::Unsafe;
@@ -1190,6 +1271,9 @@ fn inspect_directory_safety(
                     continue;
                 }
                 let ext = lower.rsplit_once('.').map(|(_, ext)| ext);
+                if ext.is_some_and(is_transient_noise_ext) {
+                    continue;
+                }
                 if ext.is_some_and(is_executable_or_system_ext) {
                     return DirSafety::Unsafe;
                 }
@@ -1201,22 +1285,17 @@ fn inspect_directory_safety(
                     if ext.is_some_and(is_unwritten_asset_ext) {
                         return DirSafety::Unsafe;
                     }
+                    if ext
+                        .is_some_and(|e| is_unwritten_script_ext(e) && !active_raw_exts.contains(e))
+                    {
+                        return DirSafety::Unsafe;
+                    }
+                    if len > MAX_UNWRITTEN_FILE_BYTES {
+                        return DirSafety::Unsafe;
+                    }
                     unwritten_files += 1;
-                    if len > max_unwritten_file {
-                        return DirSafety::Unsafe;
-                    }
-                    unwritten_bytes = unwritten_bytes.saturating_add(len);
-                    if unwritten_bytes > max_unwritten_total {
-                        return DirSafety::Unsafe;
-                    }
-                    if strict_gamedir_extensions {
-                        let ext_matches = ext.is_some_and(|e| active_exts.contains(e));
-                        if !ext_matches
-                            || unwritten_files > MAX_GAMEDIR_OTHER_UNWRITTEN_FILES
-                            || unwritten_bytes > MAX_GAMEDIR_OTHER_UNWRITTEN_BYTES
-                        {
-                            return DirSafety::Unsafe;
-                        }
+                    if !active_ext_keys.contains(&ext_family_key(&lower)) {
+                        all_unwritten_covered = false;
                     }
                 }
                 total_bytes = total_bytes.saturating_add(len);
@@ -1225,7 +1304,29 @@ fn inspect_directory_safety(
                 }
             }
         }
+        if truncated {
+            break;
+        }
     }
+
+    if truncated {
+        // An incomplete walk cannot prove Principle C type closure or absence of
+        // executables beyond the inspection cap; only Principle A/B may surface a
+        // `LargeDirectory` candidate.
+        return if dir_created || external_user_anchor || known_save_dir {
+            DirSafety::TooLarge
+        } else {
+            DirSafety::Unsafe
+        };
+    }
+
+    let principle_a = dir_created || unwritten_files == 0 || external_user_anchor;
+    let principle_b = known_save_dir;
+    let principle_c = written_in_dir >= 2 && all_unwritten_covered;
+    if !(principle_a || principle_b || principle_c) {
+        return DirSafety::Unsafe;
+    }
+
     if too_large {
         DirSafety::TooLarge
     } else {
@@ -1254,6 +1355,7 @@ fn dir_host_map(files: &BTreeMap<String, PathBuf>) -> HashMap<String, PathBuf> {
 fn rollup_anchor(
     anchor: SaveAnchor,
     files: &BTreeMap<String, PathBuf>,
+    created_dirs: &HashSet<String>,
     out: &mut Vec<ObservedEntry>,
     candidates: &mut BTreeMap<(SaveAnchor, String, SaveEntryKind), CandidateReason>,
 ) {
@@ -1273,8 +1375,9 @@ fn rollup_anchor(
             kept_files.extend(group.iter().cloned());
             continue;
         }
+        let dir_created = created_dirs.contains(&parent.to_ascii_lowercase());
         let safety = dir_hosts.get(parent).map_or(DirSafety::Unsafe, |host_dir| {
-            inspect_directory_safety(anchor, parent, host_dir, &active_set)
+            inspect_directory_safety(anchor, parent, host_dir, &active_set, dir_created)
         });
         match safety {
             DirSafety::Safe => {
@@ -1296,39 +1399,63 @@ fn rollup_anchor(
         }
     }
 
-    // Merge nested promoted subdirectories upward (e.g. `savedata/slot01` +
-    // `savedata/slot02` -> `savedata`) only when the parent passes safety AND
-    // either has a direct written file or every non-empty child dir on disk was
-    // touched in this session (prevents swallowing sibling games under `Brand/`).
+    // Merge nested directories upward (e.g. `savedata/slot01` + `savedata/slot02`
+    // -> `savedata`, or newly created `CustomTitle/` over `CustomTitle/slot01`, or
+    // multi-subdir Principle C over `CustomTitle/slot01` + `CustomTitle/slot02/a.sav`)
+    // whenever the parent passes safety inspection.
     loop {
-        let mut parent_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut parent_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for dir in promoted_dirs.keys() {
             if let Some(up) = parent_rel(dir)
                 && !up.is_empty()
             {
-                parent_groups.entry(up).or_default().push(dir.clone());
+                parent_groups.entry(up).or_default().insert(dir.clone());
+            }
+        }
+        for file in &kept_files {
+            if let Some(child_dir) = parent_rel(file)
+                && let Some(up) = parent_rel(&child_dir)
+                && !up.is_empty()
+            {
+                parent_groups.entry(up).or_default().insert(child_dir);
             }
         }
         let mut merged_any = false;
         for (up, children) in parent_groups {
             let has_direct_file = by_parent.contains_key(&up);
-            if children.len() < 2 && !has_direct_file && !is_known_save_dir_name(&up) {
+            let is_created = created_dirs.contains(&up.to_ascii_lowercase());
+            if children.len() < 2 && !has_direct_file && !is_created && !is_known_save_dir_name(&up)
+            {
                 continue;
             }
             let Some(host_up) = dir_hosts.get(&up) else {
                 continue;
             };
-            if inspect_directory_safety(anchor, &up, host_up, &active_set) != DirSafety::Safe {
+            if inspect_directory_safety(anchor, &up, host_up, &active_set, is_created)
+                != DirSafety::Safe
+            {
                 continue;
             }
             let mut combined: BTreeSet<String> = promoted_dirs.remove(&up).unwrap_or_default();
-            for child in children {
-                if let Some(child_files) = promoted_dirs.remove(&child) {
+            for child in &children {
+                if let Some(child_files) = promoted_dirs.remove(child) {
                     combined.extend(child_files);
                 }
             }
-            promoted_dirs.insert(up, combined);
-            merged_any = true;
+            let up_prefix = format!("{}/", up.to_ascii_lowercase());
+            let absorbed_kept: Vec<String> = kept_files
+                .iter()
+                .filter(|f| f.to_ascii_lowercase().starts_with(&up_prefix))
+                .cloned()
+                .collect();
+            for file in absorbed_kept {
+                kept_files.remove(&file);
+                combined.insert(file);
+            }
+            if !combined.is_empty() {
+                promoted_dirs.insert(up, combined);
+                merged_any = true;
+            }
         }
         if !merged_any {
             break;
@@ -2239,45 +2366,315 @@ mod tests {
     fn localized_savedatacn_with_many_slots_subfolders_and_ds_store_promotes_to_directory() {
         assert!(is_known_save_dir_name("savedata"));
         assert!(is_known_save_dir_name("savedatacn"));
+        assert!(is_known_save_dir_name("savedat"));
+        assert!(is_known_save_dir_name("savedat_cn"));
+        assert!(is_known_save_dir_name("svdata"));
+        assert!(is_known_save_dir_name("cnsave"));
+        assert!(is_known_save_dir_name("cnsavedata"));
         assert!(is_known_save_dir_name("SaveData_CHS"));
         assert!(is_known_save_dir_name("save_cn"));
+        assert!(is_known_save_dir_name("savetw"));
         assert!(is_known_save_dir_name("krkr_savedata"));
+        assert!(is_known_save_dir_name("存档"));
+        assert!(is_known_save_dir_name("汉化存档"));
+        assert!(is_known_save_dir_name("セーブデータ"));
         assert!(!is_known_save_dir_name("system"));
         assert!(!is_known_save_dir_name("data"));
         assert!(!is_known_save_dir_name("saver"));
         assert!(!is_known_save_dir_name("saving"));
+        assert!(!is_known_save_dir_name("savior"));
+        assert!(!is_known_save_dir_name("canvas"));
 
         let root = unique_dir("savedatacn");
         let game = root.join("game");
         let drive_c = root.join("drive_c");
         let save_cn = game.join("savedatacn");
+        let custom_title_dir = game.join("CustomTitle");
         fs::create_dir_all(save_cn.join("slot01")).unwrap();
         fs::create_dir_all(save_cn.join("slot02")).unwrap();
+        fs::create_dir_all(&custom_title_dir).unwrap();
         fs::create_dir_all(&drive_c).unwrap();
 
-        // Populate 12 pre-existing mixed-extension save files + macOS .DS_Store + untouched slot02.
+        // Populate 12 pre-existing mixed-extension save files + macOS .DS_Store + transient .log + untouched slot02.
         fs::write(save_cn.join(".DS_Store"), b"finder").unwrap();
+        fs::write(save_cn.join("engine.log"), b"log").unwrap();
         for i in 0..12 {
             fs::write(save_cn.join(format!("save{i:02}.dat")), b"slot").unwrap();
             fs::write(save_cn.join(format!("thumb{i:02}.bmp")), b"BM").unwrap();
+            fs::write(custom_title_dir.join(format!("slot{i:02}.sav")), b"s").unwrap();
+            fs::write(custom_title_dir.join(format!("slot{i:02}.png")), b"png").unwrap();
         }
         fs::write(save_cn.join("slot02/data.sav"), b"old-slot").unwrap();
         fs::write(save_cn.join("slot01/data.sav"), b"new-slot").unwrap();
+        fs::write(custom_title_dir.join("global.cfg"), b"cfg").unwrap();
 
         let mut journal = WriteJournal::default();
         journal.record_write(save_cn.join("slot01/data.sav"));
+        journal.record_write(custom_title_dir.join("global.cfg"));
+
+        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let obs = settle_files_and_raw_registry(&journal, &ctx, None);
+
+        // `savedatacn` promotes cleanly via Principle B; pre-existing custom-named
+        // `CustomTitle` with only 1 config file written stays a safe single File.
+        assert_eq!(
+            obs.entries,
+            vec![
+                ObservedEntry {
+                    anchor: SaveAnchor::GameDir,
+                    path: "CustomTitle/global.cfg".into(),
+                    kind: SaveEntryKind::File,
+                    observed_files: vec!["CustomTitle/global.cfg".into()],
+                },
+                ObservedEntry {
+                    anchor: SaveAnchor::GameDir,
+                    path: "savedatacn".into(),
+                    kind: SaveEntryKind::Directory,
+                    observed_files: vec!["savedatacn/slot01/data.sav".into()],
+                },
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: WINE-SES-16
+    #[test]
+    fn principle_a_dir_created_rename_and_empty_gamedir_promote_any_name() {
+        let root = unique_dir("principle-a");
+        let game = root.join("game");
+        let drive_c = root.join("drive_c");
+        let custom_studio = game.join("CustomStudio");
+        let custom_empty = game.join("CustomEmpty");
+        fs::create_dir_all(custom_studio.join("slot01")).unwrap();
+        fs::create_dir_all(&custom_empty).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+
+        fs::write(custom_studio.join("slot01/data.sav"), b"s").unwrap();
+        fs::write(custom_empty.join("sys.dat"), b"d").unwrap();
+        // Transient noise files inside an empty pre-shipped dir must not block Principle A.
+        fs::write(custom_empty.join("engine.log"), b"log").unwrap();
+        fs::write(custom_empty.join(".DS_Store"), b"finder").unwrap();
+
+        let mut journal = WriteJournal::default();
+        // Directory created under a temporary name and renamed to `CustomStudio` before writes.
+        journal.record_dir_created(game.join("StudioTemp"));
+        journal.record_rename(Some(game.join("StudioTemp")), custom_studio.clone());
+        journal.record_dir_created(custom_studio.join("slot01"));
+        journal.record_write(custom_studio.join("slot01/data.sav"));
+        // Pre-existing empty custom directory receives a single write.
+        journal.record_write(custom_empty.join("sys.dat"));
 
         let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
         let obs = settle_files_and_raw_registry(&journal, &ctx, None);
 
         assert_eq!(
             obs.entries,
-            vec![ObservedEntry {
-                anchor: SaveAnchor::GameDir,
-                path: "savedatacn".into(),
-                kind: SaveEntryKind::Directory,
-                observed_files: vec!["savedatacn/slot01/data.sav".into()],
-            }]
+            vec![
+                ObservedEntry {
+                    anchor: SaveAnchor::GameDir,
+                    path: "CustomEmpty".into(),
+                    kind: SaveEntryKind::Directory,
+                    observed_files: vec!["CustomEmpty/sys.dat".into()],
+                },
+                ObservedEntry {
+                    anchor: SaveAnchor::GameDir,
+                    path: "CustomStudio".into(),
+                    kind: SaveEntryKind::Directory,
+                    observed_files: vec!["CustomStudio/slot01/data.sav".into()],
+                },
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: WINE-SES-16
+    #[test]
+    fn principle_c_write_type_closure_covers_custom_digits_noext_and_multi_subdir() {
+        let root = unique_dir("principle-c");
+        let game = root.join("game");
+        let drive_c = root.join("drive_c");
+        let title_one = game.join("TitleOne");
+        let title_digits = game.join("TitleDigits");
+        let title_noext = game.join("TitleNoExt");
+        let title_slots = game.join("TitleSlots");
+        fs::create_dir_all(&title_one).unwrap();
+        fs::create_dir_all(&title_digits).unwrap();
+        fs::create_dir_all(&title_noext).unwrap();
+        fs::create_dir_all(title_slots.join("slot01")).unwrap();
+        fs::create_dir_all(title_slots.join("slot02")).unwrap();
+        fs::create_dir_all(title_slots.join("slot03")).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+
+        for i in 0..20 {
+            fs::write(title_one.join(format!("save{i:02}.sav")), b"s").unwrap();
+            fs::write(title_one.join(format!("thumb{i:02}.bmp")), b"b").unwrap();
+            fs::write(title_digits.join(format!("save.{i:03}")), b"n").unwrap();
+            fs::write(title_noext.join(format!("save{i:02}")), b"x").unwrap();
+        }
+        for slot in ["slot01", "slot02", "slot03"] {
+            fs::write(title_slots.join(format!("{slot}/data.sav")), b"s").unwrap();
+            fs::write(title_slots.join(format!("{slot}/thumb.bmp")), b"b").unwrap();
+        }
+
+        let mut journal = WriteJournal::default();
+        journal.record_write(title_one.join("save00.sav"));
+        journal.record_write(title_one.join("thumb00.bmp"));
+        journal.record_write(title_digits.join("save.000"));
+        journal.record_write(title_digits.join("save.001"));
+        journal.record_write(title_noext.join("save00"));
+        journal.record_write(title_noext.join("save01"));
+        // slot01 promotes individually; slot02 only writes data.sav (stays kept_files) while
+        // slot03 is untouched -> upward merge must still evaluate and promote `TitleSlots`.
+        journal.record_write(title_slots.join("slot01/data.sav"));
+        journal.record_write(title_slots.join("slot01/thumb.bmp"));
+        journal.record_write(title_slots.join("slot02/data.sav"));
+
+        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let obs = settle_files_and_raw_registry(&journal, &ctx, None);
+
+        let dir_paths: Vec<(&str, SaveEntryKind)> = obs
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.kind))
+            .collect();
+        assert_eq!(
+            dir_paths,
+            vec![
+                ("TitleDigits", SaveEntryKind::Directory),
+                ("TitleNoExt", SaveEntryKind::Directory),
+                ("TitleOne", SaveEntryKind::Directory),
+                ("TitleSlots", SaveEntryKind::Directory),
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: WINE-SES-16
+    #[test]
+    fn counterexamples_protect_unpacked_assets_databases_drive_c_and_shared_roots() {
+        let root = unique_dir("counterexamples");
+        let game = root.join("game");
+        let drive_c = root.join("drive_c");
+
+        // C1: `GameDir/data/` writes 2 files alongside unpacked `.png` CGs & untouched `data/cg/`.
+        let data_dir = game.join("data");
+        fs::create_dir_all(data_dir.join("cg")).unwrap();
+        fs::write(data_dir.join("config.ini"), b"a=1").unwrap();
+        fs::write(data_dir.join("global.dat"), b"g").unwrap();
+        fs::write(data_dir.join("cg/01.png"), b"png").unwrap();
+
+        // C2: `GameDir/www/data/` writes 1 `.json` alongside 20 `.json` database files.
+        let www_data = game.join("www/data");
+        fs::create_dir_all(&www_data).unwrap();
+        for i in 0..20 {
+            fs::write(www_data.join(format!("Map{i:03}.json")), b"{}").unwrap();
+        }
+        fs::write(www_data.join("user.json"), b"{}").unwrap();
+
+        // C4: `Documents/SaveData/` at min_dir_depth with untouched sibling `GameB`.
+        let doc_saves_a = drive_c.join("users/player/Documents/SaveData/GameA");
+        let doc_saves_b = drive_c.join("users/player/Documents/SaveData/GameB");
+        fs::create_dir_all(&doc_saves_a).unwrap();
+        fs::create_dir_all(&doc_saves_b).unwrap();
+        fs::write(doc_saves_a.join("slot01.dat"), b"a").unwrap();
+        fs::write(doc_saves_b.join("slot01.dat"), b"b").unwrap();
+
+        // `Documents/My Games/` (depth 3) and `AppData/` (depth 2) are shared containers.
+        let my_games = drive_c.join("users/player/Documents/My Games");
+        fs::create_dir_all(&my_games).unwrap();
+        fs::write(my_games.join("loose.dat"), b"m").unwrap();
+        let appdata_root = drive_c.join("users/player/AppData");
+        fs::create_dir_all(&appdata_root).unwrap();
+        fs::write(appdata_root.join("loose.dat"), b"a").unwrap();
+
+        // DriveCRoot (`C:\StudioX\Title\data`) gets the same strict protection as GameDir.
+        let drive_c_data = drive_c.join("StudioX/Title/data");
+        fs::create_dir_all(&drive_c_data).unwrap();
+        fs::write(drive_c_data.join("config.ini"), b"a").unwrap();
+        fs::write(drive_c_data.join("global.dat"), b"b").unwrap();
+        fs::write(drive_c_data.join("sprite.png"), b"png").unwrap();
+
+        // M6: Unwritten `.tjs` blocks `system/`, while active `.tjs` saves promote `TjsSaves/`.
+        let system = game.join("system");
+        let tjs_saves = game.join("TjsSaves");
+        fs::create_dir_all(&system).unwrap();
+        fs::create_dir_all(&tjs_saves).unwrap();
+        fs::write(system.join("config.ini"), b"1").unwrap();
+        fs::write(system.join("window.ini"), b"2").unwrap();
+        fs::write(system.join("init.tjs"), b"script").unwrap();
+        fs::write(tjs_saves.join("save01.tjs"), b"s1").unwrap();
+        fs::write(tjs_saves.join("save02.tjs"), b"s2").unwrap();
+        fs::write(tjs_saves.join("save03.tjs"), b"s3").unwrap();
+
+        let mut journal = WriteJournal::default();
+        journal.record_write(data_dir.join("config.ini"));
+        journal.record_write(data_dir.join("global.dat"));
+        journal.record_write(www_data.join("user.json"));
+        journal.record_write(doc_saves_a.join("slot01.dat"));
+        journal.record_write(my_games.join("loose.dat"));
+        journal.record_write(appdata_root.join("loose.dat"));
+        journal.record_write(drive_c_data.join("config.ini"));
+        journal.record_write(drive_c_data.join("global.dat"));
+        journal.record_write(system.join("config.ini"));
+        journal.record_write(system.join("window.ini"));
+        journal.record_write(tjs_saves.join("save01.tjs"));
+        journal.record_write(tjs_saves.join("save02.tjs"));
+
+        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let obs = settle_files_and_raw_registry(&journal, &ctx, None);
+
+        let actual: Vec<(SaveAnchor, &str, SaveEntryKind)> = obs
+            .entries
+            .iter()
+            .map(|e| (e.anchor, e.path.as_str(), e.kind))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (SaveAnchor::GameDir, "TjsSaves", SaveEntryKind::Directory),
+                (SaveAnchor::GameDir, "data/config.ini", SaveEntryKind::File),
+                (SaveAnchor::GameDir, "data/global.dat", SaveEntryKind::File),
+                (
+                    SaveAnchor::GameDir,
+                    "system/config.ini",
+                    SaveEntryKind::File
+                ),
+                (
+                    SaveAnchor::GameDir,
+                    "system/window.ini",
+                    SaveEntryKind::File
+                ),
+                (
+                    SaveAnchor::GameDir,
+                    "www/data/user.json",
+                    SaveEntryKind::File
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "AppData/loose.dat",
+                    SaveEntryKind::File,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/My Games/loose.dat",
+                    SaveEntryKind::File,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/SaveData/GameA",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::DriveCRoot,
+                    "StudioX/Title/data/config.ini",
+                    SaveEntryKind::File,
+                ),
+                (
+                    SaveAnchor::DriveCRoot,
+                    "StudioX/Title/data/global.dat",
+                    SaveEntryKind::File,
+                ),
+            ]
         );
         let _ = fs::remove_dir_all(root);
     }

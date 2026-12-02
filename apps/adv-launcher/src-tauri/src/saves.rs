@@ -3,7 +3,7 @@
 
 use crate::library::{self, Library, LibraryGame};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -207,6 +207,19 @@ impl From<adv_shell::SaveAnchor> for Anchor {
             adv_shell::SaveAnchor::ProgramData => Self::ProgramData,
             adv_shell::SaveAnchor::ProgramFiles => Self::ProgramFiles,
             adv_shell::SaveAnchor::DriveCRoot => Self::DriveCRoot,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+impl From<Anchor> for adv_shell::SaveAnchor {
+    fn from(value: Anchor) -> Self {
+        match value {
+            Anchor::GameDir => Self::GameDir,
+            Anchor::UserProfile => Self::UserProfile,
+            Anchor::ProgramData => Self::ProgramData,
+            Anchor::ProgramFiles => Self::ProgramFiles,
+            Anchor::DriveCRoot => Self::DriveCRoot,
         }
     }
 }
@@ -1178,15 +1191,272 @@ pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
 
 #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
 pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
-    let lower = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "save" | "saves" | "sav" | "saved" | "savedata" | "save_data" | "userdata"
-    ) || lower.starts_with("savedata")
-        || lower.starts_with("save_data")
-        || lower.starts_with("userdata")
-        || lower.starts_with("save_")
-        || lower.starts_with("save-")
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    if leaf.contains("存档") || leaf.contains("存檔") || leaf.contains("セーブ") {
+        return true;
+    }
+    let lower = leaf.to_ascii_lowercase();
+    if lower == "sav"
+        || lower.starts_with("sav_")
+        || lower.starts_with("sav-")
+        || lower.contains("savedat")
+        || lower.contains("save_data")
+        || lower.contains("save-data")
+        || lower.contains("svdata")
+        || lower.contains("userdata")
+        || lower.contains("user_data")
+        || lower.contains("user-data")
+        || lower.contains("savedgames")
+        || lower.contains("saved_games")
+        || lower.contains("saved-games")
+        || lower.ends_with("save")
+        || lower.ends_with("saves")
+    {
+        return true;
+    }
+    lower.starts_with("save") && !lower.starts_with("saver") && !lower.starts_with("saving")
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+fn is_safe_save_directory_host(
+    anchor: Anchor,
+    rel_dir: &str,
+    host_dir: &Path,
+    active_files: &HashSet<String>,
+) -> bool {
+    adv_shell::is_safe_save_directory(anchor.into(), rel_dir, host_dir, active_files, false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+fn is_safe_save_directory_host(
+    _anchor: Anchor,
+    _rel_dir: &str,
+    _host_dir: &Path,
+    _active_files: &HashSet<String>,
+) -> bool {
+    false
+}
+
+fn parent_rel_path(rel: &str) -> Option<&str> {
+    let (parent, _) = rel.rsplit_once('/')?;
+    (!parent.is_empty()).then_some(parent)
+}
+
+/// Consolidates auto-tracked loose `File` and nested `Directory` entries in
+/// `profile` into clean parent `Directory` entries whenever the live directory
+/// satisfies all `WINE-SES-16` safety invariants and ownership principles using
+/// the accumulated auto-observed files across sessions.
+///
+/// Preserves `Manual` entries, `ignored` rules, disabled entries, and
+/// `shared_split` cross-game entries untouched (`HOST-SAVE-6`).
+pub fn consolidate_profile_locations(
+    profile: &mut SaveProfile,
+    game_folder: &Path,
+    drive_c: &Path,
+    program_files: Option<&Path>,
+    now_ms: u64,
+) -> bool {
+    let mut changed = false;
+
+    loop {
+        // Collect candidate parent directories from enabled, non-split `Auto` entries:
+        // - Direct parents of `Auto` `File` entries are always eligible.
+        // - Higher ancestor directories are eligible when they have >= 2 distinct
+        //   touched immediate child subdirs or carry an explicit save-folder stem.
+        let mut direct_file_parents: BTreeSet<(Anchor, String)> = BTreeSet::new();
+        let mut ancestor_children: BTreeMap<(Anchor, String), BTreeSet<String>> = BTreeMap::new();
+        let mut canonical_dir_case: HashMap<(Anchor, String), String> = HashMap::new();
+
+        for loc in &profile.locations {
+            if loc.source != TrackSource::Auto || !loc.enabled || loc.shared_split {
+                continue;
+            }
+            if loc.kind == LocationKind::File
+                && let Some(parent) = parent_rel_path(&loc.path)
+            {
+                let key = (loc.anchor, parent.to_ascii_lowercase());
+                canonical_dir_case
+                    .entry(key.clone())
+                    .or_insert_with(|| parent.to_owned());
+                direct_file_parents.insert(key);
+            }
+            let mut cur: &str = match loc.kind {
+                LocationKind::Directory => loc.path.as_str(),
+                LocationKind::File => match parent_rel_path(&loc.path) {
+                    Some(p) => p,
+                    None => continue,
+                },
+            };
+            while let Some(up) = parent_rel_path(cur) {
+                let up_key = (loc.anchor, up.to_ascii_lowercase());
+                canonical_dir_case
+                    .entry(up_key.clone())
+                    .or_insert_with(|| up.to_owned());
+                ancestor_children
+                    .entry(up_key)
+                    .or_default()
+                    .insert(cur.to_ascii_lowercase());
+                cur = up;
+            }
+        }
+
+        let mut candidates: Vec<(usize, Anchor, String)> = Vec::new();
+        let mut seen_cand: HashSet<(Anchor, String)> = HashSet::new();
+        for (anchor, dir_lower) in &direct_file_parents {
+            if seen_cand.insert((*anchor, dir_lower.clone()))
+                && let Some(orig) = canonical_dir_case.get(&(*anchor, dir_lower.clone()))
+            {
+                let depth = orig.split('/').filter(|s| !s.is_empty()).count();
+                candidates.push((depth, *anchor, orig.clone()));
+            }
+        }
+        for ((anchor, dir_lower), children) in &ancestor_children {
+            if seen_cand.contains(&(*anchor, dir_lower.clone())) {
+                continue;
+            }
+            if let Some(orig) = canonical_dir_case.get(&(*anchor, dir_lower.clone()))
+                && (children.len() >= 2 || is_known_save_dir_name(orig))
+            {
+                seen_cand.insert((*anchor, dir_lower.clone()));
+                let depth = orig.split('/').filter(|s| !s.is_empty()).count();
+                candidates.push((depth, *anchor, orig.clone()));
+            }
+        }
+
+        // Evaluate deepest directories first so bottom-up consolidation stays exact.
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+        });
+
+        let mut round_changed = false;
+        for (_, anchor, cand_dir) in candidates {
+            if is_ignored(profile, anchor, &cand_dir) {
+                continue;
+            }
+            // Skip if already covered by an existing ancestor or exact Directory
+            // with no remaining loose auto children underneath.
+            let covered_by_ancestor_dir = profile.locations.iter().any(|loc| {
+                loc.anchor == anchor
+                    && loc.kind == LocationKind::Directory
+                    && !ci_eq(&loc.path, &cand_dir)
+                    && ci_is_under(&cand_dir, &loc.path)
+            });
+            if covered_by_ancestor_dir {
+                continue;
+            }
+            let exact_dir_exists = profile.locations.iter().any(|loc| {
+                loc.anchor == anchor
+                    && loc.kind == LocationKind::Directory
+                    && ci_eq(&loc.path, &cand_dir)
+            });
+            let has_auto_children = profile.locations.iter().any(|loc| {
+                loc.source == TrackSource::Auto
+                    && loc.enabled
+                    && !loc.shared_split
+                    && loc.anchor == anchor
+                    && !ci_eq(&loc.path, &cand_dir)
+                    && ci_is_under(&loc.path, &cand_dir)
+            });
+            if exact_dir_exists && !has_auto_children {
+                continue;
+            }
+            // Never collapse a directory that contains disabled, shared_split,
+            // or Manual entries inside or on it.
+            let blocked_by_protected_entry = profile.locations.iter().any(|loc| {
+                loc.anchor == anchor
+                    && ci_is_under(&loc.path, &cand_dir)
+                    && (!loc.enabled || loc.shared_split || loc.source == TrackSource::Manual)
+            });
+            if blocked_by_protected_entry {
+                continue;
+            }
+
+            let mut active_files: HashSet<String> = HashSet::new();
+            for loc in &profile.locations {
+                if loc.source == TrackSource::Auto
+                    && loc.enabled
+                    && !loc.shared_split
+                    && loc.anchor == anchor
+                    && ci_is_under(&loc.path, &cand_dir)
+                {
+                    for f in &loc.observed_files {
+                        active_files.insert(f.clone());
+                    }
+                    if loc.kind == LocationKind::File {
+                        active_files.insert(loc.path.clone());
+                    }
+                }
+            }
+            if active_files.is_empty() {
+                continue;
+            }
+
+            let Some(host_dir) =
+                resolve_host_path(anchor, &cand_dir, game_folder, drive_c, program_files)
+            else {
+                continue;
+            };
+            if !is_safe_save_directory_host(anchor, &cand_dir, &host_dir, &active_files) {
+                continue;
+            }
+
+            let mut merged_observed: Vec<String> = Vec::new();
+            let mut max_last_seen = now_ms;
+            let mut max_write_count = 1u32;
+            let mut had_any_seen = false;
+            profile.locations.retain(|loc| {
+                let absorb = loc.source == TrackSource::Auto
+                    && loc.enabled
+                    && !loc.shared_split
+                    && loc.anchor == anchor
+                    && ci_is_under(&loc.path, &cand_dir);
+                if absorb {
+                    merge_observed_files(&mut merged_observed, &loc.observed_files);
+                    if loc.kind == LocationKind::File {
+                        merge_observed_files(&mut merged_observed, std::slice::from_ref(&loc.path));
+                    }
+                    if !had_any_seen || loc.last_seen_at > max_last_seen {
+                        max_last_seen = loc.last_seen_at;
+                        had_any_seen = true;
+                    }
+                    max_write_count = max_write_count.max(loc.write_count);
+                    false
+                } else {
+                    true
+                }
+            });
+            profile
+                .candidates
+                .retain(|cand| !(cand.anchor == anchor && ci_is_under(&cand.path, &cand_dir)));
+            profile.locations.push(TrackedLocation {
+                anchor,
+                path: cand_dir,
+                kind: LocationKind::Directory,
+                source: TrackSource::Auto,
+                enabled: true,
+                observed_files: merged_observed,
+                last_seen_at: max_last_seen,
+                write_count: max_write_count,
+                shared_split: false,
+            });
+            changed = true;
+            round_changed = true;
+            break;
+        }
+        if !round_changed {
+            break;
+        }
+    }
+
+    if changed {
+        profile
+            .locations
+            .sort_by_key(|a| (a.anchor, a.path.to_ascii_lowercase()));
+        profile.updated_at = now_ms;
+    }
+    changed
 }
 
 /// Checks whether `dir` contains any non-OS-junk file and returns the newest mtime.
@@ -1342,13 +1612,31 @@ pub(crate) fn record_observation(
     let work_key = game.and_then(|g| g.vndb.as_ref().map(|v| format!("vndb:{}", v.id)));
     let drive_c = drive_c_for(app);
     let roots = game.map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g));
+    let is_active_target = set_id.is_none()
+        || crate::save_sets::active_set_id(&data_dir, game_id).as_deref() == set_id;
     match crate::save_sets::update_set_profile(
         &data_dir,
         game_id,
         set_id,
         work_key,
         roots.as_ref(),
-        |profile| merge_observation(profile, &obs, mode, now, is_checkpoint),
+        |profile| {
+            let mut changed = merge_observation(profile, &obs, mode, now, is_checkpoint);
+            if !is_checkpoint
+                && mode == MergeMode::MainGame
+                && is_active_target
+                && let Some(g) = game
+            {
+                changed |= consolidate_profile_locations(
+                    profile,
+                    &g.folder,
+                    &drive_c,
+                    g.program_files.as_deref(),
+                    now,
+                );
+            }
+            changed
+        },
     ) {
         Ok((_, _, true)) => {
             if mode == MergeMode::MainGame {
@@ -1438,14 +1726,61 @@ fn drive_c_for(app: &AppHandle) -> PathBuf {
 pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SaveProfileView> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let drive_c = drive_c_for(&app);
-    let game = {
+    let (game, games) = {
         let state = app.state::<Mutex<Library>>();
         let lib = state.lock().unwrap();
-        lib.metadata_target(&game_id).map_err(|e| e.to_string())?
+        let target = lib.metadata_target(&game_id).map_err(|e| e.to_string())?;
+        (target, lib.games.clone())
     };
+    let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
-        let profile = crate::save_sets::load_active_profile(&data_dir, &game_id);
+        let mut profile = crate::save_sets::load_active_profile(&data_dir, &game_id);
+        // One-time upgrade self-healing for local-only unsynced profiles: collapse
+        // legacy loose auto files into clean directory entries when idle and no
+        // interrupted save transaction or temporary revert is pending. Already-synced
+        // sets (`head_rev` present) stay read-only here so unplayed devices never
+        // synthesize a conflicting local revision; they consolidate on the next real
+        // game exit.
+        let is_busy = app_handle
+            .state::<crate::game_storage::Activity>()
+            .is_busy();
+        let is_unsynced = crate::save_sets::load_existing_active_set_meta(&data_dir, &game_id)
+            .is_none_or(|meta| meta.head_rev.is_none());
+        if !is_busy
+            && is_unsynced
+            && !crate::save_sets::has_temporary_revert(&data_dir, &game_id)
+            && crate::save_sets::load_pending_tx(&data_dir, &game_id).is_none()
+        {
+            let mut candidate = profile.clone();
+            let now = library::now();
+            if consolidate_profile_locations(
+                &mut candidate,
+                &game.folder,
+                &drive_c,
+                game.program_files.as_deref(),
+                now,
+            ) {
+                let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+                let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+                if crate::save_sets::update_set_profile(
+                    &data_dir,
+                    &game_id,
+                    None,
+                    work_key,
+                    Some(&roots),
+                    |p| {
+                        *p = candidate.clone();
+                        true
+                    },
+                )
+                .is_ok()
+                {
+                    arbitrate_cross_game(&data_dir, &game_id, &games);
+                    profile = crate::save_sets::load_active_profile(&data_dir, &game_id);
+                }
+            }
+        }
         let locations: Vec<ResolvedLocationView> = profile
             .locations
             .iter()
@@ -2420,5 +2755,187 @@ mod tests {
         assert!(path.is_file());
 
         let _ = fs::remove_dir_all(data);
+    }
+
+    // spec: HOST-SAVE-6
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+    #[test]
+    fn consolidate_profile_locations_heals_legacy_loose_files_and_respects_guards() {
+        let root = unique_dir("consolidate-profile");
+        let game_dir = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(game_dir.join("savedatacn/slot02")).unwrap();
+        fs::create_dir_all(game_dir.join("TitleOne")).unwrap();
+        fs::create_dir_all(game_dir.join("DisabledDir")).unwrap();
+        fs::create_dir_all(game_dir.join("ManualDir")).unwrap();
+        fs::create_dir_all(game_dir.join("SharedDir")).unwrap();
+        let brand_game = drive_c.join("users/player/AppData/Roaming/StudioX/GameA");
+        fs::create_dir_all(&brand_game).unwrap();
+
+        fs::write(game_dir.join("global.sav"), b"g").unwrap();
+        fs::write(game_dir.join("savedatacn/.DS_Store"), b"ds").unwrap();
+        fs::write(game_dir.join("savedatacn/sys.dat"), b"1").unwrap();
+        fs::write(game_dir.join("savedatacn/slot01.dat"), b"2").unwrap();
+        fs::write(game_dir.join("savedatacn/slot02/old.dat"), b"3").unwrap();
+
+        fs::write(game_dir.join("TitleOne/save01.sav"), b"s1").unwrap();
+        fs::write(game_dir.join("TitleOne/save02.sav"), b"s2").unwrap();
+        fs::write(game_dir.join("TitleOne/thumb01.bmp"), b"b1").unwrap();
+        fs::write(game_dir.join("TitleOne/thumb02.bmp"), b"b2").unwrap();
+
+        fs::write(game_dir.join("DisabledDir/a.sav"), b"a").unwrap();
+        fs::write(game_dir.join("DisabledDir/b.sav"), b"b").unwrap();
+        fs::write(game_dir.join("ManualDir/a.sav"), b"a").unwrap();
+        fs::write(game_dir.join("ManualDir/b.sav"), b"b").unwrap();
+        fs::write(game_dir.join("SharedDir/a.sav"), b"a").unwrap();
+        fs::write(game_dir.join("SharedDir/b.sav"), b"b").unwrap();
+        fs::write(brand_game.join("slot01.sav"), b"s").unwrap();
+
+        let mk_file = |anchor, path: &str, source, enabled, shared_split| TrackedLocation {
+            anchor,
+            path: path.into(),
+            kind: LocationKind::File,
+            source,
+            enabled,
+            observed_files: vec![path.into()],
+            last_seen_at: 10,
+            write_count: 2,
+            shared_split,
+        };
+
+        let mut profile = SaveProfile {
+            locations: vec![
+                mk_file(
+                    Anchor::GameDir,
+                    "global.sav",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "savedatacn/sys.dat",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "savedatacn/slot01.dat",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "TitleOne/save01.sav",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "TitleOne/thumb01.bmp",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "DisabledDir/a.sav",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "DisabledDir/b.sav",
+                    TrackSource::Auto,
+                    false,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "ManualDir/a.sav",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "ManualDir/b.sav",
+                    TrackSource::Manual,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "SharedDir/a.sav",
+                    TrackSource::Auto,
+                    true,
+                    true,
+                ),
+                mk_file(
+                    Anchor::GameDir,
+                    "SharedDir/b.sav",
+                    TrackSource::Auto,
+                    true,
+                    true,
+                ),
+                mk_file(
+                    Anchor::UserProfile,
+                    "AppData/Roaming/StudioX/GameA/slot01.sav",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+            ],
+            ..SaveProfile::default()
+        };
+
+        assert!(consolidate_profile_locations(
+            &mut profile,
+            &game_dir,
+            &drive_c,
+            None,
+            99,
+        ));
+
+        let summary: Vec<(Anchor, &str, LocationKind)> = profile
+            .locations
+            .iter()
+            .map(|l| (l.anchor, l.path.as_str(), l.kind))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Anchor::GameDir, "DisabledDir/a.sav", LocationKind::File),
+                (Anchor::GameDir, "DisabledDir/b.sav", LocationKind::File),
+                (Anchor::GameDir, "global.sav", LocationKind::File),
+                (Anchor::GameDir, "ManualDir/a.sav", LocationKind::File),
+                (Anchor::GameDir, "ManualDir/b.sav", LocationKind::File),
+                (Anchor::GameDir, "savedatacn", LocationKind::Directory),
+                (Anchor::GameDir, "SharedDir/a.sav", LocationKind::File),
+                (Anchor::GameDir, "SharedDir/b.sav", LocationKind::File),
+                (Anchor::GameDir, "TitleOne", LocationKind::Directory),
+                // Must promote `StudioX/GameA`, NEVER `StudioX`!
+                (
+                    Anchor::UserProfile,
+                    "AppData/Roaming/StudioX/GameA",
+                    LocationKind::Directory,
+                ),
+            ]
+        );
+        let save_cn = profile
+            .locations
+            .iter()
+            .find(|l| l.path == "savedatacn")
+            .unwrap();
+        assert_eq!(
+            save_cn.observed_files,
+            vec!["savedatacn/slot01.dat", "savedatacn/sys.dat"]
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }
