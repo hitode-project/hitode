@@ -1,7 +1,7 @@
 //! File system calls, after Wine's `unix/file.c`: the platform finds the
 //! host file and the server opens it and holds the handle.
 
-mod information;
+pub(crate) mod information;
 mod io;
 mod probes;
 mod recent;
@@ -141,6 +141,7 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 }
             }
         })();
+        let regular_file = fd.kind == FD_TYPE_FILE;
         drop(fd);
         write_u32(
             env,
@@ -150,6 +151,9 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         write_u32(env, io + 4, result.as_ref().copied().unwrap_or(0))?;
         let status = result.as_ref().err().copied().unwrap_or(status::SUCCESS);
         let count = result?;
+        if regular_file && count > 0 {
+            crate::journal::on_write(env, handle);
+        }
         if event != 0 {
             io::event_op(env, event, 1)?;
         }
@@ -379,17 +383,28 @@ impl Open {
         if created || self.options & 0x1000 != 0 {
             path::invalidate(&host);
         }
-        let host = host.as_os_str().as_bytes();
-        let (reply, _) = server::request(env, &mut request, &[&objattr, host], &mut [])?;
+        let host_bytes = host.as_os_str().as_bytes();
+        let (reply, _) = server::request(env, &mut request, &[&objattr, host_bytes], &mut [])?;
         status::check(reply.header.error)?;
         write_u32(env, self.handle, reply.handle)?;
-        Ok(match self.disposition {
+        let information = match self.disposition {
             _ if created => FILE_CREATED,
             0 => FILE_SUPERSEDED,
             2 => FILE_CREATED,
             4 | 5 => FILE_OVERWRITTEN,
             _ => FILE_OPENED,
-        })
+        };
+        if crate::journal::active(env) && !volume::mounts(env).read_only(&host) {
+            crate::journal::on_open(
+                env,
+                reply.handle,
+                &host,
+                information,
+                self.access,
+                self.options,
+            );
+        }
+        Ok(information)
     }
 }
 
@@ -908,6 +923,7 @@ pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         )?;
         status::check(reply.header.error)?;
         path::invalidate(&host);
+        crate::journal::on_delete_path(env, host);
         server::close(env, reply.handle)
     })())
 }

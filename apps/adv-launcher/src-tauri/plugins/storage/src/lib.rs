@@ -74,6 +74,12 @@ impl<R: Runtime> Storage<R> {
             .await
     }
 
+    #[cfg(target_os = "android")]
+    pub async fn save_file(&self, source: &Path, name: &str) -> Reply<Option<ExportedFolder>> {
+        self.call("saveFile", json!({ "source": source, "name": name }))
+            .await
+    }
+
     pub async fn share_file(&self, path: &Path) -> Reply<()> {
         self.call("shareFile", json!({ "path": path })).await
     }

@@ -24,7 +24,7 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, N
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification,
-    UIApplicationState, UIApplicationWillResignActiveNotification, UIView,
+    UIApplicationState, UIApplicationWillResignActiveNotification, UIBackgroundTaskInvalid, UIView,
 };
 use std::{cell::RefCell, ptr::NonNull, rc::Rc, sync::Mutex, time::Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -40,6 +40,10 @@ struct Host {
     view: Option<Rc<GameView>>,
     session: Option<Session>,
     game_id: Option<String>,
+    app: Option<AppHandle>,
+    save_mode: Option<crate::saves::MergeMode>,
+    save_set_id: Option<String>,
+    session_gen: u64,
     playback: Option<Playback>,
     /// Shared lifecycle, audio focus and overlay pause gates.
     lifecycle: adv_shell::mobile::Lifecycle,
@@ -49,7 +53,59 @@ struct Host {
     touch_mode: adv_shell::mobile::TouchMode,
 }
 
+/// Requests a short iOS background execution window so an in-flight save
+/// checkpoint finishes flushing to disk even if the app enters the background.
+fn begin_background_save_task(app: &AppHandle) -> Option<Box<dyn FnOnce() + Send>> {
+    let mtm = MainThreadMarker::new()?;
+    let invalid = unsafe { UIBackgroundTaskInvalid };
+    let task_id = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(invalid));
+    let expire_id = task_id.clone();
+    let expiration = RcBlock::new(move || {
+        let id = expire_id.swap(invalid, std::sync::atomic::Ordering::AcqRel);
+        if id != invalid
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            UIApplication::sharedApplication(mtm).endBackgroundTask(id);
+        }
+    });
+    let id = UIApplication::sharedApplication(mtm)
+        .beginBackgroundTaskWithExpirationHandler(Some(&expiration));
+    if id == invalid {
+        return None;
+    }
+    task_id.store(id, std::sync::atomic::Ordering::Release);
+    let finish_app = app.clone();
+    Some(Box::new(move || {
+        let _ = finish_app.run_on_main_thread(move || {
+            let id = task_id.swap(invalid, std::sync::atomic::Ordering::AcqRel);
+            if id != invalid
+                && let Some(mtm) = MainThreadMarker::new()
+            {
+                UIApplication::sharedApplication(mtm).endBackgroundTask(id);
+            }
+        });
+    }))
+}
+
 impl Host {
+    fn checkpoint_saves(&self) {
+        if let (Some(app), Some(session), Some(game_id), Some(mode)) =
+            (&self.app, &self.session, &self.game_id, self.save_mode)
+            && mode != crate::saves::MergeMode::Disabled
+        {
+            let on_done = begin_background_save_task(app);
+            crate::play::checkpoint_saves_with_done(
+                app.clone(),
+                game_id.clone(),
+                self.save_set_id.clone(),
+                session.save_snapshot(),
+                mode,
+                self.session_gen,
+                on_done,
+            );
+        }
+    }
+
     /// The game runs only while active, with audio focus and no overlay pause.
     fn apply_pause(&self) {
         if let Some(session) = &self.session {
@@ -193,6 +249,9 @@ fn lifecycle(active: bool) {
         claim_audio();
     }
     HOST.with_borrow_mut(|host| {
+        if !active {
+            host.checkpoint_saves();
+        }
         host.lifecycle.set_resumed(active);
         if let Some(session) = &host.session {
             session.set_active(active);
@@ -355,7 +414,8 @@ pub async fn start_game(
         .await?;
     let exe = folder.join(exe.file_name().unwrap());
     let script = playback.script();
-    let (options, console) = playback
+    let exe_for_saves = exe.clone();
+    let (options, console, save_mode) = playback
         .prepare(
             window.app_handle(),
             &id,
@@ -365,6 +425,11 @@ pub async fn start_game(
             installation,
         )
         .await?;
+    let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
+        crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?
+    } else {
+        (None, None)
+    };
     let host_window = window.clone();
     on_ui(window.app_handle(), move || {
         HOST.with_borrow_mut(|host| {
@@ -385,15 +450,18 @@ pub async fn start_game(
             let finished_window = host_window.clone();
             let started_at = Instant::now();
             let game_id_for_host = id.clone();
+            let session_gen = crate::play::next_session_gen();
+            let save_set_for_host = save_set_id.clone();
             let session = Session::new_with_execution(
                 view,
                 options,
                 Box::new(move |result| {
-                    let _files = files;
                     // Dropped after the borrow: teardown must not run inside it.
                     let ended = HOST.with_borrow_mut(|host| {
                         host.playback.take();
                         host.game_id = None;
+                        host.save_mode = None;
+                        host.save_set_id = None;
                         if let Some(container) = &host.container {
                             container.set_game(None);
                         }
@@ -402,7 +470,18 @@ pub async fn start_game(
                     drop(ended);
                     crate::gamepad::on_pause_or_stop();
                     set_game_mode(false);
-                    crate::play::finished(&finished_window, id, result, started_at);
+                    crate::play::finished(
+                        &finished_window,
+                        id,
+                        result,
+                        started_at,
+                        save_mode,
+                        save_set_id,
+                        revert_to_set_id,
+                        session_gen,
+                        None,
+                        Some(files),
+                    );
                 }),
                 &host_window.state::<adv_shell::Execution>(),
             );
@@ -429,6 +508,10 @@ pub async fn start_game(
             crate::play::started(console);
             host.session = Some(session);
             host.game_id = Some(game_id_for_host);
+            host.app = Some(host_window.app_handle().clone());
+            host.save_mode = Some(save_mode);
+            host.save_set_id = save_set_for_host;
+            host.session_gen = session_gen;
             host.playback = Some(playback);
             host.lifecycle.set_overlay_pause(false);
             host.apply_pause();
@@ -501,7 +584,20 @@ pub async fn post_text(window: WebviewWindow, text: String) -> Result<usize, Str
 #[tauri::command]
 pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), String> {
     on_ui(window.app_handle(), move || {
-        with_session(|host, _| {
+        with_session(|host, session| {
+            if paused
+                && let (Some(app), Some(game_id), Some(mode)) =
+                    (&host.app, &host.game_id, host.save_mode)
+            {
+                crate::play::checkpoint_saves(
+                    app.clone(),
+                    game_id.clone(),
+                    host.save_set_id.clone(),
+                    session.save_snapshot(),
+                    mode,
+                    host.session_gen,
+                );
+            }
             host.lifecycle.set_overlay_pause(paused);
         })?;
         HOST.with_borrow(Host::apply_pause);
@@ -520,8 +616,8 @@ pub async fn live_report_summary(
 ) -> Result<Option<adv_report::RunSummary>, String> {
     let pending = on_ui(window.app_handle(), move || {
         Ok(HOST.with_borrow(|host| {
-            host.as_ref()
-                .and_then(|host| host.session.as_ref())
+            host.session
+                .as_ref()
                 .map(|session| session.report_snapshot())
         }))
     })

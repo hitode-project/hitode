@@ -64,6 +64,25 @@ impl Host {
         registry::import_reg(self, config, file)
     }
 
+    /// Snapshots portable vendor registry subtrees for save archiving or set switching.
+    pub fn export_registry_trees(
+        &mut self,
+        config: &Config<'_>,
+        logical_keys: &[String],
+    ) -> Result<BTreeMap<String, registry::RegistryTree>, String> {
+        registry::export_trees(self, config, logical_keys)
+    }
+
+    /// Clears and writes managed save registry subtrees on the host prefix.
+    pub fn restore_registry_trees(
+        &mut self,
+        config: &Config<'_>,
+        managed_roots: &[String],
+        trees: &BTreeMap<String, registry::RegistryTree>,
+    ) -> Result<usize, String> {
+        registry::restore_trees(self, config, managed_roots, trees)
+    }
+
     /// The registry a script is about to change, when `options` start one.
     pub fn watch_registry(
         &mut self,
@@ -90,6 +109,17 @@ impl Host {
         watch: &registry::RegistryWatch,
     ) -> Result<registry::RegistryReport, String> {
         registry::settle(self, config, watch)
+    }
+
+    /// Settles a completed session's write journal into portable save
+    /// locations, verifying live registry keys against this host's server
+    /// (WINE-SES-16).
+    pub fn settle_saves(
+        &mut self,
+        config: &Config<'_>,
+        pending: &saves::PendingSaves,
+    ) -> Result<saves::SaveObservation, String> {
+        saves::settle_on_host(self, config, pending)
     }
 
     /// The programs setups registered on this host's prefix, where they lie

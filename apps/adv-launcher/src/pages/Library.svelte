@@ -1,6 +1,11 @@
+<script lang="ts" module>
+  let rememberedScroll: { id: string | null; top: number } = { id: null, top: 0 };
+</script>
+
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import VndbLink from "../components/VndbLink.svelte";
+  import DetailSaveRow from "../components/DetailSaveRow.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
   import { t } from "../lib/i18n.svelte";
   import Cover from "../components/Cover.svelte";
@@ -116,9 +121,17 @@
     });
   });
 
-  // A window shrinking to the phone layout opens the picked game there.
+  onMount(() => {
+    if (size.scroller && selectedId && rememberedScroll.id === selectedId) {
+      size.scroller.scrollTop = rememberedScroll.top;
+    }
+  });
+
+  // Preserve the selected game and grid scroll across sub-pages and layout changes.
   onDestroy(() => {
-    if (device.phone && selectedId) library.focus = selectedId;
+    const id = device.phone ? selectedId : (selectedId ?? current?.id ?? null);
+    rememberedScroll = { id, top: size.scroller?.scrollTop ?? 0 };
+    if (!library.focus && id) library.focus = id;
   });
 
   /** A press outside the menu and its button closes the menu. */
@@ -315,6 +328,7 @@
           <dl class="meta">
             <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(game.lastPlayed, library.now)}</dd>
             <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
+            <DetailSaveRow gameId={game.id} />
             {#if game.engine}<dt>{t("引擎")}</dt><dd>{game.engine}</dd>{/if}
             <dt>VNDB</dt><dd><VndbLink {game} /></dd>
             <dt>{t("编码")}</dt>

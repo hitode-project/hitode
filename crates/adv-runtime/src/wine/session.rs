@@ -14,6 +14,7 @@ mod host;
 mod installed;
 mod probes;
 mod registry;
+pub mod saves;
 pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
@@ -28,7 +29,15 @@ pub use debug::{
 pub use host::Host;
 pub use installed::Installed;
 pub use probes::TextProbe;
-pub use registry::{RegistryReport, RegistryWatch};
+pub use registry::{
+    RegistryReport, RegistryTree, RegistryValue, RegistryWatch, decode_codepage_text,
+    validate_save_registry_root,
+};
+pub use saves::{
+    AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, SaveAnchor,
+    SaveEntryKind, SaveObservation, SaveTrackingContext, find_ci_child, is_known_save_dir_name,
+    is_safe_save_directory, normalize_nfc,
+};
 
 /// Whether the in-process Wine server has been started in this process.
 pub fn server_started() -> bool {
@@ -163,6 +172,9 @@ pub struct Session {
     pub stub_gaps: Rc<RefCell<adv_nt::exception::StubGaps>>,
     pub wine_logs: Rc<RefCell<adv_nt::unix::WineLogCounts>>,
     links: Rc<RefCell<adv_nt::unix::Links>>,
+    write_journal: Option<adv_nt::journal::SharedJournal>,
+    save_context: Option<saves::SaveTrackingContext>,
+    last_snapshot_revision: Cell<u64>,
     pub milestones: std::sync::Arc<adv_device::Milestones>,
     // Retires clients after the active machine releases its connection.
     _lease: host::Lease,
@@ -889,6 +901,21 @@ impl Session {
         shared.id.set(started.thread.unix_pid);
         machine.ext.insert(process::Children::default());
         machine.ext.insert(shared.clone());
+        // Attach the write journal AFTER startup, font setup and COM activation
+        // so Hitode's own prefix preparations never enter the session log (WINE-SES-16).
+        let (write_journal, save_context) = if config.exe.is_some() && !prepared.script {
+            let journal: adv_nt::journal::SharedJournal = Rc::default();
+            machine.ext.insert(journal.clone());
+            let context = saves::SaveTrackingContext::new(
+                prepared.game_dir,
+                drive.clone(),
+                options.install_dir.clone(),
+                prepared.replaced_files,
+            );
+            (Some(journal), Some(context))
+        } else {
+            (None, None)
+        };
         Ok(Session {
             machine,
             failed_process: None,
@@ -896,6 +923,9 @@ impl Session {
             stub_gaps,
             wine_logs,
             links,
+            write_journal,
+            save_context,
+            last_snapshot_revision: Cell::new(0),
             milestones,
             _lease: lease,
             wake,
@@ -1409,6 +1439,9 @@ impl Session {
             machine.ext.insert(self.stub_gaps.clone());
             machine.ext.insert(self.wine_logs.clone());
             machine.ext.insert(self.links.clone());
+            if let Some(journal) = &self.write_journal {
+                machine.ext.insert(journal.clone());
+            }
             self.shared
                 .driver
                 .borrow_mut()
@@ -1420,6 +1453,47 @@ impl Session {
 
     pub fn control_metrics(&self) -> &ControlMetrics {
         &self.metrics
+    }
+
+    /// Takes the raw write journal and anchor context before session teardown
+    /// so `Session::drop`'s font restoration cannot pollute it, and settlement
+    /// can run against the flushed server afterwards (WINE-SES-16).
+    pub fn take_save_journal(&mut self) -> Option<saves::PendingSaves> {
+        let journal = self.write_journal.take()?;
+        let context = self.save_context.take()?;
+        let taken = std::mem::take(&mut *journal.borrow_mut());
+        Some(saves::PendingSaves {
+            journal: taken,
+            context,
+        })
+    }
+
+    /// Clones the raw write journal and anchor context in memory without any
+    /// filesystem I/O so pause/background checkpoints can settle off the
+    /// execution thread.
+    pub fn clone_save_journal(&self) -> Option<saves::PendingSaves> {
+        let journal = self.write_journal.as_ref()?;
+        let context = self.save_context.as_ref()?;
+        let borrowed = journal.borrow();
+        let has_rw_mmap = borrowed.mapped_candidates.iter().any(|c| c.mapped_rw);
+        if borrowed.revision == 0
+            || (!has_rw_mmap && borrowed.revision == self.last_snapshot_revision.get())
+        {
+            return None;
+        }
+        self.last_snapshot_revision.set(borrowed.revision);
+        Some(saves::PendingSaves {
+            journal: borrowed.clone(),
+            context: context.clone(),
+        })
+    }
+
+    /// Produces a non-destructive snapshot of save locations observed so far
+    /// while the session is still running.
+    pub fn save_snapshot(&self) -> Option<saves::SaveObservation> {
+        let pending = self.clone_save_journal()?;
+        let observation = pending.settle_offline();
+        (!observation.is_empty()).then_some(observation)
     }
 
     /// Read the presented process's guest address space.

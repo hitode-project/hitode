@@ -648,12 +648,26 @@ pub fn flush_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     match fd {
         Ok(fd) if matches!(fd.kind, 1 | 2 | 5) => {
-            // SAFETY: the server descriptor is live for this call.
-            let code = if unsafe { libc::fsync(fd.fd) } == 0 {
-                0
+            // HOST-SAVE-3: on macOS, explicit NtFlushBuffersFile on regular files
+            // requests F_FULLFSYNC (falling back to fsync only if unsupported).
+            #[cfg(target_os = "macos")]
+            let ok = if fd.kind == 1 {
+                // SAFETY: `fd.fd` is a live regular file descriptor; F_FULLFSYNC takes no arg.
+                if unsafe { libc::fcntl(fd.fd, libc::F_FULLFSYNC) } != -1 {
+                    true
+                } else {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    matches!(err, Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY))
+                        && unsafe { libc::fsync(fd.fd) } == 0
+                }
             } else {
-                write_error()
+                // SAFETY: the server descriptor is live for this call.
+                unsafe { libc::fsync(fd.fd) == 0 }
             };
+            #[cfg(not(target_os = "macos"))]
+            // SAFETY: the server descriptor is live for this call.
+            let ok = unsafe { libc::fsync(fd.fd) == 0 };
+            let code = if ok { 0 } else { write_error() };
             drop(fd);
             match set_iosb(env, io, code, 0) {
                 Ok(()) => Outcome::Return(code),
@@ -1059,6 +1073,11 @@ fn segmented_io(env: &mut Env<'_>, args: &[u32], writing: bool) -> Outcome {
         }
         if !writing && total == 0 {
             code = END_OF_FILE;
+        }
+        let wrote_regular = writing && total > 0 && fd.kind == FD_TYPE_FILE;
+        drop(fd);
+        if wrote_regular {
+            crate::journal::on_write(env, handle);
         }
         if !writing || code == 0 {
             set_iosb(env, io, code, total)?;

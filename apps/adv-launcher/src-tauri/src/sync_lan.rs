@@ -1,0 +1,4151 @@
+//! Authenticated, encrypted peer-to-peer LAN save synchronization (HOST-SAVE-8, HOST-SAVE-9).
+//!
+//! Architecture & security properties:
+//! 1. Persistent Ed25519 device keypair (`saves-sync/lan-identity.key`, `0600` on
+//!    Unix, zeroized in memory via crate `zeroize` features, never logged or
+//!    included in reports; corrupt/unreadable key files fail explicitly instead
+//!    of silently regenerating a new identity).
+//! 2. Offline-brute-force-resistant CPace-Ristretto255 PAKE pairing:
+//!    - Active ONLY during an explicit short-lived pairing window (3 min TTL),
+//!      automatically closed after one successful pairing or 5 failed guesses.
+//!    - Derives a password-dependent Ristretto255 generator `G = H(code, nonces, ids, pubkeys)`.
+//!    - Server sends only `Yb = b * G` (no code-keyed MAC before client proof),
+//!      leaving zero offline oracle to brute-force the 8-char code.
+//!    - Pairing URI carries a 128-bit (32-hex) public key fingerprint.
+//!    - Never silently replaces an already-paired device's public key.
+//! 3. Authenticated encrypted TCP sessions:
+//!    - Mutual ephemeral X25519 DH + Ed25519 signatures over a full transcript
+//!      binding device IDs, names, ephemeral keys, and nonces, verified strictly
+//!      against `lan-peers.json`, feeding HKDF-SHA256 -> bidirectional
+//!      `ChaCha20-Poly1305` framed streams with monotonic 64-bit nonces and
+//!      cumulative handshake deadlines (mitigating Slowloris).
+//! 4. Safe passive-peer inbox isolation:
+//!    - Incoming `PutBlob` writes verified blobs only to `CasStore`.
+//!    - Incoming `PutRev` validates and caches write-once to `saves-sync/rev-cache/`.
+//!    - Incoming `PutHeads` requires `doc.device_id == authenticated_peer_id` and
+//!      writes only to `saves-sync/lan-inbox/<peer_id>/heads.json`.
+//!    - Passive peers serve only their own authenticated heads (never relaying
+//!      unsigned third-party heads) and never mutate live game directories.
+
+use crate::library::{self, LibraryGame};
+use crate::save_sets::{
+    CasStore, HostRoots, MAX_BLOB_BYTES, RegistryIo, valid_id, write_json_atomic,
+};
+use crate::save_sync::{
+    self, CompatMismatch, CompatResolution, ConflictResolution, ConflictResolutionResult,
+    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, RemoteRepoMeta, RemoteRevision,
+    SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+use zeroize::Zeroize;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const LAN_PROTOCOL_VERSION: u32 = 2;
+const LAN_CONFIG_VERSION: u32 = 1;
+const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
+const MAX_FRAME_BYTES: usize = MAX_BLOB_BYTES + 256 * 1024;
+const MAX_HAS_BLOBS_BATCH: usize = 4096;
+const MAX_CONCURRENT_CONNS: usize = 8;
+const MAX_PAIR_ATTEMPTS: u32 = 5;
+const DEFAULT_PAIR_TTL_SECS: u64 = 180;
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Serializes read-modify-write updates to `lan-identity.key`, `lan-peers.json`,
+/// and `lan-inbox/`.
+static LAN_STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn lock_lan_state() -> std::sync::MutexGuard<'static, ()> {
+    LAN_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Identity keypair & trusted peers persistence
+// ---------------------------------------------------------------------------
+
+fn lan_key_path(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("lan-identity.key")
+}
+
+fn lan_peers_path(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("lan-peers.json")
+}
+
+fn lan_inbox_dir(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("lan-inbox")
+}
+
+fn lan_inbox_head_path(data_dir: &Path, peer_id: &str) -> Result<PathBuf, String> {
+    if !valid_id(peer_id) {
+        return Err(format!("invalid peer device id: {peer_id}"));
+    }
+    Ok(lan_inbox_dir(data_dir).join(peer_id).join("heads.json"))
+}
+
+/// 128-bit (32 hex chars) public key fingerprint used in pairing URIs and trust records.
+pub(crate) fn pubkey_fingerprint_128(pubkey_bytes: &[u8; 32]) -> String {
+    let digest = Sha256::digest(pubkey_bytes);
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Short 8-hex human-readable display prefix of the fingerprint.
+pub(crate) fn short_fingerprint(fp: &str) -> String {
+    fp.chars().take(8).collect()
+}
+
+/// Loads or lazily creates the persistent Ed25519 device signing key.
+/// Fails explicitly if an existing key file is unreadable or corrupt instead of
+/// silently regenerating a new identity.
+pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<SigningKey, String> {
+    let _guard = lock_lan_state();
+    let path = lan_key_path(data_dir);
+    match fs::read(&path) {
+        Ok(mut bytes) => {
+            if bytes.len() != 32 {
+                bytes.zeroize();
+                return Err("corrupt LAN identity key file (unexpected length)".into());
+            }
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&bytes);
+            bytes.zeroize();
+            let key = SigningKey::from_bytes(&seed);
+            seed.zeroize();
+            return Ok(key);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("read LAN identity key: {err}")),
+    }
+
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| format!("generate device key: {e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("key.tmp");
+    let write_res = (|| -> io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(&seed)?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        seed.zeroize();
+        return Err(format!("save device key: {err}"));
+    }
+    let key = SigningKey::from_bytes(&seed);
+    seed.zeroize();
+    Ok(key)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub pubkey_b64: String,
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_addr: Option<String>,
+    pub paired_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<u64>,
+}
+
+impl TrustedPeer {
+    fn verifying_key(&self) -> Result<VerifyingKey, String> {
+        let bytes = B64
+            .decode(&self.pubkey_b64)
+            .map_err(|_| "invalid trusted peer public key encoding".to_owned())?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "invalid trusted peer public key length".to_owned())?;
+        VerifyingKey::from_bytes(&arr).map_err(|_| "invalid trusted peer Ed25519 key".to_owned())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanConfig {
+    pub version: u32,
+    pub enabled: bool,
+    /// Remembered TCP port so desktop platforms without mDNS can reconnect after restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_port: Option<u16>,
+    #[serde(default)]
+    pub peers: Vec<TrustedPeer>,
+}
+
+impl Default for LanConfig {
+    fn default() -> Self {
+        Self {
+            version: LAN_CONFIG_VERSION,
+            enabled: true,
+            preferred_port: None,
+            peers: Vec::new(),
+        }
+    }
+}
+
+pub fn load_lan_config(data_dir: &Path) -> Result<LanConfig, String> {
+    let _guard = lock_lan_state();
+    load_lan_config_unlocked(data_dir)
+}
+
+fn load_lan_config_unlocked(data_dir: &Path) -> Result<LanConfig, String> {
+    let path = lan_peers_path(data_dir);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<LanConfig>(&bytes)
+            .map_err(|e| format!("corrupt LAN peers config: {e}")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LanConfig::default()),
+        Err(err) => Err(format!("read LAN peers config: {err}")),
+    }
+}
+
+fn with_lan_config_mut<R>(
+    data_dir: &Path,
+    f: impl FnOnce(&mut LanConfig) -> Result<R, String>,
+) -> Result<R, String> {
+    let _guard = lock_lan_state();
+    let mut cfg = load_lan_config_unlocked(data_dir)?;
+    cfg.version = LAN_CONFIG_VERSION;
+    let out = f(&mut cfg)?;
+    write_json_atomic(&lan_peers_path(data_dir), &cfg).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+pub fn set_lan_enabled(data_dir: &Path, enabled: bool) -> Result<LanConfig, String> {
+    with_lan_config_mut(data_dir, |cfg| {
+        cfg.enabled = enabled;
+        Ok(cfg.clone())
+    })
+}
+
+fn save_preferred_port(data_dir: &Path, port: u16) {
+    let _ = with_lan_config_mut(data_dir, |cfg| {
+        cfg.preferred_port = Some(port);
+        Ok(())
+    });
+}
+
+/// Inserts a newly paired peer. Refuses to silently overwrite an existing peer's
+/// Ed25519 public key — the user must explicitly remove the old device first.
+pub fn add_trusted_peer(data_dir: &Path, peer: TrustedPeer) -> Result<TrustedPeer, String> {
+    if !valid_id(&peer.device_id) {
+        return Err("invalid peer device id".into());
+    }
+    let _ = peer.verifying_key()?;
+    with_lan_config_mut(data_dir, |cfg| {
+        if let Some(existing) = cfg.peers.iter_mut().find(|p| p.device_id == peer.device_id) {
+            if existing.pubkey_b64 != peer.pubkey_b64 {
+                return Err(
+                    "this device is already paired with a different key; remove it first before re-pairing"
+                        .into(),
+                );
+            }
+            existing.device_name = peer.device_name.clone();
+            existing.platform = peer.platform.clone();
+            if peer.last_addr.is_some() {
+                existing.last_addr = peer.last_addr.clone();
+            }
+            existing.last_seen_at = peer.last_seen_at;
+            return Ok(existing.clone());
+        }
+        cfg.peers.push(peer.clone());
+        Ok(peer)
+    })
+}
+
+pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, String> {
+    let removed = with_lan_config_mut(data_dir, |cfg| {
+        let before = cfg.peers.len();
+        cfg.peers.retain(|p| p.device_id != device_id);
+        Ok(cfg.peers.len() < before)
+    })?;
+    if valid_id(device_id) {
+        let inbox = lan_inbox_dir(data_dir).join(device_id);
+        let _ = fs::remove_dir_all(inbox);
+    }
+    Ok(removed)
+}
+
+fn touch_peer_seen(data_dir: &Path, device_id: &str, name: &str, addr: Option<&str>) {
+    let now = library::now();
+    let _ = with_lan_config_mut(data_dir, |cfg| {
+        if let Some(peer) = cfg.peers.iter_mut().find(|p| p.device_id == device_id) {
+            if !name.trim().is_empty() && name.len() <= 128 {
+                peer.device_name = name.to_owned();
+            }
+            if let Some(a) = addr
+                && a.contains(':')
+            {
+                peer.last_addr = Some(a.to_owned());
+            }
+            peer.last_seen_at = Some(now);
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Pairing codes & URIs (128-bit fingerprint)
+// ---------------------------------------------------------------------------
+
+const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Generates an 8-character Crockford Base32 pairing code (`XXXX XXXX`, 40 bits).
+fn generate_pair_code() -> Result<String, String> {
+    let mut raw = [0u8; 5];
+    getrandom::fill(&mut raw).map_err(|e| format!("generate pair code: {e}"))?;
+    let val = ((raw[0] as u64) << 32)
+        | ((raw[1] as u64) << 24)
+        | ((raw[2] as u64) << 16)
+        | ((raw[3] as u64) << 8)
+        | (raw[4] as u64);
+    let mut chars = [b'0'; 8];
+    for (i, slot) in chars.iter_mut().enumerate() {
+        let shift = 35 - i * 5;
+        let idx = ((val >> shift) & 0x1f) as usize;
+        *slot = CROCKFORD_ALPHABET[idx];
+    }
+    Ok(format!(
+        "{} {}",
+        std::str::from_utf8(&chars[..4]).unwrap(),
+        std::str::from_utf8(&chars[4..]).unwrap()
+    ))
+}
+
+/// Normalizes user-entered Crockford Base32 codes (case-insensitive, ignores `-`/spaces,
+/// maps ambiguous O->0, I/L->1).
+pub(crate) fn normalize_pair_code(input: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(8);
+    for ch in input.chars() {
+        if ch == '-' || ch.is_whitespace() {
+            continue;
+        }
+        let mapped = match ch.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c if CROCKFORD_ALPHABET.contains(&(c as u8)) => c,
+            _ => return Err("invalid character in pairing code".into()),
+        };
+        out.push(mapped);
+    }
+    if out.len() != 8 {
+        return Err("pairing code must be 8 characters".into());
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedPairingInput {
+    pub addr: String,
+    pub code: String,
+    pub expected_fingerprint: Option<String>,
+}
+
+/// Parses either a `hitode-pair://v1?h=...&p=...&k=...&fp=...` URI or separate
+/// `(address, code)` inputs.
+pub fn parse_pairing_input(addr_or_uri: &str, code: &str) -> Result<ParsedPairingInput, String> {
+    let trimmed = addr_or_uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("hitode-pair://v1?") {
+        let mut host = None;
+        let mut port = None;
+        let mut k = None;
+        let mut fp = None;
+        for part in rest.split('&') {
+            let Some((key, val)) = part.split_once('=') else {
+                continue;
+            };
+            match key {
+                "h" => host = Some(val.trim().to_owned()),
+                "p" => port = val.trim().parse::<u16>().ok(),
+                "k" => k = Some(val.trim().to_owned()),
+                "fp" => fp = Some(val.trim().to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+        let host = host
+            .filter(|h| !h.is_empty())
+            .ok_or("missing host in pairing URI")?;
+        let port = port.ok_or("missing port in pairing URI")?;
+        let raw_code = k
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                let c = code.trim();
+                (!c.is_empty()).then(|| c.to_owned())
+            })
+            .ok_or("missing pairing code in URI")?;
+        let normalized = normalize_pair_code(&raw_code)?;
+        let addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        return Ok(ParsedPairingInput {
+            addr,
+            code: normalized,
+            expected_fingerprint: fp
+                .filter(|f| f.len() == 32 && f.bytes().all(|b| b.is_ascii_hexdigit())),
+        });
+    }
+    if trimmed.is_empty() {
+        return Err("peer address cannot be empty".into());
+    }
+    let normalized = normalize_pair_code(code)?;
+    Ok(ParsedPairingInput {
+        addr: trimmed.to_owned(),
+        code: normalized,
+        expected_fingerprint: None,
+    })
+}
+
+pub fn format_pairing_uri(host: &str, port: u16, code: &str, fingerprint_128: &str) -> String {
+    let clean_code = code.replace('-', "");
+    format!("hitode-pair://v1?h={host}&p={port}&k={clean_code}&fp={fingerprint_128}")
+}
+
+// ---------------------------------------------------------------------------
+// Low-level framed encrypted channel (ChaCha20-Poly1305) + deadline reads
+// ---------------------------------------------------------------------------
+
+fn write_raw_frame(stream: &mut TcpStream, bytes: &[u8], max_len: usize) -> Result<(), String> {
+    if bytes.len() > max_len {
+        return Err(format!("LAN frame too large: {} bytes", bytes.len()));
+    }
+    let len = (bytes.len() as u32).to_be_bytes();
+    stream
+        .write_all(&len)
+        .and_then(|()| stream.write_all(bytes))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("LAN write failed: {e}"))
+}
+
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    mut buf: &mut [u8],
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    while !buf.is_empty() {
+        if let Some(dl) = deadline {
+            let left = dl.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("LAN handshake timed out".into());
+            }
+            let _ = stream.set_read_timeout(Some(left));
+        }
+        match stream.read(buf) {
+            Ok(0) => return Err("LAN peer closed connection".into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("LAN read failed: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn read_raw_frame(
+    stream: &mut TcpStream,
+    max_len: usize,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    read_exact_with_deadline(stream, &mut len_buf, deadline)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(format!("invalid LAN frame length: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    read_exact_with_deadline(stream, &mut buf, deadline)?;
+    Ok(buf)
+}
+
+fn make_nonce(seq: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[4..12].copy_from_slice(&seq.to_be_bytes());
+    *Nonce::from_slice(&n)
+}
+
+struct EncryptedChannel {
+    stream: TcpStream,
+    send_cipher: ChaCha20Poly1305,
+    recv_cipher: ChaCha20Poly1305,
+    send_seq: u64,
+    recv_seq: u64,
+}
+
+impl EncryptedChannel {
+    fn new(stream: TcpStream, send_key: [u8; 32], recv_key: [u8; 32]) -> Self {
+        let send_cipher = ChaCha20Poly1305::new(Key::from_slice(&send_key));
+        let recv_cipher = ChaCha20Poly1305::new(Key::from_slice(&recv_key));
+        Self {
+            stream,
+            send_cipher,
+            recv_cipher,
+            send_seq: 0,
+            recv_seq: 0,
+        }
+    }
+
+    fn send_message<T: Serialize>(&mut self, meta: &T, tail: &[u8]) -> Result<(), String> {
+        if self.send_seq == u64::MAX {
+            return Err("LAN session nonce exhausted".into());
+        }
+        let meta_bytes = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
+        let total_plain = 4usize
+            .checked_add(meta_bytes.len())
+            .and_then(|n| n.checked_add(tail.len()))
+            .ok_or("LAN message size overflow")?;
+        if total_plain > MAX_FRAME_BYTES {
+            return Err(format!(
+                "LAN message exceeds frame limit ({total_plain} bytes)"
+            ));
+        }
+        let mut plain = Vec::with_capacity(total_plain);
+        plain.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+        plain.extend_from_slice(&meta_bytes);
+        plain.extend_from_slice(tail);
+
+        let seq = self.send_seq;
+        let nonce = make_nonce(seq);
+        let aad = seq.to_be_bytes();
+        let ct = self
+            .send_cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: &plain,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "LAN encryption failed".to_owned())?;
+        self.send_seq += 1;
+        write_raw_frame(&mut self.stream, &ct, MAX_FRAME_BYTES + 64)
+    }
+
+    fn recv_message<T: for<'de> Deserialize<'de>>(&mut self) -> Result<(T, Vec<u8>), String> {
+        if self.recv_seq == u64::MAX {
+            return Err("LAN session nonce exhausted".into());
+        }
+        let ct = read_raw_frame(&mut self.stream, MAX_FRAME_BYTES + 64, None)?;
+        let seq = self.recv_seq;
+        let nonce = make_nonce(seq);
+        let aad = seq.to_be_bytes();
+        let plain = self
+            .recv_cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "LAN decryption failed (tampered or mismatched session)".to_owned())?;
+        self.recv_seq += 1;
+        if plain.len() < 4 {
+            return Err("truncated LAN message header".into());
+        }
+        let meta_len = u32::from_be_bytes(plain[..4].try_into().unwrap()) as usize;
+        let header_end = 4usize
+            .checked_add(meta_len)
+            .ok_or("invalid LAN message header length")?;
+        if header_end > plain.len() {
+            return Err("invalid LAN message header length".into());
+        }
+        let meta = serde_json::from_slice::<T>(&plain[4..header_end])
+            .map_err(|e| format!("invalid LAN message JSON: {e}"))?;
+        let tail = plain[header_end..].to_vec();
+        Ok((meta, tail))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake messages & cryptographic derivations (CPace-Ristretto255 + X25519)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "mode")]
+enum HandshakeInit {
+    Sync {
+        protocol: u32,
+        device_id: String,
+        device_name: String,
+        platform: String,
+        #[serde(default)]
+        listen_port: Option<u16>,
+        ephemeral_b64: String,
+        nonce_b64: String,
+    },
+    Pair {
+        protocol: u32,
+        device_id: String,
+        device_name: String,
+        platform: String,
+        #[serde(default)]
+        listen_port: Option<u16>,
+        pubkey_b64: String,
+        nonce_b64: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+enum SyncServerReply {
+    Ok {
+        device_id: String,
+        device_name: String,
+        platform: String,
+        ephemeral_b64: String,
+        nonce_b64: String,
+        signature_b64: String,
+    },
+    Err {
+        message: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncClientAuth {
+    signature_b64: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+enum PairServerReply {
+    /// CPace-Ristretto255 server message: carries ONLY `Yb = b * G`, giving an
+    /// attacker zero offline brute-force oracle for the pairing code.
+    Challenge {
+        device_id: String,
+        device_name: String,
+        platform: String,
+        pubkey_b64: String,
+        nonce_b64: String,
+        pake_point_b64: String,
+    },
+    Err {
+        message: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairClientAuth {
+    pake_point_b64: String,
+    signature_b64: String,
+    mac_b64: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+enum PairFinalReply {
+    Ok {
+        signature_b64: String,
+        mac_b64: String,
+    },
+    Err {
+        message: String,
+    },
+}
+
+fn gen_ephemeral_x25519() -> Result<(X25519Secret, [u8; 32]), String> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|e| format!("generate ephemeral key: {e}"))?;
+    let secret = X25519Secret::from(raw);
+    raw.zeroize();
+    let pub_bytes = X25519PublicKey::from(&secret).to_bytes();
+    Ok((secret, pub_bytes))
+}
+
+fn gen_cpace_scalar() -> Result<Scalar, String> {
+    let mut wide = [0u8; 64];
+    getrandom::fill(&mut wide).map_err(|e| format!("generate CPace scalar: {e}"))?;
+    let s = Scalar::from_bytes_mod_order_wide(&wide);
+    wide.zeroize();
+    if s == Scalar::ZERO {
+        return Err("degenerate scalar".into());
+    }
+    Ok(s)
+}
+
+fn gen_nonce16() -> Result<[u8; 16], String> {
+    let mut n = [0u8; 16];
+    getrandom::fill(&mut n).map_err(|e| format!("generate nonce: {e}"))?;
+    Ok(n)
+}
+
+fn decode_32(b64: &str, label: &str) -> Result<[u8; 32], String> {
+    let v = B64
+        .decode(b64)
+        .map_err(|_| format!("invalid {label} base64"))?;
+    v.try_into().map_err(|_| format!("invalid {label} length"))
+}
+
+fn decode_16(b64: &str, label: &str) -> Result<[u8; 16], String> {
+    let v = B64
+        .decode(b64)
+        .map_err(|_| format!("invalid {label} base64"))?;
+    v.try_into().map_err(|_| format!("invalid {label} length"))
+}
+
+fn decode_64(b64: &str, label: &str) -> Result<[u8; 64], String> {
+    let v = B64
+        .decode(b64)
+        .map_err(|_| format!("invalid {label} base64"))?;
+    v.try_into().map_err(|_| format!("invalid {label} length"))
+}
+
+fn decompress_ristretto(bytes: &[u8; 32], label: &str) -> Result<RistrettoPoint, String> {
+    let pt = CompressedRistretto(*bytes)
+        .decompress()
+        .ok_or_else(|| format!("invalid {label} Ristretto point"))?;
+    if pt.is_identity() {
+        return Err(format!("identity {label} point rejected"));
+    }
+    Ok(pt)
+}
+
+fn hash_field(h: &mut impl Digest, data: &[u8]) {
+    h.update((data.len() as u32).to_be_bytes());
+    h.update(data);
+}
+
+/// CPace-Ristretto255 password-dependent generator `G` bound to the pairing code,
+/// both session nonces, both device IDs, and both Ed25519 public keys.
+#[allow(clippy::too_many_arguments)]
+fn cpace_generator(
+    code: &str,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+    client_id: &str,
+    server_id: &str,
+    client_pub: &[u8; 32],
+    server_pub: &[u8; 32],
+) -> RistrettoPoint {
+    let mut h = Sha512::new();
+    h.update(b"hitode-cpace-ristretto255-v2");
+    hash_field(&mut h, code.as_bytes());
+    h.update(client_nonce);
+    h.update(server_nonce);
+    hash_field(&mut h, client_id.as_bytes());
+    hash_field(&mut h, server_id.as_bytes());
+    h.update(client_pub);
+    h.update(server_pub);
+    let mut uniform = [0u8; 64];
+    uniform.copy_from_slice(&h.finalize());
+    let pt = RistrettoPoint::from_uniform_bytes(&uniform);
+    uniform.zeroize();
+    pt
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_transcript(
+    client_id: &str,
+    server_id: &str,
+    client_name: &str,
+    server_name: &str,
+    client_port: Option<u16>,
+    client_eph: &[u8; 32],
+    server_eph: &[u8; 32],
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"hitode-lan-sync-v2");
+    hash_field(&mut h, client_id.as_bytes());
+    hash_field(&mut h, server_id.as_bytes());
+    hash_field(&mut h, client_name.as_bytes());
+    hash_field(&mut h, server_name.as_bytes());
+    h.update(client_port.unwrap_or(0).to_be_bytes());
+    h.update(client_eph);
+    h.update(server_eph);
+    h.update(client_nonce);
+    h.update(server_nonce);
+    h.finalize().into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pair_transcript(
+    client_id: &str,
+    server_id: &str,
+    client_name: &str,
+    server_name: &str,
+    client_pub: &[u8; 32],
+    server_pub: &[u8; 32],
+    client_pake: &[u8; 32],
+    server_pake: &[u8; 32],
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"hitode-lan-pair-cpace-v2");
+    hash_field(&mut h, client_id.as_bytes());
+    hash_field(&mut h, server_id.as_bytes());
+    hash_field(&mut h, client_name.as_bytes());
+    hash_field(&mut h, server_name.as_bytes());
+    h.update(client_pub);
+    h.update(server_pub);
+    h.update(client_pake);
+    h.update(server_pake);
+    h.update(client_nonce);
+    h.update(server_nonce);
+    h.finalize().into()
+}
+
+fn sign_labeled(key: &SigningKey, label: &[u8], transcript: &[u8; 32]) -> [u8; 64] {
+    let mut msg = Vec::with_capacity(label.len() + 32);
+    msg.extend_from_slice(label);
+    msg.extend_from_slice(transcript);
+    key.sign(&msg).to_bytes()
+}
+
+fn verify_labeled(
+    vk: &VerifyingKey,
+    label: &[u8],
+    transcript: &[u8; 32],
+    sig_bytes: &[u8; 64],
+) -> Result<(), String> {
+    let mut msg = Vec::with_capacity(label.len() + 32);
+    msg.extend_from_slice(label);
+    msg.extend_from_slice(transcript);
+    let sig = Signature::from_bytes(sig_bytes);
+    vk.verify(&msg, &sig)
+        .map_err(|_| "peer Ed25519 signature verification failed".to_owned())
+}
+
+fn derive_cpace_confirm_keys(
+    shared_point: &RistrettoPoint,
+    transcript: &[u8; 32],
+) -> Result<([u8; 32], [u8; 32]), String> {
+    if shared_point.is_identity() {
+        return Err("degenerate CPace shared secret".into());
+    }
+    let mut ikm = shared_point.compress().to_bytes();
+    let hk = Hkdf::<Sha256>::new(Some(transcript), &ikm);
+    ikm.zeroize();
+    let mut c2s = [0u8; 32];
+    let mut s2c = [0u8; 32];
+    hk.expand(b"hitode-cpace-confirm-c2s-v2", &mut c2s)
+        .map_err(|_| "HKDF CPace c2s failed".to_owned())?;
+    hk.expand(b"hitode-cpace-confirm-s2c-v2", &mut s2c)
+        .map_err(|_| "HKDF CPace s2c failed".to_owned())?;
+    Ok((c2s, s2c))
+}
+
+fn compute_confirm_mac(key: &[u8; 32], role: &[u8], transcript: &[u8; 32]) -> [u8; 32] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+    mac.update(role);
+    mac.update(transcript);
+    mac.finalize().into_bytes().into()
+}
+
+fn verify_confirm_mac(
+    key: &[u8; 32],
+    role: &[u8],
+    transcript: &[u8; 32],
+    provided: &[u8; 32],
+) -> bool {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+    mac.update(role);
+    mac.update(transcript);
+    mac.verify_slice(provided).is_ok()
+}
+
+fn derive_session_keys(
+    dh: &[u8; 32],
+    transcript: &[u8; 32],
+) -> Result<([u8; 32], [u8; 32]), String> {
+    if dh.iter().all(|&b| b == 0) {
+        return Err("invalid X25519 shared secret".into());
+    }
+    let hk = Hkdf::<Sha256>::new(Some(transcript), dh);
+    let mut c2s = [0u8; 32];
+    let mut s2c = [0u8; 32];
+    hk.expand(b"hitode-lan-sync-c2s-v2", &mut c2s)
+        .map_err(|_| "HKDF expand c2s failed".to_owned())?;
+    hk.expand(b"hitode-lan-sync-s2c-v2", &mut s2c)
+        .map_err(|_| "HKDF expand s2c failed".to_owned())?;
+    Ok((c2s, s2c))
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated RPC protocol messages
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "op")]
+enum LanRequest {
+    ListDevices,
+    GetHeads {
+        device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
+    },
+    PutHeads {
+        doc: DeviceHeadsDoc,
+    },
+    GetRev {
+        rev_id: String,
+    },
+    PutRev {
+        rev: Box<RemoteRevision>,
+    },
+    HasBlobs {
+        shas: Vec<String>,
+    },
+    GetBlob {
+        sha256: String,
+    },
+    PutBlob {
+        sha256: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+enum LanResponse {
+    Devices {
+        ids: Vec<String>,
+    },
+    HeadsNotFound,
+    HeadsNotModified,
+    HeadsFetched {
+        doc: DeviceHeadsDoc,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        etag: Option<String>,
+    },
+    PutHeadsOk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        etag: Option<String>,
+    },
+    RevFound {
+        rev: Box<RemoteRevision>,
+    },
+    RevNotFound,
+    PutRevOk,
+    ExistingBlobs {
+        shas: Vec<String>,
+    },
+    BlobFound,
+    PutBlobOk,
+    Err {
+        message: String,
+    },
+}
+
+fn doc_etag(doc: &DeviceHeadsDoc) -> Result<String, String> {
+    let bytes = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+// ---------------------------------------------------------------------------
+// Safe passive-peer inbox storage
+// ---------------------------------------------------------------------------
+
+fn list_inbox_device_ids(data_dir: &Path, trusted_ids: &BTreeSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let dir = lan_inbox_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if valid_id(&name)
+            && trusted_ids.contains(&name)
+            && entry.path().join("heads.json").is_file()
+        {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn load_inbox_heads(data_dir: &Path, peer_id: &str) -> Option<DeviceHeadsDoc> {
+    let path = lan_inbox_head_path(data_dir, peer_id).ok()?;
+    let bytes = fs::read(&path).ok()?;
+    let doc = serde_json::from_slice::<DeviceHeadsDoc>(&bytes).ok()?;
+    if save_sync::validate_device_heads(&doc, peer_id).is_err() {
+        return None;
+    }
+    Some(doc)
+}
+
+fn store_inbox_heads(
+    data_dir: &Path,
+    authenticated_peer_id: &str,
+    doc: &DeviceHeadsDoc,
+) -> Result<String, String> {
+    save_sync::validate_device_heads(doc, authenticated_peer_id)?;
+    let _guard = lock_lan_state();
+    let path = lan_inbox_head_path(data_dir, authenticated_peer_id)?;
+    write_json_atomic(&path, doc).map_err(|e| e.to_string())?;
+    doc_etag(doc)
+}
+
+pub fn has_inbox_heads(data_dir: &Path) -> bool {
+    let Ok(cfg) = load_lan_config(data_dir) else {
+        return false;
+    };
+    if !cfg.enabled {
+        return false;
+    }
+    let trusted: BTreeSet<String> = cfg.peers.into_iter().map(|p| p.device_id).collect();
+    !list_inbox_device_ids(data_dir, &trusted).is_empty()
+}
+
+/// Returns true only when LAN sync is enabled AND a trusted peer's inbox holds
+/// an unapplied revision or an applicable remote tombstone for `work_key`.
+pub fn has_pending_inbox_for_work(data_dir: &Path, game_id: &str, work_key: Option<&str>) -> bool {
+    let Some(wk) = work_key else {
+        return false;
+    };
+    let Ok(cfg) = load_lan_config(data_dir) else {
+        return false;
+    };
+    if !cfg.enabled {
+        return false;
+    }
+    let trusted: BTreeSet<String> = cfg.peers.into_iter().map(|p| p.device_id).collect();
+    let mut local_sync_set_ids: BTreeSet<String> = BTreeSet::new();
+    let mut known_revs: BTreeSet<String> = BTreeSet::new();
+    if let Ok(idx) = crate::save_sets::ensure_game_sets(data_dir, game_id, None) {
+        for id in &idx.set_ids {
+            if let Some(meta) = crate::save_sets::load_set_meta(data_dir, id) {
+                let ssid = meta.sync_set_id.unwrap_or_else(|| {
+                    if *id == idx.active_set_id {
+                        crate::save_sets::DEFAULT_SET_NAME.to_owned()
+                    } else {
+                        id.clone()
+                    }
+                });
+                local_sync_set_ids.insert(ssid);
+                if let Some(h) = meta.head_rev {
+                    known_revs.insert(h);
+                }
+            }
+            for rev in crate::save_sets::list_set_revisions(data_dir, id) {
+                known_revs.insert(rev.rev_id);
+                if let Some(p) = rev.parent_rev {
+                    known_revs.insert(p);
+                }
+                for ep in rev.extra_parents {
+                    known_revs.insert(ep);
+                }
+            }
+        }
+    }
+    let sync_state = save_sync::load_sync_state(data_dir);
+    let wk_prefix = format!("{wk}::");
+    for (key, list) in &sync_state.set_ancestors {
+        if key.starts_with(&wk_prefix) {
+            for a in list {
+                if !a.rev_id.is_empty() {
+                    known_revs.insert(a.rev_id.clone());
+                }
+            }
+        }
+    }
+    let local_tombs = sync_state.tombstones.get(wk);
+    for peer_id in list_inbox_device_ids(data_dir, &trusted) {
+        if let Some(doc) = load_inbox_heads(data_dir, &peer_id)
+            && let Some(sets) = doc.works.get(wk)
+        {
+            for (ssid, rhead) in sets {
+                if let Some(del_at) = rhead.deleted_at {
+                    let already_tombstoned = local_tombs
+                        .and_then(|m| m.get(ssid))
+                        .is_some_and(|t| *t >= del_at);
+                    if !already_tombstoned && local_sync_set_ids.contains(ssid) {
+                        return true;
+                    }
+                } else if !rhead.head_rev.is_empty() && !known_revs.contains(&rhead.head_rev) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// LocalInboxTransport: offline apply of previously pushed LAN inbox heads
+// ---------------------------------------------------------------------------
+
+pub struct LocalInboxTransport {
+    data_dir: PathBuf,
+}
+
+impl LocalInboxTransport {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+}
+
+impl SyncTransport for LocalInboxTransport {
+    fn transport_id(&self) -> &str {
+        "lan:inbox"
+    }
+
+    fn ensure_repo(&self) -> Result<RemoteRepoMeta, String> {
+        Ok(RemoteRepoMeta {
+            version: SYNC_SCHEMA_VERSION,
+            repo_id: "lan-inbox".into(),
+            created_at: 0,
+            encryption: None,
+        })
+    }
+
+    fn list_devices(&self) -> Result<Vec<String>, String> {
+        let cfg = load_lan_config(&self.data_dir)?;
+        if !cfg.enabled {
+            return Ok(Vec::new());
+        }
+        let trusted: BTreeSet<String> = cfg.peers.into_iter().map(|p| p.device_id).collect();
+        Ok(list_inbox_device_ids(&self.data_dir, &trusted))
+    }
+
+    fn get_device_heads(
+        &self,
+        device_id: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<HeadFetchResult, String> {
+        let cfg = load_lan_config(&self.data_dir)?;
+        if !cfg.enabled || !cfg.peers.iter().any(|p| p.device_id == device_id) {
+            return Ok(HeadFetchResult::NotFound);
+        }
+        let Some(doc) = load_inbox_heads(&self.data_dir, device_id) else {
+            return Ok(HeadFetchResult::NotFound);
+        };
+        let etag = doc_etag(&doc)?;
+        if if_none_match == Some(etag.as_str()) {
+            return Ok(HeadFetchResult::NotModified);
+        }
+        Ok(HeadFetchResult::Fetched {
+            doc,
+            etag: Some(etag),
+        })
+    }
+
+    fn put_device_heads(&self, _doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
+        Ok(save_sync::load_cached_remote_revision(
+            &self.data_dir,
+            rev_id,
+        ))
+    }
+
+    fn put_revision(&self, _rev: &RemoteRevision) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String> {
+        Ok(shas.iter().cloned().collect())
+    }
+
+    fn get_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        CasStore::new(&self.data_dir).get_raw_blob(sha256)
+    }
+
+    fn put_blob(&self, _sha256: &str, _encoded: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LanPeerTransport: authenticated encrypted TCP client implementing SyncTransport
+// ---------------------------------------------------------------------------
+
+pub struct LanPeerTransport {
+    transport_id: String,
+    peer_device_name: String,
+    channel: Mutex<EncryptedChannel>,
+}
+
+impl LanPeerTransport {
+    /// Connects to `addr`, runs the mutual Ed25519 + X25519 handshake, verifies
+    /// the peer against `lan-peers.json`, and returns an encrypted transport.
+    pub fn connect(
+        data_dir: &Path,
+        addr: &str,
+        expected_peer_id: Option<&str>,
+        connect_timeout: Duration,
+    ) -> Result<Self, String> {
+        let sock_addr = resolve_socket_addr(addr)?;
+        let mut stream = TcpStream::connect_timeout(&sock_addr, connect_timeout)
+            .map_err(|e| format!("connect LAN peer {addr}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        let deadline = Instant::now() + HANDSHAKE_DEADLINE;
+        let _ = stream.set_write_timeout(Some(HANDSHAKE_DEADLINE));
+
+        let identity =
+            save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
+        let signing_key = load_or_create_signing_key(data_dir)?;
+        let cfg = load_lan_config(data_dir)?;
+        let (eph_secret, eph_pub) = gen_ephemeral_x25519()?;
+        let client_nonce = gen_nonce16()?;
+
+        let init = HandshakeInit::Sync {
+            protocol: LAN_PROTOCOL_VERSION,
+            device_id: identity.device_id.clone(),
+            device_name: identity.device_name.clone(),
+            platform: identity.platform.clone(),
+            listen_port: cfg.preferred_port,
+            ephemeral_b64: B64.encode(eph_pub),
+            nonce_b64: B64.encode(client_nonce),
+        };
+        let init_bytes = serde_json::to_vec(&init).map_err(|e| e.to_string())?;
+        write_raw_frame(&mut stream, &init_bytes, MAX_HANDSHAKE_BYTES)?;
+
+        let reply_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
+        let reply: SyncServerReply = serde_json::from_slice(&reply_bytes)
+            .map_err(|e| format!("invalid peer handshake reply: {e}"))?;
+        let (server_id, server_name, server_eph, server_nonce, server_sig) = match reply {
+            SyncServerReply::Ok {
+                device_id,
+                device_name,
+                ephemeral_b64,
+                nonce_b64,
+                signature_b64,
+                ..
+            } => (
+                device_id,
+                device_name,
+                decode_32(&ephemeral_b64, "server ephemeral")?,
+                decode_16(&nonce_b64, "server nonce")?,
+                decode_64(&signature_b64, "server signature")?,
+            ),
+            SyncServerReply::Err { message } => {
+                return Err(format!("peer rejected sync: {message}"));
+            }
+        };
+
+        if let Some(expected) = expected_peer_id
+            && server_id != expected
+        {
+            return Err(format!(
+                "connected to unexpected peer {server_id}, expected {expected}"
+            ));
+        }
+
+        let peer = cfg
+            .peers
+            .iter()
+            .find(|p| p.device_id == server_id)
+            .ok_or_else(|| format!("peer {server_id} is not trusted"))?
+            .clone();
+        let peer_vk = peer.verifying_key()?;
+
+        let transcript = sync_transcript(
+            &identity.device_id,
+            &server_id,
+            &identity.device_name,
+            &server_name,
+            cfg.preferred_port,
+            &eph_pub,
+            &server_eph,
+            &client_nonce,
+            &server_nonce,
+        );
+        verify_labeled(&peer_vk, b"server", &transcript, &server_sig)?;
+
+        let client_sig = sign_labeled(&signing_key, b"client", &transcript);
+        let auth = SyncClientAuth {
+            signature_b64: B64.encode(client_sig),
+        };
+        let auth_bytes = serde_json::to_vec(&auth).map_err(|e| e.to_string())?;
+        write_raw_frame(&mut stream, &auth_bytes, MAX_HANDSHAKE_BYTES)?;
+
+        let mut dh = eph_secret
+            .diffie_hellman(&X25519PublicKey::from(server_eph))
+            .to_bytes();
+        let (c2s, s2c) = derive_session_keys(&dh, &transcript)?;
+        dh.zeroize();
+
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+
+        touch_peer_seen(data_dir, &server_id, &server_name, Some(addr));
+
+        Ok(Self {
+            transport_id: format!("lan:{server_id}"),
+            peer_device_name: if server_name.trim().is_empty() {
+                peer.device_name
+            } else {
+                server_name
+            },
+            channel: Mutex::new(EncryptedChannel::new(stream, c2s, s2c)),
+        })
+    }
+
+    pub fn peer_device_name(&self) -> &str {
+        &self.peer_device_name
+    }
+
+    fn rpc(&self, req: &LanRequest, tail: &[u8]) -> Result<(LanResponse, Vec<u8>), String> {
+        let mut ch = self
+            .channel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ch.send_message(req, tail)?;
+        ch.recv_message::<LanResponse>()
+    }
+}
+
+impl SyncTransport for LanPeerTransport {
+    fn transport_id(&self) -> &str {
+        &self.transport_id
+    }
+
+    fn ensure_repo(&self) -> Result<RemoteRepoMeta, String> {
+        Ok(RemoteRepoMeta {
+            version: SYNC_SCHEMA_VERSION,
+            repo_id: self.transport_id.clone(),
+            created_at: 0,
+            encryption: None,
+        })
+    }
+
+    fn list_devices(&self) -> Result<Vec<String>, String> {
+        match self.rpc(&LanRequest::ListDevices, &[])?.0 {
+            LanResponse::Devices { ids } => Ok(ids),
+            LanResponse::Err { message } => Err(message),
+            _ => Err("unexpected LAN response for ListDevices".into()),
+        }
+    }
+
+    fn get_device_heads(
+        &self,
+        device_id: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<HeadFetchResult, String> {
+        match self
+            .rpc(
+                &LanRequest::GetHeads {
+                    device_id: device_id.to_owned(),
+                    if_none_match: if_none_match.map(str::to_owned),
+                },
+                &[],
+            )?
+            .0
+        {
+            LanResponse::HeadsNotFound => Ok(HeadFetchResult::NotFound),
+            LanResponse::HeadsNotModified => Ok(HeadFetchResult::NotModified),
+            LanResponse::HeadsFetched { doc, etag } => Ok(HeadFetchResult::Fetched { doc, etag }),
+            LanResponse::Err { message } => Err(message),
+            _ => Err("unexpected LAN response for GetHeads".into()),
+        }
+    }
+
+    fn put_device_heads(&self, doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
+        match self.rpc(&LanRequest::PutHeads { doc: doc.clone() }, &[])?.0 {
+            LanResponse::PutHeadsOk { etag } => Ok(etag),
+            LanResponse::Err { message } => Err(message),
+            _ => Err("unexpected LAN response for PutHeads".into()),
+        }
+    }
+
+    fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
+        match self
+            .rpc(
+                &LanRequest::GetRev {
+                    rev_id: rev_id.to_owned(),
+                },
+                &[],
+            )?
+            .0
+        {
+            LanResponse::RevFound { rev } => Ok(Some(*rev)),
+            LanResponse::RevNotFound => Ok(None),
+            LanResponse::Err { message } => Err(message),
+            _ => Err("unexpected LAN response for GetRev".into()),
+        }
+    }
+
+    fn put_revision(&self, rev: &RemoteRevision) -> Result<(), String> {
+        match self
+            .rpc(
+                &LanRequest::PutRev {
+                    rev: Box::new(rev.clone()),
+                },
+                &[],
+            )?
+            .0
+        {
+            LanResponse::PutRevOk => Ok(()),
+            LanResponse::Err { message } => Err(message),
+            _ => Err("unexpected LAN response for PutRev".into()),
+        }
+    }
+
+    fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String> {
+        let mut present = BTreeSet::new();
+        for chunk in shas.chunks(MAX_HAS_BLOBS_BATCH) {
+            match self
+                .rpc(
+                    &LanRequest::HasBlobs {
+                        shas: chunk.to_vec(),
+                    },
+                    &[],
+                )?
+                .0
+            {
+                LanResponse::ExistingBlobs { shas: found } => {
+                    present.extend(found);
+                }
+                LanResponse::Err { message } => return Err(message),
+                _ => return Err("unexpected LAN response for HasBlobs".into()),
+            }
+        }
+        Ok(present)
+    }
+
+    fn get_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        let (resp, tail) = self.rpc(
+            &LanRequest::GetBlob {
+                sha256: sha256.to_owned(),
+            },
+            &[],
+        )?;
+        match resp {
+            LanResponse::BlobFound => Ok(tail),
+            LanResponse::Err { message } => Err(message),
+            _ => Err("unexpected LAN response for GetBlob".into()),
+        }
+    }
+
+    fn put_blob(&self, sha256: &str, encoded: &[u8]) -> Result<(), String> {
+        match self
+            .rpc(
+                &LanRequest::PutBlob {
+                    sha256: sha256.to_owned(),
+                },
+                encoded,
+            )?
+            .0
+        {
+            LanResponse::PutBlobOk => Ok(()),
+            LanResponse::Err { message } => Err(message),
+            _ => Err("unexpected LAN response for PutBlob".into()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pairing client (CPace-Ristretto255 PAKE + Mutual Ed25519 Confirmation)
+// ---------------------------------------------------------------------------
+
+pub fn pair_with_peer(
+    data_dir: &Path,
+    addr_or_uri: &str,
+    code: &str,
+    connect_timeout: Duration,
+) -> Result<TrustedPeer, String> {
+    let parsed = parse_pairing_input(addr_or_uri, code)?;
+    let sock_addr = resolve_socket_addr(&parsed.addr)?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, connect_timeout)
+        .map_err(|e| format!("connect pairing peer {}: {e}", parsed.addr))?;
+    let _ = stream.set_nodelay(true);
+    let deadline = Instant::now() + HANDSHAKE_DEADLINE;
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_DEADLINE));
+
+    let identity =
+        save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
+    let signing_key = load_or_create_signing_key(data_dir)?;
+    let cfg = load_lan_config(data_dir)?;
+    let self_pub = signing_key.verifying_key().to_bytes();
+    let client_nonce = gen_nonce16()?;
+
+    let init = HandshakeInit::Pair {
+        protocol: LAN_PROTOCOL_VERSION,
+        device_id: identity.device_id.clone(),
+        device_name: identity.device_name.clone(),
+        platform: identity.platform.clone(),
+        listen_port: cfg.preferred_port,
+        pubkey_b64: B64.encode(self_pub),
+        nonce_b64: B64.encode(client_nonce),
+    };
+    let init_bytes = serde_json::to_vec(&init).map_err(|e| e.to_string())?;
+    write_raw_frame(&mut stream, &init_bytes, MAX_HANDSHAKE_BYTES)?;
+
+    let reply_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
+    let reply: PairServerReply =
+        serde_json::from_slice(&reply_bytes).map_err(|e| format!("invalid pairing reply: {e}"))?;
+    let (server_id, server_name, server_platform, server_pub, server_nonce, server_pake_bytes) =
+        match reply {
+            PairServerReply::Challenge {
+                device_id,
+                device_name,
+                platform,
+                pubkey_b64,
+                nonce_b64,
+                pake_point_b64,
+            } => (
+                device_id,
+                device_name,
+                platform,
+                decode_32(&pubkey_b64, "server pubkey")?,
+                decode_16(&nonce_b64, "server nonce")?,
+                decode_32(&pake_point_b64, "server CPace point")?,
+            ),
+            PairServerReply::Err { message } => return Err(message),
+        };
+
+    if server_id == identity.device_id {
+        return Err("cannot pair a device with itself".into());
+    }
+    if !valid_id(&server_id) || server_name.len() > 128 {
+        return Err("invalid peer identity metadata".into());
+    }
+    let server_vk =
+        VerifyingKey::from_bytes(&server_pub).map_err(|_| "invalid server Ed25519 key")?;
+    let fp_128 = pubkey_fingerprint_128(&server_pub);
+    if let Some(expected_fp) = parsed.expected_fingerprint.as_deref()
+        && fp_128 != expected_fp
+    {
+        return Err("peer public key fingerprint mismatch".into());
+    }
+    if let Some(existing) = cfg.peers.iter().find(|p| p.device_id == server_id)
+        && existing.pubkey_b64 != B64.encode(server_pub)
+    {
+        return Err(
+            "this device is already paired with a different key; remove it first before re-pairing"
+                .into(),
+        );
+    }
+
+    let yb = decompress_ristretto(&server_pake_bytes, "server CPace")?;
+    let g = cpace_generator(
+        &parsed.code,
+        &client_nonce,
+        &server_nonce,
+        &identity.device_id,
+        &server_id,
+        &self_pub,
+        &server_pub,
+    );
+    let mut a = gen_cpace_scalar()?;
+    let ya_bytes = (a * g).compress().to_bytes();
+    let shared = a * yb;
+    a.zeroize();
+
+    let transcript = pair_transcript(
+        &identity.device_id,
+        &server_id,
+        &identity.device_name,
+        &server_name,
+        &self_pub,
+        &server_pub,
+        &ya_bytes,
+        &server_pake_bytes,
+        &client_nonce,
+        &server_nonce,
+    );
+    let (mut k_c2s, mut k_s2c) = derive_cpace_confirm_keys(&shared, &transcript)?;
+    let client_mac = compute_confirm_mac(&k_c2s, b"cpace-c2s", &transcript);
+    k_c2s.zeroize();
+    let client_sig = sign_labeled(&signing_key, b"pair-client", &transcript);
+
+    let auth = PairClientAuth {
+        pake_point_b64: B64.encode(ya_bytes),
+        signature_b64: B64.encode(client_sig),
+        mac_b64: B64.encode(client_mac),
+    };
+    let auth_bytes = serde_json::to_vec(&auth).map_err(|e| e.to_string())?;
+    write_raw_frame(&mut stream, &auth_bytes, MAX_HANDSHAKE_BYTES)?;
+
+    let final_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
+    let final_reply: PairFinalReply = serde_json::from_slice(&final_bytes)
+        .map_err(|e| format!("invalid pairing confirmation: {e}"))?;
+    match final_reply {
+        PairFinalReply::Ok {
+            signature_b64,
+            mac_b64,
+        } => {
+            let server_sig = decode_64(&signature_b64, "server signature")?;
+            let server_mac = decode_32(&mac_b64, "server mac")?;
+            let mac_ok = verify_confirm_mac(&k_s2c, b"cpace-s2c", &transcript, &server_mac);
+            k_s2c.zeroize();
+            if !mac_ok {
+                return Err("server CPace confirmation failed".into());
+            }
+            verify_labeled(&server_vk, b"pair-server", &transcript, &server_sig)?;
+        }
+        PairFinalReply::Err { message } => {
+            k_s2c.zeroize();
+            return Err(message);
+        }
+    }
+
+    let now = library::now();
+    let peer = TrustedPeer {
+        device_id: server_id,
+        device_name: if server_name.trim().is_empty() {
+            "Peer".into()
+        } else {
+            server_name
+        },
+        platform: server_platform,
+        pubkey_b64: B64.encode(server_pub),
+        fingerprint: short_fingerprint(&fp_128),
+        last_addr: Some(parsed.addr),
+        paired_at: now,
+        last_seen_at: Some(now),
+    };
+    add_trusted_peer(data_dir, peer)
+}
+
+// ---------------------------------------------------------------------------
+// Passive LAN server + Pairing window
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingSessionView {
+    pub code: String,
+    pub port: u16,
+    pub addresses: Vec<String>,
+    pub fingerprint: String,
+    pub uri: Option<String>,
+    pub expires_at: u64,
+}
+
+struct ActivePairing {
+    code_display: String,
+    code_normalized: String,
+    expires_instant: Instant,
+    expires_at_ms: u64,
+    failed_attempts: u32,
+}
+
+pub type GamesProvider = Arc<dyn Fn() -> Vec<LibraryGame> + Send + Sync>;
+
+pub struct LanServerHandle {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    pairing: Arc<Mutex<Option<ActivePairing>>>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    _bonjour_stop: Arc<AtomicBool>,
+}
+
+impl LanServerHandle {
+    pub fn start(
+        data_dir: PathBuf,
+        games_provider: GamesProvider,
+        bind_ip: IpAddr,
+        advertise_bonjour: bool,
+    ) -> Result<Self, String> {
+        let preferred_port = load_lan_config(&data_dir)
+            .ok()
+            .and_then(|c| c.preferred_port)
+            .filter(|&p| p >= 1024);
+        let listener = if let Some(p) = preferred_port
+            && bind_ip.is_unspecified()
+        {
+            TcpListener::bind(SocketAddr::new(bind_ip, p))
+                .or_else(|_| TcpListener::bind(SocketAddr::new(bind_ip, 0)))
+        } else {
+            TcpListener::bind(SocketAddr::new(bind_ip, 0))
+        }
+        .map_err(|e| format!("bind LAN sync listener: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("LAN listener addr: {e}"))?
+            .port();
+        if bind_ip.is_unspecified() {
+            save_preferred_port(&data_dir, port);
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("LAN nonblocking: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let pairing: Arc<Mutex<Option<ActivePairing>>> = Arc::new(Mutex::new(None));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let stop_loop = stop.clone();
+        let pairing_loop = pairing.clone();
+        let data_loop = data_dir.clone();
+        let games_loop = games_provider.clone();
+        thread::Builder::new()
+            .name("hitode-lan-sync".into())
+            .spawn(move || {
+                while !stop_loop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, peer_addr)) => {
+                            if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+                                drop(stream);
+                                continue;
+                            }
+                            active_conns.fetch_add(1, Ordering::AcqRel);
+                            // Create guard BEFORE spawn so spawn failure still decrements!
+                            let guard = ConnCounterGuard(active_conns.clone());
+                            let dir = data_loop.clone();
+                            let gp = games_loop.clone();
+                            let pair_state = pairing_loop.clone();
+                            let session_stop = stop_loop.clone();
+                            let _ = thread::Builder::new().name("hitode-lan-conn".into()).spawn(
+                                move || {
+                                    let _guard = guard;
+                                    let _ = handle_incoming_connection(
+                                        stream,
+                                        peer_addr,
+                                        &dir,
+                                        &gp,
+                                        &pair_state,
+                                        &session_stop,
+                                    );
+                                },
+                            );
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn LAN sync listener: {e}"))?;
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let bonjour_stop = {
+            let bstop = Arc::new(AtomicBool::new(false));
+            if advertise_bonjour && let Ok(sk) = load_or_create_signing_key(&data_dir) {
+                let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+                // Privacy: advertise ONLY protocol version and public-key fingerprint
+                // prefix on mDNS (never broadcast stable device_id or user device_name).
+                apple_bonjour::start_advertise(port, fp128[..16].to_owned(), bstop.clone());
+            }
+            bstop
+        };
+        #[cfg(target_os = "android")]
+        if advertise_bonjour && let Ok(sk) = load_or_create_signing_key(&data_dir) {
+            let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+            crate::android::register_lan_service(port, "", &fp128[..16], "", "android");
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+        let _ = advertise_bonjour;
+
+        Ok(Self {
+            port,
+            stop,
+            pairing,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            _bonjour_stop: bonjour_stop,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn start_pairing(
+        &self,
+        data_dir: &Path,
+        ttl: Duration,
+    ) -> Result<PairingSessionView, String> {
+        let sk = load_or_create_signing_key(data_dir)?;
+        let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+        let code_display = generate_pair_code()?;
+        let code_normalized = normalize_pair_code(&code_display)?;
+        let expires_instant = Instant::now() + ttl;
+        let expires_at_ms = library::now().saturating_add(ttl.as_millis() as u64);
+
+        {
+            let mut guard = self
+                .pairing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(ActivePairing {
+                code_display: code_display.clone(),
+                code_normalized,
+                expires_instant,
+                expires_at_ms,
+                failed_attempts: 0,
+            });
+        }
+
+        let ips = local_lan_ipv4_addresses();
+        let addresses: Vec<String> = ips.iter().map(|ip| format!("{ip}:{}", self.port)).collect();
+        let uri = ips
+            .first()
+            .map(|ip| format_pairing_uri(&ip.to_string(), self.port, &code_display, &fp128));
+
+        Ok(PairingSessionView {
+            code: code_display,
+            port: self.port,
+            addresses,
+            fingerprint: short_fingerprint(&fp128),
+            uri,
+            expires_at: expires_at_ms,
+        })
+    }
+
+    pub fn current_pairing(&self, data_dir: &Path) -> Option<PairingSessionView> {
+        let mut guard = self
+            .pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let active = guard.as_ref()?;
+        if Instant::now() >= active.expires_instant || active.failed_attempts >= MAX_PAIR_ATTEMPTS {
+            *guard = None;
+            return None;
+        }
+        let code_display = active.code_display.clone();
+        let expires_at_ms = active.expires_at_ms;
+        drop(guard);
+
+        let sk = load_or_create_signing_key(data_dir).ok()?;
+        let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+        let ips = local_lan_ipv4_addresses();
+        let addresses: Vec<String> = ips.iter().map(|ip| format!("{ip}:{}", self.port)).collect();
+        let uri = ips
+            .first()
+            .map(|ip| format_pairing_uri(&ip.to_string(), self.port, &code_display, &fp128));
+        Some(PairingSessionView {
+            code: code_display,
+            port: self.port,
+            addresses,
+            fingerprint: short_fingerprint(&fp128),
+            uri,
+            expires_at: expires_at_ms,
+        })
+    }
+
+    pub fn stop_pairing(&self) {
+        let mut guard = self
+            .pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+impl Drop for LanServerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        self._bonjour_stop.store(true, Ordering::Release);
+        #[cfg(target_os = "android")]
+        crate::android::unregister_lan_service();
+    }
+}
+
+struct ConnCounterGuard(Arc<AtomicUsize>);
+impl Drop for ConnCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn handle_incoming_connection(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    data_dir: &Path,
+    games_provider: &GamesProvider,
+    pairing: &Arc<Mutex<Option<ActivePairing>>>,
+    server_stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let deadline = Instant::now() + HANDSHAKE_DEADLINE;
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_DEADLINE));
+
+    let init_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
+    let init: HandshakeInit =
+        serde_json::from_slice(&init_bytes).map_err(|e| format!("invalid handshake: {e}"))?;
+
+    match init {
+        HandshakeInit::Pair {
+            protocol,
+            device_id,
+            device_name,
+            platform,
+            listen_port,
+            pubkey_b64,
+            nonce_b64,
+        } => {
+            if protocol != LAN_PROTOCOL_VERSION {
+                send_pair_err(&mut stream, "unsupported pairing protocol version");
+                return Err("unsupported protocol".into());
+            }
+            handle_incoming_pair(
+                &mut stream,
+                peer_addr,
+                deadline,
+                data_dir,
+                pairing,
+                device_id,
+                device_name,
+                platform,
+                listen_port,
+                pubkey_b64,
+                nonce_b64,
+            )
+        }
+        HandshakeInit::Sync {
+            protocol,
+            device_id,
+            device_name,
+            listen_port,
+            ephemeral_b64,
+            nonce_b64,
+            ..
+        } => {
+            if protocol != LAN_PROTOCOL_VERSION {
+                send_sync_err(&mut stream, "unsupported sync protocol version");
+                return Err("unsupported protocol".into());
+            }
+            handle_incoming_sync(
+                stream,
+                peer_addr,
+                deadline,
+                data_dir,
+                games_provider,
+                server_stop,
+                device_id,
+                device_name,
+                listen_port,
+                ephemeral_b64,
+                nonce_b64,
+            )
+        }
+    }
+}
+
+fn send_pair_err(stream: &mut TcpStream, msg: &str) {
+    if let Ok(bytes) = serde_json::to_vec(&PairServerReply::Err {
+        message: msg.to_owned(),
+    }) {
+        let _ = write_raw_frame(stream, &bytes, MAX_HANDSHAKE_BYTES);
+    }
+}
+
+fn send_sync_err(stream: &mut TcpStream, msg: &str) {
+    if let Ok(bytes) = serde_json::to_vec(&SyncServerReply::Err {
+        message: msg.to_owned(),
+    }) {
+        let _ = write_raw_frame(stream, &bytes, MAX_HANDSHAKE_BYTES);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_incoming_pair(
+    stream: &mut TcpStream,
+    peer_addr: SocketAddr,
+    deadline: Instant,
+    data_dir: &Path,
+    pairing: &Arc<Mutex<Option<ActivePairing>>>,
+    client_id: String,
+    client_name: String,
+    client_platform: String,
+    client_listen_port: Option<u16>,
+    client_pubkey_b64: String,
+    client_nonce_b64: String,
+) -> Result<(), String> {
+    let active_code = {
+        let mut guard = pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(sess) = guard.as_ref() else {
+            send_pair_err(stream, "pairing is not enabled on this device");
+            return Err("pairing not active".into());
+        };
+        if Instant::now() >= sess.expires_instant || sess.failed_attempts >= MAX_PAIR_ATTEMPTS {
+            *guard = None;
+            send_pair_err(stream, "pairing session expired");
+            return Err("pairing expired".into());
+        }
+        sess.code_normalized.clone()
+    };
+
+    if !valid_id(&client_id) || client_name.len() > 128 {
+        send_pair_err(stream, "invalid client identity");
+        return Err("invalid client identity".into());
+    }
+    let identity =
+        save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
+    if client_id == identity.device_id {
+        send_pair_err(stream, "cannot pair a device with itself");
+        return Err("self pairing".into());
+    }
+    let client_pub = decode_32(&client_pubkey_b64, "client pubkey")?;
+    let client_vk = VerifyingKey::from_bytes(&client_pub).map_err(|_| "invalid client pubkey")?;
+    let client_nonce = decode_16(&client_nonce_b64, "client nonce")?;
+
+    let existing_cfg = load_lan_config(data_dir)?;
+    if let Some(existing) = existing_cfg.peers.iter().find(|p| p.device_id == client_id)
+        && existing.pubkey_b64 != B64.encode(client_pub)
+    {
+        send_pair_err(
+            stream,
+            "this device is already paired with a different key; remove it first before re-pairing",
+        );
+        return Err("refusing pubkey overwrite".into());
+    }
+
+    let signing_key = load_or_create_signing_key(data_dir)?;
+    let self_pub = signing_key.verifying_key().to_bytes();
+    let server_nonce = gen_nonce16()?;
+
+    let g = cpace_generator(
+        &active_code,
+        &client_nonce,
+        &server_nonce,
+        &client_id,
+        &identity.device_id,
+        &client_pub,
+        &self_pub,
+    );
+    let mut b = gen_cpace_scalar()?;
+    let yb_bytes = (b * g).compress().to_bytes();
+
+    // Send ONLY Yb = b * G (zero code-keyed MAC before client proves knowledge of code).
+    let challenge = PairServerReply::Challenge {
+        device_id: identity.device_id.clone(),
+        device_name: identity.device_name.clone(),
+        platform: identity.platform.clone(),
+        pubkey_b64: B64.encode(self_pub),
+        nonce_b64: B64.encode(server_nonce),
+        pake_point_b64: B64.encode(yb_bytes),
+    };
+    let challenge_bytes = serde_json::to_vec(&challenge).map_err(|e| e.to_string())?;
+    write_raw_frame(stream, &challenge_bytes, MAX_HANDSHAKE_BYTES)?;
+
+    let auth_bytes = match read_raw_frame(stream, MAX_HANDSHAKE_BYTES, Some(deadline)) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            b.zeroize();
+            return Err(e);
+        }
+    };
+    let auth: PairClientAuth = match serde_json::from_slice(&auth_bytes) {
+        Ok(a) => a,
+        Err(e) => {
+            b.zeroize();
+            return Err(e.to_string());
+        }
+    };
+    let ya_bytes = decode_32(&auth.pake_point_b64, "client CPace point")?;
+    let client_sig = decode_64(&auth.signature_b64, "client signature")?;
+    let client_mac = decode_32(&auth.mac_b64, "client mac")?;
+
+    let ya = decompress_ristretto(&ya_bytes, "client CPace")?;
+    let shared = b * ya;
+    b.zeroize();
+
+    let transcript = pair_transcript(
+        &client_id,
+        &identity.device_id,
+        &client_name,
+        &identity.device_name,
+        &client_pub,
+        &self_pub,
+        &ya_bytes,
+        &yb_bytes,
+        &client_nonce,
+        &server_nonce,
+    );
+    let (mut k_c2s, mut k_s2c) = derive_cpace_confirm_keys(&shared, &transcript)?;
+    let mac_ok = verify_confirm_mac(&k_c2s, b"cpace-c2s", &transcript, &client_mac);
+    k_c2s.zeroize();
+
+    // Atomically check session still active and either record failure or consume on success.
+    if !mac_ok {
+        k_s2c.zeroize();
+        record_pair_failure(pairing, &active_code);
+        let reply = PairFinalReply::Err {
+            message: "pairing code mismatch".into(),
+        };
+        if let Ok(b_err) = serde_json::to_vec(&reply) {
+            let _ = write_raw_frame(stream, &b_err, MAX_HANDSHAKE_BYTES);
+        }
+        return Err("pairing code mismatch".into());
+    }
+    if verify_labeled(&client_vk, b"pair-client", &transcript, &client_sig).is_err() {
+        k_s2c.zeroize();
+        record_pair_failure(pairing, &active_code);
+        let reply = PairFinalReply::Err {
+            message: "invalid client signature".into(),
+        };
+        if let Ok(b_err) = serde_json::to_vec(&reply) {
+            let _ = write_raw_frame(stream, &b_err, MAX_HANDSHAKE_BYTES);
+        }
+        return Err("invalid client signature".into());
+    }
+
+    // Consume (auto-close) the pairing window on successful pairing.
+    {
+        let mut guard = pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_valid = guard.as_ref().is_some_and(|s| {
+            s.code_normalized == active_code
+                && Instant::now() < s.expires_instant
+                && s.failed_attempts < MAX_PAIR_ATTEMPTS
+        });
+        if !still_valid {
+            k_s2c.zeroize();
+            let reply = PairFinalReply::Err {
+                message: "pairing session expired".into(),
+            };
+            if let Ok(b_err) = serde_json::to_vec(&reply) {
+                let _ = write_raw_frame(stream, &b_err, MAX_HANDSHAKE_BYTES);
+            }
+            return Err("pairing expired".into());
+        }
+        *guard = None;
+    }
+
+    let now = library::now();
+    let fp128 = pubkey_fingerprint_128(&client_pub);
+    let peer = TrustedPeer {
+        device_id: client_id,
+        device_name: if client_name.trim().is_empty() {
+            "Peer".into()
+        } else {
+            client_name
+        },
+        platform: client_platform,
+        pubkey_b64: B64.encode(client_pub),
+        fingerprint: short_fingerprint(&fp128),
+        last_addr: client_listen_port.map(|p| SocketAddr::new(peer_addr.ip(), p).to_string()),
+        paired_at: now,
+        last_seen_at: Some(now),
+    };
+    add_trusted_peer(data_dir, peer)?;
+
+    let server_mac = compute_confirm_mac(&k_s2c, b"cpace-s2c", &transcript);
+    k_s2c.zeroize();
+    let server_sig = sign_labeled(&signing_key, b"pair-server", &transcript);
+    let ok_bytes = serde_json::to_vec(&PairFinalReply::Ok {
+        signature_b64: B64.encode(server_sig),
+        mac_b64: B64.encode(server_mac),
+    })
+    .map_err(|e| e.to_string())?;
+    write_raw_frame(stream, &ok_bytes, MAX_HANDSHAKE_BYTES)?;
+    Ok(())
+}
+
+fn record_pair_failure(pairing: &Arc<Mutex<Option<ActivePairing>>>, expected_code: &str) {
+    let mut guard = pairing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sess) = guard.as_mut()
+        && sess.code_normalized == expected_code
+    {
+        sess.failed_attempts = sess.failed_attempts.saturating_add(1);
+        if sess.failed_attempts >= MAX_PAIR_ATTEMPTS {
+            *guard = None;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_incoming_sync(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    deadline: Instant,
+    data_dir: &Path,
+    games_provider: &GamesProvider,
+    server_stop: &Arc<AtomicBool>,
+    client_id: String,
+    client_name: String,
+    client_listen_port: Option<u16>,
+    client_eph_b64: String,
+    client_nonce_b64: String,
+) -> Result<(), String> {
+    let cfg = load_lan_config(data_dir)?;
+    if !cfg.enabled || server_stop.load(Ordering::Acquire) {
+        send_sync_err(&mut stream, "LAN sync is disabled on this device");
+        return Err("LAN sync disabled".into());
+    }
+    let Some(peer) = cfg.peers.iter().find(|p| p.device_id == client_id).cloned() else {
+        send_sync_err(&mut stream, "untrusted peer");
+        return Err("untrusted peer".into());
+    };
+    let peer_vk = peer.verifying_key()?;
+    let client_eph = decode_32(&client_eph_b64, "client ephemeral")?;
+    let client_nonce = decode_16(&client_nonce_b64, "client nonce")?;
+
+    let identity =
+        save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
+    let signing_key = load_or_create_signing_key(data_dir)?;
+    let (eph_secret, eph_pub) = gen_ephemeral_x25519()?;
+    let server_nonce = gen_nonce16()?;
+
+    let transcript = sync_transcript(
+        &client_id,
+        &identity.device_id,
+        &client_name,
+        &identity.device_name,
+        client_listen_port,
+        &client_eph,
+        &eph_pub,
+        &client_nonce,
+        &server_nonce,
+    );
+    let server_sig = sign_labeled(&signing_key, b"server", &transcript);
+    let reply = SyncServerReply::Ok {
+        device_id: identity.device_id.clone(),
+        device_name: identity.device_name.clone(),
+        platform: identity.platform.clone(),
+        ephemeral_b64: B64.encode(eph_pub),
+        nonce_b64: B64.encode(server_nonce),
+        signature_b64: B64.encode(server_sig),
+    };
+    let reply_bytes = serde_json::to_vec(&reply).map_err(|e| e.to_string())?;
+    write_raw_frame(&mut stream, &reply_bytes, MAX_HANDSHAKE_BYTES)?;
+
+    let auth_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
+    let auth: SyncClientAuth = serde_json::from_slice(&auth_bytes).map_err(|e| e.to_string())?;
+    let client_sig = decode_64(&auth.signature_b64, "client signature")?;
+    verify_labeled(&peer_vk, b"client", &transcript, &client_sig)?;
+
+    let mut dh = eph_secret
+        .diffie_hellman(&X25519PublicKey::from(client_eph))
+        .to_bytes();
+    let (c2s, s2c) = derive_session_keys(&dh, &transcript)?;
+    dh.zeroize();
+
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let peer_addr_str = client_listen_port.map(|p| SocketAddr::new(peer_addr.ip(), p).to_string());
+    touch_peer_seen(data_dir, &client_id, &client_name, peer_addr_str.as_deref());
+
+    let mut channel = EncryptedChannel::new(stream, s2c, c2s);
+    let cas = CasStore::new(data_dir);
+    let inflight = InflightBlobGuard::new();
+
+    while !server_stop.load(Ordering::Acquire) {
+        let Ok((req, tail)) = channel.recv_message::<LanRequest>() else {
+            break;
+        };
+        if server_stop.load(Ordering::Acquire)
+            || !load_lan_config(data_dir).is_ok_and(|c| c.enabled)
+        {
+            let _ = channel.send_message(
+                &LanResponse::Err {
+                    message: "LAN sync disabled".into(),
+                },
+                &[],
+            );
+            break;
+        }
+        let (resp, resp_tail) = handle_rpc_request(
+            data_dir,
+            &cas,
+            &identity.device_id,
+            &client_id,
+            games_provider,
+            &inflight,
+            req,
+            &tail,
+        );
+        if channel.send_message(&resp, &resp_tail).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+static INFLIGHT_LAN_BLOBS: std::sync::OnceLock<Mutex<BTreeMap<u64, BTreeSet<String>>>> =
+    std::sync::OnceLock::new();
+static NEXT_LAN_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct InflightBlobGuard(u64);
+
+impl InflightBlobGuard {
+    fn new() -> Self {
+        Self(NEXT_LAN_CONN_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn record(&self, sha256: &str) {
+        let map = INFLIGHT_LAN_BLOBS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(self.0).or_default().insert(sha256.to_owned());
+    }
+}
+
+impl Drop for InflightBlobGuard {
+    fn drop(&mut self) {
+        if let Some(map) = INFLIGHT_LAN_BLOBS.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.0);
+        }
+    }
+}
+
+/// Adds every blob currently uploaded on an active LAN sync connection to `out`
+/// so manual zero-grace GC cannot sweep a blob between `PutBlob` and `PutRev`.
+pub(crate) fn collect_inflight_blobs(out: &mut BTreeSet<String>) {
+    if let Some(map) = INFLIGHT_LAN_BLOBS.get() {
+        let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        for set in guard.values() {
+            for sha in set {
+                out.insert(sha.clone());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_rpc_request(
+    data_dir: &Path,
+    cas: &CasStore,
+    self_device_id: &str,
+    authenticated_peer_id: &str,
+    games_provider: &GamesProvider,
+    inflight: &InflightBlobGuard,
+    req: LanRequest,
+    tail: &[u8],
+) -> (LanResponse, Vec<u8>) {
+    match req {
+        // Serve ONLY this device's own authenticated heads (never relay unsigned third-party heads).
+        LanRequest::ListDevices => (
+            LanResponse::Devices {
+                ids: vec![self_device_id.to_owned()],
+            },
+            Vec::new(),
+        ),
+        LanRequest::GetHeads {
+            device_id,
+            if_none_match,
+        } => {
+            if device_id != self_device_id {
+                return (LanResponse::HeadsNotFound, Vec::new());
+            }
+            let games = games_provider();
+            match save_sync::build_local_device_heads_doc(data_dir, &games) {
+                Ok(doc) => match doc_etag(&doc) {
+                    Ok(etag) => {
+                        if if_none_match.as_deref() == Some(etag.as_str()) {
+                            (LanResponse::HeadsNotModified, Vec::new())
+                        } else {
+                            (
+                                LanResponse::HeadsFetched {
+                                    doc,
+                                    etag: Some(etag),
+                                },
+                                Vec::new(),
+                            )
+                        }
+                    }
+                    Err(message) => (LanResponse::Err { message }, Vec::new()),
+                },
+                Err(message) => (LanResponse::Err { message }, Vec::new()),
+            }
+        }
+        LanRequest::PutHeads { doc } => {
+            // Strictly enforce peer can ONLY write its own inbox heads, NEVER mutate live dirs.
+            match store_inbox_heads(data_dir, authenticated_peer_id, &doc) {
+                Ok(etag) => (LanResponse::PutHeadsOk { etag: Some(etag) }, Vec::new()),
+                Err(message) => (LanResponse::Err { message }, Vec::new()),
+            }
+        }
+        LanRequest::GetRev { rev_id } => {
+            if !valid_id(&rev_id) {
+                return (
+                    LanResponse::Err {
+                        message: "invalid revision id".into(),
+                    },
+                    Vec::new(),
+                );
+            }
+            let games = games_provider();
+            match save_sync::load_local_remote_revision(data_dir, &games, &rev_id) {
+                Some(rev) => (LanResponse::RevFound { rev: Box::new(rev) }, Vec::new()),
+                None => (LanResponse::RevNotFound, Vec::new()),
+            }
+        }
+        LanRequest::PutRev { rev } => {
+            // Verify every blob referenced by the manifest is present in CAS
+            // before publishing the revision to rev-cache.
+            for g in &rev.groups {
+                for f in &g.files {
+                    if !save_sync::valid_sha256(&f.sha256) || !cas.has_valid_blob(&f.sha256) {
+                        return (
+                            LanResponse::Err {
+                                message: format!("missing or corrupt blob {}", f.sha256),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            // Write-once rev-cache prevents overwriting an existing cached revision ID.
+            match save_sync::store_cached_remote_revision(data_dir, &rev) {
+                Ok(()) => (LanResponse::PutRevOk, Vec::new()),
+                Err(message) => (LanResponse::Err { message }, Vec::new()),
+            }
+        }
+        LanRequest::HasBlobs { shas } => {
+            if shas.len() > MAX_HAS_BLOBS_BATCH {
+                return (
+                    LanResponse::Err {
+                        message: "HasBlobs batch too large".into(),
+                    },
+                    Vec::new(),
+                );
+            }
+            let found: Vec<String> = shas
+                .into_iter()
+                .filter(|sha| save_sync::valid_sha256(sha) && cas.has_valid_blob(sha))
+                .collect();
+            (LanResponse::ExistingBlobs { shas: found }, Vec::new())
+        }
+        LanRequest::GetBlob { sha256 } => {
+            if !save_sync::valid_sha256(&sha256) {
+                return (
+                    LanResponse::Err {
+                        message: "invalid blob sha256".into(),
+                    },
+                    Vec::new(),
+                );
+            }
+            match cas.get_raw_blob(&sha256) {
+                Ok(bytes) => (LanResponse::BlobFound, bytes),
+                Err(message) => (LanResponse::Err { message }, Vec::new()),
+            }
+        }
+        LanRequest::PutBlob { sha256 } => {
+            if !save_sync::valid_sha256(&sha256) {
+                return (
+                    LanResponse::Err {
+                        message: "invalid blob sha256".into(),
+                    },
+                    Vec::new(),
+                );
+            }
+            inflight.record(&sha256);
+            match cas.put_raw_blob(&sha256, tail) {
+                Ok(_) => (LanResponse::PutBlobOk, Vec::new()),
+                Err(message) => (LanResponse::Err { message }, Vec::new()),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local network interface addresses & DNS-SD discovery (`_hitode-sync._tcp`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub fingerprint: String,
+    pub addr: String,
+    pub paired: bool,
+}
+
+fn resolve_socket_addr(addr: &str) -> Result<SocketAddr, String> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    addr.to_socket_addrs()
+        .map_err(|e| format!("resolve address {addr}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("could not resolve address {addr}"))
+}
+
+/// Lists non-loopback local IPv4 addresses suitable for LAN pairing display.
+pub fn local_lan_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut addrs = Vec::new();
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("192.0.2.1:80").is_ok()
+        && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
+    {
+        let ip = *v4.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+            addrs.push(ip);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: standard POSIX getifaddrs / freeifaddrs pair.
+        if unsafe { libc::getifaddrs(&mut ifap) } == 0 {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                // SAFETY: `cur` walks the linked list returned by getifaddrs.
+                let ifa = unsafe { &*cur };
+                if !ifa.ifa_addr.is_null()
+                    && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET
+                    && (ifa.ifa_flags as i32 & libc::IFF_UP) != 0
+                    && (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) == 0
+                {
+                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_link_local()
+                        && !addrs.contains(&ip)
+                    {
+                        addrs.push(ip);
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            unsafe { libc::freeifaddrs(ifap) };
+        }
+    }
+    addrs
+}
+
+/// Discovers nearby `_hitode-sync._tcp` devices on the local network.
+pub fn discover_lan_peers(data_dir: &Path, timeout: Duration) -> Vec<DiscoveredPeer> {
+    let self_fp_prefix = load_or_create_signing_key(data_dir)
+        .map(|sk| pubkey_fingerprint_128(&sk.verifying_key().to_bytes())[..8].to_owned())
+        .unwrap_or_default();
+    let cfg = load_lan_config(data_dir).unwrap_or_default();
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let raw = apple_bonjour::discover(timeout);
+    #[cfg(target_os = "android")]
+    let raw: Vec<DiscoveredPeer> = {
+        let json = crate::android::discover_lan_peers_json(timeout.as_millis() as u32);
+        serde_json::from_str(&json).unwrap_or_default()
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    let raw: Vec<DiscoveredPeer> = {
+        let _ = timeout;
+        Vec::new()
+    };
+
+    let mut by_key: BTreeMap<String, DiscoveredPeer> = BTreeMap::new();
+    for mut peer in raw {
+        let short_fp = short_fingerprint(&peer.fingerprint);
+        if short_fp.is_empty() || short_fp == self_fp_prefix {
+            continue;
+        }
+        peer.fingerprint = short_fp.clone();
+        if let Some(trusted) = cfg.peers.iter().find(|p| p.fingerprint == short_fp) {
+            peer.paired = true;
+            peer.device_id = trusted.device_id.clone();
+            peer.device_name = trusted.device_name.clone();
+            peer.platform = trusted.platform.clone();
+            touch_peer_seen(
+                data_dir,
+                &peer.device_id,
+                &peer.device_name,
+                Some(&peer.addr),
+            );
+        } else {
+            peer.paired = false;
+            if peer.device_id.is_empty() {
+                peer.device_id = format!("fp_{short_fp}");
+            }
+            if peer.device_name.is_empty() {
+                peer.device_name = format!("Hitode ({short_fp})");
+            }
+        }
+        by_key.entry(short_fp).or_insert(peer);
+    }
+    by_key.into_values().collect()
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple_bonjour {
+    use super::DiscoveredPeer;
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const SERVICE: &CStr = c"_hitode-sync._tcp";
+    const FLAGS_ADD: u32 = 0x2;
+    const PROTOCOL_IPV4: u32 = 0x1;
+
+    type ServiceRef = *mut c_void;
+    type RegisterReply = extern "C" fn(
+        ServiceRef,
+        u32,
+        i32,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+    );
+    type BrowseReply = extern "C" fn(
+        ServiceRef,
+        u32,
+        u32,
+        i32,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+    );
+    type ResolveReply = extern "C" fn(
+        ServiceRef,
+        u32,
+        u32,
+        i32,
+        *const c_char,
+        *const c_char,
+        u16,
+        u16,
+        *const u8,
+        *mut c_void,
+    );
+    type AddrInfoReply = extern "C" fn(
+        ServiceRef,
+        u32,
+        u32,
+        i32,
+        *const c_char,
+        *const libc::sockaddr,
+        u32,
+        *mut c_void,
+    );
+
+    unsafe extern "C" {
+        fn DNSServiceRegister(
+            sd: *mut ServiceRef,
+            flags: u32,
+            interface: u32,
+            name: *const c_char,
+            regtype: *const c_char,
+            domain: *const c_char,
+            host: *const c_char,
+            port: u16,
+            txt_len: u16,
+            txt_record: *const u8,
+            reply: Option<RegisterReply>,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceBrowse(
+            sd: *mut ServiceRef,
+            flags: u32,
+            interface: u32,
+            kind: *const c_char,
+            domain: *const c_char,
+            reply: BrowseReply,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceResolve(
+            sd: *mut ServiceRef,
+            flags: u32,
+            interface: u32,
+            name: *const c_char,
+            kind: *const c_char,
+            domain: *const c_char,
+            reply: ResolveReply,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceGetAddrInfo(
+            sd: *mut ServiceRef,
+            flags: u32,
+            interface: u32,
+            protocol: u32,
+            hostname: *const c_char,
+            reply: AddrInfoReply,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceRefSockFD(sd: ServiceRef) -> i32;
+        fn DNSServiceProcessResult(sd: ServiceRef) -> i32;
+        fn DNSServiceRefDeallocate(sd: ServiceRef);
+    }
+
+    fn encode_txt(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (k, v) in pairs {
+            let entry = format!("{k}={v}");
+            let bytes = entry.as_bytes();
+            if bytes.len() <= 255 {
+                buf.push(bytes.len() as u8);
+                buf.extend_from_slice(bytes);
+            }
+        }
+        buf
+    }
+
+    fn parse_txt(mut bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        while let Some((&len, rest)) = bytes.split_first() {
+            let len = len as usize;
+            if rest.len() < len {
+                break;
+            }
+            let (entry, next) = rest.split_at(len);
+            if let Ok(s) = std::str::from_utf8(entry)
+                && let Some((k, v)) = s.split_once('=')
+            {
+                map.insert(k.to_owned(), v.to_owned());
+            }
+            bytes = next;
+        }
+        map
+    }
+
+    pub(super) fn start_advertise(port: u16, fingerprint_short: String, stop: Arc<AtomicBool>) {
+        let _ = thread::Builder::new()
+            .name("hitode-lan-bonjour".into())
+            .spawn(move || {
+                let txt = encode_txt(&[("v", "2"), ("fp", &fingerprint_short)]);
+                let instance_name = CString::new(format!(
+                    "hitode-{}",
+                    &fingerprint_short[..8.min(fingerprint_short.len())]
+                ))
+                .unwrap_or_else(|_| c"hitode".to_owned());
+                let mut sd: ServiceRef = std::ptr::null_mut();
+                // SAFETY: all pointers live through registration; `sd` is deallocated before return.
+                let err = unsafe {
+                    DNSServiceRegister(
+                        &mut sd,
+                        0,
+                        0,
+                        instance_name.as_ptr(),
+                        SERVICE.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        port.to_be(),
+                        txt.len() as u16,
+                        txt.as_ptr(),
+                        None,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if err != 0 || sd.is_null() {
+                    return;
+                }
+                let fd = unsafe { DNSServiceRefSockFD(sd) };
+                while !stop.load(Ordering::Acquire) {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
+                    if ready > 0 && unsafe { DNSServiceProcessResult(sd) } != 0 {
+                        break;
+                    }
+                }
+                unsafe { DNSServiceRefDeallocate(sd) };
+            });
+    }
+
+    struct FoundInstance {
+        interface: u32,
+        name: CString,
+        kind: CString,
+        domain: CString,
+    }
+
+    struct ResolvedInstance {
+        interface: u32,
+        host: CString,
+        port: u16,
+        txt: std::collections::BTreeMap<String, String>,
+    }
+
+    pub(super) fn discover(timeout: Duration) -> Vec<DiscoveredPeer> {
+        let deadline = Instant::now() + timeout;
+        let instances = browse(deadline.min(Instant::now() + Duration::from_millis(700)));
+        let mut out = Vec::new();
+        for inst in instances {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Some(res) = resolve(&inst, Instant::now() + left.min(Duration::from_millis(400)))
+            else {
+                continue;
+            };
+            let Some(fp) = res.txt.get("fp").cloned().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let left_addr = deadline.saturating_duration_since(Instant::now());
+            let Some(ip) = resolve_ipv4(
+                res.interface,
+                &res.host,
+                Instant::now() + left_addr.min(Duration::from_millis(400)),
+            ) else {
+                continue;
+            };
+            out.push(DiscoveredPeer {
+                device_id: String::new(),
+                device_name: String::new(),
+                platform: res.txt.get("p").cloned().unwrap_or_else(|| "lan".into()),
+                fingerprint: fp,
+                addr: SocketAddrV4::new(ip, res.port).to_string(),
+                paired: false,
+            });
+        }
+        out
+    }
+
+    fn browse(deadline: Instant) -> Vec<FoundInstance> {
+        extern "C" fn on_browse(
+            _: ServiceRef,
+            flags: u32,
+            interface: u32,
+            error: i32,
+            name: *const c_char,
+            kind: *const c_char,
+            domain: *const c_char,
+            context: *mut c_void,
+        ) {
+            if error != 0 || (flags & FLAGS_ADD) == 0 {
+                return;
+            }
+            if name.is_null() || kind.is_null() || domain.is_null() {
+                return;
+            }
+            unsafe {
+                let list = &mut *context.cast::<Vec<FoundInstance>>();
+                list.push(FoundInstance {
+                    interface,
+                    name: CStr::from_ptr(name).to_owned(),
+                    kind: CStr::from_ptr(kind).to_owned(),
+                    domain: CStr::from_ptr(domain).to_owned(),
+                });
+            }
+        }
+        let mut found: Vec<FoundInstance> = Vec::new();
+        let mut sd: ServiceRef = std::ptr::null_mut();
+        let err = unsafe {
+            DNSServiceBrowse(
+                &mut sd,
+                0,
+                0,
+                SERVICE.as_ptr(),
+                std::ptr::null(),
+                on_browse,
+                (&raw mut found).cast(),
+            )
+        };
+        if err != 0 || sd.is_null() {
+            return found;
+        }
+        poll_service(sd, deadline, || false);
+        found
+    }
+
+    fn resolve(inst: &FoundInstance, deadline: Instant) -> Option<ResolvedInstance> {
+        extern "C" fn on_resolve(
+            _: ServiceRef,
+            _: u32,
+            interface: u32,
+            error: i32,
+            _: *const c_char,
+            hosttarget: *const c_char,
+            port: u16,
+            txt_len: u16,
+            txt_record: *const u8,
+            context: *mut c_void,
+        ) {
+            if error != 0 || hosttarget.is_null() {
+                return;
+            }
+            let txt_slice = if txt_record.is_null() || txt_len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(txt_record, txt_len as usize) }
+            };
+            unsafe {
+                *context.cast::<Option<ResolvedInstance>>() = Some(ResolvedInstance {
+                    interface,
+                    host: CStr::from_ptr(hosttarget).to_owned(),
+                    port: u16::from_be(port),
+                    txt: parse_txt(txt_slice),
+                });
+            }
+        }
+        let mut slot: Option<ResolvedInstance> = None;
+        let mut sd: ServiceRef = std::ptr::null_mut();
+        let err = unsafe {
+            DNSServiceResolve(
+                &mut sd,
+                0,
+                inst.interface,
+                inst.name.as_ptr(),
+                inst.kind.as_ptr(),
+                inst.domain.as_ptr(),
+                on_resolve,
+                (&raw mut slot).cast(),
+            )
+        };
+        if err != 0 || sd.is_null() {
+            return None;
+        }
+        poll_service(sd, deadline, || slot.is_some());
+        slot
+    }
+
+    fn resolve_ipv4(interface: u32, host: &CStr, deadline: Instant) -> Option<Ipv4Addr> {
+        extern "C" fn on_addr(
+            _: ServiceRef,
+            flags: u32,
+            _: u32,
+            error: i32,
+            _: *const c_char,
+            address: *const libc::sockaddr,
+            _: u32,
+            context: *mut c_void,
+        ) {
+            if error != 0 || (flags & FLAGS_ADD) == 0 || address.is_null() {
+                return;
+            }
+            unsafe {
+                if i32::from((*address).sa_family) == libc::AF_INET {
+                    let sin = &*(address as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        *context.cast::<Option<Ipv4Addr>>() = Some(ip);
+                    }
+                }
+            }
+        }
+        let mut slot: Option<Ipv4Addr> = None;
+        let mut sd: ServiceRef = std::ptr::null_mut();
+        let err = unsafe {
+            DNSServiceGetAddrInfo(
+                &mut sd,
+                0,
+                interface,
+                PROTOCOL_IPV4,
+                host.as_ptr(),
+                on_addr,
+                (&raw mut slot).cast(),
+            )
+        };
+        if err != 0 || sd.is_null() {
+            return None;
+        }
+        poll_service(sd, deadline, || slot.is_some());
+        slot
+    }
+
+    fn poll_service(sd: ServiceRef, deadline: Instant, mut done: impl FnMut() -> bool) {
+        let fd = unsafe { DNSServiceRefSockFD(sd) };
+        while !done() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = left.as_millis().min(i32::MAX as u128) as i32;
+            let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if ready <= 0 || unsafe { DNSServiceProcessResult(sd) } != 0 {
+                break;
+            }
+        }
+        unsafe { DNSServiceRefDeallocate(sd) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-level LAN Sync Orchestration (Inbox + Reachable Trusted Peers)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanSyncSummary {
+    pub report: GameSyncReport,
+    pub synced_peers: Vec<String>,
+    pub unreachable_peers: Vec<String>,
+    pub applied_from_inbox: bool,
+}
+
+fn report_has_blocker(report: &GameSyncReport) -> bool {
+    report.outcomes.iter().any(|o| {
+        matches!(
+            o,
+            SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_)
+        )
+    })
+}
+
+fn candidate_peer_addrs(
+    data_dir: &Path,
+    peers: &[TrustedPeer],
+    discover_timeout: Duration,
+) -> Vec<(TrustedPeer, String)> {
+    let discovered: BTreeMap<String, String> = if !discover_timeout.is_zero() {
+        discover_lan_peers(data_dir, discover_timeout)
+            .into_iter()
+            .filter(|d| d.paired)
+            .map(|d| (d.device_id, d.addr))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let mut out = Vec::new();
+    for peer in peers {
+        if let Some(addr) = discovered.get(&peer.device_id) {
+            out.push((peer.clone(), addr.clone()));
+        } else if let Some(ref last) = peer.last_addr
+            && last.contains(':')
+        {
+            out.push((peer.clone(), last.clone()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub fn sync_game_over_lan(
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+    connect_timeout: Duration,
+    discover_timeout: Duration,
+) -> Result<LanSyncSummary, String> {
+    sync_game_over_lan_with_activity(
+        game,
+        roots,
+        reg_io,
+        is_game_running,
+        None,
+        connect_timeout,
+        discover_timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_game_over_lan_with_activity(
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
+    connect_timeout: Duration,
+    discover_timeout: Duration,
+) -> Result<LanSyncSummary, String> {
+    let data_dir = roots.data_dir;
+    let cfg = load_lan_config(data_dir)?;
+    let mut final_report = GameSyncReport {
+        game_id: game.id.clone(),
+        work_key: None,
+        outcomes: Vec::new(),
+        head_published: false,
+    };
+
+    // Respect the enabled switch BEFORE touching inbox or network!
+    if !cfg.enabled {
+        return Ok(LanSyncSummary {
+            report: final_report,
+            synced_peers: Vec::new(),
+            unreachable_peers: Vec::new(),
+            applied_from_inbox: false,
+        });
+    }
+
+    let mut applied_from_inbox = false;
+    if has_inbox_heads(data_dir) {
+        let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
+        if let Ok(inbox_report) = save_sync::sync_game_core_with_activity(
+            game,
+            roots,
+            reg_io,
+            &inbox,
+            is_game_running,
+            activity,
+        ) {
+            applied_from_inbox = inbox_report.outcomes.iter().any(|o| {
+                matches!(
+                    o,
+                    SetSyncOutcome::Pulled { .. }
+                        | SetSyncOutcome::CreatedLocalSet { .. }
+                        | SetSyncOutcome::DeletedLocalSet { .. }
+                )
+            });
+            let blocked = report_has_blocker(&inbox_report);
+            final_report = inbox_report;
+            if blocked {
+                return Ok(LanSyncSummary {
+                    report: final_report,
+                    synced_peers: Vec::new(),
+                    unreachable_peers: Vec::new(),
+                    applied_from_inbox,
+                });
+            }
+        }
+    }
+
+    if cfg.peers.is_empty() {
+        return Ok(LanSyncSummary {
+            report: final_report,
+            synced_peers: Vec::new(),
+            unreachable_peers: Vec::new(),
+            applied_from_inbox,
+        });
+    }
+
+    let targets = candidate_peer_addrs(data_dir, &cfg.peers, discover_timeout);
+    let mut synced_peers = Vec::new();
+    let mut unreachable_peers = Vec::new();
+
+    for (peer, addr) in targets {
+        match LanPeerTransport::connect(data_dir, &addr, Some(&peer.device_id), connect_timeout) {
+            Ok(transport) => match save_sync::sync_game_core_with_activity(
+                game,
+                roots,
+                reg_io,
+                &transport,
+                is_game_running,
+                activity,
+            ) {
+                Ok(peer_report) => {
+                    synced_peers.push(transport.peer_device_name().to_owned());
+                    let blocked = report_has_blocker(&peer_report);
+                    final_report = peer_report;
+                    if blocked {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Isolate single-peer sync failure so remaining peers still sync.
+                    unreachable_peers.push(peer.device_name.clone());
+                }
+            },
+            Err(_) => {
+                unreachable_peers.push(peer.device_name.clone());
+            }
+        }
+    }
+
+    Ok(LanSyncSummary {
+        report: final_report,
+        synced_peers,
+        unreachable_peers,
+        applied_from_inbox,
+    })
+}
+
+pub fn resolve_conflict_over_lan(
+    game: &LibraryGame,
+    conflict: &SyncConflict,
+    resolution: &ConflictResolution,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+) -> Result<ConflictResolutionResult, String> {
+    let data_dir = roots.data_dir;
+    let cfg = load_lan_config(data_dir)?;
+    let branch_ids: BTreeSet<&str> = conflict
+        .remote_branches
+        .iter()
+        .map(|b| b.device_id.as_str())
+        .collect();
+    let preferred: Vec<TrustedPeer> = cfg
+        .peers
+        .iter()
+        .filter(|p| branch_ids.contains(p.device_id.as_str()))
+        .cloned()
+        .collect();
+    let targets = candidate_peer_addrs(data_dir, &preferred, Duration::from_millis(600));
+    for (peer, addr) in targets {
+        if let Ok(transport) = LanPeerTransport::connect(
+            data_dir,
+            &addr,
+            Some(&peer.device_id),
+            Duration::from_secs(2),
+        ) {
+            return save_sync::resolve_conflict_core(
+                game,
+                conflict,
+                resolution,
+                roots,
+                reg_io,
+                &transport,
+                is_game_running,
+            );
+        }
+    }
+    let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
+    save_sync::resolve_conflict_core(
+        game,
+        conflict,
+        resolution,
+        roots,
+        reg_io,
+        &inbox,
+        is_game_running,
+    )
+}
+
+pub fn resolve_compat_over_lan(
+    game: &LibraryGame,
+    mismatch: &CompatMismatch,
+    resolution: &CompatResolution,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+) -> Result<SetSyncOutcome, String> {
+    let data_dir = roots.data_dir;
+    let cfg = load_lan_config(data_dir)?;
+    let preferred: Vec<TrustedPeer> = cfg
+        .peers
+        .iter()
+        .filter(|p| p.device_name == mismatch.remote_device_name)
+        .cloned()
+        .collect();
+    let candidates = if preferred.is_empty() {
+        cfg.peers
+    } else {
+        preferred
+    };
+    let targets = candidate_peer_addrs(data_dir, &candidates, Duration::from_millis(600));
+    for (peer, addr) in targets {
+        if let Ok(transport) = LanPeerTransport::connect(
+            data_dir,
+            &addr,
+            Some(&peer.device_id),
+            Duration::from_secs(2),
+        ) {
+            return save_sync::resolve_compat_mismatch_core(
+                game,
+                mismatch,
+                resolution,
+                roots,
+                reg_io,
+                &transport,
+                is_game_running,
+            );
+        }
+    }
+    let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
+    save_sync::resolve_compat_mismatch_core(
+        game,
+        mismatch,
+        resolution,
+        roots,
+        reg_io,
+        &inbox,
+        is_game_running,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Managed Tauri LAN Runtime & Commands
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct LanRuntime {
+    server: Mutex<Option<LanServerHandle>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanStatusView {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub fingerprint: String,
+    pub enabled: bool,
+    pub listening: bool,
+    pub port: Option<u16>,
+    pub addresses: Vec<String>,
+    pub peers: Vec<TrustedPeer>,
+    pub pairing: Option<PairingSessionView>,
+}
+
+impl LanRuntime {
+    pub fn sync_listener_state(&self, data_dir: &Path, games_provider: GamesProvider) {
+        let Ok(cfg) = load_lan_config(data_dir) else {
+            return;
+        };
+        let mut guard = self
+            .server
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pairing_active = guard
+            .as_ref()
+            .and_then(|s| s.current_pairing(data_dir))
+            .is_some();
+        let should_run = cfg.enabled && (!cfg.peers.is_empty() || pairing_active);
+        if should_run && guard.is_none() {
+            if let Ok(handle) = LanServerHandle::start(
+                data_dir.to_path_buf(),
+                games_provider,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                true,
+            ) {
+                *guard = Some(handle);
+            }
+        } else if !should_run && guard.is_some() {
+            *guard = None;
+        }
+    }
+
+    fn ensure_started(&self, data_dir: &Path, games_provider: GamesProvider) -> Result<(), String> {
+        let mut guard = self
+            .server
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            let handle = LanServerHandle::start(
+                data_dir.to_path_buf(),
+                games_provider,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                true,
+            )?;
+            *guard = Some(handle);
+        }
+        Ok(())
+    }
+
+    pub fn start_pairing(
+        &self,
+        data_dir: &Path,
+        games_provider: GamesProvider,
+        ttl_secs: Option<u64>,
+    ) -> Result<PairingSessionView, String> {
+        self.ensure_started(data_dir, games_provider)?;
+        let guard = self
+            .server
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let server = guard
+            .as_ref()
+            .ok_or_else(|| "LAN sync listener is not running".to_owned())?;
+        let ttl = Duration::from_secs(ttl_secs.unwrap_or(DEFAULT_PAIR_TTL_SECS).clamp(30, 600));
+        server.start_pairing(data_dir, ttl)
+    }
+
+    pub fn stop_pairing(&self, data_dir: &Path) {
+        let mut guard = self
+            .server
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(server) = guard.as_ref() {
+            server.stop_pairing();
+        }
+        if let Ok(cfg) = load_lan_config(data_dir)
+            && (!cfg.enabled || cfg.peers.is_empty())
+        {
+            *guard = None;
+        }
+    }
+
+    pub fn status(&self, data_dir: &Path) -> Result<LanStatusView, String> {
+        let identity =
+            save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
+        let sk = load_or_create_signing_key(data_dir)?;
+        let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+        let cfg = load_lan_config(data_dir)?;
+        let guard = self
+            .server
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (listening, port, pairing) = match guard.as_ref() {
+            Some(s) => (true, Some(s.port()), s.current_pairing(data_dir)),
+            None => (false, None, None),
+        };
+        let addresses = match port {
+            Some(p) => local_lan_ipv4_addresses()
+                .into_iter()
+                .map(|ip| format!("{ip}:{p}"))
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(LanStatusView {
+            device_id: identity.device_id,
+            device_name: identity.device_name,
+            platform: identity.platform,
+            fingerprint: short_fingerprint(&fp128),
+            enabled: cfg.enabled,
+            listening,
+            port,
+            addresses,
+            peers: cfg.peers,
+            pairing,
+        })
+    }
+}
+
+fn app_games_provider(app: &tauri::AppHandle) -> GamesProvider {
+    let app = app.clone();
+    Arc::new(move || {
+        use tauri::Manager;
+        let state = app.state::<Mutex<library::Library>>();
+        let lib = state.lock().unwrap_or_else(|p| p.into_inner());
+        lib.games.clone()
+    })
+}
+
+pub fn init_runtime(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let runtime = app.state::<LanRuntime>();
+    runtime.sync_listener_state(&data_dir, app_games_provider(app));
+}
+
+pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
+    use tauri::Manager;
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let Ok(game) = crate::save_sets::lookup_game(app, game_id) else {
+        return;
+    };
+    let drive_c = crate::save_sets::drive_c_for(app);
+    crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
+        save_sync::capture_active_head_after_run(&data_dir, &drive_c, &game, reg_io);
+    });
+    let Ok(cfg) = load_lan_config(&data_dir) else {
+        return;
+    };
+    if !cfg.enabled || cfg.peers.is_empty() {
+        return;
+    }
+    let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+    let activity = app.state::<crate::game_storage::Activity>();
+    let is_running = || activity.is_busy();
+    crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
+        let _ = sync_game_over_lan_with_activity(
+            &game,
+            &roots,
+            reg_io,
+            &is_running,
+            Some(&activity),
+            Duration::from_millis(1200),
+            Duration::from_millis(600),
+        );
+    });
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameSyncInfoView {
+    pub game_id: String,
+    pub work_key: Option<String>,
+    pub work_key_override: Option<String>,
+    pub lan_enabled: bool,
+    pub paired_peer_count: usize,
+    pub has_pending_inbox: bool,
+    pub cloud_enabled: bool,
+    pub cloud_backend_kind: &'static str,
+    pub cloud_auto_sync_on_launch: bool,
+}
+
+fn cloud_backend_kind_str(cfg: &crate::sync_cloud::CloudConfig) -> &'static str {
+    match cfg.backend {
+        crate::sync_cloud::CloudBackendConfig::None => "none",
+        crate::sync_cloud::CloudBackendConfig::WebDav { .. } => "webdav",
+        crate::sync_cloud::CloudBackendConfig::S3 { .. } => "s3",
+    }
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_status(app: tauri::AppHandle) -> Result<LanStatusView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let runtime = app.state::<LanRuntime>();
+    runtime.sync_listener_state(&data_dir, app_games_provider(&app));
+    runtime.status(&data_dir)
+}
+
+#[tauri::command]
+pub async fn save_sync_rename_device(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<LanStatusView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir_clone = data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        save_sync::rename_device_identity(&dir_clone, &name)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    app.state::<LanRuntime>().status(&data_dir)
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_set_enabled(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<LanStatusView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir_clone = data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || set_lan_enabled(&dir_clone, enabled))
+        .await
+        .map_err(|e| e.to_string())??;
+    let runtime = app.state::<LanRuntime>();
+    runtime.sync_listener_state(&data_dir, app_games_provider(&app));
+    runtime.status(&data_dir)
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_start_pairing(
+    app: tauri::AppHandle,
+    ttl_secs: Option<u64>,
+) -> Result<PairingSessionView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let _ = set_lan_enabled(&data_dir, true);
+    let runtime = app.state::<LanRuntime>();
+    runtime.start_pairing(&data_dir, app_games_provider(&app), ttl_secs)
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_stop_pairing(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    app.state::<LanRuntime>().stop_pairing(&data_dir);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_pair_peer(
+    app: tauri::AppHandle,
+    address: String,
+    code: String,
+) -> Result<TrustedPeer, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir_clone = data_dir.clone();
+    let peer = tauri::async_runtime::spawn_blocking(move || {
+        let _ = set_lan_enabled(&dir_clone, true);
+        pair_with_peer(&dir_clone, &address, &code, Duration::from_secs(4))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    app.state::<LanRuntime>()
+        .sync_listener_state(&data_dir, app_games_provider(&app));
+    Ok(peer)
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_remove_peer(
+    app: tauri::AppHandle,
+    device_id: String,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir_clone = data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || remove_trusted_peer(&dir_clone, &device_id))
+        .await
+        .map_err(|e| e.to_string())??;
+    app.state::<LanRuntime>()
+        .sync_listener_state(&data_dir, app_games_provider(&app));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_discover(
+    app: tauri::AppHandle,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<DiscoveredPeer>, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(1200).clamp(200, 4000));
+    tauri::async_runtime::spawn_blocking(move || discover_lan_peers(&data_dir, timeout))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_sync_game_info(
+    app: tauri::AppHandle,
+    game_id: String,
+) -> Result<GameSyncInfoView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = save_sync::load_sync_state(&data_dir);
+        let work_key = save_sync::resolve_work_key(&game, &state, None);
+        let work_key_override = state.work_key_overrides.get(&game.id).cloned();
+        let cfg = load_lan_config(&data_dir).unwrap_or_default();
+        let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
+        let pending = has_pending_inbox_for_work(&data_dir, &game.id, work_key.as_deref());
+        Ok(GameSyncInfoView {
+            game_id: game.id,
+            work_key,
+            work_key_override,
+            lan_enabled: cfg.enabled,
+            paired_peer_count: cfg.peers.len(),
+            has_pending_inbox: pending,
+            cloud_enabled: cloud.enabled,
+            cloud_backend_kind: cloud_backend_kind_str(&cloud),
+            cloud_auto_sync_on_launch: cloud.auto_sync_on_launch,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_set_work_key(
+    app: tauri::AppHandle,
+    game_id: String,
+    work_key: Option<String>,
+) -> Result<GameSyncInfoView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        save_sync::set_work_key_override(&data_dir, &game.id, work_key.as_deref())?;
+        let state = save_sync::load_sync_state(&data_dir);
+        let resolved = save_sync::resolve_work_key(&game, &state, None);
+        let override_val = state.work_key_overrides.get(&game.id).cloned();
+        let cfg = load_lan_config(&data_dir).unwrap_or_default();
+        let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
+        let pending = has_pending_inbox_for_work(&data_dir, &game.id, resolved.as_deref());
+        Ok(GameSyncInfoView {
+            game_id: game.id,
+            work_key: resolved,
+            work_key_override: override_val,
+            lan_enabled: cfg.enabled,
+            paired_peer_count: cfg.peers.len(),
+            has_pending_inbox: pending,
+            cloud_enabled: cloud.enabled,
+            cloud_backend_kind: cloud_backend_kind_str(&cloud),
+            cloud_auto_sync_on_launch: cloud.auto_sync_on_launch,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_game_lan(
+    app: tauri::AppHandle,
+    game_id: String,
+    quick: Option<bool>,
+) -> Result<LanSyncSummary, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let drive_c = crate::save_sets::drive_c_for(&app);
+    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let app_clone = app.clone();
+    let is_quick = quick.unwrap_or(false);
+    let (connect_timeout, discover_timeout) = if is_quick {
+        (Duration::from_millis(800), Duration::from_millis(500))
+    } else {
+        (Duration::from_millis(2500), Duration::from_millis(1200))
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        let activity = app_clone.state::<crate::game_storage::Activity>();
+        let is_running = || activity.is_busy();
+        crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+            sync_game_over_lan_with_activity(
+                &game,
+                &roots,
+                reg_io,
+                &is_running,
+                Some(&activity),
+                connect_timeout,
+                discover_timeout,
+            )
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_resolve_conflict(
+    app: tauri::AppHandle,
+    game_id: String,
+    conflict: SyncConflict,
+    resolution: ConflictResolution,
+) -> Result<ConflictResolutionResult, String> {
+    use tauri::Manager;
+    let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let drive_c = crate::save_sets::drive_c_for(&app);
+    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+            resolve_conflict_over_lan(&game, &conflict, &resolution, &roots, reg_io, &|| false)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_resolve_compat(
+    app: tauri::AppHandle,
+    game_id: String,
+    mismatch: CompatMismatch,
+    resolution: CompatResolution,
+) -> Result<SetSyncOutcome, String> {
+    use tauri::Manager;
+    let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let drive_c = crate::save_sets::drive_c_for(&app);
+    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
+            resolve_compat_over_lan(&game, &mismatch, &resolution, &roots, reg_io, &|| false)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end TCP tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::save_sets::{
+        DEFAULT_SET_NAME, NoopRegistryIo, ensure_game_sets, load_set_meta, prune_and_gc,
+        save_set_meta,
+    };
+    use crate::save_sync::{ConflictKind, ConflictSide};
+    use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
+
+    struct TestPeerEnv {
+        root: PathBuf,
+        data_dir: PathBuf,
+        drive_c: PathBuf,
+        game_dir: PathBuf,
+        game: LibraryGame,
+    }
+
+    impl TestPeerEnv {
+        fn new(tag: &str, device_name: &str, vndb_id: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "hitode_lan_test_{tag}_{}_{}",
+                std::process::id(),
+                crate::save_sets::new_random_id("t")
+            ));
+            let data_dir = root.join("data");
+            let drive_c = root.join("drive_c");
+            let game_dir = root.join("game");
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::create_dir_all(&drive_c).unwrap();
+            fs::create_dir_all(game_dir.join("savedata")).unwrap();
+            fs::write(game_dir.join("game.exe"), b"MZ_SAME_GAME_BINARY").unwrap();
+
+            save_sync::rename_device_identity(&data_dir, device_name).unwrap();
+
+            let game = LibraryGame {
+                id: format!("g_{tag}"),
+                title: "Test Game".into(),
+                folder: game_dir.clone(),
+                exe: "game.exe".into(),
+                codepage: 932,
+                added_at: 1,
+                last_played: None,
+                play_seconds: 0,
+                favorite: false,
+                nsfw: false,
+                vndb: Some(crate::vndb::Novel {
+                    id: vndb_id.into(),
+                    title: "Test Game".into(),
+                    alttitle: None,
+                    aliases: Vec::new(),
+                    released: None,
+                    description: None,
+                    developers: Vec::new(),
+                    image: None,
+                    cover: None,
+                }),
+                sessions: Vec::new(),
+                offline: None,
+                daily: BTreeMap::new(),
+                last_run: None,
+                setup: None,
+                program_files: None,
+            };
+
+            let idx =
+                ensure_game_sets(&data_dir, &game.id, Some(format!("vndb:{vndb_id}"))).unwrap();
+            let mut meta = load_set_meta(&data_dir, &idx.active_set_id).unwrap();
+            meta.profile.locations.push(TrackedLocation {
+                anchor: Anchor::GameDir,
+                path: "savedata".into(),
+                kind: LocationKind::Directory,
+                source: TrackSource::Manual,
+                enabled: true,
+                observed_files: Vec::new(),
+                last_seen_at: 1,
+                write_count: 1,
+                shared_split: false,
+            });
+            save_set_meta(&data_dir, &meta).unwrap();
+
+            Self {
+                root,
+                data_dir,
+                drive_c,
+                game_dir,
+                game,
+            }
+        }
+
+        fn roots(&self) -> HostRoots<'_> {
+            HostRoots {
+                data_dir: &self.data_dir,
+                game_folder: &self.game_dir,
+                exe: &self.game.exe,
+                drive_c: &self.drive_c,
+                program_files: None,
+                codepage: self.game.codepage,
+            }
+        }
+
+        fn write_save(&self, file: &str, data: &[u8]) {
+            fs::write(self.game_dir.join("savedata").join(file), data).unwrap();
+        }
+
+        fn read_save(&self, file: &str) -> Vec<u8> {
+            fs::read(self.game_dir.join("savedata").join(file)).unwrap()
+        }
+
+        fn games_provider(&self) -> GamesProvider {
+            let g = self.game.clone();
+            Arc::new(move || vec![g.clone()])
+        }
+    }
+
+    impl Drop for TestPeerEnv {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_cpace_pairing_lockout_single_use_and_pubkey_pinning() {
+        let host = TestPeerEnv::new("pair_host", "MacBook", "v100");
+        let client = TestPeerEnv::new("pair_cli", "iPhone", "v100");
+
+        let server = LanServerHandle::start(
+            host.data_dir.clone(),
+            host.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+
+        // Pairing when window is closed fails.
+        assert!(
+            pair_with_peer(&client.data_dir, &addr, "AAAA-BBBB", Duration::from_secs(2)).is_err()
+        );
+
+        // Wrong code locks out after 5 attempts (CPace server verifies client MAC first).
+        let session = server
+            .start_pairing(&host.data_dir, Duration::from_secs(60))
+            .unwrap();
+        let wrong = if session.code == "AAAA-AAAA" {
+            "BBBB-BBBB"
+        } else {
+            "AAAA-AAAA"
+        };
+        for _ in 0..MAX_PAIR_ATTEMPTS {
+            assert!(
+                pair_with_peer(&client.data_dir, &addr, wrong, Duration::from_secs(2)).is_err()
+            );
+        }
+        assert!(server.current_pairing(&host.data_dir).is_none());
+        assert!(
+            pair_with_peer(
+                &client.data_dir,
+                &addr,
+                &session.code,
+                Duration::from_secs(2)
+            )
+            .is_err()
+        );
+
+        // Fresh session with 128-bit fingerprint URI succeeds AND auto-closes pairing window.
+        let session2 = server
+            .start_pairing(&host.data_dir, Duration::from_secs(60))
+            .unwrap();
+        let host_sk = load_or_create_signing_key(&host.data_dir).unwrap();
+        let fp128 = pubkey_fingerprint_128(&host_sk.verifying_key().to_bytes());
+        assert_eq!(fp128.len(), 32);
+        let uri = format_pairing_uri("127.0.0.1", server.port(), &session2.code, &fp128);
+        let paired = pair_with_peer(&client.data_dir, &uri, "", Duration::from_secs(2)).unwrap();
+        assert_eq!(paired.device_name, "MacBook");
+        assert!(server.current_pairing(&host.data_dir).is_none());
+        assert_eq!(load_lan_config(&client.data_dir).unwrap().peers.len(), 1);
+        assert_eq!(load_lan_config(&host.data_dir).unwrap().peers.len(), 1);
+
+        // Replacing an already-paired peer's Ed25519 pubkey is refused!
+        let mut fake_peer = paired.clone();
+        fake_peer.pubkey_b64 = B64.encode([7u8; 32]);
+        assert!(add_trusted_peer(&client.data_dir, fake_peer).is_err());
+
+        // Expired session fails cleanly.
+        let expired = server
+            .start_pairing(&host.data_dir, Duration::from_millis(1))
+            .unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(
+            pair_with_peer(
+                &client.data_dir,
+                &addr,
+                &expired.code,
+                Duration::from_secs(2)
+            )
+            .is_err()
+        );
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_rejects_untrusted_peer_and_tampered_frames() {
+        let host = TestPeerEnv::new("sec_host", "Mac", "v200");
+        let stranger = TestPeerEnv::new("sec_stranger", "Stranger", "v200");
+
+        let server = LanServerHandle::start(
+            host.data_dir.clone(),
+            host.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+
+        let err =
+            LanPeerTransport::connect(&stranger.data_dir, &addr, None, Duration::from_secs(2))
+                .err()
+                .expect("untrusted peer must be rejected");
+        assert!(err.contains("untrusted"), "got {err}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key_a = [0x11u8; 32];
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut raw = read_raw_frame(&mut s, MAX_FRAME_BYTES, None).unwrap();
+            raw[0] ^= 0xff;
+            write_raw_frame(&mut s, &raw, MAX_FRAME_BYTES).unwrap();
+        });
+        let client_s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut ch = EncryptedChannel::new(client_s, key_a, key_a);
+        ch.send_message(&LanRequest::ListDevices, &[]).unwrap();
+        let recv_err = ch.recv_message::<LanResponse>().err().unwrap();
+        assert!(recv_err.contains("decryption failed"), "got {recv_err}");
+        t.join().unwrap();
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_passive_inbox_isolation_survives_gc_and_blocks_rev_cache_poisoning() {
+        let dev_a = TestPeerEnv::new("iso_a", "Mac", "v300");
+        let dev_b = TestPeerEnv::new("iso_b", "iPhone", "v300");
+
+        let server_b = LanServerHandle::start(
+            dev_b.data_dir.clone(),
+            dev_b.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let addr_b = format!("127.0.0.1:{}", server_b.port());
+        let sess = server_b
+            .start_pairing(&dev_b.data_dir, Duration::from_secs(60))
+            .unwrap();
+        pair_with_peer(&dev_a.data_dir, &addr_b, &sess.code, Duration::from_secs(2)).unwrap();
+
+        dev_a.write_save("slot1.sav", b"chapter-5-from-mac");
+        dev_b.write_save("slot1.sav", b"untouched-live-b");
+
+        let transport_a_to_b =
+            LanPeerTransport::connect(&dev_a.data_dir, &addr_b, None, Duration::from_secs(2))
+                .unwrap();
+        let rep_a = save_sync::sync_game_core(
+            &dev_a.game,
+            &dev_a.roots(),
+            &NoopRegistryIo,
+            &transport_a_to_b,
+            &|| false,
+        )
+        .unwrap();
+        assert!(rep_a.head_published);
+
+        // Passive peer's live game dir MUST stay untouched.
+        assert_eq!(dev_b.read_save("slot1.sav"), b"untouched-live-b");
+
+        // Attempting to overwrite the cached revision ID with forged content MUST fail.
+        let pushed_rev_id = rep_a
+            .outcomes
+            .iter()
+            .find_map(|o| match o {
+                SetSyncOutcome::Pushed { rev_id, .. } => Some(rev_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut forged = save_sync::load_cached_remote_revision(&dev_b.data_dir, &pushed_rev_id)
+            .expect("cached rev must exist on B");
+        forged.groups.clear();
+        forged.content_digest = crate::save_sets::compute_content_digest(&[], &[]);
+        assert!(
+            transport_a_to_b.put_revision(&forged).is_err(),
+            "rev-cache MUST be write-once and reject overwriting with forged content"
+        );
+
+        // Running aggressive GC (zero grace window) on B MUST keep inbox blobs reachable!
+        let _ = prune_and_gc(&dev_b.data_dir, None, Duration::ZERO).unwrap();
+
+        // Now A goes completely offline; B applies from its inbox cleanly.
+        drop(transport_a_to_b);
+        drop(server_b);
+        fs::remove_file(dev_b.game_dir.join("savedata/slot1.sav")).unwrap();
+        let sum_b = sync_game_over_lan(
+            &dev_b.game,
+            &dev_b.roots(),
+            &NoopRegistryIo,
+            &|| false,
+            Duration::from_millis(200),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(sum_b.applied_from_inbox);
+        assert_eq!(dev_b.read_save("slot1.sav"), b"chapter-5-from-mac");
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_two_device_conflict_and_resolution_over_tcp() {
+        let dev_a = TestPeerEnv::new("conf_a", "Mac", "v400");
+        let dev_b = TestPeerEnv::new("conf_b", "Android", "v400");
+
+        let server_b = LanServerHandle::start(
+            dev_b.data_dir.clone(),
+            dev_b.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let addr_b = format!("127.0.0.1:{}", server_b.port());
+        let sess = server_b
+            .start_pairing(&dev_b.data_dir, Duration::from_secs(60))
+            .unwrap();
+        pair_with_peer(&dev_a.data_dir, &addr_b, &sess.code, Duration::from_secs(2)).unwrap();
+
+        dev_a.write_save("slot1.sav", b"mac-route-A");
+        dev_b.write_save("slot1.sav", b"android-route-B");
+        save_sync::capture_active_head_after_run(
+            &dev_b.data_dir,
+            &dev_b.drive_c,
+            &dev_b.game,
+            &NoopRegistryIo,
+        );
+
+        let sum_a = sync_game_over_lan(
+            &dev_a.game,
+            &dev_a.roots(),
+            &NoopRegistryIo,
+            &|| false,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let conflict = sum_a
+            .report
+            .outcomes
+            .iter()
+            .find_map(|o| match o {
+                SetSyncOutcome::Conflict(c) => Some((**c).clone()),
+                _ => None,
+            })
+            .expect("expected conflict");
+        assert_eq!(conflict.kind, ConflictKind::LocalVsRemote);
+        assert_eq!(conflict.sync_set_id, DEFAULT_SET_NAME);
+
+        let res = resolve_conflict_over_lan(
+            &dev_a.game,
+            &conflict,
+            &ConflictResolution::KeepBoth {
+                launch_side: ConflictSide::Remote,
+                remote_rev_id: None,
+                fork_set_name: None,
+            },
+            &dev_a.roots(),
+            &NoopRegistryIo,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(res.fork_set_ids.len(), 1);
+        assert_eq!(dev_a.read_save("slot1.sav"), b"android-route-B");
+
+        drop(server_b);
+        let sum_b = sync_game_over_lan(
+            &dev_b.game,
+            &dev_b.roots(),
+            &NoopRegistryIo,
+            &|| false,
+            Duration::from_millis(200),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(!report_has_blocker(&sum_b.report));
+        assert!(
+            sum_b
+                .report
+                .outcomes
+                .iter()
+                .any(|o| matches!(o, SetSyncOutcome::CreatedLocalSet { .. }))
+        );
+    }
+}

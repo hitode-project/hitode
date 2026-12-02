@@ -252,6 +252,11 @@ NT services follow Wine 11.0's argument checks, server requests and status codes
 **Rule**: A name that resolves to a replaced file's host identity MUST open its replacement, whatever path reaches it. Names reported to the guest MUST remain the original's.
 **Verification**: Test
 
+### NT-FILE-6 Passive write journal
+
+**Rule**: When attached to a session, `adv_nt::journal` MUST passively record file writes, creations, renames, deletions, writable section mappings and persistent registry updates. Recording MUST NOT alter guest I/O semantics, status codes or file positions. Path retention MUST remain bounded by collapsing overflow writes to their parent directories.
+**Verification**: Test
+
 ## NT security
 
 ### NT-SEC-1 Tokens and privileges
@@ -800,6 +805,11 @@ Processor counts and affinity MUST describe eight guest cores in one group, inde
 **Verification**: Test
 
 > Note: Some setups install to a fixed folder at the root of the Windows drive instead of Program Files.
+
+### WINE-SES-16 Save path settlement
+
+**Rule**: Wine sessions MUST settle recorded guest writes into portable NFC-normalized anchor paths, prioritizing `GameDir` over prefix roots. Short-lived temporaries, untouched writable mappings and system noise MUST be excluded. Directories containing executables or large unwritten assets MUST remain individual file entries rather than directory rules.
+**Verification**: Test
 
 ## Conformance
 

@@ -26,6 +26,10 @@ impl Activity {
         }
         Ok(Lease(self.0.clone()))
     }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Lease {
@@ -60,6 +64,7 @@ pub(crate) struct StorageSummary {
     game_files_bytes: u64,
     env_bytes: u64,
     cache_bytes: u64,
+    save_backups_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -226,6 +231,8 @@ fn run_startup_maintenance(
     let _ = clear_legacy_gpu_caches(&data_dir.join("games"));
     let _ = prune_orphan_gpu_caches(&cache_dir.join("gpu"), known_games);
     let _ = crate::covers::prune_orphans(data_dir, referenced_covers);
+    let _ =
+        crate::save_sets::prune_and_gc_locked(data_dir, None, std::time::Duration::from_secs(600));
     #[cfg(target_os = "ios")]
     mark_backup_exclusions(data_dir);
 }
@@ -523,6 +530,7 @@ fn measure_storage(
                     env_bytes = env_bytes.saturating_add(games_env);
                     cache_bytes = cache_bytes.saturating_add(games_cache);
                 }
+                Some("save-store") if kind.is_dir() => {}
                 _ => {
                     let bytes = if kind.is_dir() {
                         folder_bytes(&path).unwrap_or(0)
@@ -541,11 +549,13 @@ fn measure_storage(
         env_bytes = env_bytes.saturating_add(real_dir_bytes(drive)?);
     }
 
+    let save_backups_bytes = crate::save_sets::total_save_store_bytes(data_dir);
     Ok(StorageSummary {
         data_dir: data_dir.to_path_buf(),
         game_files_bytes,
         env_bytes,
         cache_bytes,
+        save_backups_bytes,
     })
 }
 

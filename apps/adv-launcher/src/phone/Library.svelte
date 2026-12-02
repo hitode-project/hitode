@@ -5,6 +5,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import VndbLink from "../components/VndbLink.svelte";
+  import DetailSaveRow from "../components/DetailSaveRow.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
   import { t } from "../lib/i18n.svelte";
   import Cover from "../components/Cover.svelte";
@@ -102,8 +103,8 @@
 
   onDestroy(() => {
     remembered = { searching, query, scrollTop };
-    // A window growing to the sidebar layout selects the open game there.
-    if (!device.phone && openId) library.focus = openId;
+    // Keep the open game focused across sub-pages and layout changes.
+    if (!library.focus && openId) library.focus = openId;
   });
 
   // The back gesture closes the detail page, then the search field; the
@@ -325,6 +326,7 @@
       <dl class="meta">
         <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(game.lastPlayed, library.now)}</dd>
         <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
+        <DetailSaveRow gameId={game.id} />
       </dl>
       {#if game.lastPlayed !== null}
         <div style="margin-top: 22px">

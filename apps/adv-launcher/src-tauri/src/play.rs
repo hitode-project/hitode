@@ -35,6 +35,69 @@ pub(crate) struct Script {
     shown: Option<Instant>,
 }
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
+static SESSION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocates a monotonically increasing generation identifier for a session so
+/// late pause/background checkpoints can never overwrite a completed session.
+pub(crate) fn next_session_gen() -> u64 {
+    SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Persists a live save-tracking checkpoint off both the UI thread and the
+/// execution thread when pausing or backgrounding so a crash or mobile OOM
+/// kill cannot lose newly discovered save paths (HOST-SAVE-6).
+pub(crate) fn checkpoint_saves(
+    app: tauri::AppHandle,
+    game_id: String,
+    set_id: Option<String>,
+    rx: std::sync::mpsc::Receiver<Option<adv_shell::PendingSaves>>,
+    mode: crate::saves::MergeMode,
+    session_gen: u64,
+) {
+    checkpoint_saves_with_done(app, game_id, set_id, rx, mode, session_gen, None);
+}
+
+/// Same as [`checkpoint_saves`], invoking `on_done` once settlement and disk
+/// persistence complete (used on iOS to end a `UIBackgroundTaskIdentifier`).
+pub(crate) fn checkpoint_saves_with_done(
+    app: tauri::AppHandle,
+    game_id: String,
+    set_id: Option<String>,
+    rx: std::sync::mpsc::Receiver<Option<adv_shell::PendingSaves>>,
+    mode: crate::saves::MergeMode,
+    session_gen: u64,
+    on_done: Option<Box<dyn FnOnce() + Send>>,
+) {
+    struct DoneGuard(Option<Box<dyn FnOnce() + Send>>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+    let guard = DoneGuard(on_done);
+    if mode == crate::saves::MergeMode::Disabled {
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        if let Ok(Some(pending)) = rx.recv_timeout(std::time::Duration::from_millis(800)) {
+            let observation = pending.settle_offline();
+            if !observation.is_empty() {
+                crate::saves::record_observation(
+                    &app,
+                    &game_id,
+                    set_id.as_deref(),
+                    observation,
+                    mode,
+                    true,
+                    session_gen,
+                );
+            }
+        }
+    });
+}
 
 /// The session of `script`, when prepared for one, has started.
 pub(crate) fn started(script: Option<Script>) {
@@ -61,17 +124,30 @@ pub(crate) fn shown(window: &WebviewWindow, id: &str) {
 
 /// Records the play session in the library and emits `game_finished`. A
 /// script counts only from when it showed something, and not at all if it
-/// never did.
+/// never did. When `exit_code` is `Some(code)`, exits the app after any
+/// pending save-profile write or temporary save-set revert finishes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finished(
     window: &WebviewWindow,
     id: String,
     result: Result<adv_shell::Finished, adv_shell::RunError>,
     started: Instant,
+    save_mode: crate::saves::MergeMode,
+    save_set_id: Option<String>,
+    revert_to_set_id: Option<String>,
+    session_gen: u64,
+    exit_code: Option<i32>,
+    activity_lease: Option<crate::game_storage::Lease>,
 ) {
     let elapsed = started.elapsed();
     let played = match SCRIPT.lock().unwrap().take() {
         Some(script) => script.shown.map(|at| at.elapsed()),
         None => Some(elapsed),
+    };
+    crate::saves::mark_session_finished(session_gen);
+    let saves = match &result {
+        Ok(finished) => finished.saves.clone(),
+        Err(error) => error.saves.as_deref().cloned(),
     };
     let summary = match &result {
         Ok(finished) => finished.summary.clone(),
@@ -90,6 +166,7 @@ pub(crate) fn finished(
     {
         eprintln!("could not save play session: {error}");
     }
+    let save_id = id.clone();
     let payload = match result {
         Ok(finished) => Finished::Exit {
             game_id: id,
@@ -109,6 +186,46 @@ pub(crate) fn finished(
         },
     };
     let _ = window.emit("game_finished", payload);
+    let needs_post_save =
+        save_mode != crate::saves::MergeMode::Disabled || revert_to_set_id.is_some();
+    if needs_post_save {
+        let app = window.app_handle().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut lease = activity_lease;
+            if let Some(observation) = saves
+                && save_mode != crate::saves::MergeMode::Disabled
+            {
+                crate::saves::record_observation(
+                    &app,
+                    &save_id,
+                    save_set_id.as_deref(),
+                    observation,
+                    save_mode,
+                    false,
+                    session_gen,
+                );
+            }
+            if let Some(revert_to) = revert_to_set_id {
+                crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
+            }
+            // Hold the Activity lease across local save settlement and temporary-set
+            // revert so a fast relaunch cannot race them, then release before sync.
+            drop(lease.take());
+            if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
+                crate::sync_lan::push_after_game_exit(&app, &save_id);
+                crate::sync_cloud::push_after_game_exit(&app, &save_id);
+            }
+            if let Some(code) = exit_code {
+                let exit_app = app.clone();
+                let _ = app.run_on_main_thread(move || exit_app.exit(code));
+            }
+        });
+    } else {
+        drop(activity_lease);
+        if let Some(code) = exit_code {
+            window.app_handle().exit(code);
+        }
+    }
 }
 
 pub(crate) fn upscaler(name: &str) -> Result<adv_shell::Upscaler, String> {
@@ -169,7 +286,7 @@ impl Playback {
         data_dir: std::path::PathBuf,
         codepage: u32,
         (setup, program_files): (Option<String>, Option<std::path::PathBuf>),
-    ) -> Result<(adv_shell::Options, Option<Script>), String> {
+    ) -> Result<(adv_shell::Options, Option<Script>, crate::saves::MergeMode), String> {
         // Another program of the game runs on the game's drives, its folder
         // still the program drive (WINE-SES-12).
         let program = self.exe.as_ref().map(|target| {
@@ -208,6 +325,13 @@ impl Playback {
             options.console = Some(console);
             script = Some(Script { input, shown: None });
         }
+        let save_mode = if setup.is_some() || self.script() {
+            crate::saves::MergeMode::Disabled
+        } else if self.exe.is_some() {
+            crate::saves::MergeMode::AuxProgram
+        } else {
+            crate::saves::MergeMode::MainGame
+        };
         // A pending install runs its disc's setup with no game yet; both put
         // `C:\Program Files` in the folder the player chose.
         if let Some(setup) = setup {
@@ -229,7 +353,7 @@ impl Playback {
         tauri::async_runtime::spawn_blocking(move || crate::distribution::prepare_in(&app_data))
             .await
             .map_err(|e| e.to_string())??;
-        Ok((options, script))
+        Ok((options, script, save_mode))
     }
 
     pub(crate) fn apply(&self, session: &Session) -> Result<(), String> {

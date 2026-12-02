@@ -102,16 +102,19 @@
     <button class="mi" role="menuitem" onclick={() => go(() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); })}>
       <span class="ic"><Icon name="folder" size={16} /></span><span>{t("游戏文件…")}</span>
     </button>
+    <button class="mi" role="menuitem" onclick={() => go(() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); })}>
+      <span class="ic"><Icon name="disk" size={16} /></span><span>{t("存档…")}</span>
+    </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onrename}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
       <span>{t("编辑标题…")}</span>
     </button>
-    <button class="mi" role="menuitem" onclick={() => go(() => nav.go({ name: "game-run", gameId: game.id }))}>
+    <button class="mi" role="menuitem" onclick={() => go(() => { library.focus = game.id; nav.go({ name: "game-run", gameId: game.id }); })}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
       <span>{t("运行其他文件…")}</span>
     </button>
-    <button class="mi" role="menuitem" onclick={() => go(() => nav.go({ name: "game-settings", gameId: game.id }))}>
+    <button class="mi" role="menuitem" onclick={() => go(() => { library.focus = game.id; nav.go({ name: "game-settings", gameId: game.id }); })}>
       <span class="ic"><Icon name="sliders" /></span>
       <span>{t("此游戏的设置…")}</span>
     </button>
@@ -129,7 +132,7 @@
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
       <span>{t("打开 C 盘")}</span>
     </button>
-    <button class="mi" role="menuitem" onclick={() => go(() => nav.go({ name: "report", gameId: game.id }))}>
+    <button class="mi" role="menuitem" onclick={() => go(() => { library.focus = game.id; nav.go({ name: "report", gameId: game.id }); })}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 14V2.5M3.5 3h8.2l-1.7 3 1.7 3H3.5"></path></svg>
       <span>{t("报告问题…")}</span>
     </button>

@@ -1,0 +1,117 @@
+// Android WebView opens a native `<select>` as a system dialog that page CSS
+// cannot style. On Android this intercepts every select before Chromium runs
+// its default handler and shows the app's own bottom sheet instead; picking an
+// option writes the select's value and fires the same `input`/`change` events
+// a native pick would, so callers keep plain `<select>` markup.
+
+import { device } from "./device.svelte";
+
+export interface SheetOption {
+  value: string;
+  label: string;
+  disabled: boolean;
+}
+
+export interface OpenSelect {
+  title: string;
+  options: SheetOption[];
+  value: string;
+  select: HTMLSelectElement;
+  /** Opened from the keyboard, so focus starts on the current option. */
+  keyboard: boolean;
+}
+
+function titleOf(select: HTMLSelectElement): string {
+  const labelled = select.getAttribute("aria-labelledby");
+  const byId = labelled
+    ?.split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent?.trim() ?? "")
+    .filter(Boolean)
+    .join(" ");
+  return byId || select.getAttribute("aria-label") || select.labels?.[0]?.textContent?.trim() || "";
+}
+
+function targetSelect(event: Event): HTMLSelectElement | null {
+  const target = event.target;
+  const select = target instanceof Element ? target.closest("select") : null;
+  return select && !select.disabled && !select.multiple ? select : null;
+}
+
+class SelectSheet {
+  open = $state<OpenSelect | null>(null);
+
+  /** Starts intercepting selects; returns the cleanup. */
+  install(): () => void {
+    const intercepts = () => device.platform === "android" || device.simulated;
+    // Blink's MenuListSelectType::DefaultEventHandler opens the popup on
+    // mousedown, which a tap synthesizes too (GestureManager::HandleGestureTap),
+    // and EventDispatcher skips default handlers of prevented events.
+    const swallow = (event: Event) => {
+      if (intercepts() && targetSelect(event)) event.preventDefault();
+    };
+    const onclick = (event: Event) => {
+      const select = intercepts() ? targetSelect(event) : null;
+      if (!select) return;
+      event.preventDefault();
+      this.show(select, false);
+    };
+    const onkeydown = (event: KeyboardEvent) => {
+      const select = intercepts() ? targetSelect(event) : null;
+      if (!select) return;
+      // The keys MenuListSelectType opens its popup for: Space and Enter (on
+      // keypress, which a prevented keydown never sends), Alt+Up/Down and F4.
+      const opens =
+        event.key === "Enter" ||
+        event.key === " " ||
+        (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) ||
+        (event.key === "F4" && !event.altKey && !event.ctrlKey);
+      if (opens) {
+        event.preventDefault();
+        this.show(select, true);
+      }
+    };
+    document.addEventListener("mousedown", swallow, true);
+    document.addEventListener("mouseup", swallow, true);
+    document.addEventListener("click", onclick, true);
+    document.addEventListener("keydown", onkeydown, true);
+    return () => {
+      document.removeEventListener("mousedown", swallow, true);
+      document.removeEventListener("mouseup", swallow, true);
+      document.removeEventListener("click", onclick, true);
+      document.removeEventListener("keydown", onkeydown, true);
+    };
+  }
+
+  show(select: HTMLSelectElement, keyboard: boolean): void {
+    this.open = {
+      title: titleOf(select),
+      options: [...select.options].map((o) => ({
+        value: o.value,
+        label: o.label || o.text,
+        disabled: o.disabled || !!o.parentElement?.closest("optgroup:disabled"),
+      })),
+      value: select.value,
+      select,
+      keyboard,
+    };
+  }
+
+  pick(value: string): void {
+    const open = this.open;
+    this.open = null;
+    if (!open) return;
+    open.select.focus({ preventScroll: true });
+    if (open.select.value === value) return;
+    open.select.value = value;
+    open.select.dispatchEvent(new Event("input", { bubbles: true }));
+    open.select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  close(): void {
+    const open = this.open;
+    this.open = null;
+    open?.select.focus({ preventScroll: true });
+  }
+}
+
+export const selectSheet = new SelectSheet();

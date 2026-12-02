@@ -39,6 +39,27 @@ import {
   missingRuntimeComponent,
   type RuntimeComponent,
 } from "./redist";
+import {
+  checkLaunchSaves,
+  recoverPendingTransaction,
+  type RecoveryAction,
+} from "./saves.svelte";
+import {
+  firstCompatMismatch,
+  firstSyncConflict,
+  getGameSyncInfo,
+  resolveSyncCompat as resolveSyncCompatApi,
+  resolveSyncCompatCloud as resolveSyncCompatCloudApi,
+  resolveSyncConflict as resolveSyncConflictApi,
+  resolveSyncConflictCloud as resolveSyncConflictCloudApi,
+  syncGameCloud,
+  syncGameLan,
+  type CompatMismatch,
+  type CompatResolution,
+  type ConflictResolution,
+  type SyncConflict,
+  type SyncSource,
+} from "./save-sync.svelte";
 
 /**
  * The states of the launch screen; a game that fails to run comes back here as
@@ -307,6 +328,16 @@ const MISSING_DLL = "缺少 {0}：这是 Hitode 不提供的 Windows 组件。�
 const MISSING_DOTNET = "需要 .NET 运行时（Wine Mono）：Hitode 不内置 .NET 组件。如果这个程序是启动器，请改为直接启动游戏本体。";
 
 /**
+ * Returns true for cloud sync errors caused by broken credentials, wrong
+ * passphrase, or repository tampering/mismatch rather than being offline.
+ */
+function isPersistentCloudSyncError(message: string): boolean {
+  return /authentication|passphrase|repo\.json|repository id|encrypted repository|unencrypted repository|http 40[13]|corrupt|decrypt|secret access key|invalid remote/i.test(
+    message,
+  );
+}
+
+/**
  * The launch flow shared by the desktop and phone launch screens: start the
  * game through the host, then the game screen or the failure. The host does
  * not report preparation progress, so the screen shows an indeterminate bar.
@@ -316,9 +347,23 @@ export class LaunchFlow {
   view = $state<LaunchState>("prepare");
   /** Why the game stopped or cannot start. */
   reason = $state("");
-  recovery = $state<"missing" | "access" | "permission" | "component" | "registry" | null>(null);
+  recovery = $state<
+    | "missing"
+    | "access"
+    | "permission"
+    | "component"
+    | "registry"
+    | "save-tx"
+    | "sync-conflict"
+    | "sync-compat"
+    | "sync-error"
+    | null
+  >(null);
   missingComponent = $state<RuntimeComponent | null>(null);
   registryFiles = $state<string[]>([]);
+  syncConflict = $state<SyncConflict | null>(null);
+  syncCompat = $state<CompatMismatch | null>(null);
+  #syncSource: SyncSource = "lan";
   installError = $state("");
   recovering = $state(false);
   #gameId: () => string;
@@ -354,13 +399,15 @@ export class LaunchFlow {
     });
   }
 
-  async #start(): Promise<void> {
+  async #start(skipSync = false): Promise<void> {
     const id = this.#gameId();
     this.view = "prepare";
     this.reason = "";
     this.recovery = null;
     this.missingComponent = null;
     this.registryFiles = [];
+    this.syncConflict = null;
+    this.syncCompat = null;
     this.installError = "";
     if (jit.active && !jitDeclined) {
       if (!jit.status) await jit.refresh();
@@ -393,6 +440,82 @@ export class LaunchFlow {
       this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
       return;
     }
+    try {
+      const check = await checkLaunchSaves(id);
+      if (!this.#alive || this.view !== "prepare") return;
+      if (check.kind === "pendingTxBlocked") {
+        this.recovery = "save-tx";
+        this.#fail("failed", t("上次存档切换未完成"));
+        return;
+      }
+    } catch {
+      // Fall through to host start_game which enforces its own pre-launch checks.
+    }
+    if (!skipSync) {
+      let info = null;
+      try {
+        info = await getGameSyncInfo(id);
+      } catch {
+        // Unable to inspect sync state: fall through to local launch.
+      }
+      if (!this.#alive || this.view !== "prepare") return;
+      if (info && info.lanEnabled && (info.hasPendingInbox || info.pairedPeerCount > 0)) {
+        try {
+          const summary = await syncGameLan(id, true);
+          if (!this.#alive || this.view !== "prepare") return;
+          const conflict = firstSyncConflict(summary.report);
+          if (conflict) {
+            this.#syncSource = "lan";
+            this.syncConflict = conflict;
+            this.recovery = "sync-conflict";
+            this.#fail("failed", t("检测到存档同步冲突"));
+            return;
+          }
+          const compat = firstCompatMismatch(summary.report);
+          if (compat) {
+            this.#syncSource = "lan";
+            this.syncCompat = compat;
+            this.recovery = "sync-compat";
+            this.#fail("failed", t("远端主程序版本与本机不同"));
+            return;
+          }
+        } catch {
+          // Offline or unreachable LAN peers degrade cleanly and MUST NOT skip cloud sync.
+        }
+      }
+      if (info && info.cloudEnabled && info.cloudAutoSyncOnLaunch) {
+        try {
+          const cloudReport = await syncGameCloud(id, true);
+          if (!this.#alive || this.view !== "prepare") return;
+          const conflict = firstSyncConflict(cloudReport);
+          if (conflict) {
+            this.#syncSource = "cloud";
+            this.syncConflict = conflict;
+            this.recovery = "sync-conflict";
+            this.#fail("failed", t("检测到存档同步冲突"));
+            return;
+          }
+          const compat = firstCompatMismatch(cloudReport);
+          if (compat) {
+            this.#syncSource = "cloud";
+            this.syncCompat = compat;
+            this.recovery = "sync-compat";
+            this.#fail("failed", t("远端主程序版本与本机不同"));
+            return;
+          }
+        } catch (err) {
+          if (!this.#alive || this.view !== "prepare") return;
+          const msg = String(err);
+          if (isPersistentCloudSyncError(msg)) {
+            this.recovery = "sync-error";
+            this.installError = msg;
+            this.#fail("failed", t("云端存档同步失败"));
+            return;
+          }
+          // Transient offline/timeout cloud error degrades cleanly to local launch.
+        }
+      }
+    }
     runs.start(id).then(
       () => {
         // The game may already have ended or been cancelled, which leaves
@@ -404,7 +527,10 @@ export class LaunchFlow {
         const message = String(error);
         // Builds without the command answer "Command start_game not found".
         if (/start_game.*not found/i.test(message)) this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
-        else if (message === "launch_missing_file" || message === "launch_folder_access") {
+        else if (message === "save_tx_pending") {
+          this.recovery = "save-tx";
+          this.#fail("failed", t("上次存档切换未完成"));
+        } else if (message === "launch_missing_file" || message === "launch_folder_access") {
           if (device.platform === "android" && androidStorage.supported && !androidStorage.granted) {
             this.recovery = "permission";
             this.#fail("failed", t("需要文件访问权限"));
@@ -518,6 +644,74 @@ export class LaunchFlow {
   /** Opens the game's scripts and registry page in place of the launch screen. */
   openRunPage(): void {
     nav.replace({ name: "game-run", gameId: this.#gameId() });
+  }
+
+  /** Opens the game's saves page in place of the launch screen. */
+  openSavesPage(): void {
+    nav.replace({ name: "game-saves", gameId: this.#gameId() });
+  }
+
+  /** Opens global save sync settings in place of the launch screen. */
+  openSyncSettings(): void {
+    nav.replace({ name: "save-sync" });
+  }
+
+  /** Starts the game immediately with local saves, skipping pre-launch sync. */
+  launchWithoutSync(): void {
+    void this.#start(true);
+  }
+
+  /** Recovers an interrupted save transaction for this game, then launches. */
+  async recoverSaveTx(action: RecoveryAction): Promise<void> {
+    if (this.recovering) return;
+    this.recovering = true;
+    this.installError = "";
+    try {
+      await recoverPendingTransaction(this.#gameId(), action);
+      if (this.#alive) this.retry();
+    } catch (error) {
+      if (this.#alive) this.installError = String(error);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /** Resolves a pre-launch save sync conflict, then launches. */
+  async resolveSyncConflict(resolution: ConflictResolution): Promise<void> {
+    if (!this.syncConflict || this.recovering) return;
+    this.recovering = true;
+    this.installError = "";
+    try {
+      if (this.#syncSource === "cloud") {
+        await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
+      } else {
+        await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
+      }
+      if (this.#alive) this.retry();
+    } catch (error) {
+      if (this.#alive) this.installError = String(error);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  /** Resolves a pre-launch save compatibility mismatch, then launches. */
+  async resolveSyncCompat(resolution: CompatResolution): Promise<void> {
+    if (!this.syncCompat || this.recovering) return;
+    this.recovering = true;
+    this.installError = "";
+    try {
+      if (this.#syncSource === "cloud") {
+        await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
+      } else {
+        await resolveSyncCompatApi(this.#gameId(), this.syncCompat, resolution);
+      }
+      if (this.#alive) this.retry();
+    } catch (error) {
+      if (this.#alive) this.installError = String(error);
+    } finally {
+      this.recovering = false;
+    }
   }
 
   /** Enables JIT from the recommendation, then starts the game once it is ready. */

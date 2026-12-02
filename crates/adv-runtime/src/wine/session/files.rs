@@ -101,6 +101,12 @@ pub(super) struct Prepared {
     pub start: String,
     /// The main image on the host, when it has one.
     pub host_image: Option<PathBuf>,
+    /// The host game directory, when the session has a game executable.
+    pub game_dir: Option<PathBuf>,
+    /// Replaced-file pairs `(replacement, original)` for reversing paths at settlement.
+    pub replaced_files: Vec<(PathBuf, PathBuf)>,
+    /// Whether this session runs a batch script rather than an executable.
+    pub script: bool,
 }
 
 /// Whether `exe` carries an appended virtual filesystem bundle whose path
@@ -404,6 +410,7 @@ pub(super) fn prepare(
             .attach(letter, path, volume)
             .map_err(|e| e.to_string())?;
     }
+    let mut replaced_files = Vec::new();
     for (index, (original, bytes)) in replacements.into_iter().enumerate() {
         let directory = root
             .as_ref()
@@ -412,8 +419,9 @@ pub(super) fn prepare(
         let file = directory.join(original.file_name().expect("a file name"));
         std::fs::create_dir_all(&directory)
             .and_then(|()| std::fs::write(&file, bytes))
-            .and_then(|()| mounts.replace(&original, file))
+            .and_then(|()| mounts.replace(&original, file.clone()))
             .map_err(|e| format!("{}: {e}", original.display()))?;
+        replaced_files.push((file, original));
     }
     let devices = prefix.join("dosdevices");
     let managed = prefix.join(".hitode-drives");
@@ -441,6 +449,9 @@ pub(super) fn prepare(
         command_line,
         start,
         host_image,
+        game_dir: folder.map(|(game, _)| game),
+        replaced_files,
+        script,
     })
 }
 

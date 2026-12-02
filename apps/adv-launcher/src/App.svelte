@@ -7,6 +7,7 @@
   import MemoryNotice from "./components/MemoryNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
+  import SelectSheet from "./components/SelectSheet.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import { androidStorage } from "./lib/android-access.svelte";
   import { device } from "./lib/device.svelte";
@@ -17,6 +18,7 @@
   import { updates } from "./lib/updates.svelte";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
+  import GameSaves from "./pages/GameSaves.svelte";
   import GameStorage from "./pages/GameStorage.svelte";
   import GameRun from "./pages/GameRun.svelte";
   import GameSettings from "./pages/GameSettings.svelte";
@@ -25,6 +27,8 @@
   import Launch from "./pages/Launch.svelte";
   import Library from "./pages/Library.svelte";
   import Report from "./pages/Report.svelte";
+  import SaveStorage from "./pages/SaveStorage.svelte";
+  import SaveSync from "./pages/SaveSync.svelte";
   import Scan from "./pages/Scan.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
@@ -115,6 +119,7 @@
 
 {#key locale()}
 <FolderChoice />
+<SelectSheet />
 {#if route.name === "game"}
   <Game gameId={route.gameId} gameView={device.gameView} phone={device.touch} />
 {:else}
@@ -150,6 +155,12 @@
         <Gamepad />
       {:else if route.name === "game-storage" || route.name === "game-files"}
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
+      {:else if route.name === "save-storage"}
+        <SaveStorage />
+      {:else if route.name === "save-sync"}
+        <SaveSync />
+      {:else if route.name === "game-saves"}
+        <GameSaves gameId={route.gameId} />
       {:else if route.name === "wine-env"}
         <WineEnvironment />
       {:else if route.name === "game-run"}

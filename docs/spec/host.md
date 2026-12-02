@@ -447,6 +447,31 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 Installer state MUST use the active stack's backing directory for the guest C drive.
 **Verification**: Test
 
+### HOST-SAVE-6 Tracked save profiles
+
+**Rule**: The launcher MUST persist tracked save locations per game under `<app_data_dir>/games/<id>/save-profile.json` using atomic replacement and move corrupt profiles aside. Automatic merges MUST preserve ignored rules and manual entries, holding auxiliary program writes as candidates. Overlapping auto-tracked directories on shared prefix roots across distinct games MUST split into per-game file entries.
+**Verification**: Test
+
+### HOST-SAVE-7 Save sets, backups and archives
+
+**Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Switches, imports and restores MUST back up overwritten data and persist a recovery transaction first, and MUST NOT write executables, game assets or system folders. Launches MUST block only on that game's interrupted transaction, and swaps MUST touch only same-game slots keyed by canonical host path.
+**Verification**: Test
+
+### HOST-SAVE-8 Cross-device save synchronization model
+
+**Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
+**Verification**: Test
+
+### HOST-SAVE-9 Authenticated LAN peer synchronization
+
+**Rule**: LAN save sync MUST authenticate paired peers with Ed25519 signatures and encrypt sessions with ephemeral X25519 keys and ChaCha20-Poly1305. Pairing MUST use a short-lived CPace exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
+**Verification**: Test
+
+### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
+
+**Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with PBKDF2-HMAC-SHA256, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
+**Verification**: Test
+
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build

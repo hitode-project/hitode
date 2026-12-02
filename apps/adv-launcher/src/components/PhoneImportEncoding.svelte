@@ -23,7 +23,7 @@
         checked={value === e.k}
         onpick={() => onpick(e.k)}
         check={false}
-        style="flex-direction: column; align-items: flex-start; justify-content: center; gap: 4px; min-height: {compact ? 76 : 84}px; padding: 12px 14px; background: {value === e.k ? 'var(--sel)' : 'var(--field)'}"
+        style="flex-direction: column; align-items: flex-start; justify-content: center; gap: 4px; min-height: {compact ? 76 : 84}px; padding: 12px 14px; background: {value === e.k ? 'var(--sel)' : 'var(--field)'}; box-shadow: {value === e.k ? 'inset 0 0 0 2px var(--check, var(--accent))' : 'none'}"
       >
         <span class="pv" class:compact lang={e.lang}>{e.preview}</span>
         <span class="cap">{t(e.label)}</span>

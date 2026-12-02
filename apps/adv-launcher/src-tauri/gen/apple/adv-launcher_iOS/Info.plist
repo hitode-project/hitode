@@ -25,9 +25,10 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_remotepairing._tcp</string>
+		<string>_hitode-sync._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to this device through LocalDevVPN to enable JIT.</string>
+	<string>Connect on the local network for LocalDevVPN JIT and LAN save sync.</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

@@ -206,6 +206,101 @@ pub(crate) fn set_cursor(point: Option<(f32, f32)>) {
     }
 }
 
+/// Registers the `_hitode-sync._tcp.` NSD service on MainActivity (foreground only).
+pub(crate) fn register_lan_service(
+    port: u16,
+    device_id: &str,
+    fingerprint: &str,
+    device_name: &str,
+    platform: &str,
+) {
+    let activity = ACTIVITY.lock().unwrap();
+    let Some((vm, activity)) = activity.as_ref() else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let (Ok(j_id), Ok(j_fp), Ok(j_name), Ok(j_plat)) = (
+        env.new_string(device_id),
+        env.new_string(fingerprint),
+        env.new_string(device_name),
+        env.new_string(platform),
+    ) else {
+        return;
+    };
+    if let Err(error) = env.call_method(
+        activity,
+        "registerLanSyncService",
+        "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        &[
+            JValue::Int(i32::from(port)),
+            JValue::Object(&j_id),
+            JValue::Object(&j_fp),
+            JValue::Object(&j_name),
+            JValue::Object(&j_plat),
+        ],
+    ) {
+        log::error!("registerLanSyncService: {error}");
+    }
+}
+
+/// Unregisters the `_hitode-sync._tcp.` NSD service on MainActivity.
+pub(crate) fn unregister_lan_service() {
+    let activity = ACTIVITY.lock().unwrap();
+    let Some((vm, activity)) = activity.as_ref() else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    if let Err(error) = env.call_method(activity, "unregisterLanSyncService", "()V", &[]) {
+        log::error!("unregisterLanSyncService: {error}");
+    }
+}
+
+/// Discovers nearby `_hitode-sync._tcp.` services via Android's `NsdManager`.
+pub(crate) fn discover_lan_peers_json(timeout_ms: u32) -> String {
+    let (vm, activity) = {
+        let guard = ACTIVITY.lock().unwrap();
+        let Some((vm, act)) = guard.as_ref() else {
+            return "[]".into();
+        };
+        // Clone global ref while dropping lock before blocking NSD discovery.
+        let Ok(env) = vm.attach_current_thread() else {
+            return "[]".into();
+        };
+        let Ok(cloned) = env.new_global_ref(act.as_obj()) else {
+            return "[]".into();
+        };
+        let Ok(vm_copy) = env.get_java_vm() else {
+            return "[]".into();
+        };
+        (vm_copy, cloned)
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return "[]".into();
+    };
+    let Ok(val) = env.call_method(
+        activity.as_obj(),
+        "discoverLanSyncPeers",
+        "(I)Ljava/lang/String;",
+        &[JValue::Int(timeout_ms.min(4000) as i32)],
+    ) else {
+        return "[]".into();
+    };
+    let Ok(obj) = val.l() else {
+        return "[]".into();
+    };
+    if obj.is_null() {
+        return "[]".into();
+    }
+    let jstr = jni::objects::JString::from(obj);
+    env.get_string(&jstr)
+        .map(|s| s.into())
+        .unwrap_or_else(|_| "[]".into())
+}
+
 fn with_surface(
     env: &JNIEnv<'_>,
     surface: &JObject<'_>,

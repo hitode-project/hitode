@@ -422,7 +422,7 @@ fn name_info(
     ))
 }
 
-pub(super) fn unix_name(env: &mut Env<'_>, handle: u32) -> Result<PathBuf, Error> {
+pub(crate) fn unix_name(env: &mut Env<'_>, handle: u32) -> Result<PathBuf, Error> {
     let mut capacity = 1024;
     loop {
         let mut request = GetHandleUnixNameRequest {
@@ -536,6 +536,7 @@ fn set_in(
             };
             let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
             status::check(reply.header.error)?;
+            crate::journal::on_write(env, handle);
         }
         FILE_DISPOSITION_INFORMATION | FILE_DISPOSITION_INFORMATION_EX => {
             let flags = if class == FILE_DISPOSITION_INFORMATION {
@@ -547,8 +548,9 @@ fn set_in(
             } else {
                 read_u32(env, buffer)?
             };
-            if let Ok(host) = unix_name(env, handle) {
-                path::invalidate(&host);
+            let host = unix_name(env, handle).ok();
+            if let Some(host) = &host {
+                path::invalidate(host);
             }
             let mut request = SetFdDispInfoRequest {
                 handle,
@@ -557,6 +559,11 @@ fn set_in(
             };
             let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
             status::check(reply.header.error)?;
+            if flags & 1 != 0
+                && let Some(host) = host
+            {
+                crate::journal::on_delete_path(env, host);
+            }
         }
         FILE_BASIC_INFORMATION => {
             let atime = read_i64(env, buffer + 8)?;
@@ -632,8 +639,9 @@ fn set_in(
             } else {
                 lookup_rename(env, &units)?
             };
-            if let Ok(source) = unix_name(env, handle) {
-                path::invalidate(&source);
+            let source = unix_name(env, handle).ok();
+            if let Some(source) = &source {
+                path::invalidate(source);
             }
             path::invalidate(&host);
             let mut request = SetFdNameInfoRequest {
@@ -651,6 +659,7 @@ fn set_in(
                 &mut [],
             )?;
             status::check(reply.header.error)?;
+            crate::journal::on_rename(env, handle, source, host);
         }
         _ => unreachable!(),
     }

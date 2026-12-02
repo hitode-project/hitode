@@ -24,6 +24,208 @@ pub struct RegistryReport {
     pub normalized_wow64: usize,
 }
 
+/// One portable registry value captured from a save-tracked key tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistryValue {
+    pub name: String,
+    pub kind: u32,
+    pub data: Vec<u8>,
+}
+
+/// Portable registry subtree keyed by relative subkey path (`""` for the root).
+pub type RegistryTree = BTreeMap<String, Vec<RegistryValue>>;
+
+/// Decodes raw bytes as UTF-8 when valid, otherwise using Windows `codepage`
+/// (e.g. 932 Shift-JIS, 936 GBK, 950 Big5, 1252 Latin-1).
+pub fn decode_codepage_text(bytes: &[u8], codepage: u32) -> String {
+    decode_text(bytes, codepage)
+}
+
+/// Validates that `logical` names a safe, non-system vendor subtree under
+/// `HKCU\Software\<vendor>` or `HKLM\Software\<vendor>`.
+pub fn validate_save_registry_root(logical: &str) -> Option<(bool, String)> {
+    let parts: Vec<&str> = logical.split('\\').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let is_hkcu = if parts[0].eq_ignore_ascii_case("hkcu")
+        || parts[0].eq_ignore_ascii_case("hkey_current_user")
+    {
+        true
+    } else if parts[0].eq_ignore_ascii_case("hklm")
+        || parts[0].eq_ignore_ascii_case("hkey_local_machine")
+    {
+        false
+    } else {
+        return None;
+    };
+    if !parts[1].eq_ignore_ascii_case("software") {
+        return None;
+    }
+    let first_sub = parts[2];
+    if SKIPPED_SOFTWARE_SUBKEYS
+        .iter()
+        .any(|skip| first_sub.eq_ignore_ascii_case(skip))
+    {
+        return None;
+    }
+    Some((is_hkcu, parts[2..].join("\\")))
+}
+
+/// Snapshots the requested portable `HKCU\Software\...` / `HKLM\Software\...`
+/// subtrees from the host's live Wine server.
+pub(super) fn export_trees(
+    host: &mut Host,
+    config: &Config<'_>,
+    logical_keys: &[String],
+) -> Result<BTreeMap<String, RegistryTree>, String> {
+    if logical_keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    host.serve(config, |socket, shared, time| {
+        let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
+            .map_err(|e| format!("registry export connection: {e}"))?;
+        let mut client = RegistryClient::new(&mut connection, shared, time);
+        let user_key = client
+            .user_key()
+            .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
+        let mut out = BTreeMap::new();
+        for logical in logical_keys {
+            let Some((is_hkcu, rest)) = validate_save_registry_root(logical) else {
+                continue;
+            };
+            let primary_nt = if is_hkcu {
+                format!("{user_key}\\Software\\{rest}")
+            } else {
+                format!("{SOFTWARE_ROOT}\\{rest}")
+            };
+            let mut snapshot = client
+                .snapshot(&primary_nt)
+                .map_err(|e| format!("export registry {logical}: {e:?}"))?;
+            if snapshot.is_empty() && !is_hkcu {
+                let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
+                snapshot = client
+                    .snapshot(&wow64_nt)
+                    .map_err(|e| format!("export wow64 registry {logical}: {e:?}"))?;
+            }
+            if snapshot.is_empty() {
+                continue;
+            }
+            let tree: RegistryTree = snapshot
+                .into_iter()
+                .map(|(subkey, vals)| {
+                    let list = vals
+                        .into_iter()
+                        .map(|(name, (kind, data))| RegistryValue { name, kind, data })
+                        .collect();
+                    (subkey, list)
+                })
+                .collect();
+            out.insert(logical.clone(), tree);
+        }
+        drop(connection);
+        Ok(out)
+    })
+}
+
+/// Replaces `managed_roots` in the host's Wine prefix with `trees`, leaving all
+/// unrelated and system registry subtrees untouched.
+pub(super) fn restore_trees(
+    host: &mut Host,
+    config: &Config<'_>,
+    managed_roots: &[String],
+    trees: &BTreeMap<String, RegistryTree>,
+) -> Result<usize, String> {
+    if managed_roots.is_empty() && trees.is_empty() {
+        return Ok(0);
+    }
+    host.serve(config, |socket, shared, time| {
+        let (mut connection, _) = adv_nt::server::Connection::connect(socket, shared, time)
+            .map_err(|e| format!("registry restore connection: {e}"))?;
+        let mut client = RegistryClient::new(&mut connection, shared, time);
+        let user_key = client
+            .user_key()
+            .map_err(|e| format!("resolve user registry hive: {e:?}"))?;
+
+        // 1. Delete existing managed subtrees before writing replacements.
+        let mut to_clear: Vec<&String> = managed_roots.iter().collect();
+        for root in trees.keys() {
+            if !to_clear
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(root))
+            {
+                to_clear.push(root);
+            }
+        }
+        for logical in to_clear {
+            let Some((is_hkcu, rest)) = validate_save_registry_root(logical) else {
+                continue;
+            };
+            let nt_path = if is_hkcu {
+                format!("{user_key}\\Software\\{rest}")
+            } else {
+                format!("{SOFTWARE_ROOT}\\{rest}")
+            };
+            let mut primary_had_entries = false;
+            if !is_protected_root(&nt_path, &user_key) {
+                if !is_hkcu {
+                    primary_had_entries =
+                        client.snapshot(&nt_path).is_ok_and(|snap| !snap.is_empty());
+                }
+                client
+                    .delete_key_tree(&nt_path)
+                    .map_err(|e| format!("clear registry {logical}: {e:?}"))?;
+            }
+            // Mirror `export_trees`: only clear WOW6432Node when the native 32-bit
+            // tree had no entries, so a populated WOW64 view is never wiped without
+            // having been backed up.
+            if !is_hkcu && !primary_had_entries {
+                let wow64_nt = format!("{WOW64_ROOT}\\{rest}");
+                if !is_protected_root(&wow64_nt, &user_key) {
+                    let _ = client.delete_key_tree(&wow64_nt);
+                }
+            }
+        }
+
+        // 2. Materialize target subtrees deterministically.
+        let mut written = 0usize;
+        for (logical, tree) in trees {
+            let Some((is_hkcu, rest)) = validate_save_registry_root(logical) else {
+                continue;
+            };
+            let base_nt = if is_hkcu {
+                format!("{user_key}\\Software\\{rest}")
+            } else {
+                format!("{SOFTWARE_ROOT}\\{rest}")
+            };
+            for (subkey, values) in tree {
+                let full_nt = if subkey.is_empty() {
+                    base_nt.clone()
+                } else {
+                    format!("{base_nt}\\{subkey}")
+                };
+                client
+                    .create_key(&full_nt)
+                    .map_err(|e| format!("create registry {logical}\\{subkey}: {e:?}"))?;
+                if values.is_empty() {
+                    written += 1;
+                } else {
+                    for val in values {
+                        client
+                            .set_value(&full_nt, &val.name, val.kind as i32, &val.data)
+                            .map_err(|e| {
+                                format!("write registry {logical}\\{subkey}\\{}: {e:?}", val.name)
+                            })?;
+                        written += 1;
+                    }
+                }
+            }
+        }
+        drop(connection);
+        Ok(written)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RegAction {
     CreateKey {
@@ -184,7 +386,7 @@ struct WatchedSnapshot {
     hkcu_vendor: BTreeMap<String, TreeSnapshot>,
 }
 
-const SKIPPED_SOFTWARE_SUBKEYS: &[&str] = &[
+pub(super) const SKIPPED_SOFTWARE_SUBKEYS: &[&str] = &[
     "classes",
     "clients",
     "microsoft",
@@ -856,5 +1058,36 @@ mod tests {
             "reg add \"HKLM\\SOFTWARE\\Test\" /v Dir /d \"%~dp0\" /f"
         );
         assert!(lines[4].starts_with("rem "));
+    }
+
+    // spec: WINE-SES-11
+    #[test]
+    fn save_registry_root_validation_rejects_system_and_empty_roots() {
+        assert_eq!(
+            validate_save_registry_root(r"HKCU\Software\Brand\Game"),
+            Some((true, r"Brand\Game".into()))
+        );
+        assert_eq!(
+            validate_save_registry_root(r"HKLM\SOFTWARE\Brand\Game"),
+            Some((false, r"Brand\Game".into()))
+        );
+        assert_eq!(validate_save_registry_root(r"HKCU\Software"), None);
+        assert_eq!(
+            validate_save_registry_root(r"HKCU\Software\Microsoft\Windows"),
+            None
+        );
+        assert_eq!(
+            validate_save_registry_root(r"HKLM\Software\WOW6432Node\Brand"),
+            None
+        );
+        assert_eq!(
+            validate_save_registry_root(r"HKLM\System\CurrentControlSet"),
+            None
+        );
+        // CP932 Shift-JIS bytes for "セーブ"
+        assert_eq!(
+            decode_codepage_text(&[0x83, 0x5A, 0x81, 0x5B, 0x83, 0x75], 932),
+            "セーブ"
+        );
     }
 }

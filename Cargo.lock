@@ -213,10 +213,14 @@ dependencies = [
  "adv-shell",
  "base64 0.23.1",
  "block2",
+ "chacha20poly1305",
  "chrono",
+ "curve25519-dalek",
  "ed25519-dalek",
  "fontdb",
  "getrandom 0.3.4",
+ "hkdf",
+ "hmac",
  "jni 0.21.1",
  "libc",
  "log",
@@ -238,6 +242,8 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-storage",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

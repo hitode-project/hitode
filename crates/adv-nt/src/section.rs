@@ -260,6 +260,7 @@ struct SectionState {
     caps: u8,
     coherent: std::cell::Cell<bool>,
     file: std::cell::Cell<Option<adv_cpu::shared_memory::FileIdentity>>,
+    journal_candidate: Option<usize>,
 }
 
 impl SectionState {
@@ -362,6 +363,12 @@ pub fn create_mapping(
         PAGE_EXECUTE | PAGE_NOACCESS => 0,
         _ => return Err(status::INVALID_PAGE_PROTECTION.into()),
     };
+    let prepared_candidate =
+        if flags & SEC_IMAGE == 0 && file != 0 && file_access & FILE_WRITE_DATA != 0 {
+            crate::journal::prepare_writable_section(env, file)
+        } else {
+            None
+        };
     let objattr = attributes.map(Attributes::wire).unwrap_or_default();
     let mut request = CreateMappingRequest {
         access,
@@ -374,6 +381,9 @@ pub fn create_mapping(
     let (reply, _) = server::request(env, &mut request, &[&objattr], &mut [])?;
     match reply.header.error {
         status::SUCCESS | status::OBJECT_NAME_EXISTS => {
+            let journal_candidate = prepared_candidate.and_then(|candidate| {
+                crate::journal::commit_writable_section(env, candidate, size)
+            });
             if flags & SEC_IMAGE == 0 && reply.header.error == status::SUCCESS {
                 env.ext.get_or_default::<SectionProtections>().0.insert(
                     reply.handle,
@@ -383,6 +393,7 @@ pub fn create_mapping(
                             file == 0 && attributes.is_none_or(|a| a.name.is_none()),
                         ),
                         file: std::cell::Cell::new(None),
+                        journal_candidate,
                     }),
                 );
             }
@@ -548,6 +559,7 @@ fn map_data(
         .reader(fd.fd)
         .transpose()
         .map_err(|_| status::NO_MEMORY)?;
+    let mut rw_journal_mark = None;
     let base = if let Some(source) = source {
         let memory = env.ext.get_or_default::<Memory>();
         memory::map_source_view(
@@ -564,7 +576,7 @@ fn map_data(
             PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE => {
                 // SAFETY: the server's descriptor stays open while fd lives.
                 let file = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd.fd) };
-                let coherent = if let Some(section) = env
+                let (coherent, journal_candidate) = if let Some(section) = env
                     .ext
                     .try_get::<SectionProtections>()
                     .and_then(|sections| sections.0.get(&mapping))
@@ -575,12 +587,12 @@ fn map_data(
                                 .map_err(|_| status::NO_MEMORY)?,
                         ));
                     }
-                    section.coherent.get()
+                    (section.coherent.get(), section.journal_candidate)
                 } else {
-                    false
+                    (false, None)
                 };
                 let memory = env.ext.get_or_default::<Memory>();
-                memory::map_shared_view_at(
+                let mapped = memory::map_shared_view_at(
                     env.cpu,
                     &mut env.sys.vm,
                     memory,
@@ -589,7 +601,18 @@ fn map_data(
                     protection,
                     (base, size),
                     coherent,
-                )?
+                )?;
+                if matches!(protection & 0xff, PAGE_READWRITE | PAGE_EXECUTE_READWRITE)
+                    && crate::journal::active(env)
+                {
+                    let fd_id = if journal_candidate.is_none() {
+                        crate::journal::fd_file_id(fd.fd)
+                    } else {
+                        None
+                    };
+                    rw_journal_mark = Some((journal_candidate, fd_id));
+                }
+                mapped
             }
             _ => {
                 let bytes = crate::file::volume::read_all(&crate::file::volume::mounts(env), fd.fd)
@@ -623,6 +646,9 @@ fn map_data(
         let memory = env.ext.get_or_default::<Memory>();
         memory::remove_view(env.cpu, &mut env.sys.vm, memory, base);
         return Err(error);
+    }
+    if let Some((candidate, fd_id)) = rw_journal_mark {
+        crate::journal::on_map_writable_section(env, candidate, fd_id);
     }
     Ok((base, align_up(size, PAGE)))
 }

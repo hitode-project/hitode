@@ -9,7 +9,7 @@ use std::{
     sync::Mutex,
     time::UNIX_EPOCH,
 };
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
@@ -944,8 +944,19 @@ pub fn library_add_install(
     .map(present_game)
 }
 #[tauri::command]
-pub fn library_remove(state: Store<'_>, id: String) -> Reply<LibraryGame> {
-    reply(state.lock().unwrap().remove(&id)).map(present_game)
+pub fn library_remove(app: AppHandle, state: Store<'_>, id: String) -> Reply<LibraryGame> {
+    let (removed, remaining) = {
+        let mut lib = state.lock().unwrap();
+        let removed = reply(lib.remove(&id))?;
+        (removed, lib.games.clone())
+    };
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = crate::saves::lock_profiles();
+            crate::saves::reconcile_all_shared_conflicts(&data_dir, &remaining);
+        });
+    }
+    Ok(present_game(removed))
 }
 #[tauri::command]
 pub fn library_reorder(state: Store<'_>, ids: Vec<String>) -> Reply<()> {

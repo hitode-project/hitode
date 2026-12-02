@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import ReportBackdrop from "../components/ReportBackdrop.svelte";
+  import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -39,6 +40,43 @@
           <div class="acts">
             <button class="btn primary" onclick={() => flow.installComponent()}>{t("安装并启动")}</button>
             <button class="btn quiet" onclick={() => flow.importComponent()}>{t("从本地导入…")}</button>
+            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
+          </div>
+        </div>
+      {:else if flow.recovery === "sync-conflict" || flow.recovery === "sync-compat"}
+        <div class="state fade">
+          <SyncConflictPanel
+            conflict={flow.syncConflict}
+            compat={flow.syncCompat}
+            forLaunch
+            busy={flow.recovering}
+            error={flow.installError}
+            onResolveConflict={(res) => flow.resolveSyncConflict(res)}
+            onResolveCompat={(res) => flow.resolveSyncCompat(res)}
+            onCancel={() => nav.back()}
+          />
+        </div>
+      {:else if flow.recovery === "sync-error"}
+        <div class="state fade">
+          <div class="msg">{flow.reason}</div>
+          <div class="hint">{t("同步凭据、加密口令或云端仓库状态异常，仍可先使用本机存档启动。")}</div>
+          {#if flow.installError}<div class="mono why">{flow.installError}</div>{/if}
+          <div class="acts">
+            <button class="btn primary" onclick={() => flow.launchWithoutSync()}>{t("使用本机存档启动")}</button>
+            <button class="btn quiet" onclick={() => flow.openSyncSettings()}>{t("存档同步设置…")}</button>
+            <button class="btn quiet" onclick={() => flow.retry()}>{t("再试一次")}</button>
+            <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
+          </div>
+        </div>
+      {:else if flow.recovery === "save-tx"}
+        <div class="state fade">
+          <div class="msg">{flow.reason}</div>
+          <div class="hint">{t("原存档已安全备份，恢复后即可继续。")}</div>
+          {#if flow.installError}<div class="mono why">{flow.installError}</div>{/if}
+          <div class="acts">
+            <button class="btn primary" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("rollback")}>{t("回滚原存档")}</button>
+            <button class="btn quiet" disabled={flow.recovering} onclick={() => void flow.recoverSaveTx("retry")}>{t("继续完成")}</button>
+            <button class="btn quiet" onclick={() => flow.openSavesPage()}>{t("存档…")}</button>
             <button class="btn quiet" onclick={() => nav.back()}>{t("返回")}</button>
           </div>
         </div>

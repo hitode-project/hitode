@@ -344,6 +344,7 @@ impl Session {
                             exit_code: 0,
                             summary: Default::default(),
                             registry: None,
+                            saves: None,
                         });
                     }
                     let (startup, mut display_ui, built_window) = prepare_android_display(
@@ -369,6 +370,7 @@ impl Session {
                             exit_code: 0,
                             summary: Default::default(),
                             registry: None,
+                            saves: None,
                         });
                     }
                 }
@@ -674,6 +676,15 @@ impl Session {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         self.driver.view.hub().push(Event::ReportSnapshot(reply));
         (result, settings)
+    }
+    /// Clones the live write journal in memory so callers can settle save
+    /// locations off the execution thread (used for pause/background checkpoints).
+    pub fn save_snapshot(
+        &self,
+    ) -> std::sync::mpsc::Receiver<Option<adv_runtime::wine::session::PendingSaves>> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.driver.view.hub().push(Event::SaveSnapshot(reply));
+        result
     }
     pub fn set_volume(&self, percent: u8) {
         self.driver.view.hub().push(Event::Volume(percent.min(100)));

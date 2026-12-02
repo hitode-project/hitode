@@ -74,6 +74,36 @@ impl Execution {
             crate::wine::import_registry(host, &options, distribution, &file)
         })
     }
+
+    /// Exports portable save-tracked registry subtrees on the execution owner.
+    pub fn export_registry_trees(
+        &self,
+        options: crate::Options,
+        logical_keys: Vec<String>,
+    ) -> Result<std::collections::BTreeMap<String, adv_runtime::wine::session::RegistryTree>, String>
+    {
+        self.on_owner("registry export", move |host, distribution| {
+            crate::wine::export_registry_trees(host, &options, distribution, &logical_keys)
+        })
+    }
+
+    /// Replaces managed save-tracked registry subtrees on the execution owner.
+    pub fn restore_registry_trees(
+        &self,
+        options: crate::Options,
+        managed_roots: Vec<String>,
+        trees: std::collections::BTreeMap<String, adv_runtime::wine::session::RegistryTree>,
+    ) -> Result<usize, String> {
+        self.on_owner("registry restore", move |host, distribution| {
+            crate::wine::restore_registry_trees(
+                host,
+                &options,
+                distribution,
+                &managed_roots,
+                &trees,
+            )
+        })
+    }
     /// The programs setups installed on the prefix of `options`, where they lie.
     pub fn installed(
         &self,

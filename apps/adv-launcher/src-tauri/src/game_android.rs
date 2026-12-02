@@ -21,6 +21,10 @@ struct Host {
     view: Option<Rc<GameView>>,
     session: Option<Session>,
     game_id: Option<String>,
+    app: Option<tauri::AppHandle>,
+    save_mode: Option<crate::saves::MergeMode>,
+    save_set_id: Option<String>,
+    session_gen: u64,
     playback: Option<Playback>,
     /// True while a `.bat`/`.cmd` script runs behind the run page before
     /// showing a window or entering game mode (which owns audio focus).
@@ -54,6 +58,21 @@ impl Drop for Surface {
 }
 
 impl Host {
+    fn checkpoint_saves(&self) {
+        if let (Some(app), Some(session), Some(game_id), Some(mode)) =
+            (&self.app, &self.session, &self.game_id, self.save_mode)
+        {
+            crate::play::checkpoint_saves(
+                app.clone(),
+                game_id.clone(),
+                self.save_set_id.clone(),
+                session.save_snapshot(),
+                mode,
+                self.session_gen,
+            );
+        }
+    }
+
     /// AND-APP-3: the game runs only while resumed, with audio focus and no overlay pause.
     /// Hidden scripts have not entered game mode or requested audio focus yet.
     fn apply_pause(&self) {
@@ -132,6 +151,9 @@ pub(crate) fn touch(pointer: i32, action: i32, x: f32, y: f32) {
 
 pub(crate) fn lifecycle(resumed: bool) {
     HOST.with_borrow_mut(|host| {
+        if !resumed {
+            host.checkpoint_saves();
+        }
         host.lifecycle.set_resumed(resumed);
         if let Some(session) = &host.session {
             session.set_active(resumed);
@@ -227,7 +249,8 @@ pub async fn start_game(
         .installation(&id)
         .map_err(|e| e.to_string())?;
     let script = playback.script();
-    let (options, console) = playback
+    let exe_for_saves = exe.clone();
+    let (options, console, save_mode) = playback
         .prepare(
             window.app_handle(),
             &id,
@@ -237,6 +260,11 @@ pub async fn start_game(
             installation,
         )
         .await?;
+    let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
+        crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?
+    } else {
+        (None, None)
+    };
     let host_window = window.clone();
     on_ui(&window, move || {
         HOST.with_borrow_mut(|host| {
@@ -264,6 +292,8 @@ pub async fn start_game(
             let finished_window = host_window.clone();
             let started_at = Instant::now();
             let game_id_for_host = id.clone();
+            let session_gen = crate::play::next_session_gen();
+            let save_set_for_host = save_set_id.clone();
             // SAFETY: `host.surface` keeps `surface_window` alive across this call
             // and `Session::new_with_execution_surface` acquires its own reference.
             let session = unsafe {
@@ -273,11 +303,12 @@ pub async fn start_game(
                     size,
                     options,
                     Box::new(move |result| {
-                        let _files = files;
                         // Dropped after the borrow: teardown must not run inside it.
                         let ended = HOST.with_borrow_mut(|host| {
                             host.playback.take();
                             host.game_id = None;
+                            host.save_mode = None;
+                            host.save_set_id = None;
                             host.script_hidden = false;
                             host.audio_ducked = false;
                             (host.session.take(), host.view.take())
@@ -289,7 +320,18 @@ pub async fn start_game(
                         {
                             log::error!("leaving game mode: {error}");
                         }
-                        crate::play::finished(&finished_window, id, result, started_at);
+                        crate::play::finished(
+                            &finished_window,
+                            id,
+                            result,
+                            started_at,
+                            save_mode,
+                            save_set_id,
+                            revert_to_set_id,
+                            session_gen,
+                            None,
+                            Some(files),
+                        );
                     }),
                     &host_window.state::<adv_shell::Execution>(),
                 )
@@ -335,6 +377,10 @@ pub async fn start_game(
             crate::play::started(console);
             host.session = Some(session);
             host.game_id = Some(game_id_for_host);
+            host.app = Some(host_window.app_handle().clone());
+            host.save_mode = Some(save_mode);
+            host.save_set_id = save_set_for_host;
+            host.session_gen = session_gen;
             host.playback = Some(playback);
             host.script_hidden = script;
             host.lifecycle.set_overlay_pause(false);
@@ -409,7 +455,20 @@ pub async fn post_text(window: WebviewWindow, text: String) -> Result<usize, Str
 #[tauri::command]
 pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), String> {
     on_ui(&window, move || {
-        with_session(|host, _| {
+        with_session(|host, session| {
+            if paused
+                && let (Some(app), Some(game_id), Some(mode)) =
+                    (&host.app, &host.game_id, host.save_mode)
+            {
+                crate::play::checkpoint_saves(
+                    app.clone(),
+                    game_id.clone(),
+                    host.save_set_id.clone(),
+                    session.save_snapshot(),
+                    mode,
+                    host.session_gen,
+                );
+            }
             host.lifecycle.set_overlay_pause(paused);
         })?;
         HOST.with_borrow(Host::apply_pause);

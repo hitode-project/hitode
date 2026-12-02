@@ -15,8 +15,11 @@ mod panic_report;
 pub use adv_runtime::system_font_families;
 #[cfg(host_view)]
 pub use adv_runtime::wine::session::{
-    RegistryReport, notify_names_changed as wine_names_changed,
-    server_started as wine_server_started,
+    AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, RegistryReport,
+    RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
+    find_ci_child, is_known_save_dir_name, is_safe_save_directory, normalize_nfc,
+    notify_names_changed as wine_names_changed, server_started as wine_server_started,
+    validate_save_registry_root,
 };
 #[cfg(host_view)]
 pub use execution::Execution;
@@ -65,6 +68,8 @@ pub struct Finished {
     pub summary: adv_report::RunSummary,
     /// What a script wrote to the registry (WINE-SES-11).
     pub registry: Option<adv_runtime::wine::session::RegistryReport>,
+    /// Portable save locations observed during the run (WINE-SES-16).
+    pub saves: Option<adv_runtime::wine::session::SaveObservation>,
 }
 
 /// A run failure that still carries whatever anonymous summary was collected
@@ -73,6 +78,8 @@ pub struct Finished {
 pub struct RunError {
     pub message: String,
     pub summary: Box<adv_report::RunSummary>,
+    /// Portable save locations observed before the error stopped execution.
+    pub saves: Option<Box<adv_runtime::wine::session::SaveObservation>>,
 }
 
 impl RunError {
@@ -80,13 +87,26 @@ impl RunError {
         Self {
             message: message.into(),
             summary: Box::new(summary),
+            saves: None,
         }
+    }
+
+    pub fn with_saves(
+        mut self,
+        saves: Option<adv_runtime::wine::session::SaveObservation>,
+    ) -> Self {
+        self.saves = saves.map(Box::new);
+        self
     }
 
     pub fn from_message(message: impl Into<String>, elapsed: Duration) -> Self {
         let message = message.into();
         let summary = Box::new(error_summary(&message, elapsed));
-        Self { message, summary }
+        Self {
+            message,
+            summary,
+            saves: None,
+        }
     }
 }
 
@@ -1459,6 +1479,7 @@ fn report_crash_sites_use_anonymous_module_names() {
 // spec: REPORT-FAIL-1
 #[test]
 fn report_failures_are_classified_without_host_text() {
+    let _guard = crate::panic_report::test_guard();
     use adv_report::{FailureAfter, FailureKind};
     let minute = Duration::from_secs(90);
     let fault = || Some("read 0x00000000 at 0x00401a2c".to_owned());

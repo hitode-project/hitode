@@ -4,6 +4,8 @@
   import AndroidStorageSetting from "../components/AndroidStorageSetting.svelte";
   import GamepadSettingRow from "../components/GamepadSettingRow.svelte";
   import GameStorageSetting from "../components/GameStorageSetting.svelte";
+  import SaveStorageSetting from "../components/SaveStorageSetting.svelte";
+  import SaveSyncSetting from "../components/SaveSyncSetting.svelte";
   import WineEnvironmentSetting from "../components/WineEnvironmentSetting.svelte";
   import ClearCacheSetting from "../components/ClearCacheSetting.svelte";
   import StorageUsage from "../components/StorageUsage.svelte";
@@ -167,6 +169,12 @@
         </div>
       </section>
     {/if}
+
+    <section class="sec" aria-labelledby="p-saves">
+      <h2 id="p-saves">{t("存档")}</h2>
+      <SaveStorageSetting />
+      <SaveSyncSetting />
+    </section>
 
     <section class="sec" aria-labelledby="p-store">
       <h2 id="p-store">{t("存储")}</h2>
