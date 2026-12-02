@@ -4233,3 +4233,172 @@ fn mip_textures_reassemble_only_after_a_level_changes() {
     assert_ne!(copied, written);
     assert_eq!(sample(&mut f, 4.), (0x00ffff, copied));
 }
+
+// spec: GFX-DDRAW-6 GFX-DDRAW-12 WINE-GFX-11
+#[test]
+fn exclusive_mode_recovers_desktop_size_after_gdi_window_sync() {
+    let mut f = Fixture::new(true);
+    let desc = DATA + 0x100;
+    let rect = DATA + 0x200;
+
+    // A GDI splash window shrinks SurfaceStore before exclusive fullscreen starts.
+    f.machine
+        .ext
+        .get_mut::<SurfaceStore>()
+        .sync_window_size(16, 12)
+        .unwrap();
+    assert_eq!(
+        (
+            f.machine.ext.get::<SurfaceStore>().width,
+            f.machine.ext.get::<SurfaceStore>().height
+        ),
+        (16, 12)
+    );
+
+    // A probe DirectDraw object creates and releases a windowed primary at the GDI size.
+    let probe = f.dd(7);
+    assert_eq!(
+        f.call("IDirectDraw7::SetCooperativeLevel", &[probe, 0, 8]),
+        0
+    );
+    let primary_desc = creation::Described {
+        flags: creation::DDSD_CAPS,
+        caps: [creation::PRIMARY, 0, 0, 0],
+        ..Default::default()
+    };
+    f.write(desc, &primary_desc.bytes(124, 0, 0));
+    let probe_primary = f.output("IDirectDraw7::CreateSurface", &[probe, desc, OUT, 0]);
+    assert_eq!(f.call("IDirectDrawSurface7::Release", &[probe_primary]), 0);
+    assert_eq!(f.call("IDirectDraw7::Release", &[probe]), 0);
+
+    // Entering exclusive mode detaches the probe primary and restores the desktop mode
+    // even when SetDisplayMode matches the initial desktop size (32x32x32).
+    let dd = f.dd(7);
+    assert_eq!(
+        f.call("IDirectDraw7::SetCooperativeLevel", &[dd, 1, 0x11]),
+        0
+    );
+    assert_eq!(
+        (
+            f.machine.ext.get::<SurfaceStore>().width,
+            f.machine.ext.get::<SurfaceStore>().height
+        ),
+        (32, 32)
+    );
+    assert_eq!(
+        f.call("IDirectDraw7::SetDisplayMode", &[dd, 32, 32, 32, 0, 0]),
+        0
+    );
+    f.write(desc, &124u32.to_le_bytes());
+    assert_eq!(f.call("IDirectDraw7::GetDisplayMode", &[dd, desc]), 0);
+    assert_eq!((f.word(desc + 12), f.word(desc + 8)), (32, 32));
+
+    // A primary flip chain and full-size BltFast succeed at the restored 32x32 mode.
+    let flip_desc = creation::Described {
+        flags: creation::DDSD_CAPS | creation::DDSD_BACKBUFFERCOUNT,
+        backbuffers: 1,
+        caps: [
+            creation::PRIMARY | creation::FLIP | creation::COMPLEX,
+            0,
+            0,
+            0,
+        ],
+        ..Default::default()
+    };
+    f.write(desc, &flip_desc.bytes(124, 0, 0));
+    let primary = f.output("IDirectDraw7::CreateSurface", &[dd, desc, OUT, 0]);
+    f.write(
+        DATA + 0x180,
+        bytemuck::bytes_of(&[creation::BACKBUFFER, 0, 0, 0]),
+    );
+    let back = f.output(
+        "IDirectDrawSurface7::GetAttachedSurface",
+        &[primary, DATA + 0x180, OUT],
+    );
+    let offscreen = f.surface(dd, true, creation::OFFSCREEN_PLAIN, 32, 32);
+    f.write(rect, bytemuck::bytes_of(&[0i32, 0, 32, 32]));
+    assert_eq!(
+        f.call(
+            "IDirectDrawSurface7::BltFast",
+            &[back, 0, 0, offscreen, rect, 0]
+        ),
+        0
+    );
+    assert_eq!(f.call("IDirectDrawSurface7::Flip", &[primary, 0, 1]), 0);
+
+    // Matching the desktop mode did not change the display mode away from desktop.
+    assert_eq!(f.call("IDirectDraw7::SetCooperativeLevel", &[dd, 1, 8]), 0);
+    assert_eq!(f.call("IDirectDraw7::TestCooperativeLevel", &[dd]), 0);
+    assert_eq!(f.call("IDirectDrawSurface7::Release", &[offscreen]), 0);
+    assert_eq!(f.call("IDirectDrawSurface7::Release", &[back]), 1);
+    assert_eq!(f.call("IDirectDrawSurface7::Release", &[primary]), 0);
+    assert_eq!(f.call("IDirectDraw7::Release", &[dd]), 0);
+}
+
+// spec: GFX-DDRAW-6 GFX-DDRAW-12
+#[test]
+fn set_and_restore_display_mode_sync_drifted_store_with_owned_primary() {
+    for restore in [false, true] {
+        let mut f = Fixture::new(true);
+        let desc = DATA + 0x100;
+        f.machine
+            .ext
+            .get_mut::<SurfaceStore>()
+            .sync_window_size(16, 12)
+            .unwrap();
+
+        let dd = f.dd(7);
+        assert_eq!(f.call("IDirectDraw7::SetCooperativeLevel", &[dd, 1, 8]), 0);
+        let primary_desc = creation::Described {
+            flags: creation::DDSD_CAPS,
+            caps: [creation::PRIMARY, 0, 0, 0],
+            ..Default::default()
+        };
+        f.write(desc, &primary_desc.bytes(124, 0, 0));
+        let old_primary = f.output("IDirectDraw7::CreateSurface", &[dd, desc, OUT, 0]);
+        // Same device keeps its primary when switching to exclusive mode, so store stays 16x12.
+        assert_eq!(
+            f.call("IDirectDraw7::SetCooperativeLevel", &[dd, 1, 0x11]),
+            0
+        );
+        assert_eq!(
+            (
+                f.machine.ext.get::<SurfaceStore>().width,
+                f.machine.ext.get::<SurfaceStore>().height
+            ),
+            (16, 12)
+        );
+
+        if restore {
+            assert_eq!(f.call("IDirectDraw7::RestoreDisplayMode", &[dd]), 0);
+        } else {
+            assert_eq!(
+                f.call("IDirectDraw7::SetDisplayMode", &[dd, 32, 32, 32, 0, 0]),
+                0
+            );
+        }
+        assert_eq!(
+            (
+                f.machine.ext.get::<SurfaceStore>().width,
+                f.machine.ext.get::<SurfaceStore>().height
+            ),
+            (32, 32)
+        );
+        assert_eq!(
+            f.call("IDirectDrawSurface7::IsLost", &[old_primary]),
+            0x887601c2
+        );
+
+        assert_eq!(f.call("IDirectDrawSurface7::Release", &[old_primary]), 0);
+        f.write(desc, &primary_desc.bytes(124, 0, 0));
+        let fresh = f.output("IDirectDraw7::CreateSurface", &[dd, desc, OUT, 0]);
+        f.write(desc, &124u32.to_le_bytes());
+        assert_eq!(
+            f.call("IDirectDrawSurface7::GetSurfaceDesc", &[fresh, desc]),
+            0
+        );
+        assert_eq!((f.word(desc + 12), f.word(desc + 8)), (32, 32));
+        assert_eq!(f.call("IDirectDrawSurface7::Release", &[fresh]), 0);
+        assert_eq!(f.call("IDirectDraw7::Release", &[dd]), 0);
+    }
+}
