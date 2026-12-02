@@ -828,7 +828,6 @@ export const messages: Record<string, [string, string]> = {
   "临时使用中，退出后还原「{0}」": ["Temporary set active; reverts to “{0}” after exit", "一時セーブを使用中。終了後に「{0}」へ戻ります"],
   "退出后还原「{0}」": ["Reverts to “{0}” after exit", "終了後に「{0}」へ戻ります"],
   "名称，如二周目 / 汉化版": ["Name, e.g. New Game+ / Translation", "名前（例：2周目／日本語版）"],
-  "克隆当前追踪位置": ["Copy tracked locations", "追跡中の場所を引き継ぐ"],
   "备份": ["Backups", "バックアップ"],
   "全部备份": ["All backups", "すべてのバックアップ"],
   "{0}的备份": ["{0} backups", "{0} のバックアップ"],

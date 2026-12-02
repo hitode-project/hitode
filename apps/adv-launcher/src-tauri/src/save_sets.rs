@@ -2098,11 +2098,14 @@ where
         save_set_meta(roots.data_dir, occupant_meta).map_err(|e| format!("save set meta: {e}"))?;
     }
 
-    // Empty-overwrite guardrail: refuse wiping non-empty local saves with 0 files
-    // unless explicitly allowed by the caller.
+    // Empty-overwrite guardrail: refuse wiping non-empty local saves (files or
+    // registry trees) with an empty snapshot unless explicitly allowed by the
+    // caller.
     if opts.remove_scope == RemoveScope::All
-        && revision_file_count(&rollback_rev) > 0
+        && (revision_file_count(&rollback_rev) > 0 || !rollback_rev.registry_groups.is_empty())
         && revision_file_count(target_rev) == 0
+        && target_rev.registry_groups.is_empty()
+        && opts.extra_reg_imports.is_empty()
         && !opts.allow_empty_overwrite
     {
         return Err(
@@ -2177,6 +2180,11 @@ where
     // Step 5 (Commit): update ledger and active metadata BEFORE clearing the
     // crash-recovery journal so a crash mid-commit still prompts recovery.
     if opts.remove_scope == RemoveScope::All {
+        if occupant_meta.set_id != target_meta.set_id {
+            purge_ledger(roots.data_dir, |e| {
+                e.game_id == game_id && e.set_id == occupant_meta.set_id
+            });
+        }
         record_set_slots_in_ledger(roots.data_dir, target_meta, roots);
     }
     commit_meta()?;
@@ -2379,10 +2387,20 @@ fn is_set_materialized_in_ledger(
     checked_any
 }
 
+fn has_tracked_targets(profile: &SaveProfile) -> bool {
+    profile.locations.iter().any(|l| l.enabled)
+        || profile
+            .registry_keys
+            .iter()
+            .any(|r| r.enabled && !r.shared_conflict)
+}
+
 /// Switches a game's active save set to `target_set_id`, performing a
-/// crash-safe transactional slot swap whenever physical slots overlap OR when
-/// `target_set_id` has an unmaterialized snapshot (e.g. an inactive import or
-/// inactive sync pull with disjoint paths).
+/// crash-safe transactional slot swap whenever physical slots overlap, when
+/// `target_set_id` is a brand-new uninitialized set without its own tracked
+/// paths while the active set holds tracked saves, OR when `target_set_id` has
+/// an unmaterialized snapshot (e.g. an inactive import or inactive sync pull
+/// with disjoint paths).
 ///
 /// - `allow_empty_target`: ONLY honored for a brand-new uninitialized save set
 ///   (`head_rev.is_none()`). Automatic launch swaps MUST pass `false` so empty
@@ -2411,7 +2429,7 @@ pub fn switch_active_set_core(
         .ok_or_else(|| format!("save set not found: {target_set_id}"))?;
     let current_meta = load_set_meta(roots.data_dir, &index.active_set_id);
 
-    let occupant = find_conflicting_occupant_set_id(
+    let mut occupant = find_conflicting_occupant_set_id(
         roots.data_dir,
         &target_meta,
         roots,
@@ -2419,11 +2437,28 @@ pub fn switch_active_set_core(
     )
     .and_then(|id| load_set_meta(roots.data_dir, &id));
 
+    // A brand-new uninitialized save set with no tracked paths of its own (e.g.
+    // created before the active set was played, or without cloning locations)
+    // still starts fresh on the current game: evict the active occupant and
+    // inherit its tracked profile instead of leaving live saves behind on disk.
+    let mut inherit_profile_from_occupant = false;
+    if occupant.is_none()
+        && target_meta.head_rev.is_none()
+        && target_meta.profile.locations.is_empty()
+        && target_meta.profile.registry_keys.is_empty()
+        && let Some(cur) = current_meta.as_ref()
+        && cur.set_id != target_set_id
+        && has_tracked_targets(&cur.profile)
+    {
+        occupant = Some(cur.clone());
+        inherit_profile_from_occupant = true;
+    }
+
     // The outgoing set keeps its latest progress even when its files stay put.
     if let Some(mut cur) = current_meta
         && cur.set_id != target_set_id
         && occupant.as_ref().is_none_or(|o| o.set_id != cur.set_id)
-        && !cur.profile.locations.is_empty()
+        && has_tracked_targets(&cur.profile)
     {
         capture_live_snapshot(
             &mut cur,
@@ -2452,9 +2487,17 @@ pub fn switch_active_set_core(
                 .insert(fp.key(), target_set_id.to_owned());
         }
     }
+    let mut committed_target = target_meta.clone();
+    if inherit_profile_from_occupant && let Some(occ) = occupant.as_ref() {
+        committed_target.profile = occ.profile.clone();
+        committed_target.updated_at = library::now();
+    }
     let commit_index = || -> Result<(), String> {
+        if inherit_profile_from_occupant {
+            save_set_meta(roots.data_dir, &committed_target).map_err(|e| e.to_string())?;
+        }
         save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
-        sync_legacy_profile_mirror(roots.data_dir, game_id, &target_meta.profile);
+        sync_legacy_profile_mirror(roots.data_dir, game_id, &committed_target.profile);
         Ok(())
     };
 
@@ -2480,7 +2523,7 @@ pub fn switch_active_set_core(
         apply_revision_transactional(
             game_id,
             &mut occ_meta,
-            &target_meta,
+            &committed_target,
             &target_rev,
             roots,
             reg_io,
@@ -2509,7 +2552,7 @@ pub fn switch_active_set_core(
         apply_revision_transactional(
             game_id,
             &mut self_occ,
-            &target_meta,
+            &committed_target,
             &target_rev,
             roots,
             reg_io,
@@ -2524,7 +2567,7 @@ pub fn switch_active_set_core(
         )?;
         swapped = true;
     } else {
-        record_set_slots_in_ledger(roots.data_dir, &target_meta, roots);
+        record_set_slots_in_ledger(roots.data_dir, &committed_target, roots);
         commit_index()?;
     }
 
@@ -2678,6 +2721,15 @@ pub fn recover_pending_tx_core(
         }
     }
     if whole_set {
+        let evicted_set_id = match action {
+            RecoveryAction::Rollback => &tx.target_set_id,
+            RecoveryAction::Retry => &tx.rollback_set_id,
+        };
+        if evicted_set_id != apply_set_id {
+            purge_ledger(roots.data_dir, |e| {
+                e.game_id == tx.game_id && e.set_id == *evicted_set_id
+            });
+        }
         record_set_slots_in_ledger(roots.data_dir, &apply_meta, roots);
     }
     if let Ok(mut idx) = ensure_game_sets(roots.data_dir, &tx.game_id, None)
@@ -7945,6 +7997,133 @@ mod tests {
         );
         idx = ensure_game_sets(&data, "g1", None).unwrap();
         assert_eq!(idx.active_set_id, set_b.set_id);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn switching_to_empty_untracked_set_evicts_active_saves_and_restores_on_return() {
+        let root = unique_dir("empty-untracked-switch");
+        let data = root.join("data");
+        let game_dir = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(game_dir.join("savedata")).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        fs::write(game_dir.join("game.exe"), b"EXE").unwrap();
+        fs::write(game_dir.join("savedata/slot01.sav"), b"MAIN_SAVE").unwrap();
+
+        let reg = MockRegistry::new();
+        let reg_key = r"HKCU\Software\SynthStudio\SampleGame";
+        reg.set(reg_key, "flag", b"1");
+
+        let game = make_game("g1", game_dir.clone(), "game.exe", 932);
+        let roots = build_roots(&data, &drive_c, &game);
+
+        let idx = ensure_game_sets(&data, "g1", None).unwrap();
+        let set_a = idx.active_set_id.clone();
+        // Create the new set BEFORE `set_a` has any tracked locations (or without cloning).
+        let set_b = create_save_set_core(&data, "g1", None, "NewRun".into(), None, None)
+            .unwrap()
+            .set_id;
+
+        update_set_profile(&data, "g1", Some(&set_a), None, Some(&roots), |p| {
+            p.locations.push(tracked_dir(Anchor::GameDir, "savedata"));
+            p.registry_keys.push(crate::saves::TrackedRegistryKey {
+                path: reg_key.into(),
+                source: TrackSource::Auto,
+                enabled: true,
+                last_seen_at: 1,
+                shared_conflict: false,
+            });
+            true
+        })
+        .unwrap();
+
+        // Unconfirmed switch to an empty, untracked set MUST be refused without mutating disk or target profile.
+        let err = switch_active_set_core("g1", &set_b, false, false, &roots, &reg);
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read(game_dir.join("savedata/slot01.sav")).unwrap(),
+            b"MAIN_SAVE"
+        );
+        assert!(reg.trees.borrow().contains_key(reg_key));
+        let set_b_after_err = load_set_meta(&data, &set_b).unwrap();
+        assert!(set_b_after_err.profile.locations.is_empty());
+
+        // Confirmed switch MUST back up `set_a`, clear live files & registry, and inherit tracked profile.
+        let swapped = switch_active_set_core("g1", &set_b, false, true, &roots, &reg).unwrap();
+        assert!(swapped);
+        assert!(!game_dir.join("savedata/slot01.sav").exists());
+        assert!(!reg.trees.borrow().contains_key(reg_key));
+        let set_b_meta = load_set_meta(&data, &set_b).unwrap();
+        assert_eq!(set_b_meta.profile.locations.len(), 1);
+        assert_eq!(set_b_meta.profile.registry_keys.len(), 1);
+        let ledger = load_physical_slots(&data);
+        assert!(
+            ledger.file_slots.values().all(|e| e.set_id != set_a)
+                && ledger.reg_slots.values().all(|e| e.set_id != set_a),
+            "evicted set_a slots must be cleared from physical-slots ledger"
+        );
+
+        // Switching back to `set_a` without playing `set_b` MUST restore both files and registry.
+        let restored = switch_active_set_core("g1", &set_a, false, false, &roots, &reg).unwrap();
+        assert!(restored);
+        assert_eq!(
+            fs::read(game_dir.join("savedata/slot01.sav")).unwrap(),
+            b"MAIN_SAVE"
+        );
+        assert!(reg.trees.borrow().contains_key(reg_key));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn registry_only_active_set_refuses_unconfirmed_empty_switch_and_clears_when_confirmed() {
+        let root = unique_dir("reg-only-empty-switch");
+        let data = root.join("data");
+        let game_dir = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        fs::write(game_dir.join("game.exe"), b"EXE").unwrap();
+
+        let reg = MockRegistry::new();
+        let reg_key = r"HKCU\Software\SynthStudio\RegOnlyGame";
+        reg.set(reg_key, "progress", b"chapter3");
+
+        let game = make_game("g1", game_dir.clone(), "game.exe", 932);
+        let roots = build_roots(&data, &drive_c, &game);
+
+        let idx = ensure_game_sets(&data, "g1", None).unwrap();
+        let set_a = idx.active_set_id.clone();
+        update_set_profile(&data, "g1", Some(&set_a), None, Some(&roots), |p| {
+            p.registry_keys.push(crate::saves::TrackedRegistryKey {
+                path: reg_key.into(),
+                source: TrackSource::Auto,
+                enabled: true,
+                last_seen_at: 1,
+                shared_conflict: false,
+            });
+            true
+        })
+        .unwrap();
+
+        let set_b = create_save_set_core(&data, "g1", None, "Fresh".into(), Some(&set_a), None)
+            .unwrap()
+            .set_id;
+
+        assert!(switch_active_set_core("g1", &set_b, false, false, &roots, &reg).is_err());
+        assert!(reg.trees.borrow().contains_key(reg_key));
+
+        assert!(switch_active_set_core("g1", &set_b, false, true, &roots, &reg).unwrap());
+        assert!(!reg.trees.borrow().contains_key(reg_key));
+
+        assert!(switch_active_set_core("g1", &set_a, false, false, &roots, &reg).unwrap());
+        assert!(reg.trees.borrow().contains_key(reg_key));
 
         let _ = fs::remove_dir_all(root);
     }

@@ -87,7 +87,6 @@
 
   let creatingSet = $state(false);
   let newSetName = $state("");
-  let cloneLocations = $state(true);
 
   let creatingBackup = $state(false);
   let backupNote = $state("");
@@ -185,12 +184,14 @@
     const targetName = setNameById(setId);
     openSetMenu = null;
     const empty = setsView?.sets.find((s) => s.setId === setId)?.headRev == null;
+    const activeHasTracked =
+      (activeSet?.locationCount ?? 0) > 0 || (activeSet?.registryCount ?? 0) > 0;
     const act = async () => {
       await run(async () => {
         await switchSaveSet(gameId, setId, temp, empty);
       }, t("已切换至「{0}」", targetName));
     };
-    if (empty) {
+    if (empty && activeHasTracked) {
       pendingConfirm = {
         text: t("「{0}」还没有存档，切换后游戏将从头开始。当前存档会先备份。", targetName),
         label: t("切换"),
@@ -330,7 +331,7 @@
     const trimmed = newSetName.trim();
     if (!trimmed) return;
     await run(async () => {
-      await createSaveSet(gameId, trimmed, cloneLocations ? (setsView?.activeSetId ?? null) : null);
+      await createSaveSet(gameId, trimmed, setsView?.activeSetId ?? null);
       creatingSet = false;
       newSetName = "";
     });
@@ -567,10 +568,6 @@
                   </button>
                   <button class="quiet sm" onclick={() => (creatingSet = false)}>{t("取消")}</button>
                 </div>
-                <label class="inline-check">
-                  <input type="checkbox" bind:checked={cloneLocations} />
-                  <span>{t("克隆当前追踪位置")}</span>
-                </label>
               </div>
             {/if}
 
@@ -1216,14 +1213,6 @@
     position: absolute;
     inset: 0;
     opacity: 0;
-    cursor: pointer;
-  }
-  .inline-check {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--fg2);
     cursor: pointer;
   }
   .rows {
