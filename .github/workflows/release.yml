@@ -6,18 +6,29 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+      - '!*-android*'
   workflow_dispatch:
     inputs:
       tag:
         description: Existing version tag to build, such as v0.2.3
         required: true
+      platform:
+        description: Platform to build
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - ios
+          - android
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: false
 
 env:
@@ -40,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos, ios, android]
+        platform: ${{ fromJSON((inputs.platform || 'all') == 'all' && '["macos","ios","android"]' || format('["{0}"]', inputs.platform)) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -188,6 +199,7 @@ jobs:
 
   sign-android:
     needs: build
+    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'android' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -226,6 +238,7 @@ jobs:
 
   sign-macos:
     needs: build
+    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'macos' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -258,6 +271,7 @@ jobs:
 
   draft:
     needs: [build, sign-android, sign-macos]
+    if: ${{ (inputs.platform || 'all') == 'all' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
