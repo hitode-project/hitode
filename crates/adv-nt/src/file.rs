@@ -582,8 +582,8 @@ pub fn query_full_attributes(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let mut bytes = [0u8; 56];
         bytes[..32].copy_from_slice(&basic[..32]);
         if let Some(entry) = volume::mounts(env).metadata(&metadata) {
-            bytes[32..40].copy_from_slice(&entry.size.to_le_bytes());
-            bytes[40..48].copy_from_slice(&entry.allocated.to_le_bytes());
+            bytes[32..40].copy_from_slice(&entry.allocated.to_le_bytes());
+            bytes[40..48].copy_from_slice(&entry.size.to_le_bytes());
         } else {
             bytes[32..40].copy_from_slice(&(metadata.blocks() * 512).to_le_bytes());
             bytes[40..48].copy_from_slice(&metadata.size().to_le_bytes());
@@ -859,7 +859,9 @@ fn lookup_attributes(env: &mut Env<'_>, attributes: &Attributes) -> Result<Looku
     path::validate_components(&String::from_utf16_lossy(name), false)?;
     let root = information::unix_name(env, attributes.root)?;
     let mut full = nt_name(env, &root).encode_utf16().collect::<Vec<_>>();
-    full.push(b'\\' as u16);
+    if full.last() != Some(&(b'\\' as u16)) {
+        full.push(b'\\' as u16);
+    }
     full.extend_from_slice(name);
     lookup_name(env, &full)
 }

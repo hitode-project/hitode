@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use adv_cpu::backend::GuestExt;
 use adv_machine::{Conv, CtxId, Env, Outcome};
-use adv_nt::file::Files;
+use adv_nt::file::{Files, volume};
 use adv_nt::memory::{self, Memory};
 use adv_nt::path::{self, Lookup};
 use adv_nt::status;
@@ -137,8 +137,13 @@ fn unix_file_name(env: &mut Env<'_>) -> Outcome {
         return Outcome::Return(OBJECT_PATH_SYNTAX_BAD);
     };
     let units: Vec<u16> = nt.encode_utf16().collect();
-    let (host, found) = match path::lookup(&env.ext.get::<Files>().dosdevices, &units) {
-        Ok(Lookup::Found(host)) => (host, status::SUCCESS),
+    let devices = &env.ext.get::<Files>().dosdevices;
+    let mounts = volume::mounts(env);
+    let result_lookup = mounts
+        .lookup(devices, &units)
+        .unwrap_or_else(|| path::lookup(devices, &units));
+    let (host, found) = match result_lookup {
+        Ok(Lookup::Found(host)) => (mounts.replacement(&host).unwrap_or(host), status::SUCCESS),
         Ok(Lookup::Missing(host)) if disposition != FILE_OPEN => (host, status::NO_SUCH_FILE),
         Ok(Lookup::Missing(_)) => return Outcome::Return(status::OBJECT_NAME_NOT_FOUND),
         Ok(Lookup::Device) => return Outcome::Return(status::BAD_DEVICE_TYPE),
@@ -173,7 +178,11 @@ fn dos_file_name(env: &mut Env<'_>) -> Outcome {
         false if disposition == FILE_OPEN => return Outcome::Return(status::OBJECT_NAME_NOT_FOUND),
         false => status::NO_SUCH_FILE,
     };
-    let nt = path::nt_name(&env.ext.get::<Files>().dosdevices, &host);
+    let mounts = volume::mounts(env);
+    let original = mounts.original(&host);
+    let nt = mounts
+        .nt_name(original)
+        .unwrap_or_else(|| path::nt_name(&env.ext.get::<Files>().dosdevices, original));
     let dos = match nt.strip_prefix(r"\??\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
         _ => format!(r"\\{}", &nt[2..]),

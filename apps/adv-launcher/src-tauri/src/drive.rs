@@ -83,9 +83,6 @@ pub async fn import_registry(
     path: String,
     discs: Vec<PathBuf>,
 ) -> Result<RegistryImport, String> {
-    if discs.len() > 4 {
-        return Err("at most four disc images can be mounted".into());
-    }
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let ((exe, data_dir, codepage), (_, program_files)) = {
         let library = app.state::<Mutex<crate::library::Library>>();
@@ -116,6 +113,7 @@ pub async fn import_registry(
     options.install_dir = program_files;
     options.cdroms = discs
         .into_iter()
+        .take(4)
         .enumerate()
         .map(|(i, p)| ((b'D' + i as u8) as char, p))
         .collect();

@@ -383,12 +383,12 @@ impl Playback {
         let mut options = adv_shell::Options::new(exe, data_dir);
         options.codepage = Some(codepage);
         options.audio = true;
-        if self.discs.len() > 4 {
-            return Err("at most four disc images can be mounted".into());
-        }
+        // Mount up to four discs simultaneously on D:–G:; any additional discs
+        // remain swappable into D: at runtime (WINE-SES-13).
         options.cdroms = self
             .discs
             .iter()
+            .take(4)
             .enumerate()
             .map(|(i, p)| ((b'D' + i as u8) as char, p.clone()))
             .collect();

@@ -200,11 +200,10 @@ export class GameForm {
   }
 
   get discsFull(): boolean {
-    return this.setup.discs.length >= GameForm.LETTERS.length;
+    return false;
   }
 
   async addDisc(): Promise<void> {
-    if (this.discsFull) return;
     this.error = "";
     try {
       const path = await call<string | null>("pick_game_file", { kind: "disc" }, null);

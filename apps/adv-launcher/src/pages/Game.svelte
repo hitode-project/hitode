@@ -9,6 +9,7 @@
   import Icon from "../components/Icon.svelte";
   import { call, onHostEvent, preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
+  import { libraryInspectDisc } from "../lib/host";
   import { pauser, runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -195,19 +196,64 @@
   }
 
   // The game's disc images: drive D: holds the first until the player puts in
-  // the next, as setups on several discs ask (WINE-SES-13).
+  // another, as setups on several discs ask (WINE-SES-13).
+  const installing = $derived(Boolean(game?.setup));
   // svelte-ignore state_referenced_locally
-  const discs = loadGameSetup(gameId, game?.codepage ?? 932).discs;
-  let inDrive = $state(discs[0] ?? "");
+  let discs = $state<string[]>([...loadGameSetup(gameId, game?.codepage ?? 932).discs]);
+  let inDrive = $state(untrack(() => discs[0] ?? ""));
+  let discBusy = $state(false);
   let discError = $state("");
-  async function nextDisc() {
-    const next = discs[(discs.indexOf(inDrive) + 1) % discs.length] ?? "";
+  const showQuickDiscBar = $derived(
+    view === "closed" &&
+      !editingKeys &&
+      !editingFrame &&
+      !textBar &&
+      ((installing && discs.length > 0) || (phone && dialogs.length > 0 && discs.length > 0)),
+  );
+  const showDialogPause = $derived(
+    phone && view === "closed" && dialogs.length > 0 && !showQuickDiscBar,
+  );
+  function discName(path: string): string {
+    return path.split(/[\\/]/).pop() || path;
+  }
+  async function insertDisc(path: string) {
+    if (!path || discBusy || path === inDrive) return;
+    discBusy = true;
     discError = "";
     try {
-      await call("change_disc", { letter: "D", path: next }, null);
-      inDrive = next;
+      await call("change_disc", { letter: "D", path }, null);
+      inDrive = path;
     } catch (error) {
       discError = String(error);
+    } finally {
+      discBusy = false;
+    }
+  }
+  async function addAndInsertDisc() {
+    if (discBusy) return;
+    discBusy = true;
+    discError = "";
+    try {
+      const path = await call<string | null>("pick_game_file", { kind: "disc" }, null);
+      if (!path) return;
+      if (!discs.includes(path)) {
+        const found = await libraryInspectDisc(path);
+        if (!found) {
+          discError = t("无法读取光盘镜像");
+          return;
+        }
+        discs = [...discs, path];
+        const setup = loadGameSetup(gameId, game?.codepage ?? 932);
+        saveGameSetup(gameId, { ...setup, discs: [...discs] });
+      }
+      if (path !== inDrive) {
+        await call("change_disc", { letter: "D", path }, null);
+        inDrive = path;
+      }
+    } catch (error) {
+      discError = String(error);
+    } finally {
+      discBusy = false;
     }
   }
 
@@ -795,12 +841,33 @@
             {#if guestMenu && !guestMenu.popup}
               <button class="qrow" onclick={() => { view = "closed"; menuOpen = true; }}>{t("游戏菜单…")}</button>
             {/if}
-            {#if discs.length > 1}
-              <button class="qrow" onclick={() => void nextDisc()}>
-                <span>{t("换下一张光盘")}</span>
-                <span class="end mono">D: {inDrive.split(/[\\/]/).pop()}</span>
-              </button>
-              {#if discError}<p class="disc-error" role="alert">{discError}</p>{/if}
+            {#if discs.length > 0 || installing}
+              <div class="disc-section">
+                <div class="disc-head">
+                  <span>{t("光盘 (D:)")}</span>
+                  {#if inDrive}<span class="end mono disc-current" title={inDrive}>{discName(inDrive)}</span>{/if}
+                </div>
+                <div class="disc-chips" role="group" aria-label={t("选择光盘")}>
+                  {#each discs as path, i (path)}
+                    <button
+                      type="button"
+                      class="disc-chip"
+                      class:on={path === inDrive}
+                      disabled={discBusy}
+                      aria-pressed={path === inDrive}
+                      title={discName(path)}
+                      onclick={() => void insertDisc(path)}
+                    >{t("光盘 {0}", i + 1)}</button>
+                  {/each}
+                  <button
+                    type="button"
+                    class="disc-chip add"
+                    disabled={discBusy}
+                    onclick={() => void addAndInsertDisc()}
+                  >{t("选择其他光盘…")}</button>
+                </div>
+                {#if discError}<p class="disc-error" role="alert">{discError}</p>{/if}
+              </div>
             {/if}
             {#if gamepad.showInPauseMenu}
               <button class="qrow" onclick={() => (view = "gamepad")}>
@@ -959,6 +1026,48 @@
 
   {#if dialogs.length && view === "closed"}
     <GuestDialogs {dialogs} />
+  {/if}
+
+  {#if showQuickDiscBar}
+    <div class="disc-bar surface over fade" role="toolbar" aria-label={t("光盘切换")} {@attach region}>
+      <span class="disc-bar-drive mono">D:</span>
+      <div class="disc-bar-chips">
+        {#each discs as path, i (path)}
+          <button
+            type="button"
+            class="disc-bar-btn"
+            class:on={path === inDrive}
+            disabled={discBusy}
+            aria-pressed={path === inDrive}
+            title={discName(path)}
+            onclick={() => void insertDisc(path)}
+          >{t("盘 {0}", i + 1)}</button>
+        {/each}
+        <button
+          type="button"
+          class="disc-bar-btn add"
+          disabled={discBusy}
+          title={t("选择其他光盘…")}
+          aria-label={t("选择其他光盘…")}
+          onclick={() => void addAndInsertDisc()}
+        >+</button>
+      </div>
+      {#if inDrive}
+        <span class="disc-bar-name mono" title={inDrive}>{discName(inDrive)}</span>
+      {/if}
+      {#if phone}
+        <button type="button" class="disc-bar-pause" aria-label={t("暂停菜单")} onclick={() => openMenu()}>
+          <Icon name="pause" size={14} />
+        </button>
+      {/if}
+    </div>
+    {#if discError}
+      <div class="disc-bar-err over fade" role="alert" {@attach shown}>{discError}</div>
+    {/if}
+  {:else if showDialogPause}
+    <button type="button" class="dialog-pause over fade" aria-label={t("暂停菜单")} onclick={() => openMenu()} {@attach region}>
+      <Icon name="pause" size={16} />
+    </button>
   {/if}
 
   {#if recallHint}
@@ -1391,11 +1500,189 @@
     color: var(--fg3);
     display: flex;
   }
+  .disc-section {
+    padding: 8px 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .disc-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14px;
+    min-width: 0;
+  }
+  .disc-current {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  .disc-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .disc-chip {
+    all: unset;
+    box-sizing: border-box;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--field);
+    color: var(--fg2);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .disc-chip:hover:not(:disabled) {
+    background: var(--sel);
+    color: var(--fg);
+  }
+  .disc-chip.on {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 500;
+  }
+  .disc-chip.add {
+    border: 1px dashed var(--line);
+    background: transparent;
+  }
+  .disc-chip:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
   .disc-error {
     margin: 0;
-    padding: 4px 14px 8px;
+    padding: 2px 0 0;
     font-size: 12px;
     color: var(--danger);
+  }
+  .disc-bar {
+    position: absolute;
+    top: max(10px, var(--safe-top));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    max-width: calc(100% - max(24px, var(--safe-left) + var(--safe-right) + 24px));
+    padding: 5px 8px;
+    border-radius: 999px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    box-sizing: border-box;
+  }
+  .disc-bar-drive {
+    flex: 0 0 auto;
+    padding-left: 4px;
+    font-size: 12px;
+    color: var(--fg2);
+  }
+  .disc-bar-chips {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .disc-bar-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .disc-bar-btn {
+    all: unset;
+    box-sizing: border-box;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--field);
+    color: var(--fg);
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .disc-bar-btn:hover:not(:disabled) {
+    background: var(--sel);
+  }
+  .disc-bar-btn.on {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+  .disc-bar-btn.add {
+    width: 28px;
+    padding: 0;
+    font-size: 15px;
+    color: var(--fg2);
+  }
+  .disc-bar-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .disc-bar-name {
+    min-width: 0;
+    max-width: 180px;
+    font-size: 11px;
+    color: var(--fg3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0 4px;
+  }
+  @media (max-width: 560px) {
+    .disc-bar-name {
+      display: none;
+    }
+  }
+  .disc-bar-pause {
+    all: unset;
+    box-sizing: border-box;
+    flex: 0 0 auto;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    background: var(--field);
+    color: var(--fg);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .disc-bar-err {
+    position: absolute;
+    top: calc(max(10px, var(--safe-top)) + 44px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    padding: 6px 12px;
+    border-radius: 10px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    color: var(--danger);
+    font-size: 12px;
+    max-width: calc(100% - 32px);
+  }
+  .dialog-pause {
+    all: unset;
+    box-sizing: border-box;
+    position: absolute;
+    top: max(10px, var(--safe-top));
+    right: max(12px, var(--safe-right));
+    z-index: 25;
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background: rgba(18, 18, 20, 0.72);
+    backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.92);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
   }
   .qrow.danger {
     color: var(--danger);
