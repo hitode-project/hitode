@@ -233,7 +233,7 @@ struct Namespace {
     /// A drive's medium changes in place (WINE-SES-13); open files keep theirs.
     volumes: RefCell<BTreeMap<char, Rc<Mounted>>>,
     /// Roots of media taken out, which files opened on them still reach.
-    removed: RefCell<Vec<PathBuf>>,
+    removed: RefCell<Vec<(char, PathBuf)>>,
     identities: RefCell<HashMap<(u64, u64), Rc<Identity>>>,
     replaced: Vec<Replaced>,
 }
@@ -314,7 +314,7 @@ impl Mounts {
         let root = files.join(format!("{letter}.{}", changes + 1));
         let mounted = self.0.mount(root.clone(), source)?;
         if let Some(out) = self.0.volumes.borrow_mut().insert(letter, mounted) {
-            self.0.removed.borrow_mut().push(out.root.clone());
+            self.0.removed.borrow_mut().push((letter, out.root.clone()));
         }
         Ok(root)
     }
@@ -332,7 +332,7 @@ impl Mounts {
     }
     /// The file that stands in for `host`, matched by identity so that every
     /// spelling of its name resolves alike.
-    pub(crate) fn replacement(&self, host: &Path) -> Option<PathBuf> {
+    pub fn replacement(&self, host: &Path) -> Option<PathBuf> {
         if self.0.replaced.is_empty() {
             return None;
         }
@@ -345,7 +345,7 @@ impl Mounts {
             .map(|replaced| replaced.file.clone())
     }
     /// The original a replacement stands in for, to name it to the guest.
-    pub(crate) fn original<'a>(&'a self, host: &'a Path) -> &'a Path {
+    pub fn original<'a>(&'a self, host: &'a Path) -> &'a Path {
         self.0
             .replaced
             .iter()
@@ -512,10 +512,44 @@ impl Mounts {
                 .removed
                 .borrow()
                 .iter()
-                .any(|root| host.starts_with(root))
+                .any(|(_, root)| host.starts_with(root))
     }
     pub fn nt_name(&self, host: &Path) -> Option<String> {
-        Some(format!(r"\??\{}", self.0.install.as_ref()?.dos(host)?))
+        if let Some(install) = self.0.install.as_ref()
+            && let Some(dos) = install.dos(host)
+        {
+            return Some(format!(r"\??\{dos}"));
+        }
+        let resolved = host.canonicalize().unwrap_or_else(|_| {
+            match (
+                host.parent().and_then(|parent| parent.canonicalize().ok()),
+                host.file_name(),
+            ) {
+                (Some(parent), Some(name)) => parent.join(name),
+                _ => host.to_owned(),
+            }
+        });
+        let format_drive = |letter: char, root: &Path| -> Option<String> {
+            let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+            let rel = resolved.strip_prefix(&root).ok()?;
+            let tail = rel.to_string_lossy().replace('/', "\\");
+            Some(format!(r"\??\{letter}:\{tail}"))
+        };
+        if let Some(name) = self
+            .0
+            .volumes
+            .borrow()
+            .iter()
+            .find_map(|(&letter, mount)| format_drive(letter, &mount.root))
+        {
+            return Some(name);
+        }
+        self.0
+            .removed
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|(letter, root)| format_drive(*letter, root))
     }
     fn of_fd(&self, fd: RawFd) -> Option<Rc<Identity>> {
         if self.0.identities.borrow().is_empty() {
@@ -559,7 +593,7 @@ impl Mounts {
 }
 
 pub const WRITE_PROTECTED: u32 = 0xc000_00a2;
-pub(crate) fn mounts(env: &adv_machine::Env<'_>) -> Mounts {
+pub fn mounts(env: &adv_machine::Env<'_>) -> Mounts {
     env.ext.try_get::<Mounts>().cloned().unwrap_or_default()
 }
 
@@ -822,6 +856,37 @@ mod tests {
         }
         assert_eq!(disc2_calls.get(), 1);
         assert!(disc2_root.join("disc2_0007.dat").exists());
+
+        // Swapped-out disc roots still map back to drive D:, so relative opens
+        // against a pre-swap CurrentDirectory handle reach the new disc in D:,
+        // and open handles on the old disc keep their DOS path instead of unix.
+        assert_eq!(
+            mounts.nt_name(&mount_root).as_deref(),
+            Some(r"\??\D:\") // privacy: allow authored guest path
+        );
+        assert_eq!(
+            mounts
+                .nt_name(&mount_root.join("disc1_0000.dat"))
+                .as_deref(),
+            Some(r"\??\D:\disc1_0000.dat") // privacy: allow authored guest path
+        );
+        assert_eq!(
+            mounts
+                .nt_name(&disc2_root.join("disc2_0000.dat"))
+                .as_deref(),
+            Some(r"\??\D:\disc2_0000.dat") // privacy: allow authored guest path
+        );
+        let relative_from_old_cwd: Vec<u16> = format!(
+            "{}{}",
+            mounts.nt_name(&mount_root).unwrap(),
+            "disc2_0000.dat"
+        )
+        .encode_utf16()
+        .collect();
+        assert_eq!(
+            mounts.lookup(&root, &relative_from_old_cwd),
+            Some(Ok(Lookup::Found(disc2_root.join("disc2_0000.dat"))))
+        );
 
         drop(mounts);
         let _ = std::fs::remove_dir_all(&root);

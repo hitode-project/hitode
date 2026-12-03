@@ -51,12 +51,30 @@
             <span class="v mono" style="flex: 1 1 auto; min-width: 0; text-align: right">{flow.target ?? t("Hitode 的游戏文件夹")}</span>
             {#if !device.touch}<button class="quiet sm" style="margin-right: -12px" onclick={() => void flow.changeTarget()}>{t("更改…")}</button>{/if}
           </div>
-          <div class="rw">
+          <div class="rw discs-head">
             <span class="k">{t("光盘")}</span>
-            <span class="v mono" style="flex: 1 1 auto; min-width: 0; text-align: right">{[flow.disc, ...flow.more].map((p) => p.split(/[\\/]/).pop()).join(" · ")}</span>
-            {#if flow.canAddDisc}<button class="quiet sm" style="margin-right: -12px" onclick={() => void flow.addDisc()}>{t("添加光盘…")}</button>{/if}
+            <button class="quiet sm" style="margin-right: -12px" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
+              {flow.addingDisc ? t("正在读取光盘镜像…") : t("添加光盘…")}
+            </button>
           </div>
-          {#if flow.addDiscError}<p role="alert" style="margin: 8px 0 0; font-size: 13px; color: var(--danger)">{flow.addDiscError}</p>{/if}
+          <div class="disc-list">
+            {#each flow.discs as item, i (item.path)}
+              <div class="disc-item">
+                <span class="disc-slot mono">{flow.slotLabel(i)}</span>
+                <div class="disc-meta">
+                  <span class="mono disc-name" title={item.path}>{item.path.split(/[\\/]/).pop()}</span>
+                  <span class="disc-sub">{flow.discSummary(item)}</span>
+                </div>
+                {#if i > 0}
+                  <button class="quiet sm" style="margin-right: -12px" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
+                {/if}
+              </div>
+            {/each}
+            {#if flow.discs.length > 1}
+              <p class="disc-hint">{t("安装时若提示换盘，可在顶部换盘栏或暂停菜单随时切换 D: 光盘。")}</p>
+            {/if}
+            {#if flow.addDiscError}<p role="alert" class="disc-err">{flow.addDiscError}</p>{/if}
+          </div>
           <div class="rw">
             <span class="k">{t("游玩时保留光盘")}</span>
             <ImportSwitch checked={flow.keep} label={t("游玩时保留光盘")} onchange={(v) => (flow.keep = v)} />
@@ -189,6 +207,65 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .rw.discs-head {
+    border-bottom: 0;
+    min-height: 48px;
+  }
+  .disc-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .disc-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .disc-slot {
+    flex: 0 0 auto;
+    min-width: 28px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: var(--field);
+    color: var(--fg2);
+    font-size: 12px;
+    text-align: center;
+  }
+  .disc-meta {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .disc-name {
+    font-size: 13px;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .disc-sub {
+    font-size: 12px;
+    color: var(--fg3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .disc-hint {
+    margin: 4px 0 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--fg3);
+  }
+  .disc-err {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--danger);
   }
   .selw {
     position: relative;

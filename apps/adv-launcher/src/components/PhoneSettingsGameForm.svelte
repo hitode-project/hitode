@@ -93,7 +93,7 @@
         </div>
         {#each setup.discs as disc, i (`${i}:${disc}`)}
           <div class="row sm">
-            <span class="drv">{GameForm.LETTERS[i] ?? ""}</span>
+            <span class="drv">{GameForm.LETTERS[i] ?? `#${i + 1}`}</span>
             <span class="disc ellipsis">{disc}</span>
             <button class="quiet" style="margin-right: -12px" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
           </div>

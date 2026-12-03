@@ -458,6 +458,14 @@ export class ImportPick {
 /** The disc image the next install screen installs from, or a picker error to show there. */
 let pendingDisc: string | null = null;
 let pendingError: string | null = null;
+/** Remembers the user's "keep disc after install" choice across the installer run. */
+const pendingInstallKeep = new Map<string, boolean>();
+
+export interface InstallDisc {
+  path: string;
+  label: string;
+  bytes: number;
+}
 
 export function chooseInstallDisc(path: string): void {
   pendingDisc = path;
@@ -492,8 +500,9 @@ export class InstallFlow {
   /** The chosen install folder; the library's own folder when null. */
   target = $state<string | null>(null);
   keep = $state(true);
-  /** Further discs of a setup on several, mounted after the first and put in drive D: from the pause menu. */
-  more = $state<string[]>([]);
+  /** All discs for this install (first four mount on D:–G:; all can swap into D:). */
+  discs = $state<InstallDisc[]>([]);
+  addingDisc = $state(false);
   addDiscError = $state("");
   /**
    * What the setup installed: in the install folder, or in a folder its
@@ -507,8 +516,12 @@ export class InstallFlow {
 
   constructor(gameId: string | null = null) {
     this.#gameId = gameId;
-    if (gameId) void this.#installed(gameId);
-    else void this.#read();
+    if (gameId) {
+      this.keep = pendingInstallKeep.get(gameId) ?? true;
+      void this.#installed(gameId);
+    } else {
+      void this.#read();
+    }
   }
 
   async #read(): Promise<void> {
@@ -525,6 +538,7 @@ export class InstallFlow {
       this.label = found.label;
       this.title = found.label;
       this.detail = t("光盘镜像 · {0}", sizeLabel(found.bytes));
+      this.discs = [{ path: disc, label: found.label, bytes: found.bytes }];
       this.programs = found.programs;
       this.setup = found.programs[0] ?? "";
       this.codepage = found.codepage;
@@ -574,19 +588,44 @@ export class InstallFlow {
     this.step = "错误";
   }
 
-  /** Up to four discs mount at once (D: to G:). */
+  /** Drive slot label shown next to each disc; the first four also mount on D:–G:. */
+  slotLabel(index: number): string {
+    return index < 4 ? `${String.fromCharCode(68 + index)}:` : `#${index + 1}`;
+  }
+
+  discSummary(item: InstallDisc): string {
+    const size = sizeLabel(item.bytes);
+    return item.label ? `${item.label} · ${size}` : size;
+  }
+
   get canAddDisc(): boolean {
-    return this.more.length < 3;
+    return !this.addingDisc;
   }
 
   async addDisc(): Promise<void> {
+    if (this.addingDisc) return;
     this.addDiscError = "";
+    this.addingDisc = true;
     try {
       const path = await call<string | null>("pick_game_file", { kind: "disc" }, null);
-      if (path && path !== this.disc && !this.more.includes(path)) this.more = [...this.more, path];
+      if (!path) return;
+      if (this.discs.some((item) => item.path === path)) return;
+      const found = await libraryInspectDisc(path);
+      if (!found) {
+        this.addDiscError = t("无法读取光盘镜像");
+        return;
+      }
+      this.discs = [...this.discs, { path, label: found.label, bytes: found.bytes }];
     } catch (error) {
       this.addDiscError = String(error);
+    } finally {
+      this.addingDisc = false;
     }
+  }
+
+  removeDisc(index: number): void {
+    if (index <= 0 || index >= this.discs.length) return;
+    this.discs = this.discs.filter((_, i) => i !== index);
   }
 
   async changeTarget(): Promise<void> {
@@ -600,7 +639,9 @@ export class InstallFlow {
     if (!game) return this.#fail(t("无法添加到游戏库"));
     const entry = library.put(game);
     const setup = loadGameSetup(entry.id, game.codepage);
-    saveGameSetup(entry.id, { ...setup, discs: [this.disc, ...this.more] });
+    const paths = this.discs.length ? this.discs.map((item) => item.path) : [this.disc];
+    saveGameSetup(entry.id, { ...setup, discs: paths });
+    pendingInstallKeep.set(entry.id, this.keep);
     nav.replace({ name: "launch", gameId: entry.id });
   }
 
@@ -627,6 +668,7 @@ export class InstallFlow {
     } else {
       await library.setRun(id, { exe: chosen.exe, codepage: CODEPAGES[this.enc] });
     }
+    pendingInstallKeep.delete(id);
     if (!this.keep) {
       const setup = loadGameSetup(id, CODEPAGES[this.enc]);
       saveGameSetup(id, { ...setup, discs: [] });
