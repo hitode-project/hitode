@@ -49,6 +49,11 @@ export function routeHash(route: Route): string {
 /** How a screen change moves: a push, a pop, or a crossfade between peers. */
 type Motion = "forward" | "back" | "fade";
 
+type HistoryEntry = {
+  route: Route;
+  scrollTop: number;
+};
+
 /**
  * Screen navigation with a back stack; no router library. The location hash
  * mirrors the current screen so any screen can be opened directly while
@@ -64,12 +69,14 @@ type Motion = "forward" | "back" | "fade";
 class Navigator {
   route = $state<Route>(typeof location === "undefined" ? HOME : parseHash(location.hash));
   canGoBack = $state(false);
-  #history: Route[] = [];
+  #history: HistoryEntry[] = [];
   #handlers: ((edge?: BackEdge) => boolean)[] = [];
   #guarded = false;
   #ignorePop = false;
   /** The latest screen asked for; `route` follows once a transition captures the old one. */
   #target: Route = this.route;
+  #pendingScroll: number | null = null;
+  #cancelScrollRestore: (() => void) | null = null;
 
   constructor() {
     $effect.root(() => {
@@ -79,7 +86,7 @@ class Navigator {
   }
 
   go(route: Route): void {
-    this.#history.push(this.#target);
+    this.#history.push({ route: this.#target, scrollTop: this.#readScroll() });
     this.#show(route, route.name === this.#target.name ? "fade" : "forward");
     this.#sync();
   }
@@ -90,7 +97,8 @@ class Navigator {
   }
 
   back(): void {
-    this.#show(this.#history.pop() ?? HOME, "back");
+    const prev = this.#history.pop();
+    this.#show(prev?.route ?? HOME, "back", prev?.scrollTop);
     this.#sync();
   }
 
@@ -111,19 +119,88 @@ class Navigator {
     this.#sync();
   }
 
-  #show(to: Route, motion: Motion): void {
+  #show(to: Route, motion: Motion, restoreScrollTop?: number): void {
     const from = this.#target;
     this.#target = to;
+    this.#pendingScroll = restoreScrollTop ?? null;
+    this.#stopScrollRestore();
     if (typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
-      this.route = to;
+      this.#commit();
       return;
     }
     document.documentElement.dataset.motion = motion;
     // Changes asked for before the old screen is captured land together.
     document.startViewTransition(() => {
-      this.route = this.#target;
-      flushSync();
+      this.#commit();
     });
+  }
+
+  #commit(): void {
+    const scrollTop = this.#pendingScroll;
+    this.#pendingScroll = null;
+    this.route = this.#target;
+    if (typeof document === "undefined") return;
+    flushSync();
+    if (scrollTop !== null) this.#restoreScroll(scrollTop);
+  }
+
+  #findScroller(): HTMLElement | null {
+    if (typeof document === "undefined") return null;
+    return (
+      document.querySelector<HTMLElement>(".content main") ??
+      document.querySelector<HTMLElement>(".content .scroll")
+    );
+  }
+
+  #readScroll(): number {
+    return this.#findScroller()?.scrollTop ?? 0;
+  }
+
+  #stopScrollRestore(): void {
+    this.#cancelScrollRestore?.();
+    this.#cancelScrollRestore = null;
+  }
+
+  #restoreScroll(target: number): void {
+    this.#stopScrollRestore();
+    if (target <= 0) return;
+    const el = this.#findScroller();
+    if (!el) return;
+    el.scrollTop = target;
+    if (el.scrollTop >= target - 1) return;
+
+    // Pages that populate their list asynchronously (e.g. SaveStorage / GameStorage)
+    // grow after mount; retry until the target offset is reachable or the user scrolls.
+    let done = false;
+    const stop = () => {
+      if (done) return;
+      done = true;
+      mo.disconnect();
+      ro?.disconnect();
+      clearTimeout(timer);
+      el.removeEventListener("wheel", stop);
+      el.removeEventListener("touchstart", stop);
+      el.removeEventListener("pointerdown", stop);
+      if (this.#cancelScrollRestore === stop) this.#cancelScrollRestore = null;
+    };
+    const apply = () => {
+      if (done) return;
+      el.scrollTop = target;
+      if (el.scrollTop >= target - 1) stop();
+    };
+    const mo = new MutationObserver(apply);
+    mo.observe(el, { childList: true, subtree: true });
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(apply);
+      ro.observe(el);
+      if (el.firstElementChild) ro.observe(el.firstElementChild);
+    }
+    el.addEventListener("wheel", stop, { passive: true, once: true });
+    el.addEventListener("touchstart", stop, { passive: true, once: true });
+    el.addEventListener("pointerdown", stop, { passive: true, once: true });
+    const timer = setTimeout(stop, 1500);
+    this.#cancelScrollRestore = stop;
   }
 
   /**

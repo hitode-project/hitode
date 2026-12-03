@@ -20,7 +20,9 @@ use objc2_avf_audio::{
     AVAudioSession, AVAudioSessionCategoryPlayback, AVAudioSessionInterruptionNotification,
     AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification,
@@ -137,11 +139,30 @@ pub fn prepare_jit() {
     }
 }
 
+/// Reads `UIDevice.currentDevice.name` on the main thread for default sync identity naming.
+fn sync_ios_device_name() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let name: Option<Retained<NSString>> = unsafe {
+        let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
+        if device.is_null() {
+            None
+        } else {
+            msg_send![device, name]
+        }
+    };
+    if let Some(name) = name {
+        crate::save_sync::set_system_device_name(&name.to_string());
+    }
+}
+
 /// Moves the webview into the game container and follows app activation.
 pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     let window = app.get_webview_window("main").unwrap();
     let handle = app.handle().clone();
     window.with_webview(move |native| {
+        sync_ios_device_name();
         // with_webview supplies the retained WKWebView on the main thread.
         let webview = unsafe { &*native.inner().cast::<UIView>() };
         let router = handle.state::<OverlayState>().router.clone();
@@ -175,15 +196,30 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
             });
         }
-        for name in unsafe {
-            [
-                UIApplicationDidEnterBackgroundNotification,
-                UIApplicationDidReceiveMemoryWarningNotification,
-            ]
-        } {
+        {
+            let bg_app = handle.clone();
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                trim_memory();
+                crate::sync_lan::on_background(&bg_app);
+            });
+            observers.push(unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(UIApplicationDidEnterBackgroundNotification),
+                    None,
+                    None,
+                    &block,
+                )
+            });
+        }
+        {
             let block = RcBlock::new(|_: NonNull<NSNotification>| trim_memory());
             observers.push(unsafe {
-                center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(UIApplicationDidReceiveMemoryWarningNotification),
+                    None,
+                    None,
+                    &block,
+                )
             });
         }
         // Audio interruptions are posted off the main thread.
@@ -203,6 +239,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         }
         HOST.with_borrow_mut(|host| {
             host.container = Some(container);
+            host.app = Some(handle.clone());
             host.observers = observers;
         });
         crate::gamepad_apple::setup();
@@ -246,9 +283,10 @@ fn trim_memory() {
 
 fn lifecycle(active: bool) {
     if active {
+        sync_ios_device_name();
         claim_audio();
     }
-    HOST.with_borrow_mut(|host| {
+    let resume_app = HOST.with_borrow_mut(|host| {
         if !active {
             host.checkpoint_saves();
         }
@@ -257,7 +295,11 @@ fn lifecycle(active: bool) {
             session.set_active(active);
         }
         host.apply_pause();
+        if active { host.app.clone() } else { None }
     });
+    if let Some(app) = resume_app {
+        crate::sync_lan::on_foreground(&app);
+    }
 }
 
 /// Activates the audio session; audio focus follows whether it is ours. Its

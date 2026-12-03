@@ -82,9 +82,19 @@ pub(crate) fn client() -> Result<Client, String> {
 }
 
 /// Android's platform verifier needs JNI setup and a Gradle component. Trust
-/// the system store directly instead, as Android apps do by default.
+/// the system store directly instead, honoring user-disabled Conscrypt roots
+/// for the calling Android user profile (`uid / 100_000`).
 #[cfg(target_os = "android")]
 pub(crate) fn system_certificates() -> Result<Vec<reqwest::Certificate>, String> {
+    // SAFETY: `getuid` is an always-safe POSIX call with no invariants.
+    let user_id = unsafe { libc::getuid() } / 100_000;
+    let removed_dir = format!("/data/misc/user/{user_id}/cacerts-removed");
+    let disabled: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(&removed_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
     for dir in [
         "/apex/com.android.conscrypt/cacerts",
         "/system/etc/security/cacerts",
@@ -94,6 +104,7 @@ pub(crate) fn system_certificates() -> Result<Vec<reqwest::Certificate>, String>
         };
         let certificates: Vec<_> = entries
             .flatten()
+            .filter(|entry| !disabled.contains(&entry.file_name()))
             .filter_map(|entry| std::fs::read(entry.path()).ok())
             .filter_map(|pem| reqwest::Certificate::from_pem(&pem).ok())
             .collect();

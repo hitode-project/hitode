@@ -516,6 +516,7 @@ export class LaunchFlow {
         }
       }
     }
+    if (!this.#alive || this.view !== "prepare") return;
     runs.start(id).then(
       () => {
         // The game may already have ended or been cancelled, which leaves

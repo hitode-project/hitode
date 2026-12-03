@@ -1483,6 +1483,34 @@ fn collect_files_for_location(
     Ok(out)
 }
 
+type SnapshotTargets = (BTreeSet<(Anchor, String)>, BTreeSet<String>);
+
+fn snapshot_exact_targets(
+    groups: &[SnapshotGroup],
+    registry_groups: &[SnapshotRegistryGroup],
+) -> SnapshotTargets {
+    let files = groups
+        .iter()
+        .flat_map(|g| {
+            g.files
+                .iter()
+                .map(move |f| (g.hint.anchor, group_file_rel(g, f)))
+        })
+        .collect();
+    let regs = registry_groups.iter().map(|r| r.hint_key.clone()).collect();
+    (files, regs)
+}
+
+fn is_auto_safety_backup(kind: RevisionKind) -> bool {
+    matches!(
+        kind,
+        RevisionKind::PreSwitch
+            | RevisionKind::PreRestore
+            | RevisionKind::PreSync
+            | RevisionKind::PreImport
+    )
+}
+
 /// Captures a verified, content-addressed snapshot of `meta`'s live host files
 /// and tracked registry subtrees into the CAS store, plus any untracked
 /// `extra_locations` and `extra_reg_keys` an operation is about to overwrite.
@@ -1587,6 +1615,39 @@ pub fn capture_live_snapshot(
         return Ok(existing);
     }
 
+    let is_empty_snapshot = groups.iter().all(|g| g.files.is_empty()) && registry_groups.is_empty();
+    let effective_kind =
+        if is_auto_safety_backup(kind) && !pinned && label.is_none() && is_empty_snapshot {
+            // Still persist a rollback revision for TX crash recovery, but keep
+            // empty 0-file snapshots internal so they never clutter backup history
+            // and are pruned once the transaction commits.
+            RevisionKind::ActiveHead
+        } else {
+            kind
+        };
+
+    // Deduplicate automatic pre-mutation safety backups (`PreSwitch` / `PreRestore` /
+    // `PreSync` / `PreImport`) when a visible backup in this save set already captures
+    // the exact same files and registry contents (ignoring file mtime changes from swaps).
+    if is_auto_safety_backup(effective_kind) && !pinned && label.is_none() {
+        let wanted_targets = snapshot_exact_targets(&groups, &registry_groups);
+        if let Some(existing) = list_set_revisions(roots.data_dir, &meta.set_id)
+            .into_iter()
+            .find(|r| {
+                r.kind != RevisionKind::ActiveHead
+                    && r.content_digest == digest
+                    && snapshot_exact_targets(&r.groups, &r.registry_groups) == wanted_targets
+            })
+        {
+            if meta.head_rev.is_none() {
+                meta.head_rev = Some(existing.rev_id.clone());
+                meta.updated_at = library::now();
+                save_set_meta(roots.data_dir, meta).map_err(|e| format!("save set meta: {e}"))?;
+            }
+            return Ok(existing);
+        }
+    }
+
     let now = library::now();
     let rev = SaveRevision {
         version: STORE_VERSION,
@@ -1594,7 +1655,7 @@ pub fn capture_live_snapshot(
         parent_rev: meta.head_rev.clone(),
         extra_parents: Vec::new(),
         set_id: meta.set_id.clone(),
-        kind,
+        kind: effective_kind,
         pinned,
         label,
         origin_device_id: None,
@@ -2079,23 +2140,43 @@ where
         &untracked,
     )?;
 
-    // Switching away: the backup also becomes the occupant's head so its
-    // latest progress comes back when the player switches back.
-    if opts.backup_kind == RevisionKind::PreSwitch
-        && occupant_meta.head_rev.as_deref() != Some(rollback_rev.rev_id.as_str())
-    {
-        let head = SaveRevision {
-            rev_id: new_random_id("rev"),
-            parent_rev: occupant_meta.head_rev.clone(),
-            kind: RevisionKind::ActiveHead,
-            pinned: false,
-            label: None,
-            ..rollback_rev.clone()
-        };
-        save_revision(roots.data_dir, &head).map_err(|e| format!("persist snapshot: {e}"))?;
-        occupant_meta.head_rev = Some(head.rev_id);
-        occupant_meta.updated_at = library::now();
-        save_set_meta(roots.data_dir, occupant_meta).map_err(|e| format!("save set meta: {e}"))?;
+    // Switching away: ensure the outgoing occupant's head reflects its live state so
+    // its latest progress comes back when the player switches back, without minting
+    // duplicate ActiveHead revisions when the content is already unchanged (or when
+    // materializing the target set onto its own disjoint paths).
+    if opts.backup_kind == RevisionKind::PreSwitch && occupant_meta.set_id != target_meta.set_id {
+        let rollback_targets =
+            snapshot_exact_targets(&rollback_rev.groups, &rollback_rev.registry_groups);
+        let head_unchanged = occupant_meta
+            .head_rev
+            .as_deref()
+            .and_then(|id| load_revision(roots.data_dir, &occupant_meta.set_id, id))
+            .is_some_and(|head| {
+                head.content_digest == rollback_rev.content_digest
+                    && snapshot_exact_targets(&head.groups, &head.registry_groups)
+                        == rollback_targets
+            });
+        if !head_unchanged {
+            let next_head_id = if rollback_rev.kind == RevisionKind::ActiveHead {
+                rollback_rev.rev_id.clone()
+            } else {
+                let head = SaveRevision {
+                    rev_id: new_random_id("rev"),
+                    parent_rev: occupant_meta.head_rev.clone(),
+                    kind: RevisionKind::ActiveHead,
+                    pinned: false,
+                    label: None,
+                    ..rollback_rev.clone()
+                };
+                save_revision(roots.data_dir, &head)
+                    .map_err(|e| format!("persist snapshot: {e}"))?;
+                head.rev_id
+            };
+            occupant_meta.head_rev = Some(next_head_id);
+            occupant_meta.updated_at = library::now();
+            save_set_meta(roots.data_dir, occupant_meta)
+                .map_err(|e| format!("save set meta: {e}"))?;
+        }
     }
 
     // Empty-overwrite guardrail: refuse wiping non-empty local saves (files or
@@ -3772,12 +3853,21 @@ fn prune_game_revisions_keeping(
         rev_path(data_dir, &rev.set_id, &rev.rev_id).is_ok_and(|path| fs::remove_file(path).is_ok())
     };
     let mut auto_backups: Vec<SaveRevision> = Vec::new();
+    let mut covered_backups: BTreeSet<(String, String, SnapshotTargets)> = BTreeSet::new();
     for set_id in &set_ids {
         for rev in list_set_revisions(data_dir, set_id) {
             if rev.pinned
                 || rev.kind == RevisionKind::Manual
                 || protected.contains(&(rev.set_id.clone(), rev.rev_id.clone()))
             {
+                if rev.kind != RevisionKind::ActiveHead {
+                    let targets = snapshot_exact_targets(&rev.groups, &rev.registry_groups);
+                    covered_backups.insert((
+                        rev.set_id.clone(),
+                        rev.content_digest.clone(),
+                        targets,
+                    ));
+                }
                 continue;
             }
             if rev.kind == RevisionKind::ActiveHead {
@@ -3800,6 +3890,15 @@ fn prune_game_revisions_keeping(
     let mut used_budget_bytes = 0u64;
     let mut seen_blobs = BTreeSet::new();
     for rev in auto_backups {
+        let is_empty = revision_file_count(&rev) == 0 && rev.registry_groups.is_empty();
+        let targets = snapshot_exact_targets(&rev.groups, &rev.registry_groups);
+        let sig = (rev.set_id.clone(), rev.content_digest.clone(), targets);
+        if is_empty || !covered_backups.insert(sig) {
+            if remove(&rev) {
+                removed += 1;
+            }
+            continue;
+        }
         let mut incremental_bytes = 0u64;
         for g in &rev.groups {
             for f in &g.files {
@@ -7275,6 +7374,137 @@ mod tests {
                 .filter(|r| r.kind == RevisionKind::ActiveHead)
                 .all(|r| heads.contains(&r.rev_id))
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn repeated_switching_and_restoring_identical_saves_does_not_create_duplicate_backups() {
+        let root = unique_dir("dedup-switch-restore");
+        let data = root.join("data");
+        let game_dir = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(game_dir.join("savedata")).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        fs::write(game_dir.join("savedata/slot.sav"), b"STATE_A").unwrap();
+        let game = make_game("g1", game_dir.clone(), "game.exe", 932);
+        let roots = build_roots(&data, &drive_c, &game);
+        update_set_profile(&data, "g1", None, None, Some(&roots), |p| {
+            p.locations.push(tracked_dir(Anchor::GameDir, "savedata"));
+            true
+        })
+        .unwrap();
+        let idx = ensure_game_sets(&data, "g1", None).unwrap();
+        let set_a = idx.active_set_id.clone();
+        let set_b = create_save_set_core(&data, "g1", None, "B".into(), Some(&set_a), None)
+            .unwrap()
+            .set_id;
+
+        // Establish distinct content in set A and set B.
+        switch_active_set_core("g1", &set_b, false, true, &roots, &NoopRegistryIo).unwrap();
+        fs::write(game_dir.join("savedata/slot.sav"), b"STATE_B").unwrap();
+        switch_active_set_core("g1", &set_a, false, true, &roots, &NoopRegistryIo).unwrap();
+
+        let head_a_before = load_set_meta(&data, &set_a).unwrap().head_rev;
+        let head_b_before = load_set_meta(&data, &set_b).unwrap().head_rev;
+        let backups_before: usize = [&set_a, &set_b]
+            .iter()
+            .flat_map(|id| list_set_revisions(&data, id))
+            .filter(|r| r.kind != RevisionKind::ActiveHead)
+            .count();
+        assert_eq!(backups_before, 2);
+
+        // Toggle A <-> B repeatedly without changing saves: must create 0 new backups and 0 head churn.
+        for _ in 0..4 {
+            switch_active_set_core("g1", &set_b, false, true, &roots, &NoopRegistryIo).unwrap();
+            switch_active_set_core("g1", &set_a, false, true, &roots, &NoopRegistryIo).unwrap();
+        }
+        let backups_after_switch: usize = [&set_a, &set_b]
+            .iter()
+            .flat_map(|id| list_set_revisions(&data, id))
+            .filter(|r| r.kind != RevisionKind::ActiveHead)
+            .count();
+        assert_eq!(backups_after_switch, backups_before);
+        assert_eq!(
+            load_set_meta(&data, &set_a).unwrap().head_rev,
+            head_a_before
+        );
+        assert_eq!(
+            load_set_meta(&data, &set_b).unwrap().head_rev,
+            head_b_before
+        );
+
+        // Toggle restoring two manual backups X <-> Y within set A without modifying saves.
+        let mut meta_a = load_set_meta(&data, &set_a).unwrap();
+        let rev_x = capture_live_snapshot(
+            &mut meta_a,
+            &roots,
+            &NoopRegistryIo,
+            RevisionKind::Manual,
+            Some("X".into()),
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        fs::write(game_dir.join("savedata/slot.sav"), b"STATE_Y").unwrap();
+        let rev_y = capture_live_snapshot(
+            &mut meta_a,
+            &roots,
+            &NoopRegistryIo,
+            RevisionKind::Manual,
+            Some("Y".into()),
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        // Restoring X <-> Y repeatedly creates 0 new PreRestore backups, and prune
+        // collapses the now-redundant PreSwitch(STATE_A) covered by Manual(X).
+        for _ in 0..3 {
+            restore_backup_core("g1", &set_a, &rev_x.rev_id, false, &roots, &NoopRegistryIo)
+                .unwrap();
+            restore_backup_core("g1", &set_a, &rev_y.rev_id, false, &roots, &NoopRegistryIo)
+                .unwrap();
+        }
+        let visible_after_restore: Vec<SaveRevision> = list_set_revisions(&data, &set_a)
+            .into_iter()
+            .filter(|r| r.kind != RevisionKind::ActiveHead)
+            .collect();
+        assert_eq!(visible_after_restore.len(), 2);
+        assert!(
+            visible_after_restore
+                .iter()
+                .any(|r| r.rev_id == rev_x.rev_id)
+        );
+        assert!(
+            visible_after_restore
+                .iter()
+                .any(|r| r.rev_id == rev_y.rev_id)
+        );
+
+        // Pre-existing duplicate or empty auto-backups collapse automatically on prune.
+        let dup_rev = SaveRevision {
+            rev_id: new_random_id("rev_dup"),
+            kind: RevisionKind::PreSwitch,
+            pinned: false,
+            label: None,
+            ..rev_x.clone()
+        };
+        save_revision(&data, &dup_rev).unwrap();
+        let empty_auto = SaveRevision {
+            rev_id: new_random_id("rev_empty_auto"),
+            kind: RevisionKind::PreSync,
+            ..empty_revision(&set_a)
+        };
+        save_revision(&data, &empty_auto).unwrap();
+        let report = prune_and_gc(&data, Some("g1"), Duration::from_secs(0)).unwrap();
+        assert!(report.removed_revisions >= 2);
+        assert!(load_revision(&data, &set_a, &dup_rev.rev_id).is_none());
+        assert!(load_revision(&data, &set_a, &empty_auto.rev_id).is_none());
+        assert!(load_revision(&data, &set_a, &rev_x.rev_id).is_some());
+
         let _ = fs::remove_dir_all(root);
     }
 

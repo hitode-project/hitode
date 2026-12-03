@@ -381,7 +381,7 @@ export async function renameSyncDevice(name: string): Promise<LanStatusView> {
 export async function setLanSyncEnabled(enabled: boolean): Promise<LanStatusView> {
   if (!inTauri) {
     mockStatus.enabled = enabled;
-    mockStatus.listening = enabled && (mockStatus.peers.length > 0 || mockStatus.pairing !== null);
+    mockStatus.listening = enabled;
     if (!enabled) mockStatus.pairing = null;
     return cloneStatus();
   }
@@ -392,12 +392,13 @@ export async function startLanPairing(ttlSecs = 180): Promise<PairingSessionView
   if (!inTauri) {
     mockStatus.enabled = true;
     mockStatus.listening = true;
+    const mockFp128 = `${mockStatus.fingerprint}00112233445566778899aabb`;
     mockStatus.pairing = {
       code: "H7K9 M4P2",
       port: 54821,
       addresses: ["192.168.1.12:54821"],
       fingerprint: mockStatus.fingerprint,
-      uri: `hitode-pair://v1?h=192.168.1.12&p=54821&k=H7K9M4P2&fp=${mockStatus.fingerprint}`,
+      uri: `hitode-pair://v1?h=192.168.1.12&p=54821&k=H7K9M4P2&fp=${mockFp128}`,
       expiresAt: Date.now() + ttlSecs * 1000,
     };
     return { ...mockStatus.pairing, addresses: [...mockStatus.pairing.addresses] };
@@ -408,7 +409,7 @@ export async function startLanPairing(ttlSecs = 180): Promise<PairingSessionView
 export async function stopLanPairing(): Promise<void> {
   if (!inTauri) {
     mockStatus.pairing = null;
-    mockStatus.listening = mockStatus.enabled && mockStatus.peers.length > 0;
+    mockStatus.listening = mockStatus.enabled;
     return;
   }
   await call<void>("save_sync_lan_stop_pairing", {}, undefined);
@@ -441,8 +442,7 @@ export async function pairLanPeer(address: string, code: string): Promise<Truste
 export async function removeLanPeer(deviceId: string): Promise<void> {
   if (!inTauri) {
     mockStatus.peers = mockStatus.peers.filter((p) => p.deviceId !== deviceId);
-    mockStatus.listening =
-      mockStatus.enabled && (mockStatus.peers.length > 0 || mockStatus.pairing !== null);
+    mockStatus.listening = mockStatus.enabled;
     return;
   }
   await call<void>("save_sync_lan_remove_peer", { deviceId }, undefined);

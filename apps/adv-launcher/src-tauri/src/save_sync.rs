@@ -77,6 +77,8 @@ static SYNC_STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// Serializes full sync/resolve operations so concurrent game syncs never
 /// clobber each other's `DeviceHeadsDoc` entries.
 static SYNC_OP_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// System-reported device name pushed by mobile hosts (Android Settings / iOS UIDevice).
+static SYSTEM_DEVICE_NAME: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 fn lock_sync_op() -> std::sync::MutexGuard<'static, ()> {
     SYNC_OP_LOCK
@@ -94,6 +96,10 @@ pub struct DeviceIdentity {
     pub version: u32,
     pub device_id: String,
     pub device_name: String,
+    /// `Some(true)` once explicitly renamed inside Hitode; `Some(false)` follows
+    /// the OS Settings device name automatically. `None` on legacy files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<bool>,
     pub platform: String,
     pub created_at: u64,
 }
@@ -180,6 +186,128 @@ fn default_device_name() -> String {
     }
 }
 
+fn is_generic_platform_name(name: &str) -> bool {
+    matches!(name, "Mac" | "iOS" | "Android" | "Windows" | "Linux")
+}
+
+fn sanitize_device_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_NAME_LEN {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_NAME_LEN;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = trimmed[..end].trim();
+    (!truncated.is_empty()).then(|| truncated.to_owned())
+}
+
+/// Records the OS Settings device name supplied by a mobile platform bridge.
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios", test)),
+    allow(dead_code)
+)]
+pub(crate) fn set_system_device_name(raw: &str) {
+    let sanitized = sanitize_device_name(raw);
+    if sanitized.is_some() {
+        *SYSTEM_DEVICE_NAME.lock().unwrap_or_else(|p| p.into_inner()) = sanitized;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_device_name() -> Option<String> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyComputerName(
+            store: *const c_void,
+            name_encoding: *mut u32,
+        ) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    // SAFETY: Standard CoreFoundation / SystemConfiguration API; NULL store uses default session.
+    let cf_name = unsafe { SCDynamicStoreCopyComputerName(std::ptr::null(), std::ptr::null_mut()) };
+    if !cf_name.is_null() {
+        let mut buf = [0u8; 256];
+        // SAFETY: `cf_name` is a valid CFStringRef and `buf` is writable for `buf.len()` bytes.
+        let ok = unsafe {
+            CFStringGetCString(
+                cf_name,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        // SAFETY: `cf_name` was created with a Copy rule and must be released once.
+        unsafe { CFRelease(cf_name) };
+        if ok != 0
+            && let Ok(cstr) = CStr::from_bytes_until_nul(&buf)
+            && let Ok(text) = cstr.to_str()
+            && let Some(name) = sanitize_device_name(text)
+        {
+            return Some(name);
+        }
+    }
+    detect_unix_hostname()
+}
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+fn detect_unix_hostname() -> Option<String> {
+    use std::ffi::{CStr, c_char};
+    let mut buf = [0u8; 256];
+    // SAFETY: standard POSIX gethostname into a stack buffer.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast::<c_char>(), buf.len() - 1) } != 0 {
+        return None;
+    }
+    buf[255] = 0;
+    let cstr = CStr::from_bytes_until_nul(&buf).ok()?;
+    let raw = cstr.to_str().ok()?;
+    let trimmed = raw.strip_suffix(".local").unwrap_or(raw);
+    sanitize_device_name(trimmed)
+}
+
+fn resolve_system_device_name() -> Option<String> {
+    if let Some(name) = SYSTEM_DEVICE_NAME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        return Some(name);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_device_name()
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+    ))]
+    {
+        detect_unix_hostname()
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", not(unix)))]
+    {
+        None
+    }
+}
+
 fn lock_sync_state() -> std::sync::MutexGuard<'static, ()> {
     SYNC_STATE_LOCK
         .lock()
@@ -222,15 +350,42 @@ pub fn load_or_create_device_identity(data_dir: &Path) -> io::Result<DeviceIdent
     let _guard = lock_sync_state();
     let path = device_identity_path(data_dir);
     if let Ok(bytes) = fs::read(&path)
-        && let Ok(identity) = serde_json::from_slice::<DeviceIdentity>(&bytes)
+        && let Ok(mut identity) = serde_json::from_slice::<DeviceIdentity>(&bytes)
         && valid_id(&identity.device_id)
     {
+        let mut changed = false;
+        let auto_follow = match identity.custom_name {
+            Some(true) => false,
+            Some(false) => true,
+            None => {
+                if is_generic_platform_name(&identity.device_name) {
+                    identity.custom_name = Some(false);
+                    changed = true;
+                    true
+                } else {
+                    identity.custom_name = Some(true);
+                    changed = true;
+                    false
+                }
+            }
+        };
+        if auto_follow
+            && let Some(sys_name) = resolve_system_device_name()
+            && sys_name != identity.device_name
+        {
+            identity.device_name = sys_name;
+            changed = true;
+        }
+        if changed {
+            let _ = write_json_atomic(&path, &identity);
+        }
         return Ok(identity);
     }
     let identity = DeviceIdentity {
         version: SYNC_SCHEMA_VERSION,
         device_id: new_random_id("dev"),
-        device_name: default_device_name(),
+        device_name: resolve_system_device_name().unwrap_or_else(default_device_name),
+        custom_name: Some(false),
         platform: current_platform().into(),
         created_at: library::now(),
     };
@@ -255,12 +410,14 @@ pub fn rename_device_identity(data_dir: &Path, new_name: &str) -> Result<DeviceI
         DeviceIdentity {
             version: SYNC_SCHEMA_VERSION,
             device_id: new_random_id("dev"),
-            device_name: default_device_name(),
+            device_name: resolve_system_device_name().unwrap_or_else(default_device_name),
+            custom_name: Some(true),
             platform: current_platform().into(),
             created_at: library::now(),
         }
     };
     identity.device_name = trimmed.to_owned();
+    identity.custom_name = Some(true);
     write_json_atomic(&path, &identity).map_err(|e| e.to_string())?;
     Ok(identity)
 }
@@ -2728,14 +2885,16 @@ fn phase3_commit_one_set(
                         });
                     }
                 },
-                None => None,
+                None => {
+                    if is_game_running() {
+                        return Ok(SetSyncOutcome::Skipped {
+                            sync_set_id,
+                            reason: "game started during sync; skipped materialization".into(),
+                        });
+                    }
+                    None
+                }
             };
-            if is_game_running() {
-                return Ok(SetSyncOutcome::Skipped {
-                    sync_set_id,
-                    reason: "game started during sync; skipped materialization".into(),
-                });
-            }
             if load_pending_tx(roots.data_dir, &game.id).is_some() {
                 return Ok(SetSyncOutcome::Skipped {
                     sync_set_id,
@@ -4557,6 +4716,49 @@ mod tests {
         let id2 = load_or_create_device_identity(&dev.data_dir).unwrap();
         assert_eq!(id1.device_id, id2.device_id);
         assert_eq!(id1.device_name, "MacBook");
+        assert_eq!(id1.custom_name, Some(true));
+
+        // Fresh/legacy generic identities follow the system device name until explicitly renamed.
+        let prev_sys = SYSTEM_DEVICE_NAME
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        set_system_device_name("Device-Alpha");
+        let fresh_dir = dev.root.join("fresh_sys_name");
+        let fresh = load_or_create_device_identity(&fresh_dir).unwrap();
+        assert_eq!(fresh.device_name, "Device-Alpha");
+        assert_eq!(fresh.custom_name, Some(false));
+
+        // Legacy generic placeholder ("Android") upgrades automatically to OS Settings name.
+        let legacy_dir = dev.root.join("legacy_generic");
+        let legacy_path = device_identity_path(&legacy_dir);
+        write_json_atomic(
+            &legacy_path,
+            &serde_json::json!({
+                "version": SYNC_SCHEMA_VERSION,
+                "deviceId": "dev_legacy01",
+                "deviceName": "Android",
+                "platform": "android",
+                "createdAt": 1
+            }),
+        )
+        .unwrap();
+        let upgraded = load_or_create_device_identity(&legacy_dir).unwrap();
+        assert_eq!(upgraded.device_name, "Device-Alpha");
+        assert_eq!(upgraded.custom_name, Some(false));
+
+        // Tracking continues when OS Settings name changes, until user renames in-app.
+        set_system_device_name("Device-Beta");
+        let refreshed = load_or_create_device_identity(&legacy_dir).unwrap();
+        assert_eq!(refreshed.device_name, "Device-Beta");
+
+        rename_device_identity(&legacy_dir, "Custom Handheld").unwrap();
+        set_system_device_name("Device-Gamma");
+        let pinned = load_or_create_device_identity(&legacy_dir).unwrap();
+        assert_eq!(pinned.device_name, "Custom Handheld");
+        assert_eq!(pinned.custom_name, Some(true));
+
+        *SYSTEM_DEVICE_NAME.lock().unwrap_or_else(|p| p.into_inner()) = prev_sys;
 
         let state = load_sync_state(&dev.data_dir);
         assert_eq!(

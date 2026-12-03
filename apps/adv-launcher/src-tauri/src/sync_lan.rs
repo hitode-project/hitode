@@ -51,7 +51,9 @@ use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -63,6 +65,8 @@ use zeroize::Zeroize;
 type HmacSha256 = Hmac<Sha256>;
 
 const LAN_PROTOCOL_VERSION: u32 = 2;
+const LAN_DISCOVERY_UDP_PORT: u16 = 47821;
+const LAN_DISCOVERY_PROBE_PREFIX: &[u8] = b"HITODE-SYNC-PROBE-V2";
 const LAN_CONFIG_VERSION: u32 = 1;
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const MAX_FRAME_BYTES: usize = MAX_BLOB_BYTES + 256 * 1024;
@@ -267,11 +271,28 @@ fn save_preferred_port(data_dir: &Path, port: u16) {
 /// Inserts a newly paired peer. Refuses to silently overwrite an existing peer's
 /// Ed25519 public key — the user must explicitly remove the old device first.
 pub fn add_trusted_peer(data_dir: &Path, peer: TrustedPeer) -> Result<TrustedPeer, String> {
+    add_trusted_peer_inner(data_dir, peer, false)
+}
+
+/// Same as [`add_trusted_peer`], atomically requiring `cfg.enabled == true` under
+/// `LAN_STATE_LOCK` so a concurrent disable cannot race with committing a pairing.
+fn add_trusted_peer_if_enabled(data_dir: &Path, peer: TrustedPeer) -> Result<TrustedPeer, String> {
+    add_trusted_peer_inner(data_dir, peer, true)
+}
+
+fn add_trusted_peer_inner(
+    data_dir: &Path,
+    peer: TrustedPeer,
+    require_enabled: bool,
+) -> Result<TrustedPeer, String> {
     if !valid_id(&peer.device_id) {
         return Err("invalid peer device id".into());
     }
     let _ = peer.verifying_key()?;
     with_lan_config_mut(data_dir, |cfg| {
+        if require_enabled && !cfg.enabled {
+            return Err("LAN sync is disabled on this device".into());
+        }
         if let Some(existing) = cfg.peers.iter_mut().find(|p| p.device_id == peer.device_id) {
             if existing.pubkey_b64 != peer.pubkey_b64 {
                 return Err(
@@ -418,11 +439,13 @@ pub fn parse_pairing_input(addr_or_uri: &str, code: &str) -> Result<ParsedPairin
         } else {
             format!("{host}:{port}")
         };
+        let fp_val = fp
+            .filter(|f| f.len() == 32 && f.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("missing or invalid 128-bit fingerprint in pairing URI")?;
         return Ok(ParsedPairingInput {
             addr,
             code: normalized,
-            expected_fingerprint: fp
-                .filter(|f| f.len() == 32 && f.bytes().all(|b| b.is_ascii_hexdigit())),
+            expected_fingerprint: Some(fp_val),
         });
     }
     if trimmed.is_empty() {
@@ -1202,7 +1225,10 @@ impl SyncTransport for LocalInboxTransport {
 // ---------------------------------------------------------------------------
 
 pub struct LanPeerTransport {
+    data_dir: PathBuf,
     transport_id: String,
+    peer_device_id: String,
+    peer_pubkey_b64: String,
     peer_device_name: String,
     channel: Mutex<EncryptedChannel>,
 }
@@ -1313,7 +1339,10 @@ impl LanPeerTransport {
         touch_peer_seen(data_dir, &server_id, &server_name, Some(addr));
 
         Ok(Self {
+            data_dir: data_dir.to_path_buf(),
             transport_id: format!("lan:{server_id}"),
+            peer_device_id: server_id,
+            peer_pubkey_b64: peer.pubkey_b64,
             peer_device_name: if server_name.trim().is_empty() {
                 peer.device_name
             } else {
@@ -1328,6 +1357,15 @@ impl LanPeerTransport {
     }
 
     fn rpc(&self, req: &LanRequest, tail: &[u8]) -> Result<(LanResponse, Vec<u8>), String> {
+        let still_trusted = load_lan_config(&self.data_dir).is_ok_and(|cfg| {
+            cfg.enabled
+                && cfg.peers.iter().any(|p| {
+                    p.device_id == self.peer_device_id && p.pubkey_b64 == self.peer_pubkey_b64
+                })
+        });
+        if !still_trusted {
+            return Err("LAN sync disabled or peer removed".into());
+        }
         let mut ch = self
             .channel
             .lock()
@@ -1669,8 +1707,24 @@ pub struct LanServerHandle {
     port: u16,
     stop: Arc<AtomicBool>,
     pairing: Arc<Mutex<Option<ActivePairing>>>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+    udp_thread: Option<thread::JoinHandle<()>>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     _bonjour_stop: Arc<AtomicBool>,
+}
+
+fn current_lan_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
 }
 
 impl LanServerHandle {
@@ -1712,7 +1766,7 @@ impl LanServerHandle {
         let pairing_loop = pairing.clone();
         let data_loop = data_dir.clone();
         let games_loop = games_provider.clone();
-        thread::Builder::new()
+        let accept_thread = thread::Builder::new()
             .name("hitode-lan-sync".into())
             .spawn(move || {
                 while !stop_loop.load(Ordering::Acquire) {
@@ -1744,39 +1798,54 @@ impl LanServerHandle {
                             );
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(50));
+                            thread::sleep(Duration::from_millis(20));
                         }
                         Err(_) => {
-                            thread::sleep(Duration::from_millis(100));
+                            thread::sleep(Duration::from_millis(50));
                         }
                     }
                 }
             })
             .map_err(|e| format!("spawn LAN sync listener: {e}"))?;
 
+        let advertise_fp16 =
+            if advertise_bonjour && let Ok(sk) = load_or_create_signing_key(&data_dir) {
+                let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+                Some(fp128[..16].to_owned())
+            } else {
+                None
+            };
+
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let bonjour_stop = {
             let bstop = Arc::new(AtomicBool::new(false));
-            if advertise_bonjour && let Ok(sk) = load_or_create_signing_key(&data_dir) {
-                let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
-                // Privacy: advertise ONLY protocol version and public-key fingerprint
-                // prefix on mDNS (never broadcast stable device_id or user device_name).
-                apple_bonjour::start_advertise(port, fp128[..16].to_owned(), bstop.clone());
+            if let Some(ref fp16) = advertise_fp16 {
+                // Privacy: advertise ONLY protocol version, platform, and public-key
+                // fingerprint prefix on mDNS (never broadcast device_id or device_name).
+                apple_bonjour::start_advertise(port, fp16.clone(), bstop.clone());
             }
             bstop
         };
         #[cfg(target_os = "android")]
-        if advertise_bonjour && let Ok(sk) = load_or_create_signing_key(&data_dir) {
-            let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
-            crate::android::register_lan_service(port, "", &fp128[..16], "", "android");
+        if let Some(ref fp16) = advertise_fp16 {
+            crate::android::register_lan_service(port, "", fp16, "", "android");
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
-        let _ = advertise_bonjour;
+        let udp_thread = advertise_fp16.and_then(|fp16| {
+            lan_udp::start_responder(
+                port,
+                fp16,
+                current_lan_platform(),
+                stop.clone(),
+                LAN_DISCOVERY_UDP_PORT,
+            )
+        });
 
         Ok(Self {
             port,
             stop,
             pairing,
+            accept_thread: Some(accept_thread),
+            udp_thread,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             _bonjour_stop: bonjour_stop,
         })
@@ -1875,6 +1944,12 @@ impl Drop for LanServerHandle {
         self._bonjour_stop.store(true, Ordering::Release);
         #[cfg(target_os = "android")]
         crate::android::unregister_lan_service();
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.udp_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1922,6 +1997,7 @@ fn handle_incoming_connection(
                 deadline,
                 data_dir,
                 pairing,
+                server_stop,
                 device_id,
                 device_name,
                 platform,
@@ -1983,6 +2059,7 @@ fn handle_incoming_pair(
     deadline: Instant,
     data_dir: &Path,
     pairing: &Arc<Mutex<Option<ActivePairing>>>,
+    server_stop: &Arc<AtomicBool>,
     client_id: String,
     client_name: String,
     client_platform: String,
@@ -1990,6 +2067,15 @@ fn handle_incoming_pair(
     client_pubkey_b64: String,
     client_nonce_b64: String,
 ) -> Result<(), String> {
+    if server_stop.load(Ordering::Acquire) {
+        send_pair_err(stream, "LAN sync is disabled on this device");
+        return Err("LAN sync stopped".into());
+    }
+    let existing_cfg = load_lan_config(data_dir)?;
+    if !existing_cfg.enabled {
+        send_pair_err(stream, "LAN sync is disabled on this device");
+        return Err("LAN sync disabled".into());
+    }
     let active_code = {
         let mut guard = pairing
             .lock()
@@ -2020,7 +2106,6 @@ fn handle_incoming_pair(
     let client_vk = VerifyingKey::from_bytes(&client_pub).map_err(|_| "invalid client pubkey")?;
     let client_nonce = decode_16(&client_nonce_b64, "client nonce")?;
 
-    let existing_cfg = load_lan_config(data_dir)?;
     if let Some(existing) = existing_cfg.peers.iter().find(|p| p.device_id == client_id)
         && existing.pubkey_b64 != B64.encode(client_pub)
     {
@@ -2126,11 +2211,14 @@ fn handle_incoming_pair(
         let mut guard = pairing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let still_valid = guard.as_ref().is_some_and(|s| {
-            s.code_normalized == active_code
-                && Instant::now() < s.expires_instant
-                && s.failed_attempts < MAX_PAIR_ATTEMPTS
-        });
+        let still_enabled = !server_stop.load(Ordering::Acquire)
+            && load_lan_config(data_dir).is_ok_and(|c| c.enabled);
+        let still_valid = still_enabled
+            && guard.as_ref().is_some_and(|s| {
+                s.code_normalized == active_code
+                    && Instant::now() < s.expires_instant
+                    && s.failed_attempts < MAX_PAIR_ATTEMPTS
+            });
         if !still_valid {
             k_s2c.zeroize();
             let reply = PairFinalReply::Err {
@@ -2160,7 +2248,16 @@ fn handle_incoming_pair(
         paired_at: now,
         last_seen_at: Some(now),
     };
-    add_trusted_peer(data_dir, peer)?;
+    if let Err(err) = add_trusted_peer_if_enabled(data_dir, peer) {
+        k_s2c.zeroize();
+        let reply = PairFinalReply::Err {
+            message: err.clone(),
+        };
+        if let Ok(b_err) = serde_json::to_vec(&reply) {
+            let _ = write_raw_frame(stream, &b_err, MAX_HANDSHAKE_BYTES);
+        }
+        return Err(err);
+    }
 
     let server_mac = compute_confirm_mac(&k_s2c, b"cpace-s2c", &transcript);
     k_s2c.zeroize();
@@ -2268,12 +2365,17 @@ fn handle_incoming_sync(
         let Ok((req, tail)) = channel.recv_message::<LanRequest>() else {
             break;
         };
-        if server_stop.load(Ordering::Acquire)
-            || !load_lan_config(data_dir).is_ok_and(|c| c.enabled)
-        {
+        let still_authorized = !server_stop.load(Ordering::Acquire)
+            && load_lan_config(data_dir).is_ok_and(|c| {
+                c.enabled
+                    && c.peers
+                        .iter()
+                        .any(|p| p.device_id == client_id && p.pubkey_b64 == peer.pubkey_b64)
+            });
+        if !still_authorized {
             let _ = channel.send_message(
                 &LanResponse::Err {
-                    message: "LAN sync disabled".into(),
+                    message: "LAN sync disabled or peer revoked".into(),
                 },
                 &[],
             );
@@ -2498,18 +2600,25 @@ fn resolve_socket_addr(addr: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("could not resolve address {addr}"))
 }
 
-/// Lists non-loopback local IPv4 addresses suitable for LAN pairing display.
-pub fn local_lan_ipv4_addresses() -> Vec<Ipv4Addr> {
-    let mut addrs = Vec::new();
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("192.0.2.1:80").is_ok()
-        && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
-    {
-        let ip = *v4.ip();
-        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
-            addrs.push(ip);
-        }
-    }
+#[cfg(unix)]
+fn is_virtual_or_cellular_iface(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "lo", "utun", "tun", "tap", "awdl", "llw", "anpi", "pdp_ip", "rmnet", "v4-rmnet", "ccmni",
+        "dummy", "ipsec", "bridge",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+#[cfg(unix)]
+fn is_primary_lan_iface(name: &str) -> bool {
+    const PREFIXES: &[&str] = &["en", "wlan", "eth", "wl"];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Returns `(ip, directed_broadcast, priority_rank)` for active non-loopback IPv4 interfaces.
+/// Lower `priority_rank` prefers real Wi-Fi/Ethernet RFC1918 LAN interfaces over VPN/cellular.
+fn local_lan_interfaces() -> Vec<(Ipv4Addr, Option<Ipv4Addr>, u8)> {
+    let mut entries: Vec<(Ipv4Addr, Option<Ipv4Addr>, u8)> = Vec::new();
     #[cfg(unix)]
     {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -2526,12 +2635,55 @@ pub fn local_lan_ipv4_addresses() -> Vec<Ipv4Addr> {
                 {
                     let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    if !ip.is_loopback()
-                        && !ip.is_unspecified()
-                        && !ip.is_link_local()
-                        && !addrs.contains(&ip)
-                    {
-                        addrs.push(ip);
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                        let iface_name = if ifa.ifa_name.is_null() {
+                            ""
+                        } else {
+                            unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+                                .to_str()
+                                .unwrap_or("")
+                        };
+                        let virtual_or_cell = is_virtual_or_cellular_iface(iface_name);
+                        let rank = if !virtual_or_cell
+                            && is_primary_lan_iface(iface_name)
+                            && ip.is_private()
+                        {
+                            0
+                        } else if !virtual_or_cell && ip.is_private() {
+                            1
+                        } else if !virtual_or_cell {
+                            2
+                        } else {
+                            3
+                        };
+                        let mut bcast = None;
+                        if !virtual_or_cell
+                            && (ifa.ifa_flags as i32 & libc::IFF_BROADCAST) != 0
+                            && !ifa.ifa_netmask.is_null()
+                            && i32::from(unsafe { (*ifa.ifa_netmask).sa_family }) == libc::AF_INET
+                        {
+                            let msin = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+                            let mask = u32::from_be(msin.sin_addr.s_addr);
+                            if mask != 0 && mask != u32::MAX {
+                                let candidate = Ipv4Addr::from(u32::from(ip) | !mask);
+                                if !candidate.is_loopback()
+                                    && !candidate.is_unspecified()
+                                    && !candidate.is_link_local()
+                                {
+                                    bcast = Some(candidate);
+                                }
+                            }
+                        }
+                        if let Some(existing) = entries.iter_mut().find(|(eip, _, _)| *eip == ip) {
+                            if rank < existing.2 {
+                                existing.2 = rank;
+                            }
+                            if existing.1.is_none() {
+                                existing.1 = bcast;
+                            }
+                        } else {
+                            entries.push((ip, bcast, rank));
+                        }
                     }
                 }
                 cur = ifa.ifa_next;
@@ -2539,31 +2691,330 @@ pub fn local_lan_ipv4_addresses() -> Vec<Ipv4Addr> {
             unsafe { libc::freeifaddrs(ifap) };
         }
     }
-    addrs
+    if entries.is_empty()
+        && let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("192.0.2.1:80").is_ok()
+        && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
+    {
+        let ip = *v4.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+            entries.push((ip, None, 1));
+        }
+    }
+    entries.sort_by_key(|(ip, _, rank)| (*rank, *ip));
+    entries
 }
 
-/// Discovers nearby `_hitode-sync._tcp` devices on the local network.
+/// Lists non-loopback local IPv4 addresses suitable for LAN pairing display,
+/// preferring Wi-Fi/Ethernet LAN addresses over VPN tunnels or cellular interfaces.
+pub fn local_lan_ipv4_addresses() -> Vec<Ipv4Addr> {
+    local_lan_interfaces()
+        .into_iter()
+        .map(|(ip, _, _)| ip)
+        .collect()
+}
+
+fn local_lan_broadcast_targets(port: u16) -> Vec<SocketAddrV4> {
+    let mut targets: Vec<SocketAddrV4> = Vec::new();
+    for (_, bcast, rank) in local_lan_interfaces() {
+        if rank <= 2
+            && let Some(addr) = bcast
+        {
+            let target = SocketAddrV4::new(addr, port);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    let global = SocketAddrV4::new(Ipv4Addr::BROADCAST, port);
+    if !targets.contains(&global) {
+        targets.push(global);
+    }
+    targets
+}
+
+mod lan_udp {
+    use super::{
+        DiscoveredPeer, LAN_DISCOVERY_PROBE_PREFIX, LAN_PROTOCOL_VERSION,
+        local_lan_broadcast_targets, short_fingerprint,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[derive(Serialize, Deserialize)]
+    struct UdpDiscoveryReply {
+        v: u32,
+        fp: String,
+        p: String,
+        port: u16,
+    }
+
+    #[cfg(unix)]
+    fn bind_responder_socket(port: u16) -> io::Result<UdpSocket> {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: standard POSIX UDP socket creation + setsockopt + bind.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+            let yes: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&raw const yes).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&raw const yes).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                addr.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = port.to_be();
+            addr.sin_addr = libc::in_addr { s_addr: 0 };
+            if libc::bind(
+                fd,
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) != 0
+            {
+                let err = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            Ok(UdpSocket::from_raw_fd(fd))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn bind_responder_socket(port: u16) -> io::Result<UdpSocket> {
+        UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+    }
+
+    pub(super) fn start_responder_on(
+        tcp_port: u16,
+        fingerprint_short: String,
+        platform: &'static str,
+        stop: Arc<AtomicBool>,
+        discovery_port: u16,
+    ) -> Option<(u16, thread::JoinHandle<()>)> {
+        let sock = bind_responder_socket(discovery_port).ok()?;
+        let bound_port = sock.local_addr().ok()?.port();
+        // Fail startup rather than spawning a thread that could block forever in Drop::join.
+        sock.set_read_timeout(Some(Duration::from_millis(80)))
+            .ok()?;
+        let self_fp8 = short_fingerprint(&fingerprint_short);
+        let reply_bytes = serde_json::to_vec(&UdpDiscoveryReply {
+            v: LAN_PROTOCOL_VERSION,
+            fp: fingerprint_short,
+            p: platform.to_owned(),
+            port: tcp_port,
+        })
+        .ok()?;
+        let handle = thread::Builder::new()
+            .name("hitode-lan-udp-disc".into())
+            .spawn(move || {
+                let mut buf = [0u8; 256];
+                while !stop.load(Ordering::Acquire) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            if n < LAN_DISCOVERY_PROBE_PREFIX.len()
+                                || &buf[..LAN_DISCOVERY_PROBE_PREFIX.len()]
+                                    != LAN_DISCOVERY_PROBE_PREFIX
+                            {
+                                continue;
+                            }
+                            if let Ok(text) = std::str::from_utf8(&buf[..n])
+                                && let Some(sender_fp) =
+                                    text.strip_prefix("HITODE-SYNC-PROBE-V2:").map(str::trim)
+                                && !sender_fp.is_empty()
+                                && sender_fp == self_fp8
+                            {
+                                continue;
+                            }
+                            let _ = sock.send_to(&reply_bytes, src);
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some((bound_port, handle))
+    }
+
+    pub(super) fn start_responder(
+        tcp_port: u16,
+        fingerprint_short: String,
+        platform: &'static str,
+        stop: Arc<AtomicBool>,
+        discovery_port: u16,
+    ) -> Option<thread::JoinHandle<()>> {
+        start_responder_on(tcp_port, fingerprint_short, platform, stop, discovery_port)
+            .map(|(_, handle)| handle)
+    }
+
+    pub(super) fn probe_peers(
+        self_fp_prefix: &str,
+        timeout: Duration,
+        discovery_port: u16,
+        explicit_targets: &[SocketAddrV4],
+    ) -> Vec<DiscoveredPeer> {
+        let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)) else {
+            return Vec::new();
+        };
+        let _ = sock.set_broadcast(true);
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+
+        let allow_loopback = !explicit_targets.is_empty();
+        let targets: Vec<SocketAddrV4> = if explicit_targets.is_empty() {
+            local_lan_broadcast_targets(discovery_port)
+        } else {
+            explicit_targets.to_vec()
+        };
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let probe_payload = format!("HITODE-SYNC-PROBE-V2:{self_fp_prefix}");
+        let send_probes = |s: &UdpSocket| -> bool {
+            let mut sent_any = false;
+            for target in &targets {
+                if s.send_to(probe_payload.as_bytes(), *target).is_ok() {
+                    sent_any = true;
+                }
+            }
+            sent_any
+        };
+        if !send_probes(&sock) {
+            // All sends failed (e.g. iOS without multicast entitlement returning EPERM):
+            // return promptly rather than waiting out the discovery window.
+            return Vec::new();
+        }
+
+        let started = Instant::now();
+        let deadline = started + timeout.min(Duration::from_millis(900));
+        let mut sent_retry = false;
+        let mut by_fp: BTreeMap<String, DiscoveredPeer> = BTreeMap::new();
+        let mut buf = [0u8; 512];
+
+        while Instant::now() < deadline {
+            if !sent_retry && started.elapsed() >= Duration::from_millis(180) {
+                sent_retry = true;
+                send_probes(&sock);
+            }
+            match sock.recv_from(&mut buf) {
+                Ok((n, SocketAddr::V4(src_v4))) => {
+                    if !allow_loopback && src_v4.ip().is_loopback() {
+                        continue;
+                    }
+                    let Ok(reply) = serde_json::from_slice::<UdpDiscoveryReply>(&buf[..n]) else {
+                        continue;
+                    };
+                    if reply.v != LAN_PROTOCOL_VERSION || reply.port == 0 || reply.fp.is_empty() {
+                        continue;
+                    }
+                    let short_fp = short_fingerprint(&reply.fp);
+                    if short_fp.is_empty() || short_fp == self_fp_prefix {
+                        continue;
+                    }
+                    let platform = if reply.p.is_empty() {
+                        "lan".to_owned()
+                    } else {
+                        reply.p
+                    };
+                    by_fp.entry(short_fp).or_insert(DiscoveredPeer {
+                        device_id: String::new(),
+                        device_name: String::new(),
+                        platform,
+                        fingerprint: reply.fp,
+                        addr: SocketAddrV4::new(*src_v4.ip(), reply.port).to_string(),
+                        paired: false,
+                    });
+                }
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        by_fp.into_values().collect()
+    }
+}
+
+fn platform_is_placeholder(p: &str) -> bool {
+    p.is_empty() || p == "lan" || p == "unknown"
+}
+
+/// Discovers nearby `_hitode-sync._tcp` devices on the local network using both
+/// platform mDNS/Bonjour/NSD and parallel UDP LAN discovery probes.
 pub fn discover_lan_peers(data_dir: &Path, timeout: Duration) -> Vec<DiscoveredPeer> {
+    discover_lan_peer_candidates(data_dir, timeout).0
+}
+
+/// Same as [`discover_lan_peers`], also returning every unique discovered endpoint
+/// per paired `device_id` so a stale mDNS entry never hides a working UDP endpoint.
+fn discover_lan_peer_candidates(
+    data_dir: &Path,
+    timeout: Duration,
+) -> (Vec<DiscoveredPeer>, BTreeMap<String, Vec<String>>) {
     let self_fp_prefix = load_or_create_signing_key(data_dir)
         .map(|sk| pubkey_fingerprint_128(&sk.verifying_key().to_bytes())[..8].to_owned())
         .unwrap_or_default();
     let cfg = load_lan_config(data_dir).unwrap_or_default();
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let raw = apple_bonjour::discover(timeout);
-    #[cfg(target_os = "android")]
-    let raw: Vec<DiscoveredPeer> = {
-        let json = crate::android::discover_lan_peers_json(timeout.as_millis() as u32);
-        serde_json::from_str(&json).unwrap_or_default()
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
-    let raw: Vec<DiscoveredPeer> = {
-        let _ = timeout;
-        Vec::new()
-    };
+    let (mdns_raw, udp_raw) = thread::scope(|scope| {
+        let udp_handle = scope
+            .spawn(|| lan_udp::probe_peers(&self_fp_prefix, timeout, LAN_DISCOVERY_UDP_PORT, &[]));
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let mdns = apple_bonjour::discover(timeout, &self_fp_prefix);
+        #[cfg(target_os = "android")]
+        let mdns: Vec<DiscoveredPeer> = {
+            let json = crate::android::discover_lan_peers_json(timeout.as_millis() as u32);
+            serde_json::from_str(&json).unwrap_or_default()
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+        let mdns: Vec<DiscoveredPeer> = Vec::new();
+        let udp = udp_handle.join().unwrap_or_default();
+        (mdns, udp)
+    });
 
     let mut by_key: BTreeMap<String, DiscoveredPeer> = BTreeMap::new();
-    for mut peer in raw {
+    let mut paired_addrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for mut peer in mdns_raw.into_iter().chain(udp_raw) {
         let short_fp = short_fingerprint(&peer.fingerprint);
         if short_fp.is_empty() || short_fp == self_fp_prefix {
             continue;
@@ -2574,12 +3025,14 @@ pub fn discover_lan_peers(data_dir: &Path, timeout: Duration) -> Vec<DiscoveredP
             peer.device_id = trusted.device_id.clone();
             peer.device_name = trusted.device_name.clone();
             peer.platform = trusted.platform.clone();
-            touch_peer_seen(
-                data_dir,
-                &peer.device_id,
-                &peer.device_name,
-                Some(&peer.addr),
-            );
+            // Do NOT persist `last_addr` from unauthenticated discovery; `last_addr` is
+            // updated only after mutual Ed25519 authentication succeeds.
+            if peer.addr.contains(':') {
+                let list = paired_addrs.entry(trusted.device_id.clone()).or_default();
+                if !list.contains(&peer.addr) {
+                    list.push(peer.addr.clone());
+                }
+            }
         } else {
             peer.paired = false;
             if peer.device_id.is_empty() {
@@ -2589,14 +3042,25 @@ pub fn discover_lan_peers(data_dir: &Path, timeout: Duration) -> Vec<DiscoveredP
                 peer.device_name = format!("Hitode ({short_fp})");
             }
         }
-        by_key.entry(short_fp).or_insert(peer);
+        match by_key.get_mut(&short_fp) {
+            Some(existing) => {
+                if platform_is_placeholder(&existing.platform)
+                    && !platform_is_placeholder(&peer.platform)
+                {
+                    existing.platform = peer.platform;
+                }
+            }
+            None => {
+                by_key.insert(short_fp, peer);
+            }
+        }
     }
-    by_key.into_values().collect()
+    (by_key.into_values().collect(), paired_addrs)
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple_bonjour {
-    use super::DiscoveredPeer;
+    use super::{DiscoveredPeer, current_lan_platform, short_fingerprint};
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::Arc;
@@ -2605,6 +3069,7 @@ mod apple_bonjour {
     use std::time::{Duration, Instant};
 
     const SERVICE: &CStr = c"_hitode-sync._tcp";
+    const FLAGS_MORE_COMING: u32 = 0x1;
     const FLAGS_ADD: u32 = 0x2;
     const PROTOCOL_IPV4: u32 = 0x1;
 
@@ -2730,50 +3195,94 @@ mod apple_bonjour {
         map
     }
 
+    fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+        let deadline = Instant::now() + total;
+        while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(80));
+        }
+    }
+
     pub(super) fn start_advertise(port: u16, fingerprint_short: String, stop: Arc<AtomicBool>) {
+        extern "C" fn on_register(
+            _: ServiceRef,
+            _: u32,
+            error: i32,
+            _: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+            context: *mut c_void,
+        ) {
+            if error != 0 && !context.is_null() {
+                unsafe {
+                    *context.cast::<i32>() = error;
+                }
+            }
+        }
         let _ = thread::Builder::new()
             .name("hitode-lan-bonjour".into())
             .spawn(move || {
-                let txt = encode_txt(&[("v", "2"), ("fp", &fingerprint_short)]);
+                let txt = encode_txt(&[
+                    ("v", "2"),
+                    ("fp", &fingerprint_short),
+                    ("p", current_lan_platform()),
+                ]);
                 let instance_name = CString::new(format!(
                     "hitode-{}",
                     &fingerprint_short[..8.min(fingerprint_short.len())]
                 ))
                 .unwrap_or_else(|_| c"hitode".to_owned());
-                let mut sd: ServiceRef = std::ptr::null_mut();
-                // SAFETY: all pointers live through registration; `sd` is deallocated before return.
-                let err = unsafe {
-                    DNSServiceRegister(
-                        &mut sd,
-                        0,
-                        0,
-                        instance_name.as_ptr(),
-                        SERVICE.as_ptr(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        port.to_be(),
-                        txt.len() as u16,
-                        txt.as_ptr(),
-                        None,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if err != 0 || sd.is_null() {
-                    return;
-                }
-                let fd = unsafe { DNSServiceRefSockFD(sd) };
+
                 while !stop.load(Ordering::Acquire) {
-                    let mut pfd = libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
+                    let mut sd: ServiceRef = std::ptr::null_mut();
+                    let mut async_err: i32 = 0;
+                    // SAFETY: all pointers live through registration; `sd` is deallocated before retry/return.
+                    let err = unsafe {
+                        DNSServiceRegister(
+                            &mut sd,
+                            0,
+                            0,
+                            instance_name.as_ptr(),
+                            SERVICE.as_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            port.to_be(),
+                            txt.len() as u16,
+                            txt.as_ptr(),
+                            Some(on_register),
+                            (&raw mut async_err).cast(),
+                        )
                     };
-                    let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
-                    if ready > 0 && unsafe { DNSServiceProcessResult(sd) } != 0 {
-                        break;
+                    if err != 0 || sd.is_null() {
+                        sleep_interruptible(&stop, Duration::from_millis(500));
+                        continue;
+                    }
+                    let fd = unsafe { DNSServiceRefSockFD(sd) };
+                    while !stop.load(Ordering::Acquire) {
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
+                        if ready < 0
+                            || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                        {
+                            break;
+                        }
+                        if ready > 0 && unsafe { DNSServiceProcessResult(sd) } != 0 {
+                            break;
+                        }
+                        // SAFETY: no callback executes while reading `async_err` between dispatches.
+                        if async_err != 0 {
+                            break;
+                        }
+                    }
+                    unsafe { DNSServiceRefDeallocate(sd) };
+                    if !stop.load(Ordering::Acquire) {
+                        // mDNSResponder restarted, async registration failed, or device resumed.
+                        sleep_interruptible(&stop, Duration::from_millis(500));
                     }
                 }
-                unsafe { DNSServiceRefDeallocate(sd) };
             });
     }
 
@@ -2791,28 +3300,68 @@ mod apple_bonjour {
         txt: std::collections::BTreeMap<String, String>,
     }
 
-    pub(super) fn discover(timeout: Duration) -> Vec<DiscoveredPeer> {
-        let deadline = Instant::now() + timeout;
-        let instances = browse(deadline.min(Instant::now() + Duration::from_millis(700)));
+    struct BrowseState {
+        found: Vec<FoundInstance>,
+        self_name: String,
+        got_remote_at: Option<Instant>,
+        more_coming: bool,
+    }
+
+    pub(super) fn discover(timeout: Duration, self_fp_prefix: &str) -> Vec<DiscoveredPeer> {
+        let now = Instant::now();
+        let deadline = now + timeout;
+        // Reserve at least half of `timeout` for resolve + getaddrinfo so quick
+        // pre-launch scans (e.g. 500ms) never starve peer resolution.
+        let half = timeout / 2;
+        let browse_budget = if timeout <= Duration::from_millis(300) {
+            half
+        } else {
+            half.clamp(Duration::from_millis(200), Duration::from_millis(650))
+        };
+        let instances = browse(deadline.min(now + browse_budget), self_fp_prefix);
         let mut out = Vec::new();
         for inst in instances {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            let Some(res) = resolve(&inst, Instant::now() + left.min(Duration::from_millis(400)))
+            let Some(res) = resolve(&inst, Instant::now() + left.min(Duration::from_millis(350)))
             else {
                 continue;
             };
+            if res.txt.get("v").map(String::as_str) != Some("2") {
+                continue;
+            }
             let Some(fp) = res.txt.get("fp").cloned().filter(|s| !s.is_empty()) else {
                 continue;
             };
+            if !self_fp_prefix.is_empty() && short_fingerprint(&fp) == self_fp_prefix {
+                continue;
+            }
             let left_addr = deadline.saturating_duration_since(Instant::now());
-            let Some(ip) = resolve_ipv4(
+            if left_addr.is_zero() {
+                break;
+            }
+            let ip = resolve_ipv4(
                 res.interface,
                 &res.host,
-                Instant::now() + left_addr.min(Duration::from_millis(400)),
-            ) else {
+                Instant::now() + left_addr.min(Duration::from_millis(250)),
+            )
+            .or_else(|| {
+                if res.interface == 0 {
+                    return None;
+                }
+                let retry_left = deadline.saturating_duration_since(Instant::now());
+                if retry_left.is_zero() {
+                    return None;
+                }
+                resolve_ipv4(
+                    0,
+                    &res.host,
+                    Instant::now() + retry_left.min(Duration::from_millis(250)),
+                )
+            });
+            let Some(ip) = ip else {
                 continue;
             };
             out.push(DiscoveredPeer {
@@ -2827,7 +3376,7 @@ mod apple_bonjour {
         out
     }
 
-    fn browse(deadline: Instant) -> Vec<FoundInstance> {
+    fn browse(deadline: Instant, self_fp_prefix: &str) -> Vec<FoundInstance> {
         extern "C" fn on_browse(
             _: ServiceRef,
             flags: u32,
@@ -2838,23 +3387,54 @@ mod apple_bonjour {
             domain: *const c_char,
             context: *mut c_void,
         ) {
-            if error != 0 || (flags & FLAGS_ADD) == 0 {
-                return;
-            }
-            if name.is_null() || kind.is_null() || domain.is_null() {
+            if error != 0 || name.is_null() || kind.is_null() || domain.is_null() {
                 return;
             }
             unsafe {
-                let list = &mut *context.cast::<Vec<FoundInstance>>();
-                list.push(FoundInstance {
-                    interface,
-                    name: CStr::from_ptr(name).to_owned(),
-                    kind: CStr::from_ptr(kind).to_owned(),
-                    domain: CStr::from_ptr(domain).to_owned(),
-                });
+                let state = &mut *context.cast::<BrowseState>();
+                state.more_coming = (flags & FLAGS_MORE_COMING) != 0;
+                let cname = CStr::from_ptr(name).to_owned();
+                if (flags & FLAGS_ADD) == 0 {
+                    state
+                        .found
+                        .retain(|f| !(f.interface == interface && f.name == cname));
+                    return;
+                }
+                if !state.self_name.is_empty()
+                    && cname
+                        .to_str()
+                        .is_ok_and(|s| s.eq_ignore_ascii_case(&state.self_name))
+                {
+                    return;
+                }
+                if !state
+                    .found
+                    .iter()
+                    .any(|f| f.interface == interface && f.name == cname)
+                {
+                    state.found.push(FoundInstance {
+                        interface,
+                        name: cname,
+                        kind: CStr::from_ptr(kind).to_owned(),
+                        domain: CStr::from_ptr(domain).to_owned(),
+                    });
+                }
+                if !state.more_coming {
+                    state.got_remote_at.get_or_insert_with(Instant::now);
+                }
             }
         }
-        let mut found: Vec<FoundInstance> = Vec::new();
+        let mut state = BrowseState {
+            found: Vec::new(),
+            self_name: if self_fp_prefix.is_empty() {
+                String::new()
+            } else {
+                format!("hitode-{self_fp_prefix}")
+            },
+            got_remote_at: None,
+            more_coming: false,
+        };
+        let state_ptr = &raw mut state;
         let mut sd: ServiceRef = std::ptr::null_mut();
         let err = unsafe {
             DNSServiceBrowse(
@@ -2864,14 +3444,20 @@ mod apple_bonjour {
                 SERVICE.as_ptr(),
                 std::ptr::null(),
                 on_browse,
-                (&raw mut found).cast(),
+                state_ptr.cast(),
             )
         };
         if err != 0 || sd.is_null() {
-            return found;
+            return state.found;
         }
-        poll_service(sd, deadline, || false);
-        found
+        poll_service(sd, deadline, Duration::from_millis(50), state_ptr, |st| {
+            !st.more_coming
+                && !st.found.is_empty()
+                && st
+                    .got_remote_at
+                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(120))
+        });
+        state.found
     }
 
     fn resolve(inst: &FoundInstance, deadline: Instant) -> Option<ResolvedInstance> {
@@ -2905,6 +3491,7 @@ mod apple_bonjour {
             }
         }
         let mut slot: Option<ResolvedInstance> = None;
+        let slot_ptr = &raw mut slot;
         let mut sd: ServiceRef = std::ptr::null_mut();
         let err = unsafe {
             DNSServiceResolve(
@@ -2915,17 +3502,27 @@ mod apple_bonjour {
                 inst.kind.as_ptr(),
                 inst.domain.as_ptr(),
                 on_resolve,
-                (&raw mut slot).cast(),
+                slot_ptr.cast(),
             )
         };
         if err != 0 || sd.is_null() {
             return None;
         }
-        poll_service(sd, deadline, || slot.is_some());
+        poll_service(
+            sd,
+            deadline,
+            Duration::from_millis(100),
+            slot_ptr,
+            Option::is_some,
+        );
         slot
     }
 
     fn resolve_ipv4(interface: u32, host: &CStr, deadline: Instant) -> Option<Ipv4Addr> {
+        struct AddrSlot {
+            best: Option<Ipv4Addr>,
+            more_coming: bool,
+        }
         extern "C" fn on_addr(
             _: ServiceRef,
             flags: u32,
@@ -2940,16 +3537,28 @@ mod apple_bonjour {
                 return;
             }
             unsafe {
+                let slot = &mut *context.cast::<AddrSlot>();
+                slot.more_coming = (flags & FLAGS_MORE_COMING) != 0;
                 if i32::from((*address).sa_family) == libc::AF_INET {
                     let sin = &*(address as *const libc::sockaddr_in);
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                     if !ip.is_loopback() && !ip.is_unspecified() {
-                        *context.cast::<Option<Ipv4Addr>>() = Some(ip);
+                        let replace = match slot.best {
+                            None => true,
+                            Some(prev) => prev.is_link_local() && !ip.is_link_local(),
+                        };
+                        if replace {
+                            slot.best = Some(ip);
+                        }
                     }
                 }
             }
         }
-        let mut slot: Option<Ipv4Addr> = None;
+        let mut slot = AddrSlot {
+            best: None,
+            more_coming: false,
+        };
+        let slot_ptr = &raw mut slot;
         let mut sd: ServiceRef = std::ptr::null_mut();
         let err = unsafe {
             DNSServiceGetAddrInfo(
@@ -2959,19 +3568,29 @@ mod apple_bonjour {
                 PROTOCOL_IPV4,
                 host.as_ptr(),
                 on_addr,
-                (&raw mut slot).cast(),
+                slot_ptr.cast(),
             )
         };
         if err != 0 || sd.is_null() {
             return None;
         }
-        poll_service(sd, deadline, || slot.is_some());
-        slot
+        poll_service(sd, deadline, Duration::from_millis(80), slot_ptr, |s| {
+            s.best.is_some_and(|ip| !ip.is_link_local()) || (!s.more_coming && s.best.is_some())
+        });
+        slot.best
     }
 
-    fn poll_service(sd: ServiceRef, deadline: Instant, mut done: impl FnMut() -> bool) {
+    /// Processes `sd` replies into `state` until `done` or `deadline`, then deallocates `sd`.
+    /// Replies mutate `*state` through the raw pointer, so `&*state` is only borrowed between calls.
+    fn poll_service<T>(
+        sd: ServiceRef,
+        deadline: Instant,
+        max_step: Duration,
+        state: *mut T,
+        mut done: impl FnMut(&T) -> bool,
+    ) {
         let fd = unsafe { DNSServiceRefSockFD(sd) };
-        while !done() {
+        while !done(unsafe { &*state }) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -2981,9 +3600,13 @@ mod apple_bonjour {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ms = left.as_millis().min(i32::MAX as u128) as i32;
+            let step = left.min(max_step);
+            let ms = step.as_millis().min(i32::MAX as u128) as i32;
             let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
-            if ready <= 0 || unsafe { DNSServiceProcessResult(sd) } != 0 {
+            if ready < 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            if ready > 0 && unsafe { DNSServiceProcessResult(sd) } != 0 {
                 break;
             }
         }
@@ -3017,24 +3640,23 @@ fn candidate_peer_addrs(
     data_dir: &Path,
     peers: &[TrustedPeer],
     discover_timeout: Duration,
-) -> Vec<(TrustedPeer, String)> {
-    let discovered: BTreeMap<String, String> = if !discover_timeout.is_zero() {
-        discover_lan_peers(data_dir, discover_timeout)
-            .into_iter()
-            .filter(|d| d.paired)
-            .map(|d| (d.device_id, d.addr))
-            .collect()
+) -> Vec<(TrustedPeer, Vec<String>)> {
+    let mut discovered: BTreeMap<String, Vec<String>> = if !discover_timeout.is_zero() {
+        discover_lan_peer_candidates(data_dir, discover_timeout).1
     } else {
         BTreeMap::new()
     };
     let mut out = Vec::new();
     for peer in peers {
-        if let Some(addr) = discovered.get(&peer.device_id) {
-            out.push((peer.clone(), addr.clone()));
-        } else if let Some(ref last) = peer.last_addr
+        let mut addrs = discovered.remove(&peer.device_id).unwrap_or_default();
+        if let Some(ref last) = peer.last_addr
             && last.contains(':')
+            && !addrs.contains(last)
         {
-            out.push((peer.clone(), last.clone()));
+            addrs.push(last.clone());
+        }
+        if !addrs.is_empty() {
+            out.push((peer.clone(), addrs));
         }
     }
     out
@@ -3134,9 +3756,18 @@ fn sync_game_over_lan_with_activity(
     let mut synced_peers = Vec::new();
     let mut unreachable_peers = Vec::new();
 
-    for (peer, addr) in targets {
-        match LanPeerTransport::connect(data_dir, &addr, Some(&peer.device_id), connect_timeout) {
-            Ok(transport) => match save_sync::sync_game_core_with_activity(
+    for (peer, addrs) in targets {
+        let mut connected = None;
+        for addr in &addrs {
+            if let Ok(transport) =
+                LanPeerTransport::connect(data_dir, addr, Some(&peer.device_id), connect_timeout)
+            {
+                connected = Some(transport);
+                break;
+            }
+        }
+        match connected {
+            Some(transport) => match save_sync::sync_game_core_with_activity(
                 game,
                 roots,
                 reg_io,
@@ -3157,7 +3788,7 @@ fn sync_game_over_lan_with_activity(
                     unreachable_peers.push(peer.device_name.clone());
                 }
             },
-            Err(_) => {
+            None => {
                 unreachable_peers.push(peer.device_name.clone());
             }
         }
@@ -3193,22 +3824,24 @@ pub fn resolve_conflict_over_lan(
         .cloned()
         .collect();
     let targets = candidate_peer_addrs(data_dir, &preferred, Duration::from_millis(600));
-    for (peer, addr) in targets {
-        if let Ok(transport) = LanPeerTransport::connect(
-            data_dir,
-            &addr,
-            Some(&peer.device_id),
-            Duration::from_secs(2),
-        ) {
-            return save_sync::resolve_conflict_core(
-                game,
-                conflict,
-                resolution,
-                roots,
-                reg_io,
-                &transport,
-                is_game_running,
-            );
+    for (peer, addrs) in targets {
+        for addr in &addrs {
+            if let Ok(transport) = LanPeerTransport::connect(
+                data_dir,
+                addr,
+                Some(&peer.device_id),
+                Duration::from_secs(2),
+            ) {
+                return save_sync::resolve_conflict_core(
+                    game,
+                    conflict,
+                    resolution,
+                    roots,
+                    reg_io,
+                    &transport,
+                    is_game_running,
+                );
+            }
         }
     }
     let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
@@ -3245,22 +3878,24 @@ pub fn resolve_compat_over_lan(
         preferred
     };
     let targets = candidate_peer_addrs(data_dir, &candidates, Duration::from_millis(600));
-    for (peer, addr) in targets {
-        if let Ok(transport) = LanPeerTransport::connect(
-            data_dir,
-            &addr,
-            Some(&peer.device_id),
-            Duration::from_secs(2),
-        ) {
-            return save_sync::resolve_compat_mismatch_core(
-                game,
-                mismatch,
-                resolution,
-                roots,
-                reg_io,
-                &transport,
-                is_game_running,
-            );
+    for (peer, addrs) in targets {
+        for addr in &addrs {
+            if let Ok(transport) = LanPeerTransport::connect(
+                data_dir,
+                addr,
+                Some(&peer.device_id),
+                Duration::from_secs(2),
+            ) {
+                return save_sync::resolve_compat_mismatch_core(
+                    game,
+                    mismatch,
+                    resolution,
+                    roots,
+                    reg_io,
+                    &transport,
+                    is_game_running,
+                );
+            }
         }
     }
     let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
@@ -3282,6 +3917,10 @@ pub fn resolve_compat_over_lan(
 #[derive(Default)]
 pub struct LanRuntime {
     server: Mutex<Option<LanServerHandle>>,
+    /// True while iOS has moved the app into the background; cleared only by `on_foreground`.
+    in_background: AtomicBool,
+    /// Set by `on_wake` or foreground return after background so stale sockets/Bonjour rebuild.
+    needs_restart: AtomicBool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3308,22 +3947,38 @@ impl LanRuntime {
             .server
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let pairing_active = guard
-            .as_ref()
-            .and_then(|s| s.current_pairing(data_dir))
-            .is_some();
-        let should_run = cfg.enabled && (!cfg.peers.is_empty() || pairing_active);
-        if should_run && guard.is_none() {
-            if let Ok(handle) = LanServerHandle::start(
+        if self.in_background.load(Ordering::Acquire) {
+            if let Some(server) = guard.as_ref() {
+                server.stop_pairing();
+            }
+            *guard = None;
+            return;
+        }
+        // Advertise and listen whenever LAN sync is enabled so unpaired devices
+        // can discover each other; disabling LAN sync cancels pairing and stops listening.
+        let restart = self.needs_restart.swap(false, Ordering::AcqRel);
+        if !cfg.enabled {
+            if let Some(server) = guard.as_ref() {
+                server.stop_pairing();
+            }
+            *guard = None;
+            return;
+        }
+        if restart && guard.is_some() {
+            if let Some(server) = guard.as_ref() {
+                server.stop_pairing();
+            }
+            *guard = None;
+        }
+        if guard.is_none()
+            && let Ok(handle) = LanServerHandle::start(
                 data_dir.to_path_buf(),
                 games_provider,
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 true,
-            ) {
-                *guard = Some(handle);
-            }
-        } else if !should_run && guard.is_some() {
-            *guard = None;
+            )
+        {
+            *guard = Some(handle);
         }
     }
 
@@ -3332,6 +3987,15 @@ impl LanRuntime {
             .server
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.in_background.load(Ordering::Acquire) {
+            return Err("LAN sync listener is suspended in background".into());
+        }
+        if self.needs_restart.swap(false, Ordering::AcqRel) {
+            if let Some(server) = guard.as_ref() {
+                server.stop_pairing();
+            }
+            *guard = None;
+        }
         if guard.is_none() {
             let handle = LanServerHandle::start(
                 data_dir.to_path_buf(),
@@ -3342,6 +4006,21 @@ impl LanRuntime {
             *guard = Some(handle);
         }
         Ok(())
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    fn apply_background(&self) {
+        let mut guard = self
+            .server
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.in_background.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(server) = guard.as_ref() {
+            server.stop_pairing();
+        }
+        *guard = None;
     }
 
     pub fn start_pairing(
@@ -3371,7 +4050,7 @@ impl LanRuntime {
             server.stop_pairing();
         }
         if let Ok(cfg) = load_lan_config(data_dir)
-            && (!cfg.enabled || cfg.peers.is_empty())
+            && !cfg.enabled
         {
             *guard = None;
         }
@@ -3430,6 +4109,53 @@ pub fn init_runtime(app: &tauri::AppHandle) {
     };
     let runtime = app.state::<LanRuntime>();
     runtime.sync_listener_state(&data_dir, app_games_provider(app));
+}
+
+#[cfg(target_os = "ios")]
+pub fn on_background(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let runtime = app.state::<LanRuntime>();
+    runtime.in_background.store(true, Ordering::Release);
+    runtime.needs_restart.store(true, Ordering::Release);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        app.state::<LanRuntime>().apply_background();
+    });
+}
+
+#[cfg(target_os = "ios")]
+pub fn on_foreground(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    app.state::<LanRuntime>()
+        .in_background
+        .store(false, Ordering::Release);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let Ok(data_dir) = app.path().app_data_dir() else {
+            return;
+        };
+        app.state::<LanRuntime>()
+            .sync_listener_state(&data_dir, app_games_provider(&app));
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub fn on_wake(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    app.state::<LanRuntime>()
+        .needs_restart
+        .store(true, Ordering::Release);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let Ok(data_dir) = app.path().app_data_dir() else {
+            return;
+        };
+        app.state::<LanRuntime>()
+            .sync_listener_state(&data_dir, app_games_provider(&app));
+    });
 }
 
 pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
@@ -4147,5 +4873,214 @@ mod tests {
                 .iter()
                 .any(|o| matches!(o, SetSyncOutcome::CreatedLocalSet { .. }))
         );
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_runtime_listens_before_pairing_and_recovers_after_suspend() {
+        let dev = TestPeerEnv::new("rt_life", "iPhone", "v500");
+        let runtime = LanRuntime::default();
+
+        // Enabled by default (`LanConfig::default().enabled == true`) -> listens immediately
+        // even with 0 paired peers so unpaired LAN devices can discover each other.
+        runtime.sync_listener_state(&dev.data_dir, dev.games_provider());
+        let st = runtime.status(&dev.data_dir).unwrap();
+        assert!(st.enabled);
+        assert!(st.listening);
+        assert!(st.port.is_some());
+
+        // Starting and stopping pairing keeps listener running while enabled.
+        let pairing = runtime
+            .start_pairing(&dev.data_dir, dev.games_provider(), Some(120))
+            .unwrap();
+        assert!(!pairing.code.is_empty());
+        runtime.stop_pairing(&dev.data_dir);
+        assert!(runtime.status(&dev.data_dir).unwrap().listening);
+
+        // Backgrounding cancels pairing and tears down listener; a status/sync call while
+        // still in background MUST NOT restart the listener.
+        let _pairing2 = runtime
+            .start_pairing(&dev.data_dir, dev.games_provider(), Some(120))
+            .unwrap();
+        runtime.in_background.store(true, Ordering::Release);
+        runtime.needs_restart.store(true, Ordering::Release);
+        runtime.sync_listener_state(&dev.data_dir, dev.games_provider());
+        assert!(!runtime.status(&dev.data_dir).unwrap().listening);
+        assert!(runtime.status(&dev.data_dir).unwrap().pairing.is_none());
+
+        // Returning to foreground clears `in_background` and restarts listener cleanly;
+        // a late `apply_background` MUST NOT tear down the live foreground listener.
+        runtime.in_background.store(false, Ordering::Release);
+        runtime.sync_listener_state(&dev.data_dir, dev.games_provider());
+        runtime.apply_background();
+        assert!(runtime.status(&dev.data_dir).unwrap().listening);
+
+        // Disabling LAN sync cancels an active pairing window and stops the listener.
+        let _pairing3 = runtime
+            .start_pairing(&dev.data_dir, dev.games_provider(), Some(120))
+            .unwrap();
+        set_lan_enabled(&dev.data_dir, false).unwrap();
+        runtime.sync_listener_state(&dev.data_dir, dev.games_provider());
+        let disabled = runtime.status(&dev.data_dir).unwrap();
+        assert!(!disabled.listening);
+        assert!(disabled.pairing.is_none());
+    }
+
+    // spec: HOST-SAVE-8, HOST-SAVE-9
+    #[test]
+    fn lan_pull_with_production_activity_lease_materializes_existing_set() {
+        let dev_a = TestPeerEnv::new("act_a", "Mac", "v600");
+        let dev_b = TestPeerEnv::new("act_b", "Android", "v600");
+
+        let server_b = LanServerHandle::start(
+            dev_b.data_dir.clone(),
+            dev_b.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let addr_b = format!("127.0.0.1:{}", server_b.port());
+        let sess = server_b
+            .start_pairing(&dev_b.data_dir, Duration::from_secs(60))
+            .unwrap();
+        pair_with_peer(&dev_a.data_dir, &addr_b, &sess.code, Duration::from_secs(2)).unwrap();
+
+        // Device A pushes its initial save to B's inbox, then B applies it so both share
+        // the same causal ancestor on the existing `default` save set.
+        dev_a.write_save("slot1.sav", b"initial-v1");
+        let activity_a = crate::game_storage::Activity::default();
+        let is_running_a = || activity_a.is_busy();
+        let _ = sync_game_over_lan_with_activity(
+            &dev_a.game,
+            &dev_a.roots(),
+            &NoopRegistryIo,
+            &is_running_a,
+            Some(&activity_a),
+            Duration::from_secs(2),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let activity_b = crate::game_storage::Activity::default();
+        let is_running_b = || activity_b.is_busy();
+        let _ = sync_game_over_lan_with_activity(
+            &dev_b.game,
+            &dev_b.roots(),
+            &NoopRegistryIo,
+            &is_running_b,
+            Some(&activity_b),
+            Duration::from_millis(200),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(dev_b.read_save("slot1.sav"), b"initial-v1");
+
+        // B writes a newer save and captures its head.
+        dev_b.write_save("slot1.sav", b"chapter-9-from-android");
+        save_sync::capture_active_head_after_run(
+            &dev_b.data_dir,
+            &dev_b.drive_c,
+            &dev_b.game,
+            &NoopRegistryIo,
+        );
+
+        // Production path passes BOTH `Some(&activity)` and `|| activity.is_busy()`;
+        // acquiring the lease MUST NOT cause `ApplyPull` to self-skip.
+        let summary = sync_game_over_lan_with_activity(
+            &dev_a.game,
+            &dev_a.roots(),
+            &NoopRegistryIo,
+            &is_running_a,
+            Some(&activity_a),
+            Duration::from_secs(2),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(
+            summary.report.outcomes.iter().any(|o| matches!(
+                o,
+                SetSyncOutcome::Pulled {
+                    materialized: true,
+                    ..
+                }
+            )),
+            "expected materialized pull, got {:?}",
+            summary.report.outcomes
+        );
+        assert_eq!(dev_a.read_save("slot1.sav"), b"chapter-9-from-android");
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_pairing_uri_requires_128_bit_fingerprint_and_revocation_kills_session() {
+        let host = TestPeerEnv::new("rev_host", "Mac", "v700");
+        let client = TestPeerEnv::new("rev_cli", "iOS", "v700");
+
+        // Pairing URI without a full 32-hex 128-bit fingerprint MUST be rejected.
+        assert!(
+            parse_pairing_input("hitode-pair://v1?h=127.0.0.1&p=12345&k=AAAABBBB", "").is_err()
+        );
+        assert!(
+            parse_pairing_input(
+                "hitode-pair://v1?h=127.0.0.1&p=12345&k=AAAABBBB&fp=deadbeef",
+                ""
+            )
+            .is_err()
+        );
+
+        let server = LanServerHandle::start(
+            host.data_dir.clone(),
+            host.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let sess = server
+            .start_pairing(&host.data_dir, Duration::from_secs(60))
+            .unwrap();
+        pair_with_peer(&client.data_dir, &addr, &sess.code, Duration::from_secs(2)).unwrap();
+
+        let transport =
+            LanPeerTransport::connect(&client.data_dir, &addr, None, Duration::from_secs(2))
+                .unwrap();
+        assert!(transport.list_devices().is_ok());
+
+        // Removing the peer on the host immediately revokes the already-open session.
+        let client_id = save_sync::load_or_create_device_identity(&client.data_dir)
+            .unwrap()
+            .device_id;
+        remove_trusted_peer(&host.data_dir, &client_id).unwrap();
+        assert!(transport.list_devices().is_err());
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_udp_discovery_exchanges_minimal_metadata_and_filters_self() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (udp_port, handle) = lan_udp::start_responder_on(
+            54321,
+            "0123456789abcdef".into(),
+            "android",
+            stop.clone(),
+            0,
+        )
+        .expect("bind ephemeral UDP responder");
+        let target = [SocketAddrV4::new(Ipv4Addr::LOCALHOST, udp_port)];
+
+        let peers = lan_udp::probe_peers("fedcba98", Duration::from_millis(350), udp_port, &target);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].addr, "127.0.0.1:54321");
+        assert_eq!(peers[0].platform, "android");
+        assert_eq!(short_fingerprint(&peers[0].fingerprint), "01234567");
+        assert!(peers[0].device_id.is_empty());
+        assert!(peers[0].device_name.is_empty());
+
+        // Probing with the responder's own fingerprint prefix MUST yield nothing.
+        let self_only =
+            lan_udp::probe_peers("01234567", Duration::from_millis(250), udp_port, &target);
+        assert!(self_only.is_empty());
+
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
     }
 }
