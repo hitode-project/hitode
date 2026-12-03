@@ -11,12 +11,12 @@
 //!    - `revs/<rev_id>.json`
 //!    - `devices/<device_id>/heads.json`
 //! 2. End-to-end encryption is ON by default (`encrypt: true`):
-//!    - A random 32-byte repository master key is wrapped with PBKDF2-HMAC-SHA256
-//!      (600,000 iterations) + ChaCha20-Poly1305 and stored in `repo.json`.
-//!    - Distinct HKDF-SHA256 subkeys encrypt blobs, revisions, device heads, and
-//!      keyed blob names with random 96-bit nonces and path-bound AAD (`HTE1`).
+//!    - A random 32-byte repository master key is wrapped with Argon2id
+//!      (32 MiB, t=3, p=1) + XChaCha20-Poly1305 and stored in `repo.json`.
+//!    - Distinct HKDF-SHA512 subkeys encrypt blobs, revisions, device heads, and
+//!      keyed blob names with random 192-bit nonces and path-bound AAD (`HTE2`).
 //!    - Unlocked repository ciphers are cached in memory per `(repo_id, passphrase)`
-//!      so pre-launch checks avoid repeating 600,000 PBKDF2 iterations.
+//!      so pre-launch checks avoid repeating Argon2id derivations.
 //!    - Mixing encrypted and plaintext objects in the same repository is refused.
 //! 3. Secret hygiene & transport safety:
 //!    - Credentials and passphrases live only in `saves-sync/cloud-secrets.json`
@@ -37,10 +37,13 @@ use crate::save_sync::{
     DeviceHeadsDoc, GameSyncReport, HeadFetchResult, RemoteRepoMeta, RemoteRevision,
     RepoEncryptionMeta, SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
 };
+use argon2::{
+    Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use chrono::Utc;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -50,28 +53,38 @@ use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, ETAG, HOST, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
 const CLOUD_CONFIG_VERSION: u32 = 1;
-const CLOUD_BUNDLE_VERSION: u32 = 1;
-const BUNDLE_KDF_ITERATIONS: u32 = 100_000;
-const BUNDLE_AAD: &[u8] = b"hitode-cloud-bundle:v1";
+const CLOUD_BUNDLE_VERSION: u32 = 2;
+const BUNDLE_AAD: &[u8] = b"hitode-cloud-bundle:v2";
 const MAX_BUNDLE_URI_BYTES: usize = 32 * 1024;
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const KDF_NAME: &str = "pbkdf2-sha256";
-const DEFAULT_KDF_ITERATIONS: u32 = 600_000;
-const MIN_KDF_ITERATIONS: u32 = 10_000;
-const MAX_KDF_ITERATIONS: u32 = 2_000_000;
-const ENVELOPE_MAGIC: &[u8; 4] = b"HTE1";
+const KDF_NAME: &str = "argon2id-v1";
+const DEFAULT_ARGON2_MEM_KIB: u32 = 32 * 1024;
+const MIN_ARGON2_MEM_KIB: u32 = 16 * 1024;
+const MAX_ARGON2_MEM_KIB: u32 = 128 * 1024;
+const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
+const MIN_ARGON2_ITERATIONS: u32 = 2;
+const MAX_ARGON2_ITERATIONS: u32 = 10;
+const MAX_ARGON2_WORK_KIB_ITERS: u64 = 512 * 1024;
+const DEFAULT_ARGON2_PARALLELISM: u32 = 1;
+const MIN_ARGON2_PARALLELISM: u32 = 1;
+const MAX_ARGON2_PARALLELISM: u32 = 4;
+const MIN_SALT_LEN: usize = 16;
+const MAX_SALT_LEN: usize = 64;
+const WRAPPED_MASTER_KEY_LEN: usize = 32 + 16;
+const ENVELOPE_MAGIC: &[u8; 4] = b"HTE2";
+const XNONCE_LEN: usize = 24;
 const MAX_META_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLOB_RESPONSE_BYTES: usize = MAX_BLOB_BYTES + 1024 * 1024;
 const MAX_S3_LIST_PAGES: usize = 100;
@@ -80,7 +93,7 @@ static CLOUD_STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 type UnlockedCipherCache = Mutex<HashMap<(String, [u8; 32]), RepoCipher>>;
 
 /// In-memory cache of unlocked `RepoCipher` keyed by `(repo_id, unlock_fingerprint)`
-/// so repeated pre-launch sync checks skip redundant 600k PBKDF2 derivations.
+/// so repeated pre-launch sync checks skip redundant Argon2id derivations.
 static UNLOCKED_CIPHER_CACHE: LazyLock<UnlockedCipherCache> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -300,21 +313,27 @@ fn write_secrets_atomic(path: &Path, secrets: &CloudSecrets) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut json = serde_json::to_vec(secrets).map_err(io::Error::other)?;
+    let json = Zeroizing::new(serde_json::to_vec(secrets).map_err(io::Error::other)?);
     let tmp = path.with_extension("json.tmp");
     let res = (|| -> io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         f.write_all(&json)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
         Ok(())
     })();
-    json.zeroize();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -603,7 +622,7 @@ impl Drop for CloudConfigBundle {
 
 /// Exports the saved cloud configuration (including credentials, passphrase, and pinned `repo_id`)
 /// as a portable `hitode-cloud://` transfer string for setting up another device.
-/// When `protect_code` is non-empty, the bundle is encrypted with PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305.
+/// When `protect_code` is non-empty, the bundle is encrypted with Argon2id + XChaCha20-Poly1305.
 pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Result<String, String> {
     let (cfg, sec) = {
         let _guard = lock_cloud_state();
@@ -629,35 +648,38 @@ pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Resul
         },
         known_repo_id: cfg.known_repo_id,
     };
-    let mut json = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
+    let json = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| e.to_string())?);
     let code = protect_code.map(str::trim).filter(|s| !s.is_empty());
     let encoded = if let Some(pin) = code {
         let mut salt = [0u8; 16];
-        let mut nonce_bytes = [0u8; 12];
+        let mut nonce_bytes = [0u8; XNONCE_LEN];
         getrandom::fill(&mut salt).map_err(|e| format!("generate bundle salt: {e}"))?;
         getrandom::fill(&mut nonce_bytes).map_err(|e| format!("generate bundle nonce: {e}"))?;
-        let mut key_bytes = pbkdf2_hmac_sha256(pin.as_bytes(), &salt, BUNDLE_KDF_ITERATIONS);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
-        key_bytes.zeroize();
+        let key_bytes = Zeroizing::new(argon2id_derive(
+            pin.as_bytes(),
+            &salt,
+            DEFAULT_ARGON2_MEM_KIB,
+            DEFAULT_ARGON2_ITERATIONS,
+            DEFAULT_ARGON2_PARALLELISM,
+        )?);
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(&*key_bytes));
+        drop(key_bytes);
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                XNonce::from_slice(&nonce_bytes),
                 Payload {
                     msg: &json,
                     aad: BUNDLE_AAD,
                 },
             )
             .map_err(|_| "encrypt cloud config bundle failed".to_owned())?;
-        json.zeroize();
-        let mut blob = Vec::with_capacity(16 + 12 + ct.len());
+        let mut blob = Vec::with_capacity(16 + XNONCE_LEN + ct.len());
         blob.extend_from_slice(&salt);
         blob.extend_from_slice(&nonce_bytes);
         blob.extend_from_slice(&ct);
-        format!("hitode-cloud://v1e#{}", B64URL.encode(&blob))
+        format!("hitode-cloud://v2e#{}", B64URL.encode(&blob))
     } else {
-        let out = format!("hitode-cloud://v1#{}", B64URL.encode(&json));
-        json.zeroize();
-        out
+        format!("hitode-cloud://v2#{}", B64URL.encode(&*json))
     };
     Ok(encoded)
 }
@@ -676,7 +698,7 @@ pub fn import_cloud_bundle(
     if trimmed.len() > MAX_BUNDLE_URI_BYTES {
         return Err("config string exceeds size limit".into());
     }
-    let mut json = if let Some(rest) = trimmed.strip_prefix("hitode-cloud://v1e#") {
+    let mut json = if let Some(rest) = trimmed.strip_prefix("hitode-cloud://v2e#") {
         let pin = protect_code
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -684,25 +706,31 @@ pub fn import_cloud_bundle(
         let raw = B64URL
             .decode(rest)
             .map_err(|_| "invalid Hitode cloud config string".to_owned())?;
-        if raw.len() < 16 + 12 + 16 {
+        if raw.len() < 16 + XNONCE_LEN + 16 {
             return Err("invalid Hitode cloud config string".into());
         }
         let salt = &raw[..16];
-        let nonce_bytes = &raw[16..28];
-        let ct = &raw[28..];
-        let mut key_bytes = pbkdf2_hmac_sha256(pin.as_bytes(), salt, BUNDLE_KDF_ITERATIONS);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_bytes));
+        let nonce_bytes = &raw[16..16 + XNONCE_LEN];
+        let ct = &raw[16 + XNONCE_LEN..];
+        let mut key_bytes = argon2id_derive(
+            pin.as_bytes(),
+            salt,
+            DEFAULT_ARGON2_MEM_KIB,
+            DEFAULT_ARGON2_ITERATIONS,
+            DEFAULT_ARGON2_PARALLELISM,
+        )?;
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key_bytes));
         key_bytes.zeroize();
         cipher
             .decrypt(
-                Nonce::from_slice(nonce_bytes),
+                XNonce::from_slice(nonce_bytes),
                 Payload {
                     msg: ct,
                     aad: BUNDLE_AAD,
                 },
             )
             .map_err(|_| "invalid transfer protection code or corrupted config bundle".to_owned())?
-    } else if let Some(rest) = trimmed.strip_prefix("hitode-cloud://v1#") {
+    } else if let Some(rest) = trimmed.strip_prefix("hitode-cloud://v2#") {
         B64URL
             .decode(rest)
             .map_err(|_| "invalid Hitode cloud config string".to_owned())?
@@ -886,29 +914,25 @@ fn validate_and_normalize_backend(
 }
 
 // ---------------------------------------------------------------------------
-// End-to-End Encryption (PBKDF2-HMAC-SHA256 + HKDF-SHA256 + ChaCha20-Poly1305)
+// End-to-End Encryption (Argon2id + HKDF-SHA512 + XChaCha20-Poly1305)
 // ---------------------------------------------------------------------------
 
-/// RFC 8018 PBKDF2-HMAC-SHA256 deriving a 32-byte key.
-fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut u = {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC key");
-        mac.update(salt);
-        mac.update(&1u32.to_be_bytes());
-        let out: [u8; 32] = mac.finalize().into_bytes().into();
-        out
-    };
-    let mut dk = u;
-    for _ in 1..iterations {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC key");
-        mac.update(&u);
-        u = mac.finalize().into_bytes().into();
-        for (d, b) in dk.iter_mut().zip(u.iter()) {
-            *d ^= *b;
-        }
-    }
-    u.zeroize();
-    dk
+/// RFC 9106 Argon2id v0x13 deriving a 32-byte key.
+fn argon2id_derive(
+    password: &[u8],
+    salt: &[u8],
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+) -> Result<[u8; 32], String> {
+    let params = Argon2Params::new(memory_kib, iterations, parallelism, Some(32))
+        .map_err(|e| format!("invalid Argon2id parameters: {e}"))?;
+    let argon2 = Argon2::new(Argon2Algorithm::Argon2id, Argon2Version::V0x13, params);
+    let mut dk = [0u8; 32];
+    argon2
+        .hash_password_into(password, salt, &mut dk)
+        .map_err(|e| format!("Argon2id key derivation failed: {e}"))?;
+    Ok(dk)
 }
 
 #[derive(Clone)]
@@ -930,18 +954,18 @@ impl Drop for RepoCipher {
 
 impl RepoCipher {
     fn from_master_key(master_key: &[u8; 32], repo_id: &str) -> Result<Self, String> {
-        let hk = Hkdf::<Sha256>::new(Some(repo_id.as_bytes()), master_key);
+        let hk = Hkdf::<Sha512>::new(Some(repo_id.as_bytes()), master_key);
         let mut blob_key = [0u8; 32];
         let mut blob_name_key = [0u8; 32];
         let mut rev_key = [0u8; 32];
         let mut heads_key = [0u8; 32];
-        hk.expand(b"hitode-cloud-blob-v1", &mut blob_key)
+        hk.expand(b"hitode-cloud-blob-v2", &mut blob_key)
             .map_err(|_| "HKDF blob key failed".to_owned())?;
-        hk.expand(b"hitode-cloud-blob-name-v1", &mut blob_name_key)
+        hk.expand(b"hitode-cloud-blob-name-v2", &mut blob_name_key)
             .map_err(|_| "HKDF blob name key failed".to_owned())?;
-        hk.expand(b"hitode-cloud-rev-v1", &mut rev_key)
+        hk.expand(b"hitode-cloud-rev-v2", &mut rev_key)
             .map_err(|_| "HKDF rev key failed".to_owned())?;
-        hk.expand(b"hitode-cloud-heads-v1", &mut heads_key)
+        hk.expand(b"hitode-cloud-heads-v2", &mut heads_key)
             .map_err(|_| "HKDF heads key failed".to_owned())?;
         Ok(Self {
             blob_key,
@@ -964,38 +988,48 @@ impl RepoCipher {
     fn create_repo_encryption(
         repo_id: &str,
         passphrase: &str,
+        memory_kib: u32,
         iterations: u32,
+        parallelism: u32,
     ) -> Result<(RepoEncryptionMeta, Self), String> {
         if passphrase.is_empty() {
             return Err("encryption passphrase cannot be empty".into());
         }
         let mut salt = [0u8; 16];
-        let mut nonce_bytes = [0u8; 12];
-        let mut master_key = [0u8; 32];
+        let mut nonce_bytes = [0u8; XNONCE_LEN];
+        let mut master_key = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut salt).map_err(|e| format!("generate salt: {e}"))?;
         getrandom::fill(&mut nonce_bytes).map_err(|e| format!("generate nonce: {e}"))?;
-        getrandom::fill(&mut master_key).map_err(|e| format!("generate master key: {e}"))?;
+        getrandom::fill(&mut *master_key).map_err(|e| format!("generate master key: {e}"))?;
 
-        let mut kek = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, iterations);
-        let aead = ChaCha20Poly1305::new(Key::from_slice(&kek));
-        kek.zeroize();
+        let kek = Zeroizing::new(argon2id_derive(
+            passphrase.as_bytes(),
+            &salt,
+            memory_kib,
+            iterations,
+            parallelism,
+        )?);
+        let aead = XChaCha20Poly1305::new(Key::from_slice(&*kek));
+        drop(kek);
 
-        let aad = format!("hitode-repo-mk-v1:{repo_id}");
+        let aad = format!("hitode-repo-mk-v2:{repo_id}");
         let wrapped = aead
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                XNonce::from_slice(&nonce_bytes),
                 Payload {
-                    msg: &master_key,
+                    msg: &*master_key,
                     aad: aad.as_bytes(),
                 },
             )
             .map_err(|_| "wrap master key failed".to_owned())?;
         let cipher = Self::from_master_key(&master_key, repo_id)?;
-        master_key.zeroize();
+        drop(master_key);
 
         let meta = RepoEncryptionMeta {
             kdf: KDF_NAME.into(),
+            memory_kib,
             iterations,
+            parallelism,
             salt_b64: B64.encode(salt),
             nonce_b64: B64.encode(nonce_bytes),
             wrapped_master_key_b64: B64.encode(wrapped),
@@ -1016,14 +1050,52 @@ impl RepoCipher {
         if meta.kdf != KDF_NAME {
             return Err(format!("unsupported repository KDF: {}", meta.kdf));
         }
-        if !(MIN_KDF_ITERATIONS..=MAX_KDF_ITERATIONS).contains(&meta.iterations) {
+        if !(MIN_ARGON2_MEM_KIB..=MAX_ARGON2_MEM_KIB).contains(&meta.memory_kib) {
             return Err(format!(
-                "repository KDF iterations out of safe bounds: {}",
+                "repository Argon2id memory out of safe bounds: {} KiB",
+                meta.memory_kib
+            ));
+        }
+        if !(MIN_ARGON2_ITERATIONS..=MAX_ARGON2_ITERATIONS).contains(&meta.iterations) {
+            return Err(format!(
+                "repository Argon2id iterations out of safe bounds: {}",
                 meta.iterations
+            ));
+        }
+        if u64::from(meta.memory_kib).saturating_mul(u64::from(meta.iterations))
+            > MAX_ARGON2_WORK_KIB_ITERS
+        {
+            return Err("repository Argon2id work factor exceeds safe bounds".into());
+        }
+        if !(MIN_ARGON2_PARALLELISM..=MAX_ARGON2_PARALLELISM).contains(&meta.parallelism) {
+            return Err(format!(
+                "repository Argon2id parallelism out of safe bounds: {}",
+                meta.parallelism
             ));
         }
         if passphrase.is_empty() {
             return Err("encrypted cloud repository requires your encryption passphrase".into());
+        }
+
+        // Decode and length-check all fields BEFORE checking the unlock cache or
+        // running Argon2id so corrupted/malicious repo.json entries are always rejected.
+        let salt = B64
+            .decode(&meta.salt_b64)
+            .map_err(|_| "invalid encryption salt in repo.json".to_owned())?;
+        if !(MIN_SALT_LEN..=MAX_SALT_LEN).contains(&salt.len()) {
+            return Err("invalid encryption salt length in repo.json".into());
+        }
+        let nonce_vec = B64
+            .decode(&meta.nonce_b64)
+            .map_err(|_| "invalid encryption nonce in repo.json".to_owned())?;
+        if nonce_vec.len() != XNONCE_LEN {
+            return Err("invalid encryption nonce length in repo.json".into());
+        }
+        let wrapped = B64
+            .decode(&meta.wrapped_master_key_b64)
+            .map_err(|_| "invalid wrapped master key in repo.json".to_owned())?;
+        if wrapped.len() != WRAPPED_MASTER_KEY_LEN {
+            return Err("invalid wrapped master key length in repo.json".into());
         }
 
         let cache_key = (
@@ -1039,43 +1111,36 @@ impl RepoCipher {
             return Ok(cached);
         }
 
-        let salt = B64
-            .decode(&meta.salt_b64)
-            .map_err(|_| "invalid encryption salt in repo.json".to_owned())?;
-        let nonce_vec = B64
-            .decode(&meta.nonce_b64)
-            .map_err(|_| "invalid encryption nonce in repo.json".to_owned())?;
-        if nonce_vec.len() != 12 {
-            return Err("invalid encryption nonce length in repo.json".into());
-        }
-        let wrapped = B64
-            .decode(&meta.wrapped_master_key_b64)
-            .map_err(|_| "invalid wrapped master key in repo.json".to_owned())?;
+        let kek = Zeroizing::new(argon2id_derive(
+            passphrase.as_bytes(),
+            &salt,
+            meta.memory_kib,
+            meta.iterations,
+            meta.parallelism,
+        )?);
+        let aead = XChaCha20Poly1305::new(Key::from_slice(&*kek));
+        drop(kek);
 
-        let mut kek = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, meta.iterations);
-        let aead = ChaCha20Poly1305::new(Key::from_slice(&kek));
-        kek.zeroize();
-
-        let aad = format!("hitode-repo-mk-v1:{repo_id}");
-        let mut unwrapped = aead
-            .decrypt(
-                Nonce::from_slice(&nonce_vec),
+        let aad = format!("hitode-repo-mk-v2:{repo_id}");
+        let unwrapped = Zeroizing::new(
+            aead.decrypt(
+                XNonce::from_slice(&nonce_vec),
                 Payload {
                     msg: &wrapped,
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|_| "incorrect encryption passphrase for this cloud repository".to_owned())?;
-        let mut master_key = [0u8; 32];
+            .map_err(|_| "incorrect encryption passphrase for this cloud repository".to_owned())?,
+        );
         if unwrapped.len() != 32 {
-            unwrapped.zeroize();
             return Err("invalid master key length in repo.json".into());
         }
+        let mut master_key = Zeroizing::new([0u8; 32]);
         master_key.copy_from_slice(&unwrapped);
-        unwrapped.zeroize();
+        drop(unwrapped);
 
         let cipher = Self::from_master_key(&master_key, repo_id)?;
-        master_key.zeroize();
+        drop(master_key);
         let mut cache = UNLOCKED_CIPHER_CACHE
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1092,19 +1157,19 @@ impl RepoCipher {
         aad: &str,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let mut nonce_bytes = [0u8; 12];
+        let mut nonce_bytes = [0u8; XNONCE_LEN];
         getrandom::fill(&mut nonce_bytes).map_err(|e| format!("generate object nonce: {e}"))?;
-        let aead = ChaCha20Poly1305::new(Key::from_slice(key));
+        let aead = XChaCha20Poly1305::new(Key::from_slice(key));
         let ct = aead
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                XNonce::from_slice(&nonce_bytes),
                 Payload {
                     msg: plaintext,
                     aad: aad.as_bytes(),
                 },
             )
             .map_err(|_| "object encryption failed".to_owned())?;
-        let mut out = Vec::with_capacity(ENVELOPE_MAGIC.len() + 12 + ct.len());
+        let mut out = Vec::with_capacity(ENVELOPE_MAGIC.len() + XNONCE_LEN + ct.len());
         out.extend_from_slice(ENVELOPE_MAGIC);
         out.extend_from_slice(&nonce_bytes);
         out.extend_from_slice(&ct);
@@ -1112,15 +1177,16 @@ impl RepoCipher {
     }
 
     fn decrypt_object(&self, key: &[u8; 32], aad: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
-        if bytes.len() < ENVELOPE_MAGIC.len() + 12 + 16 || &bytes[..4] != ENVELOPE_MAGIC {
+        let header_len = ENVELOPE_MAGIC.len() + XNONCE_LEN;
+        if bytes.len() < header_len + 16 || &bytes[..4] != ENVELOPE_MAGIC {
             return Err("encrypted cloud object header mismatch".into());
         }
-        let nonce = Nonce::from_slice(&bytes[4..16]);
-        let aead = ChaCha20Poly1305::new(Key::from_slice(key));
+        let nonce = XNonce::from_slice(&bytes[4..header_len]);
+        let aead = XChaCha20Poly1305::new(Key::from_slice(key));
         aead.decrypt(
             nonce,
             Payload {
-                msg: &bytes[16..],
+                msg: &bytes[header_len..],
                 aad: aad.as_bytes(),
             },
         )
@@ -1130,13 +1196,22 @@ impl RepoCipher {
     }
 }
 
+fn hash_len_prefixed(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+}
+
 fn unlock_cache_fingerprint(meta: &RepoEncryptionMeta, passphrase: &str) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"hitode-unlock-cache-v1");
+    h.update(b"hitode-unlock-cache-v2");
+    hash_len_prefixed(&mut h, meta.kdf.as_bytes());
+    h.update(meta.memory_kib.to_be_bytes());
     h.update(meta.iterations.to_be_bytes());
-    h.update(meta.salt_b64.as_bytes());
-    h.update(meta.wrapped_master_key_b64.as_bytes());
-    h.update(passphrase.as_bytes());
+    h.update(meta.parallelism.to_be_bytes());
+    hash_len_prefixed(&mut h, meta.salt_b64.as_bytes());
+    hash_len_prefixed(&mut h, meta.nonce_b64.as_bytes());
+    hash_len_prefixed(&mut h, meta.wrapped_master_key_b64.as_bytes());
+    hash_len_prefixed(&mut h, passphrase.as_bytes());
     h.finalize().into()
 }
 
@@ -1186,7 +1261,9 @@ struct CloudSyncTransport<S: CloudObjectStore> {
     known_repo_id: Option<String>,
     want_encrypt: bool,
     passphrase: Option<String>,
+    kdf_memory_kib: u32,
     kdf_iterations: u32,
+    kdf_parallelism: u32,
     cipher: Mutex<Option<RepoCipher>>,
     effective_transport_id: String,
 }
@@ -1218,7 +1295,9 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
             known_repo_id,
             want_encrypt,
             passphrase,
-            kdf_iterations: DEFAULT_KDF_ITERATIONS,
+            kdf_memory_kib: DEFAULT_ARGON2_MEM_KIB,
+            kdf_iterations: DEFAULT_ARGON2_ITERATIONS,
+            kdf_parallelism: DEFAULT_ARGON2_PARALLELISM,
             cipher: Mutex::new(None),
             effective_transport_id,
         }
@@ -1231,6 +1310,7 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
 
     #[cfg(test)]
     fn with_test_kdf_iterations(mut self, iterations: u32) -> Self {
+        self.kdf_memory_kib = MIN_ARGON2_MEM_KIB;
         self.kdf_iterations = iterations;
         self
     }
@@ -1335,8 +1415,13 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .ok_or("encryption requires a non-empty passphrase")?;
-                    let (enc, c) =
-                        RepoCipher::create_repo_encryption(&repo_id, pp, self.kdf_iterations)?;
+                    let (enc, c) = RepoCipher::create_repo_encryption(
+                        &repo_id,
+                        pp,
+                        self.kdf_memory_kib,
+                        self.kdf_iterations,
+                        self.kdf_parallelism,
+                    )?;
                     (Some(enc), Some(c))
                 } else {
                     (None, None)
@@ -3264,20 +3349,17 @@ mod tests {
 
     // spec: HOST-SAVE-10
     #[test]
-    fn pbkdf2_rfc6070_multi_iteration_vectors_sigv4_vector_and_aad() {
-        // RFC 6070 / PBKDF2-HMAC-SHA256 vectors: c=1, c=2, c=4096.
-        assert_eq!(
-            hex_bytes(&pbkdf2_hmac_sha256(b"password", b"salt", 1)),
-            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-        );
-        assert_eq!(
-            hex_bytes(&pbkdf2_hmac_sha256(b"password", b"salt", 2)),
-            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-        );
-        assert_eq!(
-            hex_bytes(&pbkdf2_hmac_sha256(b"password", b"salt", 4096)),
-            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
-        );
+    fn argon2id_kdf_bounds_sigv4_vector_and_xchacha20_aad() {
+        // RFC 9106 Argon2id deterministic output & parameter bounds checks.
+        let dk1 =
+            argon2id_derive(b"password", b"somesalt12345678", MIN_ARGON2_MEM_KIB, 2, 1).unwrap();
+        let dk2 =
+            argon2id_derive(b"password", b"somesalt12345678", MIN_ARGON2_MEM_KIB, 2, 1).unwrap();
+        let dk_other =
+            argon2id_derive(b"password2", b"somesalt12345678", MIN_ARGON2_MEM_KIB, 2, 1).unwrap();
+        assert_eq!(dk1, dk2);
+        assert_ne!(dk1, dk_other);
+        assert_eq!(hex_bytes(&dk1).len(), 64);
 
         // AWS SigV4 official S3 GET example (AWS documentation reference vector).
         let headers = vec![
@@ -3317,16 +3399,45 @@ mod tests {
             vec!["dev_1".to_owned()]
         );
 
-        // RepoCipher AAD & default encrypt=true.
+        // RepoCipher Argon2id + XChaCha20-Poly1305 AAD & default encrypt=true.
         assert!(CloudConfig::default().encrypt);
-        let (meta, cipher) =
-            RepoCipher::create_repo_encryption("repo_1", "correct-horse", 10_000).unwrap();
+        let (meta, cipher) = RepoCipher::create_repo_encryption(
+            "repo_1",
+            "correct-horse",
+            MIN_ARGON2_MEM_KIB,
+            MIN_ARGON2_ITERATIONS,
+            DEFAULT_ARGON2_PARALLELISM,
+        )
+        .unwrap();
+        assert_eq!(meta.kdf, KDF_NAME);
         assert!(RepoCipher::unlock_repo_encryption("repo_1", &meta, "wrong-pass").is_err());
+        // Out-of-bounds Argon2id parameters, combined work cap, oversized salt, and
+        // tampered nonce/wrapped key must all fail (and never hit the unlock cache).
+        let mut huge_mem = meta.clone();
+        huge_mem.memory_kib = MAX_ARGON2_MEM_KIB + 1;
+        assert!(RepoCipher::unlock_repo_encryption("repo_1", &huge_mem, "correct-horse").is_err());
+        let mut weak_mem = meta.clone();
+        weak_mem.memory_kib = MIN_ARGON2_MEM_KIB - 1;
+        assert!(RepoCipher::unlock_repo_encryption("repo_1", &weak_mem, "correct-horse").is_err());
+        let mut high_work = meta.clone();
+        high_work.memory_kib = MAX_ARGON2_MEM_KIB;
+        high_work.iterations = MAX_ARGON2_ITERATIONS;
+        assert!(RepoCipher::unlock_repo_encryption("repo_1", &high_work, "correct-horse").is_err());
+        let mut huge_salt = meta.clone();
+        huge_salt.salt_b64 = B64.encode([0x55u8; MAX_SALT_LEN + 1]);
+        assert!(RepoCipher::unlock_repo_encryption("repo_1", &huge_salt, "correct-horse").is_err());
+        let mut bad_nonce = meta.clone();
+        let mut tampered_nonce = B64.decode(&meta.nonce_b64).unwrap();
+        tampered_nonce[0] ^= 0xff;
+        bad_nonce.nonce_b64 = B64.encode(tampered_nonce);
+        assert!(RepoCipher::unlock_repo_encryption("repo_1", &bad_nonce, "correct-horse").is_err());
+
         let unlocked =
             RepoCipher::unlock_repo_encryption("repo_1", &meta, "correct-horse").unwrap();
         let ct = cipher
             .encrypt_object(&cipher.blob_key, "blob:abc", b"secret-save-bytes")
             .unwrap();
+        assert_eq!(&ct[..4], b"HTE2");
         assert!(!ct.windows(17).any(|w| w == b"secret-save-bytes"));
         assert_eq!(
             unlocked
@@ -3424,7 +3535,7 @@ mod tests {
             true,
             Some("my-secret-pass".into()),
         )
-        .with_test_kdf_iterations(10_000);
+        .with_test_kdf_iterations(MIN_ARGON2_ITERATIONS);
         save_sync::sync_game_core(&dev_c.game, &dev_c.roots(), &NoopRegistryIo, &tc, &|| false)
             .unwrap();
 
@@ -3506,7 +3617,7 @@ mod tests {
             true,
             Some("s3-passphrase".into()),
         )
-        .with_test_kdf_iterations(10_000);
+        .with_test_kdf_iterations(MIN_ARGON2_ITERATIONS);
         let tb_wrong = CloudSyncTransport::new(
             S3Store::new(
                 &ep,
@@ -3638,7 +3749,7 @@ mod tests {
 
         // Export encrypted bundle with transfer PIN and verify wrong/missing PIN fails.
         let enc_bundle = export_cloud_bundle(&dev_a.data_dir, Some("246810")).unwrap();
-        assert!(enc_bundle.starts_with("hitode-cloud://v1e#"));
+        assert!(enc_bundle.starts_with("hitode-cloud://v2e#"));
         assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, None).is_err());
         assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, Some("wrong")).is_err());
 
@@ -3664,7 +3775,7 @@ mod tests {
 
         // Plaintext bundle also round-trips cleanly.
         let plain_bundle = export_cloud_bundle(&dev_a.data_dir, None).unwrap();
-        assert!(plain_bundle.starts_with("hitode-cloud://v1#"));
+        assert!(plain_bundle.starts_with("hitode-cloud://v2#"));
         let dev_c = TestCloudDevice::new("bundle_c", "Android", "v601");
         let status_c = import_cloud_bundle(&dev_c.data_dir, &plain_bundle, None).unwrap();
         assert_eq!(status_c.known_repo_id, status_a.known_repo_id);

@@ -641,7 +641,7 @@ class MainActivity : TauriActivity() {
                 serviceName = if (shortFp.isNotEmpty()) "hitode-$shortFp" else "hitode"
                 serviceType = LAN_NSD_SERVICE_TYPE
                 port = spec.port
-                setAttribute("v", "2")
+                setAttribute("v", "3")
                 setAttribute("fp", spec.fingerprint)
                 if (spec.deviceId.isNotEmpty()) setAttribute("id", spec.deviceId)
                 if (spec.deviceName.isNotEmpty()) setAttribute("n", spec.deviceName.take(48))
@@ -807,7 +807,7 @@ class MainActivity : TauriActivity() {
             try {
                 val attrs = info.attributes ?: return
                 val ver = attrs["v"]?.let { String(it, Charsets.UTF_8) } ?: ""
-                if (ver != "2") return
+                if (ver != "3") return
                 val fp = attrs["fp"]?.let { String(it, Charsets.UTF_8) } ?: ""
                 val deviceId = attrs["id"]?.let { String(it, Charsets.UTF_8) } ?: ""
                 val dedupKey = fp.ifEmpty { deviceId }

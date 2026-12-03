@@ -259,17 +259,23 @@ jobs:
         with:
           name: macos
           path: ${{ runner.temp }}/macos
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
       - name: Sign the macOS update archive
         env:
           MACOS_UPDATE_SIGNING_KEY: ${{ secrets.MACOS_UPDATE_SIGNING_KEY }}
+          MACOS_UPDATE_MLDSA_SIGNING_KEY: ${{ secrets.MACOS_UPDATE_MLDSA_SIGNING_KEY }}
         run: |
           version="${TAG#v}"
           mkdir -p "$RUNNER_TEMP/dist"
-          python3 tools/release/sign_macos_update.py \
+          cargo run --locked -p sign-update -- sign \
             --tag "$TAG" \
             --archive "$RUNNER_TEMP/macos/Hitode-$version-macos-arm64.app.tar.gz" \
             --sig "$RUNNER_TEMP/dist/Hitode-$version-macos-arm64.app.tar.gz.sig" \
-            --key-env MACOS_UPDATE_SIGNING_KEY
+            --ed25519-key-env MACOS_UPDATE_SIGNING_KEY \
+            --mldsa-key-env MACOS_UPDATE_MLDSA_SIGNING_KEY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: macos-signed

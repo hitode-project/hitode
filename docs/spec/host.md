@@ -349,7 +349,7 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-UPDATE-2 Signed macOS in-app update
 
-**Rule**: In-app updates MUST download only HTTPS GitHub assets matching the verified release tag. An archive MUST pass Ed25519 signature, bundle metadata, and codesign checks before replacing the running bundle. Bundle replacement MUST roll back on failure.
+**Rule**: In-app updates MUST download only HTTPS GitHub assets matching the verified release tag. An archive MUST pass hybrid Ed25519 + ML-DSA-87 signature, bundle metadata, and codesign checks before replacing the running bundle. Bundle replacement MUST roll back on failure.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
@@ -464,12 +464,12 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 
 ### HOST-SAVE-9 Authenticated LAN peer synchronization
 
-**Rule**: LAN save sync MUST authenticate paired peers with Ed25519 signatures and encrypt sessions with ephemeral X25519 keys and ChaCha20-Poly1305. Pairing MUST use a short-lived CPace exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
+**Rule**: LAN save sync MUST authenticate paired peers with hybrid Ed25519 + ML-DSA-87 signatures and encrypt sessions with ephemeral X25519 + ML-KEM-1024 hybrid keys and ChaCha20-Poly1305. Pairing MUST use a short-lived hybrid CPace + ML-KEM-1024 + Argon2id exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
 **Verification**: Test
 
 ### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
 
-**Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with PBKDF2-HMAC-SHA256, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
+**Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
 **Verification**: Test
 
 ## macOS packaging

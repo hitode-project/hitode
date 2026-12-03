@@ -1,22 +1,24 @@
 //! Authenticated, encrypted peer-to-peer LAN save synchronization (HOST-SAVE-8, HOST-SAVE-9).
 //!
 //! Architecture & security properties:
-//! 1. Persistent Ed25519 device keypair (`saves-sync/lan-identity.key`, `0600` on
-//!    Unix, zeroized in memory via crate `zeroize` features, never logged or
-//!    included in reports; corrupt/unreadable key files fail explicitly instead
-//!    of silently regenerating a new identity).
-//! 2. Offline-brute-force-resistant CPace-Ristretto255 PAKE pairing:
+//! 1. Persistent hybrid Ed25519 + ML-DSA-87 device keypair (`saves-sync/lan-identity.key`,
+//!    64 bytes = 32-byte Ed25519 seed || 32-byte FIPS 204 ML-DSA-87 seed, `0600` on
+//!    Unix, zeroized in memory, never logged or included in reports; corrupt/unreadable
+//!    key files fail explicitly instead of silently regenerating a new identity).
+//! 2. Hybrid CPace-Ristretto255 + ML-KEM-1024 + Argon2id pairing:
 //!    - Active ONLY during an explicit short-lived pairing window (3 min TTL),
 //!      automatically closed after one successful pairing or 5 failed guesses.
-//!    - Derives a password-dependent Ristretto255 generator `G = H(code, nonces, ids, pubkeys)`.
-//!    - Server sends only `Yb = b * G` (no code-keyed MAC before client proof),
-//!      leaving zero offline oracle to brute-force the 8-char code.
-//!    - Pairing URI carries a 128-bit (32-hex) public key fingerprint.
-//!    - Never silently replaces an already-paired device's public key.
-//! 3. Authenticated encrypted TCP sessions:
-//!    - Mutual ephemeral X25519 DH + Ed25519 signatures over a full transcript
-//!      binding device IDs, names, ephemeral keys, and nonces, verified strictly
-//!      against `lan-peers.json`, feeding HKDF-SHA256 -> bidirectional
+//!    - Server authenticates its ephemeral ML-KEM-1024 encapsulation key with
+//!      Ed25519 + ML-DSA-87 and sends `Yb = b * G` (zero code-keyed MAC before
+//!      client proof), leaving zero offline oracle to brute-force the 8-char code.
+//!    - Pairing URI (`hitode-pair://v2?...`) carries a 128-bit (32-hex) hybrid
+//!      public-key fingerprint covering both Ed25519 and ML-DSA-87 keys.
+//!    - Never silently replaces an already-paired device's public keys.
+//! 3. Authenticated encrypted TCP sessions (Protocol v3):
+//!    - Mutual ephemeral X25519 + ML-KEM-1024 hybrid key exchange + Ed25519 and
+//!      ML-DSA-87 signatures over a full SHA-512 transcript binding device IDs,
+//!      names, ephemeral keys, KEM ciphertext, and nonces, verified strictly
+//!      against `lan-peers.json`, feeding HKDF-SHA512 -> bidirectional
 //!      `ChaCha20-Poly1305` framed streams with monotonic 64-bit nonces and
 //!      cumulative handshake deadlines (mitigating Slowloris).
 //! 4. Safe passive-peer inbox isolation:
@@ -36,6 +38,15 @@ use crate::save_sync::{
     DeviceHeadsDoc, GameSyncReport, HeadFetchResult, RemoteRepoMeta, RemoteRevision,
     SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
 };
+use argon2::{
+    Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
+};
+use aws_lc_rs::kem::{
+    Ciphertext as KemCiphertext, DecapsulationKey, EncapsulationKey, ML_KEM_1024,
+};
+use aws_lc_rs::signature::{
+    KeyPair as AwsKeyPair, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -43,7 +54,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::IsIdentity;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -60,15 +71,22 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const LAN_PROTOCOL_VERSION: u32 = 2;
+const LAN_PROTOCOL_VERSION: u32 = 3;
 const LAN_DISCOVERY_UDP_PORT: u16 = 47821;
-const LAN_DISCOVERY_PROBE_PREFIX: &[u8] = b"HITODE-SYNC-PROBE-V2";
-const LAN_CONFIG_VERSION: u32 = 1;
-const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
+const LAN_DISCOVERY_PROBE_PREFIX: &[u8] = b"HITODE-SYNC-PROBE-V3";
+const LAN_CONFIG_VERSION: u32 = 2;
+const MLKEM1024_EK_LEN: usize = 1568;
+const MLKEM1024_CT_LEN: usize = 1568;
+const MLDSA87_PK_LEN: usize = 2592;
+const MLDSA87_SIG_LEN: usize = 4627;
+const PAIR_ARGON2_MEM_KIB: u32 = 32 * 1024;
+const PAIR_ARGON2_TIME_COST: u32 = 2;
+const PAIR_ARGON2_PARALLELISM: u32 = 1;
+const MAX_HANDSHAKE_BYTES: usize = 32 * 1024;
 const MAX_FRAME_BYTES: usize = MAX_BLOB_BYTES + 256 * 1024;
 const MAX_HAS_BLOBS_BATCH: usize = 4096;
 const MAX_CONCURRENT_CONNS: usize = 8;
@@ -110,9 +128,17 @@ fn lan_inbox_head_path(data_dir: &Path, peer_id: &str) -> Result<PathBuf, String
     Ok(lan_inbox_dir(data_dir).join(peer_id).join("heads.json"))
 }
 
-/// 128-bit (32 hex chars) public key fingerprint used in pairing URIs and trust records.
-pub(crate) fn pubkey_fingerprint_128(pubkey_bytes: &[u8; 32]) -> String {
-    let digest = Sha256::digest(pubkey_bytes);
+/// 128-bit (32 hex chars) hybrid public key fingerprint covering both Ed25519
+/// and ML-DSA-87 public keys, used in pairing URIs and trust records.
+pub(crate) fn pubkey_fingerprint_128(
+    ed25519_pubkey: &[u8; 32],
+    mldsa87_pubkey: &[u8; MLDSA87_PK_LEN],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"hitode-lan-fp-v3");
+    h.update(ed25519_pubkey);
+    h.update(mldsa87_pubkey);
+    let digest = h.finalize();
     let mut out = String::with_capacity(32);
     for b in &digest[..16] {
         use std::fmt::Write as _;
@@ -126,55 +152,93 @@ pub(crate) fn short_fingerprint(fp: &str) -> String {
     fp.chars().take(8).collect()
 }
 
-/// Loads or lazily creates the persistent Ed25519 device signing key.
+pub(crate) struct HybridIdentityKey {
+    ed25519: SigningKey,
+    mldsa87: PqdsaKeyPair,
+}
+
+impl HybridIdentityKey {
+    fn from_seeds(ed_seed: &[u8; 32], ml_seed: &[u8; 32]) -> Result<Self, String> {
+        let ed25519 = SigningKey::from_bytes(ed_seed);
+        let mldsa87 = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, ml_seed)
+            .map_err(|_| "derive ML-DSA-87 device key from seed".to_owned())?;
+        Ok(Self { ed25519, mldsa87 })
+    }
+
+    pub(crate) fn ed25519_public_bytes(&self) -> [u8; 32] {
+        self.ed25519.verifying_key().to_bytes()
+    }
+
+    pub(crate) fn mldsa87_public_bytes(&self) -> [u8; MLDSA87_PK_LEN] {
+        self.mldsa87
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("ML-DSA-87 public key length")
+    }
+
+    pub(crate) fn fingerprint_128(&self) -> String {
+        pubkey_fingerprint_128(&self.ed25519_public_bytes(), &self.mldsa87_public_bytes())
+    }
+}
+
+/// Loads or lazily creates the persistent hybrid Ed25519 + ML-DSA-87 device signing
+/// keypair (`64 bytes = 32-byte Ed25519 seed || 32-byte ML-DSA-87 seed`).
 /// Fails explicitly if an existing key file is unreadable or corrupt instead of
 /// silently regenerating a new identity.
-pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<SigningKey, String> {
+pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<HybridIdentityKey, String> {
     let _guard = lock_lan_state();
     let path = lan_key_path(data_dir);
     match fs::read(&path) {
-        Ok(mut bytes) => {
-            if bytes.len() != 32 {
-                bytes.zeroize();
-                return Err("corrupt LAN identity key file (unexpected length)".into());
+        Ok(bytes) => {
+            let bytes = Zeroizing::new(bytes);
+            if bytes.len() != 64 {
+                return Err("corrupt LAN identity key file (expected 64-byte hybrid seed)".into());
             }
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&bytes);
-            bytes.zeroize();
-            let key = SigningKey::from_bytes(&seed);
-            seed.zeroize();
-            return Ok(key);
+            let mut ed_seed = Zeroizing::new([0u8; 32]);
+            let mut ml_seed = Zeroizing::new([0u8; 32]);
+            ed_seed.copy_from_slice(&bytes[..32]);
+            ml_seed.copy_from_slice(&bytes[32..64]);
+            return HybridIdentityKey::from_seeds(&ed_seed, &ml_seed);
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("read LAN identity key: {err}")),
     }
 
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| format!("generate device key: {e}"))?;
+    let mut seeds = Zeroizing::new([0u8; 64]);
+    getrandom::fill(&mut *seeds).map_err(|e| format!("generate device key: {e}"))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("key.tmp");
     let write_res = (|| -> io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        f.write_all(&seed)?;
+        f.write_all(&*seeds)?;
         f.sync_all()?;
         fs::rename(&tmp, &path)?;
         Ok(())
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
-        seed.zeroize();
         return Err(format!("save device key: {err}"));
     }
-    let key = SigningKey::from_bytes(&seed);
-    seed.zeroize();
-    Ok(key)
+    let mut ed_seed = Zeroizing::new([0u8; 32]);
+    let mut ml_seed = Zeroizing::new([0u8; 32]);
+    ed_seed.copy_from_slice(&seeds[..32]);
+    ml_seed.copy_from_slice(&seeds[32..64]);
+    HybridIdentityKey::from_seeds(&ed_seed, &ml_seed)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +248,7 @@ pub struct TrustedPeer {
     pub device_name: String,
     pub platform: String,
     pub pubkey_b64: String,
+    pub mldsa_pubkey_b64: String,
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_addr: Option<String>,
@@ -193,14 +258,27 @@ pub struct TrustedPeer {
 }
 
 impl TrustedPeer {
-    fn verifying_key(&self) -> Result<VerifyingKey, String> {
-        let bytes = B64
+    fn verifying_keys(&self) -> Result<(VerifyingKey, [u8; MLDSA87_PK_LEN]), String> {
+        let ed_bytes = B64
             .decode(&self.pubkey_b64)
-            .map_err(|_| "invalid trusted peer public key encoding".to_owned())?;
-        let arr: [u8; 32] = bytes
+            .map_err(|_| "invalid trusted peer Ed25519 public key encoding".to_owned())?;
+        let ed_arr: [u8; 32] = ed_bytes
             .try_into()
-            .map_err(|_| "invalid trusted peer public key length".to_owned())?;
-        VerifyingKey::from_bytes(&arr).map_err(|_| "invalid trusted peer Ed25519 key".to_owned())
+            .map_err(|_| "invalid trusted peer Ed25519 public key length".to_owned())?;
+        let ed_vk = VerifyingKey::from_bytes(&ed_arr)
+            .map_err(|_| "invalid trusted peer Ed25519 key".to_owned())?;
+
+        let ml_bytes = B64
+            .decode(&self.mldsa_pubkey_b64)
+            .map_err(|_| "invalid trusted peer ML-DSA-87 public key encoding".to_owned())?;
+        let ml_arr: [u8; MLDSA87_PK_LEN] = ml_bytes
+            .try_into()
+            .map_err(|_| "invalid trusted peer ML-DSA-87 public key length".to_owned())?;
+        Ok((ed_vk, ml_arr))
+    }
+
+    fn keys_match(&self, other: &Self) -> bool {
+        self.pubkey_b64 == other.pubkey_b64 && self.mldsa_pubkey_b64 == other.mldsa_pubkey_b64
     }
 }
 
@@ -269,7 +347,7 @@ fn save_preferred_port(data_dir: &Path, port: u16) {
 }
 
 /// Inserts a newly paired peer. Refuses to silently overwrite an existing peer's
-/// Ed25519 public key — the user must explicitly remove the old device first.
+/// hybrid Ed25519 + ML-DSA-87 public keys — the user must explicitly remove the old device first.
 pub fn add_trusted_peer(data_dir: &Path, peer: TrustedPeer) -> Result<TrustedPeer, String> {
     add_trusted_peer_inner(data_dir, peer, false)
 }
@@ -288,13 +366,13 @@ fn add_trusted_peer_inner(
     if !valid_id(&peer.device_id) {
         return Err("invalid peer device id".into());
     }
-    let _ = peer.verifying_key()?;
+    let _ = peer.verifying_keys()?;
     with_lan_config_mut(data_dir, |cfg| {
         if require_enabled && !cfg.enabled {
             return Err("LAN sync is disabled on this device".into());
         }
         if let Some(existing) = cfg.peers.iter_mut().find(|p| p.device_id == peer.device_id) {
-            if existing.pubkey_b64 != peer.pubkey_b64 {
+            if !existing.keys_match(&peer) {
                 return Err(
                     "this device is already paired with a different key; remove it first before re-pairing"
                         .into(),
@@ -401,11 +479,17 @@ pub struct ParsedPairingInput {
     pub expected_fingerprint: Option<String>,
 }
 
-/// Parses either a `hitode-pair://v1?h=...&p=...&k=...&fp=...` URI or separate
+impl Drop for ParsedPairingInput {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
+}
+
+/// Parses either a `hitode-pair://v2?h=...&p=...&k=...&fp=...` URI or separate
 /// `(address, code)` inputs.
 pub fn parse_pairing_input(addr_or_uri: &str, code: &str) -> Result<ParsedPairingInput, String> {
     let trimmed = addr_or_uri.trim();
-    if let Some(rest) = trimmed.strip_prefix("hitode-pair://v1?") {
+    if let Some(rest) = trimmed.strip_prefix("hitode-pair://v2?") {
         let mut host = None;
         let mut port = None;
         let mut k = None;
@@ -460,8 +544,11 @@ pub fn parse_pairing_input(addr_or_uri: &str, code: &str) -> Result<ParsedPairin
 }
 
 pub fn format_pairing_uri(host: &str, port: u16, code: &str, fingerprint_128: &str) -> String {
-    let clean_code = code.replace('-', "");
-    format!("hitode-pair://v1?h={host}&p={port}&k={clean_code}&fp={fingerprint_128}")
+    let clean_code: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    format!("hitode-pair://v2?h={host}&p={port}&k={clean_code}&fp={fingerprint_128}")
 }
 
 // ---------------------------------------------------------------------------
@@ -534,9 +621,11 @@ struct EncryptedChannel {
 }
 
 impl EncryptedChannel {
-    fn new(stream: TcpStream, send_key: [u8; 32], recv_key: [u8; 32]) -> Self {
+    fn new(stream: TcpStream, mut send_key: [u8; 32], mut recv_key: [u8; 32]) -> Self {
         let send_cipher = ChaCha20Poly1305::new(Key::from_slice(&send_key));
         let recv_cipher = ChaCha20Poly1305::new(Key::from_slice(&recv_key));
+        send_key.zeroize();
+        recv_key.zeroize();
         Self {
             stream,
             send_cipher,
@@ -619,7 +708,8 @@ impl EncryptedChannel {
 }
 
 // ---------------------------------------------------------------------------
-// Handshake messages & cryptographic derivations (CPace-Ristretto255 + X25519)
+// Handshake messages & cryptographic derivations
+// (Hybrid X25519 + ML-KEM-1024, Ed25519 + ML-DSA-87, CPace + Argon2id)
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
@@ -633,6 +723,7 @@ enum HandshakeInit {
         #[serde(default)]
         listen_port: Option<u16>,
         ephemeral_b64: String,
+        mlkem_ek_b64: String,
         nonce_b64: String,
     },
     Pair {
@@ -643,6 +734,7 @@ enum HandshakeInit {
         #[serde(default)]
         listen_port: Option<u16>,
         pubkey_b64: String,
+        mldsa_pubkey_b64: String,
         nonce_b64: String,
     },
 }
@@ -655,8 +747,10 @@ enum SyncServerReply {
         device_name: String,
         platform: String,
         ephemeral_b64: String,
+        mlkem_ct_b64: String,
         nonce_b64: String,
         signature_b64: String,
+        mldsa_signature_b64: String,
     },
     Err {
         message: String,
@@ -667,20 +761,27 @@ enum SyncServerReply {
 #[serde(rename_all = "camelCase")]
 struct SyncClientAuth {
     signature_b64: String,
+    mldsa_signature_b64: String,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 enum PairServerReply {
-    /// CPace-Ristretto255 server message: carries ONLY `Yb = b * G`, giving an
-    /// attacker zero offline brute-force oracle for the pairing code.
+    /// Hybrid CPace-Ristretto255 + ML-KEM-1024 server message: carries `Yb = b * G`
+    /// plus an ephemeral ML-KEM-1024 encapsulation key authenticated by the server's
+    /// Ed25519 + ML-DSA-87 identity keys (zero code-keyed MAC before client proof).
     Challenge {
         device_id: String,
         device_name: String,
         platform: String,
         pubkey_b64: String,
+        mldsa_pubkey_b64: String,
         nonce_b64: String,
         pake_point_b64: String,
+        mlkem_ek_b64: String,
+        challenge_signature_b64: String,
+        challenge_mldsa_signature_b64: String,
     },
     Err {
         message: String,
@@ -691,7 +792,9 @@ enum PairServerReply {
 #[serde(rename_all = "camelCase")]
 struct PairClientAuth {
     pake_point_b64: String,
+    mlkem_ct_b64: String,
     signature_b64: String,
+    mldsa_signature_b64: String,
     mac_b64: String,
 }
 
@@ -700,6 +803,7 @@ struct PairClientAuth {
 enum PairFinalReply {
     Ok {
         signature_b64: String,
+        mldsa_signature_b64: String,
         mac_b64: String,
     },
     Err {
@@ -714,6 +818,52 @@ fn gen_ephemeral_x25519() -> Result<(X25519Secret, [u8; 32]), String> {
     raw.zeroize();
     let pub_bytes = X25519PublicKey::from(&secret).to_bytes();
     Ok((secret, pub_bytes))
+}
+
+fn gen_ephemeral_mlkem1024() -> Result<(DecapsulationKey, Vec<u8>), String> {
+    let dk = DecapsulationKey::generate(&ML_KEM_1024)
+        .map_err(|_| "generate ML-KEM-1024 decapsulation key failed".to_owned())?;
+    let ek = dk
+        .encapsulation_key()
+        .map_err(|_| "derive ML-KEM-1024 encapsulation key failed".to_owned())?;
+    let ek_bytes = ek
+        .key_bytes()
+        .map_err(|_| "encode ML-KEM-1024 encapsulation key failed".to_owned())?;
+    if ek_bytes.as_ref().len() != MLKEM1024_EK_LEN {
+        return Err("unexpected ML-KEM-1024 encapsulation key length".into());
+    }
+    Ok((dk, ek_bytes.as_ref().to_vec()))
+}
+
+fn encapsulate_mlkem1024(ek_bytes: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
+    if ek_bytes.len() != MLKEM1024_EK_LEN {
+        return Err("invalid ML-KEM-1024 encapsulation key length".into());
+    }
+    let ek = EncapsulationKey::new(&ML_KEM_1024, ek_bytes)
+        .map_err(|_| "invalid ML-KEM-1024 encapsulation key".to_owned())?;
+    let (ct, ss) = ek
+        .encapsulate()
+        .map_err(|_| "ML-KEM-1024 encapsulation failed".to_owned())?;
+    if ct.as_ref().len() != MLKEM1024_CT_LEN {
+        return Err("unexpected ML-KEM-1024 ciphertext length".into());
+    }
+    let shared: [u8; 32] = ss
+        .as_ref()
+        .try_into()
+        .map_err(|_| "unexpected ML-KEM-1024 shared secret length".to_owned())?;
+    Ok((ct.as_ref().to_vec(), shared))
+}
+
+fn decapsulate_mlkem1024(dk: DecapsulationKey, ct_bytes: &[u8]) -> Result<[u8; 32], String> {
+    if ct_bytes.len() != MLKEM1024_CT_LEN {
+        return Err("invalid ML-KEM-1024 ciphertext length".into());
+    }
+    let ss = dk
+        .decapsulate(KemCiphertext::from(ct_bytes))
+        .map_err(|_| "ML-KEM-1024 decapsulation failed".to_owned())?;
+    ss.as_ref()
+        .try_into()
+        .map_err(|_| "unexpected ML-KEM-1024 shared secret length".to_owned())
 }
 
 fn gen_cpace_scalar() -> Result<Scalar, String> {
@@ -733,25 +883,33 @@ fn gen_nonce16() -> Result<[u8; 16], String> {
     Ok(n)
 }
 
-fn decode_32(b64: &str, label: &str) -> Result<[u8; 32], String> {
+fn decode_exact<const N: usize>(b64: &str, label: &str) -> Result<[u8; N], String> {
     let v = B64
         .decode(b64)
         .map_err(|_| format!("invalid {label} base64"))?;
     v.try_into().map_err(|_| format!("invalid {label} length"))
+}
+
+fn decode_vec_exact(b64: &str, expected: usize, label: &str) -> Result<Vec<u8>, String> {
+    let v = B64
+        .decode(b64)
+        .map_err(|_| format!("invalid {label} base64"))?;
+    if v.len() != expected {
+        return Err(format!("invalid {label} length"));
+    }
+    Ok(v)
+}
+
+fn decode_32(b64: &str, label: &str) -> Result<[u8; 32], String> {
+    decode_exact::<32>(b64, label)
 }
 
 fn decode_16(b64: &str, label: &str) -> Result<[u8; 16], String> {
-    let v = B64
-        .decode(b64)
-        .map_err(|_| format!("invalid {label} base64"))?;
-    v.try_into().map_err(|_| format!("invalid {label} length"))
+    decode_exact::<16>(b64, label)
 }
 
 fn decode_64(b64: &str, label: &str) -> Result<[u8; 64], String> {
-    let v = B64
-        .decode(b64)
-        .map_err(|_| format!("invalid {label} base64"))?;
-    v.try_into().map_err(|_| format!("invalid {label} length"))
+    decode_exact::<64>(b64, label)
 }
 
 fn decompress_ristretto(bytes: &[u8; 32], label: &str) -> Result<RistrettoPoint, String> {
@@ -769,8 +927,18 @@ fn hash_field(h: &mut impl Digest, data: &[u8]) {
     h.update(data);
 }
 
+fn hash_opt_port(h: &mut impl Digest, port: Option<u16>) {
+    match port {
+        None => h.update([0u8]),
+        Some(p) => {
+            h.update([1u8]);
+            h.update(p.to_be_bytes());
+        }
+    }
+}
+
 /// CPace-Ristretto255 password-dependent generator `G` bound to the pairing code,
-/// both session nonces, both device IDs, and both Ed25519 public keys.
+/// both session nonces, both device IDs, and both hybrid public keys.
 #[allow(clippy::too_many_arguments)]
 fn cpace_generator(
     code: &str,
@@ -778,23 +946,55 @@ fn cpace_generator(
     server_nonce: &[u8; 16],
     client_id: &str,
     server_id: &str,
-    client_pub: &[u8; 32],
-    server_pub: &[u8; 32],
+    client_ed_pub: &[u8; 32],
+    client_ml_pub: &[u8; MLDSA87_PK_LEN],
+    server_ed_pub: &[u8; 32],
+    server_ml_pub: &[u8; MLDSA87_PK_LEN],
 ) -> RistrettoPoint {
     let mut h = Sha512::new();
-    h.update(b"hitode-cpace-ristretto255-v2");
+    h.update(b"hitode-cpace-ristretto255-v3");
     hash_field(&mut h, code.as_bytes());
     h.update(client_nonce);
     h.update(server_nonce);
     hash_field(&mut h, client_id.as_bytes());
     hash_field(&mut h, server_id.as_bytes());
-    h.update(client_pub);
-    h.update(server_pub);
+    h.update(client_ed_pub);
+    h.update(client_ml_pub);
+    h.update(server_ed_pub);
+    h.update(server_ml_pub);
     let mut uniform = [0u8; 64];
     uniform.copy_from_slice(&h.finalize());
     let pt = RistrettoPoint::from_uniform_bytes(&uniform);
     uniform.zeroize();
     pt
+}
+
+/// Memory-hard Argon2id derivation of the pairing code bound to both session nonces,
+/// hardening manual-code pairing even if Curve25519 were compromised.
+fn derive_pair_code_key(
+    code: &str,
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> Result<[u8; 32], String> {
+    let mut salt_hasher = Sha256::new();
+    salt_hasher.update(b"hitode-lan-pair-argon2-salt-v3");
+    salt_hasher.update(client_nonce);
+    salt_hasher.update(server_nonce);
+    let salt: [u8; 32] = salt_hasher.finalize().into();
+
+    let params = Argon2Params::new(
+        PAIR_ARGON2_MEM_KIB,
+        PAIR_ARGON2_TIME_COST,
+        PAIR_ARGON2_PARALLELISM,
+        Some(32),
+    )
+    .map_err(|e| format!("invalid pairing Argon2id params: {e}"))?;
+    let argon2 = Argon2::new(Argon2Algorithm::Argon2id, Argon2Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(code.as_bytes(), &salt, &mut out)
+        .map_err(|e| format!("pairing Argon2id failed: {e}"))?;
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -804,20 +1004,70 @@ fn sync_transcript(
     client_name: &str,
     server_name: &str,
     client_port: Option<u16>,
+    client_ed_pub: &[u8; 32],
+    client_ml_pub: &[u8; MLDSA87_PK_LEN],
+    server_ed_pub: &[u8; 32],
+    server_ml_pub: &[u8; MLDSA87_PK_LEN],
     client_eph: &[u8; 32],
     server_eph: &[u8; 32],
+    client_mlkem_ek: &[u8],
+    server_mlkem_ct: &[u8],
     client_nonce: &[u8; 16],
     server_nonce: &[u8; 16],
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"hitode-lan-sync-v2");
+) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(b"hitode-lan-sync-v3");
     hash_field(&mut h, client_id.as_bytes());
     hash_field(&mut h, server_id.as_bytes());
     hash_field(&mut h, client_name.as_bytes());
     hash_field(&mut h, server_name.as_bytes());
-    h.update(client_port.unwrap_or(0).to_be_bytes());
+    hash_opt_port(&mut h, client_port);
+    h.update(client_ed_pub);
+    h.update(client_ml_pub);
+    h.update(server_ed_pub);
+    h.update(server_ml_pub);
     h.update(client_eph);
     h.update(server_eph);
+    hash_field(&mut h, client_mlkem_ek);
+    hash_field(&mut h, server_mlkem_ct);
+    h.update(client_nonce);
+    h.update(server_nonce);
+    h.finalize().into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pair_challenge_transcript(
+    client_id: &str,
+    server_id: &str,
+    client_name: &str,
+    server_name: &str,
+    client_platform: &str,
+    server_platform: &str,
+    client_port: Option<u16>,
+    client_ed_pub: &[u8; 32],
+    client_ml_pub: &[u8; MLDSA87_PK_LEN],
+    server_ed_pub: &[u8; 32],
+    server_ml_pub: &[u8; MLDSA87_PK_LEN],
+    server_pake: &[u8; 32],
+    server_mlkem_ek: &[u8],
+    client_nonce: &[u8; 16],
+    server_nonce: &[u8; 16],
+) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(b"hitode-lan-pair-challenge-v3");
+    hash_field(&mut h, client_id.as_bytes());
+    hash_field(&mut h, server_id.as_bytes());
+    hash_field(&mut h, client_name.as_bytes());
+    hash_field(&mut h, server_name.as_bytes());
+    hash_field(&mut h, client_platform.as_bytes());
+    hash_field(&mut h, server_platform.as_bytes());
+    hash_opt_port(&mut h, client_port);
+    h.update(client_ed_pub);
+    h.update(client_ml_pub);
+    h.update(server_ed_pub);
+    h.update(server_ml_pub);
+    h.update(server_pake);
+    hash_field(&mut h, server_mlkem_ek);
     h.update(client_nonce);
     h.update(server_nonce);
     h.finalize().into()
@@ -829,69 +1079,110 @@ fn pair_transcript(
     server_id: &str,
     client_name: &str,
     server_name: &str,
-    client_pub: &[u8; 32],
-    server_pub: &[u8; 32],
+    client_platform: &str,
+    server_platform: &str,
+    client_port: Option<u16>,
+    client_ed_pub: &[u8; 32],
+    client_ml_pub: &[u8; MLDSA87_PK_LEN],
+    server_ed_pub: &[u8; 32],
+    server_ml_pub: &[u8; MLDSA87_PK_LEN],
     client_pake: &[u8; 32],
     server_pake: &[u8; 32],
+    server_mlkem_ek: &[u8],
+    client_mlkem_ct: &[u8],
     client_nonce: &[u8; 16],
     server_nonce: &[u8; 16],
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"hitode-lan-pair-cpace-v2");
+) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(b"hitode-lan-pair-hybrid-v3");
     hash_field(&mut h, client_id.as_bytes());
     hash_field(&mut h, server_id.as_bytes());
     hash_field(&mut h, client_name.as_bytes());
     hash_field(&mut h, server_name.as_bytes());
-    h.update(client_pub);
-    h.update(server_pub);
+    hash_field(&mut h, client_platform.as_bytes());
+    hash_field(&mut h, server_platform.as_bytes());
+    hash_opt_port(&mut h, client_port);
+    h.update(client_ed_pub);
+    h.update(client_ml_pub);
+    h.update(server_ed_pub);
+    h.update(server_ml_pub);
     h.update(client_pake);
     h.update(server_pake);
+    hash_field(&mut h, server_mlkem_ek);
+    hash_field(&mut h, client_mlkem_ct);
     h.update(client_nonce);
     h.update(server_nonce);
     h.finalize().into()
 }
 
-fn sign_labeled(key: &SigningKey, label: &[u8], transcript: &[u8; 32]) -> [u8; 64] {
-    let mut msg = Vec::with_capacity(label.len() + 32);
-    msg.extend_from_slice(label);
-    msg.extend_from_slice(transcript);
-    key.sign(&msg).to_bytes()
-}
-
-fn verify_labeled(
-    vk: &VerifyingKey,
+fn sign_labeled_hybrid(
+    key: &HybridIdentityKey,
     label: &[u8],
-    transcript: &[u8; 32],
-    sig_bytes: &[u8; 64],
-) -> Result<(), String> {
-    let mut msg = Vec::with_capacity(label.len() + 32);
+    transcript: &[u8; 64],
+) -> Result<([u8; 64], Vec<u8>), String> {
+    let mut msg = Vec::with_capacity(label.len() + transcript.len());
     msg.extend_from_slice(label);
     msg.extend_from_slice(transcript);
-    let sig = Signature::from_bytes(sig_bytes);
-    vk.verify(&msg, &sig)
-        .map_err(|_| "peer Ed25519 signature verification failed".to_owned())
+    let ed_sig = key.ed25519.sign(&msg).to_bytes();
+    let mut ml_sig = vec![0u8; MLDSA87_SIG_LEN];
+    let ml_len = key
+        .mldsa87
+        .sign(&msg, &mut ml_sig)
+        .map_err(|_| "ML-DSA-87 signing failed".to_owned())?;
+    if ml_len != MLDSA87_SIG_LEN {
+        return Err("unexpected ML-DSA-87 signature length".into());
+    }
+    Ok((ed_sig, ml_sig))
 }
 
-fn derive_cpace_confirm_keys(
+fn verify_labeled_hybrid(
+    ed_vk: &VerifyingKey,
+    ml_pk: &[u8; MLDSA87_PK_LEN],
+    label: &[u8],
+    transcript: &[u8; 64],
+    ed_sig_bytes: &[u8; 64],
+    ml_sig_bytes: &[u8],
+) -> Result<(), String> {
+    if ml_sig_bytes.len() != MLDSA87_SIG_LEN {
+        return Err("invalid peer ML-DSA-87 signature length".into());
+    }
+    let mut msg = Vec::with_capacity(label.len() + transcript.len());
+    msg.extend_from_slice(label);
+    msg.extend_from_slice(transcript);
+    ed_vk
+        .verify_strict(&msg, &Signature::from_bytes(ed_sig_bytes))
+        .map_err(|_| "peer Ed25519 signature verification failed".to_owned())?;
+    UnparsedPublicKey::new(&ML_DSA_87, ml_pk.as_slice())
+        .verify(&msg, ml_sig_bytes)
+        .map_err(|_| "peer ML-DSA-87 signature verification failed".to_owned())?;
+    Ok(())
+}
+
+fn derive_pair_confirm_keys(
     shared_point: &RistrettoPoint,
-    transcript: &[u8; 32],
+    mlkem_ss: &[u8; 32],
+    code_key: &[u8; 32],
+    transcript: &[u8; 64],
 ) -> Result<([u8; 32], [u8; 32]), String> {
     if shared_point.is_identity() {
         return Err("degenerate CPace shared secret".into());
     }
-    let mut ikm = shared_point.compress().to_bytes();
-    let hk = Hkdf::<Sha256>::new(Some(transcript), &ikm);
+    let mut ikm = [0u8; 96];
+    ikm[..32].copy_from_slice(&shared_point.compress().to_bytes());
+    ikm[32..64].copy_from_slice(mlkem_ss);
+    ikm[64..96].copy_from_slice(code_key);
+    let hk = Hkdf::<Sha512>::new(Some(transcript), &ikm);
     ikm.zeroize();
     let mut c2s = [0u8; 32];
     let mut s2c = [0u8; 32];
-    hk.expand(b"hitode-cpace-confirm-c2s-v2", &mut c2s)
-        .map_err(|_| "HKDF CPace c2s failed".to_owned())?;
-    hk.expand(b"hitode-cpace-confirm-s2c-v2", &mut s2c)
-        .map_err(|_| "HKDF CPace s2c failed".to_owned())?;
+    hk.expand(b"hitode-pair-confirm-c2s-v3", &mut c2s)
+        .map_err(|_| "HKDF pair c2s failed".to_owned())?;
+    hk.expand(b"hitode-pair-confirm-s2c-v3", &mut s2c)
+        .map_err(|_| "HKDF pair s2c failed".to_owned())?;
     Ok((c2s, s2c))
 }
 
-fn compute_confirm_mac(key: &[u8; 32], role: &[u8], transcript: &[u8; 32]) -> [u8; 32] {
+fn compute_confirm_mac(key: &[u8; 32], role: &[u8], transcript: &[u8; 64]) -> [u8; 32] {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
     mac.update(role);
     mac.update(transcript);
@@ -901,7 +1192,7 @@ fn compute_confirm_mac(key: &[u8; 32], role: &[u8], transcript: &[u8; 32]) -> [u
 fn verify_confirm_mac(
     key: &[u8; 32],
     role: &[u8],
-    transcript: &[u8; 32],
+    transcript: &[u8; 64],
     provided: &[u8; 32],
 ) -> bool {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
@@ -912,17 +1203,22 @@ fn verify_confirm_mac(
 
 fn derive_session_keys(
     dh: &[u8; 32],
-    transcript: &[u8; 32],
+    mlkem_ss: &[u8; 32],
+    transcript: &[u8; 64],
 ) -> Result<([u8; 32], [u8; 32]), String> {
     if dh.iter().all(|&b| b == 0) {
         return Err("invalid X25519 shared secret".into());
     }
-    let hk = Hkdf::<Sha256>::new(Some(transcript), dh);
+    let mut ikm = [0u8; 64];
+    ikm[..32].copy_from_slice(dh);
+    ikm[32..64].copy_from_slice(mlkem_ss);
+    let hk = Hkdf::<Sha512>::new(Some(transcript), &ikm);
+    ikm.zeroize();
     let mut c2s = [0u8; 32];
     let mut s2c = [0u8; 32];
-    hk.expand(b"hitode-lan-sync-c2s-v2", &mut c2s)
+    hk.expand(b"hitode-lan-sync-c2s-v3", &mut c2s)
         .map_err(|_| "HKDF expand c2s failed".to_owned())?;
-    hk.expand(b"hitode-lan-sync-s2c-v2", &mut s2c)
+    hk.expand(b"hitode-lan-sync-s2c-v3", &mut s2c)
         .map_err(|_| "HKDF expand s2c failed".to_owned())?;
     Ok((c2s, s2c))
 }
@@ -1229,13 +1525,15 @@ pub struct LanPeerTransport {
     transport_id: String,
     peer_device_id: String,
     peer_pubkey_b64: String,
+    peer_mldsa_pubkey_b64: String,
     peer_device_name: String,
     channel: Mutex<EncryptedChannel>,
 }
 
 impl LanPeerTransport {
-    /// Connects to `addr`, runs the mutual Ed25519 + X25519 handshake, verifies
-    /// the peer against `lan-peers.json`, and returns an encrypted transport.
+    /// Connects to `addr`, runs the mutual hybrid (Ed25519 + ML-DSA-87,
+    /// X25519 + ML-KEM-1024) handshake, verifies the peer against
+    /// `lan-peers.json`, and returns an encrypted transport.
     pub fn connect(
         data_dir: &Path,
         addr: &str,
@@ -1254,6 +1552,7 @@ impl LanPeerTransport {
         let signing_key = load_or_create_signing_key(data_dir)?;
         let cfg = load_lan_config(data_dir)?;
         let (eph_secret, eph_pub) = gen_ephemeral_x25519()?;
+        let (mlkem_dk, mlkem_ek) = gen_ephemeral_mlkem1024()?;
         let client_nonce = gen_nonce16()?;
 
         let init = HandshakeInit::Sync {
@@ -1263,6 +1562,7 @@ impl LanPeerTransport {
             platform: identity.platform.clone(),
             listen_port: cfg.preferred_port,
             ephemeral_b64: B64.encode(eph_pub),
+            mlkem_ek_b64: B64.encode(&mlkem_ek),
             nonce_b64: B64.encode(client_nonce),
         };
         let init_bytes = serde_json::to_vec(&init).map_err(|e| e.to_string())?;
@@ -1271,20 +1571,40 @@ impl LanPeerTransport {
         let reply_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
         let reply: SyncServerReply = serde_json::from_slice(&reply_bytes)
             .map_err(|e| format!("invalid peer handshake reply: {e}"))?;
-        let (server_id, server_name, server_eph, server_nonce, server_sig) = match reply {
+        let (
+            server_id,
+            server_name,
+            server_eph,
+            server_mlkem_ct,
+            server_nonce,
+            server_ed_sig,
+            server_ml_sig,
+        ) = match reply {
             SyncServerReply::Ok {
                 device_id,
                 device_name,
                 ephemeral_b64,
+                mlkem_ct_b64,
                 nonce_b64,
                 signature_b64,
+                mldsa_signature_b64,
                 ..
             } => (
                 device_id,
                 device_name,
                 decode_32(&ephemeral_b64, "server ephemeral")?,
+                decode_vec_exact(
+                    &mlkem_ct_b64,
+                    MLKEM1024_CT_LEN,
+                    "server ML-KEM-1024 ciphertext",
+                )?,
                 decode_16(&nonce_b64, "server nonce")?,
-                decode_64(&signature_b64, "server signature")?,
+                decode_64(&signature_b64, "server Ed25519 signature")?,
+                decode_vec_exact(
+                    &mldsa_signature_b64,
+                    MLDSA87_SIG_LEN,
+                    "server ML-DSA-87 signature",
+                )?,
             ),
             SyncServerReply::Err { message } => {
                 return Err(format!("peer rejected sync: {message}"));
@@ -1305,33 +1625,53 @@ impl LanPeerTransport {
             .find(|p| p.device_id == server_id)
             .ok_or_else(|| format!("peer {server_id} is not trusted"))?
             .clone();
-        let peer_vk = peer.verifying_key()?;
+        let (peer_ed_vk, peer_ml_pk) = peer.verifying_keys()?;
 
+        let self_ed_pub = signing_key.ed25519_public_bytes();
+        let self_ml_pub = signing_key.mldsa87_public_bytes();
+        let peer_ed_pub = peer_ed_vk.to_bytes();
         let transcript = sync_transcript(
             &identity.device_id,
             &server_id,
             &identity.device_name,
             &server_name,
             cfg.preferred_port,
+            &self_ed_pub,
+            &self_ml_pub,
+            &peer_ed_pub,
+            &peer_ml_pk,
             &eph_pub,
             &server_eph,
+            &mlkem_ek,
+            &server_mlkem_ct,
             &client_nonce,
             &server_nonce,
         );
-        verify_labeled(&peer_vk, b"server", &transcript, &server_sig)?;
+        verify_labeled_hybrid(
+            &peer_ed_vk,
+            &peer_ml_pk,
+            b"server",
+            &transcript,
+            &server_ed_sig,
+            &server_ml_sig,
+        )?;
 
-        let client_sig = sign_labeled(&signing_key, b"client", &transcript);
+        let (client_ed_sig, client_ml_sig) =
+            sign_labeled_hybrid(&signing_key, b"client", &transcript)?;
         let auth = SyncClientAuth {
-            signature_b64: B64.encode(client_sig),
+            signature_b64: B64.encode(client_ed_sig),
+            mldsa_signature_b64: B64.encode(&client_ml_sig),
         };
         let auth_bytes = serde_json::to_vec(&auth).map_err(|e| e.to_string())?;
         write_raw_frame(&mut stream, &auth_bytes, MAX_HANDSHAKE_BYTES)?;
 
-        let mut dh = eph_secret
-            .diffie_hellman(&X25519PublicKey::from(server_eph))
-            .to_bytes();
-        let (c2s, s2c) = derive_session_keys(&dh, &transcript)?;
-        dh.zeroize();
+        let dh = Zeroizing::new(
+            eph_secret
+                .diffie_hellman(&X25519PublicKey::from(server_eph))
+                .to_bytes(),
+        );
+        let mlkem_ss = Zeroizing::new(decapsulate_mlkem1024(mlkem_dk, &server_mlkem_ct)?);
+        let (c2s, s2c) = derive_session_keys(&dh, &mlkem_ss, &transcript)?;
 
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -1343,6 +1683,7 @@ impl LanPeerTransport {
             transport_id: format!("lan:{server_id}"),
             peer_device_id: server_id,
             peer_pubkey_b64: peer.pubkey_b64,
+            peer_mldsa_pubkey_b64: peer.mldsa_pubkey_b64,
             peer_device_name: if server_name.trim().is_empty() {
                 peer.device_name
             } else {
@@ -1360,7 +1701,9 @@ impl LanPeerTransport {
         let still_trusted = load_lan_config(&self.data_dir).is_ok_and(|cfg| {
             cfg.enabled
                 && cfg.peers.iter().any(|p| {
-                    p.device_id == self.peer_device_id && p.pubkey_b64 == self.peer_pubkey_b64
+                    p.device_id == self.peer_device_id
+                        && p.pubkey_b64 == self.peer_pubkey_b64
+                        && p.mldsa_pubkey_b64 == self.peer_mldsa_pubkey_b64
                 })
         });
         if !still_trusted {
@@ -1515,7 +1858,7 @@ impl SyncTransport for LanPeerTransport {
 }
 
 // ---------------------------------------------------------------------------
-// Pairing client (CPace-Ristretto255 PAKE + Mutual Ed25519 Confirmation)
+// Pairing client (Hybrid CPace-Ristretto255 + ML-KEM-1024 + Argon2id + Hybrid Sig)
 // ---------------------------------------------------------------------------
 
 pub fn pair_with_peer(
@@ -1536,7 +1879,8 @@ pub fn pair_with_peer(
         save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
     let signing_key = load_or_create_signing_key(data_dir)?;
     let cfg = load_lan_config(data_dir)?;
-    let self_pub = signing_key.verifying_key().to_bytes();
+    let self_ed_pub = signing_key.ed25519_public_bytes();
+    let self_ml_pub = signing_key.mldsa87_public_bytes();
     let client_nonce = gen_nonce16()?;
 
     let init = HandshakeInit::Pair {
@@ -1545,7 +1889,8 @@ pub fn pair_with_peer(
         device_name: identity.device_name.clone(),
         platform: identity.platform.clone(),
         listen_port: cfg.preferred_port,
-        pubkey_b64: B64.encode(self_pub),
+        pubkey_b64: B64.encode(self_ed_pub),
+        mldsa_pubkey_b64: B64.encode(self_ml_pub),
         nonce_b64: B64.encode(client_nonce),
     };
     let init_bytes = serde_json::to_vec(&init).map_err(|e| e.to_string())?;
@@ -1554,42 +1899,73 @@ pub fn pair_with_peer(
     let reply_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
     let reply: PairServerReply =
         serde_json::from_slice(&reply_bytes).map_err(|e| format!("invalid pairing reply: {e}"))?;
-    let (server_id, server_name, server_platform, server_pub, server_nonce, server_pake_bytes) =
-        match reply {
-            PairServerReply::Challenge {
-                device_id,
-                device_name,
-                platform,
-                pubkey_b64,
-                nonce_b64,
-                pake_point_b64,
-            } => (
-                device_id,
-                device_name,
-                platform,
-                decode_32(&pubkey_b64, "server pubkey")?,
-                decode_16(&nonce_b64, "server nonce")?,
-                decode_32(&pake_point_b64, "server CPace point")?,
-            ),
-            PairServerReply::Err { message } => return Err(message),
-        };
+    let (
+        server_id,
+        server_name,
+        server_platform,
+        server_ed_pub,
+        server_ml_pub,
+        server_nonce,
+        server_pake_bytes,
+        server_mlkem_ek,
+        challenge_ed_sig,
+        challenge_ml_sig,
+    ) = match reply {
+        PairServerReply::Challenge {
+            device_id,
+            device_name,
+            platform,
+            pubkey_b64,
+            mldsa_pubkey_b64,
+            nonce_b64,
+            pake_point_b64,
+            mlkem_ek_b64,
+            challenge_signature_b64,
+            challenge_mldsa_signature_b64,
+        } => (
+            device_id,
+            device_name,
+            platform,
+            decode_32(&pubkey_b64, "server Ed25519 pubkey")?,
+            decode_exact::<MLDSA87_PK_LEN>(&mldsa_pubkey_b64, "server ML-DSA-87 pubkey")?,
+            decode_16(&nonce_b64, "server nonce")?,
+            decode_32(&pake_point_b64, "server CPace point")?,
+            decode_vec_exact(
+                &mlkem_ek_b64,
+                MLKEM1024_EK_LEN,
+                "server ML-KEM-1024 encapsulation key",
+            )?,
+            decode_64(
+                &challenge_signature_b64,
+                "server challenge Ed25519 signature",
+            )?,
+            decode_vec_exact(
+                &challenge_mldsa_signature_b64,
+                MLDSA87_SIG_LEN,
+                "server challenge ML-DSA-87 signature",
+            )?,
+        ),
+        PairServerReply::Err { message } => return Err(message),
+    };
 
     if server_id == identity.device_id {
         return Err("cannot pair a device with itself".into());
     }
-    if !valid_id(&server_id) || server_name.len() > 128 {
+    if !valid_id(&server_id) || server_name.len() > 128 || server_platform.len() > 32 {
         return Err("invalid peer identity metadata".into());
     }
-    let server_vk =
-        VerifyingKey::from_bytes(&server_pub).map_err(|_| "invalid server Ed25519 key")?;
-    let fp_128 = pubkey_fingerprint_128(&server_pub);
+    let server_ed_vk =
+        VerifyingKey::from_bytes(&server_ed_pub).map_err(|_| "invalid server Ed25519 key")?;
+    let fp_128 = pubkey_fingerprint_128(&server_ed_pub, &server_ml_pub);
     if let Some(expected_fp) = parsed.expected_fingerprint.as_deref()
         && fp_128 != expected_fp
     {
         return Err("peer public key fingerprint mismatch".into());
     }
+    let server_ed_b64 = B64.encode(server_ed_pub);
+    let server_ml_b64 = B64.encode(server_ml_pub);
     if let Some(existing) = cfg.peers.iter().find(|p| p.device_id == server_id)
-        && existing.pubkey_b64 != B64.encode(server_pub)
+        && (existing.pubkey_b64 != server_ed_b64 || existing.mldsa_pubkey_b64 != server_ml_b64)
     {
         return Err(
             "this device is already paired with a different key; remove it first before re-pairing"
@@ -1597,6 +1973,34 @@ pub fn pair_with_peer(
         );
     }
 
+    let challenge_tx = pair_challenge_transcript(
+        &identity.device_id,
+        &server_id,
+        &identity.device_name,
+        &server_name,
+        &identity.platform,
+        &server_platform,
+        cfg.preferred_port,
+        &self_ed_pub,
+        &self_ml_pub,
+        &server_ed_pub,
+        &server_ml_pub,
+        &server_pake_bytes,
+        &server_mlkem_ek,
+        &client_nonce,
+        &server_nonce,
+    );
+    verify_labeled_hybrid(
+        &server_ed_vk,
+        &server_ml_pub,
+        b"pair-challenge",
+        &challenge_tx,
+        &challenge_ed_sig,
+        &challenge_ml_sig,
+    )?;
+
+    let (mlkem_ct, mlkem_ss_raw) = encapsulate_mlkem1024(&server_mlkem_ek)?;
+    let mlkem_ss = Zeroizing::new(mlkem_ss_raw);
     let yb = decompress_ristretto(&server_pake_bytes, "server CPace")?;
     let g = cpace_generator(
         &parsed.code,
@@ -1604,34 +2008,57 @@ pub fn pair_with_peer(
         &server_nonce,
         &identity.device_id,
         &server_id,
-        &self_pub,
-        &server_pub,
+        &self_ed_pub,
+        &self_ml_pub,
+        &server_ed_pub,
+        &server_ml_pub,
     );
-    let mut a = gen_cpace_scalar()?;
-    let ya_bytes = (a * g).compress().to_bytes();
-    let shared = a * yb;
-    a.zeroize();
+    let a = Zeroizing::new(gen_cpace_scalar()?);
+    let ya_bytes = (*a * g).compress().to_bytes();
+    let shared = Zeroizing::new(*a * yb);
+    drop(a);
+    let code_key = Zeroizing::new(derive_pair_code_key(
+        &parsed.code,
+        &client_nonce,
+        &server_nonce,
+    )?);
 
     let transcript = pair_transcript(
         &identity.device_id,
         &server_id,
         &identity.device_name,
         &server_name,
-        &self_pub,
-        &server_pub,
+        &identity.platform,
+        &server_platform,
+        cfg.preferred_port,
+        &self_ed_pub,
+        &self_ml_pub,
+        &server_ed_pub,
+        &server_ml_pub,
         &ya_bytes,
         &server_pake_bytes,
+        &server_mlkem_ek,
+        &mlkem_ct,
         &client_nonce,
         &server_nonce,
     );
-    let (mut k_c2s, mut k_s2c) = derive_cpace_confirm_keys(&shared, &transcript)?;
-    let client_mac = compute_confirm_mac(&k_c2s, b"cpace-c2s", &transcript);
-    k_c2s.zeroize();
-    let client_sig = sign_labeled(&signing_key, b"pair-client", &transcript);
+    let (k_c2s_raw, k_s2c_raw) =
+        derive_pair_confirm_keys(&shared, &mlkem_ss, &code_key, &transcript)?;
+    let k_c2s = Zeroizing::new(k_c2s_raw);
+    let k_s2c = Zeroizing::new(k_s2c_raw);
+    drop(shared);
+    drop(mlkem_ss);
+    drop(code_key);
+    let client_mac = compute_confirm_mac(&k_c2s, b"pair-c2s-v3", &transcript);
+    drop(k_c2s);
+    let (client_ed_sig, client_ml_sig) =
+        sign_labeled_hybrid(&signing_key, b"pair-client", &transcript)?;
 
     let auth = PairClientAuth {
         pake_point_b64: B64.encode(ya_bytes),
-        signature_b64: B64.encode(client_sig),
+        mlkem_ct_b64: B64.encode(&mlkem_ct),
+        signature_b64: B64.encode(client_ed_sig),
+        mldsa_signature_b64: B64.encode(&client_ml_sig),
         mac_b64: B64.encode(client_mac),
     };
     let auth_bytes = serde_json::to_vec(&auth).map_err(|e| e.to_string())?;
@@ -1643,19 +2070,31 @@ pub fn pair_with_peer(
     match final_reply {
         PairFinalReply::Ok {
             signature_b64,
+            mldsa_signature_b64,
             mac_b64,
         } => {
-            let server_sig = decode_64(&signature_b64, "server signature")?;
+            let server_ed_sig = decode_64(&signature_b64, "server Ed25519 signature")?;
+            let server_ml_sig = decode_vec_exact(
+                &mldsa_signature_b64,
+                MLDSA87_SIG_LEN,
+                "server ML-DSA-87 signature",
+            )?;
             let server_mac = decode_32(&mac_b64, "server mac")?;
-            let mac_ok = verify_confirm_mac(&k_s2c, b"cpace-s2c", &transcript, &server_mac);
-            k_s2c.zeroize();
+            let mac_ok = verify_confirm_mac(&k_s2c, b"pair-s2c-v3", &transcript, &server_mac);
+            drop(k_s2c);
             if !mac_ok {
-                return Err("server CPace confirmation failed".into());
+                return Err("server pairing confirmation failed".into());
             }
-            verify_labeled(&server_vk, b"pair-server", &transcript, &server_sig)?;
+            verify_labeled_hybrid(
+                &server_ed_vk,
+                &server_ml_pub,
+                b"pair-server",
+                &transcript,
+                &server_ed_sig,
+                &server_ml_sig,
+            )?;
         }
         PairFinalReply::Err { message } => {
-            k_s2c.zeroize();
             return Err(message);
         }
     }
@@ -1669,9 +2108,10 @@ pub fn pair_with_peer(
             server_name
         },
         platform: server_platform,
-        pubkey_b64: B64.encode(server_pub),
+        pubkey_b64: server_ed_b64,
+        mldsa_pubkey_b64: server_ml_b64,
         fingerprint: short_fingerprint(&fp_128),
-        last_addr: Some(parsed.addr),
+        last_addr: Some(parsed.addr.clone()),
         paired_at: now,
         last_seen_at: Some(now),
     };
@@ -1699,6 +2139,47 @@ struct ActivePairing {
     expires_instant: Instant,
     expires_at_ms: u64,
     failed_attempts: u32,
+    in_flight: bool,
+}
+
+impl Drop for ActivePairing {
+    fn drop(&mut self) {
+        self.code_display.zeroize();
+        self.code_normalized.zeroize();
+    }
+}
+
+/// Serializes pairing handshakes (at most one active attempt at a time) and
+/// guarantees `failed_attempts` is incremented if a challenge was issued and
+/// the attempt subsequently fails or aborts.
+struct PairAttemptGuard<'a> {
+    pairing: &'a Arc<Mutex<Option<ActivePairing>>>,
+    expected_code: Zeroizing<String>,
+    charge_on_drop: bool,
+    released: bool,
+}
+
+impl Drop for PairAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let mut guard = self
+            .pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sess) = guard.as_mut()
+            && sess.code_normalized == *self.expected_code
+        {
+            sess.in_flight = false;
+            if self.charge_on_drop {
+                sess.failed_attempts = sess.failed_attempts.saturating_add(1);
+                if sess.failed_attempts >= MAX_PAIR_ATTEMPTS {
+                    *guard = None;
+                }
+            }
+        }
+    }
 }
 
 pub type GamesProvider = Arc<dyn Fn() -> Vec<LibraryGame> + Send + Sync>;
@@ -1810,7 +2291,7 @@ impl LanServerHandle {
 
         let advertise_fp16 =
             if advertise_bonjour && let Ok(sk) = load_or_create_signing_key(&data_dir) {
-                let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+                let fp128 = sk.fingerprint_128();
                 Some(fp128[..16].to_owned())
             } else {
                 None
@@ -1861,7 +2342,7 @@ impl LanServerHandle {
         ttl: Duration,
     ) -> Result<PairingSessionView, String> {
         let sk = load_or_create_signing_key(data_dir)?;
-        let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+        let fp128 = sk.fingerprint_128();
         let code_display = generate_pair_code()?;
         let code_normalized = normalize_pair_code(&code_display)?;
         let expires_instant = Instant::now() + ttl;
@@ -1878,6 +2359,7 @@ impl LanServerHandle {
                 expires_instant,
                 expires_at_ms,
                 failed_attempts: 0,
+                in_flight: false,
             });
         }
 
@@ -1912,7 +2394,7 @@ impl LanServerHandle {
         drop(guard);
 
         let sk = load_or_create_signing_key(data_dir).ok()?;
-        let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+        let fp128 = sk.fingerprint_128();
         let ips = local_lan_ipv4_addresses();
         let addresses: Vec<String> = ips.iter().map(|ip| format!("{ip}:{}", self.port)).collect();
         let uri = ips
@@ -1985,6 +2467,7 @@ fn handle_incoming_connection(
             platform,
             listen_port,
             pubkey_b64,
+            mldsa_pubkey_b64,
             nonce_b64,
         } => {
             if protocol != LAN_PROTOCOL_VERSION {
@@ -2003,6 +2486,7 @@ fn handle_incoming_connection(
                 platform,
                 listen_port,
                 pubkey_b64,
+                mldsa_pubkey_b64,
                 nonce_b64,
             )
         }
@@ -2012,6 +2496,7 @@ fn handle_incoming_connection(
             device_name,
             listen_port,
             ephemeral_b64,
+            mlkem_ek_b64,
             nonce_b64,
             ..
         } => {
@@ -2030,6 +2515,7 @@ fn handle_incoming_connection(
                 device_name,
                 listen_port,
                 ephemeral_b64,
+                mlkem_ek_b64,
                 nonce_b64,
             )
         }
@@ -2065,6 +2551,7 @@ fn handle_incoming_pair(
     client_platform: String,
     client_listen_port: Option<u16>,
     client_pubkey_b64: String,
+    client_mldsa_pubkey_b64: String,
     client_nonce_b64: String,
 ) -> Result<(), String> {
     if server_stop.load(Ordering::Acquire) {
@@ -2080,7 +2567,7 @@ fn handle_incoming_pair(
         let mut guard = pairing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(sess) = guard.as_ref() else {
+        let Some(sess) = guard.as_mut() else {
             send_pair_err(stream, "pairing is not enabled on this device");
             return Err("pairing not active".into());
         };
@@ -2089,10 +2576,25 @@ fn handle_incoming_pair(
             send_pair_err(stream, "pairing session expired");
             return Err("pairing expired".into());
         }
-        sess.code_normalized.clone()
+        if sess.in_flight {
+            send_pair_err(stream, "another pairing attempt is already in progress");
+            return Err("concurrent pairing attempt rejected".into());
+        }
+        sess.in_flight = true;
+        Zeroizing::new(sess.code_normalized.clone())
+    };
+    let mut attempt_guard = PairAttemptGuard {
+        pairing,
+        expected_code: active_code.clone(),
+        charge_on_drop: false,
+        released: false,
     };
 
-    if !valid_id(&client_id) || client_name.len() > 128 {
+    if !valid_id(&client_id)
+        || client_name.len() > 128
+        || client_platform.len() > 32
+        || client_listen_port == Some(0)
+    {
         send_pair_err(stream, "invalid client identity");
         return Err("invalid client identity".into());
     }
@@ -2102,12 +2604,17 @@ fn handle_incoming_pair(
         send_pair_err(stream, "cannot pair a device with itself");
         return Err("self pairing".into());
     }
-    let client_pub = decode_32(&client_pubkey_b64, "client pubkey")?;
-    let client_vk = VerifyingKey::from_bytes(&client_pub).map_err(|_| "invalid client pubkey")?;
+    let client_ed_pub = decode_32(&client_pubkey_b64, "client Ed25519 pubkey")?;
+    let client_ed_vk =
+        VerifyingKey::from_bytes(&client_ed_pub).map_err(|_| "invalid client Ed25519 pubkey")?;
+    let client_ml_pub =
+        decode_exact::<MLDSA87_PK_LEN>(&client_mldsa_pubkey_b64, "client ML-DSA-87 pubkey")?;
     let client_nonce = decode_16(&client_nonce_b64, "client nonce")?;
 
+    let client_ed_b64 = B64.encode(client_ed_pub);
+    let client_ml_b64 = B64.encode(client_ml_pub);
     if let Some(existing) = existing_cfg.peers.iter().find(|p| p.device_id == client_id)
-        && existing.pubkey_b64 != B64.encode(client_pub)
+        && (existing.pubkey_b64 != client_ed_b64 || existing.mldsa_pubkey_b64 != client_ml_b64)
     {
         send_pair_err(
             stream,
@@ -2117,8 +2624,10 @@ fn handle_incoming_pair(
     }
 
     let signing_key = load_or_create_signing_key(data_dir)?;
-    let self_pub = signing_key.verifying_key().to_bytes();
+    let self_ed_pub = signing_key.ed25519_public_bytes();
+    let self_ml_pub = signing_key.mldsa87_public_bytes();
     let server_nonce = gen_nonce16()?;
+    let (mlkem_dk, server_mlkem_ek) = gen_ephemeral_mlkem1024()?;
 
     let g = cpace_generator(
         &active_code,
@@ -2126,77 +2635,103 @@ fn handle_incoming_pair(
         &server_nonce,
         &client_id,
         &identity.device_id,
-        &client_pub,
-        &self_pub,
+        &client_ed_pub,
+        &client_ml_pub,
+        &self_ed_pub,
+        &self_ml_pub,
     );
-    let mut b = gen_cpace_scalar()?;
-    let yb_bytes = (b * g).compress().to_bytes();
+    let b = Zeroizing::new(gen_cpace_scalar()?);
+    let yb_bytes = (*b * g).compress().to_bytes();
 
-    // Send ONLY Yb = b * G (zero code-keyed MAC before client proves knowledge of code).
+    let challenge_tx = pair_challenge_transcript(
+        &client_id,
+        &identity.device_id,
+        &client_name,
+        &identity.device_name,
+        &client_platform,
+        &identity.platform,
+        client_listen_port,
+        &client_ed_pub,
+        &client_ml_pub,
+        &self_ed_pub,
+        &self_ml_pub,
+        &yb_bytes,
+        &server_mlkem_ek,
+        &client_nonce,
+        &server_nonce,
+    );
+    let (challenge_ed_sig, challenge_ml_sig) =
+        sign_labeled_hybrid(&signing_key, b"pair-challenge", &challenge_tx)?;
+
+    // Once a challenge is issued, any subsequent abort, malformed frame, invalid
+    // signature, or wrong code counts toward the strict MAX_PAIR_ATTEMPTS lockout.
+    attempt_guard.charge_on_drop = true;
+
+    // Send Yb = b * G plus an identity-authenticated ML-KEM-1024 encapsulation key
+    // (still zero code-keyed MAC before client proves knowledge of code).
     let challenge = PairServerReply::Challenge {
         device_id: identity.device_id.clone(),
         device_name: identity.device_name.clone(),
         platform: identity.platform.clone(),
-        pubkey_b64: B64.encode(self_pub),
+        pubkey_b64: B64.encode(self_ed_pub),
+        mldsa_pubkey_b64: B64.encode(self_ml_pub),
         nonce_b64: B64.encode(server_nonce),
         pake_point_b64: B64.encode(yb_bytes),
+        mlkem_ek_b64: B64.encode(&server_mlkem_ek),
+        challenge_signature_b64: B64.encode(challenge_ed_sig),
+        challenge_mldsa_signature_b64: B64.encode(&challenge_ml_sig),
     };
     let challenge_bytes = serde_json::to_vec(&challenge).map_err(|e| e.to_string())?;
     write_raw_frame(stream, &challenge_bytes, MAX_HANDSHAKE_BYTES)?;
 
-    let auth_bytes = match read_raw_frame(stream, MAX_HANDSHAKE_BYTES, Some(deadline)) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            b.zeroize();
-            return Err(e);
-        }
-    };
-    let auth: PairClientAuth = match serde_json::from_slice(&auth_bytes) {
-        Ok(a) => a,
-        Err(e) => {
-            b.zeroize();
-            return Err(e.to_string());
-        }
-    };
+    let auth_bytes = read_raw_frame(stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
+    let auth: PairClientAuth = serde_json::from_slice(&auth_bytes).map_err(|e| e.to_string())?;
     let ya_bytes = decode_32(&auth.pake_point_b64, "client CPace point")?;
-    let client_sig = decode_64(&auth.signature_b64, "client signature")?;
+    let client_mlkem_ct = decode_vec_exact(
+        &auth.mlkem_ct_b64,
+        MLKEM1024_CT_LEN,
+        "client ML-KEM-1024 ciphertext",
+    )?;
+    let client_ed_sig = decode_64(&auth.signature_b64, "client Ed25519 signature")?;
+    let client_ml_sig = decode_vec_exact(
+        &auth.mldsa_signature_b64,
+        MLDSA87_SIG_LEN,
+        "client ML-DSA-87 signature",
+    )?;
     let client_mac = decode_32(&auth.mac_b64, "client mac")?;
-
-    let ya = decompress_ristretto(&ya_bytes, "client CPace")?;
-    let shared = b * ya;
-    b.zeroize();
 
     let transcript = pair_transcript(
         &client_id,
         &identity.device_id,
         &client_name,
         &identity.device_name,
-        &client_pub,
-        &self_pub,
+        &client_platform,
+        &identity.platform,
+        client_listen_port,
+        &client_ed_pub,
+        &client_ml_pub,
+        &self_ed_pub,
+        &self_ml_pub,
         &ya_bytes,
         &yb_bytes,
+        &server_mlkem_ek,
+        &client_mlkem_ct,
         &client_nonce,
         &server_nonce,
     );
-    let (mut k_c2s, mut k_s2c) = derive_cpace_confirm_keys(&shared, &transcript)?;
-    let mac_ok = verify_confirm_mac(&k_c2s, b"cpace-c2s", &transcript, &client_mac);
-    k_c2s.zeroize();
 
-    // Atomically check session still active and either record failure or consume on success.
-    if !mac_ok {
-        k_s2c.zeroize();
-        record_pair_failure(pairing, &active_code);
-        let reply = PairFinalReply::Err {
-            message: "pairing code mismatch".into(),
-        };
-        if let Ok(b_err) = serde_json::to_vec(&reply) {
-            let _ = write_raw_frame(stream, &b_err, MAX_HANDSHAKE_BYTES);
-        }
-        return Err("pairing code mismatch".into());
-    }
-    if verify_labeled(&client_vk, b"pair-client", &transcript, &client_sig).is_err() {
-        k_s2c.zeroize();
-        record_pair_failure(pairing, &active_code);
+    // Verify client's hybrid signatures over public transcript fields BEFORE
+    // allocating memory for Argon2id (zero code oracle, rejects forged frames cheaply).
+    if verify_labeled_hybrid(
+        &client_ed_vk,
+        &client_ml_pub,
+        b"pair-client",
+        &transcript,
+        &client_ed_sig,
+        &client_ml_sig,
+    )
+    .is_err()
+    {
         let reply = PairFinalReply::Err {
             message: "invalid client signature".into(),
         };
@@ -2204,6 +2739,37 @@ fn handle_incoming_pair(
             let _ = write_raw_frame(stream, &b_err, MAX_HANDSHAKE_BYTES);
         }
         return Err("invalid client signature".into());
+    }
+
+    let ya = decompress_ristretto(&ya_bytes, "client CPace")?;
+    let shared = Zeroizing::new(*b * ya);
+    drop(b);
+    let mlkem_ss = Zeroizing::new(decapsulate_mlkem1024(mlkem_dk, &client_mlkem_ct)?);
+    let code_key = Zeroizing::new(derive_pair_code_key(
+        &active_code,
+        &client_nonce,
+        &server_nonce,
+    )?);
+
+    let (k_c2s_raw, k_s2c_raw) =
+        derive_pair_confirm_keys(&shared, &mlkem_ss, &code_key, &transcript)?;
+    let k_c2s = Zeroizing::new(k_c2s_raw);
+    let k_s2c = Zeroizing::new(k_s2c_raw);
+    drop(shared);
+    drop(mlkem_ss);
+    drop(code_key);
+    let mac_ok = verify_confirm_mac(&k_c2s, b"pair-c2s-v3", &transcript, &client_mac);
+    drop(k_c2s);
+
+    // Atomically check session still active and either record failure or consume on success.
+    if !mac_ok {
+        let reply = PairFinalReply::Err {
+            message: "pairing code mismatch".into(),
+        };
+        if let Ok(b_err) = serde_json::to_vec(&reply) {
+            let _ = write_raw_frame(stream, &b_err, MAX_HANDSHAKE_BYTES);
+        }
+        return Err("pairing code mismatch".into());
     }
 
     // Consume (auto-close) the pairing window on successful pairing.
@@ -2215,12 +2781,11 @@ fn handle_incoming_pair(
             && load_lan_config(data_dir).is_ok_and(|c| c.enabled);
         let still_valid = still_enabled
             && guard.as_ref().is_some_and(|s| {
-                s.code_normalized == active_code
+                s.code_normalized == *active_code
                     && Instant::now() < s.expires_instant
                     && s.failed_attempts < MAX_PAIR_ATTEMPTS
             });
         if !still_valid {
-            k_s2c.zeroize();
             let reply = PairFinalReply::Err {
                 message: "pairing session expired".into(),
             };
@@ -2230,10 +2795,11 @@ fn handle_incoming_pair(
             return Err("pairing expired".into());
         }
         *guard = None;
+        attempt_guard.released = true;
     }
 
     let now = library::now();
-    let fp128 = pubkey_fingerprint_128(&client_pub);
+    let fp128 = pubkey_fingerprint_128(&client_ed_pub, &client_ml_pub);
     let peer = TrustedPeer {
         device_id: client_id,
         device_name: if client_name.trim().is_empty() {
@@ -2242,14 +2808,14 @@ fn handle_incoming_pair(
             client_name
         },
         platform: client_platform,
-        pubkey_b64: B64.encode(client_pub),
+        pubkey_b64: client_ed_b64,
+        mldsa_pubkey_b64: client_ml_b64,
         fingerprint: short_fingerprint(&fp128),
         last_addr: client_listen_port.map(|p| SocketAddr::new(peer_addr.ip(), p).to_string()),
         paired_at: now,
         last_seen_at: Some(now),
     };
     if let Err(err) = add_trusted_peer_if_enabled(data_dir, peer) {
-        k_s2c.zeroize();
         let reply = PairFinalReply::Err {
             message: err.clone(),
         };
@@ -2259,30 +2825,18 @@ fn handle_incoming_pair(
         return Err(err);
     }
 
-    let server_mac = compute_confirm_mac(&k_s2c, b"cpace-s2c", &transcript);
-    k_s2c.zeroize();
-    let server_sig = sign_labeled(&signing_key, b"pair-server", &transcript);
+    let server_mac = compute_confirm_mac(&k_s2c, b"pair-s2c-v3", &transcript);
+    drop(k_s2c);
+    let (server_ed_sig, server_ml_sig) =
+        sign_labeled_hybrid(&signing_key, b"pair-server", &transcript)?;
     let ok_bytes = serde_json::to_vec(&PairFinalReply::Ok {
-        signature_b64: B64.encode(server_sig),
+        signature_b64: B64.encode(server_ed_sig),
+        mldsa_signature_b64: B64.encode(&server_ml_sig),
         mac_b64: B64.encode(server_mac),
     })
     .map_err(|e| e.to_string())?;
     write_raw_frame(stream, &ok_bytes, MAX_HANDSHAKE_BYTES)?;
     Ok(())
-}
-
-fn record_pair_failure(pairing: &Arc<Mutex<Option<ActivePairing>>>, expected_code: &str) {
-    let mut guard = pairing
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(sess) = guard.as_mut()
-        && sess.code_normalized == expected_code
-    {
-        sess.failed_attempts = sess.failed_attempts.saturating_add(1);
-        if sess.failed_attempts >= MAX_PAIR_ATTEMPTS {
-            *guard = None;
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2297,8 +2851,13 @@ fn handle_incoming_sync(
     client_name: String,
     client_listen_port: Option<u16>,
     client_eph_b64: String,
+    client_mlkem_ek_b64: String,
     client_nonce_b64: String,
 ) -> Result<(), String> {
+    if client_listen_port == Some(0) {
+        send_sync_err(&mut stream, "invalid client listen port");
+        return Err("invalid client listen port".into());
+    }
     let cfg = load_lan_config(data_dir)?;
     if !cfg.enabled || server_stop.load(Ordering::Acquire) {
         send_sync_err(&mut stream, "LAN sync is disabled on this device");
@@ -2308,14 +2867,24 @@ fn handle_incoming_sync(
         send_sync_err(&mut stream, "untrusted peer");
         return Err("untrusted peer".into());
     };
-    let peer_vk = peer.verifying_key()?;
+    let (peer_ed_vk, peer_ml_pk) = peer.verifying_keys()?;
+    let peer_ed_pub = peer_ed_vk.to_bytes();
     let client_eph = decode_32(&client_eph_b64, "client ephemeral")?;
+    let client_mlkem_ek = decode_vec_exact(
+        &client_mlkem_ek_b64,
+        MLKEM1024_EK_LEN,
+        "client ML-KEM-1024 encapsulation key",
+    )?;
     let client_nonce = decode_16(&client_nonce_b64, "client nonce")?;
 
     let identity =
         save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
     let signing_key = load_or_create_signing_key(data_dir)?;
+    let self_ed_pub = signing_key.ed25519_public_bytes();
+    let self_ml_pub = signing_key.mldsa87_public_bytes();
     let (eph_secret, eph_pub) = gen_ephemeral_x25519()?;
+    let (server_mlkem_ct, mlkem_ss_raw) = encapsulate_mlkem1024(&client_mlkem_ek)?;
+    let mlkem_ss = Zeroizing::new(mlkem_ss_raw);
     let server_nonce = gen_nonce16()?;
 
     let transcript = sync_transcript(
@@ -2324,33 +2893,56 @@ fn handle_incoming_sync(
         &client_name,
         &identity.device_name,
         client_listen_port,
+        &peer_ed_pub,
+        &peer_ml_pk,
+        &self_ed_pub,
+        &self_ml_pub,
         &client_eph,
         &eph_pub,
+        &client_mlkem_ek,
+        &server_mlkem_ct,
         &client_nonce,
         &server_nonce,
     );
-    let server_sig = sign_labeled(&signing_key, b"server", &transcript);
+    let (server_ed_sig, server_ml_sig) = sign_labeled_hybrid(&signing_key, b"server", &transcript)?;
     let reply = SyncServerReply::Ok {
         device_id: identity.device_id.clone(),
         device_name: identity.device_name.clone(),
         platform: identity.platform.clone(),
         ephemeral_b64: B64.encode(eph_pub),
+        mlkem_ct_b64: B64.encode(&server_mlkem_ct),
         nonce_b64: B64.encode(server_nonce),
-        signature_b64: B64.encode(server_sig),
+        signature_b64: B64.encode(server_ed_sig),
+        mldsa_signature_b64: B64.encode(&server_ml_sig),
     };
     let reply_bytes = serde_json::to_vec(&reply).map_err(|e| e.to_string())?;
     write_raw_frame(&mut stream, &reply_bytes, MAX_HANDSHAKE_BYTES)?;
 
     let auth_bytes = read_raw_frame(&mut stream, MAX_HANDSHAKE_BYTES, Some(deadline))?;
     let auth: SyncClientAuth = serde_json::from_slice(&auth_bytes).map_err(|e| e.to_string())?;
-    let client_sig = decode_64(&auth.signature_b64, "client signature")?;
-    verify_labeled(&peer_vk, b"client", &transcript, &client_sig)?;
+    let client_ed_sig = decode_64(&auth.signature_b64, "client Ed25519 signature")?;
+    let client_ml_sig = decode_vec_exact(
+        &auth.mldsa_signature_b64,
+        MLDSA87_SIG_LEN,
+        "client ML-DSA-87 signature",
+    )?;
+    verify_labeled_hybrid(
+        &peer_ed_vk,
+        &peer_ml_pk,
+        b"client",
+        &transcript,
+        &client_ed_sig,
+        &client_ml_sig,
+    )?;
 
-    let mut dh = eph_secret
-        .diffie_hellman(&X25519PublicKey::from(client_eph))
-        .to_bytes();
-    let (c2s, s2c) = derive_session_keys(&dh, &transcript)?;
-    dh.zeroize();
+    let dh = Zeroizing::new(
+        eph_secret
+            .diffie_hellman(&X25519PublicKey::from(client_eph))
+            .to_bytes(),
+    );
+    let (c2s, s2c) = derive_session_keys(&dh, &mlkem_ss, &transcript)?;
+    drop(dh);
+    drop(mlkem_ss);
 
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -2368,9 +2960,11 @@ fn handle_incoming_sync(
         let still_authorized = !server_stop.load(Ordering::Acquire)
             && load_lan_config(data_dir).is_ok_and(|c| {
                 c.enabled
-                    && c.peers
-                        .iter()
-                        .any(|p| p.device_id == client_id && p.pubkey_b64 == peer.pubkey_b64)
+                    && c.peers.iter().any(|p| {
+                        p.device_id == client_id
+                            && p.pubkey_b64 == peer.pubkey_b64
+                            && p.mldsa_pubkey_b64 == peer.mldsa_pubkey_b64
+                    })
             });
         if !still_authorized {
             let _ = channel.send_message(
@@ -2846,7 +3440,7 @@ mod lan_udp {
                             }
                             if let Ok(text) = std::str::from_utf8(&buf[..n])
                                 && let Some(sender_fp) =
-                                    text.strip_prefix("HITODE-SYNC-PROBE-V2:").map(str::trim)
+                                    text.strip_prefix("HITODE-SYNC-PROBE-V3:").map(str::trim)
                                 && !sender_fp.is_empty()
                                 && sender_fp == self_fp8
                             {
@@ -2904,7 +3498,7 @@ mod lan_udp {
             return Vec::new();
         }
 
-        let probe_payload = format!("HITODE-SYNC-PROBE-V2:{self_fp_prefix}");
+        let probe_payload = format!("HITODE-SYNC-PROBE-V3:{self_fp_prefix}");
         let send_probes = |s: &UdpSocket| -> bool {
             let mut sent_any = false;
             for target in &targets {
@@ -2992,7 +3586,7 @@ fn discover_lan_peer_candidates(
     timeout: Duration,
 ) -> (Vec<DiscoveredPeer>, BTreeMap<String, Vec<String>>) {
     let self_fp_prefix = load_or_create_signing_key(data_dir)
-        .map(|sk| pubkey_fingerprint_128(&sk.verifying_key().to_bytes())[..8].to_owned())
+        .map(|sk| sk.fingerprint_128()[..8].to_owned())
         .unwrap_or_default();
     let cfg = load_lan_config(data_dir).unwrap_or_default();
 
@@ -3026,7 +3620,7 @@ fn discover_lan_peer_candidates(
             peer.device_name = trusted.device_name.clone();
             peer.platform = trusted.platform.clone();
             // Do NOT persist `last_addr` from unauthenticated discovery; `last_addr` is
-            // updated only after mutual Ed25519 authentication succeeds.
+            // updated only after mutual hybrid Ed25519 + ML-DSA-87 authentication succeeds.
             if peer.addr.contains(':') {
                 let list = paired_addrs.entry(trusted.device_id.clone()).or_default();
                 if !list.contains(&peer.addr) {
@@ -3222,7 +3816,7 @@ mod apple_bonjour {
             .name("hitode-lan-bonjour".into())
             .spawn(move || {
                 let txt = encode_txt(&[
-                    ("v", "2"),
+                    ("v", "3"),
                     ("fp", &fingerprint_short),
                     ("p", current_lan_platform()),
                 ]);
@@ -3329,7 +3923,7 @@ mod apple_bonjour {
             else {
                 continue;
             };
-            if res.txt.get("v").map(String::as_str) != Some("2") {
+            if res.txt.get("v").map(String::as_str) != Some("3") {
                 continue;
             }
             let Some(fp) = res.txt.get("fp").cloned().filter(|s| !s.is_empty()) else {
@@ -4060,7 +4654,7 @@ impl LanRuntime {
         let identity =
             save_sync::load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
         let sk = load_or_create_signing_key(data_dir)?;
-        let fp128 = pubkey_fingerprint_128(&sk.verifying_key().to_bytes());
+        let fp128 = sk.fingerprint_128();
         let cfg = load_lan_config(data_dir)?;
         let guard = self
             .server
@@ -4641,24 +5235,32 @@ mod tests {
             .is_err()
         );
 
-        // Fresh session with 128-bit fingerprint URI succeeds AND auto-closes pairing window.
+        // Fresh session with 128-bit hybrid fingerprint URI succeeds AND auto-closes pairing window.
         let session2 = server
             .start_pairing(&host.data_dir, Duration::from_secs(60))
             .unwrap();
         let host_sk = load_or_create_signing_key(&host.data_dir).unwrap();
-        let fp128 = pubkey_fingerprint_128(&host_sk.verifying_key().to_bytes());
+        let fp128 = host_sk.fingerprint_128();
         assert_eq!(fp128.len(), 32);
         let uri = format_pairing_uri("127.0.0.1", server.port(), &session2.code, &fp128);
+        assert!(
+            !uri.chars().any(char::is_whitespace),
+            "pairing URI must not contain whitespace: {uri}"
+        );
         let paired = pair_with_peer(&client.data_dir, &uri, "", Duration::from_secs(2)).unwrap();
         assert_eq!(paired.device_name, "MacBook");
         assert!(server.current_pairing(&host.data_dir).is_none());
         assert_eq!(load_lan_config(&client.data_dir).unwrap().peers.len(), 1);
         assert_eq!(load_lan_config(&host.data_dir).unwrap().peers.len(), 1);
 
-        // Replacing an already-paired peer's Ed25519 pubkey is refused!
-        let mut fake_peer = paired.clone();
-        fake_peer.pubkey_b64 = B64.encode([7u8; 32]);
-        assert!(add_trusted_peer(&client.data_dir, fake_peer).is_err());
+        // Replacing an already-paired peer's Ed25519 or ML-DSA-87 pubkey is refused!
+        let mut fake_ed = paired.clone();
+        fake_ed.pubkey_b64 = B64.encode([7u8; 32]);
+        assert!(add_trusted_peer(&client.data_dir, fake_ed).is_err());
+
+        let mut fake_ml = paired.clone();
+        fake_ml.mldsa_pubkey_b64 = B64.encode([9u8; MLDSA87_PK_LEN]);
+        assert!(add_trusted_peer(&client.data_dir, fake_ml).is_err());
 
         // Expired session fails cleanly.
         let expired = server
@@ -5017,11 +5619,11 @@ mod tests {
 
         // Pairing URI without a full 32-hex 128-bit fingerprint MUST be rejected.
         assert!(
-            parse_pairing_input("hitode-pair://v1?h=127.0.0.1&p=12345&k=AAAABBBB", "").is_err()
+            parse_pairing_input("hitode-pair://v2?h=127.0.0.1&p=12345&k=AAAABBBB", "").is_err()
         );
         assert!(
             parse_pairing_input(
-                "hitode-pair://v1?h=127.0.0.1&p=12345&k=AAAABBBB&fp=deadbeef",
+                "hitode-pair://v2?h=127.0.0.1&p=12345&k=AAAABBBB&fp=deadbeef",
                 ""
             )
             .is_err()
@@ -5082,5 +5684,99 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = handle.join();
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn lan_hybrid_pqc_primitives_reject_single_side_tampering_and_corrupt_key_file() {
+        let env = TestPeerEnv::new("pqc_neg", "Mac", "v800");
+        let id_key = load_or_create_signing_key(&env.data_dir).unwrap();
+        let ed_vk = VerifyingKey::from_bytes(&id_key.ed25519_public_bytes()).unwrap();
+        let ml_pk = id_key.mldsa87_public_bytes();
+        let tx = [0x42u8; 64];
+
+        let (ed_sig, ml_sig) = sign_labeled_hybrid(&id_key, b"server", &tx).unwrap();
+        assert!(verify_labeled_hybrid(&ed_vk, &ml_pk, b"server", &tx, &ed_sig, &ml_sig).is_ok());
+
+        // Flipping 1 bit in Ed25519 signature alone must fail.
+        let mut bad_ed = ed_sig;
+        bad_ed[0] ^= 0x01;
+        assert!(verify_labeled_hybrid(&ed_vk, &ml_pk, b"server", &tx, &bad_ed, &ml_sig).is_err());
+
+        // Flipping 1 bit in ML-DSA-87 signature alone must fail.
+        let mut bad_ml = ml_sig.clone();
+        bad_ml[0] ^= 0x01;
+        assert!(verify_labeled_hybrid(&ed_vk, &ml_pk, b"server", &tx, &ed_sig, &bad_ml).is_err());
+
+        // ML-KEM-1024 roundtrip matches, while tampered ciphertext produces different session keys.
+        let (dk1, ek) = gen_ephemeral_mlkem1024().unwrap();
+        let (ct, ss_enc) = encapsulate_mlkem1024(&ek).unwrap();
+        let ss_dec = decapsulate_mlkem1024(dk1, &ct).unwrap();
+        assert_eq!(ss_enc, ss_dec);
+
+        let (dk2, ek2) = gen_ephemeral_mlkem1024().unwrap();
+        let (mut ct2, ss_enc2) = encapsulate_mlkem1024(&ek2).unwrap();
+        ct2[0] ^= 0xff;
+        let ss_dec2 = decapsulate_mlkem1024(dk2, &ct2).unwrap();
+        assert_ne!(ss_enc2, ss_dec2);
+
+        // Corrupt 32-byte key file must fail closed instead of regenerating.
+        let bad_dir = env.data_dir.join("bad_key_env");
+        fs::create_dir_all(save_sync::sync_dir(&bad_dir)).unwrap();
+        fs::write(lan_key_path(&bad_dir), [0xaa; 32]).unwrap();
+        assert!(load_or_create_signing_key(&bad_dir).is_err());
+
+        // Malformed PairClientAuth after Challenge must count toward MAX_PAIR_ATTEMPTS lockout,
+        // and concurrent pairing attempts must be rejected immediately.
+        let host = TestPeerEnv::new("pqc_lock_host", "Mac", "v801");
+        let client = TestPeerEnv::new("pqc_lock_cli", "iPhone", "v801");
+        let server = LanServerHandle::start(
+            host.data_dir.clone(),
+            host.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", server.port());
+        let sess = server
+            .start_pairing(&host.data_dir, Duration::from_secs(60))
+            .unwrap();
+        let cli_id = save_sync::load_or_create_device_identity(&client.data_dir).unwrap();
+        let cli_sk = load_or_create_signing_key(&client.data_dir).unwrap();
+        let make_pair_init = || {
+            serde_json::to_vec(&HandshakeInit::Pair {
+                protocol: LAN_PROTOCOL_VERSION,
+                device_id: cli_id.device_id.clone(),
+                device_name: cli_id.device_name.clone(),
+                platform: cli_id.platform.clone(),
+                listen_port: None,
+                pubkey_b64: B64.encode(cli_sk.ed25519_public_bytes()),
+                mldsa_pubkey_b64: B64.encode(cli_sk.mldsa87_public_bytes()),
+                nonce_b64: B64.encode(gen_nonce16().unwrap()),
+            })
+            .unwrap()
+        };
+
+        // Hold one pairing attempt open after receiving Challenge -> concurrent attempt rejected.
+        let mut s1 = TcpStream::connect(&addr).unwrap();
+        write_raw_frame(&mut s1, &make_pair_init(), MAX_HANDSHAKE_BYTES).unwrap();
+        let _ch1 = read_raw_frame(&mut s1, MAX_HANDSHAKE_BYTES, None).unwrap();
+        let err = pair_with_peer(&client.data_dir, &addr, &sess.code, Duration::from_secs(2))
+            .expect_err("concurrent pairing must be rejected");
+        assert!(err.contains("already in progress"), "got {err}");
+        // Drop s1 without sending PairClientAuth -> charges attempt #1.
+        drop(s1);
+        thread::sleep(Duration::from_millis(40));
+
+        // 4 more malformed PairClientAuth frames must exhaust all 5 attempts and close pairing.
+        for _ in 0..(MAX_PAIR_ATTEMPTS - 1) {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            write_raw_frame(&mut s, &make_pair_init(), MAX_HANDSHAKE_BYTES).unwrap();
+            let _ch = read_raw_frame(&mut s, MAX_HANDSHAKE_BYTES, None).unwrap();
+            write_raw_frame(&mut s, b"{not-valid-json", MAX_HANDSHAKE_BYTES).unwrap();
+            drop(s);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.current_pairing(&host.data_dir).is_none());
     }
 }

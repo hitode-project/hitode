@@ -550,7 +550,9 @@ fn cache_key(transport_id: &str, device_id: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct RepoEncryptionMeta {
     pub kdf: String,
+    pub memory_kib: u32,
     pub iterations: u32,
+    pub parallelism: u32,
     pub salt_b64: String,
     pub nonce_b64: String,
     pub wrapped_master_key_b64: String,

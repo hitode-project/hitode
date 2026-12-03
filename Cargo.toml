@@ -26,6 +26,7 @@ members = [
     "apps/adv-run",
     "apps/adv-jit-helper",
     "apps/adv-launcher/src-tauri",
+    "tools/release/sign-update",
 ]
 exclude = ["vendor/cpal", "vendor/naga", "vendor/symphonia-codec-adpcm"]
 
