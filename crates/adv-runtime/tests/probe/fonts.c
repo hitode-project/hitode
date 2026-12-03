@@ -42,7 +42,9 @@ static int check_face(HDC dc, const WCHAR *name)
     LOGFONTW query = {0};
     GLYPHMETRICS glyph = {0};
     MAT2 transform = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    WCHAR face[LF_FACESIZE] = {0};
     DWORD length;
+    int face_len;
     HFONT font, old;
     query.lfCharSet = SHIFTJIS_CHARSET;
     lstrcpyW(query.lfFaceName, name);
@@ -50,10 +52,12 @@ static int check_face(HDC dc, const WCHAR *name)
     font = CreateFontW(-32, 0, 0, 0, 400, 0, 0, 0, SHIFTJIS_CHARSET,
                        OUT_TT_ONLY_PRECIS, 0, NONANTIALIASED_QUALITY, 0, name);
     old = SelectObject(dc, font);
+    face_len = GetTextFaceW(dc, LF_FACESIZE, face);
     length = GetGlyphOutlineW(dc, 0x3042, GGO_GRAY8_BITMAP, &glyph, 0, NULL, &transform);
     SelectObject(dc, old);
     DeleteObject(font);
-    return result.count > 0 && result.truetype && length != GDI_ERROR && length > 0;
+    return result.count > 0 && result.truetype && length != GDI_ERROR && length > 0
+        && face_len == lstrlenW(name) + 1 && !lstrcmpW(face, name);
 }
 
 int main(int argc, char **argv)
@@ -121,6 +125,17 @@ int main(int argc, char **argv)
         L"MS PGothic", L"MS UI Gothic", L"MS \x30b4\x30b7\x30c3\x30af"
     };
     for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) ok &= check_face(dc, names[i]);
+    {
+        static const char sjis[] = "\x82\x6c\x82\x72 \x83\x53\x83\x56\x83\x62\x83\x4e";
+        char face[LF_FACESIZE] = {0};
+        HFONT ansi = CreateFontA(10, 0, 0, 0, 0, 0, 0, 0, SHIFTJIS_CHARSET,
+                                 0, 0, 0, 0x31, sjis);
+        HFONT prev = SelectObject(dc, ansi);
+        int len = GetTextFaceA(dc, LF_FACESIZE, face);
+        ok &= len == (int)sizeof(sjis) - 1 && !strcmp(face, sjis);
+        SelectObject(dc, prev);
+        DeleteObject(ansi);
+    }
     printf("aliases=%d\n", ok);
     /* A CFF face enumerates and rasterizes as TrueType, like the standard
        families games filter for. */

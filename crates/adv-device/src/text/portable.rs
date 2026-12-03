@@ -489,26 +489,7 @@ impl Backend {
                                 .unwrap_or(0);
                             replacements::covers_cjk(&font, cp)
                         }))));
-        let mapped = replacement
-            .filter(|_| substitute)
-            .map(|target| FontRequest {
-                face: if request.face.starts_with('@') {
-                    format!("@{target}")
-                } else {
-                    target.clone()
-                },
-                ..request.clone()
-            });
-        Font::new(
-            self,
-            mapped.as_ref().unwrap_or(request),
-            db,
-            candidates,
-            face,
-            None,
-            cell,
-            duospace,
-        )
+        Font::new(self, request, db, candidates, face, None, cell, duospace)
     }
     pub(super) fn resource_font(
         &self,
