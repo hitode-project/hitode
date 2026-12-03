@@ -303,6 +303,24 @@
                 <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
               </button>
             {/if}
+            <button
+              class="ghost fav"
+              class:on={game.favorite}
+              aria-label={t("收藏")}
+              aria-pressed={game.favorite}
+              title={t("收藏")}
+              onclick={() => void library.toggleFavorite(game.id)}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
+            </button>
+            <button
+              class="ghost"
+              aria-label={t("此游戏的设置")}
+              title={t("此游戏的设置")}
+              onclick={() => { library.focus = game.id; nav.go({ name: "game-settings", gameId: game.id }); }}
+            >
+              <Icon name="sliders" />
+            </button>
             <div class="more">
               <button
                 class="ghost"
@@ -348,6 +366,16 @@
               </label>
             </dd>
           </dl>
+          <div class="quick-links">
+            <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); }}>
+              <Icon name="folder" size={14} />
+              <span>{t("游戏文件")}</span>
+            </button>
+            <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-run", gameId: game.id }); }}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
+              <span>{t("运行其他文件")}</span>
+            </button>
+          </div>
           {#if canReveal(game.path)}
             <button class="quiet locate" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => reveal(game.path)}>
               <Icon name="folder" size={15} />
@@ -376,7 +404,7 @@
 {/if}
 
 {#if managed}
-  <PhoneManageSheet game={managed} returnTo={selectedId} onclose={() => (manageId = null)} onremoved={() => (manageId = null)} />
+  <PhoneManageSheet game={managed} returnTo={selectedId} inDetail={false} onclose={() => (manageId = null)} onremoved={() => (manageId = null)} />
 {/if}
 
 <style>
@@ -658,6 +686,10 @@
   }
   .actions .primary {
     flex: 1;
+    min-width: 0;
+  }
+  .ghost.fav.on {
+    color: var(--accent);
   }
   .more {
     position: relative;
@@ -665,6 +697,40 @@
   .remove {
     align-self: flex-start;
     margin: 12px 0 0 -8px;
+  }
+  .quick-links {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 16px;
+  }
+  .quick-link {
+    all: unset;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 9px;
+    background: var(--field);
+    color: var(--fg2);
+    font-size: 12.5px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .quick-link:hover:not(:disabled) {
+    background: var(--sel);
+    color: var(--fg);
+  }
+  .quick-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .quick-link:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
   .locate {
     display: flex;

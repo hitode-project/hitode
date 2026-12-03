@@ -34,9 +34,6 @@
   const activeSet = $derived(
     view?.sets.find((s) => s.setId === view?.activeSetId) ?? view?.sets[0] ?? null,
   );
-  const showRow = $derived(
-    !!view && (view.sets.length > 1 || view.hasPendingTx || !!view.temporaryRevertTo),
-  );
 
   async function onPick(nextSetId: string) {
     if (!view || nextSetId === view.activeSetId || switching) return;
@@ -55,49 +52,51 @@
   }
 </script>
 
-{#if showRow && view && activeSet}
-  <dt class="save-dt">{t("存档")}</dt>
-  <dd class="save-dd">
-    {#if view.hasPendingTx}
-      <button class="save-link warn" onclick={() => nav.go({ name: "game-saves", gameId })}>
-        {t("需要恢复存档")} ›
-      </button>
-    {:else if view.sets.length > 1}
-      <span class="save-ctrl">
-        <label class="save-pick" class:disabled={switching}>
-          <span class="save-val ellipsis">
-            {formatSetName(activeSet.name)}{view.temporaryRevertTo ? ` (${t("仅本次游玩")})` : ""}
-          </span>
-          <Icon name="chevron-down" size={12} stroke={1.6} />
-          <select
-            aria-label={t("存档集")}
-            disabled={switching}
-            value={view.activeSetId}
-            onchange={(e) => void onPick(e.currentTarget.value)}
-          >
-            {#each view.sets as set (set.setId)}
-              <option value={set.setId}>
-                {formatSetName(set.name)}{view.temporaryRevertTo && set.setId === view.activeSetId ? ` (${t("仅本次游玩")})` : ""}
-              </option>
-            {/each}
-          </select>
-        </label>
-        <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
-          {t("管理")} ›
-        </button>
-      </span>
-      {#if error}
-        <button class="save-link warn" title={error} onclick={() => nav.go({ name: "game-saves", gameId })}>
-          {t("切换失败，请在存档页处理")} ›
-        </button>
-      {/if}
-    {:else}
+<dt class="save-dt">{t("存档")}</dt>
+<dd class="save-dd">
+  {#if view?.hasPendingTx}
+    <button class="save-link warn" onclick={() => nav.go({ name: "game-saves", gameId })}>
+      {t("需要恢复存档")} ›
+    </button>
+  {:else if view && activeSet && view.sets.length > 1}
+    <span class="save-ctrl">
+      <label class="save-pick" class:disabled={switching}>
+        <span class="save-val ellipsis">
+          {formatSetName(activeSet.name)}{view.temporaryRevertTo ? ` (${t("仅本次游玩")})` : ""}
+        </span>
+        <Icon name="chevron-down" size={12} stroke={1.6} />
+        <select
+          aria-label={t("存档集")}
+          disabled={switching}
+          value={view.activeSetId}
+          onchange={(e) => void onPick(e.currentTarget.value)}
+        >
+          {#each view.sets as set (set.setId)}
+            <option value={set.setId}>
+              {formatSetName(set.name)}{view.temporaryRevertTo && set.setId === view.activeSetId ? ` (${t("仅本次游玩")})` : ""}
+            </option>
+          {/each}
+        </select>
+      </label>
       <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
-        {formatSetName(activeSet.name)} ›
+        {t("管理")} ›
+      </button>
+    </span>
+    {#if error}
+      <button class="save-link warn" title={error} onclick={() => nav.go({ name: "game-saves", gameId })}>
+        {t("切换失败，请在存档页处理")} ›
       </button>
     {/if}
-  </dd>
-{/if}
+  {:else if view?.temporaryRevertTo && activeSet}
+    <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
+      {formatSetName(activeSet.name)} ({t("仅本次游玩")}) ›
+    </button>
+  {:else}
+    <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
+      {t("管理")} ›
+    </button>
+  {/if}
+</dd>
 
 <style>
   .save-dt {
