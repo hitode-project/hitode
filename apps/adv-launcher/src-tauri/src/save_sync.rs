@@ -293,14 +293,14 @@ fn resolve_system_device_name() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return detect_macos_device_name();
+        detect_macos_device_name()
     }
     #[cfg(all(
         unix,
         not(any(target_os = "macos", target_os = "android", target_os = "ios"))
     ))]
     {
-        return detect_unix_hostname();
+        detect_unix_hostname()
     }
     #[cfg(any(target_os = "android", target_os = "ios", not(unix)))]
     {
