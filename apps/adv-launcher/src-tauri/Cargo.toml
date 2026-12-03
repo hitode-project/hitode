@@ -26,6 +26,8 @@ adv-shell = { path = "../../../crates/adv-shell" }
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
 getrandom = "0.3"
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }

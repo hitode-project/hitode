@@ -87,7 +87,7 @@
   let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
 
   const isUriInput = $derived(peerAddress.trim().startsWith("hitode-pair://"));
-  const importNeedsCode = $derived(importBundleText.trim().startsWith("hitode-cloud://v1e#"));
+  const importNeedsCode = $derived(importBundleText.trim().startsWith("hitode-cloud://v2e#"));
   const sameSavedCloudBackend = $derived.by(() => {
     if (!cloudView) return false;
     const draft: CloudBackendConfig =
@@ -658,7 +658,7 @@
                 <input
                   class="field"
                   type="text"
-                  placeholder="192.168.1.10:54321 或 hitode-pair://v1?..."
+                  placeholder="192.168.1.10:54321 或 hitode-pair://v2?..."
                   bind:value={peerAddress}
                 />
               </label>

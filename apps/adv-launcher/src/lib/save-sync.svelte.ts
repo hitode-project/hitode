@@ -7,6 +7,7 @@ export type TrustedPeer = {
   deviceName: string;
   platform: string;
   pubkeyB64: string;
+  mldsaPubkeyB64: string;
   fingerprint: string;
   lastAddr: string | null;
   pairedAt: number;
@@ -275,6 +276,7 @@ let mockStatus: LanStatusView = {
       deviceName: "iPhone 16 Pro",
       platform: "ios",
       pubkeyB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      mldsaPubkeyB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       fingerprint: "3b9e10f4",
       lastAddr: "192.168.1.24:53104",
       pairedAt: Date.now() - 86_400_000 * 3,
@@ -398,7 +400,7 @@ export async function startLanPairing(ttlSecs = 180): Promise<PairingSessionView
       port: 54821,
       addresses: ["192.168.1.12:54821"],
       fingerprint: mockStatus.fingerprint,
-      uri: `hitode-pair://v1?h=192.168.1.12&p=54821&k=H7K9M4P2&fp=${mockFp128}`,
+      uri: `hitode-pair://v2?h=192.168.1.12&p=54821&k=H7K9M4P2&fp=${mockFp128}`,
       expiresAt: Date.now() + ttlSecs * 1000,
     };
     return { ...mockStatus.pairing, addresses: [...mockStatus.pairing.addresses] };
@@ -426,6 +428,7 @@ export async function pairLanPeer(address: string, code: string): Promise<Truste
       deviceName: clean.includes("android") ? "Pixel 9" : "Android 平板",
       platform: "android",
       pubkeyB64: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+      mldsaPubkeyB64: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
       fingerprint: "9c12d84a",
       lastAddr: clean.startsWith("hitode-pair://") ? "192.168.1.38:52010" : clean,
       pairedAt: now,
@@ -746,7 +749,7 @@ export async function exportCloudBundle(protectCode?: string | null): Promise<st
       throw new Error("cloud sync is not configured");
     }
     const payload = JSON.stringify({
-      v: 1,
+      v: 2,
       backend: mockCloudStatus.backend,
       encrypt: mockCloudStatus.encrypt,
       autoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
@@ -757,7 +760,7 @@ export async function exportCloudBundle(protectCode?: string | null): Promise<st
       knownRepoId: mockCloudStatus.knownRepoId ?? undefined,
       _pin: protectCode?.trim() || undefined,
     });
-    const prefix = protectCode?.trim() ? "hitode-cloud://v1e#" : "hitode-cloud://v1#";
+    const prefix = protectCode?.trim() ? "hitode-cloud://v2e#" : "hitode-cloud://v2#";
     return prefix + toBase64Url(payload);
   }
   return call<string>(
@@ -773,8 +776,8 @@ export async function importCloudBundle(
 ): Promise<CloudStatusView> {
   if (!inTauri) {
     const trimmed = bundle.trim();
-    const isEncrypted = trimmed.startsWith("hitode-cloud://v1e#");
-    const isPlain = trimmed.startsWith("hitode-cloud://v1#");
+    const isEncrypted = trimmed.startsWith("hitode-cloud://v2e#");
+    const isPlain = trimmed.startsWith("hitode-cloud://v2#");
     if (!isEncrypted && !isPlain) {
       throw new Error("invalid Hitode cloud config string");
     }

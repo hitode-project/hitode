@@ -19,21 +19,42 @@ const RELEASES: &str = "https://github.com/hitode-project/hitode/releases";
 #[cfg(target_os = "macos")]
 const DOWNLOAD_PREFIX: &str = "https://github.com/hitode-project/hitode/releases/download/";
 #[cfg(target_os = "macos")]
-const SIGNATURE_DOMAIN: &str = "hitode-macos-update-v1";
+const SIGNATURE_DOMAIN: &str = "hitode-macos-update-v2";
+#[cfg(target_os = "macos")]
+const SIGNATURE_VERSION: u32 = 2;
+#[cfg(target_os = "macos")]
+const MLDSA87_PUBLIC_KEY_LEN: usize = 2592;
+#[cfg(target_os = "macos")]
+const MLDSA87_SIGNATURE_LEN: usize = 4627;
 #[cfg(target_os = "macos")]
 const BUNDLE_IDENTIFIER: &str = "org.hitode.launcher";
 #[cfg(target_os = "macos")]
-const MAX_SIG_BYTES: u64 = 4 * 1024;
+const MAX_SIG_BYTES: u64 = 16 * 1024;
 #[cfg(target_os = "macos")]
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Raw 32-byte Ed25519 public key corresponding to the release signing key
-/// (`tools/release/sign_macos_update.py`).
+/// (`tools/release/sign-update`).
 #[cfg(target_os = "macos")]
 const UPDATE_PUBLIC_KEY: [u8; 32] = [
     0x52, 0xfd, 0x17, 0xef, 0x94, 0x74, 0x20, 0xb8, 0xf7, 0xb0, 0xfa, 0x56, 0x2e, 0x8d, 0x4d, 0x7e,
     0x03, 0xd1, 0x6a, 0x9b, 0x16, 0x52, 0x6b, 0x00, 0x50, 0x43, 0x36, 0xab, 0x7c, 0x9d, 0x7f, 0xae,
 ];
+
+/// Raw 2592-byte ML-DSA-87 public key paired with `UPDATE_PUBLIC_KEY` for hybrid
+/// post-quantum update verification (`tools/release/sign-update`).
+#[cfg(target_os = "macos")]
+const UPDATE_MLDSA87_PUBLIC_KEY: &[u8; MLDSA87_PUBLIC_KEY_LEN] =
+    include_bytes!("../keys/update-mldsa87.pub");
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSignatureDoc {
+    version: u32,
+    ed25519: String,
+    mldsa87: String,
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -272,27 +293,54 @@ fn signature_message(tag: &str, sha256_hex: &str, size: u64) -> String {
 
 #[cfg(target_os = "macos")]
 fn verify_archive_signature(
-    public_key: &[u8; 32],
+    ed25519_public_key: &[u8; 32],
+    mldsa87_public_key: &[u8; MLDSA87_PUBLIC_KEY_LEN],
     tag: &str,
     sha256_hex: &str,
     size: u64,
-    sig_b64: &str,
+    sig_json: &str,
 ) -> Result<(), String> {
+    use aws_lc_rs::signature::{ML_DSA_87, UnparsedPublicKey};
     use base64::Engine as _;
     use ed25519_dalek::{Signature, VerifyingKey};
 
-    let raw_sig = base64::engine::general_purpose::STANDARD
-        .decode(sig_b64.trim())
-        .map_err(|_| "Update signature is not valid base64".to_owned())?;
-    let sig_bytes: [u8; 64] = raw_sig
+    if mldsa87_public_key.iter().all(|&b| b == 0) {
+        return Err("Built-in ML-DSA-87 update public key is uninitialized".to_owned());
+    }
+
+    let doc: UpdateSignatureDoc = serde_json::from_str(sig_json.trim())
+        .map_err(|_| "Update signature is not valid JSON".to_owned())?;
+    if doc.version != SIGNATURE_VERSION {
+        return Err(format!(
+            "Unsupported update signature version: {}",
+            doc.version
+        ));
+    }
+
+    let raw_ed = base64::engine::general_purpose::STANDARD
+        .decode(doc.ed25519.trim())
+        .map_err(|_| "Update Ed25519 signature is not valid base64".to_owned())?;
+    let ed_bytes: [u8; 64] = raw_ed
         .try_into()
-        .map_err(|_| "Update signature has unexpected length".to_owned())?;
-    let key = VerifyingKey::from_bytes(public_key)
-        .map_err(|_| "Invalid built-in update public key".to_owned())?;
-    let signature = Signature::from_bytes(&sig_bytes);
+        .map_err(|_| "Update Ed25519 signature has unexpected length".to_owned())?;
+    let ed_key = VerifyingKey::from_bytes(ed25519_public_key)
+        .map_err(|_| "Invalid built-in Ed25519 update public key".to_owned())?;
+
+    let raw_ml = base64::engine::general_purpose::STANDARD
+        .decode(doc.mldsa87.trim())
+        .map_err(|_| "Update ML-DSA-87 signature is not valid base64".to_owned())?;
+    if raw_ml.len() != MLDSA87_SIGNATURE_LEN {
+        return Err("Update ML-DSA-87 signature has unexpected length".to_owned());
+    }
+
     let message = signature_message(tag, sha256_hex, size);
-    key.verify_strict(message.as_bytes(), &signature)
-        .map_err(|_| "Update signature verification failed".to_owned())
+    ed_key
+        .verify_strict(message.as_bytes(), &Signature::from_bytes(&ed_bytes))
+        .map_err(|_| "Update Ed25519 signature verification failed".to_owned())?;
+    UnparsedPublicKey::new(&ML_DSA_87, mldsa87_public_key.as_slice())
+        .verify(message.as_bytes(), &raw_ml)
+        .map_err(|_| "Update ML-DSA-87 signature verification failed".to_owned())?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -521,6 +569,7 @@ fn install_macos(app: &tauri::AppHandle) -> Result<(), String> {
     }
     verify_archive_signature(
         &UPDATE_PUBLIC_KEY,
+        UPDATE_MLDSA87_PUBLIC_KEY,
         &pending.tag,
         &sha256_hex,
         downloaded,
@@ -607,29 +656,105 @@ mod tests {
 
         // spec: HOST-UPDATE-2
         #[test]
-        fn ed25519_signature_accepts_valid_and_rejects_tampered_or_wrong_tag() {
-            let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-            let public_key = signing_key.verifying_key().to_bytes();
+        fn hybrid_ed25519_and_mldsa87_signature_accepts_valid_and_rejects_tampered() {
+            use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
+
+            let ed_sk = SigningKey::from_bytes(&[7u8; 32]);
+            let ed_pk = ed_sk.verifying_key().to_bytes();
+            let ml_kp = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &[9u8; 32]).unwrap();
+            let ml_pk: [u8; MLDSA87_PUBLIC_KEY_LEN] =
+                ml_kp.public_key().as_ref().try_into().unwrap();
+
             let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
             let msg = signature_message("v0.3.1", sha, 12345);
-            let sig = signing_key.sign(msg.as_bytes());
-            let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+            let ed_sig = ed_sk.sign(msg.as_bytes()).to_bytes();
+            let mut ml_sig = vec![0u8; MLDSA87_SIGNATURE_LEN];
+            let ml_len = ml_kp.sign(msg.as_bytes(), &mut ml_sig).unwrap();
+            assert_eq!(ml_len, MLDSA87_SIGNATURE_LEN);
 
-            assert!(verify_archive_signature(&public_key, "v0.3.1", sha, 12345, &sig_b64).is_ok());
+            let make_json = |ed: &[u8], ml: &[u8]| {
+                serde_json::json!({
+                    "version": 2,
+                    "ed25519": base64::engine::general_purpose::STANDARD.encode(ed),
+                    "mldsa87": base64::engine::general_purpose::STANDARD.encode(ml),
+                })
+                .to_string()
+            };
+            let sig_json = make_json(&ed_sig, &ml_sig);
+
+            assert!(
+                verify_archive_signature(&ed_pk, &ml_pk, "v0.3.1", sha, 12345, &sig_json).is_ok()
+            );
             // Wrong tag (downgrade / replay) must fail.
-            assert!(verify_archive_signature(&public_key, "v0.3.2", sha, 12345, &sig_b64).is_err());
+            assert!(
+                verify_archive_signature(&ed_pk, &ml_pk, "v0.3.2", sha, 12345, &sig_json).is_err()
+            );
             // Wrong size must fail.
-            assert!(verify_archive_signature(&public_key, "v0.3.1", sha, 12346, &sig_b64).is_err());
+            assert!(
+                verify_archive_signature(&ed_pk, &ml_pk, "v0.3.1", sha, 12346, &sig_json).is_err()
+            );
             // Wrong digest must fail.
             let bad_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
             assert!(
-                verify_archive_signature(&public_key, "v0.3.1", bad_sha, 12345, &sig_b64).is_err()
+                verify_archive_signature(&ed_pk, &ml_pk, "v0.3.1", bad_sha, 12345, &sig_json)
+                    .is_err()
             );
-            // Wrong public key must fail.
-            let other_pub = SigningKey::from_bytes(&[8u8; 32])
+            // Tampering Ed25519 alone must fail.
+            let mut bad_ed = ed_sig;
+            bad_ed[0] ^= 0xff;
+            assert!(
+                verify_archive_signature(
+                    &ed_pk,
+                    &ml_pk,
+                    "v0.3.1",
+                    sha,
+                    12345,
+                    &make_json(&bad_ed, &ml_sig)
+                )
+                .is_err()
+            );
+            // Tampering ML-DSA-87 alone must fail.
+            let mut bad_ml = ml_sig.clone();
+            bad_ml[0] ^= 0xff;
+            assert!(
+                verify_archive_signature(
+                    &ed_pk,
+                    &ml_pk,
+                    "v0.3.1",
+                    sha,
+                    12345,
+                    &make_json(&ed_sig, &bad_ml)
+                )
+                .is_err()
+            );
+            // Wrong Ed25519 public key must fail.
+            let other_ed = SigningKey::from_bytes(&[8u8; 32])
                 .verifying_key()
                 .to_bytes();
-            assert!(verify_archive_signature(&other_pub, "v0.3.1", sha, 12345, &sig_b64).is_err());
+            assert!(
+                verify_archive_signature(&other_ed, &ml_pk, "v0.3.1", sha, 12345, &sig_json)
+                    .is_err()
+            );
+            // Wrong ML-DSA-87 public key must fail.
+            let other_ml_kp = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &[10u8; 32]).unwrap();
+            let other_ml: [u8; MLDSA87_PUBLIC_KEY_LEN] =
+                other_ml_kp.public_key().as_ref().try_into().unwrap();
+            assert!(
+                verify_archive_signature(&ed_pk, &other_ml, "v0.3.1", sha, 12345, &sig_json)
+                    .is_err()
+            );
+            // Uninitialized zero ML-DSA-87 key must fail.
+            assert!(
+                verify_archive_signature(
+                    &ed_pk,
+                    &[0u8; MLDSA87_PUBLIC_KEY_LEN],
+                    "v0.3.1",
+                    sha,
+                    12345,
+                    &sig_json
+                )
+                .is_err()
+            );
         }
 
         // spec: HOST-UPDATE-1 HOST-UPDATE-2
