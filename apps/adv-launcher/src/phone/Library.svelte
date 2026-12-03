@@ -22,8 +22,9 @@
   import { gridZoom } from "../lib/grid-zoom";
   import { prefs } from "../lib/prefs.svelte";
   import { trendBars } from "../lib/stats";
-  import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
+  import { bylineLabel, codepageLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { device } from "../lib/device.svelte";
+  import type { Codepage } from "../lib/host";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
@@ -265,8 +266,9 @@
           <Icon name="chevron-left" size={22} stroke={1.6} />
         </button>
       </div>
+      <div class="detail-grid">
       <div class="hero">
-        <Cover {game} style="width: 160px; border-radius: 8px; box-shadow: 0 20px 44px rgba(0,0,0,.28), 0 0 0 1px var(--line)">
+        <Cover {game} style="width: var(--hero-cover, 160px); border-radius: 8px; box-shadow: 0 20px 44px rgba(0,0,0,.28), 0 0 0 1px var(--line)">
           {#snippet children({ hidden })}
             {#if hidden}
               <button class="reveal" onclick={() => (library.revealed[game.id] = true)} aria-label={t("显示封面")}>
@@ -280,10 +282,10 @@
           {/snippet}
         </Cover>
         <h2 lang="ja">{game.title}</h2>
-        <VndbLink {game} />
         {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
       </div>
 
+      <div class="detail-col">
       {#if game.offline || blocked}
         <div class="notice phone-notice" role="status">
           <Icon name={blocked ? "shield" : game.offline === "disk" ? "disk" : "folder-question"} />
@@ -294,7 +296,7 @@
         </div>
       {/if}
 
-      <div class="actions" style="margin-top: {game.offline || blocked ? 12 : 26}px">
+      <div class="actions" class:tight={Boolean(game.offline || blocked)}>
         {#if blocked}
           <button class="primary" disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
             <span>{t("去授权")}</span>
@@ -315,6 +317,22 @@
             <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
           </button>
         {/if}
+        <button
+          class="ghost fav"
+          class:on={game.favorite}
+          aria-label={t("收藏")}
+          aria-pressed={game.favorite}
+          onclick={() => void library.toggleFavorite(game.id)}
+        >
+          <svg width="18" height="18" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
+        </button>
+        <button
+          class="ghost"
+          aria-label={t("此游戏的设置")}
+          onclick={() => { library.focus = game.id; nav.go({ name: "game-settings", gameId: game.id }); }}
+        >
+          <Icon name="sliders" size={18} />
+        </button>
         <button class="ghost" aria-label={t("更多操作")} aria-haspopup="dialog" onclick={() => (manageId = game.id)}>
           <Icon name="more" size={18} />
         </button>
@@ -327,9 +345,36 @@
         <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(game.lastPlayed, library.now)}</dd>
         <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
         <DetailSaveRow gameId={game.id} />
+        <dt>VNDB</dt><dd><VndbLink {game} /></dd>
+        <dt>{t("编码")}</dt>
+        <dd>
+          <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>
+            <span>{codepageLabel(game.codepage)}</span>
+            <Icon name="chevron-down" size={12} stroke={1.6} />
+            <select
+              aria-label={t("编码")}
+              value={String(game.codepage)}
+              onchange={(e) => void library.setRun(game.id, { codepage: Number(e.currentTarget.value) as Codepage })}
+            >
+              <option value="932">{t("日文")}</option>
+              <option value="936">{t("简体中文")}</option>
+              <option value="950">{t("繁体中文")}</option>
+            </select>
+          </label>
+        </dd>
       </dl>
+      <div class="quick-links">
+        <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); }}>
+          <Icon name="folder" size={15} />
+          <span>{t("游戏文件")}</span>
+        </button>
+        <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-run", gameId: game.id }); }}>
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
+          <span>{t("运行其他文件")}</span>
+        </button>
+      </div>
       {#if game.lastPlayed !== null}
-        <div style="margin-top: 22px">
+        <div class="trend-wrap">
           <div class="trend-head"><span>{t("近 30 天")}</span><span>{game.sessions30} {t("次")}</span></div>
           <div class="trend" role="img" aria-label={t("近 30 天每日游玩时长")}>
             {#each trendBars(game.daily, 38) as day, i (i)}
@@ -338,12 +383,14 @@
           </div>
         </div>
       {/if}
+      </div>
+      </div>
     </div>
   </div>
 {/if}
 
 {#if managed}
-  <PhoneManageSheet game={managed} returnTo={current?.id ?? null} onclose={() => (manageId = null)} onremoved={removed} />
+  <PhoneManageSheet game={managed} returnTo={current?.id ?? null} inDetail={current !== null} onclose={() => (manageId = null)} onremoved={removed} />
 {/if}
 
 {#if arranging}
@@ -680,9 +727,22 @@
     font-size: 14px;
     line-height: 20px;
   }
+  .detail-grid,
+  .detail-col {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
   .actions {
     display: flex;
-    gap: 10px;
+    gap: 8px;
+    margin-top: 26px;
+  }
+  .actions.tight {
+    margin-top: 12px;
+  }
+  .trend-wrap {
+    margin-top: 22px;
   }
   .primary {
     height: 48px;
@@ -691,11 +751,62 @@
   }
   .actions .primary {
     flex: 1;
+    min-width: 0;
   }
   .ghost {
-    width: 48px;
+    flex: 0 0 auto;
+    width: 46px;
     height: 48px;
     border-radius: 24px;
+  }
+  .ghost.fav.on {
+    color: var(--accent);
+  }
+  .quick-links {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 18px;
+  }
+  .quick-link {
+    all: unset;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 40px;
+    padding: 0 12px;
+    border-radius: 12px;
+    background: var(--field);
+    color: var(--fg2);
+    font-size: 13.5px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .quick-link:active {
+    background: var(--sel);
+    color: var(--fg);
+  }
+  .cp {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: -3px -6px -3px 0;
+    padding: 3px 6px 3px 8px;
+    border-radius: 6px;
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .cp :global(svg) {
+    color: var(--fg3);
+  }
+  .cp select {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
   }
   .quiet {
     height: 44px;
@@ -788,6 +899,59 @@
     }
     to {
       opacity: 1;
+    }
+  }
+  /* Landscape phones: side-by-side detail layout so cover, actions and metadata all fit on screen. */
+  @media (max-height: 540px) and (min-width: 540px) {
+    .page-body {
+      padding: calc(var(--safe-top) + 4px) max(20px, var(--safe-right)) calc(var(--safe-bottom) + 16px) max(20px, var(--safe-left));
+    }
+    .detail-grid {
+      display: grid;
+      grid-template-columns: 184px minmax(0, 1fr);
+      column-gap: 28px;
+      align-items: start;
+      max-width: 740px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .hero {
+      --hero-cover: 132px;
+      margin-top: 0;
+      position: sticky;
+      top: 4px;
+    }
+    .hero h2 {
+      margin: 12px 0 4px;
+      font-size: 17px;
+    }
+    .actions {
+      margin-top: 0;
+    }
+    .primary {
+      height: 42px;
+      border-radius: 21px;
+      font-size: 14px;
+    }
+    .ghost {
+      width: 42px;
+      height: 42px;
+      border-radius: 21px;
+    }
+    .meta {
+      margin-top: 16px;
+      row-gap: 9px;
+      font-size: 13.5px;
+    }
+    .quick-links {
+      margin-top: 14px;
+    }
+    .quick-link {
+      height: 36px;
+      font-size: 13px;
+    }
+    .trend-wrap {
+      margin-top: 16px;
     }
   }
   @media (prefers-reduced-motion: reduce) {

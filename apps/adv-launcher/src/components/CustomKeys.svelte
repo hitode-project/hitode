@@ -1365,11 +1365,10 @@
     height: 42px;
     padding: 0 5px;
     border-radius: 999px;
-    background: rgba(22, 23, 27, 0.88);
-    backdrop-filter: blur(18px) saturate(1.3);
-    -webkit-backdrop-filter: blur(18px) saturate(1.3);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    background: var(--panel);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3), 0 2px 8px rgba(0, 0, 0, 0.18);
     display: flex;
     align-items: center;
     gap: 2px;
@@ -1385,20 +1384,20 @@
     align-items: center;
     gap: 4px;
     font-size: 12.5px;
-    color: rgba(240, 240, 242, 0.88);
+    color: var(--fg2);
     white-space: nowrap;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
   .tbtn:hover,
   .tbtn.on {
-    background: rgba(255, 255, 255, 0.11);
-    color: #fff;
+    background: var(--sel);
+    color: var(--fg);
   }
   .tsep {
     width: 1px;
     height: 16px;
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--line);
     margin: 0 2px;
   }
   .tdone {
@@ -1407,8 +1406,8 @@
     height: 32px;
     padding: 0 14px;
     border-radius: 999px;
-    background: #ececea;
-    color: #151517;
+    background: var(--accent);
+    color: var(--on-accent);
     font-size: 12.5px;
     font-weight: 600;
     white-space: nowrap;
@@ -1421,12 +1420,10 @@
     box-sizing: border-box;
     padding: 10px;
     border-radius: 14px;
-    background: rgba(24, 25, 29, 0.94);
-    backdrop-filter: blur(20px) saturate(1.3);
-    -webkit-backdrop-filter: blur(20px) saturate(1.3);
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
-    color: #ececea;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.35), 0 2px 10px rgba(0, 0, 0, 0.18);
+    color: var(--fg);
     font-size: 12.5px;
   }
   .top-pop {
@@ -1464,7 +1461,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    color: rgba(236, 236, 238, 0.85);
+    color: var(--fg2);
     cursor: pointer;
   }
   .pname span {
@@ -1474,8 +1471,8 @@
   }
   .pname:hover,
   .pitem.active .pname {
-    background: rgba(255, 255, 255, 0.08);
-    color: #fff;
+    background: var(--sel);
+    color: var(--fg);
   }
   .pdel,
   .del-btn {
@@ -1486,20 +1483,20 @@
     border-radius: 8px;
     display: grid;
     place-items: center;
-    color: rgba(255, 145, 135, 0.85);
+    color: var(--danger);
     cursor: pointer;
     flex: 0 0 auto;
     -webkit-tap-highlight-color: transparent;
   }
   .pdel:hover,
   .del-btn:hover {
-    background: rgba(255, 120, 110, 0.14);
-    color: #ff9c92;
+    background: var(--hover);
+    color: var(--danger);
   }
 
   .psep {
     height: 1px;
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--line);
     margin: 8px 0;
   }
 
@@ -1513,12 +1510,12 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    color: rgba(236, 236, 238, 0.8);
+    color: var(--fg2);
     cursor: pointer;
   }
   .fork-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: #fff;
+    background: var(--hover);
+    color: var(--fg);
   }
   .fork-row {
     display: flex;
@@ -1533,9 +1530,9 @@
     height: 30px;
     padding: 0 8px;
     border-radius: 7px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: #fff;
+    background: var(--field);
+    border: 1px solid var(--line);
+    color: var(--fg);
     font-size: 12px;
   }
   .pill-action {
@@ -1544,8 +1541,8 @@
     height: 30px;
     padding: 0 10px;
     border-radius: 7px;
-    background: #ececea;
-    color: #151517;
+    background: var(--accent);
+    color: var(--on-accent);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
@@ -1559,14 +1556,14 @@
     min-height: 26px;
   }
   .val {
-    color: rgba(236, 236, 238, 0.68);
+    color: var(--fg3);
     font-size: 12px;
   }
 
   .range {
     width: 100%;
     margin: 4px 0 0;
-    accent-color: #96b8ff;
+    accent-color: var(--accent);
     height: 28px;
     cursor: pointer;
     touch-action: pan-x;
@@ -1579,7 +1576,7 @@
     width: 34px;
     height: 20px;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.2);
+    background: var(--off, var(--sel));
     cursor: pointer;
     transition: background 0.15s ease;
   }
@@ -1591,15 +1588,16 @@
     width: 16px;
     height: 16px;
     border-radius: 8px;
-    background: #ececea;
+    background: var(--knob, #ffffff);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
     transition: transform 0.15s ease;
   }
   .mini-sw.on {
-    background: var(--accent, #4a78e0);
+    background: var(--accent);
   }
   .mini-sw.on::after {
     transform: translateX(14px);
-    background: #fff;
+    background: var(--on-accent);
   }
 
   .insp-head {
@@ -1614,7 +1612,7 @@
     display: inline-flex;
     padding: 2px;
     border-radius: 9px;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--field);
     gap: 2px;
     max-width: 100%;
     min-width: 0;
@@ -1633,7 +1631,7 @@
     padding: 0 9.5px;
     border-radius: 7px;
     font-size: 12px;
-    color: rgba(236, 236, 238, 0.72);
+    color: var(--fg2);
     cursor: pointer;
     white-space: nowrap;
     -webkit-tap-highlight-color: transparent;
@@ -1645,15 +1643,16 @@
     padding: 0 10px;
     border-radius: 7px;
     font-size: 12px;
-    color: rgba(236, 236, 238, 0.72);
+    color: var(--fg2);
     cursor: pointer;
     white-space: nowrap;
     -webkit-tap-highlight-color: transparent;
   }
   .tabs button.on,
   .mseg button.on {
-    background: rgba(255, 255, 255, 0.16);
-    color: #fff;
+    background: var(--seg-on, var(--pop));
+    color: var(--fg);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
     font-weight: 500;
   }
   .insp-head .del-btn {
@@ -1677,13 +1676,13 @@
     touch-action: pan-y;
     overscroll-behavior: contain;
     scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+    scrollbar-color: var(--line) transparent;
   }
   .kgrid::-webkit-scrollbar {
     width: 3px;
   }
   .kgrid::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.22);
+    background: var(--line);
     border-radius: 3px;
   }
   .kgrid.alpha {
@@ -1694,8 +1693,8 @@
     box-sizing: border-box;
     height: 36px;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.07);
-    color: rgba(242, 242, 245, 0.9);
+    background: var(--field);
+    color: var(--fg);
     font-size: 12.5px;
     display: grid;
     place-items: center;
@@ -1706,16 +1705,15 @@
     transition: background-color 0.08s ease, transform 0.08s ease;
   }
   .kchip:hover {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--sel);
   }
   .kchip:active {
-    background: rgba(255, 255, 255, 0.18);
+    background: var(--sel);
     transform: scale(0.96);
   }
   .kchip.on {
-    background: rgba(98, 144, 245, 0.36);
-    box-shadow: inset 0 0 0 1px rgba(148, 184, 255, 0.85);
-    color: #fff;
+    background: var(--accent);
+    color: var(--on-accent);
     font-weight: 500;
   }
 
@@ -1726,7 +1724,7 @@
   }
   .size-row .lbl {
     flex: 0 0 auto;
-    color: rgba(236, 236, 238, 0.75);
+    color: var(--fg2);
     font-size: 12px;
   }
   .size-row .range {
@@ -1741,8 +1739,8 @@
     height: 28px;
     padding: 0 7px;
     border-radius: 7px;
-    background: rgba(255, 255, 255, 0.08);
-    color: rgba(236, 236, 238, 0.9);
+    background: var(--field);
+    color: var(--fg);
     font-size: 11.5px;
     text-align: center;
     line-height: 28px;
@@ -1750,7 +1748,7 @@
     -webkit-tap-highlight-color: transparent;
   }
   .pct:hover {
-    background: rgba(255, 255, 255, 0.14);
+    background: var(--sel);
   }
 
   .foot-row {
@@ -1765,15 +1763,15 @@
     height: 28px;
     padding: 0 10px;
     border-radius: 7px;
-    background: rgba(255, 255, 255, 0.08);
-    color: rgba(236, 236, 238, 0.85);
+    background: var(--field);
+    color: var(--fg2);
     font-size: 12px;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
   .sync-btn:hover {
-    background: rgba(255, 255, 255, 0.14);
-    color: #fff;
+    background: var(--sel);
+    color: var(--fg);
   }
 
   .fade {

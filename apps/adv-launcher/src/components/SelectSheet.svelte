@@ -4,11 +4,45 @@
   import { nav } from "../lib/nav.svelte";
   import { selectSheet } from "../lib/select-sheet.svelte";
 
-  // The app's bottom sheet for every `<select>` on Android (see select-sheet.svelte.ts).
+  // The app's custom picker for every `<select>` on Android (see select-sheet.svelte.ts).
+  // Uses a bottom sheet in portrait and an anchored popover in landscape / wide viewports.
 
   $effect(() => selectSheet.install());
 
   const open = $derived(selectSheet.open);
+  let vw = $state(typeof window === "undefined" ? 0 : window.innerWidth);
+  let vh = $state(typeof window === "undefined" ? 0 : window.innerHeight);
+  const popover = $derived(vh <= 540 && vw >= 540 || vw >= 700);
+
+  const popoverStyle = $derived.by(() => {
+    if (!open || !popover) return "";
+    const rect = open.select.getBoundingClientRect();
+    const width = Math.round(Math.min(320, Math.max(220, rect.width)));
+    const margin = 12;
+    const ideal = (open.title ? 30 : 0) + open.options.length * 40 + 14;
+    if (rect.width === 0 && rect.height === 0) {
+      return `width: ${width}px; left: 50%; top: 50%; transform: translate(-50%, -50%); max-height: calc(100% - max(var(--safe-top), 12px) - max(var(--safe-bottom), 12px));`;
+    }
+    // Right-align to the trigger when it sits on the right half of the screen
+    // (as form rows and right-side drawers do), otherwise left-align.
+    const preferLeft = rect.left + rect.width / 2 > vw / 2 ? rect.right - width : rect.left;
+    const leftCss = `clamp(max(${margin}px, var(--safe-left)), ${Math.round(preferLeft)}px, calc(100% - max(${margin}px, var(--safe-right)) - ${width}px))`;
+    const spaceBelow = vh - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    if (spaceBelow >= Math.min(ideal, 200) || (spaceBelow >= spaceAbove && spaceBelow >= 160)) {
+      const top = Math.max(margin, Math.round(rect.bottom + 6));
+      return `width: ${width}px; left: ${leftCss}; top: ${top}px; max-height: calc(100% - ${top}px - max(${margin}px, var(--safe-bottom))); transform-origin: top center;`;
+    }
+    if (spaceAbove >= Math.min(ideal, 200) || spaceAbove >= 160) {
+      const bottom = Math.max(margin, Math.round(vh - rect.top + 6));
+      return `width: ${width}px; left: ${leftCss}; bottom: ${bottom}px; max-height: calc(100% - ${bottom}px - max(${margin}px, var(--safe-top))); transform-origin: bottom center;`;
+    }
+    // Short landscape viewport with trigger near the vertical middle: align
+    // vertically within the viewport so 6-8 options stay visible at once.
+    const height = Math.min(ideal, Math.max(160, vh - margin * 2));
+    const top = Math.round(Math.max(margin, Math.min(rect.top - 8, vh - margin - height)));
+    return `width: ${width}px; left: ${leftCss}; top: ${top}px; max-height: calc(100% - max(${margin}px, var(--safe-top)) - max(${margin}px, var(--safe-bottom))); transform-origin: center;`;
+  });
 
   $effect(() => {
     if (!open) return;
@@ -37,11 +71,22 @@
   }
 </script>
 
+<svelte:window bind:innerWidth={vw} bind:innerHeight={vh} />
+
 {#if open}
-  <div class="ss">
+  <div class="ss" class:pop={popover}>
     <button class="scrim" aria-label={t("关闭")} onclick={() => selectSheet.close()}></button>
-    <div class="sheet" role="dialog" aria-modal="true" aria-label={open.title || t("选择")} tabindex="-1" bind:this={sheet} {onkeydown}>
-      <div class="grab-area" aria-hidden="true"><div class="grab"></div></div>
+    <div
+      class="sheet"
+      class:popover
+      style={popoverStyle}
+      role="dialog"
+      aria-modal="true"
+      aria-label={open.title || t("选择")}
+      tabindex="-1"
+      bind:this={sheet}
+      {onkeydown}
+    >
       {#if open.title}<div class="name">{open.title}</div>{/if}
       <div role="listbox" aria-label={open.title || t("选择")} class="items">
         {#each open.options as option, i (i)}
@@ -54,11 +99,13 @@
             onclick={() => selectSheet.pick(option.value)}
           >
             <span class="label">{option.label}</span>
-            <span class="ck"><Icon name="check" size={20} stroke={1.7} /></span>
+            <span class="ck"><Icon name="check" size={popover ? 16 : 20} stroke={1.7} /></span>
           </button>
         {/each}
       </div>
-      <button class="cancel" onclick={() => selectSheet.close()}>{t("取消")}</button>
+      {#if !popover}
+        <button class="cancel" onclick={() => selectSheet.close()}>{t("取消")}</button>
+      {/if}
     </div>
   </div>
 {/if}
@@ -75,13 +122,19 @@
     --press: rgba(255, 255, 255, 0.06);
     --scrim: rgba(0, 0, 0, 0.55);
   }
+  .ss.pop {
+    --scrim: rgba(0, 0, 0, 0.14);
+  }
+  :global(:root[data-theme="dark"]) .ss.pop {
+    --scrim: rgba(0, 0, 0, 0.28);
+  }
   .scrim {
     all: unset;
     position: fixed;
     inset: 0;
     z-index: 1000;
     background: var(--scrim);
-    animation: fade 0.2s ease-out;
+    animation: fade 0.16s ease-out;
   }
   .sheet {
     position: fixed;
@@ -90,10 +143,12 @@
     bottom: 0;
     z-index: 1001;
     box-sizing: border-box;
+    max-width: 480px;
+    margin: 0 auto;
     max-height: min(70%, calc(100% - var(--safe-top) - 8px));
     display: flex;
     flex-direction: column;
-    padding: 6px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
+    padding: 12px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
     border-radius: 22px 22px 0 0;
     background: var(--sheet);
     color: var(--fg);
@@ -101,11 +156,32 @@
     outline: none;
     animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
+  .sheet.popover {
+    right: auto;
+    bottom: auto;
+    max-width: none;
+    margin: 0;
+    padding: 6px;
+    border-radius: 14px;
+    border: 1px solid var(--line);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.26), 0 2px 8px rgba(0, 0, 0, 0.12);
+    animation: pop 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
   @keyframes up {
     from {
       transform: translateY(100%);
     }
     to {
+      transform: none;
+    }
+  }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+    to {
+      opacity: 1;
       transform: none;
     }
   }
@@ -117,20 +193,9 @@
       opacity: 1;
     }
   }
-  .grab-area {
-    display: grid;
-    place-items: center;
-    min-height: 15px;
-  }
-  .grab {
-    width: 36px;
-    height: 5px;
-    border-radius: 3px;
-    background: var(--line);
-  }
   .name {
     flex: 0 0 auto;
-    height: 36px;
+    height: 34px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -140,6 +205,12 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .popover .name {
+    height: 28px;
+    justify-content: flex-start;
+    padding: 0 10px;
+    font-size: 12px;
   }
   .items {
     flex: 1 1 auto;
@@ -157,12 +228,19 @@
     align-items: center;
     gap: 14px;
     width: 100%;
-    min-height: 52px;
+    min-height: 50px;
     padding: 0 14px;
     border-radius: 12px;
     font-size: 16px;
     color: var(--fg);
     cursor: pointer;
+  }
+  .popover .si {
+    min-height: 40px;
+    gap: 10px;
+    padding: 0 10px;
+    border-radius: 9px;
+    font-size: 14px;
   }
   .si.on,
   .si:active:not(:disabled) {
@@ -203,14 +281,20 @@
     align-items: center;
     justify-content: center;
     width: 100%;
-    height: 52px;
+    height: 50px;
     margin-top: 8px;
-    border-radius: 26px;
+    border-radius: 25px;
     background: var(--field);
     font-size: 16px;
     cursor: pointer;
   }
   .cancel:active {
     background: var(--press);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .scrim,
+    .sheet {
+      animation: none;
+    }
   }
 </style>

@@ -5,7 +5,6 @@
   import EditTitle from "./EditTitle.svelte";
   let editing = $state(false);
   import Icon from "./Icon.svelte";
-  import { canReveal, reveal, revealC } from "../lib/reveal";
   import { device } from "../lib/device.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type RemovableCopy } from "../lib/game-storage.svelte";
@@ -16,12 +15,13 @@
   interface Props {
     game: Game;
     returnTo: string | null;
+    inDetail?: boolean;
     onclose: () => void;
     /** Called after the game was removed from the library; true if its internal copy was also deleted. */
     onremoved: (deletedFiles: boolean) => void;
   }
 
-  let { game, returnTo, onclose, onremoved }: Props = $props();
+  let { game, returnTo, inDetail = false, onclose, onremoved }: Props = $props();
 
   let view = $state<"menu" | "confirm">("menu");
   let copyInfo = $state<RemovableCopy | null>(null);
@@ -126,44 +126,26 @@
       {#if view === "menu"}
         <div lang="ja" class="name">{game.title}</div>
         <div role="menu" aria-label={t("更多操作")} class="items">
-          {#if canReveal(game.path)}
-            <button class="si" role="menuitem" onclick={() => { reveal(game.path); onclose(); }}>
-              <span class="ic"><Icon name="folder" size={20} stroke={1.3} /></span>
-              <span>{t("打开所在文件夹")}</span>
+          {#if !inDetail}
+            <button class="si" role="menuitem" onclick={() => go({ name: "game-settings", gameId: game.id })}>
+              <span class="ic"><Icon name="sliders" size={20} stroke={1.3} /></span>
+              <span>{t("此游戏的设置…")}</span>
+            </button>
+            <button class="si" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
+              <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
+              <span>{t("收藏")}</span>
+              <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
             </button>
           {/if}
-          <button class="si" role="menuitem" onclick={() => go({ name: "game-files", gameId: game.id })}>
-            <span class="ic"><Icon name="folder" size={20} /></span><span>{t("游戏文件…")}</span>
-          </button>
-          <button class="si" role="menuitem" onclick={() => go({ name: "game-saves", gameId: game.id })}>
-            <span class="ic"><Icon name="disk" size={20} /></span><span>{t("存档…")}</span>
-          </button>
           <button class="si" role="menuitem" onclick={() => metadata = true}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
-    <button class="si" role="menuitem" onclick={() => (editing = true)}>
+          <button class="si" role="menuitem" onclick={() => (editing = true)}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
             <span>{t("编辑标题…")}</span>
-          </button>
-          <button class="si" role="menuitem" onclick={() => go({ name: "game-run", gameId: game.id })}>
-            <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
-            <span>{t("运行其他文件…")}</span>
-          </button>
-          <button class="si" role="menuitem" onclick={() => go({ name: "game-settings", gameId: game.id })}>
-            <span class="ic"><Icon name="sliders" size={20} stroke={1.3} /></span>
-            <span>{t("此游戏的设置…")}</span>
-          </button>
-          <button class="si" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
-            <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
-            <span>{t("收藏")}</span>
-            <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
           </button>
           <button class="si" role="menuitemcheckbox" aria-checked={game.nsfw} onclick={() => void library.toggleNsfw(game.id)}>
             <span class="ic"><Icon name="eye-off" size={20} stroke={1.3} /></span>
             <span>{t("隐藏封面")}</span>
             <span class="r ck" class:on={game.nsfw}><Icon name="check" size={20} stroke={1.7} /></span>
-          </button>
-          <button class="si" role="menuitem" onclick={() => { revealC(); onclose(); }}>
-            <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
-            <span>{t("打开 C 盘")}</span>
           </button>
           <button class="si" role="menuitem" onclick={() => go({ name: "report", gameId: game.id })}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 14V2.5M3.5 3h8.2l-1.7 3 1.7 3H3.5"></path></svg>
@@ -175,7 +157,7 @@
             <span>{t("从游戏库移除")}</span>
           </button>
         </div>
-        <button class="cancel" onclick={onclose}>{t("取消")}</button>
+        <button class="cancel menu-cancel" onclick={onclose}>{t("取消")}</button>
       {:else}
         <div class="confirm">
           <div class="confirm-t">{t("从游戏库移除？")}</div>
@@ -230,6 +212,8 @@
     bottom: 0;
     z-index: 21;
     box-sizing: border-box;
+    max-width: 480px;
+    margin: 0 auto;
     max-height: calc(100% - var(--safe-top) - 8px);
     overflow: auto;
     padding: 6px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
@@ -240,6 +224,16 @@
     outline: none;
     scrollbar-width: none;
     animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: translate(-50%, -48%) scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, -50%);
+    }
   }
   @keyframes up {
     from {
@@ -391,4 +385,48 @@
   }
 
   .si:focus-visible, .cancel:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  /* Landscape phones and tablets: show a compact centered dialog instead of a full-width bottom sheet. */
+  @media (max-height: 540px) and (min-width: 540px), (min-width: 700px) {
+    .sheet {
+      left: 50%;
+      right: auto;
+      top: 50%;
+      bottom: auto;
+      transform: translate(-50%, -50%);
+      margin: 0;
+      width: min(360px, calc(100% - max(var(--safe-left), 16px) - max(var(--safe-right), 16px)));
+      max-height: calc(100% - max(var(--safe-top), 12px) - max(var(--safe-bottom), 12px));
+      padding: 8px 10px 10px;
+      border-radius: 18px;
+      border: 1px solid var(--line);
+      box-shadow: 0 20px 54px rgba(0, 0, 0, 0.32);
+      animation: pop 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .grab-area,
+    .menu-cancel {
+      display: none;
+    }
+    .name {
+      height: 30px;
+      font-size: 12.5px;
+    }
+    .si {
+      height: 42px;
+      gap: 12px;
+      font-size: 14.5px;
+      border-radius: 10px;
+    }
+    .cancel {
+      height: 42px;
+      border-radius: 21px;
+      font-size: 14.5px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .scrim,
+    .sheet {
+      animation: none;
+    }
+  }
 </style>

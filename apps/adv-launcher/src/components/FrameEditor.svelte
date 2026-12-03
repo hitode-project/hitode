@@ -226,8 +226,6 @@
     user-select: none;
     -webkit-user-select: none;
     touch-action: none;
-    color: #ececea;
-    color-scheme: dark;
   }
   .safe-frame {
     position: absolute;
@@ -377,11 +375,10 @@
     justify-content: center;
     padding: 6px 8px 6px 12px;
     border-radius: 14px;
-    background: rgba(20, 20, 24, 0.45);
-    backdrop-filter: blur(12px) saturate(140%);
-    -webkit-backdrop-filter: blur(12px) saturate(140%);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+    background: var(--panel);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.16);
     transition: opacity 0.15s ease;
   }
   .bar.dragging {
@@ -390,8 +387,7 @@
   }
   .readout {
     font-size: 12px;
-    color: rgba(244, 244, 242, 0.92);
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+    color: var(--fg2);
     white-space: nowrap;
   }
   .presets {
@@ -403,16 +399,20 @@
     height: 30px;
     padding: 0 10px;
     border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.1);
-    color: #f4f4f2;
+    border: 1px solid var(--line);
+    background: var(--field);
+    color: var(--fg);
     font-size: 12px;
     white-space: nowrap;
     cursor: pointer;
   }
+  .pill:hover {
+    background: var(--sel);
+  }
   .pill.on {
-    background: rgba(255, 255, 255, 0.26);
-    border-color: rgba(255, 255, 255, 0.42);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
     font-weight: 500;
   }
   .done {
@@ -420,8 +420,8 @@
     padding: 0 14px;
     border-radius: 8px;
     border: 0;
-    background: var(--accent, #3767d6);
-    color: #ffffff;
+    background: var(--accent);
+    color: var(--on-accent);
     font-size: 13px;
     font-weight: 500;
     white-space: nowrap;

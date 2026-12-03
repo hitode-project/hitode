@@ -70,9 +70,6 @@
                 {/if}
               </div>
             {/each}
-            {#if flow.discs.length > 1}
-              <p class="disc-hint">{t("安装时若提示换盘，可在顶部换盘栏或暂停菜单随时切换 D: 光盘。")}</p>
-            {/if}
             {#if flow.addDiscError}<p role="alert" class="disc-err">{flow.addDiscError}</p>{/if}
           </div>
           <div class="rw">
@@ -255,12 +252,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .disc-hint {
-    margin: 4px 0 0;
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--fg3);
   }
   .disc-err {
     margin: 4px 0 0;

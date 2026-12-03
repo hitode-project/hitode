@@ -100,6 +100,8 @@
     bottom: 0;
     z-index: 21;
     box-sizing: border-box;
+    max-width: 480px;
+    margin: 0 auto;
     max-height: calc(100% - var(--safe-top) - 8px);
     overflow: auto;
     padding: 6px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
@@ -110,6 +112,14 @@
     outline: none;
     scrollbar-width: none;
     animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @keyframes slide-left {
+    from {
+      transform: translateX(100%);
+    }
+    to {
+      transform: none;
+    }
   }
   @keyframes up {
     from {
@@ -197,6 +207,54 @@
   .cancel:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
+  }
+  /* Landscape phones: dock on the right so the cover grid stays visible on the left. */
+  @media (max-height: 540px) and (min-width: 540px) {
+    .sheet {
+      left: auto;
+      right: 0;
+      top: 0;
+      bottom: 0;
+      margin: 0;
+      width: min(320px, calc(46vw + var(--safe-right)));
+      max-width: none;
+      max-height: none;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      padding: max(10px, var(--safe-top)) max(12px, var(--safe-right)) max(12px, var(--safe-bottom)) 12px;
+      border-radius: 20px 0 0 20px;
+      border-left: 1px solid var(--line);
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.24);
+      animation: slide-left 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .grab {
+      display: none;
+    }
+    .head {
+      padding: 4px 10px 2px;
+    }
+    .si {
+      height: 40px;
+      padding: 0 10px;
+      border-radius: 10px;
+      font-size: 14.5px;
+    }
+    .hint {
+      padding: 2px 10px 8px;
+      font-size: 12px;
+    }
+    .row {
+      min-height: 44px;
+      padding: 0 10px;
+      font-size: 14.5px;
+    }
+    .cancel {
+      height: 40px;
+      margin-top: auto;
+      border-radius: 20px;
+      font-size: 14.5px;
+    }
   }
   @media (prefers-reduced-motion: reduce) {
     .scrim,

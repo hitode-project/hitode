@@ -203,15 +203,15 @@
   let inDrive = $state(untrack(() => discs[0] ?? ""));
   let discBusy = $state(false);
   let discError = $state("");
+  let discBarDismissed = $state(false);
   const showQuickDiscBar = $derived(
     view === "closed" &&
       !editingKeys &&
       !editingFrame &&
       !textBar &&
-      ((installing && discs.length > 0) || (phone && dialogs.length > 0 && discs.length > 0)),
-  );
-  const showDialogPause = $derived(
-    phone && view === "closed" && dialogs.length > 0 && !showQuickDiscBar,
+      installing &&
+      !discBarDismissed &&
+      discs.length > 0,
   );
   function discName(path: string): string {
     return path.split(/[\\/]/).pop() || path;
@@ -711,7 +711,7 @@
   {/if}
 
   {#if gameView && stopping}
-    <div class="quitting surface over fade" role="status" {@attach region}>
+    <div class="quitting surface fade" role="status" {@attach region}>
       {#if forceAsk}
         <span>{t("强制结束游戏？")}</span>
         <button class="quiet" onclick={() => (forceAsk = false)}>{t("取消")}</button>
@@ -742,10 +742,45 @@
               <h2 id="pz-title" lang="ja">{game?.title ?? t("游戏")}</h2>
               <div class="sub">{t("本次")} {sessionMinutes} {t("分钟")}</div>
             </div>
-            <button class="primary" onclick={() => (view = "closed")}>{t("继续")}</button>
+            {#if !phone}
+              <button class="primary" onclick={() => (view = "closed")}>{t("继续")}</button>
+            {/if}
           </div>
 
+          {#snippet discSection()}
+            <div class="disc-section">
+              <div class="disc-head">
+                <span>{t("光盘 (D:)")}</span>
+                {#if inDrive}<span class="end mono disc-current" title={inDrive}>{discName(inDrive)}</span>{/if}
+              </div>
+              <div class="disc-chips" role="group" aria-label={t("选择光盘")}>
+                {#each discs as path, i (path)}
+                  <button
+                    type="button"
+                    class="disc-chip"
+                    class:on={path === inDrive}
+                    disabled={discBusy}
+                    aria-pressed={path === inDrive}
+                    title={discName(path)}
+                    onclick={() => void insertDisc(path)}
+                  >{t("光盘 {0}", i + 1)}</button>
+                {/each}
+                <button
+                  type="button"
+                  class="disc-chip add"
+                  disabled={discBusy}
+                  onclick={() => void addAndInsertDisc()}
+                >{t("选择其他光盘…")}</button>
+              </div>
+              {#if discError}<p class="disc-error" role="alert">{discError}</p>{/if}
+            </div>
+          {/snippet}
+
           <div class="middle">
+            {#if phone && installing && (discs.length > 0 || installing)}
+              {@render discSection()}
+              <div class="sep"></div>
+            {/if}
             <div class="rows">
               <div class="prow">
                 <span>{t("超分辨率")}</span>
@@ -809,99 +844,117 @@
                     {/each}
                   </select>
                 </div>
-                <div class="prow">
-                  <span>{t("触控板模式")}</span>
-                  <button class="sw" class:on={touchMode === "trackpad"} role="switch" aria-checked={touchMode === "trackpad"} aria-label={t("触控板模式")} onclick={() => { prefs.touchMode = touchMode === "trackpad" ? "direct" : "trackpad"; savePrefs(); }}></button>
-                </div>
-                <div class="prow">
-                  <span>{t("隐藏控件")}</span>
+                <div class="toggle-chips">
                   <button
-                    class="sw"
+                    type="button"
+                    class="tchip"
+                    class:on={touchMode === "trackpad"}
+                    role="switch"
+                    aria-checked={touchMode === "trackpad"}
+                    onclick={() => { prefs.touchMode = touchMode === "trackpad" ? "direct" : "trackpad"; savePrefs(); }}
+                  >{t("触控板模式")}</button>
+                  <button
+                    type="button"
+                    class="tchip"
                     class:on={prefs.hideControls}
                     role="switch"
                     aria-checked={prefs.hideControls}
-                    aria-label={t("隐藏控件")}
                     onclick={() => {
                       const next = !prefs.hideControls;
                       prefs.hideControls = next;
                       pendingRecallHint = next;
                       savePrefs();
                     }}
-                  ></button>
+                  >{t("隐藏控件")}</button>
+                  <button
+                    type="button"
+                    class="tchip"
+                    class:on={fps}
+                    role="switch"
+                    aria-checked={fps}
+                    onclick={() => { prefs.showFps = !fps; savePrefs(); }}
+                  >{t("帧率显示")}</button>
+                </div>
+              {:else}
+                <div class="prow">
+                  <span>{t("帧率显示")}</span>
+                  <button class="sw" class:on={fps} role="switch" aria-checked={fps} aria-label={t("帧率显示")} onclick={() => { prefs.showFps = !fps; savePrefs(); }}></button>
                 </div>
               {/if}
-              <div class="prow">
-                <span>{t("帧率显示")}</span>
-                <button class="sw" class:on={fps} role="switch" aria-checked={fps} aria-label={t("帧率显示")} onclick={() => { prefs.showFps = !fps; savePrefs(); }}></button>
-              </div>
             </div>
             <div class="sep"></div>
           {/if}
-          <div class="group">
-            {#if guestMenu && !guestMenu.popup}
-              <button class="qrow" onclick={() => { view = "closed"; menuOpen = true; }}>{t("游戏菜单…")}</button>
+          {#if phone}
+            {#if !installing && discs.length > 0}
+              {@render discSection()}
+              <div class="sep"></div>
             {/if}
-            {#if discs.length > 0 || installing}
-              <div class="disc-section">
-                <div class="disc-head">
-                  <span>{t("光盘 (D:)")}</span>
-                  {#if inDrive}<span class="end mono disc-current" title={inDrive}>{discName(inDrive)}</span>{/if}
-                </div>
-                <div class="disc-chips" role="group" aria-label={t("选择光盘")}>
-                  {#each discs as path, i (path)}
-                    <button
-                      type="button"
-                      class="disc-chip"
-                      class:on={path === inDrive}
-                      disabled={discBusy}
-                      aria-pressed={path === inDrive}
-                      title={discName(path)}
-                      onclick={() => void insertDisc(path)}
-                    >{t("光盘 {0}", i + 1)}</button>
-                  {/each}
-                  <button
-                    type="button"
-                    class="disc-chip add"
-                    disabled={discBusy}
-                    onclick={() => void addAndInsertDisc()}
-                  >{t("选择其他光盘…")}</button>
-                </div>
-                {#if discError}<p class="disc-error" role="alert">{discError}</p>{/if}
-              </div>
-            {/if}
-            {#if gamepad.showInPauseMenu}
-              <button class="qrow" onclick={() => (view = "gamepad")}>
-                <span>{t("手柄按键…")}</span>
-                <span class="end"><Icon name="sliders" /></span>
+            <div class="action-grid">
+              {#if guestMenu && !guestMenu.popup}
+                <button class="atile" onclick={() => { view = "closed"; menuOpen = true; }}>
+                  <Icon name="menu" size={15} />
+                  <span>{t("游戏菜单")}</span>
+                </button>
+              {/if}
+              {#if gamepad.showInPauseMenu}
+                <button class="atile" onclick={() => (view = "gamepad")}>
+                  <Icon name="sliders" size={15} />
+                  <span>{t("手柄按键")}</span>
+                </button>
+              {/if}
+              <button class="atile" onclick={openFrameEditor}>
+                <Icon name="sliders" size={15} />
+                <span>{t("调整画面比例")}</span>
               </button>
-            {/if}
-            {#if phone}
-              <button class="qrow" onclick={openFrameEditor}>
-                <span>{t("调整画面比例…")}</span>
-                <span class="end">
-                  {#if scale === "custom"}<span class="sub-val mono">{formatAspect(customAspect)} · {formatZoom(customZoom)}</span>{/if}
-                  <Icon name="sliders" />
-                </span>
+              <button class="atile" onclick={openKeyEditor}>
+                <Icon name="grid" size={15} />
+                <span>{t("自定义键位")}</span>
               </button>
-              <button class="qrow" onclick={openKeyEditor}>
-                <span>{t("自定义键位…")}</span>
-                <span class="end"><Icon name="sliders" /></span>
+              <button class="atile" onclick={openTextBar}>
+                <Icon name="keyboard" size={15} />
+                <span>{t("输入文字")}</span>
               </button>
-            {/if}
-            <button class="qrow" onclick={openTextBar}>
-              <span>{t("输入文字…")}</span>
-              <span class="end"><Icon name="keyboard" /></span>
-            </button>
-            <button class="qrow" onclick={openReport}>{t("报告问题…")}</button>
-            {#if canReveal() && game}
-              <button class="qrow" disabled={game.offline !== null} onclick={() => game && reveal(game.path)}>{t("在访达中显示")}</button>
-            {/if}
-          </div>
+              <button class="atile" onclick={openReport}>
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 14V2.5M3.5 3h8.2l-1.7 3 1.7 3H3.5"></path></svg>
+                <span>{t("报告问题")}</span>
+              </button>
+            </div>
+          {:else}
+            <div class="group">
+              {#if guestMenu && !guestMenu.popup}
+                <button class="qrow" onclick={() => { view = "closed"; menuOpen = true; }}>{t("游戏菜单…")}</button>
+              {/if}
+              {#if discs.length > 0 || installing}
+                {@render discSection()}
+              {/if}
+              {#if gamepad.showInPauseMenu}
+                <button class="qrow" onclick={() => (view = "gamepad")}>
+                  <span>{t("手柄按键…")}</span>
+                  <span class="end"><Icon name="sliders" /></span>
+                </button>
+              {/if}
+              <button class="qrow" onclick={openTextBar}>
+                <span>{t("输入文字…")}</span>
+                <span class="end"><Icon name="keyboard" /></span>
+              </button>
+              <button class="qrow" onclick={openReport}>{t("报告问题…")}</button>
+              {#if canReveal() && game}
+                <button class="qrow" disabled={game.offline !== null} onclick={() => game && reveal(game.path)}>{t("在访达中显示")}</button>
+              {/if}
+            </div>
+          {/if}
           </div>
           <div class="sep"></div>
-          <div class="group" style="padding-bottom: 10px">
-            <button class="qrow danger" onclick={() => (view = "confirm")}>{t("退出游戏")}</button>
-          </div>
+          {#if phone}
+            <div class="foot-bar">
+              <button class="foot-exit" onclick={() => (view = "confirm")}>{t("退出游戏")}</button>
+              <button class="primary foot-resume" onclick={() => (view = "closed")}>{t("继续")}</button>
+            </div>
+          {:else}
+            <div class="group" style="padding-bottom: 10px">
+              <button class="qrow danger" onclick={() => (view = "confirm")}>{t("退出游戏")}</button>
+            </div>
+          {/if}
         </div>
       {:else if view === "gamepad"}
         <div
@@ -1029,7 +1082,7 @@
   {/if}
 
   {#if showQuickDiscBar}
-    <div class="disc-bar surface over fade" role="toolbar" aria-label={t("光盘切换")} {@attach region}>
+    <div class="disc-bar surface fade" role="toolbar" aria-label={t("光盘切换")} {@attach region}>
       <span class="disc-bar-drive mono">D:</span>
       <div class="disc-bar-chips">
         {#each discs as path, i (path)}
@@ -1050,24 +1103,22 @@
           title={t("选择其他光盘…")}
           aria-label={t("选择其他光盘…")}
           onclick={() => void addAndInsertDisc()}
-        >+</button>
+        ><Icon name="plus" size={13} stroke={1.6} /></button>
       </div>
       {#if inDrive}
         <span class="disc-bar-name mono" title={inDrive}>{discName(inDrive)}</span>
       {/if}
-      {#if phone}
-        <button type="button" class="disc-bar-pause" aria-label={t("暂停菜单")} onclick={() => openMenu()}>
-          <Icon name="pause" size={14} />
-        </button>
-      {/if}
+      <button
+        type="button"
+        class="disc-bar-close"
+        aria-label={t("关闭")}
+        title={t("关闭")}
+        onclick={() => (discBarDismissed = true)}
+      ><Icon name="close" size={13} stroke={1.6} /></button>
     </div>
     {#if discError}
-      <div class="disc-bar-err over fade" role="alert" {@attach shown}>{discError}</div>
+      <div class="disc-bar-err surface fade" role="alert" {@attach shown}>{discError}</div>
     {/if}
-  {:else if showDialogPause}
-    <button type="button" class="dialog-pause over fade" aria-label={t("暂停菜单")} onclick={() => openMenu()} {@attach region}>
-      <Icon name="pause" size={16} />
-    </button>
   {/if}
 
   {#if recallHint}
@@ -1083,7 +1134,7 @@
   {/if}
 
   {#if textBar}
-    <div class="surface textbar over fade" role="dialog" aria-label={t("输入文字")} {@attach region}>
+    <div class="surface textbar fade" role="dialog" aria-label={t("输入文字")} {@attach region}>
       <span class="kbd"><Icon name="keyboard" /></span>
       <input
         bind:this={textInput}
@@ -1617,12 +1668,27 @@
   .disc-bar-btn.add {
     width: 28px;
     padding: 0;
-    font-size: 15px;
     color: var(--fg2);
   }
   .disc-bar-btn:disabled {
     opacity: 0.55;
     cursor: default;
+  }
+  .disc-bar-close {
+    all: unset;
+    box-sizing: border-box;
+    flex: 0 0 auto;
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    color: var(--fg3);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .disc-bar-close:hover {
+    background: var(--hover);
+    color: var(--fg);
   }
   .disc-bar-name {
     min-width: 0;
@@ -1639,19 +1705,6 @@
       display: none;
     }
   }
-  .disc-bar-pause {
-    all: unset;
-    box-sizing: border-box;
-    flex: 0 0 auto;
-    width: 28px;
-    height: 28px;
-    border-radius: 999px;
-    background: var(--field);
-    color: var(--fg);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-  }
   .disc-bar-err {
     position: absolute;
     top: calc(max(10px, var(--safe-top)) + 44px);
@@ -1660,29 +1713,9 @@
     z-index: 25;
     padding: 6px 12px;
     border-radius: 10px;
-    background: var(--panel);
-    border: 1px solid var(--line);
     color: var(--danger);
     font-size: 12px;
     max-width: calc(100% - 32px);
-  }
-  .dialog-pause {
-    all: unset;
-    box-sizing: border-box;
-    position: absolute;
-    top: max(10px, var(--safe-top));
-    right: max(12px, var(--safe-right));
-    z-index: 25;
-    width: 36px;
-    height: 36px;
-    border-radius: 18px;
-    background: rgba(18, 18, 20, 0.72);
-    backdrop-filter: blur(16px);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: rgba(255, 255, 255, 0.92);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
   }
   .qrow.danger {
     color: var(--danger);
@@ -1925,8 +1958,110 @@
     flex-direction: column;
   }
   .phone .head {
-    padding: 14px 16px 8px;
-    gap: 10px;
+    padding: 14px 16px 10px;
+    gap: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .toggle-chips {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px 0 6px;
+  }
+  .tchip {
+    all: unset;
+    box-sizing: border-box;
+    height: 36px;
+    padding: 0 6px;
+    border-radius: 10px;
+    background: var(--field);
+    color: var(--fg2);
+    font-size: 12px;
+    font-weight: 500;
+    display: grid;
+    place-items: center;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .tchip:active {
+    background: var(--sel);
+  }
+  .tchip.on {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .action-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 10px 16px;
+  }
+  .atile {
+    all: unset;
+    box-sizing: border-box;
+    height: 40px;
+    padding: 0 10px;
+    border-radius: 10px;
+    background: var(--field);
+    color: var(--fg2);
+    font-size: 12.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .atile:active {
+    background: var(--sel);
+    color: var(--fg);
+  }
+  .atile :global(svg) {
+    flex: 0 0 auto;
+    opacity: 0.85;
+  }
+  .foot-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+  }
+  .foot-exit {
+    all: unset;
+    box-sizing: border-box;
+    flex: 1;
+    height: 42px;
+    padding: 0 12px;
+    border-radius: 21px;
+    background: var(--field);
+    color: var(--danger);
+    font-size: 14px;
+    font-weight: 500;
+    display: grid;
+    place-items: center;
+    white-space: nowrap;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .foot-exit:active {
+    background: rgba(255, 139, 126, 0.14);
+  }
+  .foot-resume {
+    flex: 1.5;
+  }
+  .tchip:focus-visible,
+  .atile:focus-visible,
+  .foot-exit:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
   .phone .title {
     flex-direction: row;
@@ -2011,6 +2146,88 @@
   .phone .confirm p {
     margin-top: 6px;
     font-size: 14px;
+  }
+  /* Landscape phones: widen the side drawer and tighten row heights so settings breathe without heavy scrolling. */
+  @media (max-height: 540px) and (min-width: 540px) {
+    .phone .panel {
+      --panel-w: min(364px, 46vw);
+    }
+    .phone .head {
+      padding: 10px 16px 8px;
+    }
+    .phone .rows {
+      padding: 2px 16px 4px;
+    }
+    .phone .prow {
+      min-height: 38px;
+      font-size: 13px;
+    }
+    .phone .seg button {
+      height: 28px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+    .phone .seg.compact button {
+      padding: 0 8px;
+      font-size: 12px;
+    }
+    .phone .ibtn {
+      width: 34px;
+      height: 34px;
+      border-radius: 17px;
+    }
+    .phone .slider {
+      height: 34px;
+    }
+    .phone .toggle-chips {
+      padding: 6px 0 4px;
+    }
+    .phone .tchip {
+      height: 32px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .phone .action-grid {
+      padding: 8px 16px;
+      gap: 6px;
+    }
+    .phone .atile {
+      height: 34px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .phone .foot-bar {
+      padding: 8px 16px;
+    }
+    .phone .foot-exit,
+    .phone .panel .primary,
+    .phone .panel .secondary,
+    .phone .danger-btn {
+      height: 36px;
+      border-radius: 18px;
+      font-size: 13.5px;
+    }
+  }
+  /* Tablets (iPad & Android tablets): give the side drawer comfortable room. */
+  @media (min-width: 760px) and (min-height: 600px) {
+    .phone .panel {
+      --panel-w: 368px;
+    }
+    .phone .head {
+      padding: 18px 20px 14px;
+    }
+    .phone .rows {
+      padding: 4px 20px 8px;
+    }
+    .phone .action-grid {
+      padding: 12px 20px;
+    }
+    .phone .foot-bar {
+      padding: 12px 20px;
+    }
+    .phone .disc-section {
+      padding: 10px 20px;
+    }
   }
   .phone .fps {
     top: 10px;
