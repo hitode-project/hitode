@@ -17,7 +17,7 @@ mod wine {
     ));
 }
 
-// spec: WINE-SES-5, WINE-SES-8, DEV-FONT-1, WINE-UNIX-6
+// spec: WINE-SES-5, WINE-SES-8, DEV-FONT-1, DEV-FONT-4, WINE-UNIX-6
 #[test]
 fn discovered_fonts_and_aliases_survive_prefix_reuse() {
     let Some(wine::Wine { dist, probes }) = wine::wine() else {

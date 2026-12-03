@@ -2501,3 +2501,48 @@ fn enumerated_macos_system_fonts_provide_outline_and_unicode_metrics() {
             .unwrap_or_else(|err| panic!("signature failed for {:?}: {err}", req.face));
     }
 }
+
+// spec: DEV-FONT-4, DEV-FONT-1
+#[test]
+fn automatic_replacements_preserve_requested_logical_face_name() {
+    let japanese = include_bytes!("fixtures/font-resource-japanese.ttf");
+    let mut text = Text::with_font_directories(&[]);
+    text.add_file_resource(japanese, true).unwrap();
+    text.add_file_resource(SINGLE, true).unwrap();
+    text.set_font_replacements(&FontReplacements {
+        files: Vec::new(),
+        families: vec![(
+            vec!["MS Gothic".into(), "ＭＳ ゴシック".into()],
+            vec!["ADV Japanese Fixture".into()],
+        )],
+    });
+
+    for requested in ["MS Gothic", "ＭＳ ゴシック", "@ＭＳ ゴシック"] {
+        let mut req = font(requested);
+        req.height = -24;
+        req.encoding = Encoding::Japanese;
+        assert_eq!(text.logical_font(&req).unwrap().face, requested);
+        assert_eq!(
+            text.resolved_character(&req, 0x3042).unwrap().family,
+            "ADV Japanese Fixture"
+        );
+    }
+
+    let mut default_req = font("");
+    default_req.default = Some(DefaultFont::System);
+    default_req.height = 0;
+    assert!(!text.logical_font(&default_req).unwrap().face.is_empty());
+
+    // Explicit host overrides still replace the logical face name.
+    text.set_overrides(Overrides {
+        families: [("ＭＳ ゴシック".into(), "ADV Resource Fixture".into())].into(),
+        antialiased: None,
+    });
+    let mut overridden = font("ＭＳ ゴシック");
+    overridden.height = -24;
+    overridden.encoding = Encoding::Japanese;
+    assert_eq!(
+        text.logical_font(&overridden).unwrap().face,
+        "ADV Resource Fixture"
+    );
+}
