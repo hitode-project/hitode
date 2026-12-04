@@ -212,7 +212,10 @@ pub(super) fn lock_internal(
     };
     // DONOTWAIT needs a genuinely nonblocking readiness protocol. Until that
     // exists it is rejected, never silently turned into a Machine wait.
-    let allowed_flags = if back_buffer { 0x810 | 0x8000 } else { 0x10 };
+    // D3DLOCK_READONLY (0x10), D3DLOCK_NOSYSLOCK (0x800), and
+    // D3DLOCK_NO_DIRTY_UPDATE (0x8000) are valid on all lockable surfaces,
+    // matching IDirect3DTexture9::LockRect.
+    let allowed_flags = 0x10 | 0x800 | 0x8000;
     if r.kind != Kind::Surface || r.lock.is_some() || flags & !allowed_flags != 0 {
         return Outcome::Return(INVALID);
     }
