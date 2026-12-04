@@ -760,6 +760,7 @@
     position: relative;
     flex: 0 0 340px;
     overflow: hidden;
+    overflow: clip;
     isolation: isolate;
     contain: paint;
     background: var(--panel);
@@ -787,7 +788,8 @@
     position: relative;
     height: 100%;
     box-sizing: border-box;
-    overflow: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
     padding: 32px 28px 28px;
     display: flex;
     flex-direction: column;

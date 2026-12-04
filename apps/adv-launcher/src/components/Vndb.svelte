@@ -6,13 +6,14 @@
   import { call, inTauri } from "../lib/bridge";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { portal } from "../lib/portal";
   import { prefs } from "../lib/prefs.svelte";
   import type { LibraryGame, Novel } from "../lib/host";
   import type { Game } from "../lib/types";
 
   let { game, onclose }: { game: Game; onclose: () => void } = $props();
   let searchInput = $state<HTMLInputElement>();
-  onMount(() => searchInput?.focus());
+  onMount(() => searchInput?.focus({ preventScroll: true }));
 
   let query = $state(untrack(() => game.title));
   let title = $state(untrack(() => game.title));
@@ -122,7 +123,7 @@
   }}
 />
 
-<div class="backdrop">
+<div class="backdrop" use:portal>
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
     <header class="head">

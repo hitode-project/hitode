@@ -4,6 +4,7 @@
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { portal } from "../lib/portal";
   import type { Game } from "../lib/types";
 
   let { game, onclose }: { game: Game; onclose: () => void } = $props();
@@ -13,7 +14,7 @@
   let input = $state<HTMLInputElement>();
 
   onMount(() => {
-    input?.focus();
+    input?.focus({ preventScroll: true });
     input?.select();
   });
 
@@ -49,7 +50,7 @@
   }}
 />
 
-<div class="backdrop">
+<div class="backdrop" use:portal>
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title-heading">
     <form onsubmit={save}>

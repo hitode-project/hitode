@@ -6,6 +6,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { portal } from "../lib/portal";
   import { saveOverview } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
   import type { Game } from "../lib/types";
@@ -77,7 +78,7 @@
   }}
 />
 
-<div class="backdrop">
+<div class="backdrop" use:portal>
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading">
     <header class="head">
