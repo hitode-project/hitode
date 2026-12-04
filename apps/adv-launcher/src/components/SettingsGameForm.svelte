@@ -58,20 +58,23 @@
     </div>
 
     <div class="body">
-      {#if form.error}<p role="alert">{form.error}</p>{/if}
-      <p>{t("光盘与字体设置在下次启动时生效。")}</p>
+      {#if form.error}<p class="err" role="alert">{form.error}</p>{/if}
+      {#if device.gameView || device.simulated}
+        <p class="note">{t("光盘与字体设置在下次启动时生效。")}</p>
+      {/if}
       <section class="sec" aria-labelledby="gs-run">
         <h2 id="gs-run">{t("运行")}</h2>
         <div class="row">
           <span class="t">{t("主程序")}</span>
-          <span class="selw">
-            <select class="exe" aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
+          <label class="selw exe">
+            <span class="sel-label">{form.exe}</span>
+            <Icon name="chevron-down" size={12} stroke={1.6} />
+            <select aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
               {#each form.exes as exe (exe)}
                 <option value={exe} selected={exe === form.exe}>{exe}</option>
               {/each}
             </select>
-            <Icon name="chevron-down" size={12} stroke={1.6} />
-          </span>
+          </label>
         </div>
         <div class="row" style="min-height: 64px">
           <span class="t" style="display: flex; flex-direction: column; gap: 3px">
@@ -208,7 +211,9 @@
             <div class="row" class:ov={form.overridden(f.key)}>
               {@render head(f.key, f.name, f.lang)}
               <svg class="arrow" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"></path></svg>
-              <span class="selw">
+              <label class="selw">
+                <span class="sel-label">{cur === "auto" ? t("自动") : cur.startsWith("font:") ? cur.slice(5) : cur}</span>
+                <Icon name="chevron-down" size={12} stroke={1.6} />
                 <select aria-label={t("{0} 的替换字体", f.name)} onchange={(e) => form.changeFont(f.key, e.currentTarget)}>
                   <option value="auto" selected={cur === "auto"}>{t("自动")}</option>
                   {#each form.extraFonts as name (name)}
@@ -216,8 +221,7 @@
                   {/each}
                   <option value="import">{t("导入字体文件…")}</option>
                 </select>
-                <Icon name="chevron-down" size={12} stroke={1.6} />
-              </span>
+              </label>
             </div>
           {/each}
           <div style="padding: 14px 0; border-bottom: 1px solid var(--line)">
@@ -350,7 +354,22 @@
     padding: 20px 24px;
     display: flex;
     flex-direction: column;
-    gap: 28px;
+    gap: 24px;
+  }
+  .note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--fg3);
+  }
+  .err {
+    margin: 0;
+    padding: 8px 12px;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
+    color: var(--danger);
+    font-size: 12.5px;
+    line-height: 1.45;
   }
   .foot {
     position: sticky;
@@ -446,39 +465,51 @@
 
   .selw {
     position: relative;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 156px;
+    max-width: 240px;
+    height: 32px;
+    padding: 0 10px 0 12px;
+    box-sizing: border-box;
     display: inline-flex;
     align-items: center;
-  }
-  .selw select {
-    appearance: none;
-    -webkit-appearance: none;
-    box-sizing: border-box;
-    height: 30px;
-    min-width: 156px;
-    padding: 0 30px 0 11px;
-    border: 0;
+    justify-content: space-between;
+    gap: 8px;
     border-radius: 8px;
     background: var(--field);
     color: var(--fg);
     font-size: 13px;
     cursor: pointer;
+    transition: background-color 0.15s ease;
   }
-  .selw select.exe {
+  .selw.exe {
     font-family: var(--font-mono);
   }
-  .selw select:hover {
+  .selw:hover {
     background: var(--sel);
   }
-  .selw select:focus-visible {
+  .selw:has(select:focus-visible) {
     outline: 2px solid var(--mark);
     outline-offset: 2px;
   }
+  .sel-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .selw :global(svg) {
-    position: absolute;
-    right: 10px;
+    flex: 0 0 auto;
     pointer-events: none;
     color: var(--fg3);
+  }
+  .selw select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
   }
 
   .pv {
