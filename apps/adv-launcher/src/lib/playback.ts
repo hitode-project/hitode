@@ -1,8 +1,10 @@
 import { loadGameSetup, GAME_DEFAULTS } from "./fake-settings";
+import { resolveGameAudio } from "./game-audio";
 import { prefs } from "./prefs.svelte";
 export function playback(gameId: string, exe?: string) {
   const setup = loadGameSetup(gameId, 932);
   const values = { scale: prefs.scale, ff: prefs.fastForward, ...GAME_DEFAULTS, ...setup.overrides };
+  const audio = resolveGameAudio(setup, { volume: prefs.volume, muted: prefs.muted });
   const fontFamilies: Record<string, string> = {};
   for (const [key, aliases] of [
     ["gothic", ["ＭＳ ゴシック", "ＭＳ Ｐゴシック", "MS Gothic", "MS PGothic"]],
@@ -14,7 +16,7 @@ export function playback(gameId: string, exe?: string) {
   }
   return {
     scale: values.scale, customAspect: values.customAspect, customZoom: values.customZoom,
-    volume: prefs.volume, muted: prefs.muted,
+    volume: audio.volume, muted: audio.muted,
     toggle: values.ff === "toggle", pauseInBackground: prefs.pauseInBackground,
     discs: setup.discs, fontFiles: setup.fontFiles, fontFamilies,
     smoothing: values.smooth === "game" ? null : values.smooth === "on",

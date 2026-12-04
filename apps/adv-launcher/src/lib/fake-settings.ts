@@ -82,6 +82,9 @@ export interface GameSetup {
   exe: string;
   discs: string[];
   fontFiles: string[];
+  /** Per-game remembered audio level (0–100) and mute state. */
+  volume?: number;
+  muted?: boolean;
   overrides: Partial<GameValues>;
 }
 
