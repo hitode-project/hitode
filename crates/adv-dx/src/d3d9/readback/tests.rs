@@ -719,3 +719,46 @@ fn system_memory_offscreen_surface_ignores_discard_lock_flag() {
     assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff112233);
     f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
 }
+
+// spec: GFX-COPY-2
+#[test]
+fn standalone_lockable_render_target_accepts_nosyslock_and_no_dirty_update_flags() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let output = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateRenderTarget",
+        &[f.device, 4, 3, 21, 0, 0, 1, output, 0],
+    );
+    let target = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, target]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[f.device, 0, 0, 1, 0xff224466, 1f32.to_bits(), 0],
+    );
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
+
+    // D3DLOCK_NOSYSLOCK (0x800) and D3DLOCK_NO_DIRTY_UPDATE (0x8000) are valid
+    // on lockable render targets and still read back rendered GPU pixels.
+    let locked = f.lock(target, 0, 0x800);
+    assert_eq!(locked.Pitch, 16);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff224466);
+    f.okay("IDirect3DSurface9::UnlockRect", &[target]);
+
+    let locked = f.lock(target, 0, 0x10 | 0x800 | 0x8000);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff224466);
+    f.okay("IDirect3DSurface9::UnlockRect", &[target]);
+
+    // D3DLOCK_DONOTWAIT (0x4000) remains rejected.
+    let bad_output = f.packet(D3DLOCKED_RECT::default());
+    let outcome = f.call(
+        "IDirect3DSurface9::LockRect",
+        &[target, bad_output, 0, 0x4000],
+    );
+    assert_eq!(f.finish(outcome), INVALID);
+
+    // Plain system-memory surfaces also accept D3DLOCK_NOSYSLOCK.
+    let plain = f.surface(4, 3, 21, 2);
+    let locked = f.lock(plain, 0, 0x800);
+    assert_eq!(locked.Pitch, 16);
+    f.okay("IDirect3DSurface9::UnlockRect", &[plain]);
+}
