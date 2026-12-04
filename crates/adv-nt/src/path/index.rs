@@ -115,6 +115,17 @@ impl Cache {
 }
 
 #[cfg(target_vendor = "apple")]
+fn volume_case_sensitive(local: bool, size_ok: bool, valid: u32, capabilities: u32) -> bool {
+    // Network mounts such as smbfs may report VOL_CAP_FMT_CASE_SENSITIVE
+    // as false even when the backing server is case-sensitive.
+    if !local {
+        return true;
+    }
+    let flags = libc::VOL_CAP_FMT_CASE_SENSITIVE | libc::VOL_CAP_FMT_CASE_PRESERVING;
+    size_ok && valid & flags == flags && capabilities & libc::VOL_CAP_FMT_CASE_SENSITIVE != 0
+}
+
+#[cfg(target_vendor = "apple")]
 fn case_sensitive(directory: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(directory.as_os_str().as_bytes()) else {
@@ -124,6 +135,9 @@ fn case_sensitive(directory: &Path) -> bool {
     unsafe {
         let mut fs: libc::statfs = std::mem::zeroed();
         if libc::statfs(path.as_ptr(), &mut fs) != 0 {
+            return true;
+        }
+        if fs.f_flags & (libc::MNT_LOCAL as u32) == 0 {
             return true;
         }
         let mut attr: libc::attrlist = std::mem::zeroed();
@@ -145,12 +159,12 @@ fn case_sensitive(directory: &Path) -> bool {
         {
             return true;
         }
-        let flags = libc::VOL_CAP_FMT_CASE_SENSITIVE | libc::VOL_CAP_FMT_CASE_PRESERVING;
-        caps.size as usize == size_of::<Caps>()
-            && caps.caps.valid[libc::VOL_CAPABILITIES_FORMAT] & flags == flags
-            && caps.caps.capabilities[libc::VOL_CAPABILITIES_FORMAT]
-                & libc::VOL_CAP_FMT_CASE_SENSITIVE
-                != 0
+        volume_case_sensitive(
+            true,
+            caps.size as usize == size_of::<Caps>(),
+            caps.caps.valid[libc::VOL_CAPABILITIES_FORMAT],
+            caps.caps.capabilities[libc::VOL_CAPABILITIES_FORMAT],
+        )
     }
 }
 
@@ -293,6 +307,21 @@ mod tests {
             CACHE.with_borrow(|cache| assert_eq!(cache.directories.len(), 1));
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: WINE-SYS-12
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn non_local_apple_volumes_treat_lookups_as_case_sensitive() {
+        let flags = libc::VOL_CAP_FMT_CASE_SENSITIVE | libc::VOL_CAP_FMT_CASE_PRESERVING;
+        assert!(volume_case_sensitive(false, true, flags, 0));
+        assert!(!volume_case_sensitive(
+            true,
+            true,
+            flags,
+            libc::VOL_CAP_FMT_CASE_PRESERVING,
+        ));
+        assert!(volume_case_sensitive(true, true, flags, flags));
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
