@@ -319,11 +319,6 @@
           >
             <Cover {game}>
               {#snippet children({ hidden })}
-                {#if game.favorite}
-                  <span class="fav-mark" aria-hidden="true">
-                    <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
-                  </span>
-                {/if}
                 {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
                 {#if game.offline || blocked}
                   <span class="badge" aria-hidden="true">
@@ -617,13 +612,11 @@
    * The blur of a hidden cover is on the art and stays.
    */
   .card > :not(:first-child),
-  .fav-mark,
   .veil,
   .badge {
     transition: opacity 0.18s ease;
   }
   .grid:global(.pinching) .card > :not(:first-child),
-  .grid:global(.pinching) .fav-mark,
   .grid:global(.pinching) .veil,
   .grid:global(.pinching) .badge {
     opacity: 0;
@@ -669,20 +662,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .fav-mark {
-    position: absolute;
-    right: 6px;
-    top: 6px;
-    width: 22px;
-    height: 22px;
-    display: grid;
-    place-items: center;
-    border-radius: 11px;
-    background: rgba(20, 20, 22, 0.56);
-    color: #fff;
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
   }
   .veil {
     position: absolute;
