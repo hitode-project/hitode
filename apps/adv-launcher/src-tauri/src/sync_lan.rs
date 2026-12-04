@@ -1,10 +1,11 @@
 //! Authenticated, encrypted peer-to-peer LAN save synchronization (HOST-SAVE-8, HOST-SAVE-9).
 //!
 //! Architecture & security properties:
-//! 1. Persistent hybrid Ed25519 + ML-DSA-87 device keypair (`saves-sync/lan-identity.key`,
+//! 1. Persistent hybrid Ed25519 + ML-DSA-87 device keypair (`saves-sync/lan-identity-v2.key`,
 //!    64 bytes = 32-byte Ed25519 seed || 32-byte FIPS 204 ML-DSA-87 seed, `0600` on
 //!    Unix, zeroized in memory, never logged or included in reports; corrupt/unreadable
-//!    key files fail explicitly instead of silently regenerating a new identity).
+//!    key files fail explicitly instead of silently regenerating a new identity;
+//!    legacy pre-PQC v1 `lan-identity.key` and `lan-peers.json` are removed on first v2 setup).
 //! 2. Hybrid CPace-Ristretto255 + ML-KEM-1024 + Argon2id pairing:
 //!    - Active ONLY during an explicit short-lived pairing window (3 min TTL),
 //!      automatically closed after one successful pairing or 5 failed guesses.
@@ -18,7 +19,7 @@
 //!    - Mutual ephemeral X25519 + ML-KEM-1024 hybrid key exchange + Ed25519 and
 //!      ML-DSA-87 signatures over a full SHA-512 transcript binding device IDs,
 //!      names, ephemeral keys, KEM ciphertext, and nonces, verified strictly
-//!      against `lan-peers.json`, feeding HKDF-SHA512 -> bidirectional
+//!      against `lan-peers-v2.json`, feeding HKDF-SHA512 -> bidirectional
 //!      `ChaCha20-Poly1305` framed streams with monotonic 64-bit nonces and
 //!      cumulative handshake deadlines (mitigating Slowloris).
 //! 4. Safe passive-peer inbox isolation:
@@ -95,7 +96,7 @@ const DEFAULT_PAIR_TTL_SECS: u64 = 180;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Serializes read-modify-write updates to `lan-identity.key`, `lan-peers.json`,
+/// Serializes read-modify-write updates to `lan-identity-v2.key`, `lan-peers-v2.json`,
 /// and `lan-inbox/`.
 static LAN_STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -110,11 +111,26 @@ fn lock_lan_state() -> std::sync::MutexGuard<'static, ()> {
 // ---------------------------------------------------------------------------
 
 fn lan_key_path(data_dir: &Path) -> PathBuf {
-    save_sync::sync_dir(data_dir).join("lan-identity.key")
+    save_sync::sync_dir(data_dir).join("lan-identity-v2.key")
 }
 
 fn lan_peers_path(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("lan-peers-v2.json")
+}
+
+fn legacy_lan_key_path(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("lan-identity.key")
+}
+
+fn legacy_lan_peers_path(data_dir: &Path) -> PathBuf {
     save_sync::sync_dir(data_dir).join("lan-peers.json")
+}
+
+/// Removes pre-PQC v1 LAN identity and peer files left by preview builds so
+/// devices upgrading to hybrid PQC v2 start cleanly without stale secrets on disk.
+fn cleanup_legacy_lan_v1_files(data_dir: &Path) {
+    let _ = fs::remove_file(legacy_lan_key_path(data_dir));
+    let _ = fs::remove_file(legacy_lan_peers_path(data_dir));
 }
 
 fn lan_inbox_dir(data_dir: &Path) -> PathBuf {
@@ -234,6 +250,7 @@ pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<HybridIdenti
         let _ = fs::remove_file(&tmp);
         return Err(format!("save device key: {err}"));
     }
+    cleanup_legacy_lan_v1_files(data_dir);
     let mut ed_seed = Zeroizing::new([0u8; 32]);
     let mut ml_seed = Zeroizing::new([0u8; 32]);
     ed_seed.copy_from_slice(&seeds[..32]);
@@ -315,7 +332,10 @@ fn load_lan_config_unlocked(data_dir: &Path) -> Result<LanConfig, String> {
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<LanConfig>(&bytes)
             .map_err(|e| format!("corrupt LAN peers config: {e}")),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LanConfig::default()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            cleanup_legacy_lan_v1_files(data_dir);
+            Ok(LanConfig::default())
+        }
         Err(err) => Err(format!("read LAN peers config: {err}")),
     }
 }
@@ -1533,7 +1553,7 @@ pub struct LanPeerTransport {
 impl LanPeerTransport {
     /// Connects to `addr`, runs the mutual hybrid (Ed25519 + ML-DSA-87,
     /// X25519 + ML-KEM-1024) handshake, verifies the peer against
-    /// `lan-peers.json`, and returns an encrypted transport.
+    /// `lan-peers-v2.json`, and returns an encrypted transport.
     pub fn connect(
         data_dir: &Path,
         addr: &str,
@@ -5720,11 +5740,35 @@ mod tests {
         let ss_dec2 = decapsulate_mlkem1024(dk2, &ct2).unwrap();
         assert_ne!(ss_enc2, ss_dec2);
 
-        // Corrupt 32-byte key file must fail closed instead of regenerating.
+        // Corrupt 32-byte v2 key file must fail closed instead of regenerating.
         let bad_dir = env.data_dir.join("bad_key_env");
         fs::create_dir_all(save_sync::sync_dir(&bad_dir)).unwrap();
         fs::write(lan_key_path(&bad_dir), [0xaa; 32]).unwrap();
         assert!(load_or_create_signing_key(&bad_dir).is_err());
+
+        // Legacy pre-PQC v1 files (32-byte lan-identity.key + v1 lan-peers.json)
+        // must be cleaned up automatically while creating a fresh v2 hybrid identity.
+        let legacy_dir = env.data_dir.join("legacy_v1_env");
+        fs::create_dir_all(save_sync::sync_dir(&legacy_dir)).unwrap();
+        fs::write(legacy_lan_key_path(&legacy_dir), [0xbb; 32]).unwrap();
+        fs::write(
+            legacy_lan_peers_path(&legacy_dir),
+            br#"{"version":1,"enabled":true,"peers":[{"deviceId":"d1","deviceName":"Old","platform":"macos","pubkeyB64":"AAAA","fingerprint":"0000","pairedAt":1}]}"#,
+        )
+        .unwrap();
+        let migrated_key = load_or_create_signing_key(&legacy_dir).unwrap();
+        assert_eq!(fs::read(lan_key_path(&legacy_dir)).unwrap().len(), 64);
+        assert!(!legacy_lan_key_path(&legacy_dir).exists());
+        assert!(!legacy_lan_peers_path(&legacy_dir).exists());
+        let migrated_cfg = load_lan_config(&legacy_dir).unwrap();
+        assert!(migrated_cfg.peers.is_empty());
+        assert_eq!(migrated_cfg.version, LAN_CONFIG_VERSION);
+        assert_eq!(
+            load_or_create_signing_key(&legacy_dir)
+                .unwrap()
+                .fingerprint_128(),
+            migrated_key.fingerprint_128()
+        );
 
         // Malformed PairClientAuth after Challenge must count toward MAX_PAIR_ATTEMPTS lockout,
         // and concurrent pairing attempts must be rejected immediately.
