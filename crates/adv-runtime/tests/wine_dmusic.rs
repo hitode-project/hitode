@@ -50,16 +50,23 @@ fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
     let running = consuming.clone();
     let consumer = std::thread::spawn(move || {
         let mut nonzero = 0;
+        let mut peak = 0.0f32;
         let mut deadline = Instant::now();
         while running.load(Ordering::Acquire) {
             let mut samples = [0.0; 442];
             reader.read(&mut samples, 0);
             assert!(samples.iter().all(|v| v.is_finite()));
-            nonzero += samples.iter().filter(|&&v| v.abs() > 0.0001).count();
+            for &v in &samples {
+                let abs = v.abs();
+                if abs > 0.0001 {
+                    nonzero += 1;
+                }
+                peak = peak.max(abs);
+            }
             deadline += Duration::from_secs_f64(221.0 / 44100.0);
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         }
-        nonzero
+        (nonzero, peak)
     });
     let until = Instant::now() + Duration::from_secs(60);
     let stop = loop {
@@ -69,12 +76,12 @@ fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
         }
     };
     consuming.store(false, Ordering::Release);
-    let nonzero = consumer.join().unwrap();
+    let (nonzero, peak) = consumer.join().unwrap();
     let stats = adv_dx::dmsynth::stats(&session.machine);
     drop(session);
     drop(stdout);
     let text = std::fs::read_to_string(root.join("stdout")).unwrap();
-    eprintln!("{text}");
+    eprintln!("{text}\npeak={peak:.4}");
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
     assert!(text.contains("dmusic ok"), "{text}");
     assert!(stats.downloads >= 1, "{stats:?}");
@@ -85,6 +92,10 @@ fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
     assert!(
         nonzero > 1000,
         "no synthesized DirectMusic audio: {nonzero}"
+    );
+    assert!(
+        peak > 0.05,
+        "DirectMusic default port output unexpectedly quiet: peak={peak:.4}"
     );
     std::fs::remove_dir_all(root).unwrap();
 }

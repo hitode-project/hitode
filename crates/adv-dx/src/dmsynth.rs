@@ -133,12 +133,20 @@ const LEAD_US: u64 = 30_000;
 const LATENCY_100NS: i64 = 500_000;
 const PUMP_INTERVAL_US: u64 = 10_000;
 const MAX_CATCHUP_US: u64 = 200_000;
+/// Reuse the guest master clock reading across bursts of back-to-back `PlayBuffer`
+/// calls (such as 16-channel CC7 fade updates) to avoid per-message guest COM
+/// continuations while keeping external clock jumps bounded.
+const CLOCK_CACHE_US: u64 = 2_000;
 const SOURCE_BASE: u32 = 0x5000_0000;
-/// DirectMusic software synthesizers default to +6 dB master volume (`Id = 0`).
-const DEFAULT_VOLUME_DB: i32 = 600;
-/// Scale `adv-device::midi::Synth`'s internal 0.2 gain up to unity at DirectMusic's
-/// default +6 dB master volume without clipping dense multi-channel passages.
-const BASE_GAIN: f32 = 2.5;
+/// DirectMusic software synthesizers apply a +6 dB base gain (`60 cB`), with
+/// `GUID_DMUS_PROP_Volume` `Id = 0` defaulting to `0` and `Id = 1` defaulting to
+/// `+600` (`+6 dB`). When Wine's `dmusic.dll` initializes a port it sets `Id = 0`
+/// to `-600` and `Id = 1` to `0`, cancelling the +6 dB base gain to `0 dB` unity.
+const BASE_GAIN_DB: i32 = 600;
+const DEFAULT_VOLUME_BOOST_DB: i32 = 600;
+/// Compensate for `adv-device::midi::Synth`'s internal 0.2 OxiSynth gain so
+/// `0 dB` DirectMusic net volume produces unity output (`1.0x`).
+const OXI_UNITY_GAIN: f32 = 5.0;
 
 const FACTORY_METHODS: [(&str, u8); 5] = [
     ("IClassFactory::QueryInterface", 3),
@@ -276,6 +284,7 @@ struct Synth {
     next_seq: u64,
     origin_us: u64,
     frames: u64,
+    clock_anchor: Option<(u64, i64)>,
 }
 
 struct Sink {
@@ -478,7 +487,10 @@ fn db_to_gain(db_hundredths: i32) -> f32 {
 }
 
 fn synth_gain(synth: &Synth) -> f32 {
-    BASE_GAIN * db_to_gain(synth.volume_db.saturating_add(synth.volume_boost_db))
+    let total_db = BASE_GAIN_DB
+        .saturating_add(synth.volume_db)
+        .saturating_add(synth.volume_boost_db);
+    OXI_UNITY_GAIN * db_to_gain(total_db)
 }
 
 fn apply_event(synth: &mut Synth, group: u32, event: MidiEvent) -> Result<(), String> {
@@ -784,8 +796,8 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
             voices: 128,
             groups: 1,
             effects: 0,
-            volume_db: DEFAULT_VOLUME_DB,
-            volume_boost_db: 0,
+            volume_db: 0,
+            volume_boost_db: DEFAULT_VOLUME_BOOST_DB,
             master_clock: 0,
             sink: 0,
             next_download: 1,
@@ -796,6 +808,7 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
             next_seq: 0,
             origin_us: 0,
             frames: 0,
+            clock_anchor: None,
         },
     );
     write_u32(env, out_ptr, base + iface_offset)?;
@@ -1028,6 +1041,7 @@ fn synth_close(env: &mut Env<'_>, base: u32) -> Outcome {
         synth.active = false;
         synth.events.clear();
         synth.synths.clear();
+        synth.clock_anchor = None;
         source_id(env.sys.pid, synth.id)
     };
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
@@ -1112,10 +1126,22 @@ fn synth_play_buffer(
         (rt_hi >> 16) as u8,
         (rt_hi >> 24) as u8,
     ]);
-    let (open, active, master_clock, scratch) = {
+    let now_us = env.sys.clock.now_us();
+    let (open, active, master_clock, cached_rt, scratch) = {
         let state = env.ext.get::<State>();
         let synth = state.synths.get(&base).unwrap();
-        (synth.open, synth.active, synth.master_clock, state.scratch)
+        let cached = synth.clock_anchor.and_then(|(anchor_us, anchor_rt)| {
+            let elapsed = now_us.checked_sub(anchor_us)?;
+            (elapsed <= CLOCK_CACHE_US)
+                .then(|| anchor_rt.saturating_add((elapsed as i64).saturating_mul(10)))
+        });
+        (
+            synth.open,
+            synth.active,
+            synth.master_clock,
+            cached,
+            state.scratch,
+        )
     };
     if !open {
         return Outcome::Return(DMUS_E_SYNTHNOTCONFIGURED);
@@ -1127,17 +1153,27 @@ fn synth_play_buffer(
     if let Err(error) = env.cpu.read(buf_ptr, &mut bytes) {
         return Outcome::Fail(error.to_string());
     }
+    if rt == 0 {
+        return finish(enqueue_buffer(env, base, 0, 0, &bytes));
+    }
+    if let Some(now_rt) = cached_rt {
+        return finish(enqueue_buffer(env, base, rt, now_rt, &bytes));
+    }
     if master_clock != 0 {
         return com_call(env, master_clock, 3, vec![scratch], move |env, hr| {
             let now_rt = if hr == S_OK {
-                read_i64(env, scratch).unwrap_or(0)
+                let sampled = read_i64(env, scratch).unwrap_or(0);
+                if let Some(synth) = env.ext.get_mut::<State>().synths.get_mut(&base) {
+                    synth.clock_anchor = Some((env.sys.clock.now_us(), sampled));
+                }
+                sampled
             } else {
                 0
             };
             finish(enqueue_buffer(env, base, rt, now_rt, &bytes))
         });
     }
-    let now_rt = (env.sys.clock.now_us() as i64) * 10;
+    let now_rt = (now_us as i64) * 10;
     finish(enqueue_buffer(env, base, rt, now_rt, &bytes))
 }
 
@@ -1149,8 +1185,6 @@ fn enqueue_buffer(
     bytes: &[u8],
 ) -> Result<u32, String> {
     let now_us = env.sys.clock.now_us();
-    let audio = env.ext.try_get::<AudioControl>().cloned();
-    let pid = env.sys.pid;
     let state = env.ext.get_mut::<State>();
     let Some(synth) = state.synths.get_mut(&base) else {
         return Ok(S_OK);
@@ -1208,13 +1242,6 @@ fn enqueue_buffer(
             break;
         }
         offset = offset.saturating_add(stride);
-    }
-    let sink = synth.sink;
-    let active_native = synth.active && is_native_active_sink(&state.sinks, sink);
-    if active_native && let Some(audio) = audio {
-        audio.sync_clock(now_us);
-        let rendered = render_to_mixer(state.synths.get_mut(&base).unwrap(), &audio, pid, now_us)?;
-        state.stats.rendered_frames += rendered;
     }
     Ok(S_OK)
 }
@@ -1279,6 +1306,7 @@ fn synth_set_master_clock(env: &mut Env<'_>, base: u32, clock: u32) -> Outcome {
         let synth = state.synths.get_mut(&base).unwrap();
         let old = synth.master_clock;
         synth.master_clock = clock;
+        synth.clock_anchor = None;
         let sink = synth.sink;
         let is_native = state.sinks.contains_key(&sink);
         (old, sink, is_native)
@@ -1349,11 +1377,13 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
         }
         synth.origin_us = now + LEAD_US;
         synth.frames = 0;
+        synth.clock_anchor = None;
         synth.active = true;
     } else {
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
         synth.active = false;
         synth.events.clear();
+        synth.clock_anchor = None;
         for gs in synth.synths.values_mut() {
             let _ = gs.engine.event(MidiEvent::Silence);
             gs.running = 0;
@@ -1633,11 +1663,11 @@ fn synth_ks_property(
             } else if set == PROP_EFFECTS {
                 synth.effects
             } else if set == PROP_VOLUME {
-                (if id == 1 {
-                    synth.volume_boost_db
-                } else {
-                    synth.volume_db
-                }) as u32
+                match id {
+                    0 => synth.volume_db as u32,
+                    1 => synth.volume_boost_db as u32,
+                    _ => return Ok(DMUS_E_UNKNOWN_PROPERTY),
+                }
             } else {
                 0u32
             };
@@ -1653,6 +1683,9 @@ fn synth_ks_property(
             }
             let val = read_u32(env, data_ptr)?;
             if set == PROP_VOLUME {
+                if id >= 2 {
+                    return Ok(DMUS_E_UNKNOWN_PROPERTY);
+                }
                 let clamped = (val as i32).clamp(-20_000, 2_000);
                 let (stream, gain) = {
                     let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
@@ -2274,5 +2307,189 @@ mod tests {
         reader.read(&mut samples, 0);
         assert!(samples.iter().all(|v| v.is_finite()));
         assert!(samples.iter().any(|v| v.abs() > 0.001));
+    }
+
+    // spec: WINE-AUD-13
+    #[test]
+    fn directmusic_port_volume_defaults_match_windows_unity_gain() {
+        let mut registry = Registry::default();
+        register(&mut registry);
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, false).unwrap(),
+            registry,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let audio = AudioControl::new(false);
+        machine.ext.insert(audio);
+        install(&mut machine, test_allocator()).unwrap();
+
+        let mut env = Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        };
+        let page = env.sys.vm.alloc(env.cpu, PAGE, Prot::RW).unwrap();
+        let out = page;
+        let prop = page + 16;
+        let data = page + 48;
+        let ret = page + 56;
+        assert_eq!(create_synth(&mut env, IID_SYNTH8, out).unwrap(), S_OK);
+        let synth_ptr = read_u32(&env, out).unwrap();
+
+        {
+            let synth = env.ext.get::<State>().synths.get(&synth_ptr).unwrap();
+            assert_eq!(synth.volume_db, 0);
+            assert_eq!(synth.volume_boost_db, DEFAULT_VOLUME_BOOST_DB);
+        }
+
+        let set_prop = |env: &mut Env<'_>, id: u32, val: i32| -> u32 {
+            env.cpu.write(prop, &PROP_VOLUME).unwrap();
+            write_u32(env, prop + 16, id).unwrap();
+            write_u32(env, prop + 20, KSPROPERTY_TYPE_SET).unwrap();
+            write_u32(env, data, val as u32).unwrap();
+            match synth_ks_property(env, synth_ptr, prop, 24, data, 4, ret) {
+                Outcome::Return(hr) => hr,
+                _ => panic!("unexpected outcome"),
+            }
+        };
+
+        // Wine's dmusic.dll port init sets Id=0 to -600 and Id=1 to 0.
+        assert_eq!(set_prop(&mut env, 0, -600), S_OK);
+        assert_eq!(set_prop(&mut env, 1, 0), S_OK);
+        let unity = synth_gain(env.ext.get::<State>().synths.get(&synth_ptr).unwrap());
+        assert!(
+            (unity - OXI_UNITY_GAIN).abs() < 1e-5,
+            "expected unity gain {OXI_UNITY_GAIN}, got {unity}"
+        );
+
+        // User volume attenuation (-6 dB) and boost (+6 dB) through Id=1.
+        assert_eq!(set_prop(&mut env, 1, -600), S_OK);
+        let minus6 = synth_gain(env.ext.get::<State>().synths.get(&synth_ptr).unwrap());
+        assert!((minus6 / unity - 10.0f32.powf(-0.3)).abs() < 1e-4);
+
+        assert_eq!(set_prop(&mut env, 1, 600), S_OK);
+        let plus6 = synth_gain(env.ext.get::<State>().synths.get(&synth_ptr).unwrap());
+        assert!((plus6 / unity - 10.0f32.powf(0.3)).abs() < 1e-4);
+
+        assert_eq!(set_prop(&mut env, 1, -10_000), S_OK);
+        assert_eq!(
+            synth_gain(env.ext.get::<State>().synths.get(&synth_ptr).unwrap()),
+            0.0
+        );
+
+        // Out-of-range property Ids must fail with DMUS_E_UNKNOWN_PROPERTY.
+        assert_eq!(set_prop(&mut env, 2, 0), DMUS_E_UNKNOWN_PROPERTY);
+        write_u32(&mut env, prop + 16, 2).unwrap();
+        write_u32(&mut env, prop + 20, KSPROPERTY_TYPE_GET).unwrap();
+        match synth_ks_property(&mut env, synth_ptr, prop, 24, data, 4, ret) {
+            Outcome::Return(hr) => assert_eq!(hr, DMUS_E_UNKNOWN_PROPERTY),
+            _ => panic!("unexpected outcome"),
+        }
+    }
+
+    // spec: WINE-AUD-13
+    #[test]
+    fn play_buffer_defers_rendering_to_pump_and_caches_master_clock() {
+        let mut registry = Registry::default();
+        register(&mut registry);
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, false).unwrap(),
+            registry,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let audio = AudioControl::new(false);
+        machine.ext.insert(audio);
+        install(&mut machine, test_allocator()).unwrap();
+
+        let (synth_ptr, buf_ptr, buf_len, t0) = {
+            let mut env = Env {
+                context: machine.sys.current,
+                cpu: &mut machine.cpu,
+                sys: &mut machine.sys,
+                ext: &mut machine.ext,
+                thunk: 0,
+            };
+            let page = env.sys.vm.alloc(env.cpu, PAGE, Prot::RW).unwrap();
+            let out = page;
+            let fake_clock = page + 64;
+            let fake_vtbl = page + 128;
+            write_u32(&mut env, fake_clock, fake_vtbl).unwrap();
+            write_u32(&mut env, fake_vtbl + 12, 0x1234_5678).unwrap();
+
+            assert_eq!(create_synth(&mut env, IID_SYNTH8, out).unwrap(), S_OK);
+            let synth_ptr = read_u32(&env, out).unwrap();
+            assert_eq!(create_sink(&mut env, IID_SINK, out).unwrap(), S_OK);
+            let sink_ptr = read_u32(&env, out).unwrap();
+
+            let t0 = env.sys.clock.now_us();
+            let s = env.ext.get_mut::<State>();
+            let synth = s.synths.get_mut(&synth_ptr).unwrap();
+            synth.open = true;
+            synth.sink = sink_ptr;
+            synth.active = true;
+            synth.master_clock = fake_clock;
+            synth.origin_us = t0 + LEAD_US;
+            synth.clock_anchor = Some((t0, 1_000_000));
+            s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
+            s.sinks.get_mut(&sink_ptr).unwrap().active = true;
+
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&0i64.to_le_bytes());
+            buf.extend_from_slice(&DMUS_EVENT_STRUCTURED.to_le_bytes());
+            buf.extend_from_slice(&0x0064_07b0u32.to_le_bytes()); // CC7 = 100
+            let buf_ptr = page + 256;
+            env.cpu.write(buf_ptr, &buf).unwrap();
+
+            // Within CLOCK_CACHE_US, PlayBuffer uses cached clock anchor without
+            // issuing a guest COM call or synchronously rendering PCM.
+            match synth_play_buffer(&mut env, synth_ptr, 1_000_500, 0, buf_ptr, buf.len() as u32) {
+                Outcome::Return(S_OK) => {}
+                _ => panic!("expected synchronous cached PlayBuffer"),
+            }
+            // rt == 0 skips master_clock even when cache is absent.
+            env.ext
+                .get_mut::<State>()
+                .synths
+                .get_mut(&synth_ptr)
+                .unwrap()
+                .clock_anchor = None;
+            match synth_play_buffer(&mut env, synth_ptr, 0, 0, buf_ptr, buf.len() as u32) {
+                Outcome::Return(S_OK) => {}
+                _ => panic!("expected synchronous rt=0 PlayBuffer"),
+            }
+            (synth_ptr, buf_ptr, buf.len() as u32, t0)
+        };
+
+        // PlayBuffer enqueued both events without rendering synchronously.
+        assert_eq!(stats(&machine).short_events, 2);
+        assert_eq!(stats(&machine).rendered_frames, 0);
+
+        // Once CLOCK_CACHE_US expires, rt != 0 refreshes master_clock via COM call.
+        machine.sys.clock.advance_to(t0 + CLOCK_CACHE_US + 1);
+        {
+            let mut env = Env {
+                context: machine.sys.current,
+                cpu: &mut machine.cpu,
+                sys: &mut machine.sys,
+                ext: &mut machine.ext,
+                thunk: 0,
+            };
+            env.ext
+                .get_mut::<State>()
+                .synths
+                .get_mut(&synth_ptr)
+                .unwrap()
+                .clock_anchor = Some((t0, 1_000_000));
+            match synth_play_buffer(&mut env, synth_ptr, 1_050_000, 0, buf_ptr, buf_len) {
+                Outcome::Call { .. } => {}
+                _ => panic!("expected COM clock refresh after cache expiry"),
+            }
+        }
     }
 }
