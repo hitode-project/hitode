@@ -61,6 +61,17 @@
   const contextGame = $derived(contextMenu ? library.get(contextMenu.gameId) : undefined);
   let manageId = $state<string | null>(null);
   const managed = $derived(manageId ? library.get(manageId) : undefined);
+  let undoToast = $state<{ id: string; title: string; key: number } | null>(null);
+  let undoHover = $state(false);
+  let undoing = $state(false);
+  let toastSeq = 0;
+
+  $effect(() => {
+    if (!undoToast || undoHover) return;
+    void undoToast.key;
+    const timer = setTimeout(() => (undoToast = null), 6000);
+    return () => clearTimeout(timer);
+  });
 
   /** The order shown while a card is dragged. */
   let preview = $state<string[] | null>(null);
@@ -112,6 +123,20 @@
     await gameStorage.removeGame(game.id, copy);
     if (selectedId === game.id) selectedId = nextId;
     popup = "none";
+    undoToast = copy ? null : { id: game.id, title: game.title, key: ++toastSeq };
+  }
+
+  async function undoRemoval() {
+    if (!undoToast || undoing) return;
+    const restoredId = undoToast.id;
+    undoing = true;
+    try {
+      await library.undoRemove();
+      selectedId = restoredId;
+      undoToast = null;
+    } finally {
+      undoing = false;
+    }
   }
 
   function permissionBlocked(game: Game): boolean {
@@ -190,6 +215,11 @@
     if (popup !== "none" || contextMenu) return;
 
     if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+      if (event.key.toLowerCase() === "z" && !event.shiftKey && undoToast && !isEditableTarget(event.target)) {
+        event.preventDefault();
+        void undoRemoval();
+        return;
+      }
       if (event.key.toLowerCase() === "f") {
         event.preventDefault();
         searchInput?.focus();
@@ -516,7 +546,39 @@
 {/if}
 
 {#if managed}
-  <PhoneManageSheet game={managed} returnTo={selectedId} inDetail={false} onclose={() => (manageId = null)} onremoved={() => (manageId = null)} />
+  {@const removedGame = managed}
+  <PhoneManageSheet
+    game={managed}
+    returnTo={selectedId}
+    inDetail={false}
+    onclose={() => (manageId = null)}
+    onremoved={(deletedCopy) => {
+      manageId = null;
+      undoToast = deletedCopy ? null : { id: removedGame.id, title: removedGame.title, key: ++toastSeq };
+    }}
+  />
+{/if}
+
+{#if undoToast}
+  <div
+    class="undo-toast"
+    role="status"
+    aria-live="polite"
+    onmouseenter={() => (undoHover = true)}
+    onmouseleave={() => (undoHover = false)}
+  >
+    <span class="undo-text">
+      <span class="undo-msg">{t("已从游戏库移除")}</span>
+      <span class="undo-sep" aria-hidden="true">·</span>
+      <span class="undo-title" lang="ja">{undoToast.title}</span>
+    </span>
+    <button type="button" class="undo-btn" disabled={undoing} onclick={() => void undoRemoval()}>
+      {t("撤销")}
+    </button>
+    <button type="button" class="undo-close" aria-label={t("关闭")} onclick={() => (undoToast = null)}>
+      <Icon name="close" size={13} stroke={1.6} />
+    </button>
+  </div>
 {/if}
 
 <style>
@@ -954,9 +1016,108 @@
       display: grid;
     }
   }
+  .undo-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(460px, calc(100vw - 32px));
+    padding: 7px 8px 7px 14px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--pop) 92%, transparent);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    box-shadow: 0 0 0 1px var(--line), 0 14px 36px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
+    animation: undo-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  :global(:root[data-theme="dark"]) .undo-toast {
+    box-shadow: 0 0 0 1px var(--line), 0 16px 40px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.2);
+  }
+  .undo-text {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .undo-msg {
+    flex: 0 0 auto;
+    color: var(--fg);
+    font-weight: 500;
+  }
+  .undo-sep {
+    flex: 0 0 auto;
+    color: var(--fg3);
+  }
+  .undo-title {
+    min-width: 0;
+    color: var(--fg2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .undo-btn {
+    all: unset;
+    flex: 0 0 auto;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 8px;
+    background: var(--field);
+    color: var(--accent);
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .undo-btn:hover {
+    background: var(--sel);
+  }
+  .undo-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .undo-close {
+    all: unset;
+    flex: 0 0 auto;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    color: var(--fg3);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .undo-close:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  .undo-close:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  @keyframes undo-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 10px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(-50%);
+    }
+  }
   @media (prefers-reduced-motion: reduce) {
     .detail {
       transition: none;
+    }
+    .undo-toast {
+      animation: none;
     }
   }
 </style>
