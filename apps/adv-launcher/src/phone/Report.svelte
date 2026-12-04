@@ -167,9 +167,9 @@
       </main>
 
       <footer class="foot">
-        <button class="primary big" onclick={() => form.save()} disabled={sending}>{t("保存为文件")}</button>
-          <button class="primary big" onclick={() => form.openIssue()} disabled={sending}>{t("打开问题页")}</button>
-          {#if form.deliveryError}<p role="alert">{form.deliveryError}</p>{/if}
+        <button class="secondary big" onclick={() => form.save()} disabled={sending}>{t("保存为文件")}</button>
+        <button class="primary big" onclick={() => form.openIssue()} disabled={sending}>{t("打开问题页")}</button>
+        {#if form.deliveryError}<p role="alert">{form.deliveryError}</p>{/if}
 
       </footer>
     </div>
@@ -213,7 +213,27 @@
 </div>
 
 <style>
-  .edition { display: block; width: 100%; font: inherit; margin-top: 6px; }
+  .edition {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    height: 34px;
+    margin-top: 6px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--field);
+    color: var(--fg);
+    font: inherit;
+    font-size: 13px;
+  }
+  .edition::placeholder {
+    color: var(--fg3);
+  }
+  .edition:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
   .report {
     --tint: color-mix(in srgb, var(--accent) 8%, transparent);
     flex: 1 1 0;

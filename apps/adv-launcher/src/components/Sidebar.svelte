@@ -14,6 +14,14 @@
   ];
 
   const route = $derived(nav.route);
+  const inSettings = $derived(
+    route.name === "settings" ||
+      route.name === "game-storage" ||
+      route.name === "save-storage" ||
+      route.name === "save-sync" ||
+      route.name === "wine-env" ||
+      route.name === "gamepad",
+  );
 </script>
 
 <nav class="side" aria-label={t("分类")}>
@@ -31,11 +39,11 @@
     </button>
   {/each}
   <div class="navlabel">{t("记录")}</div>
-  <button class="nav" class:on={route.name === "stats"} onclick={() => nav.go({ name: "stats" })}>
+  <button class="nav" class:on={route.name === "stats"} aria-current={route.name === "stats" ? "page" : undefined} onclick={() => nav.go({ name: "stats" })}>
     <Icon name="chart" /><span>{t("游玩统计")}</span>
   </button>
   <div style="flex: 1"></div>
-  <button class="nav" class:on={route.name === "settings" || route.name === "game-storage" || route.name === "gamepad"} onclick={() => nav.go({ name: "settings" })}>
+  <button class="nav" class:on={inSettings} aria-current={inSettings ? "page" : undefined} onclick={() => nav.go({ name: "settings" })}>
     <Icon name="sliders" /><span>{t("设置")}</span>
   </button>
 </nav>

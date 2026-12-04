@@ -568,7 +568,7 @@
   }
   .cf-pill.on {
     background: var(--mark);
-    color: #ffffff;
+    color: var(--on-accent);
   }
   .cf-range {
     width: 100%;

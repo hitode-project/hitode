@@ -300,19 +300,20 @@
     overflow: auto;
   }
   .page {
+    box-sizing: border-box;
     max-width: 640px;
     margin: 0 auto;
-    padding: 20px 24px calc(40px + var(--safe-bottom));
+    padding: 36px 32px calc(56px + var(--safe-bottom));
     display: flex;
     flex-direction: column;
     gap: 18px;
   }
   :global(:root[data-device="phone"]) .page {
-    padding: 8px 18px calc(32px + var(--safe-bottom));
+    padding: 8px calc(20px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(20px + var(--safe-left));
   }
   .back {
     align-self: flex-start;
-    margin-left: -8px;
+    margin: 0 0 -6px -8px;
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -325,8 +326,10 @@
   }
   h1 {
     margin: 0;
-    font-size: 20px;
+    font-size: 26px;
+    line-height: 1.25;
     font-weight: 600;
+    letter-spacing: -0.01em;
   }
   h2 {
     margin: 0;

@@ -4,9 +4,11 @@
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type GameCopy, type RemovableCopy } from "../lib/game-storage.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { canReveal, reveal } from "../lib/reveal";
   import type { Game } from "../lib/types";
 
-  // The "更多操作" menu of the manage screen's detail panel.
+  // The "更多操作" menu of the manage screen's detail panel, also used as the
+  // desktop card context menu when `position` is given.
   interface Props {
     game: Game;
     onclose: () => void;
@@ -14,9 +16,25 @@
     onvndb: () => void;
     onrename: () => void;
     onremove: (copy: GameCopy | null) => Promise<void> | void;
+    /** Fixed viewport anchor for a card right-click menu. */
+    position?: { x: number; y: number } | null;
+    /** When provided, prepends launch / favorite / settings / reveal actions. */
+    canLaunch?: boolean;
+    onlaunch?: () => void;
+    onsettings?: () => void;
   }
 
-  let { game, onclose, onvndb, onrename, onremove }: Props = $props();
+  let {
+    game,
+    onclose,
+    onvndb,
+    onrename,
+    onremove,
+    position = null,
+    canLaunch = false,
+    onlaunch,
+    onsettings,
+  }: Props = $props();
 
   let confirming = $state(false);
   let copyInfo = $state<RemovableCopy | null>(null);
@@ -56,9 +74,20 @@
   }
 
   // Focus moves into the menu (or its confirm step) as it opens; arrow keys reach the items.
+  let placed = $state<{ left: number; top: number } | null>(null);
   $effect(() => {
     void confirming;
     menu?.focus();
+    if (!position || !menu) {
+      placed = null;
+      return;
+    }
+    const pad = 10;
+    const w = menu.offsetWidth || 256;
+    const h = menu.offsetHeight || 300;
+    const left = Math.max(pad, Math.min(position.x, window.innerWidth - w - pad));
+    const top = Math.max(pad, Math.min(position.y, window.innerHeight - h - pad));
+    placed = { left, top };
   });
 
   function onkeydown(e: KeyboardEvent) {
@@ -89,8 +118,43 @@
 
 
 
-<div class="menu" role="menu" aria-label={t("更多操作")} tabindex="-1" bind:this={menu} {onkeydown}>
+<div
+  class="menu"
+  class:fixed={position !== null}
+  style={position ? `left: ${placed?.left ?? position.x}px; top: ${placed?.top ?? position.y}px` : undefined}
+  role="menu"
+  aria-label={t("更多操作")}
+  tabindex="-1"
+  bind:this={menu}
+  {onkeydown}
+>
   {#if !confirming}
+    {#if onlaunch}
+      <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(onlaunch)}>
+        <span class="ic"><Icon name="play" size={14} /></span>
+        <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
+      </button>
+      <button class="mi" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
+        <span class="ic">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
+        </span>
+        <span>{t("收藏")}</span>
+        <span class="r ck" class:on={game.favorite}><Icon name="check" stroke={1.8} /></span>
+      </button>
+      {#if onsettings}
+        <button class="mi" role="menuitem" onclick={() => go(onsettings)}>
+          <span class="ic"><Icon name="sliders" size={15} /></span>
+          <span>{t("此游戏的设置")}</span>
+        </button>
+      {/if}
+      {#if canReveal(game.path)}
+        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(() => reveal(game.path))}>
+          <span class="ic"><Icon name="folder" size={15} /></span>
+          <span>{t("在访达中显示")}</span>
+        </button>
+      {/if}
+      <div class="sep" role="separator"></div>
+    {/if}
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onrename}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
@@ -146,6 +210,11 @@
     outline: none;
     animation: pop 0.14s ease-out;
   }
+  .menu.fixed {
+    position: fixed;
+    right: auto;
+    z-index: 40;
+  }
   @keyframes pop {
     from {
       opacity: 0;
@@ -176,8 +245,12 @@
     display: grid;
     color: var(--fg2);
   }
-  .mi:hover {
+  .mi:hover:not(:disabled) {
     background: var(--hover);
+  }
+  .mi:disabled {
+    opacity: 0.42;
+    cursor: default;
   }
   .mi:focus-visible {
     background: var(--hover);

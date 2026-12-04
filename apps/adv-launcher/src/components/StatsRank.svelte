@@ -1,6 +1,9 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import Cover from "./Cover.svelte";
+  import Icon from "./Icon.svelte";
+  import { library } from "../lib/library.svelte";
+  import { nav } from "../lib/nav.svelte";
   import type { StatsRankRow } from "../lib/stats";
 
   // "按作品": play time per game in the selected range.
@@ -11,6 +14,11 @@
   }
 
   let { rows, thumb = 28 }: Props = $props();
+
+  function openGame(gameId: string) {
+    library.focus = gameId;
+    nav.home("all");
+  }
 </script>
 
 <section aria-labelledby="stats-rank">
@@ -18,19 +26,37 @@
   {#if rows.length}
     <ol>
       {#each rows as r (r.game?.id ?? "other")}
-        <li style:min-height="{thumb * 2}px">
+        <li>
           {#if r.game}
-            <Cover game={r.game} style="flex: 0 0 auto; width: {thumb}px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line)" />
+            {@const game = r.game}
+            <button
+              type="button"
+              class="row-item row-btn"
+              style:min-height="{thumb * 2}px"
+              onclick={() => openGame(game.id)}
+            >
+              <Cover {game} style="flex: 0 0 auto; width: {thumb}px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line)" />
+              <span class="body">
+                <span class="head">
+                  <span class="title" lang="ja">{r.title}</span>
+                  <span class="v">{r.hours.toFixed(1)} {t("小时")}</span>
+                </span>
+                <span class="track" aria-hidden="true"><span style:width="{r.width}%"></span></span>
+              </span>
+              <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={1.6} /></span>
+            </button>
           {:else}
-            <span class="cvx" style:width="{thumb}px" aria-hidden="true"></span>
+            <div class="row-item" style:min-height="{thumb * 2}px">
+              <span class="cvx" style:width="{thumb}px" aria-hidden="true"></span>
+              <span class="body">
+                <span class="head">
+                  <span class="title other" lang="zh-CN">{r.title}</span>
+                  <span class="v">{r.hours.toFixed(1)} {t("小时")}</span>
+                </span>
+                <span class="track" aria-hidden="true"><span class="other" style:width="{r.width}%"></span></span>
+              </span>
+            </div>
           {/if}
-          <span class="body">
-            <span class="head">
-              <span class="title" class:other={!r.game} lang={r.game ? "ja" : "zh-CN"}>{r.title}</span>
-              <span class="v">{r.hours.toFixed(1)} {t("小时")}</span>
-            </span>
-            <span class="track" aria-hidden="true"><span class:other={!r.game} style:width="{r.width}%"></span></span>
-          </span>
         </li>
       {/each}
     </ol>
@@ -51,11 +77,48 @@
     padding: 0;
     display: flex;
     flex-direction: column;
+    gap: 2px;
   }
-  li {
+  .row-item {
     display: flex;
     align-items: center;
     gap: 12px;
+    width: calc(100% + 20px);
+    margin: 0 -10px;
+    padding: 6px 10px;
+    box-sizing: border-box;
+    border-radius: 10px;
+  }
+  .row-btn {
+    all: unset;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: calc(100% + 20px);
+    margin: 0 -10px;
+    padding: 6px 10px;
+    box-sizing: border-box;
+    border-radius: 10px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .row-btn:hover {
+    background: var(--hover);
+  }
+  .row-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .chev {
+    flex: 0 0 auto;
+    display: grid;
+    color: var(--fg3);
+    opacity: 0.45;
+    transition: opacity 0.14s ease, transform 0.14s ease;
+  }
+  .row-btn:hover .chev {
+    opacity: 0.9;
+    transform: translateX(2px);
   }
   .cvx {
     flex: 0 0 auto;
@@ -112,5 +175,10 @@
     margin: 8px 0 0;
     font-size: 13px;
     color: var(--fg3);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .chev {
+      transition: none;
+    }
   }
 </style>

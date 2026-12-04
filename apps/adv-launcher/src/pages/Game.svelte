@@ -898,12 +898,12 @@
               {/if}
               {#if gamepad.showInPauseMenu}
                 <button class="atile" onclick={() => (view = "gamepad")}>
-                  <Icon name="sliders" size={15} />
+                  <Icon name="gamepad" size={15} />
                   <span>{t("手柄按键")}</span>
                 </button>
               {/if}
               <button class="atile" onclick={openFrameEditor}>
-                <Icon name="sliders" size={15} />
+                <Icon name="frame" size={15} />
                 <span>{t("调整画面比例")}</span>
               </button>
               <button class="atile" onclick={openKeyEditor}>
@@ -930,7 +930,7 @@
               {#if gamepad.showInPauseMenu}
                 <button class="qrow" onclick={() => (view = "gamepad")}>
                   <span>{t("手柄按键…")}</span>
-                  <span class="end"><Icon name="sliders" /></span>
+                  <span class="end"><Icon name="gamepad" /></span>
                 </button>
               {/if}
               <button class="qrow" onclick={openTextBar}>

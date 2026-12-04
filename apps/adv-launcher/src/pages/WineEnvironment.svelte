@@ -326,10 +326,10 @@
 
 <style>
   main { flex: 1 1 0; min-height: 0; overflow: auto; }
-  .page { box-sizing: border-box; max-width: 760px; margin: 0 auto; padding: 26px 28px 40px; }
-  h1 { margin: 0 0 18px; font-size: 25px; }
+  .page { box-sizing: border-box; max-width: 640px; margin: 0 auto; padding: 36px 32px 56px; }
+  h1 { margin: 0 0 20px; font-size: 26px; line-height: 1.25; font-weight: 600; letter-spacing: -0.01em; }
   h2 { margin: 0 0 12px; font-size: 17px; }
-  .back { display: inline-flex; align-items: center; gap: 3px; margin: 0 0 10px -7px; }
+  .back { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 10px -8px; }
   .summary {
     display: flex;
     align-items: center;
@@ -450,13 +450,14 @@
     color: var(--fg);
     background: var(--pop);
     border: 1px solid var(--line);
-    border-radius: 14px;
-    padding: 18px;
-    width: min(440px, calc(100% - 28px));
+    border-radius: 16px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
+    padding: 22px 24px 20px;
+    width: min(440px, calc(100% - 32px));
   }
-  dialog::backdrop { background: #0005; }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.42); }
   :global(:root[data-device="phone"]) .page {
-    padding: 8px calc(20px + var(--safe-right)) calc(24px + var(--safe-bottom)) calc(20px + var(--safe-left));
+    padding: 8px calc(20px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(20px + var(--safe-left));
   }
   :global(:root[data-device="phone"]) .summary .quiet {
     height: 36px;
