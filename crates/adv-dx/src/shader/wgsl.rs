@@ -60,6 +60,10 @@ pub struct Options<'a> {
     /// A8 UAVs and color attachments use the backend's red channel.
     pub alpha_uavs: u32,
     pub alpha_targets: u32,
+    /// Shader resource slots with no bound view.
+    pub unbound_srvs: u128,
+    /// Unordered access slots with no bound view.
+    pub unbound_uavs: u64,
     pub lod_samplers: &'a [(u32, LodSampler)],
     pub texture_lods: &'a [TextureLod],
     pub border_samplers: &'a [BorderSampler],
@@ -88,6 +92,8 @@ impl Default for Options<'_> {
             image_atomics: false,
             alpha_uavs: 0,
             alpha_targets: 0,
+            unbound_srvs: 0,
+            unbound_uavs: 0,
             lod_samplers: &[],
             texture_lods: &[],
             border_samplers: &[],

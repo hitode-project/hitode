@@ -506,6 +506,356 @@ pub(crate) fn geometry_routing_fixture() -> Vec<u8> {
 }
 
 #[cfg(feature = "gpu")]
+pub(crate) fn pixel_unbound_srv_fixture() -> Vec<u8> {
+    const HALF: [u32; 4] = [0.5f32.to_bits(), 0.5f32.to_bits(), 0, 0];
+    let swizzle = |kind, slot, mask: u32| {
+        register(
+            kind,
+            D3D10_SB_OPERAND_4_COMPONENT,
+            encode_operand_4_component_selection_mode(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE)
+                | (mask << 4),
+            Some(slot),
+        )
+    };
+    let output = |lanes: u32| {
+        register(
+            D3D10_SB_OPERAND_TYPE_OUTPUT,
+            D3D10_SB_OPERAND_4_COMPONENT,
+            encode_operand_4_component_mask(lanes << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT),
+            Some(0),
+        )
+    };
+    let dcl_tex2d = |slot| {
+        let mut decl = declaration(
+            D3D10_SB_OPCODE_DCL_RESOURCE,
+            Some(register(D3D10_SB_OPERAND_TYPE_RESOURCE, 0, 0, Some(slot))),
+            &[const {
+                encode_resource_return_type(D3D10_SB_RETURN_TYPE_FLOAT, 0)
+                    | encode_resource_return_type(D3D10_SB_RETURN_TYPE_FLOAT, 1)
+                    | encode_resource_return_type(D3D10_SB_RETURN_TYPE_FLOAT, 2)
+                    | encode_resource_return_type(D3D10_SB_RETURN_TYPE_FLOAT, 3)
+            }],
+        );
+        if let Instruction::Operation { controls, .. } = &mut decl {
+            *controls = encode_resource_dimension(D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D);
+        }
+        decl
+    };
+    let dcl_sampler = |slot| {
+        declaration(
+            D3D10_SB_OPCODE_DCL_SAMPLER,
+            Some(register(D3D10_SB_OPERAND_TYPE_SAMPLER, 0, 0, Some(slot))),
+            &[],
+        )
+    };
+    let coord = || Operand {
+        literals: &HALF,
+        ..register(
+            D3D10_SB_OPERAND_TYPE_IMMEDIATE32,
+            D3D10_SB_OPERAND_4_COMPONENT,
+            0,
+            None,
+        )
+    };
+    let resinfo_uint = operation(
+        D3D10_SB_OPCODE_RESINFO,
+        encode_resinfo_instruction_return_type(D3D10_SB_RESINFO_INSTRUCTION_RETURN_UINT),
+        Vec::new(),
+        vec![
+            destination(2, 15),
+            immediate(&[0]),
+            swizzle(D3D10_SB_OPERAND_TYPE_RESOURCE, 1, 0xe4),
+        ],
+    );
+    let program = Program {
+        version: Version {
+            stage: 0,
+            major: 5,
+            minor: 0,
+            reserved: 0,
+        },
+        instructions: vec![
+            declaration(D3D10_SB_OPCODE_DCL_TEMPS, None, &[3]),
+            declaration(D3D10_SB_OPCODE_DCL_OUTPUT, Some(output(15)), &[]),
+            dcl_tex2d(0),
+            dcl_tex2d(1),
+            dcl_sampler(0),
+            dcl_sampler(1),
+            op(
+                D3D10_SB_OPCODE_SAMPLE_L,
+                vec![
+                    destination(0, 15),
+                    coord(),
+                    swizzle(D3D10_SB_OPERAND_TYPE_RESOURCE, 0, 0xe4),
+                    register(D3D10_SB_OPERAND_TYPE_SAMPLER, 0, 0, Some(0)),
+                    immediate(&[0]),
+                ],
+            ),
+            op(
+                D3D10_SB_OPCODE_SAMPLE_L,
+                vec![
+                    destination(1, 15),
+                    coord(),
+                    swizzle(D3D10_SB_OPERAND_TYPE_RESOURCE, 1, 0xe4),
+                    register(D3D10_SB_OPERAND_TYPE_SAMPLER, 0, 0, Some(1)),
+                    immediate(&[0]),
+                ],
+            ),
+            resinfo_uint,
+            op(
+                D3D10_SB_OPCODE_UTOF,
+                vec![
+                    destination(2, 15),
+                    swizzle(D3D10_SB_OPERAND_TYPE_TEMP, 2, 0xe4),
+                ],
+            ),
+            op(
+                D3D10_SB_OPCODE_ADD,
+                vec![
+                    destination(1, 15),
+                    swizzle(D3D10_SB_OPERAND_TYPE_TEMP, 1, 0xe4),
+                    swizzle(D3D10_SB_OPERAND_TYPE_TEMP, 2, 0xe4),
+                ],
+            ),
+            op(
+                D3D10_SB_OPCODE_MOV,
+                vec![output(3), swizzle(D3D10_SB_OPERAND_TYPE_TEMP, 0, 0xe4)],
+            ),
+            // Place r1.x in o0.z and r1.w in o0.w.
+            op(
+                D3D10_SB_OPCODE_MOV,
+                vec![output(12), swizzle(D3D10_SB_OPERAND_TYPE_TEMP, 1, 0xc0)],
+            ),
+            op(D3D10_SB_OPCODE_RET, Vec::new()),
+        ],
+    };
+    let code: Vec<_> = program
+        .encode()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut output: Vec<_> = [1u32, 8, 32, 0, 0, 3, 0, 0xf]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    output.extend_from_slice(b"SV_Target\0");
+    container(&[(*b"OSGN", &output), (*b"SHEX", &code)])
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn compute_unbound_resources_fixture() -> Vec<u8> {
+    const ZERO4: [u32; 4] = [0; 4];
+    const NINE4: [u32; 4] = [9; 4];
+    const UINT_RET: [u32; 1] = [encode_resource_return_type(D3D10_SB_RETURN_TYPE_UINT, 0)
+        | encode_resource_return_type(D3D10_SB_RETURN_TYPE_UINT, 1)
+        | encode_resource_return_type(D3D10_SB_RETURN_TYPE_UINT, 2)
+        | encode_resource_return_type(D3D10_SB_RETURN_TYPE_UINT, 3)];
+    let swizzle = |kind, slot| {
+        register(
+            kind,
+            D3D10_SB_OPERAND_4_COMPONENT,
+            encode_operand_4_component_selection_mode(D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE)
+                | (0xe4 << 4),
+            Some(slot),
+        )
+    };
+    let uav_dst = |slot, mask: u32| {
+        register(
+            D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW,
+            D3D10_SB_OPERAND_4_COMPONENT,
+            encode_operand_4_component_mask(mask << D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT),
+            Some(slot),
+        )
+    };
+    let imm4 = |lit: &'static [u32; 4]| Operand {
+        literals: lit,
+        ..register(
+            D3D10_SB_OPERAND_TYPE_IMMEDIATE32,
+            D3D10_SB_OPERAND_4_COMPONENT,
+            0,
+            None,
+        )
+    };
+    let mut dcl_uav_tex2d = declaration(
+        D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED,
+        Some(register(
+            D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW,
+            0,
+            0,
+            Some(2),
+        )),
+        &UINT_RET,
+    );
+    if let Instruction::Operation { controls, .. } = &mut dcl_uav_tex2d {
+        *controls = encode_resource_dimension(D3D10_SB_RESOURCE_DIMENSION_TEXTURE2D);
+    }
+    let mut dcl_srv_buf = declaration(
+        D3D10_SB_OPCODE_DCL_RESOURCE,
+        Some(register(D3D10_SB_OPERAND_TYPE_RESOURCE, 0, 0, Some(0))),
+        &UINT_RET,
+    );
+    if let Instruction::Operation { controls, .. } = &mut dcl_srv_buf {
+        *controls = encode_resource_dimension(D3D10_SB_RESOURCE_DIMENSION_BUFFER);
+    }
+    let program = Program {
+        version: Version {
+            stage: 5,
+            major: 5,
+            minor: 0,
+            reserved: 0,
+        },
+        instructions: vec![
+            declaration(D3D11_SB_OPCODE_DCL_THREAD_GROUP, None, &[1, 1, 1]),
+            declaration(D3D10_SB_OPCODE_DCL_TEMPS, None, &[2]),
+            declaration(
+                D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED,
+                Some(register(
+                    D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW,
+                    0,
+                    0,
+                    Some(0),
+                )),
+                &[4],
+            ),
+            declaration(
+                D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED,
+                Some(register(
+                    D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW,
+                    0,
+                    0,
+                    Some(1),
+                )),
+                &[4],
+            ),
+            dcl_uav_tex2d,
+            dcl_srv_buf,
+            declaration(
+                D3D11_SB_OPCODE_DCL_RESOURCE_RAW,
+                Some(register(D3D10_SB_OPERAND_TYPE_RESOURCE, 0, 0, Some(1))),
+                &[],
+            ),
+            // u0[0] = sentinel
+            store(immediate(&[0]), immediate(&[0x1234_5678])),
+            // Unbound structured UAV u1: store, ld, bufinfo, atomic, imm_atomic, alloc, consume
+            op(
+                D3D11_SB_OPCODE_STORE_STRUCTURED,
+                vec![
+                    uav_dst(1, 1),
+                    immediate(&[0]),
+                    immediate(&[0]),
+                    immediate(&[0xdead_beef]),
+                ],
+            ),
+            op(
+                D3D11_SB_OPCODE_LD_STRUCTURED,
+                vec![
+                    destination(0, 15),
+                    immediate(&[0]),
+                    immediate(&[0]),
+                    swizzle(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, 1),
+                ],
+            ),
+            store(immediate(&[1]), temp(0, 0)),
+            op(
+                D3D11_SB_OPCODE_BUFINFO,
+                vec![
+                    destination(0, 15),
+                    swizzle(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, 1),
+                ],
+            ),
+            store(immediate(&[2]), temp(0, 0)),
+            op(
+                D3D11_SB_OPCODE_ATOMIC_IADD,
+                vec![uav_dst(1, 1), imm4(&ZERO4), immediate(&[5])],
+            ),
+            op(
+                D3D11_SB_OPCODE_IMM_ATOMIC_IADD,
+                vec![
+                    destination(0, 1),
+                    uav_dst(1, 1),
+                    imm4(&ZERO4),
+                    immediate(&[7]),
+                ],
+            ),
+            store(immediate(&[3]), temp(0, 0)),
+            op(
+                D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC,
+                vec![
+                    destination(0, 1),
+                    register(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, 0, 0, Some(1)),
+                ],
+            ),
+            store(immediate(&[4]), temp(0, 0)),
+            op(
+                D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME,
+                vec![
+                    destination(0, 1),
+                    register(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, 0, 0, Some(1)),
+                ],
+            ),
+            store(immediate(&[5]), temp(0, 0)),
+            // Unbound typed Texture2D UAV u2: store + ld
+            op(
+                D3D11_SB_OPCODE_STORE_UAV_TYPED,
+                vec![uav_dst(2, 15), imm4(&ZERO4), imm4(&NINE4)],
+            ),
+            op(
+                D3D11_SB_OPCODE_LD_UAV_TYPED,
+                vec![
+                    destination(0, 15),
+                    imm4(&ZERO4),
+                    swizzle(D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW, 2),
+                ],
+            ),
+            store(immediate(&[6]), temp(0, 0)),
+            // Unbound typed Buffer SRV t0: ld + bufinfo
+            op(
+                D3D10_SB_OPCODE_LD,
+                vec![
+                    destination(0, 15),
+                    imm4(&ZERO4),
+                    swizzle(D3D10_SB_OPERAND_TYPE_RESOURCE, 0),
+                ],
+            ),
+            store(immediate(&[7]), temp(0, 0)),
+            op(
+                D3D11_SB_OPCODE_BUFINFO,
+                vec![
+                    destination(0, 15),
+                    swizzle(D3D10_SB_OPERAND_TYPE_RESOURCE, 0),
+                ],
+            ),
+            store(immediate(&[8]), temp(0, 0)),
+            // Unbound raw buffer SRV t1: ld_raw + bufinfo
+            op(
+                D3D11_SB_OPCODE_LD_RAW,
+                vec![
+                    destination(0, 15),
+                    immediate(&[0]),
+                    swizzle(D3D10_SB_OPERAND_TYPE_RESOURCE, 1),
+                ],
+            ),
+            store(immediate(&[9]), temp(0, 0)),
+            op(
+                D3D11_SB_OPCODE_BUFINFO,
+                vec![
+                    destination(0, 15),
+                    swizzle(D3D10_SB_OPERAND_TYPE_RESOURCE, 1),
+                ],
+            ),
+            store(immediate(&[10]), temp(0, 0)),
+            op(D3D10_SB_OPCODE_RET, Vec::new()),
+        ],
+    };
+    let code: Vec<_> = program
+        .encode()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    container(&[(*b"SHEX", &code)])
+}
+
+#[cfg(feature = "gpu")]
 pub(crate) fn pixel_uav_fixture() -> Vec<u8> {
     let program = Program {
         version: Version {

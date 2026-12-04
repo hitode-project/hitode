@@ -809,6 +809,8 @@ struct ViewOptions {
     storage_extents: Vec<(u32, [u32; 4])>,
     storage_slices: Vec<(u32, std::ops::Range<u32>)>,
     alpha_uavs: u32,
+    unbound_srvs: u128,
+    unbound_uavs: u64,
     buffer_formats: Vec<(u32, naga::StorageFormat)>,
     rgb_buffers: Vec<u32>,
     buffer_elements: Vec<(Register, u32, u32)>,
@@ -833,6 +835,15 @@ impl ShaderViews {
                 _ => None,
             };
             let Some(view) = slot.and_then(|slot| snapshot.view(slot)) else {
+                match binding.register {
+                    Register::Resource if binding.slot < 128 => {
+                        views.options.unbound_srvs |= 1u128 << binding.slot;
+                    }
+                    Register::UnorderedAccessView if binding.slot < 64 => {
+                        views.options.unbound_uavs |= 1u64 << binding.slot;
+                    }
+                    _ => {}
+                }
                 continue;
             };
             if writable {
@@ -907,6 +918,8 @@ impl ViewOptions {
             storage_extents: &self.storage_extents,
             storage_slices: &self.storage_slices,
             alpha_uavs: self.alpha_uavs,
+            unbound_srvs: self.unbound_srvs,
+            unbound_uavs: self.unbound_uavs,
             buffer_formats: &self.buffer_formats,
             rgb_buffers: &self.rgb_buffers,
             buffer_elements: &self.buffer_elements,
@@ -2004,10 +2017,10 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
                 caps,
             );
             let reflection = shader.reflection();
-            let writes_uav = reflection
-                .writes
-                .keys()
-                .any(|(register, _)| *register == Register::UnorderedAccessView);
+            let writes_uav = reflection.writes.keys().any(|&(register, slot)| {
+                register == Register::UnorderedAccessView
+                    && slot.is_none_or(|s| s >= 64 || views.options.unbound_uavs & (1u64 << s) == 0)
+            });
             let inexact_sample_mask = metal_mask != u32::MAX
                 && (variant.early_tests() && depth.is_some()
                     || samples > 1 && {

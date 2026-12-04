@@ -705,6 +705,12 @@ Vulkan uses the pipeline sample mask. Lavapipe can report shader input coverage 
 
 A clipped primitive can execute whole or in pieces. Each invocation sees the coverage of its piece. Half-coverage UNORM8 resolves permit either adjacent integer result.
 
+### GFX-STAGE-7 Unbound shader resources
+
+**Rule**: Reads, samples, queries and returning atomics on unbound Direct3D 11 shader resource or unordered access slots MUST return zero in every channel. Stores and non-returning atomics on unbound unordered access slots MUST complete without effect.
+**Verification**: Test
+**Basis**: [Direct3D 11.3 functional specification §4.2.5](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#NullResource)
+
 ## Samplers
 
 ### GFX-SAMPLER-1 Addressing
