@@ -460,6 +460,10 @@ function getPreviewState(gameId: string): PreviewGameState {
     updatedAt: now - 3_600_000,
   };
 
+  const zh = locale() === "zh";
+  const ja = locale() === "ja";
+  const pick = (z: string, e: string, j: string) => (zh ? z : ja ? j : e);
+
   let state: PreviewGameState;
   if (gameId === "g1") {
     state = {
@@ -480,7 +484,7 @@ function getPreviewState(gameId: string): PreviewGameState {
         },
         {
           setId: "set_empty",
-          name: "二周目",
+          name: pick("二周目", "Second playthrough", "2周目"),
           active: false,
           compat: null,
           locationCount: 1,
@@ -492,7 +496,7 @@ function getPreviewState(gameId: string): PreviewGameState {
         },
         {
           setId: "set_locked",
-          name: "全 CG 路线",
+          name: pick("全 CG 路线", "All CGs route", "全CGルート"),
           active: false,
           compat: { exeName: "game.exe", exeSha256: "8a91f3", codepage: 932 },
           locationCount: 1,
@@ -504,7 +508,7 @@ function getPreviewState(gameId: string): PreviewGameState {
         },
         {
           setId: "set_temp",
-          name: "临时测试",
+          name: pick("临时测试", "Test slot", "テスト"),
           active: false,
           compat: null,
           locationCount: 1,
@@ -521,7 +525,7 @@ function getPreviewState(gameId: string): PreviewGameState {
           setId: "set_main",
           kind: "manual",
           pinned: true,
-          label: "第一章前",
+          label: pick("第一章前", "Before Chapter 1", "第1章の前"),
           createdAt: now - 3_600_000,
           fileCount: 3,
           registryCount: 1,
@@ -543,7 +547,7 @@ function getPreviewState(gameId: string): PreviewGameState {
           setId: "set_locked",
           kind: "manual",
           pinned: true,
-          label: "全通存档",
+          label: pick("全通存档", "100% clear", "コンプリート"),
           createdAt: now - 86_400_000,
           fileCount: 5,
           registryCount: 1,

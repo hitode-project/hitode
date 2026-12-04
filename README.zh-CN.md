@@ -15,7 +15,7 @@
 </p>
 
 > [!IMPORTANT]
-> Hitode 仍处于实验阶段，只在少数引擎和游戏上做过适配与测试。目前不适合日常游玩，可能遇到崩溃、功能缺失和不兼容的改动。
+> Hitode 仍处于活跃开发阶段，不同引擎和游戏的兼容情况仍在持续完善中，使用过程中仍可能遇到崩溃、功能缺失或不兼容的改动。
 
 把大象装进冰箱要几步？打开冰箱，放进去，关上。Hitode 想让在 Mac 和移动设备上玩 galgame 也只要三步：选中游戏文件夹，点开始，玩。
 
@@ -26,34 +26,43 @@
 
 ## 特性
 
-**一个运行核心，覆盖常用的 ARM 平台**
-- macOS（Apple 芯片）、iOS / iPadOS 和 Android 共用同一个运行核心。自研 x86 → ARM64 JIT 直接把游戏代码翻译成 ARM64 机器码，热点循环再升入基于 SSA IR 的优化层；一处优化，三个平台同时受益。
-- 图形走各平台的原生后端：Apple 平台用 Metal，Android 用 Vulkan。并做了损伤绘制等针对性的功耗优化处理。
+**高性能、低功耗的共享转译核心**
+- macOS（Apple 芯片）、iOS / iPadOS 和 Android 共用同一个运行核心。自研 x86 → ARM64 JIT 直译 ARM64 机器码，热点循环再升入 SSA IR 优化层，同进程直调并省去跨核内存屏障开销；一处优化，三个平台同时受益。
+- 图形走各平台原生后端（Apple 平台用 Metal，Android 用 Vulkan），配合损伤绘制、损伤区域增量超分与帧间复用，在保持画质的同时降低功耗与发热。
 
 **兼容原版游戏**
 - 原版 exe、DLL 和本地化补丁直接运行，不需要移植版，也不绑定某个引擎。
 - 不重建整个 Windows，只实现视觉小说实际用到的系统功能，并按 Windows 的定义行为忠实实现。修复都放进通用行为里，每适配一个游戏，后面用到同样功能的游戏都会受益。
 - 对补丁友好：本地化补丁常常改写导入表、函数开头或 COM 虚表。所有加速路径都会检测这类改写，发现后回到通用路径，补丁照常生效。
-- 文字编码按游戏自动识别（日文 / 简体中文），也可选择繁体中文（Big5），游戏自带的视频、光盘镜像（最多挂载 4 个，支持 ISO、BIN/CUE、CCD、MDS/MDF、NRG）和字体替换都能正常使用。
+- 文字编码按游戏自动识别（日文 / 简体中文），也可切换繁体中文（Big5）；支持视频播放、注册表导入，以及光盘镜像安装与多盘挂载（最多 4 张，支持 ISO、UDF、BIN/CUE、CCD、MDS/MDF、NRG，游玩中可换盘）。
 
 **播放器**
-
-目前我们提供一个简易的播放器：一个启动器管理游戏库（关联 [VNDB](https://vndb.org/) 信息、记录游玩时间）并可按游戏调整设置；画面可以用 Anime4K、CuNNy 等超分滤镜放大；适配移动设备和 Mac 的操作。
+- 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/) 资料与封面，并记录游玩统计。
+- 自动追踪游戏存档与注册表，支持多存档集与备份，以及局域网和云端（S3 / WebDAV）端到端加密同步。
+- 内置 Anime4K、CuNNy、ArtCNN、k7_modernAnime 超分滤镜；支持自定义手柄映射，以及移动端触控手势与自定义屏幕按键。
 
 <p>
 <a href="docs/images/launcher-desktop-light.zh-CN.webp"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-desktop-dark.zh-CN.webp">
-  <img src="docs/images/launcher-desktop-light.zh-CN.webp" width="400" height="250" alt="Mac 上的启动器：示例条目的游戏库和详情面板">
+  <img src="docs/images/launcher-desktop-light.zh-CN.webp" width="230" height="144" alt="桌面端启动器：示例条目的游戏库和详情面板">
+</picture></a>
+<a href="docs/images/launcher-saves-light.zh-CN.webp"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-saves-dark.zh-CN.webp">
+  <img src="docs/images/launcher-saves-light.zh-CN.webp" width="230" height="144" alt="多存档集管理、备份与跨设备同步">
+</picture></a>
+<a href="docs/images/launcher-stats-light.zh-CN.webp"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-stats-dark.zh-CN.webp">
+  <img src="docs/images/launcher-stats-light.zh-CN.webp" width="230" height="144" alt="游玩统计图表与按作品排行">
 </picture></a>
 <a href="docs/images/launcher-phone-light.zh-CN.webp"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-phone-dark.zh-CN.webp">
-  <img src="docs/images/launcher-phone-light.zh-CN.webp" width="116" height="250" alt="手机上的启动器：示例条目的游戏库">
+  <img src="docs/images/launcher-phone-light.zh-CN.webp" width="67" height="144" alt="手机上的启动器：示例条目的游戏库">
 </picture></a>
 </p>
 
 ## 能玩哪些游戏
 
-Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视觉小说常用的系统功能：GDI、DirectDraw、Direct3D 7 / 9 / 10 / 11（含 DXGI）、DirectSound、DirectMusic（MIDI）、DirectInput，以及 DirectShow、Windows Media 和 VfW 视频。只要游戏建立在这些功能之上，不论是商业引擎、引擎的哪个版本，还是品牌自研的引擎，都有机会直接运行。
+Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视觉小说常用的系统功能：GDI、DirectDraw、Direct3D 7 / 9 / 10 / 11（含 DXGI）、DirectSound、DirectMusic（MIDI）、XAudio2、WASAPI、OpenAL、DirectInput，以及 DirectShow、Windows Media 和 VfW 视频。只要游戏建立在这些功能之上，不论是商业引擎、引擎的哪个版本，还是品牌自研的引擎，都有机会直接运行。
 
 不支持：64 位程序；使用 Direct3D 12、Vulkan 或 OpenGL 的程序；需要绕过保护壳或 DRM 才能运行的程序。
 
@@ -94,10 +103,12 @@ Windows 行为来自随 Hitode 一起构建的 Wine，它的模块作为 guest �
 | | Kirikiroid2、ONScripter 等 | Winlator、CrossOver 等 | Hitode |
 |---|---|---|---|
 | 支持的游戏 | 特定引擎 | 大多数 Windows 程序 | 32 位视觉小说引擎 |
+| 平台覆盖 | 视各移植项目而定 | 通常偏向单一平台 | macOS、iOS / iPadOS、Android 同源核心 |
 | 需要移植版 | 往往需要 | 不需要 | 不需要 |
 | 原版与汉化补丁 | 视移植情况 | 可以 | 可以 |
 | 上手 | 简单 | 常要按游戏调整版本和设置 | 选文件夹即可 |
-| 音画 | 移植版原生实现 | Wine 的通用驱动 | 宿主原生实现 |
+| 音画与功耗 | 移植版原生实现 | Wine 通用驱动、整帧渲染 | 宿主原生实现，支持损伤绘制与增量超分 |
+| 跨设备存档 | 手动拷贝 | 手动拷贝 | 内置局域网与端到端加密云端同步 |
 
 Hitode 介于两者之间：照常加载原版程序和补丁，Windows 的长尾行为交给 Wine，玩家能直接感受到的音频、视频和图形由宿主原生实现。所有部分一起构建、一起发布，兼容问题在代码里修一次，所有游戏和平台一起受益，不必为每个游戏单独调设置。
 
@@ -117,7 +128,7 @@ cargo build --release -p adv-run
 欢迎反馈和贡献：
 
 - **游戏问题**：用 issue 里的“游戏问题”模板，写明哪款游戏、什么现象；能附上启动器保存的报告更好。提交前先搜一下游戏名，已有就在那里回复。
-- **播放器（启动器界面、新功能）**：启动器目前还很简易，这是门槛最低的入口，欢迎直接提 issue 或 PR。
+- **播放器（启动器界面、新功能）**：界面体验、操控与资料管理等功能是上手门槛最低的入口，欢迎直接提 issue 或 PR。
 - **核心：引擎和游戏适配**：修改放进通用的 Windows 行为里，不针对单个游戏绕过。每实现一项行为，所有用到它的游戏都会受益，适配下一个游戏的成本会越来越低。
 - **核心：性能调优**：欢迎 CPU、设备和画面呈现方面的优化。
 - **跨层或改变契约的改动**（契约见 [docs/spec/](docs/spec/README.md)）：请先开 issue 讨论。
@@ -144,6 +155,7 @@ cargo build --release -p adv-run
 - [Moonlight](https://moonlight-stream.org/)：触控手势的时序参照它的实现。
 - [Magpie](https://github.com/Blinue/Magpie)：超分着色器移植自它，原作是 [Anime4K](https://github.com/bloc97/Anime4K)、[CuNNy](https://github.com/funnyplanter/CuNNy)、[ArtCNN](https://github.com/Artoriuz/ArtCNN) 和 [mpv_PlayKit](https://github.com/hooke007/mpv_PlayKit) 的 k7_modernAnime。
 - [OxiSynth](https://github.com/PolyMeilex/OxiSynth) 和 FluidR3 Mono 音色库：MIDI 音乐的合成。
+- [OpenAL Soft](https://openal-soft.org/)：内置 Wine 运行时中的 OpenAL 音频支持。
 - [FFmpeg](https://ffmpeg.org/) 和 Xiph 的 [libtheora](https://www.theora.org/)：播放游戏自带的视频。
 
 我们还用到了 [Symphonia](https://github.com/pdeljanov/Symphonia)、[cpal](https://github.com/RustAudio/cpal)、[encoding_rs](https://github.com/hsivonen/encoding_rs)、[corosensei](https://github.com/Amanieu/corosensei)、[Tauri](https://tauri.app/) 和 [Svelte](https://svelte.dev/)。
