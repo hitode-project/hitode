@@ -57,7 +57,17 @@
   }
 
   function gameTitle(gameId: string): string {
-    return library.get(gameId)?.title ?? gameId;
+    return library.get(gameId)?.title ?? library.record(gameId)?.title ?? gameId;
+  }
+
+  async function reimportOrphan(gameId: string) {
+    await run(async () => {
+      const restored = await library.reimportRecord(gameId);
+      if (restored) {
+        library.focus = restored.id;
+        nav.home("all");
+      }
+    });
   }
 
   async function run(work: () => Promise<void>) {
@@ -117,7 +127,7 @@
   function deleteOrphans(gameId: string | null) {
     pendingConfirm = {
       text: gameId
-        ? t("删除「{0}」的全部存档集和备份？此操作无法撤销。", gameId)
+        ? t("删除「{0}」的全部存档集和备份？此操作无法撤销。", gameTitle(gameId))
         : t("删除所有未关联游戏的存档集和备份？此操作无法撤销。"),
       label: t("删除"),
       act: () =>
@@ -264,20 +274,41 @@
           </div>
           <div class="rows">
             {#each saveOverview.orphans as orphan (orphan.gameId)}
+              {@const record = library.record(orphan.gameId)}
               <div class="row">
-                <div class="info">
-                  <div class="mono ellipsis">{orphan.gameId}</div>
-                  <div class="sub tabular">
-                    {t("{0} 个存档集 · {1} 份备份", orphan.setCount, orphan.backupCount)} · {storageSize(orphan.bytes)}
+                <div class="orphan-lead">
+                  {#if record}
+                    <Cover game={record} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
+                  {/if}
+                  <div class="info">
+                    {#if record}
+                      <div class="title ellipsis" lang="ja">{record.title}</div>
+                    {:else}
+                      <div class="mono ellipsis">{orphan.gameId}</div>
+                    {/if}
+                    <div class="sub tabular">
+                      {t("{0} 个存档集 · {1} 份备份", orphan.setCount, orphan.backupCount)} · {storageSize(orphan.bytes)}
+                    </div>
                   </div>
                 </div>
-                <button
-                  class="quiet sm danger-text"
-                  disabled={busy}
-                  onclick={() => deleteOrphans(orphan.gameId)}
-                >
-                  {t("删除")}
-                </button>
+                <div class="row-acts">
+                  {#if record}
+                    <button
+                      class="quiet sm"
+                      disabled={busy || library.relocating !== null}
+                      onclick={() => void reimportOrphan(orphan.gameId)}
+                    >
+                      {t("重新导入…")}
+                    </button>
+                  {/if}
+                  <button
+                    class="quiet sm danger-text"
+                    disabled={busy}
+                    onclick={() => deleteOrphans(orphan.gameId)}
+                  >
+                    {t("删除")}
+                  </button>
+                </div>
               </div>
             {/each}
           </div>
@@ -438,6 +469,19 @@
     min-width: 0;
     flex: 1;
     cursor: pointer;
+  }
+  .orphan-lead {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex: 1;
+  }
+  .row-acts {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
   }
   .info {
     min-width: 0;

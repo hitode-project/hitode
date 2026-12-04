@@ -17,7 +17,7 @@
   const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 </script>
 
-<div class="cv" class:gone={game.offline !== null} {style}>
+<div class="cv" class:gone={game.offline === "missing"} class:unplugged={game.offline === "disk"} {style}>
   <div
     class="art {game.cover}"
     class:placeholder={!game.coverUrl}
@@ -59,5 +59,8 @@
   }
   .gone .art.blur {
     filter: blur(16px) grayscale(1);
+  }
+  .unplugged .art {
+    opacity: 0.72;
   }
 </style>

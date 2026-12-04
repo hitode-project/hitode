@@ -2,9 +2,11 @@
   import { t } from "../lib/i18n.svelte";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
+  import RecordDialog from "./RecordDialog.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import type { StatsRankRow } from "../lib/stats";
+  import type { Game } from "../lib/types";
 
   // "按作品": play time per game in the selected range.
   interface Props {
@@ -15,8 +17,15 @@
 
   let { rows, thumb = 28 }: Props = $props();
 
-  function openGame(gameId: string) {
-    library.focus = gameId;
+  let selectedRecordId = $state<string | null>(null);
+  const selectedRecord = $derived(selectedRecordId ? library.record(selectedRecordId) ?? null : null);
+
+  function openGame(game: Game) {
+    if (game.archived || !library.get(game.id)) {
+      selectedRecordId = game.id;
+      return;
+    }
+    library.focus = game.id;
     nav.home("all");
   }
 </script>
@@ -33,12 +42,15 @@
               type="button"
               class="row-item row-btn"
               style:min-height="{thumb * 2}px"
-              onclick={() => openGame(game.id)}
+              onclick={() => openGame(game)}
             >
               <Cover {game} style="flex: 0 0 auto; width: {thumb}px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line)" />
               <span class="body">
                 <span class="head">
                   <span class="title" lang="ja">{r.title}</span>
+                  {#if game.archived}
+                    <span class="tag">{t("已移出库")}</span>
+                  {/if}
                   <span class="v">{r.hours.toFixed(1)} {t("小时")}</span>
                 </span>
                 <span class="track" aria-hidden="true"><span style:width="{r.width}%"></span></span>
@@ -64,6 +76,10 @@
     <p>{t("这段时间没有游玩记录")}</p>
   {/if}
 </section>
+
+{#if selectedRecord}
+  <RecordDialog record={selectedRecord} onclose={() => (selectedRecordId = null)} />
+{/if}
 
 <style>
   h2 {
@@ -149,6 +165,16 @@
   }
   .title.other {
     color: var(--fg3);
+  }
+  .tag {
+    flex: 0 0 auto;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--field);
+    color: var(--fg3);
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: nowrap;
   }
   .v {
     font-size: 13px;

@@ -34,6 +34,10 @@ export interface Game {
   sessions30: number;
   /** Until its setup has run: the setup program on its disc. */
   setup?: string | null;
+  /** True for archived play records whose game has been removed from the active library. */
+  archived?: boolean | undefined;
+  /** Unix milliseconds when the game was removed from the library. */
+  archivedAt?: number | undefined;
 }
 
 export type LibraryFilter = "all" | "recent" | "favorite" | "unstarted";

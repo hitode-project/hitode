@@ -73,12 +73,54 @@ fn deserialize_summary_lossy<'de, D: serde::Deserializer<'de>>(
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 type Offline = &'static str;
+/// Play history and metadata preserved after a game is removed from the active
+/// library, so play statistics, cached covers, save labels, and seamless
+/// re-import reconnection survive deletion of local game files.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayRecord {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub vndb: Option<crate::vndb::Novel>,
+    pub exe: String,
+    pub codepage: u32,
+    pub last_played: Option<u64>,
+    pub play_seconds: u64,
+    pub favorite: bool,
+    pub nsfw: bool,
+    #[serde(default)]
+    pub sessions: Vec<PlaySession>,
+    #[serde(default)]
+    pub daily: BTreeMap<String, u64>,
+    pub archived_at: u64,
+}
+impl PlayRecord {
+    fn from_game(game: &LibraryGame, archived_at: u64) -> Self {
+        Self {
+            id: game.id.clone(),
+            title: game.title.clone(),
+            vndb: game.vndb.clone(),
+            exe: game.exe.clone(),
+            codepage: game.codepage,
+            last_played: game.last_played,
+            play_seconds: game.play_seconds,
+            favorite: game.favorite,
+            nsfw: game.nsfw,
+            sessions: game.sessions.clone(),
+            daily: game.daily.clone(),
+            archived_at,
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 pub struct Library {
     version: u32,
     #[serde(default = "tracking_default")]
     track_play_time: bool,
     pub(crate) games: Vec<LibraryGame>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) records: Vec<PlayRecord>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -90,13 +132,75 @@ pub(crate) fn present_game(mut game: LibraryGame) -> LibraryGame {
     }
     game
 }
+pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
+    if let Some(vndb) = &mut record.vndb
+        && let Some(cover) = &mut vndb.cover
+    {
+        *cover = crate::covers::url_for(cover);
+    }
+    record
+}
 
-fn normalize_game(game: &mut LibraryGame) {
-    if let Some(vndb) = &mut game.vndb
+fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
+    if let Some(vndb) = vndb
         && let Some(cover) = &mut vndb.cover
     {
         *cover = crate::covers::normalize_stored(cover);
     }
+}
+
+fn normalize_game(game: &mut LibraryGame) {
+    normalize_vndb_cover(&mut game.vndb);
+}
+
+fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::vndb::Novel>) -> bool {
+    let Some(vndb) = vndb else {
+        return false;
+    };
+    let Some(cover) = &mut vndb.cover else {
+        return false;
+    };
+    if let Some(file) = crate::covers::migrate_data_uri(dir, &vndb.id, cover) {
+        *cover = file;
+        true
+    } else {
+        let normalized = crate::covers::normalize_stored(cover);
+        if normalized != *cover {
+            *cover = normalized;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn normalized_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
+}
+
+fn record_matches_name(record: &PlayRecord, candidates: &[String]) -> bool {
+    if candidates.is_empty() {
+        return false;
+    }
+    let mut names = Vec::new();
+    if let Some(name) = normalized_name(&record.title) {
+        names.push(name);
+    }
+    if let Some(vndb) = &record.vndb {
+        if let Some(name) = normalized_name(&vndb.title) {
+            names.push(name);
+        }
+        if let Some(alt) = vndb.alttitle.as_deref().and_then(normalized_name) {
+            names.push(alt);
+        }
+        for alias in &vndb.aliases {
+            if let Some(name) = normalized_name(alias) {
+                names.push(name);
+            }
+        }
+    }
+    candidates.iter().any(|c| names.iter().any(|n| n == c))
 }
 
 fn valid_import_id(name: &str) -> bool {
@@ -190,6 +294,7 @@ impl Library {
             version: 1,
             track_play_time: true,
             games: vec![],
+            records: vec![],
             path,
         };
         let mut migrated = false;
@@ -206,25 +311,18 @@ impl Library {
                             }
                             migrated = true;
                         }
-                        if let Some(vndb) = &mut game.vndb
-                            && let Some(cover) = &mut vndb.cover
-                        {
-                            if let Some(file) =
-                                crate::covers::migrate_data_uri(&dir, &vndb.id, cover)
-                            {
-                                *cover = file;
-                                migrated = true;
-                            } else {
-                                let normalized = crate::covers::normalize_stored(cover);
-                                if normalized != *cover {
-                                    *cover = normalized;
-                                    migrated = true;
-                                }
-                            }
+                        if migrate_vndb_cover(&dir, &mut game.vndb) {
+                            migrated = true;
+                        }
+                    }
+                    for record in &mut saved.records {
+                        if migrate_vndb_cover(&dir, &mut record.vndb) {
+                            migrated = true;
                         }
                     }
                     lib.track_play_time = saved.track_play_time;
                     lib.games = saved.games;
+                    lib.records = saved.records;
                 }
                 Err(e) => {
                     let bad = dir.join(format!("library.json.bad-{}", now()));
@@ -253,6 +351,11 @@ impl Library {
         self.games
             .iter()
             .filter_map(|g| g.vndb.as_ref()?.cover.as_deref())
+            .chain(
+                self.records
+                    .iter()
+                    .filter_map(|r| r.vndb.as_ref()?.cover.as_deref()),
+            )
             .map(crate::covers::normalize_stored)
             .filter(|name| crate::covers::valid_name(name))
             .collect()
@@ -260,9 +363,11 @@ impl Library {
     pub(crate) fn save(&self) -> io::Result<()> {
         fs::create_dir_all(self.data_dir())?;
         let mut value = serde_json::to_value(self)?;
-        for game in value["games"].as_array_mut().unwrap() {
-            let object = game.as_object_mut().unwrap();
-            object.remove("offline");
+        let normalize_entry = |entry: &mut serde_json::Value, strip_offline: bool| {
+            let object = entry.as_object_mut().unwrap();
+            if strip_offline {
+                object.remove("offline");
+            }
             if let Some(cover) = object
                 .get_mut("vndb")
                 .and_then(serde_json::Value::as_object_mut)
@@ -273,6 +378,17 @@ impl Library {
                 if normalized != text {
                     *cover = serde_json::Value::String(normalized);
                 }
+            }
+        };
+        for game in value["games"].as_array_mut().unwrap() {
+            normalize_entry(game, true);
+        }
+        if let Some(records) = value
+            .get_mut("records")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for record in records {
+                normalize_entry(record, false);
             }
         }
         let tmp = self.path.with_extension("json.tmp");
@@ -357,13 +473,74 @@ impl Library {
     }
     fn prune(&mut self, time: u64) -> bool {
         let mut changed = false;
+        let cutoff = time.saturating_sub(MONTH);
         for game in &mut self.games {
             let len = game.sessions.len();
-            let cutoff = time.saturating_sub(MONTH);
             game.sessions.retain(|s| s.ended >= cutoff);
             changed |= len != game.sessions.len();
         }
+        for record in &mut self.records {
+            let len = record.sessions.len();
+            record.sessions.retain(|s| s.ended >= cutoff);
+            changed |= len != record.sessions.len();
+        }
         changed
+    }
+    fn find_matching_record(&self, dir: &Path, exe: &str, title: &str) -> Option<usize> {
+        if exe.is_empty() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        if let Some(name) = normalized_name(title) {
+            candidates.push(name);
+        }
+        if let Some(folder_name) = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(normalized_name)
+            && !candidates.contains(&folder_name)
+        {
+            candidates.push(folder_name);
+        }
+        self.records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                !r.exe.is_empty()
+                    && r.exe.eq_ignore_ascii_case(exe)
+                    && !self.games.iter().any(|g| g.id == r.id)
+                    && record_matches_name(r, &candidates)
+            })
+            .max_by_key(|(_, r)| (r.archived_at, r.play_seconds))
+            .map(|(idx, _)| idx)
+    }
+    fn game_from_record(
+        record: PlayRecord,
+        dir: PathBuf,
+        exe: String,
+        cp: u32,
+        fallback_title: &str,
+    ) -> LibraryGame {
+        LibraryGame {
+            id: record.id,
+            title: if record.title.trim().is_empty() {
+                fallback_title.into()
+            } else {
+                record.title
+            },
+            vndb: record.vndb,
+            folder: dir,
+            exe,
+            codepage: cp,
+            added_at: now(),
+            last_played: record.last_played,
+            play_seconds: record.play_seconds,
+            favorite: record.favorite,
+            nsfw: record.nsfw,
+            sessions: record.sessions,
+            daily: record.daily,
+            ..LibraryGame::default()
+        }
     }
     fn add(&mut self, folder: &Path, exe: &str, cp: u32, title: &str) -> io::Result<LibraryGame> {
         let dir = fs::canonicalize(folder)?;
@@ -375,17 +552,51 @@ impl Library {
         {
             return Ok(game.clone());
         }
-        let mut bytes = [0; 8];
-        getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-        let game = LibraryGame {
-            id: bytes.iter().map(|b| format!("{b:02x}")).collect(),
-            title: title.into(),
-            folder: dir,
-            exe,
-            codepage: cp,
-            added_at: now(),
-            ..LibraryGame::default()
+        let game = if let Some(idx) = self.find_matching_record(&dir, &exe, title) {
+            let record = self.records.remove(idx);
+            Self::game_from_record(record, dir, exe, cp, title)
+        } else {
+            let mut bytes = [0; 8];
+            getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+            LibraryGame {
+                id: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+                title: title.into(),
+                folder: dir,
+                exe,
+                codepage: cp,
+                added_at: now(),
+                ..LibraryGame::default()
+            }
         };
+        self.games.push(game.clone());
+        self.save()?;
+        Ok(game)
+    }
+    /// Re-imports an archived play record at a new folder, restoring its id,
+    /// metadata, play history, and save association.
+    fn reimport(
+        &mut self,
+        record_id: &str,
+        folder: &Path,
+        exe: &str,
+        cp: u32,
+    ) -> io::Result<LibraryGame> {
+        let dir = fs::canonicalize(folder)?;
+        let exe = exe.replace('\\', "/");
+        if self.games.iter().any(|g| g.id == record_id) {
+            return Err(io::Error::other("game id already exists"));
+        }
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == record_id)
+            .ok_or_else(|| io::Error::other("record not found"))?;
+        let record = self.records.remove(idx);
+        let fallback = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let game = Self::game_from_record(record, dir, exe, cp, &fallback);
         self.games.push(game.clone());
         self.save()?;
         Ok(game)
@@ -426,6 +637,13 @@ impl Library {
     fn remove(&mut self, id: &str) -> io::Result<LibraryGame> {
         let i = self.game(id)?;
         let game = self.games.remove(i);
+        let has_history =
+            game.play_seconds > 0 || game.last_played.is_some() || !game.daily.is_empty();
+        let has_saves = self.data_dir().join("saves").join(&game.id).exists();
+        if has_history || has_saves {
+            self.records.retain(|r| r.id != game.id);
+            self.records.push(PlayRecord::from_game(&game, now()));
+        }
         self.save()?;
         Ok(game)
     }
@@ -434,8 +652,28 @@ impl Library {
             return Err(io::Error::other("game id already exists"));
         }
         normalize_game(&mut game);
+        self.records.retain(|r| r.id != game.id);
         self.games.insert(index.min(self.games.len()), game);
         self.save()
+    }
+    fn delete_record(&mut self, id: &str) -> io::Result<()> {
+        let idx = self
+            .records
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| io::Error::other("record not found"))?;
+        let removed = self.records.remove(idx);
+        let old_cover = removed.vndb.as_ref().and_then(|v| v.cover.clone());
+        if let Err(error) = self.save() {
+            self.records.insert(idx, removed);
+            return Err(error);
+        }
+        if let Some(old_cover) = old_cover {
+            let dir = self.data_dir().to_path_buf();
+            let referenced = self.referenced_covers();
+            crate::covers::remove_if_unused(&dir, &old_cover, &referenced);
+        }
+        Ok(())
     }
     /// Puts the games in the order of `ids`, which must name each game once.
     fn reorder(&mut self, ids: &[String]) -> io::Result<()> {
@@ -966,6 +1204,39 @@ pub fn library_reorder(state: Store<'_>, ids: Vec<String>) -> Reply<()> {
 pub fn library_restore(state: Store<'_>, game: LibraryGame, index: usize) -> Reply<()> {
     reply(state.lock().unwrap().restore(game, index))
 }
+#[tauri::command]
+pub fn library_records(state: Store<'_>) -> Reply<Vec<PlayRecord>> {
+    let mut library = state.lock().unwrap();
+    if library.prune(now()) {
+        library.save().map_err(|e| e.to_string())?;
+    }
+    Ok(library
+        .records
+        .iter()
+        .cloned()
+        .map(present_record)
+        .collect())
+}
+#[tauri::command]
+pub fn library_reimport(
+    state: Store<'_>,
+    record_id: String,
+    folder: PathBuf,
+    exe: String,
+    codepage: u32,
+) -> Reply<LibraryGame> {
+    reply(
+        state
+            .lock()
+            .unwrap()
+            .reimport(&record_id, &folder, &exe, codepage),
+    )
+    .map(present_game)
+}
+#[tauri::command]
+pub fn library_delete_record(state: Store<'_>, id: String) -> Reply<()> {
+    reply(state.lock().unwrap().delete_record(&id))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1230,6 +1501,7 @@ mod tests {
                 program_files: Some(legacy_canon),
                 ..LibraryGame::default()
             }],
+            records: vec![],
             path: app.join("library.json"),
         };
         lib.save().unwrap();
@@ -1464,6 +1736,105 @@ mod tests {
             found.registry_files,
             vec!["注册表恢复.BAT", "注册表.reg", "launch.bat", "other.REG"]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-1
+    #[test]
+    fn removing_played_game_archives_record_retains_cover_and_reconnects_on_reimport() {
+        let (dir, mut lib) = fixture("records");
+        let app_dir = dir.join("app");
+        let folder_a = dir.join("first-install");
+        let folder_b = dir.join("second-install");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::create_dir_all(&folder_b).unwrap();
+        pe(&folder_a, "game.exe", 0x14c, 100);
+        pe(&folder_b, "GAME.EXE", 0x14c, 100);
+
+        // Unplayed game without saves leaves no archived record.
+        let unplayed = lib.add(&folder_a, "game.exe", 932, "Unplayed").unwrap();
+        lib.remove(&unplayed.id).unwrap();
+        assert!(Library::load(app_dir.clone()).unwrap().records.is_empty());
+
+        // Played game with VNDB cover archives into records on removal.
+        let game = lib.add(&folder_a, "game.exe", 932, "Star Island").unwrap();
+        let vn = crate::vndb::Novel {
+            id: "v42".into(),
+            title: "Star Island Original".into(),
+            alttitle: Some("スターアイランド".into()),
+            aliases: vec!["StarIsland".into()],
+            cover: Some("data:image/png;base64,AA==".into()),
+            ..Default::default()
+        };
+        lib.set_metadata(&game.id, Some(vn), None).unwrap();
+        let cover_name = lib.games[0].vndb.as_ref().unwrap().cover.clone().unwrap();
+        let cover_path = crate::covers::directory(&app_dir).join(&cover_name);
+        assert!(cover_path.exists());
+        lib.finished(
+            &game.id,
+            1800,
+            LastRun {
+                ended: now(),
+                summary: None,
+                error: None,
+            },
+        )
+        .unwrap();
+
+        let removed = lib.remove(&game.id).unwrap();
+        let loaded = Library::load(app_dir.clone()).unwrap();
+        assert!(loaded.games.is_empty());
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].id, game.id);
+        assert_eq!(loaded.records[0].play_seconds, 1800);
+        assert!(!loaded.records[0].daily.is_empty());
+        assert!(loaded.referenced_covers().contains(&cover_name));
+        crate::covers::prune_orphans(&app_dir, &loaded.referenced_covers()).unwrap();
+        assert!(cover_path.exists());
+
+        // Undo restore drops the archived record to prevent double-counting.
+        lib.restore(removed.clone(), 0).unwrap();
+        assert!(lib.records.is_empty());
+        assert_eq!(lib.games.len(), 1);
+
+        // Remove again, then re-import from a different folder using an alias.
+        lib.remove(&game.id).unwrap();
+        assert_eq!(lib.records.len(), 1);
+        let reconnected = lib.add(&folder_b, "GAME.EXE", 932, "StarIsland").unwrap();
+        assert_eq!(reconnected.id, game.id);
+        assert_eq!(reconnected.title, "Star Island");
+        assert_eq!(reconnected.play_seconds, 1800);
+        assert_eq!(
+            reconnected.vndb.as_ref().map(|v| v.id.as_str()),
+            Some("v42")
+        );
+        assert!(lib.records.is_empty());
+
+        // Explicit reimport command works even when the folder title differs completely.
+        lib.remove(&game.id).unwrap();
+        let folder_c = dir.join("renamed-folder");
+        fs::create_dir_all(&folder_c).unwrap();
+        pe(&folder_c, "game.exe", 0x14c, 100);
+        let reimported = lib.reimport(&game.id, &folder_c, "game.exe", 936).unwrap();
+        assert_eq!(reimported.id, game.id);
+        assert_eq!(reimported.codepage, 936);
+        assert_eq!(reimported.play_seconds, 1800);
+        assert!(lib.records.is_empty());
+
+        // Explicit deletion removes the record and prunes its unreferenced cover.
+        lib.remove(&game.id).unwrap();
+        lib.delete_record(&game.id).unwrap();
+        assert!(Library::load(app_dir.clone()).unwrap().records.is_empty());
+        assert!(!cover_path.exists());
+
+        // Removing an unplayed game that still has a saves/<id> directory preserves a record.
+        let with_saves = lib.add(&folder_a, "game.exe", 932, "Saved Novel").unwrap();
+        fs::create_dir_all(app_dir.join("saves").join(&with_saves.id)).unwrap();
+        lib.remove(&with_saves.id).unwrap();
+        let loaded = Library::load(app_dir).unwrap();
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].id, with_saves.id);
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

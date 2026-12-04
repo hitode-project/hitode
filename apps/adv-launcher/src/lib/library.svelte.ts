@@ -1,9 +1,12 @@
 import { inTauri, onHostEvent } from "./bridge";
-import { fakeLibrary } from "./fake";
+import { fakeLibrary, fakeRecords } from "./fake";
 import {
+  libraryDeleteRecord,
   libraryInspect,
   libraryList,
   libraryPickFolder,
+  libraryRecords,
+  libraryReimport,
   libraryRemove,
   libraryReorder,
   libraryRestore,
@@ -11,6 +14,7 @@ import {
   type Codepage,
   type GamePatch,
   type LibraryGame,
+  type PlayRecord,
 } from "./host";
 import { placeAmong, sortGames } from "./arrange";
 import { prefs, savePrefs } from "./prefs.svelte";
@@ -54,6 +58,35 @@ export function toGame(g: LibraryGame, now: number): Game {
   };
 }
 
+/** Converts an archived host play record into the shared Game shape for stats and save labels. */
+export function recordToGame(r: PlayRecord, now: number): Game {
+  return {
+    id: r.id,
+    title: r.title,
+    vndb: r.vndb,
+    coverUrl: r.vndb?.cover ?? undefined,
+    brand: r.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
+    year: Number(r.vndb?.released?.slice(0, 4)) || 0,
+    cover: placeholderCover(r.id),
+    engine: "",
+    codepage: r.codepage,
+    path: "",
+    exe: r.exe,
+    lastPlayed: r.lastPlayed,
+    playMinutes: Math.round(r.playSeconds / 60),
+    favorite: r.favorite,
+    nsfw: r.nsfw,
+    offline: null,
+    daily: minutesByDay(r.daily, now, 0, 30),
+    history: r.daily,
+    lastSummary: null,
+    sessions30: r.sessions.length,
+    setup: null,
+    archived: true,
+    archivedAt: r.archivedAt,
+  };
+}
+
 /**
  * The game library as the launcher shows it. In Tauri it mirrors the Rust
  * library (library_* commands) and reloads after every game ends; in a plain
@@ -61,6 +94,8 @@ export function toGame(g: LibraryGame, now: number): Game {
  */
 class Library {
   games = $state<Game[]>(inTauri ? [] : fakeLibrary());
+  /** Archived play records for games removed from the active library. */
+  records = $state<Game[]>(inTauri ? [] : fakeRecords());
   /** Adult covers the user revealed this session; they blur again on restart. */
   revealed = $state<Record<string, boolean>>({});
   /** The time the play statistics are measured against; refreshed with the list. */
@@ -91,11 +126,12 @@ class Library {
     if (!inTauri) return;
     const seq = ++this.#seq;
     try {
-      const list = await libraryList();
+      const [list, recs] = await Promise.all([libraryList(), libraryRecords()]);
       if (seq !== this.#seq) return;
       this.#loaded = true;
       this.now = Date.now();
       this.games = list.map((g) => toGame(g, this.now));
+      this.records = recs.map((r) => recordToGame(r, this.now));
     } catch (error) {
       console.error("library_list failed", error);
     }
@@ -110,6 +146,17 @@ class Library {
 
   get(id: string): Game | undefined {
     return this.games.find((g) => g.id === id);
+  }
+
+  record(id: string): Game | undefined {
+    return this.records.find((r) => r.id === id);
+  }
+
+  /** Active library games plus archived play records, for play statistics. */
+  get allForStats(): Game[] {
+    if (!this.records.length) return this.games;
+    const active = new Set(this.games.map((g) => g.id));
+    return [...this.games, ...this.records.filter((r) => !active.has(r.id))];
   }
 
   /** The games of a category matching the search, in library order. */
@@ -157,6 +204,9 @@ class Library {
     const index = this.games.findIndex((g) => g.id === entry.id);
     if (index < 0) this.games = [...this.games, game];
     else this.games[index] = game;
+    if (this.records.some((r) => r.id === entry.id)) {
+      this.records = this.records.filter((r) => r.id !== entry.id);
+    }
     return game;
   }
 
@@ -176,6 +226,14 @@ class Library {
     }
     this.#removed = { entry, game, index };
     this.games = this.games.filter((g) => g.id !== id);
+    if (inTauri) {
+      void libraryRecords().then((recs) => {
+        this.records = recs.map((r) => recordToGame(r, this.now));
+      }).catch((error) => console.error("library_records failed", error));
+    } else if (game.playMinutes > 0 || game.lastPlayed !== null) {
+      const archived: Game = { ...game, path: "", offline: null, archived: true, archivedAt: Date.now() };
+      this.records = [...this.records.filter((r) => r.id !== id), archived];
+    }
   }
 
   /** Puts the last removed game back where it was. */
@@ -191,9 +249,71 @@ class Library {
         return;
       }
     }
+    this.records = this.records.filter((r) => r.id !== removed.game.id);
     const games = [...this.games];
     games.splice(Math.min(removed.index, games.length), 0, removed.game);
     this.games = games;
+  }
+
+  /** Re-imports an archived play record by picking a game folder, restoring its id, stats and saves. */
+  async reimportRecord(id: string): Promise<Game | null> {
+    if (this.relocating !== null) return null;
+    const rec = this.record(id);
+    if (!rec) return null;
+    if (!inTauri) {
+      const { archived: _a, archivedAt: _t, ...base } = rec;
+      const restored: Game = {
+        ...base,
+        path: `~/Games/${rec.title}`,
+        offline: null,
+      };
+      this.records = this.records.filter((r) => r.id !== id);
+      this.games = [...this.games, restored];
+      return restored;
+    }
+    this.relocating = id;
+    this.relocateStatus = "";
+    let total = 0;
+    try {
+      const folder = await libraryPickFolder({
+        signal: new AbortController().signal,
+        onSize: (bytes) => {
+          total = bytes;
+          this.relocateStatus = storageSize(bytes);
+        },
+        onProgress: (progress) => {
+          this.relocateStatus = `${storageSize(total)} · ${total ? Math.min(100, Math.floor(progress.bytes * 100 / total)) : 100}%`;
+        },
+      });
+      takeCopyableUri();
+      if (!folder) return null;
+      this.relocateStatus = "";
+      const inspection = await libraryInspect(folder);
+      if (!inspection || !inspection.exes.length) return null;
+      const same = inspection.exes.find((e) => e.path.toLowerCase() === rec.exe.toLowerCase());
+      const suggested = inspection.suggested === null ? undefined : inspection.exes[inspection.suggested];
+      const chosen = same ?? suggested ?? inspection.exes[0];
+      if (!chosen) return null;
+      const restored = await libraryReimport(id, inspection.folder, chosen.path, chosen.codepage);
+      if (!restored) return null;
+      const game = this.put(restored);
+      await this.refresh();
+      return game;
+    } catch (error) {
+      console.error("reimporting archived record failed", error);
+      return null;
+    } finally {
+      this.relocating = null;
+      this.relocateStatus = "";
+    }
+  }
+
+  /** Permanently deletes an archived play record (its saves are untouched). */
+  async deleteRecord(id: string): Promise<void> {
+    if (inTauri) {
+      await libraryDeleteRecord(id);
+    }
+    this.records = this.records.filter((r) => r.id !== id);
   }
 
   /** 找回: points a missing game at the folder the user picks, keeping its main program if it is there. */
