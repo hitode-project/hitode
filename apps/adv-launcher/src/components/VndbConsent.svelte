@@ -1,15 +1,16 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { portal } from "../lib/portal";
 
   /** Called once with the user's choice; dismissing chooses manual search. */
   let { onchoose }: { onchoose: (automatic: boolean) => void } = $props();
   let dialog = $state<HTMLElement>();
-  $effect(() => dialog?.focus());
+  $effect(() => dialog?.focus({ preventScroll: true }));
   $effect(() => nav.onBack(() => { onchoose(false); return true; }));
 </script>
 
-<div class="backdrop">
+<div class="backdrop" use:portal>
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={() => onchoose(false)}></button>
   <div
     class="dialog"

@@ -4,13 +4,14 @@
   import { inTauri } from "../lib/bridge";
   import { jit } from "../lib/jit.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { portal } from "../lib/portal";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
 
   /** The guide's answer, which tells both installations apart in full. */
   const GUIDE = "https://github.com/hitode-project/hitode/blob/master/docs/ios.zh-CN.md#未开启内存扩展";
 
   let dialog = $state<HTMLElement>();
-  $effect(() => dialog?.focus());
+  $effect(() => dialog?.focus({ preventScroll: true }));
   $effect(() => nav.onBack(() => { close(); return true; }));
 
   function close(): void {
@@ -25,7 +26,7 @@
 </script>
 
 <!-- iOS, once: installations from before IOS-MEM-4 lack the memory extension. -->
-<div class="backdrop">
+<div class="backdrop" use:portal>
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={close}></button>
   <div
     class="dialog"
