@@ -15,7 +15,7 @@
 </p>
 
 > [!IMPORTANT]
-> Hitode is experimental. Only a few engines and games have been adapted and tested so far. It is not ready for everyday play yet: expect crashes, missing features and breaking changes.
+> Hitode is under active development. Compatibility still varies by engine and game: you may run into crashes, missing features or breaking changes.
 
 How many steps does it take to put an elephant in a fridge? Open the door, put it in, close the door. Hitode wants playing a visual novel on a Mac or a mobile device to take three steps as well: pick the game folder, press Start, play.
 
@@ -26,34 +26,43 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 
 ## Features
 
-**One runtime for the common ARM platforms**
-- macOS (Apple silicon), iOS / iPadOS and Android share one runtime. Its own x86 → ARM64 JIT translates game code straight into ARM64 machine code, and hot loops move up to an optimizing tier built on an SSA IR, so one optimization helps all three platforms.
-- Graphics use each platform's native API, Metal on Apple platforms and Vulkan on Android, with power-saving work such as damage-based drawing.
+**One high-performance, power-efficient runtime for ARM platforms**
+- macOS (Apple silicon), iOS / iPadOS and Android share one runtime. Its custom x86 → ARM64 JIT compiles straight to ARM64 machine code, promotes hot loops through an SSA IR optimizer, and runs in a single process without cross-core TSO barriers—so one optimization helps all three platforms.
+- Native Metal on Apple platforms and Vulkan on Android, with damage-based drawing, damage-limited GPU upscaling and frame reuse to keep power draw and heat low.
 
 **Compatible with the original games**
 - The original exe, DLLs and translation patches run directly. No port is needed, and no particular engine is assumed.
 - Hitode does not rebuild all of Windows. It implements the system features visual novels actually use, faithful to how Windows defines them. Fixes go into that shared behavior, so every game adapted helps the next game that needs the same feature.
 - Patch-friendly: translation patches often rewrite import tables, function prologues or COM vtables. Every fast path detects such rewrites and falls back to the general path, so the patch still takes effect.
-- Text encoding is detected per game (Japanese / Simplified Chinese), and Traditional Chinese (Big5) can be selected. Bundled videos, disc images (up to four mounted ISO, BIN/CUE, CCD, MDS/MDF or NRG images) and font substitution work as well.
+- Text encoding is detected per game (Japanese / Simplified Chinese), with Traditional Chinese (Big5) selectable. Supports bundled video playback, registry import, and disc images (up to four mounted ISO, UDF, BIN/CUE, CCD, MDS/MDF or NRG images, with disc install and in-game swapping).
 
 **Player**
-
-For now Hitode ships a simple player: a launcher that manages the library (with [VNDB](https://vndb.org/) metadata and play time) and keeps per-game settings; upscaling filters such as Anime4K and CuNNy; and controls adapted to mobile devices and the Mac.
+- Library with folder scanning, disc installation, [VNDB](https://vndb.org/) metadata and covers, and play statistics.
+- Automatic save and registry tracking, multiple save sets and backups, and end-to-end encrypted sync over LAN or cloud (S3 / WebDAV).
+- Built-in GPU upscaling filters (Anime4K, CuNNy, ArtCNN, k7_modernAnime), gamepad mapping, and mobile touch gestures with custom on-screen keys.
 
 <p>
 <a href="docs/images/launcher-desktop-light.webp"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-desktop-dark.webp">
-  <img src="docs/images/launcher-desktop-light.webp" width="400" height="250" alt="The launcher on the Mac: library grid with sample entries and a detail panel">
+  <img src="docs/images/launcher-desktop-light.webp" width="230" height="144" alt="The launcher on desktop: library grid with sample entries and detail panel">
+</picture></a>
+<a href="docs/images/launcher-saves-light.webp"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-saves-dark.webp">
+  <img src="docs/images/launcher-saves-light.webp" width="230" height="144" alt="Save sets, pinned backups, and cross-device sync">
+</picture></a>
+<a href="docs/images/launcher-stats-light.webp"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-stats-dark.webp">
+  <img src="docs/images/launcher-stats-light.webp" width="230" height="144" alt="Play statistics chart and per-game ranking">
 </picture></a>
 <a href="docs/images/launcher-phone-light.webp"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-phone-dark.webp">
-  <img src="docs/images/launcher-phone-light.webp" width="116" height="250" alt="The launcher on a phone: library grid with sample entries">
+  <img src="docs/images/launcher-phone-light.webp" width="67" height="144" alt="The launcher on a phone: library grid with sample entries">
 </picture></a>
 </p>
 
 ## Which games run
 
-Hitode does not target particular games or engines. It implements the system features 32-bit Windows visual novels commonly use: GDI, DirectDraw, Direct3D 7, 9, 10 and 11 (with DXGI), DirectSound, DirectMusic (MIDI), DirectInput, and video through DirectShow, Windows Media and VfW. A game built on these has a chance to run as it is, whether it uses a commercial engine, any version of one, or a brand's in-house engine.
+Hitode does not target particular games or engines. It implements the system features 32-bit Windows visual novels commonly use: GDI, DirectDraw, Direct3D 7, 9, 10 and 11 (with DXGI), DirectSound, DirectMusic (MIDI), XAudio2, WASAPI, OpenAL, DirectInput, and video through DirectShow, Windows Media and VfW. A game built on these has a chance to run as it is, whether it uses a commercial engine, any version of one, or a brand's in-house engine.
 
 Not supported: 64-bit programs; programs that use Direct3D 12, Vulkan or OpenGL; programs that only run after bypassing a protector or DRM.
 
@@ -94,10 +103,12 @@ The runtime also runs without the launcher. `adv-run` is its command-line entry 
 | | Kirikiroid2, ONScripter and similar | Winlator, CrossOver and similar | Hitode |
 |---|---|---|---|
 | Games | Specific engines | Most Windows programs | 32-bit visual novel engines |
+| Platforms | Varies per port | Mostly one platform per project | macOS, iOS / iPadOS and Android on one core |
 | Needs a port | Often | No | No |
 | Original and translation patches | Depends on the port | Yes | Yes |
 | Setup | Easy | Versions and settings often tuned per game | Pick a folder |
-| Audio and video | Native in the port | Wine's general-purpose drivers | Native on the host |
+| Audio, video & power | Native in the port | Wine's general-purpose drivers, full-frame rendering | Native on the host, damage-based drawing & upscaling |
+| Cross-device saves | Manual | Manual | Built-in LAN & encrypted cloud sync |
 
 Hitode sits between the two: it loads the original program and patches as they are, takes the long tail of Windows behavior from Wine, and runs audio, video and graphics, the parts players feel directly, natively on the host. Every part is built and released together, so a compatibility problem is fixed once, in code, for every game and platform, without per-game settings.
 
@@ -117,7 +128,7 @@ The launcher, builds with media, the player on each platform and macOS packaging
 Feedback and contributions are welcome:
 
 - **Game problems**: use the "game issue" template, naming the game and what happens; the report the launcher saves helps. Search for the game first, and reply there if it is already reported.
-- **Player (launcher UI, new features)**: the launcher is still simple, which makes it the easiest place to start. Issues and pull requests are welcome.
+- **Player (launcher UI, new features)**: UI improvements, controls, metadata and quality-of-life features are the most approachable place to start. Issues and pull requests are welcome.
 - **Runtime: engine and game support**: changes go into the shared Windows behavior, never workarounds for a single game. Each behavior implemented helps every game that uses it, so supporting the next game keeps getting cheaper.
 - **Runtime: performance**: optimizations of the CPU, devices and presentation are welcome.
 - **Changes across layers or to a contract** (contracts are in [docs/spec/](docs/spec/README.md)): please open an issue to discuss first.
@@ -144,6 +155,7 @@ Hitode would not exist without these projects.
 - [Moonlight](https://moonlight-stream.org/): the timing of our touch gestures follows its implementation.
 - [Magpie](https://github.com/Blinue/Magpie): our upscaling shaders are ported from it; the originals are [Anime4K](https://github.com/bloc97/Anime4K), [CuNNy](https://github.com/funnyplanter/CuNNy), [ArtCNN](https://github.com/Artoriuz/ArtCNN) and k7_modernAnime from [mpv_PlayKit](https://github.com/hooke007/mpv_PlayKit).
 - [OxiSynth](https://github.com/PolyMeilex/OxiSynth) and the FluidR3 Mono SoundFont: MIDI music synthesis.
+- [OpenAL Soft](https://openal-soft.org/): OpenAL audio support in the bundled Wine runtime.
 - [FFmpeg](https://ffmpeg.org/) and Xiph's [libtheora](https://www.theora.org/): playback of the games' own videos.
 
 We also use [Symphonia](https://github.com/pdeljanov/Symphonia), [cpal](https://github.com/RustAudio/cpal), [encoding_rs](https://github.com/hsivonen/encoding_rs), [corosensei](https://github.com/Amanieu/corosensei), [Tauri](https://tauri.app/) and [Svelte](https://svelte.dev/).
