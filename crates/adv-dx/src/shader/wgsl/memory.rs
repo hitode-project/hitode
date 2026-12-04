@@ -27,6 +27,16 @@ fn dx_unorm_exact(value: f32, bits: u32) -> f32 {
 "#;
 
 impl Writer<'_> {
+    fn is_unbound(&self, register: Register, slot: u32) -> bool {
+        match register {
+            Register::Resource => slot < 128 && self.options.unbound_srvs & (1u128 << slot) != 0,
+            Register::UnorderedAccessView => {
+                slot < 64 && self.options.unbound_uavs & (1u64 << slot) != 0
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn declarations(
         &mut self,
         module: &Module,
@@ -53,6 +63,9 @@ impl Writer<'_> {
         for binding in &reflection.bindings {
             let slot = binding.slot;
             self.bindings.insert((binding.register, slot), binding.kind);
+            if self.is_unbound(binding.register, slot) {
+                continue;
+            }
             let name = resource_name(binding.register, slot)?;
             let (group, physical_slot) = match binding.kind {
                 BindingKind::ConstantBuffer { bytes, .. } => {
@@ -202,6 +215,7 @@ impl Writer<'_> {
         for binding in &reflection.bindings {
             let slot = binding.slot;
             if binding.register == Register::UnorderedAccessView
+                && !self.is_unbound(binding.register, slot)
                 && reflection.counter_bindings.contains(&slot)
             {
                 self.line(&format!("@group(3) @binding({storage_slot}) var<storage, read_write> dx_counter{slot}: atomic<u32>;"));
@@ -353,7 +367,8 @@ impl Writer<'_> {
             }
         }
         let (register, slot) = resource.ok_or(Error::UnsupportedOpcode(op.opcode))?;
-        let elect = self.elect_uav && uav::writes_uav(op);
+        let unbound = self.is_unbound(register, slot);
+        let elect = self.elect_uav && uav::writes_uav(op) && !unbound;
         let local = format!("resource_{}", self.serial);
         if elect {
             if dst_types.iter().any(|ty| *ty != ValueType::Binding) {
@@ -363,6 +378,19 @@ impl Writer<'_> {
         }
         let expression = if register == Register::Rasterizer {
             Some(self.sample_query(op, &format!("{}u", self.options.raster_samples), args)?)
+        } else if unbound {
+            if op.opcode.is_counter() {
+                Some("vec4<u32>(0u)".into())
+            } else if op.opcode.is_atomic() {
+                (op.destinations.len() > 1).then(|| "vec4<u32>(0u)".into())
+            } else if matches!(
+                op.opcode,
+                Opcode::StoreRaw | Opcode::StoreStructured | Opcode::StoreUavTyped
+            ) {
+                None
+            } else {
+                Some("vec4<u32>(0u)".into())
+            }
         } else if op.opcode.is_counter() {
             let counter = format!("&dx_counter{slot}");
             Some(if op.opcode == Opcode::ImmAtomicAlloc {

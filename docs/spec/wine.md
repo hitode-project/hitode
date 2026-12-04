@@ -179,7 +179,7 @@ DOS device paths without a host drive MUST resolve through the server's symbolic
 
 ### WINE-SYS-12 Indexed path lookups
 
-**Rule**: Case-insensitive directory misses without possible hashed aliases MUST avoid listings. Indexed lookups MUST preserve case folding, alias rules, and entry precedence. Indexes MUST revalidate directory inode and nanosecond modification time, evict least recently used directories beyond 256, and invalidate directories for NT mutations.
+**Rule**: Local case-insensitive directory misses without possible hashed aliases MUST avoid listings, while non-local Apple volumes MUST use indexed lookups. Indexed lookups MUST preserve case folding, alias rules, and entry precedence. Indexes MUST revalidate directory inode and nanosecond modification time, evict least recently used directories beyond 256, and invalidate directories for NT mutations.
 A name whose directory exists as written MUST resolve by looking up its last component alone.
 **Verification**: Test
 **Basis**: Wine 11.0 `find_file_in_dir` and `get_dir_case_sensitivity`.

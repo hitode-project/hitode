@@ -1259,3 +1259,109 @@ fn bgra4_attachment_keeps_guest_nibble_order() {
     let staging = r.texture(2, 1, 115, 0, 0);
     assert_eq!(copy_rows(&mut r, image, staging, 4, 1), [0, 255, 0, 255]);
 }
+
+// spec: GFX-STAGE-7
+#[test]
+fn unbound_pixel_srvs_return_zero_and_switch_cleanly_when_bound() {
+    let mut r = Raster::new();
+    let out = SampleOutput::new(&mut r);
+    let raster = depth_raster(&mut r, 0, 0., 0., true);
+    let red = sampled(&mut r, 28, [1, 1], &[vec![0xff00_00ff]], 0);
+    let red = create_object(&mut r.machine, r.device, 7, &[red, 0]);
+    let green = sampled(&mut r, 28, [1, 1], &[vec![0xff00_ff00]], 0);
+    let green = create_object(&mut r.machine, r.device, 7, &[green, 0]);
+
+    // Single SRV sample_l and ld with t0 unbound must return zero in every channel.
+    for shader in [SAMPLE_LEVEL, TEXEL_LOAD] {
+        bind_for_read(&mut r, &out, 0, shader, raster);
+        assert_eq!(out.draw(&mut r, [1., 0., 0., 0.], 1), [[0; 4]]);
+    }
+    bind_for_read(&mut r, &out, red, TEXEL_LOAD, raster);
+    assert_eq!(
+        out.draw(&mut r, [1., 0., 0., 0.], 1),
+        [[1.0f32, 0., 0., 1.].map(f32::to_bits)]
+    );
+
+    // Dual-SRV shader matching Wine d2d1's ubershader pattern (t0 + t1 + resinfo).
+    let dual = crate::shader::dxbc::pixel_unbound_srv_fixture();
+    bind_for_read(&mut r, &out, 0, &dual, raster);
+    write_value(&mut r.machine, ARRAY, [0u32, 0]);
+    r.call(8, &[0, 2, ARRAY]);
+    assert_eq!(out.draw(&mut r, [0.; 4], 1), [[0; 4]]);
+
+    // t0 bound, t1 unbound: t0 samples red, t1 sample and resinfo return 0.
+    write_value(&mut r.machine, ARRAY, [red, 0]);
+    r.call(8, &[0, 2, ARRAY]);
+    assert_eq!(
+        out.draw(&mut r, [0.; 4], 1),
+        [[1.0f32, 0., 0., 0.].map(f32::to_bits)]
+    );
+
+    // Both t0 and t1 bound: t0.rg = (1, 0), t1.r + width = 1, t1.a + mips = 2.
+    write_value(&mut r.machine, ARRAY, [red, green]);
+    r.call(8, &[0, 2, ARRAY]);
+    assert_eq!(
+        out.draw(&mut r, [0.; 4], 1),
+        [[1.0f32, 0., 1.0, 2.0].map(f32::to_bits)]
+    );
+}
+
+// spec: GFX-STAGE-7
+#[test]
+fn unbound_uavs_counters_and_buffers_read_zero_and_discard_writes() {
+    let mut r = Raster::new();
+    let compute = crate::shader::dxbc::compute_unbound_resources_fixture();
+    r.shader(18, 69, &compute);
+    write_value(
+        &mut r.machine,
+        DESCRIPTOR,
+        D3D11_BUFFER_DESC {
+            ByteWidth: 44,
+            BindFlags: Bind::UNORDERED,
+            MiscFlags: Misc::STRUCTURED,
+            StructureByteStride: 4,
+            ..Default::default()
+        },
+    );
+    let output = create_object(&mut r.machine, r.device, 3, &[DESCRIPTOR, 0]);
+    let uav = create_object(&mut r.machine, r.device, 8, &[output, 0]);
+    // Bind only u0; leave u1, u2, t0 and t1 unbound.
+    write_value(&mut r.machine, ARRAY, [uav, 0, 0]);
+    r.call(68, &[0, 3, ARRAY, 0]);
+    write_value(&mut r.machine, ARRAY, [0u32, 0]);
+    r.call(67, &[0, 2, ARRAY]);
+    r.call(41, &[1, 1, 1]);
+
+    write_value(
+        &mut r.machine,
+        DESCRIPTOR,
+        D3D11_BUFFER_DESC {
+            ByteWidth: 44,
+            Usage: 3,
+            CPUAccessFlags: 0x20000,
+            ..Default::default()
+        },
+    );
+    let staging = create_object(&mut r.machine, r.device, 3, &[DESCRIPTOR, 0]);
+    assert_eq!(
+        r.read(output, staging, 11, 4),
+        [0x1234_5678, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    // Pixel shaders with unbound OM UAVs also complete without error.
+    let out = SampleOutput::new(&mut r);
+    let uav_ps = crate::shader::dxbc::pixel_uav_fixture();
+    r.shader(12, 11, FULLSCREEN);
+    r.shader(15, 9, &uav_ps);
+    r.targets(1, &[]);
+    r.call(34, &[0, 0, 0, 0, 0, 0, 0]);
+    r.draw(0..1, [0.; 4]);
+
+    let atomic_ps = crate::shader::dxbc::pixel_atomic_fixture(None, false, false);
+    r.shader(15, 9, &atomic_ps);
+    r.targets(1, &[out.view]);
+    r.clear(out.view, [0.; 4]);
+    r.draw(0..1, [0.; 4]);
+    let pixel = out.read(&mut r, 1)[0];
+    assert_ne!(pixel[0], 0);
+}
