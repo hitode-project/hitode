@@ -27,11 +27,12 @@
 
 <style>
   .row {
+    min-height: 56px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    min-height: 38px;
+    border-bottom: 1px solid var(--line);
   }
   .t {
     font-size: 14px;
@@ -62,15 +63,20 @@
   }
   .quiet {
     flex: none;
-  }
-  :global(:root[data-device="phone"]) .row {
-    min-height: 48px;
+    box-sizing: border-box;
+    height: 32px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    border-radius: 16px;
+    white-space: nowrap;
   }
   :global(:root[data-device="phone"]) .t {
     font-size: 15px;
   }
   :global(:root[data-device="phone"]) .quiet {
-    padding: 8px 12px;
+    height: 36px;
+    border-radius: 18px;
     font-size: 14px;
   }
 </style>

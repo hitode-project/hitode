@@ -1113,4 +1113,11 @@ export const messages: Record<string, [string, string]> = {
   "已从云端拉取最新存档": ["Pulled latest saves from cloud", "クラウドから最新セーブを取得しました"],
   "已与云端同步存档": ["Synced saves with cloud", "クラウドとセーブを同期しました"],
   "云端存档已是最新": ["Cloud saves are up to date", "クラウドのセーブは最新です"],
+  "游玩记录": ["Play record", "プレイ記録"],
+  "已移出游戏库": ["Removed from library", "ライブラリから削除済み"],
+  "已移出库": ["Removed", "削除済み"],
+  "删除记录": ["Delete record", "記録を削除"],
+  "删除此游玩记录？": ["Delete this play record?", "このプレイ記録を削除しますか？"],
+  "重新导入…": ["Re-import…", "再インポート…"],
+  "{0} 个存档集 · {1}": ["{0} save set(s) · {1}", "{0} 個のセーブセット · {1}"],
 };

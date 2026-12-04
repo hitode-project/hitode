@@ -56,35 +56,39 @@
       </div>
     </div>
 
-    {#if form.error}<p role="alert">{form.error}</p>{/if}
-    <p>{t("光盘与字体设置在下次启动时生效。")}</p>
+    {#if form.error}<p class="err" role="alert">{form.error}</p>{/if}
+    {#if device.gameView || device.simulated}
+      <p class="note">{t("光盘与字体设置在下次启动时生效。")}</p>
+    {/if}
 
     <section class="sec" aria-labelledby="pg-run">
       <h2 id="pg-run">{t("运行")}</h2>
       <div class="row">
         <span class="t">{t("主程序")}</span>
-        <span class="selw">
-          <select class="mono-sel" aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
+        <label class="selw mono-sel">
+          <span class="sel-label">{form.exe}</span>
+          {@render chevron()}
+          <select aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
             {#each form.exes as exe (exe)}
               <option value={exe} selected={exe === form.exe}>{exe}</option>
             {/each}
           </select>
-          {@render chevron()}
-        </span>
+        </label>
       </div>
       <div class="row" style="min-height: 68px">
         <span class="t" style="display: flex; flex-direction: column; gap: 3px">
           <span>{t("编码")}</span>
           <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
         </span>
-        <span class="selw">
+        <label class="selw">
+          <span class="sel-label">{game.codepage === 936 ? t("简体中文") : game.codepage === 950 ? t("繁体中文") : t("日文")}</span>
+          {@render chevron()}
           <select aria-label={t("编码")} value={String(game.codepage)} onchange={(e) => form.setCodepage(Number(e.currentTarget.value) as Codepage)}>
             <option value="932">{t("日文")}</option>
             <option value="936">{t("简体中文")}</option>
             <option value="950">{t("繁体中文")}</option>
           </select>
-          {@render chevron()}
-        </span>
+        </label>
       </div>
       {#if device.gameView || device.simulated}
         <div class="row">
@@ -195,7 +199,9 @@
           {@const cur = form.value(f.key)}
           <div class="row" class:ov={form.overridden(f.key)}>
             {@render head(f.key, f.name, f.lang)}
-            <span class="selw">
+            <label class="selw">
+              <span class="sel-label">{cur === "auto" ? t("自动") : cur.startsWith("font:") ? cur.slice(5) : cur}</span>
+              {@render chevron()}
               <select aria-label={t("{0} 的替换字体", f.name)} onchange={(e) => form.changeFont(f.key, e.currentTarget)}>
                 <option value="auto" selected={cur === "auto"}>{t("自动")}</option>
                 {#each form.extraFonts as name (name)}
@@ -203,8 +209,7 @@
                 {/each}
                 <option value="import">{t("导入字体文件…")}</option>
               </select>
-              {@render chevron()}
-            </span>
+            </label>
           </div>
         {/each}
         <div style="padding: 14px 0; border-bottom: 1px solid var(--line)">
@@ -407,40 +412,64 @@
     font-size: 13px;
   }
 
+  .note {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--fg3);
+  }
+  .err {
+    margin: 0;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
+    color: var(--danger);
+    font-size: 13px;
+    line-height: 1.45;
+  }
   .selw {
     position: relative;
     flex: 0 0 auto;
-    display: inline-flex;
-    align-items: center;
-  }
-  .selw select {
-    appearance: none;
-    -webkit-appearance: none;
-    box-sizing: border-box;
-    height: 40px;
     min-width: 136px;
     max-width: 180px;
-    padding: 0 30px 0 12px;
-    border: 0;
+    height: 40px;
+    padding: 0 11px 0 12px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     border-radius: 10px;
     background: var(--field);
     color: var(--fg);
     font-size: 14px;
-    text-overflow: ellipsis;
     cursor: pointer;
   }
-  .selw select.mono-sel {
+  .selw.mono-sel {
     font-family: var(--font-mono);
   }
-  .selw select:focus-visible {
+  .selw:has(select:focus-visible) {
     outline: 2px solid var(--mark);
     outline-offset: 2px;
   }
+  .sel-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .selw svg {
-    position: absolute;
-    right: 11px;
+    flex: 0 0 auto;
     pointer-events: none;
     color: var(--fg3);
+  }
+  .selw select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
   }
 
   .pv {

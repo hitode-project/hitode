@@ -68,7 +68,7 @@
     border: 1px solid var(--accent);
     border-radius: 14px;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
     font: inherit;
     font-size: 12px;
     font-weight: 500;

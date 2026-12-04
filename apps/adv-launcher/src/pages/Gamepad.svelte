@@ -51,14 +51,15 @@
     flex-direction: column;
   }
   .page {
-    max-width: 780px;
+    box-sizing: border-box;
+    max-width: 640px;
     margin: 0 auto;
-    padding: 28px 36px 56px;
+    padding: 36px 32px 56px;
   }
   .phone .page {
     max-width: 640px;
-    padding: 8px calc(var(--safe-right) + 18px) calc(var(--safe-bottom) + 32px)
-      calc(var(--safe-left) + 18px);
+    padding: 8px calc(var(--safe-right) + 20px) calc(var(--safe-bottom) + 32px)
+      calc(var(--safe-left) + 20px);
   }
   .phone .page.picker-page {
     flex: 1 1 0;
@@ -72,13 +73,14 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    margin: 0 0 12px -8px;
+    margin: 0 0 10px -8px;
   }
   h1 {
-    margin: 0 0 18px;
-    font-size: 24px;
+    margin: 0 0 20px;
+    font-size: 26px;
+    line-height: 1.25;
     font-weight: 600;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.01em;
   }
   .phone h1 {
     font-size: 26px;

@@ -50,14 +50,28 @@
   ];
 
   let query = $state("");
+  let searchInput = $state<HTMLInputElement | null>(null);
   let selectedId = $state<string | null>(library.takeFocus());
   /** The detail panel is a sheet over the grid on narrow windows. */
   let sheet = $state(false);
   /** The "更多操作" menu or a dialog it opens. */
   let popup = $state<"none" | "menu" | "vndb" | "rename">("none");
   let moreButton = $state<HTMLButtonElement | null>(null);
+  let contextMenu = $state<{ gameId: string; x: number; y: number } | null>(null);
+  const contextGame = $derived(contextMenu ? library.get(contextMenu.gameId) : undefined);
   let manageId = $state<string | null>(null);
   const managed = $derived(manageId ? library.get(manageId) : undefined);
+  let undoToast = $state<{ id: string; title: string; key: number } | null>(null);
+  let undoHover = $state(false);
+  let undoing = $state(false);
+  let toastSeq = 0;
+
+  $effect(() => {
+    if (!undoToast || undoHover) return;
+    void undoToast.key;
+    const timer = setTimeout(() => (undoToast = null), 6000);
+    return () => clearTimeout(timer);
+  });
 
   /** The order shown while a card is dragged. */
   let preview = $state<string[] | null>(null);
@@ -81,11 +95,21 @@
     selectedId = game.id;
     sheet = true;
     popup = "none";
+    contextMenu = null;
+  }
+
+  function openContextMenu(event: MouseEvent, game: Game) {
+    if (device.touch) return;
+    event.preventDefault();
+    selectedId = game.id;
+    popup = "none";
+    contextMenu = { gameId: game.id, x: event.clientX, y: event.clientY };
   }
 
   function closeSheet() {
     sheet = false;
     popup = "none";
+    contextMenu = null;
   }
 
   function closePopup() {
@@ -99,6 +123,20 @@
     await gameStorage.removeGame(game.id, copy);
     if (selectedId === game.id) selectedId = nextId;
     popup = "none";
+    undoToast = copy ? null : { id: game.id, title: game.title, key: ++toastSeq };
+  }
+
+  async function undoRemoval() {
+    if (!undoToast || undoing) return;
+    const restoredId = undoToast.id;
+    undoing = true;
+    try {
+      await library.undoRemove();
+      selectedId = restoredId;
+      undoToast = null;
+    } finally {
+      undoing = false;
+    }
   }
 
   function permissionBlocked(game: Game): boolean {
@@ -111,11 +149,12 @@
 
 
   // The back gesture (Android) closes the menu or dialog, then the detail sheet.
-  const canDismissLibrary = $derived(popup !== "none" || sheet);
+  const canDismissLibrary = $derived(popup !== "none" || contextMenu !== null || sheet);
   $effect(() => {
     if (!canDismissLibrary) return;
     return nav.onBack(() => {
-      if (popup !== "none") popup = "none";
+      if (contextMenu) contextMenu = null;
+      else if (popup !== "none") popup = "none";
       else sheet = false;
       return true;
     });
@@ -137,16 +176,102 @@
   /** A press outside the menu and its button closes the menu. */
   function onpointerdown(event: PointerEvent) {
     if (popup === "menu" && !(event.target instanceof Element && event.target.closest(".more"))) popup = "none";
+    if (contextMenu && !(event.target instanceof Element && event.target.closest(".context-wrap"))) contextMenu = null;
+  }
+
+  function isEditableTarget(target: EventTarget | null): boolean {
+    return target instanceof HTMLElement && (
+      target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable
+    );
+  }
+
+  function scrollCardIntoView(id: string) {
+    const el = size.grid?.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(id)}"]`);
+    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    el?.focus({ preventScroll: true });
   }
 
   function onkeydown(event: KeyboardEvent) {
-    // The menu and its dialogs handle their own Escape.
-    if (event.key === "Escape" && popup === "none" && sheet) sheet = false;
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && popup === "none") {
+    if (event.key === "Escape") {
+      if (contextMenu) {
+        event.preventDefault();
+        contextMenu = null;
+        return;
+      }
+      if (document.activeElement === searchInput) {
+        event.preventDefault();
+        if (query) query = "";
+        searchInput?.blur();
+        return;
+      }
+      // The menu and its dialogs handle their own Escape.
+      if (popup === "none" && sheet) sheet = false;
+      return;
+    }
+
+    if (popup !== "none" || contextMenu) return;
+
+    if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+      if (event.key.toLowerCase() === "z" && !event.shiftKey && undoToast && !isEditableTarget(event.target)) {
+        event.preventDefault();
+        void undoRemoval();
+        return;
+      }
+      if (event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        searchInput?.focus();
+        searchInput?.select();
+        return;
+      }
       const step = event.key === "-" ? 1 : event.key === "=" || event.key === "+" ? -1 : 0;
       if (!step) return;
       event.preventDefault();
       size.set(size.columns + step);
+      return;
+    }
+
+    if (isEditableTarget(event.target)) return;
+
+    if (event.key === "/" && !event.altKey) {
+      event.preventDefault();
+      searchInput?.focus();
+      searchInput?.select();
+      return;
+    }
+
+    if (!event.altKey && items.length > 0) {
+      const cols = Math.max(1, size.columns);
+      const delta =
+        event.key === "ArrowRight" ? 1
+        : event.key === "ArrowLeft" ? -1
+        : event.key === "ArrowDown" ? cols
+        : event.key === "ArrowUp" ? -cols
+        : 0;
+      if (delta !== 0) {
+        event.preventDefault();
+        const idx = current ? items.findIndex((g) => g.id === current.id) : 0;
+        const nextIdx = Math.max(0, Math.min(items.length - 1, idx + delta));
+        const next = items[nextIdx];
+        if (next) {
+          selectedId = next.id;
+          scrollCardIntoView(next.id);
+        }
+        return;
+      }
+
+      if (event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
+        const active = document.activeElement;
+        const onSelectedCard =
+          active === document.body ||
+          (active instanceof HTMLElement && active.closest(".card")?.getAttribute("data-id") === current.id);
+        if (onSelectedCard) {
+          event.preventDefault();
+          nav.go({ name: "launch", gameId: current.id });
+        }
+      }
     }
   }
 </script>
@@ -163,7 +288,7 @@
     <label class="field search">
       <Icon name="search" size={15} stroke={1.5} />
       <span class="sr">{t("搜索")}</span>
-      <input type="search" placeholder={t("搜索标题或品牌")} bind:value={query} />
+      <input bind:this={searchInput} type="search" placeholder={t("搜索标题或品牌")} bind:value={query} />
     </label>
     {#if size.choices.length > 1}
       <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
@@ -212,6 +337,7 @@
             class:on={current?.id === game.id}
             class:gone={game.offline !== null || blocked}
             onclick={() => pick(game)}
+            oncontextmenu={(e) => openContextMenu(e, game)}
             ondblclick={() => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
             aria-label={game.offline === "disk"
               ? `${game.title}，${t("磁盘未连接")}`
@@ -375,13 +501,13 @@
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
               <span>{t("运行其他文件")}</span>
             </button>
+            {#if canReveal(game.path)}
+              <button class="quick-link span-all" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => reveal(game.path)}>
+                <Icon name="folder" size={14} />
+                <span>{t("在访达中显示")}</span>
+              </button>
+            {/if}
           </div>
-          {#if canReveal(game.path)}
-            <button class="quiet locate" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => reveal(game.path)}>
-              <Icon name="folder" size={15} />
-              <span>{t("在访达中显示")}</span>
-            </button>
-          {/if}
           {#if game.lastPlayed !== null}
             <div style="margin-top: 24px">
               <div class="trend-head"><span>{t("近 30 天")}</span><span>{game.sessions30} {t("次")}</span></div>
@@ -403,8 +529,56 @@
   </div>
 {/if}
 
+{#if contextMenu && contextGame}
+  <div class="context-wrap">
+    <ManageMenu
+      game={contextGame}
+      position={{ x: contextMenu.x, y: contextMenu.y }}
+      canLaunch={contextGame.offline === null && !permissionBlocked(contextGame)}
+      onlaunch={() => nav.go({ name: "launch", gameId: contextGame.id })}
+      onsettings={() => { library.focus = contextGame.id; nav.go({ name: "game-settings", gameId: contextGame.id }); }}
+      onclose={() => (contextMenu = null)}
+      onvndb={() => { contextMenu = null; popup = "vndb"; }}
+      onrename={() => { contextMenu = null; popup = "rename"; }}
+      onremove={async (copy) => { await remove(contextGame, copy); contextMenu = null; }}
+    />
+  </div>
+{/if}
+
 {#if managed}
-  <PhoneManageSheet game={managed} returnTo={selectedId} inDetail={false} onclose={() => (manageId = null)} onremoved={() => (manageId = null)} />
+  {@const removedGame = managed}
+  <PhoneManageSheet
+    game={managed}
+    returnTo={selectedId}
+    inDetail={false}
+    onclose={() => (manageId = null)}
+    onremoved={(deletedCopy) => {
+      manageId = null;
+      undoToast = deletedCopy ? null : { id: removedGame.id, title: removedGame.title, key: ++toastSeq };
+    }}
+  />
+{/if}
+
+{#if undoToast}
+  <div
+    class="undo-toast"
+    role="status"
+    aria-live="polite"
+    onmouseenter={() => (undoHover = true)}
+    onmouseleave={() => (undoHover = false)}
+  >
+    <span class="undo-text">
+      <span class="undo-msg">{t("已从游戏库移除")}</span>
+      <span class="undo-sep" aria-hidden="true">·</span>
+      <span class="undo-title" lang="ja">{undoToast.title}</span>
+    </span>
+    <button type="button" class="undo-btn" disabled={undoing} onclick={() => void undoRemoval()}>
+      {t("撤销")}
+    </button>
+    <button type="button" class="undo-close" aria-label={t("关闭")} onclick={() => (undoToast = null)}>
+      <Icon name="close" size={13} stroke={1.6} />
+    </button>
+  </div>
 {/if}
 
 <style>
@@ -458,7 +632,7 @@
     position: relative;
     display: grid;
     column-gap: 24px;
-    row-gap: 28px;
+    row-gap: 22px;
   }
   .none {
     padding: 48px 0;
@@ -522,8 +696,8 @@
     outline-offset: 4px;
   }
   .names {
-    /* Two lines whether or not a brand shows, so rows are even while arranging. */
-    min-height: 36px;
+    /* Even height so rows stay uniform while arranging. */
+    min-height: 44px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -533,9 +707,12 @@
     font-size: 13px;
     line-height: 18px;
     color: var(--fg);
-    white-space: nowrap;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
+    word-break: break-word;
   }
   .card.gone .ttl {
     color: var(--fg3);
@@ -732,17 +909,8 @@
     opacity: 0.4;
     cursor: default;
   }
-  .locate {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    align-self: flex-start;
-    margin: 10px 0 0 -8px;
-  }
-  .locate[disabled] {
-    opacity: 0.4;
-    cursor: default;
-    background: none;
+  .quick-link.span-all {
+    grid-column: 1 / -1;
   }
   .rule {
     height: 1px;
@@ -848,9 +1016,108 @@
       display: grid;
     }
   }
+  .undo-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(460px, calc(100vw - 32px));
+    padding: 7px 8px 7px 14px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--pop) 92%, transparent);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    box-shadow: 0 0 0 1px var(--line), 0 14px 36px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
+    animation: undo-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  :global(:root[data-theme="dark"]) .undo-toast {
+    box-shadow: 0 0 0 1px var(--line), 0 16px 40px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.2);
+  }
+  .undo-text {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .undo-msg {
+    flex: 0 0 auto;
+    color: var(--fg);
+    font-weight: 500;
+  }
+  .undo-sep {
+    flex: 0 0 auto;
+    color: var(--fg3);
+  }
+  .undo-title {
+    min-width: 0;
+    color: var(--fg2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .undo-btn {
+    all: unset;
+    flex: 0 0 auto;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 8px;
+    background: var(--field);
+    color: var(--accent);
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .undo-btn:hover {
+    background: var(--sel);
+  }
+  .undo-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .undo-close {
+    all: unset;
+    flex: 0 0 auto;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    color: var(--fg3);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .undo-close:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  .undo-close:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  @keyframes undo-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 10px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(-50%);
+    }
+  }
   @media (prefers-reduced-motion: reduce) {
     .detail {
       transition: none;
+    }
+    .undo-toast {
+      animation: none;
     }
   }
 </style>

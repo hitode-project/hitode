@@ -5,6 +5,7 @@
   import { prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
   import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
   import { playback } from "../lib/playback";
+  import { clampVolume } from "../lib/game-audio";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import Icon from "../components/Icon.svelte";
   import { call, onHostEvent, preview } from "../lib/bridge";
@@ -103,8 +104,17 @@
       .then(() => { filterError = ""; })
       .catch((error) => { filterError = String(error); });
   });
-  let volume = $derived(prefs.volume);
-  let muted = $derived(prefs.muted);
+  let volume = $state(untrack(() => playback(gameId).volume));
+  let muted = $state(untrack(() => playback(gameId).muted));
+  function setVolume(nextVolume: number, nextMuted: boolean) {
+    const clamped = clampVolume(nextVolume);
+    volume = clamped;
+    muted = nextMuted;
+    const setup = loadGameSetup(gameId, game?.codepage ?? 932);
+    setup.volume = clamped;
+    setup.muted = nextMuted;
+    saveGameSetup(gameId, setup);
+  }
   let fps = $derived(prefs.showFps);
   let measuredFps = $state(0);
   type DamageRatios = [number | null, number | null];
@@ -121,6 +131,8 @@
       scale,
       customAspect,
       customZoom,
+      volume,
+      muted,
       toggle: ff === "toggle",
     };
     void call("set_game_playback", { playback: value }, null).catch((e) => filterError = String(e));
@@ -811,7 +823,7 @@
               <div class="prow">
                 <span>{t("音量")}</span>
                 <div class="vol">
-                  <button class="ibtn" class:on={muted} aria-label={t("静音")} aria-pressed={muted} onclick={() => { prefs.muted = !muted; savePrefs(); }}>
+                  <button class="ibtn" class:on={muted} aria-label={t("静音")} aria-pressed={muted} onclick={() => setVolume(volume, !muted)}>
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M2.5 6h2.2L8 3.2v9.6L4.7 10H2.5z" />
                       {#if muted}<path d="M10.5 6l3.5 4M14 6l-3.5 4" />{:else}<path d="M10.6 5.6a3.4 3.4 0 0 1 0 4.8M12.4 3.9a5.8 5.8 0 0 1 0 8.2" />{/if}
@@ -822,7 +834,7 @@
                       <div class="rail"><div class="rfill" style="width: {volume}%"></div></div>
                       <div class="thumb" style="left: {volume}%"></div>
                     </div>
-                    <input type="range" min="0" max="100" step="1" value={volume} oninput={(e) => { prefs.volume = Number(e.currentTarget.value); prefs.muted = false; savePrefs(); }} aria-label={t("音量")} />
+                    <input type="range" min="0" max="100" step="1" value={volume} oninput={(e) => setVolume(Number(e.currentTarget.value), false)} aria-label={t("音量")} />
                   </div>
                 </div>
               </div>
@@ -898,12 +910,12 @@
               {/if}
               {#if gamepad.showInPauseMenu}
                 <button class="atile" onclick={() => (view = "gamepad")}>
-                  <Icon name="sliders" size={15} />
+                  <Icon name="gamepad" size={15} />
                   <span>{t("手柄按键")}</span>
                 </button>
               {/if}
               <button class="atile" onclick={openFrameEditor}>
-                <Icon name="sliders" size={15} />
+                <Icon name="frame" size={15} />
                 <span>{t("调整画面比例")}</span>
               </button>
               <button class="atile" onclick={openKeyEditor}>
@@ -930,7 +942,7 @@
               {#if gamepad.showInPauseMenu}
                 <button class="qrow" onclick={() => (view = "gamepad")}>
                   <span>{t("手柄按键…")}</span>
-                  <span class="end"><Icon name="sliders" /></span>
+                  <span class="end"><Icon name="gamepad" /></span>
                 </button>
               {/if}
               <button class="qrow" onclick={openTextBar}>

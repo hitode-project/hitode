@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import ArchivedRecords from "../components/ArchivedRecords.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import StatsChart from "../components/StatsChart.svelte";
   import StatsHero from "../components/StatsHero.svelte";
@@ -10,7 +11,7 @@
 
   let range = $state<StatsRange>("month");
   let pick = $state<number | null>(null);
-  const data = $derived(rangeStats(playLogs(library.games, library.now, inTauri ? historyOlderDays : fakeOlderDays), range, new Date(library.now)));
+  const data = $derived(rangeStats(playLogs(library.allForStats, library.now, inTauri ? historyOlderDays : fakeOlderDays), range, new Date(library.now)));
   const selected = $derived(pick ?? defaultBucket(data.buckets));
 </script>
 
@@ -47,6 +48,8 @@
     />
 
     <StatsRank rows={data.rank} />
+
+    <ArchivedRecords />
   </main>
 </div>
 

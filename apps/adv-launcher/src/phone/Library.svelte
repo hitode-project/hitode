@@ -491,7 +491,7 @@
     position: relative;
     display: grid;
     column-gap: 12px;
-    row-gap: 18px;
+    row-gap: 14px;
   }
   .none {
     padding: 48px 0;
@@ -547,12 +547,16 @@
     transition-duration: 0.08s;
   }
   .ttl {
+    min-height: 32px;
     font-size: 12px;
     line-height: 16px;
     color: var(--fg);
-    white-space: nowrap;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
+    word-break: break-word;
   }
   .card.gone .ttl {
     color: var(--fg3);

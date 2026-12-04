@@ -63,6 +63,33 @@ export function fakeLibrary(): Game[] {
   return seeds.map((s, i) => fakeGame(s, i));
 }
 
+export function fakeRecords(): Game[] {
+  return [
+    {
+      ...fakeGame(
+        { cover: "cv6", engine: "KiriKiri 2", last: 5, hours: 24.5, sessions: 14, title: "Summer Postcard" },
+        101,
+      ),
+      id: "removed-game-demo",
+      path: "",
+      offline: null,
+      archived: true,
+      archivedAt: now - 4 * DAY,
+    },
+    {
+      ...fakeGame(
+        { cover: "cv11", engine: "SoftPAL", last: 90, hours: 38, sessions: 0, title: "Winter Station" },
+        102,
+      ),
+      id: "r2",
+      path: "",
+      offline: null,
+      archived: true,
+      archivedAt: now - 60 * DAY,
+    },
+  ];
+}
+
 function fakeGame(s: Seed, i: number): Game {
   const days = daily(i, s.last);
   // The total covers at least the last 30 days.

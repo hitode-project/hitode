@@ -3,6 +3,7 @@
   import { t, locale } from "./lib/i18n.svelte";
   import { call, onHostEvent } from "./lib/bridge";
   import AndroidStorageBanner from "./components/AndroidStorageBanner.svelte";
+  import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
   import MemoryNotice from "./components/MemoryNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
@@ -115,7 +116,13 @@
 </script>
 
 {#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />{/if}
-{#if backupError}<div class="backup-error" role="alert">{backupError}<button onclick={() => backupError = ""}>{t("关闭")}</button></div>{/if}
+{#if backupError}
+  <div class="backup-error" role="alert">
+    <span class="backup-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
+    <span class="backup-msg">{backupError}</span>
+    <button type="button" class="quiet" onclick={() => (backupError = "")}>{t("关闭")}</button>
+  </div>
+{/if}
 
 {#key locale()}
 <FolderChoice />
@@ -179,7 +186,43 @@
 {/key}
 
 <style>
-  .backup-error { position: fixed; z-index: 100; top: 40px; left: 20px; right: 20px; padding: 16px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); }
+  .backup-error {
+    position: fixed;
+    z-index: 100;
+    top: calc(var(--safe-top) + 16px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(520px, calc(100vw - 32px));
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 10px 10px 14px;
+    border-radius: 12px;
+    background: var(--pop);
+    color: var(--fg);
+    border: 1px solid var(--line);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(0, 0, 0, 0.06);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .backup-icon {
+    flex: 0 0 auto;
+    display: grid;
+    color: var(--danger);
+  }
+  .backup-msg {
+    flex: 1;
+    min-width: 0;
+  }
+  .backup-error .quiet {
+    flex: 0 0 auto;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 15px;
+    display: inline-flex;
+    align-items: center;
+  }
   .shell {
     position: relative;
     height: 100%;

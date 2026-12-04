@@ -23,6 +23,11 @@ export interface LibraryGame {
   /** The folder its setup installed into, behind `C:\Program Files`. */
   programFiles?: string;
 }
+export interface PlayRecord {
+  id: string; title: string; vndb: Novel | null; exe: string; codepage: Codepage;
+  lastPlayed: number | null; playSeconds: number; favorite: boolean; nsfw: boolean;
+  sessions: PlaySession[]; daily: Record<string, number>; archivedAt: number;
+}
 export interface DiscInspection {
   label: string; bytes: number; programs: string[]; codepage: Codepage;
 }
@@ -106,6 +111,15 @@ export function hapticTick(): void {
 }
 export function libraryRestore(game: LibraryGame, index: number): Promise<void> {
   return call("library_restore", { game, index }, undefined);
+}
+export function libraryRecords(): Promise<PlayRecord[]> {
+  return call("library_records", {}, []);
+}
+export function libraryReimport(recordId: string, folder: string, exe: string, codepage: Codepage): Promise<LibraryGame | null> {
+  return call("library_reimport", { recordId, folder, exe, codepage }, null);
+}
+export function libraryDeleteRecord(id: string): Promise<void> {
+  return call("library_delete_record", { id }, undefined);
 }
 /** Sends a line to the running script, as Enter does. */
 export function scriptInput(line: string): Promise<void> {
