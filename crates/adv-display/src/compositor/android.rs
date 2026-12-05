@@ -6,6 +6,97 @@ use crate::{
     Rect,
     plan::{Layer, Rotation},
 };
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// Time an applied SurfaceControl transaction may wait for `onComplete` before
+/// we nudge SurfaceFlinger (healthy displays latch within ~4–33 ms).
+const NUDGE_INTERVAL: Duration = Duration::from_millis(120);
+/// Time after which a missing `onComplete` is treated as lost so the display
+/// pipeline never deadlocks waiting on a dropped compositor callback.
+const LOST_AFTER: Duration = Duration::from_millis(600);
+#[cfg(target_os = "android")]
+const DETACH_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallAction {
+    Idle,
+    Wait(Duration),
+    Nudge(Duration),
+    Lost {
+        order: u64,
+        serial: u64,
+        next_wait: Option<Duration>,
+    },
+}
+
+struct InFlightTx {
+    order: u64,
+    serial: u64,
+    submitted_at: Instant,
+    last_nudged: Option<Instant>,
+}
+
+/// Tracks applied SurfaceControl transactions awaiting `onComplete`.
+/// Only active while a transaction is actually in flight, so low-FPS or static
+/// games arm no timers and see zero background wakeups.
+#[derive(Default)]
+struct CallbackTracker {
+    in_flight: VecDeque<InFlightTx>,
+}
+impl CallbackTracker {
+    fn on_submit(&mut self, order: u64, serial: u64, now: Instant) {
+        self.in_flight.push_back(InFlightTx {
+            order,
+            serial,
+            submitted_at: now,
+            last_nudged: None,
+        });
+    }
+
+    fn on_complete(&mut self, order: u64) {
+        while self.in_flight.front().is_some_and(|tx| tx.order <= order) {
+            self.in_flight.pop_front();
+        }
+    }
+
+    fn contains(&self, order: u64) -> bool {
+        self.in_flight.iter().any(|tx| tx.order == order)
+    }
+
+    fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+
+    fn poll(&mut self, now: Instant) -> StallAction {
+        let Some(front) = self.in_flight.front_mut() else {
+            return StallAction::Idle;
+        };
+        let total = now.saturating_duration_since(front.submitted_at);
+        if total >= LOST_AFTER {
+            let lost = self.in_flight.pop_front().unwrap();
+            let next_wait = self.in_flight.front().map(|next| {
+                let since =
+                    now.saturating_duration_since(next.last_nudged.unwrap_or(next.submitted_at));
+                NUDGE_INTERVAL.saturating_sub(since)
+            });
+            return StallAction::Lost {
+                order: lost.order,
+                serial: lost.serial,
+                next_wait,
+            };
+        }
+        let since = now.saturating_duration_since(front.last_nudged.unwrap_or(front.submitted_at));
+        if since >= NUDGE_INTERVAL {
+            front.last_nudged = Some(now);
+            StallAction::Nudge(NUDGE_INTERVAL.min(LOST_AFTER.saturating_sub(total)))
+        } else {
+            StallAction::Wait((NUDGE_INTERVAL - since).min(LOST_AFTER - total))
+        }
+    }
+}
 
 fn transform(rotation: Rotation) -> i32 {
     // ANATIVEWINDOW_TRANSFORM_ROTATE_90 / 180 / 270.
@@ -29,16 +120,20 @@ impl Geometry {
 }
 
 // The callback belongs to the replacing transaction, not to the old image.
-fn release_index(
+// Returning all superseded entries newest-first ensures that if an earlier
+// transaction's callback was dropped on an older ROM, its buffer is also
+// released instead of leaking in `held`.
+fn release_indices(
     history: impl Iterator<Item = (usize, u64)>,
     surface: usize,
     serial: u64,
-) -> Option<usize> {
-    history
+) -> Vec<usize> {
+    let mut matches: Vec<(usize, u64)> = history
         .enumerate()
-        .filter(|(_, (s, n))| *s == surface && *n < serial)
-        .max_by_key(|(_, (_, n))| *n)
-        .map(|(i, _)| i)
+        .filter_map(|(i, (s, n))| (s == surface && n < serial).then_some((i, n)))
+        .collect();
+    matches.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+    matches.into_iter().map(|(i, _)| i).collect()
 }
 
 #[cfg(target_os = "android")]
@@ -51,12 +146,10 @@ mod native {
     use crate::plan::HostLayer;
     use adv_gpu::present::Export;
     use std::{
-        collections::VecDeque,
         ffi::{c_char, c_void},
         os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
         ptr::{self, NonNull},
         sync::{Arc, Condvar, Mutex, OnceLock},
-        time::Duration,
     };
 
     type Handle = *mut c_void;
@@ -262,34 +355,71 @@ mod native {
     struct Inbox {
         ready: Mutex<VecDeque<Box<Completion>>>,
         wake: Condvar,
+        /// `(latest_submitted, latest_completed)` serialized with watchdog arming
+        /// so submit and complete callbacks can never race to drop or leak a timer.
+        progress: Mutex<(u64, u64)>,
         owner: OnceLock<Signals>,
+    }
+    impl Inbox {
+        fn track_submit(&self, order: u64) {
+            let mut progress = self.progress.lock().unwrap();
+            progress.0 = progress.0.max(order);
+            if let Some(signals) = self.owner.get() {
+                signals.arm_watchdog(Some(NUDGE_INTERVAL));
+            }
+        }
+        fn track_complete(&self, order: u64) {
+            let mut progress = self.progress.lock().unwrap();
+            progress.1 = progress.1.max(order);
+            if progress.1 >= progress.0
+                && let Some(signals) = self.owner.get()
+            {
+                signals.arm_watchdog(None);
+            }
+        }
+        fn rearm_watchdog(&self, delay: Option<Duration>) {
+            let progress = self.progress.lock().unwrap();
+            if let Some(signals) = self.owner.get() {
+                if progress.1 >= progress.0 {
+                    signals.arm_watchdog(None);
+                } else {
+                    signals.arm_watchdog(delay);
+                }
+            }
+        }
     }
 
     struct Signals {
         poll: OwnedFd,
         stop: OwnedFd,
+        watchdog: OwnedFd,
         wake: Wake,
     }
     impl Signals {
         fn new(wake: Wake) -> (Self, std::thread::JoinHandle<()>) {
             let poll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }).expect("epoll");
             let stop = owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }).expect("eventfd");
-            let mut event = libc::epoll_event {
-                events: libc::EPOLLIN as u32,
-                u64: 0,
-            };
-            assert_eq!(
-                unsafe {
-                    libc::epoll_ctl(
-                        poll.as_raw_fd(),
-                        libc::EPOLL_CTL_ADD,
-                        stop.as_raw_fd(),
-                        &mut event,
-                    )
-                },
-                0
-            );
+            let watchdog = owned(unsafe {
+                libc::timerfd_create(
+                    libc::CLOCK_MONOTONIC,
+                    libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
+                )
+            })
+            .expect("watchdog timerfd");
+            for (fd, tag) in [(stop.as_raw_fd(), 0u64), (watchdog.as_raw_fd(), 2u64)] {
+                let mut event = libc::epoll_event {
+                    events: libc::EPOLLIN as u32,
+                    u64: tag,
+                };
+                assert_eq!(
+                    unsafe {
+                        libc::epoll_ctl(poll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event)
+                    },
+                    0
+                );
+            }
             let fd = poll.try_clone().expect("epoll duplicate");
+            let watchdog_fd = watchdog.try_clone().expect("watchdog duplicate");
             let notify = wake.clone();
             let thread = std::thread::Builder::new()
                 .name("display fences".into())
@@ -306,11 +436,40 @@ mod native {
                         if event.u64 == 0 {
                             break;
                         }
+                        if event.u64 == 2 {
+                            let mut ticks = 0u64;
+                            unsafe {
+                                libc::read(
+                                    watchdog_fd.as_raw_fd(),
+                                    (&mut ticks as *mut u64).cast(),
+                                    8,
+                                );
+                            }
+                        }
                         notify();
                     }
                 })
                 .expect("present fence thread");
-            (Self { poll, stop, wake }, thread)
+            (
+                Self {
+                    poll,
+                    stop,
+                    watchdog,
+                    wake,
+                },
+                thread,
+            )
+        }
+        fn arm_watchdog(&self, delay: Option<Duration>) {
+            let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
+            if let Some(delay) = delay {
+                spec.it_value.tv_sec = delay.as_secs() as libc::time_t;
+                spec.it_value.tv_nsec =
+                    delay.subsec_nanos().max(u32::from(delay.as_secs() == 0)) as libc::c_long;
+            }
+            unsafe {
+                libc::timerfd_settime(self.watchdog.as_raw_fd(), 0, &spec, ptr::null_mut());
+            }
         }
         fn watch(&self, fd: &OwnedFd) {
             let mut event = libc::epoll_event {
@@ -331,6 +490,7 @@ mod native {
             );
         }
         fn stop(&self) {
+            self.arm_watchdog(None);
             let value = 1u64;
             assert_eq!(
                 unsafe { libc::write(self.stop.as_raw_fd(), (&value as *const u64).cast(), 8) },
@@ -342,6 +502,7 @@ mod native {
     // previous-fence storage return to the owner thread for reuse.
     unsafe extern "C" fn complete(context: Handle, stats: Handle) {
         let mut event = unsafe { Box::from_raw(context.cast::<Completion>()) };
+        let order = event.order;
         event.latch = unsafe { ASurfaceTransactionStats_getLatchTime(stats) };
         event.present = owned(unsafe { ASurfaceTransactionStats_getPresentFenceFd(stats) });
         for (surface, fence) in &mut event.previous {
@@ -350,6 +511,7 @@ mod native {
             });
         }
         let inbox = event.inbox.take().unwrap();
+        inbox.track_complete(order);
         if let Some(signals) = inbox.owner.get()
             && let Some(fd) = &event.present
         {
@@ -375,6 +537,7 @@ mod native {
         /// The surface, serial and layer of each attached buffer.
         held: Vec<(usize, u64, LayerId)>,
         inbox: Arc<Inbox>,
+        tracker: CallbackTracker,
         free: VecDeque<Box<Completion>>,
         pending: VecDeque<Box<Completion>>,
         submitted: u64,
@@ -423,6 +586,7 @@ mod native {
                 surfaces: Vec::new(),
                 held: Vec::new(),
                 inbox: Arc::default(),
+                tracker: CallbackTracker::default(),
                 free: VecDeque::new(),
                 pending: VecDeque::new(),
                 submitted: 0,
@@ -479,15 +643,66 @@ mod native {
                 ASurfaceTransaction_delete(tx);
             }
         }
+        /// Lightweight no-op transaction that nudges SurfaceFlinger's commit
+        /// loop when an older OEM compositor stalls an in-flight `onComplete`
+        /// callback during touch-idle. Never called on healthy modern devices.
+        fn nudge(&self) {
+            let Some(base) = self
+                .surfaces
+                .iter()
+                .find(|s| s.id == Some(LayerId::Base) && s.visible)
+            else {
+                return;
+            };
+            unsafe {
+                let tx = ASurfaceTransaction_create();
+                ASurfaceTransaction_setVisibility(tx, base.handle.as_ptr(), 1);
+                ASurfaceTransaction_apply(tx);
+                ASurfaceTransaction_delete(tx);
+            }
+        }
+        fn release_previous(&mut self, event: &mut Completion, released: &mut Vec<Released>) {
+            for (surface, fence) in event.previous.drain(..) {
+                let mut indices = release_indices(
+                    self.held.iter().map(|(s, n, _)| (*s, *n)),
+                    surface,
+                    event.serial,
+                );
+                if indices.is_empty() {
+                    continue;
+                }
+                let mut primary = fence.map(Fence::from_fd);
+                // Remove highest indices first so swap_remove never shifts
+                // earlier positions in `indices`, while still assigning the
+                // primary fence to the newest superseded buffer.
+                let newest = indices[0];
+                indices.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+                for idx in indices {
+                    let (_, serial, layer) = self.held.swap_remove(idx);
+                    let release_fence = if idx == newest {
+                        primary.take()
+                    } else {
+                        primary.as_ref().and_then(|f| f.duplicate().ok())
+                    };
+                    released.push(Released {
+                        serial,
+                        layer,
+                        fence: release_fence,
+                    });
+                }
+            }
+        }
     }
     impl Compositor for SurfaceCompositor {
         fn set_waker(&mut self, wake: Wake) {
             let (signals, thread) = Signals::new(wake);
             assert!(self.inbox.owner.set(signals).is_ok());
             self.signal_thread = Some(thread);
+            self.inbox.rearm_watchdog(Some(NUDGE_INTERVAL));
         }
         fn detach(&mut self) -> Option<Fence> {
             self.held.clear();
+            self.tracker.clear();
             if self.surfaces.is_empty() {
                 return None;
             }
@@ -499,22 +714,32 @@ mod native {
             }
             let event = self.completion(u64::MAX);
             let order = event.order;
+            self.inbox.track_submit(order);
             Self::apply(tx, event);
             let ready = self.inbox.ready.lock().unwrap();
-            let mut ready = self
+            let (mut ready, wait) = self
                 .inbox
                 .wake
-                .wait_while(ready, |r| !r.iter().any(|e| e.order == order))
+                .wait_timeout_while(ready, DETACH_TIMEOUT, |r| {
+                    !r.iter().any(|e| e.order == order)
+                })
                 .unwrap();
-            let i = ready.iter().position(|e| e.order == order).unwrap();
-            let mut event = ready.remove(i).unwrap();
+            let fence = if let Some(i) = ready.iter().position(|e| e.order == order) {
+                let mut event = ready.remove(i).unwrap();
+                event.present.take().map(Fence::from_fd)
+            } else {
+                debug_assert!(wait.timed_out());
+                self.inbox.track_complete(order);
+                None
+            };
             drop(ready);
+            self.drained = self.drained.max(order);
             for surface in self.surfaces.drain(..) {
                 unsafe {
                     ASurfaceControl_release(surface.handle.as_ptr());
                 }
             }
-            event.present.take().map(Fence::from_fd)
+            fence
         }
 
         fn caps(&self) -> CompositorCaps {
@@ -759,6 +984,9 @@ mod native {
                 event.previous.push((surface as usize, None));
                 self.held.push((surface as usize, serial, acquired.layer));
             }
+            let order = event.order;
+            self.tracker.on_submit(order, serial, Instant::now());
+            self.inbox.track_submit(order);
             unsafe {
                 ASurfaceTransaction_setDesiredPresentTime(tx, self.clock.ns(at));
             }
@@ -786,32 +1014,68 @@ mod native {
         }
         fn drain(&mut self, presented: &mut Vec<Presented>, released: &mut Vec<Released>) {
             loop {
+                let stale = {
+                    let mut ready = self.inbox.ready.lock().unwrap();
+                    ready
+                        .iter()
+                        .position(|e| e.order <= self.drained)
+                        .map(|i| ready.remove(i).unwrap())
+                };
+                let Some(mut event) = stale else {
+                    break;
+                };
+                self.release_previous(&mut event, released);
+                event.present = None;
+                self.free.push_back(event);
+            }
+            loop {
                 let event = {
                     let mut ready = self.inbox.ready.lock().unwrap();
                     ready
                         .iter()
                         .position(|e| e.order == self.drained + 1)
+                        .or_else(|| {
+                            (!self.tracker.contains(self.drained + 1))
+                                .then(|| {
+                                    ready
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, e)| e.order > self.drained)
+                                        .min_by_key(|(_, e)| e.order)
+                                        .map(|(i, _)| i)
+                                })
+                                .flatten()
+                        })
                         .map(|i| ready.remove(i).unwrap())
                 };
                 let Some(mut event) = event else {
                     break;
                 };
                 self.drained = event.order;
-                for (surface, fence) in event.previous.drain(..) {
-                    if let Some(i) = release_index(
-                        self.held.iter().map(|(s, n, _)| (*s, *n)),
-                        surface,
-                        event.serial,
-                    ) {
-                        let (_, serial, layer) = self.held.swap_remove(i);
-                        released.push(Released {
-                            serial,
-                            layer,
-                            fence: fence.map(Fence::from_fd),
-                        });
-                    }
-                }
+                self.tracker.on_complete(event.order);
+                self.release_previous(&mut event, released);
                 self.pending.push_back(event);
+            }
+            match self.tracker.poll(Instant::now()) {
+                StallAction::Idle | StallAction::Wait(_) => {}
+                StallAction::Nudge(next) => {
+                    self.nudge();
+                    self.inbox.rearm_watchdog(Some(next));
+                }
+                StallAction::Lost {
+                    order,
+                    serial,
+                    next_wait,
+                } => {
+                    self.drained = self.drained.max(order);
+                    self.inbox.track_complete(order);
+                    self.inbox.rearm_watchdog(next_wait);
+                    presented.push(Presented {
+                        serial,
+                        latched: None,
+                        shown: None,
+                    });
+                }
             }
             // Keep unsignaled present fences and report their shown time on a
             // later drain. Latch reports and shown updates are oldest first.
@@ -917,11 +1181,13 @@ mod tests {
         let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         let mut history = vec![(10, 1), (20, 2), (10, 4), (10, 7)];
         let mut images = vec![101, 202, 104, 107];
-        assert_eq!(release_index(history.iter().copied(), 10, 1), None);
-        assert_eq!(release_index(history.iter().copied(), 30, 9), None);
+        assert!(release_indices(history.iter().copied(), 10, 1).is_empty());
+        assert!(release_indices(history.iter().copied(), 30, 9).is_empty());
         for (surface, serial, fence, expected) in [(10, 4, read, 101), (20, 5, write, 202)] {
             let fd = fence.as_raw_fd();
-            let i = release_index(history.iter().copied(), surface, serial).unwrap();
+            let indices = release_indices(history.iter().copied(), surface, serial);
+            assert_eq!(indices.len(), 1);
+            let i = indices[0];
             history.swap_remove(i);
             let released = (images.swap_remove(i), fence);
             assert_eq!(released.0, expected);
@@ -929,8 +1195,64 @@ mod tests {
             assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
         }
         assert_eq!(
-            images[release_index(history.iter().copied(), 10, 7).unwrap()],
+            images[release_indices(history.iter().copied(), 10, 7)[0]],
             104
         );
+        // If an earlier callback was lost, a newer completion releases all
+        // superseded buffers on that surface newest-first so none leak.
+        let history = [(10, 1), (10, 4), (10, 7)];
+        assert_eq!(release_indices(history.iter().copied(), 10, 7), vec![1, 0]);
+    }
+    // spec: AND-APP-10, HOST-VIEW-11
+    #[test]
+    fn callback_tracker_stays_idle_for_healthy_frames_and_recovers_stalled_transactions() {
+        let mut tracker = CallbackTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.poll(t0), StallAction::Idle);
+
+        // Healthy modern device (or 1 FPS game): latches well before NUDGE_INTERVAL
+        // and immediately returns to Idle with zero background nudges.
+        tracker.on_submit(1, 10, t0);
+        assert!(tracker.contains(1));
+        assert!(matches!(
+            tracker.poll(t0 + Duration::from_millis(16)),
+            StallAction::Wait(_)
+        ));
+        tracker.on_complete(1);
+        assert!(!tracker.contains(1));
+        assert_eq!(
+            tracker.poll(t0 + Duration::from_secs(10)),
+            StallAction::Idle
+        );
+
+        // Stalled older compositor: nudges at NUDGE_INTERVAL and declares the
+        // missing callback lost once LOST_AFTER elapses.
+        let t1 = t0 + Duration::from_secs(10);
+        tracker.on_submit(2, 11, t1);
+        assert!(matches!(
+            tracker.poll(t1 + NUDGE_INTERVAL),
+            StallAction::Nudge(_)
+        ));
+        assert!(matches!(
+            tracker.poll(t1 + NUDGE_INTERVAL + Duration::from_millis(10)),
+            StallAction::Wait(_)
+        ));
+        assert!(matches!(
+            tracker.poll(t1 + NUDGE_INTERVAL * 2),
+            StallAction::Nudge(_)
+        ));
+        assert_eq!(
+            tracker.poll(t1 + LOST_AFTER),
+            StallAction::Lost {
+                order: 2,
+                serial: 11,
+                next_wait: None,
+            }
+        );
+        assert_eq!(tracker.poll(t1 + LOST_AFTER), StallAction::Idle);
+
+        tracker.on_submit(3, 12, t1 + LOST_AFTER);
+        tracker.clear();
+        assert_eq!(tracker.poll(t1 + LOST_AFTER * 2), StallAction::Idle);
     }
 }
