@@ -7751,6 +7751,7 @@ mod tests {
             file_count: 1,
             bytes: 1,
             host_path: Some(PathBuf::from("/g/savedata")),
+            can_reveal: true,
         };
         let profile = SaveProfileView {
             game_id: "g".into(),

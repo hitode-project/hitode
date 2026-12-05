@@ -546,6 +546,14 @@ class MainActivity : TauriActivity() {
         return revealDirectory(uri)
     }
 
+    /** Opens a folder inside drive C: in the system Files app, falling back to the C: root. */
+    fun revealDriveFolder(relative: String): Boolean {
+        val trimmed = relative.trim('/')
+        if (trimmed.isEmpty()) return revealDrive()
+        val uri = DocumentsContract.buildDocumentUri(DriveProvider.AUTHORITY, "${DriveProvider.DRIVE}/$trimmed")
+        return revealDirectory(uri) || revealDrive()
+    }
+
     private fun revealDirectory(uri: android.net.Uri): Boolean {
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
