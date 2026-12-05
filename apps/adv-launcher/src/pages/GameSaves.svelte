@@ -5,6 +5,7 @@
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
+  import { inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import {
     firstCompatMismatch,
@@ -26,7 +27,6 @@
   } from "../lib/save-sync.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { canReveal, reveal } from "../lib/reveal";
   import { storageSize } from "../lib/storage";
   import {
     addManualSaveLocation,
@@ -53,6 +53,7 @@
     removeSaveLocation,
     renameSaveSet,
     restoreBackup,
+    revealSaveLocation,
     switchSaveSet,
     toggleSaveRegistryKey,
     unignoreSaveLocation,
@@ -60,6 +61,7 @@
     type GameSaveSetsView,
     type LocationKind,
     type RecoveryAction,
+    type ResolvedLocationView,
     type SaveProfileView,
     type SaveRevisionSummary,
   } from "../lib/saves.svelte";
@@ -119,10 +121,23 @@
   const visibleBackups = $derived(
     backups.filter((b) => showAllBackups || !setsView || b.setId === setsView.activeSetId),
   );
-  const primaryRevealPath = $derived.by(() => {
-    const first = profile?.locations.find((l) => l.enabled && l.hostPath && canReveal(l.hostPath));
-    return first?.hostPath ?? null;
+  function canRevealLocation(loc: ResolvedLocationView): boolean {
+    if (!inTauri || !loc.canReveal) return false;
+    return !(device.platform === "macos" && device.phone);
+  }
+
+  const primaryRevealLocation = $derived.by(() => {
+    return profile?.locations.find((l) => l.enabled && canRevealLocation(l)) ?? null;
   });
+
+  async function doRevealLocation(loc: ResolvedLocationView) {
+    error = "";
+    try {
+      await revealSaveLocation(gameId, loc.anchor, loc.path);
+    } catch (e) {
+      error = String(e);
+    }
+  }
 
   async function refresh() {
     const id = gameId;
@@ -626,8 +641,15 @@
                           {t("仅本次游玩")}
                         </button>
                       {/if}
-                      {#if set.active && primaryRevealPath}
-                        <button class="chip" onclick={() => { openSetMenu = null; if (primaryRevealPath) reveal(primaryRevealPath); }}>
+                      {#if set.active && primaryRevealLocation}
+                        <button
+                          class="chip"
+                          onclick={() => {
+                            const target = primaryRevealLocation;
+                            openSetMenu = null;
+                            if (target) void doRevealLocation(target);
+                          }}
+                        >
                           {t("打开文件夹")}
                         </button>
                       {/if}
@@ -923,8 +945,8 @@
                             </div>
                           </div>
                           <div class="row-acts">
-                            {#if loc.hostPath && canReveal(loc.hostPath)}
-                              <button class="quiet sm accent-text" onclick={() => { if (loc.hostPath) reveal(loc.hostPath); }}>
+                            {#if canRevealLocation(loc)}
+                              <button class="quiet sm accent-text" onclick={() => void doRevealLocation(loc)}>
                                 {t("打开")}
                               </button>
                             {/if}

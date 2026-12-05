@@ -160,6 +160,7 @@ export const saveContract = {
     ResolvedLocationView: fields<ResolvedLocationView>()([
       "anchor",
       "bytes",
+      "canReveal",
       "enabled",
       "exists",
       "fileCount",

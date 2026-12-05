@@ -704,14 +704,17 @@
     min-width: 0;
   }
   .ttl {
+    flex: 0 0 auto;
     font-size: 13px;
-    line-height: 18px;
+    line-height: 1.5;
+    max-height: 3em;
     color: var(--fg);
     display: -webkit-box;
     line-clamp: 2;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    text-overflow: ellipsis;
     word-break: break-word;
   }
   .card.gone .ttl {
