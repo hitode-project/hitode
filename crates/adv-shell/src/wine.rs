@@ -878,8 +878,22 @@ fn drive(
         session.audio_stream(),
     ));
     #[cfg(target_os = "android")]
+    let perf_hint = Arc::new(super::performance_hint::PerformanceHint::start(
+        adv_device::gpu::current_owner_tid(),
+    ));
+    #[cfg(target_os = "android")]
     {
-        metrics.performance.execution_scheduling = Some(super::configure_execution_thread());
+        let observer = perf_hint.clone();
+        session
+            .machine
+            .sys
+            .set_frame_observer(Some(Arc::new(move |work| {
+                observer.on_frame(Instant::now(), work);
+            })));
+        metrics.performance.execution_scheduling = Some(super::configure_execution_thread(
+            perf_hint.is_active(),
+            perf_hint.thread_count(),
+        ));
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if worker.is_some() {
@@ -950,6 +964,8 @@ fn drive(
                             &mut recorder,
                             format_args!("input {message:#x} {wparam:#x} {lparam:#x}"),
                         );
+                        #[cfg(target_os = "android")]
+                        perf_hint.on_input(Instant::now());
                         session.input_at(adv_runtime::Pointer::Frame, message, wparam, lparam)?;
                     }
                     window::Event::WindowInput {
@@ -964,6 +980,8 @@ fn drive(
                                 "window-input {window:#x} {message:#x} {wparam:#x} {lparam:#x}"
                             ),
                         );
+                        #[cfg(target_os = "android")]
+                        perf_hint.on_input(Instant::now());
                         session.input_at(
                             adv_runtime::Pointer::Window(window),
                             message,
@@ -1143,6 +1161,8 @@ fn drive(
                 });
             }
             if suspension.paused || metrics.gate.frozen() {
+                #[cfg(target_os = "android")]
+                perf_hint.set_paused(true);
                 if metrics.gate.frozen() {
                     metrics.audio.set_suspended(true);
                 }
@@ -1162,6 +1182,11 @@ fn drive(
                     wake.wait(wait).map_err(|e| e.to_string())?;
                 }
                 continue;
+            }
+            #[cfg(target_os = "android")]
+            {
+                perf_hint.set_paused(false);
+                perf_hint.attach_owner_tid(adv_device::gpu::current_owner_tid());
             }
             metrics.audio.set_suspended(suspension.sleeping);
             metrics.audio.update();
@@ -1193,9 +1218,8 @@ fn drive(
                     },
                 );
             }
-            metrics
-                .performance
-                .step(session.control_metrics().run_time - run_before, serial);
+            let step_active = session.control_metrics().run_time - run_before;
+            metrics.performance.step(step_active, serial);
             if serial > metrics.start_frame && metrics.first_frame_seconds.is_none() {
                 metrics.first_frame_seconds = Some(metrics.since.elapsed().as_secs_f64());
             }
@@ -1245,6 +1269,8 @@ fn drive(
         }
         Ok(())
     })();
+    #[cfg(target_os = "android")]
+    session.machine.sys.set_frame_observer(None);
     let ended = session.milestones.elapsed_ms();
     if let Err(error) = result {
         outcome.reason = "guest_failure";

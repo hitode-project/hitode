@@ -1,5 +1,7 @@
 package org.hitode.launcher
 
+import android.app.GameManager
+import android.app.GameState
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
@@ -247,6 +249,19 @@ class MainActivity : TauriActivity() {
             }
         }
         applyGameBars()
+        updateGameState()
+    }
+
+    private fun updateGameState() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        runCatching {
+            val mode = if (gameMode && resumed) {
+                GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE
+            } else {
+                GameState.MODE_NONE
+            }
+            getSystemService(GameManager::class.java)?.setGameState(GameState(false, mode))
+        }
     }
 
     private fun registerNoisyReceiver() {
@@ -306,6 +321,7 @@ class MainActivity : TauriActivity() {
         super.onResume()
         resumed = true
         if (gameMode) requestAudioFocus()
+        updateGameState()
         runCatching { nativeSystemDeviceName(readSystemDeviceName()) }
         nativeResume()
         scanGamepads()
@@ -314,6 +330,7 @@ class MainActivity : TauriActivity() {
 
     override fun onPause() {
         resumed = false
+        updateGameState()
         stopLanNsdRegistration()
         stopGamepadTick()
         nativePause()
