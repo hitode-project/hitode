@@ -34,8 +34,44 @@ class BuildTests(unittest.TestCase):
                        '--disable-shared', '--enable-static', '--disable-encoders',
                        '--disable-muxers', '--disable-gpl', '--disable-nonfree']:
             self.assertIn(option, args)
-        self.assertTrue({'mpeg1video', 'mpeg4', 'wmv2', 'wmapro', 'h264', 'pcm_s16le'} <= set(profile['decoders']))
-        self.assertTrue({'asf', 'avi', 'mpegps', 'wav'} <= set(profile['demuxers']))
+        self.assertTrue(
+            {
+                'mpeg1video',
+                'mpeg4',
+                'msmpeg4v1',
+                'msmpeg4v2',
+                'msmpeg4v3',
+                'wmv2',
+                'wmapro',
+                'h264',
+                'hevc',
+                'theora',
+                'vp6',
+                'vp8',
+                'vp9',
+                'indeo3',
+                'indeo5',
+                'mjpeg',
+                'cinepak',
+                'msvideo1',
+                'msrle',
+                'rawvideo',
+                'vorbis',
+                'opus',
+                'flac',
+                'ac3',
+                'adpcm_ms',
+                'adpcm_ima_wav',
+                'pcm_u8',
+                'pcm_s16le',
+                'pcm_f64le',
+            }
+            <= set(profile['decoders'])
+        )
+        self.assertTrue(
+            {'asf', 'avi', 'flac', 'flv', 'matroska', 'mp3', 'mpegps', 'mpegts', 'ogg', 'wav'}
+            <= set(profile['demuxers'])
+        )
         self.assertIn('mpeg4video', profile['parsers'])
         self.assertFalse(any('--enable-lib' in arg or '--enable-encoder=' in arg for arg in args))
         self.assertNotIn('--enable-small', args)
