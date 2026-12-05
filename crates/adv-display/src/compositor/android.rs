@@ -136,6 +136,35 @@ fn release_indices(
     matches.into_iter().map(|(i, _)| i).collect()
 }
 
+/// When a transaction's `onComplete` callback is declared lost, release every
+/// buffer in `held` that was already superseded by a newer buffer on the same
+/// surface (up through `lost_serial`), plus any buffer whose surface was
+/// detached and removed. Keeping the newest buffer on each live surface avoids
+/// recycling an image that may still be scanning out while guaranteeing the
+/// 3-slot `PresentPool` never starves. Returned indices are sorted descending
+/// for safe `swap_remove`.
+fn lost_release_indices(
+    held: &[(usize, u64)],
+    live_surfaces: &[usize],
+    lost_serial: u64,
+) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for (i, &(surface, serial)) in held.iter().enumerate() {
+        if serial >= lost_serial {
+            continue;
+        }
+        let superseded = held
+            .iter()
+            .any(|&(s, n)| s == surface && n > serial && n <= lost_serial);
+        let removed = !live_surfaces.contains(&surface);
+        if superseded || removed {
+            indices.push(i);
+        }
+    }
+    indices.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+    indices
+}
+
 #[cfg(target_os = "android")]
 pub use native::SurfaceCompositor;
 
@@ -286,7 +315,7 @@ mod native {
         }
     }
 
-    fn set_rate(surface: Handle, rate: u32) {
+    fn set_rate_in(tx: Handle, surface: Handle, rate: u32) {
         // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE.
         const FIXED_SOURCE: i8 = 1;
         type SetRate = unsafe extern "C" fn(Handle, Handle, f32, i8);
@@ -306,11 +335,17 @@ mod native {
         });
         if let Some(set) = setter {
             unsafe {
-                let tx = ASurfaceTransaction_create();
                 set(tx, surface, rate as f32, FIXED_SOURCE);
-                ASurfaceTransaction_apply(tx);
-                ASurfaceTransaction_delete(tx);
             }
+        }
+    }
+
+    fn set_rate(surface: Handle, rate: u32) {
+        unsafe {
+            let tx = ASurfaceTransaction_create();
+            set_rate_in(tx, surface, rate);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
         }
     }
 
@@ -365,7 +400,7 @@ mod native {
             let mut progress = self.progress.lock().unwrap();
             progress.0 = progress.0.max(order);
             if let Some(signals) = self.owner.get() {
-                signals.arm_watchdog(Some(NUDGE_INTERVAL));
+                signals.ensure_watchdog(NUDGE_INTERVAL);
             }
         }
         fn track_complete(&self, order: u64) {
@@ -375,6 +410,14 @@ mod native {
                 && let Some(signals) = self.owner.get()
             {
                 signals.arm_watchdog(None);
+            }
+        }
+        fn ensure_watchdog(&self, delay: Duration) {
+            let progress = self.progress.lock().unwrap();
+            if progress.1 < progress.0
+                && let Some(signals) = self.owner.get()
+            {
+                signals.ensure_watchdog(delay);
             }
         }
         fn rearm_watchdog(&self, delay: Option<Duration>) {
@@ -393,6 +436,7 @@ mod native {
         poll: OwnedFd,
         stop: OwnedFd,
         watchdog: OwnedFd,
+        watchdog_armed: Arc<Mutex<bool>>,
         wake: Wake,
     }
     impl Signals {
@@ -420,6 +464,8 @@ mod native {
             }
             let fd = poll.try_clone().expect("epoll duplicate");
             let watchdog_fd = watchdog.try_clone().expect("watchdog duplicate");
+            let watchdog_armed = Arc::new(Mutex::new(false));
+            let armed_for_thread = watchdog_armed.clone();
             let notify = wake.clone();
             let thread = std::thread::Builder::new()
                 .name("display fences".into())
@@ -437,13 +483,17 @@ mod native {
                             break;
                         }
                         if event.u64 == 2 {
+                            let mut armed = armed_for_thread.lock().unwrap();
                             let mut ticks = 0u64;
-                            unsafe {
+                            let read = unsafe {
                                 libc::read(
                                     watchdog_fd.as_raw_fd(),
                                     (&mut ticks as *mut u64).cast(),
                                     8,
-                                );
+                                )
+                            };
+                            if read == 8 && ticks > 0 {
+                                *armed = false;
                             }
                         }
                         notify();
@@ -455,12 +505,16 @@ mod native {
                     poll,
                     stop,
                     watchdog,
+                    watchdog_armed,
                     wake,
                 },
                 thread,
             )
         }
-        fn arm_watchdog(&self, delay: Option<Duration>) {
+        fn set_watchdog_locked(&self, armed: &mut bool, delay: Option<Duration>) {
+            if delay.is_none() && !*armed {
+                return;
+            }
             let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
             if let Some(delay) = delay {
                 spec.it_value.tv_sec = delay.as_secs() as libc::time_t;
@@ -470,6 +524,17 @@ mod native {
             unsafe {
                 libc::timerfd_settime(self.watchdog.as_raw_fd(), 0, &spec, ptr::null_mut());
             }
+            *armed = delay.is_some();
+        }
+        fn ensure_watchdog(&self, delay: Duration) {
+            let mut armed = self.watchdog_armed.lock().unwrap();
+            if !*armed {
+                self.set_watchdog_locked(&mut armed, Some(delay));
+            }
+        }
+        fn arm_watchdog(&self, delay: Option<Duration>) {
+            let mut armed = self.watchdog_armed.lock().unwrap();
+            self.set_watchdog_locked(&mut armed, delay);
         }
         fn watch(&self, fd: &OwnedFd) {
             let mut event = libc::epoll_event {
@@ -542,6 +607,7 @@ mod native {
         pending: VecDeque<Box<Completion>>,
         submitted: u64,
         drained: u64,
+        nudge_toggle: bool,
         rects: Vec<ARect>,
         fences: Vec<SyncFenceInfo>,
         signal_thread: Option<std::thread::JoinHandle<()>>,
@@ -591,6 +657,7 @@ mod native {
                 pending: VecDeque::new(),
                 submitted: 0,
                 drained: 0,
+                nudge_toggle: false,
                 rects: Vec::new(),
                 fences: Vec::new(),
                 signal_thread: None,
@@ -643,20 +710,40 @@ mod native {
                 ASurfaceTransaction_delete(tx);
             }
         }
-        /// Lightweight no-op transaction that nudges SurfaceFlinger's commit
+        /// Real state-changing transaction that nudges SurfaceFlinger's commit
         /// loop when an older OEM compositor stalls an in-flight `onComplete`
-        /// callback during touch-idle. Never called on healthy modern devices.
-        fn nudge(&self) {
-            let Some(base) = self
+        /// callback during touch-idle. Alternates the solid `background`
+        /// layer's Z-order between `0` and `-1` (both strictly behind `base`
+        /// at `z = 1`, so visually identical) and re-asserts `base`'s 60 Hz
+        /// frame rate on API 30+. Never called on healthy modern devices or
+        /// between frames of low-FPS games.
+        fn nudge(&mut self) {
+            let base_handle = self
                 .surfaces
                 .iter()
                 .find(|s| s.id == Some(LayerId::Base) && s.visible)
-            else {
+                .map(|s| s.handle.as_ptr());
+            let bg_index = self
+                .surfaces
+                .iter()
+                .position(|s| s.id.is_none() && s.visible);
+            if base_handle.is_none() && bg_index.is_none() {
                 return;
-            };
+            }
+            let tx = unsafe { ASurfaceTransaction_create() };
+            if let Some(i) = bg_index {
+                self.nudge_toggle = !self.nudge_toggle;
+                let z = if self.nudge_toggle { -1 } else { 0 };
+                let bg = &mut self.surfaces[i];
+                unsafe {
+                    ASurfaceTransaction_setZOrder(tx, bg.handle.as_ptr(), z);
+                }
+                bg.z = Some(z);
+            }
+            if let Some(base) = base_handle {
+                set_rate_in(tx, base, 60);
+            }
             unsafe {
-                let tx = ASurfaceTransaction_create();
-                ASurfaceTransaction_setVisibility(tx, base.handle.as_ptr(), 1);
                 ASurfaceTransaction_apply(tx);
                 ASurfaceTransaction_delete(tx);
             }
@@ -1056,8 +1143,12 @@ mod native {
                 self.release_previous(&mut event, released);
                 self.pending.push_back(event);
             }
-            match self.tracker.poll(Instant::now()) {
-                StallAction::Idle | StallAction::Wait(_) => {}
+            let now = Instant::now();
+            match self.tracker.poll(now) {
+                StallAction::Idle => {}
+                StallAction::Wait(delay) => {
+                    self.inbox.ensure_watchdog(delay);
+                }
                 StallAction::Nudge(next) => {
                     self.nudge();
                     self.inbox.rearm_watchdog(Some(next));
@@ -1070,9 +1161,24 @@ mod native {
                     self.drained = self.drained.max(order);
                     self.inbox.track_complete(order);
                     self.inbox.rearm_watchdog(next_wait);
+                    let held_pairs: Vec<(usize, u64)> =
+                        self.held.iter().map(|(s, n, _)| (*s, *n)).collect();
+                    let live_surfaces: Vec<usize> = self
+                        .surfaces
+                        .iter()
+                        .map(|s| s.handle.as_ptr() as usize)
+                        .collect();
+                    for idx in lost_release_indices(&held_pairs, &live_surfaces, serial) {
+                        let (_, released_serial, layer) = self.held.swap_remove(idx);
+                        released.push(Released {
+                            serial: released_serial,
+                            layer,
+                            fence: None,
+                        });
+                    }
                     presented.push(Presented {
                         serial,
-                        latched: None,
+                        latched: Some(now),
                         shown: None,
                     });
                 }
@@ -1254,5 +1360,45 @@ mod tests {
         tracker.on_submit(3, 12, t1 + LOST_AFTER);
         tracker.clear();
         assert_eq!(tracker.poll(t1 + LOST_AFTER * 2), StallAction::Idle);
+    }
+    // spec: AND-APP-10, HOST-VIEW-11
+    #[test]
+    fn lost_release_frees_superseded_and_removed_buffers_without_starving_pool() {
+        const BASE: usize = 10;
+        const VIDEO: usize = 20;
+        const DEAD_WINDOW: usize = 30;
+        let live = [BASE, VIDEO];
+
+        // Superseded base buffer and detached window buffer release; the newest
+        // base buffer and a still-live retained video buffer stay held.
+        let mut held = vec![(BASE, 1), (VIDEO, 1), (DEAD_WINDOW, 1), (BASE, 2)];
+        let indices = lost_release_indices(&held, &live, 2);
+        let mut released_entries = Vec::new();
+        for idx in indices {
+            released_entries.push(held.swap_remove(idx));
+        }
+        released_entries.sort_unstable();
+        assert_eq!(released_entries, vec![(BASE, 1), (DEAD_WINDOW, 1)]);
+        held.sort_unstable();
+        assert_eq!(held, vec![(BASE, 2), (VIDEO, 1)]);
+
+        // A late `onComplete` for the lost serial (2) finds nothing left to
+        // release for BASE, preventing any double-release panic in Display.
+        assert!(release_indices(held.iter().copied(), BASE, 2).is_empty());
+
+        // Across consecutive lost callbacks, held buffers on BASE stay capped
+        // at <= 2 so the 3-slot PresentPool can never deadlock.
+        let mut base_held = Vec::new();
+        for serial in 1..=6u64 {
+            base_held.push((BASE, serial));
+            assert!(
+                base_held.len() <= 2,
+                "PresentPool (3 slots) would starve at serial {serial}: {base_held:?}"
+            );
+            for idx in lost_release_indices(&base_held, &[BASE], serial) {
+                base_held.swap_remove(idx);
+            }
+            assert_eq!(base_held, vec![(BASE, serial)]);
+        }
     }
 }
