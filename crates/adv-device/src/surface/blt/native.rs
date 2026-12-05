@@ -17,6 +17,14 @@ impl<P: Presenter> Surfaces<P> {
         value: u32,
         memory: &dyn SurfaceMemory,
     ) -> Result<(), String> {
+        if destination.rect == self.surfaces[&destination.id].layout.rect() {
+            self.ensure_gpu(destination.id)?;
+            self.surfaces
+                .get_mut(&destination.id)
+                .unwrap()
+                .residency
+                .gpu_overwrite();
+        }
         let image = self.gpu_access(destination.id, destination.rect, Access::Write, memory)?;
         let value = if format.packed() {
             value & raw_mask(format)
@@ -53,6 +61,17 @@ impl<P: Presenter> Surfaces<P> {
         let sr = source.rect;
         let dr = destination.rect;
         let mut src = self.gpu_access(source.id, sr, Access::Read, memory)?;
+        if params.key.is_none()
+            && source.id != destination.id
+            && dr == self.surfaces[&destination.id].layout.rect()
+        {
+            self.ensure_gpu(destination.id)?;
+            self.surfaces
+                .get_mut(&destination.id)
+                .unwrap()
+                .residency
+                .gpu_overwrite();
+        }
         let dst = self.gpu_access(destination.id, dr, Access::Write, memory)?;
         let source_masks = self.packed_color(source.id);
         let destination_masks = self.packed_color(destination.id);

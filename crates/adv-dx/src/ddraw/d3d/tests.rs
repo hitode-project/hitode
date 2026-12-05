@@ -4007,7 +4007,7 @@ fn device7_flip_exchanges_buffers_and_redraws_after_cpu_writes() {
 
 // spec: GFX-D3D7-8
 #[test]
-fn device7_presenting_blt_reads_back_executed_cells() {
+fn device7_presenting_blt_stays_on_gpu_and_tracks_executed_cells() {
     let mut f = Fixture::new(true);
     let dd = f.dd(7);
     assert_eq!(f.call("IDirectDraw7::SetCooperativeLevel", &[dd, 0, 8]), 0);
@@ -4033,7 +4033,8 @@ fn device7_presenting_blt_reads_back_executed_cells() {
     let mut vertices = quad(0., 32., 64., 64., 0xff0000ff).to_vec();
     vertices.extend(quad(0., 0., 16., 16., 0xffffffff));
     f.write(VERTICES, bytemuck::cast_slice(&vertices));
-    let mut readbacks = Vec::new();
+    let mut blt_readbacks = Vec::new();
+    let mut rt_readbacks = Vec::new();
     for frame in 0..6 {
         // A texture rewrite between frames changes only the square's cells.
         if frame % 2 == 0 {
@@ -4059,7 +4060,7 @@ fn device7_presenting_blt_reads_back_executed_cells() {
             0
         );
         assert_eq!(f.device_call(dev, "EndScene", &[]), 0);
-        let readback = d3d7_readback(&f);
+        let before_blt = d3d7_readback(&f);
         assert_eq!(
             f.call(
                 "IDirectDrawSurface7::Blt",
@@ -4067,18 +4068,30 @@ fn device7_presenting_blt_reads_back_executed_cells() {
             ),
             0
         );
-        readbacks.push(d3d7_readback(&f) - readback);
+        let after_blt = d3d7_readback(&f);
+        blt_readbacks.push(after_blt - before_blt);
         let mut model = vec![0x400000; 64 * 64];
         fill(&mut model, 64, [0, 32, 64, 32], 0xff);
         fill(&mut model, 64, [0, 0, 16, 16], (frame / 2 * 2 + 1) * 0x20);
         assert_eq!(f.pixels(rt, 64, 64), model, "frame {frame}");
+        rt_readbacks.push(d3d7_readback(&f) - after_blt);
     }
     assert_eq!(d3d7_counters(&f), [1, 2, 3]);
     if cfg!(feature = "d3d9-counters") {
-        assert_eq!(readbacks[0], 64 * 64 * 4);
-        assert!(readbacks[2] > 0 && readbacks[2] < 64 * 64, "{readbacks:?}");
-        assert_eq!([readbacks[1], readbacks[3], readbacks[5]], [0; 3]);
+        // Presenting Blt promotes primary and stays on GPU without readback.
+        assert_eq!(blt_readbacks, [0; 6]);
+        // Explicit CPU inspection of the render target reads back only executed cells.
+        assert_eq!(rt_readbacks[0], 64 * 64 * 4);
+        assert!(
+            rt_readbacks[2] > 0 && rt_readbacks[2] < 64 * 64,
+            "{rt_readbacks:?}"
+        );
+        assert_eq!([rt_readbacks[1], rt_readbacks[3], rt_readbacks[5]], [0; 3]);
     }
+    // Primary received the GPU blit and can still be read back on demand.
+    let presented = f.pixels(primary, 32, 32);
+    assert_eq!(presented[0], 5 * 0x20);
+    assert_eq!(presented[31 * 32], 0xff);
 }
 
 // spec: GFX-D3D7-3, GFX-D3D7-8

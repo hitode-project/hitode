@@ -1123,6 +1123,16 @@ fn get_dc(env: &mut Env<'_>, object: u32, output: u32) -> Outcome {
     if let Err(error) = (provider.memory)(env.cpu).writable(output, 4) {
         return CallError::Argument(error).outcome(env);
     }
+    {
+        let mut memory = (provider.memory)(env.cpu);
+        let store = env.ext.get_mut::<SurfaceStore>();
+        let full = store[sid].rect();
+        if let Err(error) =
+            store.cpu_access(sid, full, adv_device::surface::Access::Read, &mut memory)
+        {
+            return Outcome::Fail(format!("DirectDraw: {error}"));
+        }
+    }
     let surface = dc_surface(env, sid);
     (provider.dc.create)(
         env,
@@ -1178,15 +1188,30 @@ fn release_dc(env: &mut Env<'_>, object: u32, dc: u32) -> Outcome {
                         crate::text::SurfaceMove::shown(&store[sid], store[sid].rect())
                             .note(env, State::screen_window(env.ext));
                     }
-                    let store = env.ext.get_mut::<SurfaceStore>();
-                    if store.primary_id() == Some(sid) {
-                        let memory = (provider.memory)(env.cpu);
-                        if let Err(error) =
-                            store.present_from(env.context, sid, &memory, store[sid].rect())
-                        {
-                            return Outcome::Fail(format!("DirectDraw: {error}"));
-                        }
-                        let serial = store.stats.presentations;
+                    let (present_result, serial) = {
+                        let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
+                        let mut memory = (provider.memory)(env.cpu);
+                        let full = store[sid].rect();
+                        let access = store
+                            .cpu_access(sid, full, adv_device::surface::Access::Write, &mut memory)
+                            .map(|_| ());
+                        let present = access.and_then(|()| {
+                            if store.primary_id() == Some(sid) {
+                                state.draw.context = env.context;
+                                state
+                                    .draw
+                                    .present(store, sid, &mut memory, full)
+                                    .map_err(|error| format!("{error:?}"))
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        (present, store.stats.presentations)
+                    };
+                    if let Err(error) = present_result {
+                        return Outcome::Fail(format!("DirectDraw: {error}"));
+                    }
+                    if env.ext.get::<SurfaceStore>().primary_id() == Some(sid) {
                         State::submitted(env.ext, sid);
                         if let Some(outcome) = (provider.completed)(env, serial) {
                             return outcome;
