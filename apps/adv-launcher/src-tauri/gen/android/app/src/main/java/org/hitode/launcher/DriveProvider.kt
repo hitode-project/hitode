@@ -270,7 +270,7 @@ class DriveProvider : DocumentsProvider() {
     companion object {
         const val AUTHORITY = BuildConfig.APPLICATION_ID + ".drive"
         const val ROOT = DriveDocuments.ROOT
-        private const val DRIVE = DriveDocuments.DRIVE
+        const val DRIVE = DriveDocuments.DRIVE
         const val GAMES = DriveDocuments.GAMES
         private const val IMPORTS = DriveDocuments.IMPORTS
         @Volatile var gameRunning = false

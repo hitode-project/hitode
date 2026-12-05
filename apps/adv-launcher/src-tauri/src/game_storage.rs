@@ -830,7 +830,7 @@ fn game_folder(app: &AppHandle, id: &str) -> Reply<PathBuf> {
         .folder)
 }
 
-fn relative_copy(root: &Path, folder: &Path) -> Option<PathBuf> {
+pub(crate) fn relative_copy(root: &Path, folder: &Path) -> Option<PathBuf> {
     let root = import_root(root).ok()?;
     let relative = folder.strip_prefix(root).ok()?;
     let Some(Component::Normal(id)) = relative.components().next() else {

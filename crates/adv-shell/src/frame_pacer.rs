@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 /// Frames reach the display at most once per 1/60 s (HOST-SES-8).
 const PERIOD: Duration = Duration::from_nanos(16_666_667);
+/// Longest active panel period (~23.8 Hz) trusted for guest frame-spin waits;
+/// slower reports come from adaptive/LTPO panels idling down to 1–10 Hz.
+const MAX_ACTIVE_PERIOD: Duration = Duration::from_millis(42);
 
 pub(crate) struct HostPacer {
     /// The display's grid where the host publishes one; else a 60 Hz grid.
@@ -20,6 +23,7 @@ impl HostPacer {
             .vsync
             .as_ref()
             .and_then(|vsync| vsync.phase(now))
+            .filter(|(_, period)| *period <= MAX_ACTIVE_PERIOD)
             .unwrap_or_else(|| {
                 let since =
                     now.saturating_duration_since(self.origin).as_nanos() % PERIOD.as_nanos();
@@ -170,6 +174,33 @@ mod tests {
             let resumed = stalled + wait;
             let next_wait = pacer.until_vsync_at(resumed + Duration::from_millis(1));
             assert!(next_wait <= period * 3, "{hz} Hz next_wait={next_wait:?}");
+        }
+    }
+
+    // spec: HOST-SES-8
+    #[test]
+    fn host_pacer_keeps_real_slow_panels_and_ignores_ltpo_idle_periods() {
+        let origin = Instant::now();
+        let vsync = Arc::new(Vsync::default());
+        let pacer = HostPacer {
+            vsync: Some(vsync.clone()),
+            keys: Arc::default(),
+            origin,
+        };
+        // A real 30 Hz panel still paces at 30 Hz.
+        let p30 = Duration::from_nanos(33_333_333);
+        vsync.publish(origin, p30);
+        assert_eq!(
+            pacer.until_vsync_at(origin + Duration::from_millis(5)),
+            p30 - Duration::from_millis(5)
+        );
+
+        // Adaptive/LTPO idle rates (e.g. 1 Hz / 10 Hz) fall back to 60 Hz so
+        // frame-spin waits never freeze for 100–1000 ms.
+        for idle_period in [Duration::from_millis(100), Duration::from_secs(1)] {
+            vsync.publish(origin, idle_period);
+            let wait = pacer.until_vsync_at(origin + Duration::from_millis(1));
+            assert!(wait <= PERIOD, "{idle_period:?}: wait={wait:?}");
         }
     }
 }

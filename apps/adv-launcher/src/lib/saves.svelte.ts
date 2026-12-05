@@ -30,6 +30,7 @@ export interface ResolvedLocationView extends TrackedLocation {
   fileCount: number;
   bytes: number;
   hostPath: string | null;
+  canReveal: boolean;
 }
 
 export interface TrackedRegistryKey {
@@ -430,6 +431,7 @@ function getPreviewState(gameId: string): PreviewGameState {
         fileCount: 3,
         bytes: 1_450_000,
         hostPath: null,
+        canReveal: false,
       },
     ],
     registryKeys:
@@ -1293,6 +1295,7 @@ export async function addManualSaveLocation(
         fileCount: 1,
         bytes: 128_000,
         hostPath: null,
+        canReveal: false,
       });
     }
     return;
@@ -1346,6 +1349,11 @@ export async function removeSaveLocation(gameId: string, anchor: Anchor, path: s
     return;
   }
   await call<void>("save_profile_remove_location", { gameId, anchor, path }, undefined);
+}
+
+export async function revealSaveLocation(gameId: string, anchor: Anchor, path: string): Promise<void> {
+  if (!inTauri) return;
+  await call<void>("reveal_save_location", { gameId, anchor, path }, undefined);
 }
 
 export async function toggleSaveRegistryKey(
