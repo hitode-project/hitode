@@ -625,6 +625,7 @@ mod active_tests {
             frame: 0,
             completed_frames: 0,
             frame_pacer: None,
+            frame_observer: None,
             offer_input: None,
             load: crate::frame_load::FrameLoad::default(),
             offer: Sys::new_offer(),

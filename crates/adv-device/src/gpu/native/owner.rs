@@ -40,6 +40,8 @@ pub(super) struct Owner {
     join: Option<std::thread::JoinHandle<()>>,
     pub failure: Arc<OnceLock<String>>,
     pub wake: Option<super::stream::Waker>,
+    #[cfg(target_os = "android")]
+    tid: Arc<std::sync::atomic::AtomicI32>,
 }
 impl Owner {
     #[cfg(test)]
@@ -48,7 +50,14 @@ impl Owner {
             wake: None,
             join: None,
             failure: Arc::new(OnceLock::new()),
+            #[cfg(target_os = "android")]
+            tid: Arc::new(std::sync::atomic::AtomicI32::new(0)),
         }
+    }
+    #[cfg(target_os = "android")]
+    pub(super) fn tid(&self) -> Option<i32> {
+        let tid = self.tid.load(std::sync::atomic::Ordering::Acquire);
+        (tid > 0).then_some(tid)
     }
     pub fn start(
         queue: Queue,
@@ -59,9 +68,18 @@ impl Owner {
         let wake = Some(commands.waker());
         let failure = Arc::new(OnceLock::new());
         let owner_failure = failure.clone();
+        #[cfg(target_os = "android")]
+        let tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        #[cfg(target_os = "android")]
+        let owner_tid = tid.clone();
         let join = std::thread::Builder::new()
             .name("GPU owner".into())
             .spawn(move || {
+                #[cfg(target_os = "android")]
+                owner_tid.store(
+                    unsafe { libc::gettid() as i32 },
+                    std::sync::atomic::Ordering::Release,
+                );
                 if let Err(error) = run(queue, commands, presenter, Some(worker)) {
                     let _ = owner_failure.set(error.to_string());
                 }
@@ -71,6 +89,8 @@ impl Owner {
             wake,
             join: Some(join),
             failure,
+            #[cfg(target_os = "android")]
+            tid,
         })
     }
 }

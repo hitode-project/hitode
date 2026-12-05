@@ -34,6 +34,10 @@ pub use native::{
     SlotBindings, Slots, Staged, StorageBinding, Target, TimestampDisjoint, TransferBuffer,
     UniformWindow, decode_bc, decoded_bc_format,
 };
+#[cfg(target_os = "android")]
+pub fn current_owner_tid() -> Option<i32> {
+    Gpu::current_owner_tid()
+}
 pub use programmable::{
     Attribute, AttributeFormat, ConstantBlock, Program, ProgramTexture, ProgrammableDraw,
     VertexStream,

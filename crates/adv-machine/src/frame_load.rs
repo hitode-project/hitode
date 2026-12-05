@@ -16,6 +16,17 @@ const PACED_IDLE_NS: u64 = 2_000_000;
 /// that set the period to their median interval.
 const PACED_FRAMES: usize = 3;
 
+/// Real wall-clock timings of one completed frame (PROC-MACH-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameWork {
+    /// Non-idle owner wall time spent producing this frame (excluding host idle
+    /// sleeps and multi-core split helper credits).
+    pub active_ns: u64,
+    /// Total wall-clock interval since the previous completed frame, or 0 on
+    /// the first frame.
+    pub interval_ns: u64,
+}
+
 #[derive(Debug)]
 pub struct FrameLoad {
     last: Option<Instant>,
@@ -103,16 +114,17 @@ impl FrameLoad {
         self.period_ns
     }
 
-    /// A completed frame: returns its owner work in ns.
-    pub(crate) fn frame(&mut self, now: Instant) -> u64 {
+    /// A completed frame: returns `(serial_work_ns, FrameWork)`.
+    pub(crate) fn frame(&mut self, now: Instant) -> (u64, FrameWork) {
         let work = self.work(now);
-        if let Some(last) = self.last {
-            let interval = nanos(now - last);
-            if self.timed_ns >= PACED_IDLE_NS && interval * 10 > DEFAULT_PERIOD_NS * 11 {
+        let interval_ns = self.last.map_or(0, |last| nanos(now - last));
+        let active_ns = interval_ns.saturating_sub(self.idle_ns);
+        if self.last.is_some() {
+            if self.timed_ns >= PACED_IDLE_NS && interval_ns * 10 > DEFAULT_PERIOD_NS * 11 {
                 if self.paced.len() == PACED_FRAMES {
                     self.paced.remove(0);
                 }
-                self.paced.push(interval);
+                self.paced.push(interval_ns);
                 if self.paced.len() == PACED_FRAMES {
                     let mut sorted = self.paced.clone();
                     sorted.sort_unstable();
@@ -128,7 +140,13 @@ impl FrameLoad {
         self.timed_ns = 0;
         self.saved_ns = 0;
         self.work_ns = work;
-        work
+        (
+            work,
+            FrameWork {
+                active_ns,
+                interval_ns,
+            },
+        )
     }
 }
 
@@ -146,7 +164,7 @@ mod tests {
         load.frame(start);
         // 6 ms of work, then a vsync wait.
         load.idle(10 * MS, true);
-        assert_eq!(load.frame(start + 16 * MS), 6_000_000);
+        assert_eq!(load.frame(start + 16 * MS).0, 6_000_000);
         // 9 ms of work against a 10 ms limit: a 4 ms loop must save the 3 ms
         // past it.
         let pace = load.pace(start + 25 * MS);
@@ -160,7 +178,10 @@ mod tests {
         let pace = load.pace(start + 28 * MS);
         assert_eq!(pace.work_ns, 14_000_000);
         assert_eq!(pace.need(1_000_000), 1_000_000);
-        assert_eq!(load.frame(start + 30 * MS), 16_000_000);
+        let (serial, actual) = load.frame(start + 30 * MS);
+        assert_eq!(serial, 16_000_000);
+        assert_eq!(actual.active_ns, 14_000_000);
+        assert_eq!(actual.interval_ns, 14_000_000);
         // The last frame's work predicts this one's from its start.
         assert_eq!(
             load.pace(start + 31 * MS).need(8_000_000),

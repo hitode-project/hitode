@@ -128,6 +128,11 @@ impl Gpu {
     pub(crate) fn current_device() -> Option<adv_gpu::Device> {
         EXECUTION.with(|cached| cached.borrow().upgrade().map(|e| e.device.clone()))
     }
+    /// Return the Android kernel thread ID of the active GPU owner thread, if started.
+    #[cfg(target_os = "android")]
+    pub fn current_owner_tid() -> Option<i32> {
+        EXECUTION.with(|cached| cached.borrow().upgrade().and_then(|e| e.owner.tid()))
+    }
     fn start(
         fallback: bool,
         presenter: Option<(
