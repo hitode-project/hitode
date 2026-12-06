@@ -358,7 +358,7 @@ impl DirectDraw {
         }
     }
 
-    fn present<P: Presenter>(
+    pub(super) fn present<P: Presenter>(
         &mut self,
         surfaces: &mut Surfaces<P>,
         sid: u32,

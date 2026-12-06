@@ -1698,6 +1698,70 @@ pub struct ResolvedLocationView {
     pub file_count: usize,
     pub bytes: u64,
     pub host_path: Option<PathBuf>,
+    pub can_reveal: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AndroidRevealTarget {
+    DriveC(PathBuf),
+    Import(PathBuf),
+    External(PathBuf),
+}
+
+fn reveal_target_dir(host: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(host).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let dir = if meta.is_dir() {
+        host
+    } else if meta.is_file() {
+        host.parent()?
+    } else {
+        return None;
+    };
+    let canon = fs::canonicalize(dir).ok()?;
+    canon.is_dir().then_some(canon)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn classify_android_reveal(
+    folder: &Path,
+    drive_c: &Path,
+    imports_root: &Path,
+) -> Option<AndroidRevealTarget> {
+    if let Ok(drive_root) = fs::canonicalize(drive_c)
+        && let Ok(rel) = folder.strip_prefix(&drive_root)
+    {
+        return Some(AndroidRevealTarget::DriveC(rel.to_path_buf()));
+    }
+    if let Some(rel) = crate::game_storage::relative_copy(imports_root, folder) {
+        return Some(AndroidRevealTarget::Import(rel));
+    }
+    if crate::library::android_external_volume(folder).is_some() {
+        return Some(AndroidRevealTarget::External(folder.to_path_buf()));
+    }
+    None
+}
+
+fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root: &Path) -> bool {
+    #[cfg(desktop)]
+    {
+        let _ = (drive_c, imports_root);
+        reveal_target_dir(host).is_some()
+    }
+    #[cfg(target_os = "android")]
+    {
+        reveal_target_dir(host)
+            .and_then(|dir| classify_android_reveal(&dir, drive_c, imports_root))
+            .is_some()
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    {
+        let _ = (host, drive_c, imports_root);
+        false
+    }
 }
 
 #[derive(Serialize)]
@@ -1781,6 +1845,7 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
                 }
             }
         }
+        let imports_root = data_dir.join("imports");
         let locations: Vec<ResolvedLocationView> = profile
             .locations
             .iter()
@@ -1796,12 +1861,16 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
                     .as_deref()
                     .map(measure_resolved)
                     .unwrap_or((false, 0, 0));
+                let can_reveal = host
+                    .as_deref()
+                    .is_some_and(|p| can_reveal_resolved_path(p, &drive_c, &imports_root));
                 ResolvedLocationView {
                     location: loc.clone(),
                     exists,
                     file_count,
                     bytes,
                     host_path: host,
+                    can_reveal,
                 }
             })
             .collect();
@@ -2069,6 +2138,61 @@ pub async fn save_profile_toggle_registry(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn reveal_save_location(
+    app: AppHandle,
+    game_id: String,
+    anchor: Anchor,
+    path: String,
+) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let drive_c = drive_c_for(&app);
+    let game = {
+        let state = app.state::<Mutex<Library>>();
+        let lib = state.lock().unwrap();
+        lib.metadata_target(&game_id).map_err(|e| e.to_string())?
+    };
+    let host = resolve_host_path(
+        anchor,
+        &path,
+        &game.folder,
+        &drive_c,
+        game.program_files.as_deref(),
+    )
+    .ok_or("save location path is invalid")?;
+
+    #[cfg(desktop)]
+    {
+        let _ = data_dir;
+        if reveal_target_dir(&host).is_none() {
+            return Err("path does not exist".into());
+        }
+        tauri_plugin_opener::reveal_item_in_dir(host).map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let folder = reveal_target_dir(&host).ok_or("path does not exist")?;
+        let imports_root = data_dir.join("imports");
+        match classify_android_reveal(&folder, &drive_c, &imports_root) {
+            Some(AndroidRevealTarget::DriveC(rel)) => {
+                crate::android::reveal_drive_folder(&app, &rel).await
+            }
+            Some(AndroidRevealTarget::Import(rel)) => {
+                crate::android::reveal_import(&app, &rel).await
+            }
+            Some(AndroidRevealTarget::External(dir)) => {
+                crate::android::reveal_folder(&app, &dir).await
+            }
+            None => Err("The system file manager cannot open this folder".into()),
+        }
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    {
+        let _ = (data_dir, host);
+        Err("revealing paths is not supported on mobile".into())
+    }
 }
 
 #[cfg(test)]
@@ -2935,6 +3059,70 @@ mod tests {
             save_cn.observed_files,
             vec!["savedatacn/slot01.dat", "savedatacn/sys.dat"]
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn android_save_reveal_classifies_drive_c_imports_and_external_only() {
+        let root = unique_dir("android-reveal");
+        let drive_c = root.join("wine/drive_c");
+        let imports = root.join("imports");
+        let c_save_dir = drive_c.join("users/player/AppData/Roaming/Maker/Title");
+        let c_root_file = drive_c.join("root.sav");
+        let import_save_dir = imports.join("copy1/Title/savedata");
+        let private_dir = root.join("saves/internal");
+        fs::create_dir_all(&c_save_dir).unwrap();
+        fs::write(c_save_dir.join("slot1.sav"), b"save").unwrap();
+        fs::write(&c_root_file, b"root").unwrap();
+        fs::create_dir_all(&import_save_dir).unwrap();
+        fs::create_dir_all(&private_dir).unwrap();
+
+        let dir_target = reveal_target_dir(&c_save_dir).unwrap();
+        assert_eq!(
+            classify_android_reveal(&dir_target, &drive_c, &imports),
+            Some(AndroidRevealTarget::DriveC(PathBuf::from(
+                "users/player/AppData/Roaming/Maker/Title"
+            )))
+        );
+
+        let file_parent = reveal_target_dir(&c_save_dir.join("slot1.sav")).unwrap();
+        assert_eq!(file_parent, dir_target);
+
+        let root_parent = reveal_target_dir(&c_root_file).unwrap();
+        assert_eq!(
+            classify_android_reveal(&root_parent, &drive_c, &imports),
+            Some(AndroidRevealTarget::DriveC(PathBuf::new()))
+        );
+
+        let import_target = reveal_target_dir(&import_save_dir).unwrap();
+        assert_eq!(
+            classify_android_reveal(&import_target, &drive_c, &imports),
+            Some(AndroidRevealTarget::Import(PathBuf::from(
+                "copy1/Title/savedata"
+            )))
+        );
+
+        let external = Path::new("/storage/emulated/0/Games/Title/savedata");
+        assert_eq!(
+            classify_android_reveal(external, &drive_c, &imports),
+            Some(AndroidRevealTarget::External(external.to_path_buf()))
+        );
+
+        let private_target = reveal_target_dir(&private_dir).unwrap();
+        assert_eq!(
+            classify_android_reveal(&private_target, &drive_c, &imports),
+            None
+        );
+
+        assert_eq!(reveal_target_dir(&c_save_dir.join("missing")), None);
+
+        #[cfg(unix)]
+        {
+            let link = drive_c.join("link_out");
+            std::os::unix::fs::symlink(&private_dir, &link).unwrap();
+            assert_eq!(reveal_target_dir(&link), None);
+        }
 
         let _ = fs::remove_dir_all(root);
     }

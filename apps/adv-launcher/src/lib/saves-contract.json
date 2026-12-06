@@ -209,6 +209,7 @@
     "ResolvedLocationView": [
       "anchor",
       "bytes",
+      "canReveal",
       "enabled",
       "exists",
       "fileCount",

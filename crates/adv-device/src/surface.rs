@@ -2086,6 +2086,20 @@ impl<P: Presenter> Surfaces<P> {
             w: old.width.min(width),
             h: old.height.min(height),
         };
+        #[cfg(feature = "gpu")]
+        if self.is_native(primary) {
+            let source = self.cpu_access(primary, rect, Access::Read, m)?.clone();
+            let dst_rect = BlitRect {
+                x: i64::from(rect.x),
+                y: i64::from(rect.y),
+                w: rect.w,
+                h: rect.h,
+            };
+            self.blit_surface(&source, rect, new, dst_rect, BlitOptions::default(), m)?;
+        } else {
+            self.copy(primary, rect, new, rect, m)?;
+        }
+        #[cfg(not(feature = "gpu"))]
         self.copy(primary, rect, new, rect, m)?;
         let surface = self.surfaces.remove(&new).unwrap();
         self.surfaces.insert(primary, surface);

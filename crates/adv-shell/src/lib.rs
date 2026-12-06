@@ -48,6 +48,7 @@ pub use adv_display::plan::Placement as Scaling;
 pub use scaling::Scaling;
 pub mod overlay;
 mod performance;
+mod performance_hint;
 mod record;
 #[cfg(host_view)]
 mod session;
@@ -1676,7 +1677,7 @@ pub fn run_cli() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "android")]
-fn configure_execution_thread() -> String {
+fn configure_execution_thread(adpf_session: bool, adpf_threads: usize) -> String {
     let (result, error, nice, query_error) = unsafe {
         let tid = libc::gettid();
         let result = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -2);
@@ -1686,7 +1687,7 @@ fn configure_execution_thread() -> String {
         (result, error, nice, *libc::__errno())
     };
     format!(
-        "{{\"requested_nice\": -2, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"query_errno\": {}}}",
+        "{{\"requested_nice\": -2, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"query_errno\": {}, \"adpf_session\": {}, \"adpf_threads\": {}}}",
         if query_error == 0 {
             nice.to_string()
         } else {
@@ -1694,7 +1695,9 @@ fn configure_execution_thread() -> String {
         },
         result == 0 && query_error == 0 && nice == -2,
         error,
-        query_error
+        query_error,
+        adpf_session,
+        adpf_threads
     )
 }
 

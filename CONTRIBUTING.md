@@ -21,18 +21,11 @@ Bring your own games and keep them anywhere outside the repository. Tools find t
 
 ## Making a change
 
-- Keep a change small and about one thing. Open an issue first for a large change, a new dependency, a new crate or a change to the layering.
+- In most cases, keep a change small and about one thing. Open an issue first for a large change, a new dependency, a new crate or a change to the layering.
 - Format with `cargo fmt`. Files under `data/abi/` are generated; do not format them by hand.
 - Stage files by name. When the pre-commit check stops a commit, fix what it reports (`check.py --fix` handles formatting and generated tables); never bypass it with `--no-verify`.
 - Write commit messages in English as `type(scope): summary`, with a body that says why.
 - Name branches `<type>/<topic>`, with type one of `feat`, `fix`, `perf`, `docs`, `tools` and `debug`.
-
-### Several tasks at once
-
-- Give each task its own worktree and branch, and each worktree its own Cargo target directory.
-- Leave uncommitted changes you did not make alone: no `stash`, `checkout` or `reset` over them.
-- Do not run `cargo clean` or remove folders under `target/` that someone else made.
-- After merging, delete your branch, worktree and stashes.
 
 ## Verifying a change
 
@@ -41,15 +34,13 @@ Bring your own games and keep them anywhere outside the repository. Tools find t
 - Existing behavior does not change by accident. CI judges every change by the latest master build's [scenarios](docs/spec/README.md#scenarios). A change that means to alter pinned behavior ships a scenario that fails on master and passes with the change. `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` shows what a build keeps.
 - When a regression slips through, add a scenario that catches it, so the same kind cannot pass again.
 - The full workspace suite (`cargo test-full`) and the full sample matrix are for batched changes and baseline updates.
-- Headless checks are yours to run. The felt experience in a window, such as stutter, audio and input response, is confirmed by a person.
-- Report compatibility by stage, separately for each engine and entry path: S1 starts and logs its first gap, S2 the title screen responds, S3 sound and basic play work, S4 a chapter finishes. A smoke run that draws frames proves only S1.
+- Report compatibility separately for each engine and entry path. A game's compatibility adaptation counts as initially complete if and only if it plays normally through at least one full chapter (or longer), audio and video (if any) play normally, and menus, controls, and save/load interactions work properly.
 - Widen an API's implementation only on evidence of a real call or an observable difference. A static import, a DLL name or an optional probe is not evidence.
-- Back a speed claim with its mechanism and with counts that do not depend on machine load, such as retired instructions, host calls, work per frame or generated code bytes. Timing two builds against each other is not evidence. Headless throughput is not the felt experience.
-- Say in the pull request how you verified the change and what still needs a person.
+- Back a speed claim with its mechanism and with counts that do not depend on machine load, such as retired instructions, host calls, work per frame or generated code bytes. Timing two builds against each other is not evidence.
 
 ## Switches
 
-A merged change is on by default; there is no off-by-default feature, experiment or option. Comparison, diagnostic and fixture switches are the exceptions, as [docs/configuration.md](docs/configuration.md) describes. Turning a change on by default needs benefit data and no growth in the known-failure list. If a change should not be on, remove it, or say what evidence is missing.
+Merged changes should be on by default, unless agreed to be an optional interactive feature. We don't merge off-by-default non-interactive features, experiments, or options—the only exceptions are comparison, diagnostic, and fixture switches, as described in [docs/configuration.md](docs/configuration.md). Turning a change on by default requires evidence of benefit and no growth in the known-failure list. If a change isn't ready to be on, remove it, or hold off on merging and note what evidence is still missing.
 
 ## Documentation
 

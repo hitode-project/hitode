@@ -811,7 +811,6 @@ impl PeriodEstimator {
 pub(crate) fn request_vsync(next: Option<Instant>, pending: bool) -> bool {
     !pending && next.is_some_and(|next| next <= Instant::now())
 }
-
 /// Idle-hysteresis controller for Apple `CADisplayLink` keep-alive.
 ///
 /// Keeps the display link active across frame bursts (including frames that
@@ -877,6 +876,53 @@ impl DisplayLinkHysteresis {
     #[cfg(test)]
     pub(crate) fn is_running(&self) -> bool {
         self.running
+    }
+}
+
+/// Recovers Android's Choreographer frame clock when an older or power-saving
+/// compositor stalls or drops a posted vsync callback while a frame is waiting.
+/// Healthy displays answer within one refresh (~4–33 ms), so this watchdog
+/// stays silent on modern devices and disarms completely while idle.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+pub(crate) struct VsyncWatchdog {
+    generation: u64,
+    armed_at: Option<Instant>,
+}
+#[cfg(any(target_os = "android", test))]
+impl VsyncWatchdog {
+    pub(crate) const STALL_TIMEOUT: Duration = Duration::from_millis(120);
+
+    pub(crate) fn on_post(&mut self, now: Instant, waiting: bool) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed_at = waiting.then_some(now);
+        self.generation
+    }
+
+    pub(crate) fn note_waiting(&mut self, now: Instant) {
+        self.armed_at.get_or_insert(now);
+    }
+
+    pub(crate) fn on_callback(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.armed_at = None;
+        true
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.armed_at.map(|at| at + Self::STALL_TIMEOUT)
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        self.armed_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= Self::STALL_TIMEOUT)
+    }
+
+    pub(crate) fn recover(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed_at = None;
     }
 }
 impl Drop for Ui {
@@ -1348,5 +1394,42 @@ mod tests {
         // Mouse button state flags never alias modifier keys.
         update_keys(&keys, 0x201, 0x10, 0);
         assert_eq!(keys.get(0xa0), 0);
+    }
+    // spec: AND-APP-10, HOST-SES-2
+    #[test]
+    fn vsync_watchdog_stays_silent_when_healthy_and_recovers_stalled_callbacks() {
+        let mut watchdog = VsyncWatchdog::default();
+        assert_eq!(watchdog.deadline(), None);
+
+        // Background probes without a waiting frame never arm the watchdog.
+        let t0 = Instant::now();
+        let probe = watchdog.on_post(t0, false);
+        assert_eq!(watchdog.deadline(), None);
+        assert!(!watchdog.expired(t0 + VsyncWatchdog::STALL_TIMEOUT * 2));
+        // If a frame arrives while the probe is in flight, the deadline arms.
+        watchdog.note_waiting(t0 + Duration::from_millis(5));
+        assert_eq!(
+            watchdog.deadline(),
+            Some(t0 + Duration::from_millis(5) + VsyncWatchdog::STALL_TIMEOUT)
+        );
+        // A healthy callback completes before timeout and disarms.
+        assert!(watchdog.on_callback(probe));
+        assert_eq!(watchdog.deadline(), None);
+
+        // A stalled waiting callback expires once STALL_TIMEOUT elapses; after
+        // recovery, the late stale callback is rejected and never clears state.
+        let t1 = t0 + Duration::from_millis(20);
+        let stalled = watchdog.on_post(t1, true);
+        assert!(!watchdog.expired(t1 + VsyncWatchdog::STALL_TIMEOUT - Duration::from_millis(1)));
+        assert!(watchdog.expired(t1 + VsyncWatchdog::STALL_TIMEOUT));
+        watchdog.recover();
+        assert_eq!(watchdog.deadline(), None);
+        assert!(!watchdog.on_callback(stalled));
+
+        let next = watchdog.on_post(t1 + VsyncWatchdog::STALL_TIMEOUT, true);
+        assert_ne!(next, stalled);
+        assert!(!watchdog.on_callback(stalled));
+        assert!(watchdog.on_callback(next));
+        assert_eq!(watchdog.deadline(), None);
     }
 }

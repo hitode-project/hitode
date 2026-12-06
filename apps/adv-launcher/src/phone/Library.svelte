@@ -247,7 +247,9 @@
               {/if}
             {/snippet}
           </Cover>
-          <span class="ttl" lang="ja">{game.title}</span>
+          <span class="names">
+            <span class="ttl" lang="ja">{game.title}</span>
+          </span>
         </button>
       {/each}
     </div>
@@ -546,16 +548,25 @@
     opacity: 0;
     transition-duration: 0.08s;
   }
-  .ttl {
-    min-height: 32px;
+  .names {
+    /* Even height so rows stay uniform while keeping .ttl free of min-height. */
+    min-height: 3em;
     font-size: 12px;
-    line-height: 16px;
+    line-height: 1.5;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .ttl {
+    flex: 0 0 auto;
+    max-height: 3em;
     color: var(--fg);
     display: -webkit-box;
     line-clamp: 2;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    text-overflow: ellipsis;
     word-break: break-word;
   }
   .card.gone .ttl {

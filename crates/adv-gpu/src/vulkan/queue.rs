@@ -24,49 +24,57 @@ pub(super) struct State {
     callbacks: Vec<(u64, Callback)>,
     pub(super) pools: Vec<encode::Commands>,
     fences: Vec<vk::Fence>,
-    /// Fences currently blocked in `vkWaitForFences` (by waiter thread or
-    /// foreground `Queue::wait`), with active waiter count and retired flag.
-    /// Fences are externally synchronized, so retiring a waited fence defers
-    /// its reset and reuse until the final waiter finishes.
-    waiting_fences: Vec<(vk::Fence, usize, bool)>,
+    /// Fences currently blocked on by `wait_oldest` or `Queue::wait`. Fences
+    /// are externally synchronized, so retiring a waited fence defers reset
+    /// until its last waiter returns.
+    waiting: Vec<WaitingFence>,
     #[cfg(target_os = "android")]
     sync: present::Semaphores,
+}
+struct WaitingFence {
+    fence: vk::Fence,
+    waiters: u32,
+    retired: bool,
 }
 impl State {
     fn begin_fence_wait(&mut self, fence: vk::Fence) {
         if fence == vk::Fence::null() {
             return;
         }
-        if let Some((_, count, _)) = self.waiting_fences.iter_mut().find(|(f, _, _)| *f == fence) {
-            *count += 1;
+        if let Some(entry) = self.waiting.iter_mut().find(|w| w.fence == fence) {
+            entry.waiters += 1;
         } else {
-            self.waiting_fences.push((fence, 1, false));
+            self.waiting.push(WaitingFence {
+                fence,
+                waiters: 1,
+                retired: false,
+            });
         }
     }
-
-    fn end_fence_wait(&mut self, fence: vk::Fence) -> bool {
-        if fence == vk::Fence::null() {
-            return false;
-        }
-        let Some(pos) = self.waiting_fences.iter().position(|(f, _, _)| *f == fence) else {
-            return false;
-        };
-        let (_, count, retired) = &mut self.waiting_fences[pos];
-        *count -= 1;
-        if *count == 0 {
-            let should_recycle = *retired;
-            self.waiting_fences.swap_remove(pos);
-            should_recycle
+    /// Marks `fence` retired if any waiter holds it; returns `true` when the
+    /// caller must leave reset/recycling to the last waiter.
+    fn defer_fence_retire(&mut self, fence: vk::Fence) -> bool {
+        if let Some(entry) = self.waiting.iter_mut().find(|w| w.fence == fence) {
+            entry.retired = true;
+            true
         } else {
             false
         }
     }
-
-    fn mark_fence_retired(&mut self, fence: vk::Fence) -> bool {
-        if let Some((_, _, retired)) = self.waiting_fences.iter_mut().find(|(f, _, _)| *f == fence)
-        {
-            *retired = true;
-            true
+    /// Finishes one wait on `fence`; returns `true` when this was the last
+    /// waiter and `fence` was already retired while waited on.
+    fn end_fence_wait(&mut self, fence: vk::Fence) -> bool {
+        if fence == vk::Fence::null() {
+            return false;
+        }
+        let i = self
+            .waiting
+            .iter()
+            .position(|w| w.fence == fence)
+            .expect("balanced fence wait");
+        self.waiting[i].waiters -= 1;
+        if self.waiting[i].waiters == 0 {
+            self.waiting.swap_remove(i).retired
         } else {
             false
         }
@@ -98,7 +106,7 @@ impl Queue {
                 callbacks: Vec::new(),
                 pools: Vec::new(),
                 fences: Vec::new(),
-                waiting_fences: Vec::new(),
+                waiting: Vec::new(),
                 #[cfg(target_os = "android")]
                 sync: present::Semaphores::default(),
             }),
@@ -526,7 +534,7 @@ impl Shared {
                     self.descriptors.lock().unwrap().push(arena);
                 }
                 let fence = submission.fence;
-                if fence != vk::Fence::null() && !state.mark_fence_retired(fence) {
+                if fence != vk::Fence::null() && !state.defer_fence_retire(fence) {
                     self.context
                         .result(unsafe { self.context.device.reset_fences(&[fence]) })?;
                     state.fences.push(fence);

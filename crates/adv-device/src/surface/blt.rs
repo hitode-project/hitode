@@ -380,14 +380,21 @@ impl<P: Presenter> Surfaces<P> {
                     },
                     conversion: rules.conversion(src.format, destination_format)?,
                 };
+                let src_format = src.format;
                 #[cfg(feature = "gpu")]
-                if self.surfaces[&source.id].residency.gpu_current(source.rect)
-                    && self.surfaces[&destination.id]
-                        .residency
-                        .gpu_current(destination.rect)
                 {
-                    self.blt_gpu(source, destination, params, memory)?;
-                    return Ok(destination.rect);
+                    let src_gpu = self.surfaces[&source.id].residency.gpu_current(source.rect);
+                    let dst_residency = &self.surfaces[&destination.id].residency;
+                    let dst_gpu = dst_residency.gpu_current(destination.rect);
+                    let promote_dst = !src_format.indexed()
+                        && !destination_format.indexed()
+                        && (self.primary == Some(destination.id)
+                            || dst_residency.gpu.is_some()
+                            || destination.memory == MemoryClass::Video);
+                    if src_gpu && (dst_gpu || promote_dst) {
+                        self.blt_gpu(source, destination, params, memory)?;
+                        return Ok(destination.rect);
+                    }
                 }
                 Ok(self.blt_cpu(source, destination, params, memory)?)
             }

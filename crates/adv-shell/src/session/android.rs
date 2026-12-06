@@ -33,6 +33,11 @@ fn instant_from_monotonic(frame_ns: i64) -> Instant {
 
 const API29_MAX_PROBES: u8 = 4;
 
+struct FrameToken {
+    driver: Weak<Driver>,
+    generation: u64,
+}
+
 pub(super) struct MainLoop {
     looper: NonNull<ALooper>,
     timer: OwnedFd,
@@ -43,6 +48,7 @@ pub(super) struct MainLoop {
     probes: Cell<u8>,
     pacer: RefCell<crate::frontend::RefreshPacer>,
     estimator: RefCell<crate::frontend::PeriodEstimator>,
+    watchdog: RefCell<crate::frontend::VsyncWatchdog>,
     unregister: Option<RateHook>,
     driver: Weak<Driver>,
 }
@@ -88,6 +94,7 @@ impl MainLoop {
                 driver.view.cadence_origin.clone(),
             )),
             estimator: RefCell::default(),
+            watchdog: RefCell::default(),
             unregister: (!register.is_null() && !unregister.is_null())
                 .then(|| unsafe { std::mem::transmute::<*mut c_void, RateHook>(unregister) }),
             driver: Rc::downgrade(driver),
@@ -123,20 +130,50 @@ impl MainLoop {
     fn post_frame(&self) {
         self.pending.set(true);
         self.estimator.borrow_mut().on_post(monotonic_ns());
+        let generation = self
+            .watchdog
+            .borrow_mut()
+            .on_post(Instant::now(), self.frame_waiting.get());
         // One Weak token survives teardown until the uncancellable callback.
-        let data = Box::into_raw(Box::new(self.driver.clone())).cast();
+        let data = Box::into_raw(Box::new(FrameToken {
+            driver: self.driver.clone(),
+            generation,
+        }))
+        .cast();
         unsafe {
             AChoreographer_postFrameCallback64(self.choreographer, Some(frame_callback), data);
         }
+    }
+    fn recover_stalled_vsync(&self) -> bool {
+        if !self.pending.get() || !self.frame_waiting.get() {
+            return false;
+        }
+        let mut watchdog = self.watchdog.borrow_mut();
+        if !watchdog.expired(Instant::now()) {
+            return false;
+        }
+        watchdog.recover();
+        drop(watchdog);
+        self.pending.set(false);
+        self.frame_waiting.set(false);
+        log::debug!("Android Choreographer callback stalled; recovering refresh clock");
+        true
     }
     pub(super) fn arm(&self, next: Option<Instant>, frame: bool) -> Result<(), String> {
         let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
         if frame {
             self.frame_waiting.set(true);
+            if self.pending.get() {
+                self.watchdog.borrow_mut().note_waiting(Instant::now());
+            }
         }
         if crate::frontend::request_vsync(frame.then(Instant::now), self.pending.get()) {
             self.post_frame();
         }
+        let next = match (next, self.watchdog.borrow().deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if let Some(next) = next {
             let delay = next.saturating_duration_since(Instant::now());
             spec.it_value.tv_sec = delay.as_secs() as libc::time_t;
@@ -168,13 +205,28 @@ unsafe extern "C" fn fd_callback(fd: i32, _: i32, data: *mut c_void) -> i32 {
             libc::read(fd, (&mut count as *mut u64).cast(), 8);
         }
     }
+    let recovered = driver
+        .main_loop
+        .borrow()
+        .as_ref()
+        .is_some_and(MainLoop::recover_stalled_vsync);
+    if recovered {
+        driver.refreshed();
+    }
     driver.drive();
     1
 }
 unsafe extern "C" fn frame_callback(frame_ns: i64, data: *mut c_void) {
-    let weak = unsafe { Box::from_raw(data as *mut Weak<Driver>) };
-    if let Some(driver) = weak.upgrade() {
-        let counted = driver.main_loop.borrow().as_ref().is_some_and(|main_loop| {
+    let token = unsafe { Box::from_raw(data as *mut FrameToken) };
+    if let Some(driver) = token.driver.upgrade() {
+        let handled = driver.main_loop.borrow().as_ref().and_then(|main_loop| {
+            if !main_loop
+                .watchdog
+                .borrow_mut()
+                .on_callback(token.generation)
+            {
+                return None;
+            }
             main_loop.pending.set(false);
             let period = {
                 let mut estimator = main_loop.estimator.borrow_mut();
@@ -215,12 +267,14 @@ unsafe extern "C" fn frame_callback(frame_ns: i64, data: *mut c_void) {
                 main_loop.probes.set(main_loop.probes.get() + 1);
                 main_loop.post_frame();
             }
-            counted
+            Some(counted)
         });
-        if counted {
-            driver.refreshed();
+        if let Some(counted) = handled {
+            if counted {
+                driver.refreshed();
+            }
+            driver.drive();
         }
-        driver.drive();
     }
 }
 unsafe extern "C" fn rate_callback(period: i64, data: *mut c_void) {

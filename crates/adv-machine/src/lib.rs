@@ -18,6 +18,7 @@ pub mod exception;
 pub mod ext;
 pub mod frame_budget;
 mod frame_load;
+pub use frame_load::FrameWork;
 pub mod frame_spin;
 mod guest_words;
 #[cfg(test)]
@@ -218,6 +219,9 @@ pub struct Sys {
     pub scheduling: scheduling::SchedulingStats,
     /// The host display's frame clock for frame spins (PROC-CLOCK-4).
     frame_pacer: Option<Arc<dyn frame_spin::FramePacer>>,
+    /// Host observer notified once on each completed frame with its real
+    /// non-idle owner work duration.
+    frame_observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>,
     offer_input: Option<(Arc<KeyState>, Arc<HeldListener>)>,
     /// Owner work per frame, which selects loop splitting (PROC-MACH-1).
     load: frame_load::FrameLoad,
@@ -354,6 +358,11 @@ impl Sys {
             self.offer_input = Some((keys, listener));
         }
         self.publish_split();
+    }
+
+    /// Install an observer invoked once at every committed frame boundary.
+    pub fn set_frame_observer(&mut self, observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>) {
+        self.frame_observer = observer;
     }
 
     fn publish_offer_policy(&mut self, computation: bool) {
@@ -1132,7 +1141,10 @@ impl Sys {
         if let Some(budget) = &mut self.stats.frame_budget {
             budget.mark_frame(u64::from(self.completed_frames));
         }
-        let work = self.load.frame(std::time::Instant::now());
+        let (work, actual) = self.load.frame(std::time::Instant::now());
+        if let Some(observer) = &self.frame_observer {
+            observer(actual);
+        }
         self.publish_split();
         self.schedule_trace.event(
             "frame",
@@ -2459,6 +2471,7 @@ impl<B: Backend> Machine<B> {
             frame: 0,
             completed_frames: 0,
             frame_pacer: None,
+            frame_observer: None,
             offer_input: None,
             load: frame_load::FrameLoad::default(),
             offer: Sys::new_offer(),
@@ -2654,6 +2667,8 @@ impl<B: Backend> Machine<B> {
                 .as_ref()
                 .map(|(keys, _)| keys.clone()),
         );
+        self.sys
+            .set_frame_observer(parent.sys.frame_observer.clone());
     }
 
     pub fn set_frame_handoff(&mut self, required: bool) {

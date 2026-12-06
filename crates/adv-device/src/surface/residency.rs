@@ -277,20 +277,32 @@ impl<P: Presenter> Surfaces<P> {
                 ticket.take_completion_job().unwrap()();
                 let pixels = ticket.poll().unwrap().map_err(gpu_error)?;
                 let bytes = layout.format.bytes() as usize;
-                let mut rows = pixels.as_chunks::<4>().0.iter();
+                let mut offset = 0usize;
                 let mut row = Vec::new();
                 for part in parts {
-                    for y in part.y..part.y + part.h {
-                        row.clear();
-                        for pixel in rows.by_ref().take(part.w as usize) {
-                            if entry.packed_color[0] != 0 {
-                                let raw = super::render::pack_color(*pixel, entry.packed_color);
-                                row.extend_from_slice(&raw.to_le_bytes());
-                            } else {
-                                row.extend_from_slice(&pixel[..bytes]);
-                            }
+                    let row_src_bytes = part.w as usize * 4;
+                    if entry.packed_color[0] == 0 && bytes == 4 {
+                        for y in part.y..part.y + part.h {
+                            let end = offset + row_src_bytes;
+                            layout.write_pixels(memory, part.x, y, &pixels[offset..end])?;
+                            offset = end;
                         }
-                        layout.write_pixels(memory, part.x, y, &row)?;
+                    } else {
+                        row.reserve(part.w as usize * bytes);
+                        for y in part.y..part.y + part.h {
+                            let end = offset + row_src_bytes;
+                            row.clear();
+                            for pixel in pixels[offset..end].as_chunks::<4>().0 {
+                                if entry.packed_color[0] != 0 {
+                                    let raw = super::render::pack_color(*pixel, entry.packed_color);
+                                    row.extend_from_slice(&raw.to_le_bytes());
+                                } else {
+                                    row.extend_from_slice(&pixel[..bytes]);
+                                }
+                            }
+                            layout.write_pixels(memory, part.x, y, &row)?;
+                            offset = end;
+                        }
                     }
                 }
                 Ok::<(), String>(())
@@ -301,19 +313,12 @@ impl<P: Presenter> Surfaces<P> {
         Ok(&entry.layout)
     }
 
-    /// Obtain the current GPU copy, uploading only the requested stale cells.
-    /// Packed render targets use a blendable packed attachment or BGRA backing.
+    /// Attach a GPU backing image if `id` does not have one yet.
     #[cfg(feature = "gpu")]
-    pub fn gpu_access(
-        &mut self,
-        id: u32,
-        rect: Rect,
-        access: Access,
-        memory: &dyn SurfaceMemory,
-    ) -> Result<Image, String> {
+    pub(super) fn ensure_gpu(&mut self, id: u32) -> Result<(), String> {
         let entry = self.surfaces.get_mut(&id).ok_or("unknown surface")?;
-        let layout = &entry.layout;
         if entry.residency.gpu.is_none() {
+            let layout = &entry.layout;
             let image = match self
                 .gpu
                 .packed_target(layout.width, layout.height, entry.packed_color)
@@ -331,33 +336,67 @@ impl<P: Presenter> Surfaces<P> {
                 .residency
                 .attach_gpu((layout.width, layout.height), image);
         }
+        Ok(())
+    }
+
+    /// Obtain the current GPU copy, uploading only the requested stale cells.
+    /// Packed render targets use a blendable packed attachment or BGRA backing.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_access(
+        &mut self,
+        id: u32,
+        rect: Rect,
+        access: Access,
+        memory: &dyn SurfaceMemory,
+    ) -> Result<Image, String> {
+        self.ensure_gpu(id)?;
+        let entry = self.surfaces.get_mut(&id).ok_or("unknown surface")?;
+        let layout = &entry.layout;
         entry.residency.gpu_access(rect, access, |image, parts| {
             let bytes = layout.format.bytes() as usize;
             let native = image.packed_attachment_format();
             let pitch = if native.is_some() { 2 } else { 4 };
+            let direct_bgra = native.is_none() && entry.packed_color[0] == 0 && bytes == 4;
             let mut pixels = Vec::new();
             for part in parts {
+                if direct_bgra && !layout.bottom_up && part.x == 0 && layout.pitch == part.w * 4 {
+                    let len = (part.w * part.h * 4) as usize;
+                    let raw = memory.read(layout.row(0, part.y), len)?;
+                    self.gpu
+                        .upload(image, *part, part.w * 4, &raw)
+                        .map_err(gpu_error)?;
+                    continue;
+                }
+                let needed = (part.w * part.h * pitch) as usize;
                 pixels.clear();
-                for y in part.y..part.y + part.h {
-                    let row = layout.read_pixels(memory, part.x, y, part.w)?;
-                    for pixel in row.chunks_exact(bytes) {
-                        if let Some(format) = native {
-                            let raw = u16::from_le_bytes(pixel.try_into().unwrap());
-                            let native = if format == adv_gpu::Format::Abgr4Unorm {
-                                raw.rotate_left(4)
+                pixels.reserve(needed);
+                if direct_bgra {
+                    for y in part.y..part.y + part.h {
+                        let row = layout.read_pixels(memory, part.x, y, part.w)?;
+                        pixels.extend_from_slice(&row);
+                    }
+                } else {
+                    for y in part.y..part.y + part.h {
+                        let row = layout.read_pixels(memory, part.x, y, part.w)?;
+                        for pixel in row.chunks_exact(bytes) {
+                            if let Some(format) = native {
+                                let raw = u16::from_le_bytes(pixel.try_into().unwrap());
+                                let native = if format == adv_gpu::Format::Abgr4Unorm {
+                                    raw.rotate_left(4)
+                                } else {
+                                    raw
+                                };
+                                pixels.extend_from_slice(&native.to_le_bytes());
+                            } else if entry.packed_color[0] != 0 {
+                                let raw = u16::from_le_bytes(pixel.try_into().unwrap());
+                                pixels.extend_from_slice(&super::render::unpack_color(
+                                    raw,
+                                    entry.packed_color,
+                                ));
                             } else {
-                                raw
-                            };
-                            pixels.extend_from_slice(&native.to_le_bytes());
-                        } else if entry.packed_color[0] != 0 {
-                            let raw = u16::from_le_bytes(pixel.try_into().unwrap());
-                            pixels.extend_from_slice(&super::render::unpack_color(
-                                raw,
-                                entry.packed_color,
-                            ));
-                        } else {
-                            pixels.extend_from_slice(pixel);
-                            pixels.resize(pixels.len() + 4 - bytes, 0);
+                                pixels.extend_from_slice(pixel);
+                                pixels.resize(pixels.len() + 4 - bytes, 0);
+                            }
                         }
                     }
                 }

@@ -319,6 +319,14 @@ pub(crate) async fn reveal_import(
     reveal_directory(app, relative, "revealImport").await
 }
 
+/// Opens a folder under drive C: in Hitode's `DriveProvider` root.
+pub(crate) async fn reveal_drive_folder(
+    app: &AppHandle,
+    relative: &std::path::Path,
+) -> Result<(), String> {
+    reveal_directory(app, relative, "revealDriveFolder").await
+}
+
 async fn reveal_directory(
     app: &AppHandle,
     relative: &std::path::Path,
