@@ -93,43 +93,62 @@ pub(super) fn render(
         return Outcome::Return(0);
     };
     let attr = env.cpu.read_u32(dc + layout::dc::attr).unwrap();
-    let mut request = font_request(env, hdc);
+    let mut request = font_request_for_dc(env, dc);
     let align = u32::from(env.cpu.read_u16(attr + layout::attr::text_align).unwrap());
     let matrix = matrix(env, dc);
     let text = &mut env.ext.get_mut::<Fonts>().text;
     let Ok(metrics) = text.metrics(&request) else {
         return Outcome::Return(0);
     };
-    let extra = env.cpu.read_u32(attr + layout::attr::char_extra).unwrap() as i32;
-    let justify = env.cpu.read_u32(dc + layout::dc::breakExtra).unwrap() as i32;
-    let rem = env.cpu.read_u32(dc + layout::dc::breakRem).unwrap() as i32;
     let indices = flags & 0x10 != 0;
-    let positions = match driver::positions(env, &request, units, indices, extra, justify, rem) {
-        Ok((p, _)) => p,
-        Err(_) => return Outcome::Return(0),
-    };
+    let mut codes = Vec::with_capacity(units.len());
+    if indices {
+        codes.extend(units.iter().enumerate().map(|(i, &u)| (i, u32::from(u))));
+    } else {
+        let mut i = 0;
+        for scalar in char::decode_utf16(units.iter().copied()) {
+            let Ok(c) = scalar else {
+                return Outcome::Return(0);
+            };
+            codes.push((i, u32::from(c)));
+            i += c.len_utf16();
+        }
+    }
     let escapement = request.baseline_angle.rem_euclid(3600);
     let angle = f64::from(escapement) / 1800.0 * std::f64::consts::PI;
     let (sin, cos) = angle.sin_cos();
     let mut advance = Vec::with_capacity(units.len() + 1);
     advance.push([0.0, 0.0]);
-    let mut previous = 0;
-    for i in 0..units.len() {
-        let (x, y) = if let Some(dx) = dx {
-            if flags & 0x2000 != 0 {
+    if let Some(dx) = dx {
+        let pdy = flags & 0x2000 != 0;
+        for i in 0..units.len() {
+            let (x, y) = if pdy {
                 (dx[i * 2], dx[i * 2 + 1])
             } else {
                 (dx[i], 0)
-            }
-        } else {
-            (positions[i] - previous, 0)
+            };
+            let p = advance[i];
+            advance.push([
+                p[0] + f64::from(x) * cos - f64::from(y) * sin,
+                p[1] - f64::from(x) * sin - f64::from(y) * cos,
+            ]);
+        }
+    } else {
+        let extra = env.cpu.read_u32(attr + layout::attr::char_extra).unwrap() as i32;
+        let justify = env.cpu.read_u32(dc + layout::dc::breakExtra).unwrap() as i32;
+        let rem = env.cpu.read_u32(dc + layout::dc::breakRem).unwrap() as i32;
+        let positions = match driver::positions(env, &request, units, indices, extra, justify, rem)
+        {
+            Ok((p, _)) => p,
+            Err(_) => return Outcome::Return(0),
         };
-        previous = positions[i];
-        let p = advance[i];
-        advance.push([
-            p[0] + f64::from(x) * cos - f64::from(y) * sin,
-            p[1] - f64::from(x) * sin - f64::from(y) * cos,
-        ]);
+        let mut previous = 0;
+        for (i, &pos) in positions.iter().enumerate() {
+            let x = pos - previous;
+            previous = pos;
+            let p = advance[i];
+            advance.push([p[0] + f64::from(x) * cos, p[1] - f64::from(x) * sin]);
+        }
     }
     let total = *advance.last().unwrap();
     let mut origin = if align & 1 != 0 {
@@ -259,19 +278,6 @@ pub(super) fn render(
     // The cached glyphs include the LOGFONT orientation and DC linear transform.
     request.underline = false;
     request.strikeout = false;
-    let mut codes = Vec::with_capacity(units.len());
-    if indices {
-        codes.extend(units.iter().enumerate().map(|(i, &u)| (i, u32::from(u))));
-    } else {
-        let mut i = 0;
-        for scalar in char::decode_utf16(units.iter().copied()) {
-            let Ok(c) = scalar else {
-                return Outcome::Return(0);
-            };
-            codes.push((i, u32::from(c)));
-            i += c.len_utf16();
-        }
-    }
     let mut drawn = Vec::with_capacity(codes.len());
     for (i, unit) in codes {
         drawn.push(if indices {
@@ -657,6 +663,313 @@ fn palette_dib(env: &mut Env<'_>, dev: u32) -> bool {
         .is_ok_and(|bits| bits <= 8)
 }
 
+enum Clips {
+    One([i32; 4]),
+    Many(Vec<[i32; 4]>),
+}
+
+impl Clips {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        match self {
+            Self::One(_) => true,
+            Self::Many(rects) => rects
+                .iter()
+                .any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]),
+        }
+    }
+}
+
+/// If `q` is an axis-aligned rectangle (in either winding order), returns
+/// `[min_x, min_y, max_x, max_y]`. Matches the 4-edge ray-caster pixel-for-pixel.
+fn axis_aligned_rect(q: &[[i32; 2]; 4]) -> Option<[i32; 4]> {
+    let hv = q[0][1] == q[1][1] && q[1][0] == q[2][0] && q[2][1] == q[3][1] && q[3][0] == q[0][0];
+    let vh = q[0][0] == q[1][0] && q[1][1] == q[2][1] && q[2][0] == q[3][0] && q[3][1] == q[0][1];
+    if !hv && !vh {
+        return None;
+    }
+    Some([
+        q[0][0].min(q[2][0]),
+        q[0][1].min(q[2][1]),
+        q[0][0].max(q[2][0]),
+        q[0][1].max(q[2][1]),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_pixel(
+    bytes: &mut [u8],
+    pitch: usize,
+    first: usize,
+    origin: [i32; 2],
+    bounds: [i32; 4],
+    bpp: u32,
+    masks: [u32; 3],
+    palette: &[[u8; 3]],
+    nearest: &mut Nearest,
+    clips: &Clips,
+    x: i32,
+    y: i32,
+    rgb: [u8; 3],
+    coverage: u32,
+) {
+    if x < bounds[0] || x >= bounds[2] || y < bounds[1] || y >= bounds[3] || !clips.contains(x, y) {
+        return;
+    }
+    let x = x + origin[0];
+    let offset = (y - bounds[1]) as usize * pitch + (x as usize * bpp as usize / 8 - first);
+    let n = bpp.div_ceil(8) as usize;
+    let raw = match bpp {
+        1 => u32::from((bytes[offset] >> (7 - (x & 7))) & 1),
+        4 => u32::from((bytes[offset] >> if x & 1 == 0 { 4 } else { 0 }) & 15),
+        8 => u32::from(bytes[offset]),
+        _ => {
+            let mut v = [0; 4];
+            v[..n].copy_from_slice(&bytes[offset..offset + n]);
+            u32::from_le_bytes(v)
+        }
+    };
+    let old: [u8; 3] = if bpp <= 8 {
+        palette
+            .get(raw as usize)
+            .copied()
+            .unwrap_or(if raw == 0 { [0; 3] } else { [255; 3] })
+    } else {
+        std::array::from_fn(|i| {
+            let m = masks[i];
+            if m == 0 {
+                0
+            } else {
+                (((raw & m) >> m.trailing_zeros()) * 255 / (m >> m.trailing_zeros())) as u8
+            }
+        })
+    };
+    let rgb: [u8; 3] = std::array::from_fn(|i| {
+        ((u32::from(old[i]) * (255 - coverage) + u32::from(rgb[i]) * coverage + 127) / 255) as u8
+    });
+    let value = if bpp <= 8 {
+        nearest.index(rgb).unwrap_or(u32::from(rgb[0] >= 128))
+    } else {
+        let mut v = if bpp == 16 {
+            0
+        } else {
+            raw & !(masks[0] | masks[1] | masks[2])
+        };
+        for (m, c) in masks.into_iter().zip(rgb) {
+            if m != 0 {
+                let shift = m.trailing_zeros();
+                v |= (u32::from(c) * (m >> shift) / 255) << shift;
+            }
+        }
+        v
+    };
+    match bpp {
+        1 => {
+            let mask = 0x80 >> (x & 7);
+            bytes[offset] = (bytes[offset] & !mask) | if value != 0 { mask } else { 0 }
+        }
+        4 => {
+            let shift = if x & 1 == 0 { 4 } else { 0 };
+            bytes[offset] = (bytes[offset] & !(15 << shift)) | ((value as u8) << shift)
+        }
+        8 => bytes[offset] = value as u8,
+        _ => bytes[offset..offset + n].copy_from_slice(&value.to_le_bytes()[..n]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_opaque_rect(
+    bytes: &mut [u8],
+    pitch: usize,
+    first: usize,
+    origin: [i32; 2],
+    bounds: [i32; 4],
+    bpp: u32,
+    masks: [u32; 3],
+    nearest: &mut Nearest,
+    rect: [i32; 4],
+    color: [u8; 3],
+) {
+    let x0 = rect[0];
+    let y0 = rect[1];
+    let x1 = rect[2];
+    let y1 = rect[3];
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    if bpp <= 8 {
+        let value = nearest.index(color).unwrap_or(u32::from(color[0] >= 128));
+        match bpp {
+            8 => {
+                let byte = value as u8;
+                let start_x = (x0 + origin[0]) as usize - first;
+                let len = (x1 - x0) as usize;
+                for y in y0..y1 {
+                    let row_off = (y - bounds[1]) as usize * pitch + start_x;
+                    bytes[row_off..row_off + len].fill(byte);
+                }
+            }
+            4 => {
+                let nibble = value as u8;
+                for y in y0..y1 {
+                    let row_off = (y - bounds[1]) as usize * pitch;
+                    for x in x0..x1 {
+                        let gx = x + origin[0];
+                        let off = row_off + (gx as usize / 2 - first);
+                        let shift = if gx & 1 == 0 { 4 } else { 0 };
+                        bytes[off] = (bytes[off] & !(15 << shift)) | (nibble << shift);
+                    }
+                }
+            }
+            _ => {
+                let set = value != 0;
+                for y in y0..y1 {
+                    let row_off = (y - bounds[1]) as usize * pitch;
+                    for x in x0..x1 {
+                        let gx = x + origin[0];
+                        let off = row_off + (gx as usize / 8 - first);
+                        let mask = 0x80 >> (gx & 7);
+                        if set {
+                            bytes[off] |= mask;
+                        } else {
+                            bytes[off] &= !mask;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let mut encoded = 0u32;
+    for (m, c) in masks.into_iter().zip(color) {
+        if m != 0 {
+            let shift = m.trailing_zeros();
+            encoded |= (u32::from(c) * (m >> shift) / 255) << shift;
+        }
+    }
+    let n = bpp.div_ceil(8) as usize;
+    let keep_mask = if bpp == 16 {
+        0
+    } else {
+        !(masks[0] | masks[1] | masks[2])
+    };
+    let encoded_bytes = encoded.to_le_bytes();
+    let start_x = (x0 + origin[0]) as usize * n - first;
+    let count = (x1 - x0) as usize;
+    if bpp == 32 && keep_mask != 0 {
+        for y in y0..y1 {
+            let row_off = (y - bounds[1]) as usize * pitch + start_x;
+            for px in bytes[row_off..row_off + count * 4].as_chunks_mut::<4>().0 {
+                let raw = u32::from_le_bytes(*px);
+                let v = (raw & keep_mask) | encoded;
+                *px = v.to_le_bytes();
+            }
+        }
+    } else if bpp == 24 {
+        let rgb3 = [encoded_bytes[0], encoded_bytes[1], encoded_bytes[2]];
+        for y in y0..y1 {
+            let row_off = (y - bounds[1]) as usize * pitch + start_x;
+            for px in bytes[row_off..row_off + count * 3].as_chunks_mut::<3>().0 {
+                *px = rgb3;
+            }
+        }
+    } else if bpp == 16 {
+        let px2 = [encoded_bytes[0], encoded_bytes[1]];
+        for y in y0..y1 {
+            let row_off = (y - bounds[1]) as usize * pitch + start_x;
+            for px in bytes[row_off..row_off + count * 2].as_chunks_mut::<2>().0 {
+                *px = px2;
+            }
+        }
+    } else {
+        for y in y0..y1 {
+            let row_off = (y - bounds[1]) as usize * pitch + start_x;
+            for px in bytes[row_off..row_off + count * n].chunks_exact_mut(n) {
+                px.copy_from_slice(&encoded_bytes[..n]);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_polygon(
+    bytes: &mut [u8],
+    pitch: usize,
+    first: usize,
+    origin: [i32; 2],
+    bounds: [i32; 4],
+    bpp: u32,
+    masks: [u32; 3],
+    palette: &[[u8; 3]],
+    nearest: &mut Nearest,
+    clips: &Clips,
+    q: &[[i32; 2]; 4],
+    color: [u8; 3],
+) {
+    if let Some(rect) = axis_aligned_rect(q) {
+        let clipped = [
+            rect[0].max(bounds[0]),
+            rect[1].max(bounds[1]),
+            rect[2].min(bounds[2]),
+            rect[3].min(bounds[3]),
+        ];
+        if clipped[0] >= clipped[2] || clipped[1] >= clipped[3] {
+            return;
+        }
+        match clips {
+            Clips::One(_) => {
+                fill_opaque_rect(
+                    bytes, pitch, first, origin, bounds, bpp, masks, nearest, clipped, color,
+                );
+            }
+            Clips::Many(rects) => {
+                for r in rects {
+                    let sub = [
+                        clipped[0].max(r[0]),
+                        clipped[1].max(r[1]),
+                        clipped[2].min(r[2]),
+                        clipped[3].min(r[3]),
+                    ];
+                    if sub[0] < sub[2] && sub[1] < sub[3] {
+                        fill_opaque_rect(
+                            bytes, pitch, first, origin, bounds, bpp, masks, nearest, sub, color,
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let left = q.iter().map(|p| p[0]).min().unwrap().max(bounds[0]);
+    let right = q.iter().map(|p| p[0]).max().unwrap().min(bounds[2]);
+    let top = q.iter().map(|p| p[1]).min().unwrap().max(bounds[1]);
+    let bottom = q.iter().map(|p| p[1]).max().unwrap().min(bounds[3]);
+    for y in top..bottom {
+        let py = f64::from(y) + 0.5;
+        for x in left..right {
+            let mut inside = false;
+            for i in 0..4 {
+                let a = q[i];
+                let b = q[(i + 1) % 4];
+                if (f64::from(a[1]) > py) != (f64::from(b[1]) > py)
+                    && f64::from(x) + 0.5
+                        < f64::from(b[0] - a[0]) * (py - f64::from(a[1])) / f64::from(b[1] - a[1])
+                            + f64::from(a[0])
+                {
+                    inside = !inside;
+                }
+            }
+            if inside {
+                blend_pixel(
+                    bytes, pitch, first, origin, bounds, bpp, masks, palette, nearest, clips, x, y,
+                    color, 255,
+                );
+            }
+        }
+    }
+}
+
+const MAX_COMPOSE_SCRATCH_BYTES: usize = 1024 * 1024;
+
 fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
     let dib = dev + layout::dibdev::dib;
     let get = |at| env.cpu.read_u32(dib + at).unwrap();
@@ -674,25 +987,20 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
             get(layout::dib::blue_mask),
         ]
     };
-    let colors = get(layout::dib::color_table);
-    let count = get(layout::dib::color_table_size);
-    let mut table = vec![0; count as usize * 4];
-    env.cpu.read(colors, &mut table).unwrap();
-    let palette: Vec<[u8; 3]> = table
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&[b, g, r, _]| [r, g, b])
-        .collect();
     let region = env.cpu.read_u32(dev + layout::dibdev::clip).unwrap();
     let clips = if let Some(p) = object(env, region, 4) {
         let count = env.cpu.read_u32(p + layout::region::numRects).unwrap();
+        if count == 0 {
+            return Outcome::Return(1);
+        }
         let r = env.cpu.read_u32(p + layout::region::rects).unwrap();
-        (0..count)
-            .map(|i| rect(env, r + i * 16))
-            .collect::<Vec<_>>()
+        if count == 1 {
+            Clips::One(rect(env, r))
+        } else {
+            Clips::Many((0..count).map(|i| rect(env, r + i * 16)).collect())
+        }
     } else {
-        vec![[0, 0, width, height]]
+        Clips::One([0, 0, width, height])
     };
     let mut bounds = [width, height, 0, 0];
     let mut include = |r: [i32; 4]| {
@@ -728,15 +1036,57 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
         bounds[2] = bounds[2].min(r[2]);
         bounds[3] = bounds[3].min(r[3]);
     }
+    match &clips {
+        Clips::One(r) => {
+            bounds[0] = bounds[0].max(r[0]);
+            bounds[1] = bounds[1].max(r[1]);
+            bounds[2] = bounds[2].min(r[2]);
+            bounds[3] = bounds[3].min(r[3]);
+        }
+        Clips::Many(rects) => {
+            let mut clip_box = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            for r in rects {
+                clip_box[0] = clip_box[0].min(r[0]);
+                clip_box[1] = clip_box[1].min(r[1]);
+                clip_box[2] = clip_box[2].max(r[2]);
+                clip_box[3] = clip_box[3].max(r[3]);
+            }
+            bounds[0] = bounds[0].max(clip_box[0]);
+            bounds[1] = bounds[1].max(clip_box[1]);
+            bounds[2] = bounds[2].min(clip_box[2]);
+            bounds[3] = bounds[3].min(clip_box[3]);
+        }
+    }
     if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
         return Outcome::Return(1);
     }
+    let palette: Vec<[u8; 3]> = if bpp <= 8 {
+        let colors = get(layout::dib::color_table);
+        let count = get(layout::dib::color_table_size);
+        let mut table = vec![0; count as usize * 4];
+        if !table.is_empty() {
+            env.cpu.read(colors, &mut table).unwrap();
+        }
+        table
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[b, g, r, _]| [r, g, b])
+            .collect()
+    } else {
+        Vec::new()
+    };
     let origin = rect(env, dib + layout::dib::rect);
     let first = ((bounds[0] + origin[0]) as u32 * bpp / 8) as usize;
     let end = ((bounds[2] + origin[0]) as u32 * bpp).div_ceil(8) as usize;
     let pitch = end - first;
     let rows = (bounds[3] - bounds[1]) as usize;
-    let mut bytes = vec![0; pitch * rows];
+    let needed = pitch * rows;
+    let mut scratch = COMPOSE_SCRATCH.take();
+    if scratch.len() < needed {
+        scratch.resize(needed, 0);
+    }
+    let bytes = &mut scratch[..needed];
     for row in 0..rows {
         let at = bits.wrapping_add(((origin[1] + bounds[1] + row as i32) * stride) as u32)
             + first as u32;
@@ -744,130 +1094,72 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
             .read(at, &mut bytes[row * pitch..(row + 1) * pitch])
             .unwrap();
     }
-    let mut nearest = NEAREST.take();
-    nearest.adopt(&palette);
-    let mut blend = |x: i32, y: i32, rgb: [u8; 3], coverage: u32| {
-        if x < bounds[0]
-            || x >= bounds[2]
-            || y < bounds[1]
-            || y >= bounds[3]
-            || !clips
-                .iter()
-                .any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
-        {
-            return;
-        }
-        let x = x + origin[0];
-        let offset = (y - bounds[1]) as usize * pitch + (x as usize * bpp as usize / 8 - first);
-        let n = bpp.div_ceil(8) as usize;
-        let raw = match bpp {
-            1 => u32::from((bytes[offset] >> (7 - (x & 7))) & 1),
-            4 => u32::from((bytes[offset] >> if x & 1 == 0 { 4 } else { 0 }) & 15),
-            8 => u32::from(bytes[offset]),
-            _ => {
-                let mut v = [0; 4];
-                v[..n].copy_from_slice(&bytes[offset..offset + n]);
-                u32::from_le_bytes(v)
-            }
-        };
-        let old: [u8; 3] = if bpp <= 8 {
-            palette
-                .get(raw as usize)
-                .copied()
-                .unwrap_or(if raw == 0 { [0; 3] } else { [255; 3] })
-        } else {
-            std::array::from_fn(|i| {
-                let m = masks[i];
-                if m == 0 {
-                    0
-                } else {
-                    (((raw & m) >> m.trailing_zeros()) * 255 / (m >> m.trailing_zeros())) as u8
-                }
-            })
-        };
-        let rgb: [u8; 3] = std::array::from_fn(|i| {
-            ((u32::from(old[i]) * (255 - coverage) + u32::from(rgb[i]) * coverage + 127) / 255)
-                as u8
-        });
-        let value = if bpp <= 8 {
-            nearest.index(rgb).unwrap_or(u32::from(rgb[0] >= 128))
-        } else {
-            let mut v = if bpp == 16 {
-                0
-            } else {
-                raw & !(masks[0] | masks[1] | masks[2])
-            };
-            for (m, c) in masks.into_iter().zip(rgb) {
-                if m != 0 {
-                    let shift = m.trailing_zeros();
-                    v |= (u32::from(c) * (m >> shift) / 255) << shift;
-                }
-            }
-            v
-        };
-        match bpp {
-            1 => {
-                let mask = 0x80 >> (x & 7);
-                bytes[offset] = (bytes[offset] & !mask) | if value != 0 { mask } else { 0 }
-            }
-            4 => {
-                let shift = if x & 1 == 0 { 4 } else { 0 };
-                bytes[offset] = (bytes[offset] & !(15 << shift)) | ((value as u8) << shift)
-            }
-            8 => bytes[offset] = value as u8,
-            _ => bytes[offset..offset + n].copy_from_slice(&value.to_le_bytes()[..n]),
-        }
+    let mut nearest = if bpp <= 8 {
+        let mut n = NEAREST.take();
+        n.adopt(&palette);
+        n
+    } else {
+        Nearest::default()
     };
     for (q, color) in &run.fills {
-        let top = q.iter().map(|p| p[1]).min().unwrap().max(bounds[1]);
-        let bottom = q.iter().map(|p| p[1]).max().unwrap().min(bounds[3]);
-        for y in top..bottom {
-            for x in bounds[0]..bounds[2] {
-                let mut inside = false;
-                for i in 0..4 {
-                    let a = q[i];
-                    let b = q[(i + 1) % 4];
-                    let py = f64::from(y) + 0.5;
-                    if (f64::from(a[1]) > py) != (f64::from(b[1]) > py)
-                        && f64::from(x) + 0.5
-                            < f64::from(b[0] - a[0]) * (py - f64::from(a[1]))
-                                / f64::from(b[1] - a[1])
-                                + f64::from(a[0])
-                    {
-                        inside = !inside;
-                    }
-                }
-                if inside {
-                    blend(x, y, *color, 255);
-                }
-            }
-        }
+        fill_polygon(
+            bytes,
+            pitch,
+            first,
+            [origin[0], origin[1]],
+            bounds,
+            bpp,
+            masks,
+            &palette,
+            &mut nearest,
+            &clips,
+            q,
+            *color,
+        );
     }
     for (g, p) in &run.glyphs {
         let GlyphData::Bitmap(data) = &g.data else {
             continue;
         };
         let m = g.metrics;
-        let pitch = if run.mono {
+        let g_pitch = if run.mono {
             (m.width.div_ceil(8) + 3) & !3
         } else {
             (m.width + 3) & !3
         } as usize;
-        for y in 0..m.height as usize {
-            for x in 0..m.width as usize {
+        let gx0 = p[0] + m.origin_x;
+        let gy0 = p[1] - m.origin_y;
+        let x_start = (bounds[0] - gx0).max(0) as usize;
+        let x_end = (bounds[2] - gx0).min(m.width as i32).max(0) as usize;
+        let y_start = (bounds[1] - gy0).max(0) as usize;
+        let y_end = (bounds[3] - gy0).min(m.height as i32).max(0) as usize;
+        for y in y_start..y_end {
+            let dy = gy0 + y as i32;
+            let row_off = y * g_pitch;
+            for x in x_start..x_end {
                 let value = if run.mono {
-                    if data[y * pitch + x / 8] & (0x80 >> (x & 7)) != 0 {
+                    if data[row_off + x / 8] & (0x80 >> (x & 7)) != 0 {
                         255
                     } else {
                         0
                     }
                 } else {
-                    (u32::from(data[y * pitch + x]) * 255 + 32) / 64
+                    (u32::from(data[row_off + x]) * 255 + 32) / 64
                 };
                 if value != 0 {
-                    blend(
-                        p[0] + m.origin_x + x as i32,
-                        p[1] - m.origin_y + y as i32,
+                    blend_pixel(
+                        bytes,
+                        pitch,
+                        first,
+                        [origin[0], origin[1]],
+                        bounds,
+                        bpp,
+                        masks,
+                        &palette,
+                        &mut nearest,
+                        &clips,
+                        gx0 + x as i32,
+                        dy,
                         run.foreground,
                         value,
                     );
@@ -875,13 +1167,18 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
             }
         }
     }
-    NEAREST.set(nearest);
+    if bpp <= 8 {
+        NEAREST.set(nearest);
+    }
     for row in 0..rows {
         let at = bits.wrapping_add(((origin[1] + bounds[1] + row as i32) * stride) as u32)
             + first as u32;
         env.cpu
             .write(at, &bytes[row * pitch..(row + 1) * pitch])
             .unwrap();
+    }
+    if scratch.capacity() <= MAX_COMPOSE_SCRATCH_BYTES {
+        COMPOSE_SCRATCH.set(scratch);
     }
     Outcome::Return(1)
 }
@@ -951,6 +1248,7 @@ impl Nearest {
 
 thread_local! {
     static NEAREST: std::cell::Cell<Nearest> = std::cell::Cell::default();
+    static COMPOSE_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 pub(super) fn rule(
@@ -1186,12 +1484,12 @@ fn fill_driver(
     if points.len() < 3 {
         return Outcome::Return(1);
     }
+    let base = win32u_base(env).unwrap();
     let image = env
         .ext
         .get::<adv_nt::identity::Images>()
         .0
-        .values()
-        .find(|m| m.name == "win32u.so")
+        .get(&base)
         .unwrap();
     let table = image.table().unwrap();
     let entry = |name| image.base + table.named(name).unwrap().rva;
@@ -1328,5 +1626,145 @@ mod nearest_tests {
         let palette = [[10, 10, 10], [30, 30, 30], [10, 10, 10]];
         assert_eq!(nearest(&palette, [20, 20, 20]), Some(0));
         assert_eq!(nearest(&[], [20, 20, 20]), None);
+    }
+
+    #[test]
+    fn fill_polygon_axis_aligned_fast_path_is_pixel_identical_to_ray_caster() {
+        use super::{Clips, blend_pixel, fill_polygon};
+
+        #[allow(clippy::too_many_arguments)]
+        fn reference_raycast(
+            bytes: &mut [u8],
+            pitch: usize,
+            first: usize,
+            origin: [i32; 2],
+            bounds: [i32; 4],
+            bpp: u32,
+            masks: [u32; 3],
+            palette: &[[u8; 3]],
+            nearest: &mut Nearest,
+            clips: &Clips,
+            q: &[[i32; 2]; 4],
+            color: [u8; 3],
+        ) {
+            let top = q.iter().map(|p| p[1]).min().unwrap().max(bounds[1]);
+            let bottom = q.iter().map(|p| p[1]).max().unwrap().min(bounds[3]);
+            for y in top..bottom {
+                for x in bounds[0]..bounds[2] {
+                    let mut inside = false;
+                    for i in 0..4 {
+                        let a = q[i];
+                        let b = q[(i + 1) % 4];
+                        let py = f64::from(y) + 0.5;
+                        if (f64::from(a[1]) > py) != (f64::from(b[1]) > py)
+                            && f64::from(x) + 0.5
+                                < f64::from(b[0] - a[0]) * (py - f64::from(a[1]))
+                                    / f64::from(b[1] - a[1])
+                                    + f64::from(a[0])
+                        {
+                            inside = !inside;
+                        }
+                    }
+                    if inside {
+                        blend_pixel(
+                            bytes, pitch, first, origin, bounds, bpp, masks, palette, nearest,
+                            clips, x, y, color, 255,
+                        );
+                    }
+                }
+            }
+        }
+
+        let palette = cube();
+        let formats: &[(u32, [u32; 3])] = &[
+            (1, [0, 0, 0]),
+            (4, [0, 0, 0]),
+            (8, [0, 0, 0]),
+            (16, [0xf800, 0x07e0, 0x001f]),
+            (16, [0x7c00, 0x03e0, 0x001f]),
+            (24, [0xff0000, 0xff00, 0xff]),
+            (32, [0xff0000, 0xff00, 0xff]),
+        ];
+        let quads: &[[[i32; 2]; 4]] = &[
+            // Clockwise HV
+            [[3, 2], [19, 2], [19, 11], [3, 11]],
+            // Counter-clockwise VH
+            [[3, 2], [3, 11], [19, 11], [19, 2]],
+            // Reversed corners
+            [[19, 11], [3, 11], [3, 2], [19, 2]],
+            // Extending past bounds
+            [[-5, -2], [40, -2], [40, 20], [-5, 20]],
+            // Degenerate zero-width and zero-height
+            [[5, 2], [5, 2], [5, 10], [5, 10]],
+            [[2, 5], [10, 5], [10, 5], [2, 5]],
+        ];
+
+        for &(bpp, masks) in formats {
+            let bounds = [2, 1, 24, 14];
+            let origin = [3, 2];
+            let first = ((bounds[0] + origin[0]) as u32 * bpp / 8) as usize;
+            let end = ((bounds[2] + origin[0]) as u32 * bpp).div_ceil(8) as usize;
+            let pitch = end - first;
+            let rows = (bounds[3] - bounds[1]) as usize;
+            let initial: Vec<u8> = (0..pitch * rows)
+                .map(|i| (i.wrapping_mul(37) ^ 0xa5) as u8)
+                .collect();
+
+            let sub_palette: &[[u8; 3]] = match bpp {
+                1 => &palette[..2],
+                4 => &palette[..16],
+                8 => &palette,
+                _ => &[],
+            };
+            let clip_variants = [
+                Clips::One(bounds),
+                Clips::Many(vec![[4, 2, 10, 9], [12, 4, 22, 13]]),
+            ];
+            for clips in &clip_variants {
+                for q in quads {
+                    let mut fast = initial.clone();
+                    let mut slow = initial.clone();
+                    let mut n1 = Nearest::default();
+                    let mut n2 = Nearest::default();
+                    if bpp <= 8 {
+                        n1.adopt(sub_palette);
+                        n2.adopt(sub_palette);
+                    }
+                    let color = [173, 92, 41];
+                    fill_polygon(
+                        &mut fast,
+                        pitch,
+                        first,
+                        origin,
+                        bounds,
+                        bpp,
+                        masks,
+                        sub_palette,
+                        &mut n1,
+                        clips,
+                        q,
+                        color,
+                    );
+                    reference_raycast(
+                        &mut slow,
+                        pitch,
+                        first,
+                        origin,
+                        bounds,
+                        bpp,
+                        masks,
+                        sub_palette,
+                        &mut n2,
+                        clips,
+                        q,
+                        color,
+                    );
+                    assert_eq!(
+                        fast, slow,
+                        "mismatch for bpp={bpp} masks={masks:?} quad={q:?}"
+                    );
+                }
+            }
+        }
     }
 }

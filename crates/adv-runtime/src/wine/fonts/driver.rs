@@ -490,23 +490,10 @@ pub(super) fn positions(
         let mut horizontal = request.clone();
         horizontal.baseline_angle = 0;
         horizontal.glyph_angle = 0;
-        let mut widths = Vec::with_capacity(units.len());
-        for scalar in char::decode_utf16(units.iter().copied()) {
-            let scalar = scalar.map_err(|e| TextError::Font(e.to_string()))?;
-            let mut encoded = [0; 2];
-            let encoded = scalar.encode_utf16(&mut encoded);
-            if encoded.len() == 2 {
-                widths.push(0);
-            }
-            widths.push(
-                env.ext
-                    .get_mut::<Fonts>()
-                    .text
-                    .extent(&horizontal, text::TextInput::Unicode(encoded))?
-                    .width,
-            );
-        }
-        widths
+        env.ext
+            .get_mut::<Fonts>()
+            .text
+            .unit_widths(&horizontal, units)?
     };
     let mut total = 0;
     let mut dx = Vec::with_capacity(units.len());
