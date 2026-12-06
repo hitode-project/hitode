@@ -888,6 +888,9 @@ impl AudioControl {
         self.local.borrow_mut().rings.remove(&source);
         true
     }
+    pub fn output_rate(&self) -> u32 {
+        self.stream.shared.rate.load(Ordering::Acquire).max(1)
+    }
     pub fn add_xaudio(&self, source: u64, graph: Box<crate::xaudio2::Graph>) -> bool {
         self.maintain();
         if self.insert_voice(Voice::XAudio { source, graph }).is_err() {

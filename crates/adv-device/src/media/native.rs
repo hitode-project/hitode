@@ -969,6 +969,7 @@ impl Native {
                 video: None,
                 audio: std::mem::take(&mut self.audio_out),
                 ended: self.input_eof && self.audio_eof_sent && media_us >= audio_end,
+                next_video_us: None,
             });
         }
         let (mut due, mut ready) = (None, None);
@@ -1037,10 +1038,18 @@ impl Native {
             .last_video_us
             .saturating_add(frame_duration)
             .max(self.audio.as_ref().map_or(0, |a| a.next_us));
+        let next_video_us = self.next.front().map(|&(pts, _)| pts).or_else(|| {
+            (!self.eof && frame_duration > 0).then(|| {
+                self.last_video_us
+                    .saturating_add(frame_duration)
+                    .max(media_us.saturating_add(1))
+            })
+        });
         Ok(Update {
             video,
             audio: std::mem::take(&mut self.audio_out),
             ended: self.eof && self.audio_packets.is_empty() && media_us >= end,
+            next_video_us,
         })
     }
 

@@ -1,10 +1,81 @@
 //! Pure Ogg/Vorbis parsing and packet decoding. The caller owns I/O and scheduling.
 //! No guest addresses, callback pointers, Windows structures, handles or API flags.
-pub use ogg::Packet;
-use ogg::reading::{BasePacketReader, PageParser};
+use ogg as _;
+use std::collections::VecDeque;
 use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{CODEC_TYPE_VORBIS, CodecParameters, Decoder, DecoderOptions};
 use symphonia::core::formats::Packet as AudioPacket;
+
+const OGG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut r = (i as u32) << 24;
+        let mut j = 0;
+        while j < 8 {
+            if r & 0x8000_0000 != 0 {
+                r = (r << 1) ^ 0x04c1_1db7;
+            } else {
+                r <<= 1;
+            }
+            j += 1;
+        }
+        table[i] = r;
+        i += 1;
+    }
+    table
+};
+
+fn ogg_crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = (crc << 8) ^ OGG_CRC_TABLE[((crc >> 24) as u8 ^ b) as usize];
+    }
+    crc
+}
+
+fn verify_page_crc(page: &[u8]) -> bool {
+    if page.len() < 27 {
+        return false;
+    }
+    let expected = u32::from_le_bytes(page[22..26].try_into().unwrap());
+    let mut crc = ogg_crc_update(0, &page[..22]);
+    crc = ogg_crc_update(crc, &[0; 4]);
+    crc = ogg_crc_update(crc, &page[26..]);
+    crc == expected
+}
+
+/// An assembled Ogg packet.
+#[derive(Debug, Clone)]
+pub struct Packet {
+    pub data: Vec<u8>,
+    serial: u32,
+    absgp: u64,
+    eos: bool,
+}
+impl Packet {
+    pub fn stream_serial(&self) -> u32 {
+        self.serial
+    }
+    pub fn absgp_page(&self) -> u64 {
+        self.absgp
+    }
+    pub fn last_in_stream(&self) -> bool {
+        self.eos
+    }
+}
+
+/// Summary of a CRC-verified Ogg page located in a raw byte buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScannedPage {
+    pub offset: usize,
+    pub len: usize,
+    pub serial: u32,
+    pub granule: u64,
+    pub flags: u8,
+    /// True when at least one complete packet both starts and ends on this page
+    /// (allowing sample-exact Vorbis decoder priming at `granule`).
+    pub has_local_packet: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -48,7 +119,10 @@ pub struct Stream {
     source_pos: u64,
     data_offset: u64,
     eof: bool,
-    reader: BasePacketReader,
+    packets: VecDeque<Packet>,
+    continued_buf: Vec<u8>,
+    has_continued: bool,
+    seen_stream: Option<u32>,
     headers: Vec<Vec<u8>>,
     serial: u32,
     channels: usize,
@@ -70,7 +144,10 @@ impl Stream {
             raw_at: 0,
             data_offset: 0,
             eof: false,
-            reader: BasePacketReader::new(),
+            packets: VecDeque::new(),
+            continued_buf: Vec::new(),
+            has_continued: false,
+            seen_stream: None,
             headers: Vec::new(),
             serial: 0,
             channels: 0,
@@ -124,6 +201,9 @@ impl Stream {
         self.total = Some(frames);
         self.end = Some(bytes);
     }
+    pub fn set_source_length(&mut self, bytes: u64) {
+        self.end = Some(bytes);
+    }
     pub fn has_pcm(&self) -> bool {
         self.pcm_at < self.pcm.len()
     }
@@ -158,15 +238,26 @@ impl Stream {
         decode(self, packet)
     }
     pub fn compact_input(&mut self) {
-        if self.raw_at != 0 {
-            self.raw.drain(..self.raw_at);
+        if self.raw_at == 0 {
+            return;
+        }
+        if self.raw_at == self.raw.len() {
+            self.raw.clear();
+            self.raw_at = 0;
+        } else if self.raw_at >= 32 * 1024 || self.raw_at * 2 >= self.raw.len() {
+            let remaining = self.raw.len() - self.raw_at;
+            self.raw.copy_within(self.raw_at.., 0);
+            self.raw.truncate(remaining);
             self.raw_at = 0;
         }
     }
     pub fn feed(&mut self, bytes: Vec<u8>) {
+        self.feed_slice(&bytes);
+    }
+    pub fn feed_slice(&mut self, bytes: &[u8]) {
         self.eof = bytes.is_empty();
         self.source_pos += bytes.len() as u64;
-        self.raw.extend(bytes);
+        self.raw.extend_from_slice(bytes);
     }
     pub fn peek_pcm(&self, maximum_bytes: usize, format: PcmFormat) -> Vec<u8> {
         let samples = self.pcm_count(maximum_bytes, format);
@@ -208,12 +299,103 @@ impl Stream {
         self.consume_samples(skip as usize * self.channels);
         self.pcm_offset == target
     }
+    /// Position the stream at the end of a CRC-verified Ogg page belonging to
+    /// this logical bitstream, priming the Vorbis MDCT overlap buffer from the
+    /// page's last completed local packet so subsequent decoding is sample-exact
+    /// starting at `page.granule`.
+    pub fn seek_to_page(&mut self, page_offset: u64, page_bytes: &[u8]) -> Result<(), DecodeError> {
+        if self.headers.len() != 3 {
+            return Err(DecodeError::BadHeader);
+        }
+        let Some(page) = parse_page_at(page_bytes) else {
+            return Err(DecodeError::BadLink);
+        };
+        if page.len != page_bytes.len()
+            || page.serial != self.serial
+            || page.granule == u64::MAX
+            || !page.has_local_packet
+            || (page.flags & 2 != 0)
+        {
+            return Err(DecodeError::BadLink);
+        }
+        let segments = usize::from(page_bytes[26]);
+        let lacing = &page_bytes[27..27 + segments];
+        let body = &page_bytes[27 + segments..page.len];
+        let mut body_pos = 0usize;
+        let mut pkt_start = 0usize;
+        let mut skip_continued = page.flags & 1 != 0;
+        let mut last_packet: Option<&[u8]> = None;
+        for &seg in lacing {
+            body_pos += usize::from(seg);
+            if seg < 255 {
+                if skip_continued {
+                    skip_continued = false;
+                } else {
+                    last_packet = Some(&body[pkt_start..body_pos]);
+                }
+                pkt_start = body_pos;
+            }
+        }
+        let Some(last_pkt) = last_packet else {
+            return Err(DecodeError::BadLink);
+        };
+        let trailing = if lacing.last() == Some(&255) {
+            Some(&body[pkt_start..body_pos])
+        } else {
+            None
+        };
+        if self.decoder.is_none() {
+            let mut params = CodecParameters::new();
+            params.for_codec(CODEC_TYPE_VORBIS).with_extra_data(
+                [self.headers[0].as_slice(), self.headers[2].as_slice()]
+                    .concat()
+                    .into_boxed_slice(),
+            );
+            self.decoder = Some(
+                symphonia::default::get_codecs()
+                    .make(&params, &DecoderOptions::default())
+                    .map_err(|_| DecodeError::BadHeader)?,
+            );
+        }
+        let decoder = self.decoder.as_mut().unwrap();
+        decoder.reset();
+        // Prime Vorbis MDCT overlap-add state with the last completed packet on
+        // this page (first packet after reset yields 0 frames and fills overlap).
+        let prime = AudioPacket::new_from_slice(0, page.granule, 0, last_pkt);
+        decoder.decode(&prime).map_err(|_| DecodeError::BadLink)?;
+
+        self.raw.clear();
+        self.raw_at = 0;
+        self.source_pos = page_offset + page.len as u64;
+        self.eof = false;
+        self.packets.clear();
+        self.continued_buf.clear();
+        if let Some(fragment) = trailing {
+            self.continued_buf.extend_from_slice(fragment);
+            self.has_continued = true;
+        } else {
+            self.has_continued = false;
+        }
+        self.seen_stream = Some(self.serial);
+        self.pcm.clear();
+        self.pcm_at = 0;
+        self.output.clear();
+        self.decoded_frames = page.granule;
+        self.pcm_offset = page.granule;
+        if page.flags & 4 != 0 {
+            self.total = Some(page.granule);
+        }
+        Ok(())
+    }
     pub fn reset(&mut self) {
         self.raw.clear();
         self.raw_at = 0;
         self.source_pos = 0;
         self.eof = false;
-        self.reader = BasePacketReader::new();
+        self.packets.clear();
+        self.continued_buf.clear();
+        self.has_continued = false;
+        self.seen_stream = None;
         self.decoder = None;
         self.pcm.clear();
         self.pcm_at = 0;
@@ -249,9 +431,67 @@ fn pcm_bytes_into(samples: &[f32], format: PcmFormat, bytes: &mut Vec<u8>) {
     }
 }
 
+fn parse_page_at(bytes: &[u8]) -> Option<ScannedPage> {
+    if bytes.len() < 27 || &bytes[0..4] != b"OggS" || bytes[4] != 0 {
+        return None;
+    }
+    let flags = bytes[5];
+    let granule = u64::from_le_bytes(bytes[6..14].try_into().unwrap());
+    let serial = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+    let segments = usize::from(bytes[26]);
+    if bytes.len() < 27 + segments {
+        return None;
+    }
+    let lacing = &bytes[27..27 + segments];
+    let mut body_len = 0usize;
+    let mut completed = 0usize;
+    for &seg in lacing {
+        body_len += usize::from(seg);
+        if seg < 255 {
+            completed += 1;
+        }
+    }
+    let len = 27 + segments + body_len;
+    if bytes.len() < len || !verify_page_crc(&bytes[..len]) {
+        return None;
+    }
+    let continued = flags & 1 != 0;
+    let has_local_packet = if continued {
+        completed >= 2
+    } else {
+        completed >= 1
+    };
+    Some(ScannedPage {
+        offset: 0,
+        len,
+        serial,
+        granule,
+        flags,
+        has_local_packet,
+    })
+}
+
+/// Find the first CRC-verified Ogg page starting at or after offset 0 in `bytes`.
+pub fn scan_page(bytes: &[u8]) -> Option<ScannedPage> {
+    let mut at = 0usize;
+    while at + 27 <= bytes.len() {
+        let rel = bytes[at..].windows(4).position(|w| w == b"OggS")?;
+        at += rel;
+        if at + 27 > bytes.len() {
+            return None;
+        }
+        if let Some(mut page) = parse_page_at(&bytes[at..]) {
+            page.offset = at;
+            return Some(page);
+        }
+        at += 1;
+    }
+    None
+}
+
 fn next_packet(s: &mut Stream) -> Next {
     loop {
-        if let Some(packet) = s.reader.read_packet() {
+        if let Some(packet) = s.packets.pop_front() {
             return Next::Packet(packet);
         }
         let bytes = &s.raw[s.raw_at..];
@@ -264,13 +504,14 @@ fn next_packet(s: &mut Stream) -> Next {
                 Next::More
             };
         }
-        let Ok((mut parser, segments)) = PageParser::new(bytes[..27].try_into().unwrap()) else {
+        if &bytes[0..4] != b"OggS" || bytes[4] != 0 {
             return Next::Error(if s.headers.is_empty() {
                 DecodeError::NotVorbis
             } else {
                 DecodeError::BadLink
             });
-        };
+        }
+        let segments = usize::from(bytes[26]);
         if bytes.len() < 27 + segments {
             return if s.eof {
                 Next::Error(DecodeError::BadLink)
@@ -278,8 +519,16 @@ fn next_packet(s: &mut Stream) -> Next {
                 Next::More
             };
         }
-        let body = parser.parse_segments(bytes[27..27 + segments].to_vec());
-        let page_length = 27 + segments + body;
+        let lacing = &bytes[27..27 + segments];
+        let mut body_len = 0usize;
+        let mut completed_count = 0usize;
+        for &seg in lacing {
+            body_len += usize::from(seg);
+            if seg < 255 {
+                completed_count += 1;
+            }
+        }
+        let page_length = 27 + segments + body_len;
         if bytes.len() < page_length {
             return if s.eof {
                 Next::Error(DecodeError::BadLink)
@@ -287,11 +536,65 @@ fn next_packet(s: &mut Stream) -> Next {
                 Next::More
             };
         }
-        let Ok(page) = parser.parse_packet_data(bytes[27 + segments..page_length].to_vec()) else {
+        let page = &bytes[..page_length];
+        if !verify_page_crc(page) {
             return Next::Error(DecodeError::BadLink);
-        };
-        if s.reader.push_page(page).is_err() {
-            return Next::Error(DecodeError::BadLink);
+        }
+        let flags = page[5];
+        let continued = flags & 1 != 0;
+        let bos = flags & 2 != 0;
+        let eos = flags & 4 != 0;
+        let granule = u64::from_le_bytes(page[6..14].try_into().unwrap());
+        let serial = u32::from_le_bytes(page[14..18].try_into().unwrap());
+        match s.seen_stream {
+            None => {
+                if continued {
+                    return Next::Error(DecodeError::BadLink);
+                }
+                s.seen_stream = Some(serial);
+            }
+            Some(expected_serial) => {
+                if serial != expected_serial {
+                    return Next::Error(if s.headers.len() < 3 {
+                        DecodeError::BadHeader
+                    } else {
+                        DecodeError::BadLink
+                    });
+                }
+                if bos || continued != s.has_continued {
+                    return Next::Error(DecodeError::BadLink);
+                }
+            }
+        }
+        let body = &page[27 + segments..page_length];
+        let mut body_pos = 0usize;
+        let mut pkt_start = 0usize;
+        let mut emitted = 0usize;
+        for &seg in &page[27..27 + segments] {
+            body_pos += usize::from(seg);
+            if seg < 255 {
+                let slice = &body[pkt_start..body_pos];
+                let data = if s.has_continued {
+                    s.continued_buf.extend_from_slice(slice);
+                    s.has_continued = false;
+                    std::mem::take(&mut s.continued_buf)
+                } else {
+                    slice.to_vec()
+                };
+                emitted += 1;
+                s.packets.push_back(Packet {
+                    data,
+                    serial,
+                    absgp: granule,
+                    eos: eos && emitted == completed_count,
+                });
+                pkt_start = body_pos;
+            }
+        }
+        if page[27..27 + segments].last() == Some(&255) {
+            s.continued_buf
+                .extend_from_slice(&body[pkt_start..body_pos]);
+            s.has_continued = true;
         }
         s.raw_at += page_length;
     }
@@ -435,32 +738,124 @@ pub fn parse_comments(data: &[u8]) -> Result<Comments, DecodeError> {
 pub fn tail_total(bytes: &[u8], serial: u32) -> Option<u64> {
     let mut at = 0usize;
     let mut total = None;
-    while at + 27 <= bytes.len() {
-        if &bytes[at..at + 4] != b"OggS" {
-            at += 1;
-            continue;
+    while let Some(page) = scan_page(&bytes[at..]) {
+        if page.flags & 4 != 0 && page.serial == serial {
+            total = Some(page.granule);
         }
-        let header: &[u8] = &bytes[at..at + 27];
-        let Ok((mut parser, n)) = PageParser::new(header.try_into().unwrap()) else {
-            at += 1;
-            continue;
-        };
-        if at + 27 + n > bytes.len() {
-            break;
-        }
-        let body = parser.parse_segments(bytes[at + 27..at + 27 + n].to_vec());
-        if at + 27 + n + body > bytes.len() {
-            break;
-        }
-        if parser
-            .parse_packet_data(bytes[at + 27 + n..at + 27 + n + body].to_vec())
-            .is_ok()
-            && header[5] & 4 != 0
-            && u32::from_le_bytes(header[14..18].try_into().unwrap()) == serial
-        {
-            total = Some(u64::from_le_bytes(header[6..14].try_into().unwrap()));
-        }
-        at += 27 + n + body;
+        at += page.offset + page.len;
     }
     total.filter(|&frames| frames != u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MONO: &[u8] = include_bytes!("../../adv-runtime/tests/data/tone-mono.ogg");
+    const STEREO: &[u8] = include_bytes!("../../adv-runtime/tests/data/tone-stereo.ogg");
+
+    fn decode_all_linear(input: &[u8]) -> (Format, Vec<u8>) {
+        let mut stream = Stream::new(input.to_vec());
+        stream.feed_slice(&[]);
+        for _ in 0..3 {
+            let Next::Packet(p) = stream.next_packet() else {
+                panic!("missing header");
+            };
+            stream.accept_header(p).unwrap();
+        }
+        let format = stream.format();
+        let pcm_fmt = PcmFormat {
+            bytes_per_sample: 2,
+            byte_order: ByteOrder::Little,
+            signed: true,
+        };
+        let mut out = Vec::new();
+        loop {
+            match stream.next_packet() {
+                Next::Packet(p) => {
+                    stream.decode_packet(p).unwrap();
+                    let bytes = stream.prepare_pcm(usize::MAX, pcm_fmt).to_vec();
+                    stream.consume_samples(bytes.len() / 2);
+                    out.extend_from_slice(&bytes);
+                }
+                Next::Eof => break,
+                Next::More => panic!("unexpected More on full buffer"),
+                Next::Error(e) => panic!("decode error: {e:?}"),
+            }
+        }
+        (format, out)
+    }
+
+    // spec: DEV-AUDIO-3
+    #[test]
+    fn seek_to_page_matches_linear_decode_sample_for_sample() {
+        let pcm_fmt = PcmFormat {
+            bytes_per_sample: 2,
+            byte_order: ByteOrder::Little,
+            signed: true,
+        };
+        for input in [MONO, STEREO] {
+            let (fmt, reference) = decode_all_linear(input);
+            let mut stream = Stream::new(input.to_vec());
+            stream.feed_slice(&[]);
+            for _ in 0..3 {
+                let Next::Packet(p) = stream.next_packet() else {
+                    panic!("missing header");
+                };
+                stream.accept_header(p).unwrap();
+            }
+            let data_offset = stream.data_position() as usize;
+            let mut pages = Vec::new();
+            let mut at = data_offset;
+            while let Some(page) = scan_page(&input[at..]) {
+                let abs = at + page.offset;
+                if page.serial == fmt.serial && page.granule > 0 && page.has_local_packet {
+                    pages.push((abs, page));
+                }
+                at = abs + page.len;
+            }
+            assert!(
+                !pages.is_empty(),
+                "fixture must contain seekable audio pages"
+            );
+            for &(abs, page) in &pages {
+                let page_bytes = &input[abs..abs + page.len];
+                stream.seek_to_page(abs as u64, page_bytes).unwrap();
+                assert_eq!(stream.pcm_position(), page.granule);
+                // Feed the remaining bytes after the sync page and decode to EOF.
+                stream.feed_slice(&input[abs + page.len..]);
+                stream.feed_slice(&[]);
+                let mut tail = Vec::new();
+                loop {
+                    match stream.next_packet() {
+                        Next::Packet(p) => {
+                            stream.decode_packet(p).unwrap();
+                            let bytes = stream.prepare_pcm(usize::MAX, pcm_fmt).to_vec();
+                            stream.consume_samples(bytes.len() / 2);
+                            tail.extend_from_slice(&bytes);
+                        }
+                        Next::Eof => break,
+                        Next::More => panic!("unexpected More"),
+                        Next::Error(e) => panic!("decode error after seek: {e:?}"),
+                    }
+                }
+                let expected_start = page.granule as usize * fmt.channels * 2;
+                assert_eq!(
+                    tail,
+                    &reference[expected_start..],
+                    "sample mismatch seeking to page granule={} channels={}",
+                    page.granule,
+                    fmt.channels
+                );
+            }
+            // Corrupt CRC must be rejected by seek_to_page.
+            let (abs, page) = pages[0];
+            let mut bad = input[abs..abs + page.len].to_vec();
+            *bad.last_mut().unwrap() ^= 0xff;
+            assert_eq!(
+                stream.seek_to_page(abs as u64, &bad),
+                Err(DecodeError::BadLink)
+            );
+        }
+    }
 }

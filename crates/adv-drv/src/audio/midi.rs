@@ -309,17 +309,23 @@ pub(super) fn unix_output(env: &mut Env<'_>, args: u32) -> Result<(), String> {
 // Fixed output lead separates guest event times from callback consumption. The
 // session pumps the renderer even when every guest context waits.
 const LEAD_US: u64 = 30_000;
+const MAX_CATCHUP_US: u64 = 200_000;
 fn render_until(env: &mut Env<'_>, until: u64) -> Result<(), String> {
     let audio = env.ext.get::<AudioControl>().clone();
     let now = env.sys.clock.now_us();
     audio.sync_clock(now);
     let source = source(env);
     let midi = env.ext.get_mut::<Midi>();
+    let frontier = midi.origin + midi.frames * 1_000_000 / u64::from(SAMPLE_RATE);
+    if frontier + MAX_CATCHUP_US < until {
+        midi.origin = until;
+        midi.frames = 0;
+    }
     let end = until.saturating_sub(midi.origin) * u64::from(SAMPLE_RATE) / 1_000_000;
     while midi.frames < end {
         let frames = (end - midi.frames).min(441) as usize;
         let samples = midi.synth.as_mut().unwrap().render(frames);
-        audio
+        if audio
             .push_pcm(adv_device::mixer::PcmBlock {
                 stream_id: source,
                 guest_pts_us: midi.origin + midi.frames * 1_000_000 / u64::from(SAMPLE_RATE),
@@ -327,7 +333,10 @@ fn render_until(env: &mut Env<'_>, until: u64) -> Result<(), String> {
                 channels: 2,
                 samples,
             })
-            .map_err(|_| "MIDI PCM queue limit")?;
+            .is_err()
+        {
+            break;
+        }
         midi.frames += frames as u64;
     }
     if !audio.set_stereo_gain(

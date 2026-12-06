@@ -244,6 +244,8 @@ fn pixel(id: u32) -> Result<format::Pixel, Error> {
         _ => return Err(Error::Decode(format!("unsupported pixel layout {id}"))),
     })
 }
+const WINE_CONVERTER_CACHE_CAP: usize = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WineScalerKey {
     src_w: u32,
@@ -259,8 +261,26 @@ struct CachedWineScaler {
     context: ff::software::scaling::Context,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WineResamplerKey {
+    src_sample: format::Sample,
+    src_layout_bits: u64,
+    src_channels: u16,
+    src_rate: u32,
+    dst_sample: format::Sample,
+    dst_layout_bits: u64,
+    dst_channels: u32,
+    dst_rate: u32,
+}
+
+struct CachedWineResampler {
+    key: WineResamplerKey,
+    context: ff::software::resampling::Context,
+}
+
 thread_local! {
-    static WINE_SCALER: std::cell::RefCell<Option<CachedWineScaler>> = const { std::cell::RefCell::new(None) };
+    static WINE_SCALER: std::cell::RefCell<Vec<CachedWineScaler>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WINE_RESAMPLER: std::cell::RefCell<Vec<CachedWineResampler>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn with_wine_scaler<R>(
@@ -281,8 +301,11 @@ fn with_wine_scaler<R>(
         dst_pixel,
     };
     WINE_SCALER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|cached| cached.key != key) {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|cached| cached.key == key) {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        } else {
             let context = ff::software::scaling::Context::get(
                 src_pixel,
                 src_w,
@@ -293,9 +316,75 @@ fn with_wine_scaler<R>(
                 ff::software::scaling::Flags::BILINEAR,
             )
             .map_err(|_| Error::Decode("video conversion failed".into()))?;
-            *slot = Some(CachedWineScaler { key, context });
+            if cache.len() >= WINE_CONVERTER_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(CachedWineScaler { key, context });
         }
-        Ok(run(&mut slot.as_mut().unwrap().context))
+        Ok(run(&mut cache.last_mut().unwrap().context))
+    })
+}
+
+struct WineResamplerSpec {
+    src_sample: format::Sample,
+    src_layout: ff::ChannelLayout,
+    src_channels: u16,
+    src_rate: u32,
+    dst_sample: format::Sample,
+    dst_layout: ff::ChannelLayout,
+    dst_channels: u32,
+    dst_rate: u32,
+}
+
+fn with_wine_resampler<R>(
+    spec: WineResamplerSpec,
+    run: impl FnOnce(&mut ff::software::resampling::Context) -> R,
+) -> Result<R, Error> {
+    // Only reuse cached SwrContexts for stateless format/channel conversions
+    // (`src_rate == dst_rate`). Rate-changing SwrContexts retain FIR filter
+    // history and internal delay FIFOs across calls, which would bleed audio
+    // across independent streams/seeks and accumulate delay past `Sample::size`.
+    if spec.src_rate != spec.dst_rate {
+        let mut context = ff::software::resampling::Context::get(
+            spec.src_sample,
+            spec.src_layout,
+            spec.src_rate,
+            spec.dst_sample,
+            spec.dst_layout,
+            spec.dst_rate,
+        )?;
+        return Ok(run(&mut context));
+    }
+    let key = WineResamplerKey {
+        src_sample: spec.src_sample,
+        src_layout_bits: spec.src_layout.bits(),
+        src_channels: spec.src_channels,
+        src_rate: spec.src_rate,
+        dst_sample: spec.dst_sample,
+        dst_layout_bits: spec.dst_layout.bits(),
+        dst_channels: spec.dst_channels,
+        dst_rate: spec.dst_rate,
+    };
+    WINE_RESAMPLER.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|cached| cached.key == key) {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        } else {
+            let context = ff::software::resampling::Context::get(
+                spec.src_sample,
+                spec.src_layout,
+                spec.src_rate,
+                spec.dst_sample,
+                spec.dst_layout,
+                spec.dst_rate,
+            )?;
+            if cache.len() >= WINE_CONVERTER_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(CachedWineResampler { key, context });
+        }
+        Ok(run(&mut cache.last_mut().unwrap().context))
     })
 }
 
@@ -440,28 +529,35 @@ impl Sample {
                 if layout.is_empty() {
                     layout = ff::ChannelLayout::default(i32::from(frame.channels()));
                 }
-                let mut context = ff::software::resampling::Context::get(
-                    frame.format(),
-                    layout,
-                    frame.rate(),
-                    audio(sample)?,
-                    ff::ChannelLayout::default(channels as i32),
-                    rate,
-                )?;
+                let dst_sample = audio(sample)?;
+                let dst_layout = ff::ChannelLayout::default(channels as i32);
+                let out_frames = (size / (channels as usize * dst_sample.bytes())) as i32;
                 let mut data = [out.as_mut_ptr()];
-                let result = unsafe {
-                    ff::ffi::swr_convert(
-                        context.as_mut_ptr(),
-                        data.as_mut_ptr(),
-                        (size / (channels as usize * audio(sample)?.bytes())) as i32,
-                        (*frame.as_ptr()).extended_data.cast(),
-                        frame.samples() as i32,
-                    )
-                };
+                let result = with_wine_resampler(
+                    WineResamplerSpec {
+                        src_sample: frame.format(),
+                        src_layout: layout,
+                        src_channels: frame.channels(),
+                        src_rate: frame.rate(),
+                        dst_sample,
+                        dst_layout,
+                        dst_channels: channels,
+                        dst_rate: rate,
+                    },
+                    |context| unsafe {
+                        ff::ffi::swr_convert(
+                            context.as_mut_ptr(),
+                            data.as_mut_ptr(),
+                            out_frames,
+                            (*frame.as_ptr()).extended_data.cast(),
+                            frame.samples() as i32,
+                        )
+                    },
+                )?;
                 if result < 0 {
                     return Err(ff::Error::from(result).into());
                 }
-                return Ok(result as usize * channels as usize * audio(sample)?.bytes());
+                return Ok(result as usize * channels as usize * dst_sample.bytes());
             }
             _ => unreachable!(),
         }
@@ -922,5 +1018,178 @@ mod tests {
             }
             assert_eq!(frames, 5);
         }
+    }
+
+    // spec: WINE-MEDIA-1, WINE-MEDIA-2
+    #[test]
+    fn cached_swr_context_reuses_same_key_and_distinguishes_all_parameters() {
+        ff::init().unwrap();
+        let stereo = ff::ChannelLayout::default(2);
+        let mono = ff::ChannelLayout::default(1);
+        let f32p = format::Sample::F32(format::sample::Type::Planar);
+        let i16p = format::Sample::I16(format::sample::Type::Packed);
+        let f32pk = format::Sample::F32(format::sample::Type::Packed);
+
+        let ptr1 = with_wine_resampler(
+            WineResamplerSpec {
+                src_sample: f32p,
+                src_layout: stereo,
+                src_channels: 2,
+                src_rate: 44_100,
+                dst_sample: i16p,
+                dst_layout: stereo,
+                dst_channels: 2,
+                dst_rate: 44_100,
+            },
+            |ctx| unsafe { ctx.as_mut_ptr() as usize },
+        )
+        .unwrap();
+        let ptr2 = with_wine_resampler(
+            WineResamplerSpec {
+                src_sample: f32p,
+                src_layout: stereo,
+                src_channels: 2,
+                src_rate: 44_100,
+                dst_sample: i16p,
+                dst_layout: stereo,
+                dst_channels: 2,
+                dst_rate: 44_100,
+            },
+            |ctx| unsafe { ctx.as_mut_ptr() as usize },
+        )
+        .unwrap();
+        assert_eq!(ptr1, ptr2, "identical SwrContext key must hit cache");
+
+        // Changing rate (while keeping src_rate == dst_rate), channels, or
+        // format must create distinct cached SwrContext entries.
+        let ptr_rate = with_wine_resampler(
+            WineResamplerSpec {
+                src_sample: f32p,
+                src_layout: stereo,
+                src_channels: 2,
+                src_rate: 48_000,
+                dst_sample: i16p,
+                dst_layout: stereo,
+                dst_channels: 2,
+                dst_rate: 48_000,
+            },
+            |ctx| unsafe { ctx.as_mut_ptr() as usize },
+        )
+        .unwrap();
+        let ptr_ch = with_wine_resampler(
+            WineResamplerSpec {
+                src_sample: f32p,
+                src_layout: mono,
+                src_channels: 1,
+                src_rate: 44_100,
+                dst_sample: i16p,
+                dst_layout: stereo,
+                dst_channels: 2,
+                dst_rate: 44_100,
+            },
+            |ctx| unsafe { ctx.as_mut_ptr() as usize },
+        )
+        .unwrap();
+        let ptr_fmt = with_wine_resampler(
+            WineResamplerSpec {
+                src_sample: f32p,
+                src_layout: stereo,
+                src_channels: 2,
+                src_rate: 44_100,
+                dst_sample: f32pk,
+                dst_layout: stereo,
+                dst_channels: 2,
+                dst_rate: 44_100,
+            },
+            |ctx| unsafe { ctx.as_mut_ptr() as usize },
+        )
+        .unwrap();
+        assert_ne!(ptr1, ptr_rate);
+        assert_ne!(ptr1, ptr_ch);
+        assert_ne!(ptr1, ptr_fmt);
+
+        // Rate-changing conversions (`src_rate != dst_rate`) are stateful in
+        // FFmpeg's SwrContext and must NOT be cached or bleed delay across calls.
+        let cached_before = WINE_RESAMPLER.with(|cell| cell.borrow().len());
+        let src_samples = [0.5f32; 64];
+        let src_ptrs = [
+            src_samples.as_ptr() as *const u8,
+            src_samples.as_ptr() as *const u8,
+        ];
+        let mut dst_buf = [0i16; 128];
+        let mut dst_ptrs = [dst_buf.as_mut_ptr() as *mut u8];
+        let delay_after_first = with_wine_resampler(
+            WineResamplerSpec {
+                src_sample: f32p,
+                src_layout: stereo,
+                src_channels: 2,
+                src_rate: 48_000,
+                dst_sample: i16p,
+                dst_layout: stereo,
+                dst_channels: 2,
+                dst_rate: 44_100,
+            },
+            |ctx| unsafe {
+                let _ = ff::ffi::swr_convert(
+                    ctx.as_mut_ptr(),
+                    dst_ptrs.as_mut_ptr(),
+                    64,
+                    src_ptrs.as_ptr(),
+                    64,
+                );
+                ff::ffi::swr_get_delay(ctx.as_mut_ptr(), 48_000)
+            },
+        )
+        .unwrap();
+        assert!(
+            delay_after_first > 0,
+            "rate change leaves internal Swr delay"
+        );
+        let initial_delay_second = with_wine_resampler(
+            WineResamplerSpec {
+                src_sample: f32p,
+                src_layout: stereo,
+                src_channels: 2,
+                src_rate: 48_000,
+                dst_sample: i16p,
+                dst_layout: stereo,
+                dst_channels: 2,
+                dst_rate: 44_100,
+            },
+            |ctx| unsafe { ff::ffi::swr_get_delay(ctx.as_mut_ptr(), 48_000) },
+        )
+        .unwrap();
+        assert_eq!(
+            initial_delay_second, 0,
+            "fresh rate-changing SwrContext must not inherit prior call delay"
+        );
+        WINE_RESAMPLER.with(|cell| {
+            assert_eq!(
+                cell.borrow().len(),
+                cached_before,
+                "rate-changing SwrContext must not enter shared thread-local cache"
+            );
+        });
+
+        // Exceeding WINE_CONVERTER_CACHE_CAP must stay bounded via LRU eviction.
+        for rate in [22_050u32, 32_000, 44_100, 48_000, 96_000] {
+            with_wine_resampler(
+                WineResamplerSpec {
+                    src_sample: f32p,
+                    src_layout: stereo,
+                    src_channels: 2,
+                    src_rate: rate,
+                    dst_sample: i16p,
+                    dst_layout: stereo,
+                    dst_channels: 2,
+                    dst_rate: rate,
+                },
+                |_| (),
+            )
+            .unwrap();
+        }
+        WINE_RESAMPLER.with(|cell| {
+            assert!(cell.borrow().len() <= WINE_CONVERTER_CACHE_CAP);
+        });
     }
 }

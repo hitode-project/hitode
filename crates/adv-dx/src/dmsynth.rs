@@ -279,7 +279,12 @@ struct Synth {
     next_download: u32,
     downloads: BTreeMap<u32, u32>,
     priorities: BTreeMap<(u32, u32), u32>,
+    primary_engine: Option<MidiSynth>,
+    group_slots: BTreeMap<u32, (u8, u8)>,
     synths: BTreeMap<u32, GroupSynth>,
+    mix_scratch: Vec<f32>,
+    part_scratch: Vec<f32>,
+    pcm_scratch: Vec<u8>,
     events: BinaryHeap<QueuedEvent>,
     next_seq: u64,
     origin_us: u64,
@@ -495,25 +500,81 @@ fn synth_gain(synth: &Synth) -> f32 {
 
 fn apply_event(synth: &mut Synth, group: u32, event: MidiEvent) -> Result<(), String> {
     if group == 0 {
-        if synth.synths.is_empty() {
+        if synth.group_slots.is_empty() && synth.synths.is_empty() {
             ensure_group(synth, 1)?;
+        }
+        if let Some(engine) = synth.primary_engine.as_mut() {
+            for &mut (slot, ref mut running) in synth.group_slots.values_mut() {
+                apply_slot_event(engine, slot, running, event)?;
+            }
         }
         for gs in synth.synths.values_mut() {
             apply_group_event(gs, event)?;
         }
         return Ok(());
     }
-    let gs = ensure_group(synth, group)?;
+    ensure_group(synth, group)?;
+    if let Some(&mut (slot, ref mut running)) = synth.group_slots.get_mut(&group) {
+        let engine = synth.primary_engine.as_mut().unwrap();
+        return apply_slot_event(engine, slot, running, event);
+    }
+    let gs = synth.synths.get_mut(&group).unwrap();
     apply_group_event(gs, event)
 }
 
-fn ensure_group(synth: &mut Synth, group: u32) -> Result<&mut GroupSynth, String> {
-    if let std::collections::btree_map::Entry::Vacant(entry) = synth.synths.entry(group) {
-        let mut engine = MidiSynth::new()?;
-        engine.event(MidiEvent::Reset)?;
-        entry.insert(GroupSynth { engine, running: 0 });
+fn ensure_group(synth: &mut Synth, group: u32) -> Result<(), String> {
+    if synth.group_slots.contains_key(&group) || synth.synths.contains_key(&group) {
+        return Ok(());
     }
-    Ok(synth.synths.get_mut(&group).unwrap())
+    if synth.group_slots.len() < 15 {
+        let slot = synth.group_slots.len() as u8;
+        if synth.primary_engine.is_none() {
+            synth.primary_engine = Some(MidiSynth::new_groups(15)?);
+        }
+        synth
+            .primary_engine
+            .as_mut()
+            .unwrap()
+            .event_group(slot, MidiEvent::Reset)?;
+        synth.group_slots.insert(group, (slot, 0));
+        return Ok(());
+    }
+    let mut engine = MidiSynth::new()?;
+    engine.event(MidiEvent::Reset)?;
+    synth
+        .synths
+        .insert(group, GroupSynth { engine, running: 0 });
+    Ok(())
+}
+
+fn apply_slot_event(
+    engine: &mut MidiSynth,
+    slot: u8,
+    running: &mut u8,
+    event: MidiEvent,
+) -> Result<(), String> {
+    match event {
+        MidiEvent::Short(raw) => {
+            let first = raw as u8;
+            let packed = if first & 0x80 != 0 {
+                if first < 0xf0 {
+                    *running = first;
+                } else if first <= 0xf7 {
+                    *running = 0;
+                }
+                raw
+            } else if *running != 0 {
+                (raw << 8) | u32::from(*running)
+            } else {
+                return Ok(());
+            };
+            engine.event_group(slot, MidiEvent::Short(packed))
+        }
+        other => {
+            *running = 0;
+            engine.event_group(slot, other)
+        }
+    }
 }
 
 fn apply_group_event(gs: &mut GroupSynth, event: MidiEvent) -> Result<(), String> {
@@ -541,18 +602,37 @@ fn apply_group_event(gs: &mut GroupSynth, event: MidiEvent) -> Result<(), String
     }
 }
 
-fn render_mixed_frames(synth: &mut Synth, frames: usize) -> Vec<f32> {
-    if synth.synths.is_empty() {
-        return vec![0.0; frames * 2];
+fn render_mixed_into_scratch(synth: &mut Synth, frames: usize) {
+    if synth.primary_engine.is_none() && synth.synths.is_empty() {
+        synth.mix_scratch.clear();
+        synth.mix_scratch.resize(frames * 2, 0.0);
+        return;
     }
-    let mut mixed = vec![0.0f32; frames * 2];
+    if let Some(engine) = synth.primary_engine.as_mut() {
+        engine.render_into(frames, &mut synth.mix_scratch);
+    } else {
+        synth.mix_scratch.clear();
+        synth.mix_scratch.resize(frames * 2, 0.0);
+    }
     for gs in synth.synths.values_mut() {
-        let part = gs.engine.render(frames);
-        for (dst, src) in mixed.iter_mut().zip(part) {
+        gs.engine.render_into(frames, &mut synth.part_scratch);
+        for (dst, &src) in synth.mix_scratch.iter_mut().zip(&synth.part_scratch) {
             *dst += src;
         }
     }
-    mixed
+}
+
+fn render_mixed_frames(synth: &mut Synth, frames: usize) -> Vec<f32> {
+    if synth.primary_engine.is_none() && synth.synths.is_empty() {
+        return vec![0.0; frames * 2];
+    }
+    if synth.synths.is_empty()
+        && let Some(engine) = synth.primary_engine.as_mut()
+    {
+        return engine.render(frames);
+    }
+    render_mixed_into_scratch(synth, frames);
+    synth.mix_scratch.clone()
 }
 
 fn render_to_mixer(
@@ -803,7 +883,12 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
             next_download: 1,
             downloads: BTreeMap::new(),
             priorities: BTreeMap::new(),
+            primary_engine: None,
+            group_slots: BTreeMap::new(),
             synths: BTreeMap::new(),
+            mix_scratch: Vec::new(),
+            part_scratch: Vec::new(),
+            pcm_scratch: Vec::new(),
             events: BinaryHeap::new(),
             next_seq: 0,
             origin_us: 0,
@@ -1040,6 +1125,8 @@ fn synth_close(env: &mut Env<'_>, base: u32) -> Outcome {
         synth.open = false;
         synth.active = false;
         synth.events.clear();
+        synth.primary_engine = None;
+        synth.group_slots.clear();
         synth.synths.clear();
         synth.clock_anchor = None;
         source_id(env.sys.pid, synth.id)
@@ -1488,16 +1575,20 @@ fn synth_render(
             apply_event(synth, ev.group, ev.event)?;
         }
         let frames = length as usize;
-        let samples = render_mixed_frames(synth, frames);
+        render_mixed_into_scratch(synth, frames);
         let gain = synth_gain(synth);
-        let mut pcm = Vec::with_capacity(samples.len() * 2);
-        for s in samples {
+        synth.pcm_scratch.clear();
+        synth.pcm_scratch.reserve(synth.mix_scratch.len() * 2);
+        for &s in &synth.mix_scratch {
             let scaled = (s * gain).clamp(-1.0, 1.0);
             let i16_val = (scaled * 32767.0).round() as i16;
-            pcm.extend_from_slice(&i16_val.to_le_bytes());
+            synth.pcm_scratch.extend_from_slice(&i16_val.to_le_bytes());
         }
         state.stats.rendered_frames += length as u64;
-        env.cpu.write(buf_ptr, &pcm).map_err(|e| e.to_string())?;
+        let synth = state.synths.get(&base).unwrap();
+        env.cpu
+            .write(buf_ptr, &synth.pcm_scratch)
+            .map_err(|e| e.to_string())?;
         Ok(S_OK)
     })())
 }

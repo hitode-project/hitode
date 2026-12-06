@@ -542,7 +542,8 @@ fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
     };
     env.ext.get_mut::<State>().next_generation += 1;
     let generation = env.ext.get::<State>().next_generation;
-    let (control, mut graph) = device::Graph::new();
+    let output_rate = env.ext.get::<adv_device::AudioControl>().output_rate();
+    let (control, mut graph) = device::Graph::new_with_rate(output_rate);
     graph.owner = object;
     graph.generation = generation;
     let source = source(env, object);

@@ -720,23 +720,53 @@ impl Sound {
         status
     }
 }
+const TOP_CREATORS: [&str; 3] = ["#1", "DirectSoundCreate", "DirectSoundCreate8"];
+
+fn method_name(data: u64) -> Option<&'static str> {
+    let kind = (data >> 32) as u32;
+    let hi = ((data >> 16) & 0xffff) as usize;
+    let lo = (data & 0xffff) as usize;
+    match kind {
+        1 => TOP_CREATORS.get(lo).copied(),
+        2 => INTERFACES
+            .get(hi)
+            .and_then(|(_, m)| m.get(lo))
+            .map(|&(n, _)| n),
+        3 => capture::CREATORS.get(lo).map(|&(n, _)| n),
+        _ => None,
+    }
+}
+
 pub fn register(reg: &mut Registry) {
     enumeration::register(reg, true);
-    for name in ["#1", "DirectSoundCreate", "DirectSoundCreate8"] {
-        reg.add("dsound.dll", name, Conv::Stdcall { argc: 3 }, call);
+    for (idx, name) in TOP_CREATORS.into_iter().enumerate() {
+        reg.add_with_data(
+            "dsound.dll",
+            name,
+            Conv::Stdcall { argc: 3 },
+            call,
+            (1u64 << 32) | (idx as u64),
+        );
     }
-    for (prefix, methods) in INTERFACES {
-        for &(name, argc) in methods {
-            reg.add(
+    for (iface_idx, (prefix, methods)) in INTERFACES.iter().enumerate() {
+        for (method_idx, &(name, argc)) in methods.iter().enumerate() {
+            reg.add_with_data(
                 "dsound.dll",
                 &format!("{prefix}::{name}"),
                 Conv::Stdcall { argc },
                 call,
+                (2u64 << 32) | ((iface_idx as u64) << 16) | (method_idx as u64),
             );
         }
     }
-    for (name, argc) in capture::CREATORS {
-        reg.add("dsound.dll", name, Conv::Stdcall { argc }, call);
+    for (idx, &(name, argc)) in capture::CREATORS.iter().enumerate() {
+        reg.add_with_data(
+            "dsound.dll",
+            name,
+            Conv::Stdcall { argc },
+            call,
+            (3u64 << 32) | (idx as u64),
+        );
     }
     crate::refcounts::install(reg, "dsound.dll");
 }
@@ -1264,8 +1294,14 @@ fn empty_fx(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, CallError>
 }
 
 fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
-    let full = e.sys.thunks.get(e.thunk).name.clone();
-    let name = full.split("::").last().unwrap();
+    let fallback: String;
+    let name = match method_name(e.sys.thunks.get(e.thunk).f.data) {
+        Some(name) => name,
+        None => {
+            fallback = e.sys.thunks.get(e.thunk).name.clone();
+            fallback.rsplit("::").next().unwrap_or("")
+        }
+    };
     let a = e.arg(0);
     let b = e.arg(1);
     let c = e.arg(2);
@@ -1460,9 +1496,10 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 }
                 if unsupported != 0 {
                     count_create_failure(e, CreateFailure::Flags);
+                    let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
                     adv_abi::warn_unavailable(
                         e,
-                        &format!("dsound.dll!{full}"),
+                        &api,
                         &format!(
                             "software PCM buffer flags are unsupported: flags=0x{flags:08x}, unsupported_mask=0x{unsupported:08x}; hardware voices are unavailable (HRESULT=0x80004001)"
                         ),
@@ -1542,9 +1579,10 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     // Effects take 8- or 16-bit PCM, as on Windows.
                     if !matches!(format.bits, 8 | 16) || format.float {
                         count_create_failure(e, CreateFailure::Effects);
+                        let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
                         adv_abi::warn_unavailable(
                             e,
-                            &format!("dsound.dll!{full}"),
+                            &api,
                             &format!(
                                 "CTRLFX empty-chain profile requires 8- or 16-bit PCM: flags=0x{flags:08x}, bytes={len}, rate={}, channels={}, bits={} (HRESULT=0x80004001)",
                                 format.rate, format.channels, format.bits,
@@ -1598,8 +1636,18 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     (base, Some(region))
                 };
                 if !primary && format.bits == 8 {
-                    let silence = vec![128; len as usize];
-                    if let Err(error) = e.cpu.write(base, &silence) {
+                    const SILENCE_CHUNK: [u8; 4096] = [128; 4096];
+                    let mut written = 0u32;
+                    let mut write_err = None;
+                    while written < len {
+                        let chunk = (len - written).min(SILENCE_CHUNK.len() as u32) as usize;
+                        if let Err(error) = e.cpu.write(base + written, &SILENCE_CHUNK[..chunk]) {
+                            write_err = Some(error);
+                            break;
+                        }
+                        written += chunk as u32;
+                    }
+                    if let Some(error) = write_err {
                         count_create_failure(e, CreateFailure::PcmInitialization);
                         e.sys
                             .vm
@@ -1899,14 +1947,16 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 Ok(0)
             }
             _ => Err(CallError::Fail(format!(
-                "unimplemented audio method {full}"
+                "unimplemented audio method {}",
+                e.sys.thunks.get(e.thunk).name
             ))),
         };
     }
     if let Kind::Notify(parent) = kind {
         if name != "SetNotificationPositions" {
             return Err(CallError::Fail(format!(
-                "unimplemented audio method {full}"
+                "unimplemented audio method {}",
+                e.sys.thunks.get(e.thunk).name
             )));
         }
         if b > 1024 {
@@ -2375,16 +2425,23 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             buf.locks
                 .extend(pieces.into_iter().filter(|&(_, n)| n != 0));
             let storage_id = storage.id;
-            let sharing_audio_ids: Vec<u64> = s
-                .buffer_ids
-                .values()
-                .filter_map(|&ident| {
-                    let other = s.com.get_identity(&e.sys.objects, ident)?.buffer.as_ref()?;
-                    (other.storage.as_ref()?.id == storage_id).then_some(other.audio_id)
-                })
-                .collect();
-            for audio_id in sharing_audio_ids {
-                s.audio.written(audio_id, offset, len);
+            let buf_audio_id = buf.audio_id;
+            if s.storage_records
+                .get(&storage_id)
+                .is_some_and(|record| record.live_buffers <= 1)
+            {
+                s.audio.written(buf_audio_id, offset, len);
+            } else {
+                for &ident in s.buffer_ids.values() {
+                    if let Some(other) = s
+                        .com
+                        .get_identity(&e.sys.objects, ident)
+                        .and_then(|obj| obj.buffer.as_ref())
+                        && other.storage.as_ref().is_some_and(|st| st.id == storage_id)
+                    {
+                        s.audio.written(other.audio_id, offset, len);
+                    }
+                }
             }
             0
         }
@@ -2393,7 +2450,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             // the first one matching no lock stops with the earlier ones ended.
             let storage_addr = buf.storage_addr();
             let storage_id = buf.storage.as_ref().map(|storage| storage.id);
-            let mut ended = Vec::new();
+            let buf_audio_id = buf.audio_id;
+            let mut ended = [(0u32, 0u32); 2];
+            let mut ended_len = 0usize;
             let mut result = 0;
             for (address, size) in [(b, c), (args[3], args[4])] {
                 if address == 0 {
@@ -2405,11 +2464,13 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     break;
                 };
                 let (start, n) = buf.locks.swap_remove(i);
-                ended.push((start, size.min(n)));
+                ended[ended_len] = (start, size.min(n));
+                ended_len += 1;
             }
+            let ended = &ended[..ended_len];
             if let Some(dump) = buf.trace_chunks.as_mut() {
                 let file_offset = dump.bytes;
-                for &(start, len) in &ended {
+                for &(start, len) in ended {
                     if len != 0 {
                         let mut bytes = vec![0; len as usize];
                         e.cpu
@@ -2432,18 +2493,28 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 }
             }
             if let Some(storage_id) = storage_id {
-                let sharing_audio_ids: Vec<u64> = s
-                    .buffer_ids
-                    .values()
-                    .filter_map(|&ident| {
-                        let other = s.com.get_identity(&e.sys.objects, ident)?.buffer.as_ref()?;
-                        (other.storage.as_ref()?.id == storage_id).then_some(other.audio_id)
-                    })
-                    .collect();
-                for audio_id in sharing_audio_ids {
-                    for &(start, len) in &ended {
+                if s.storage_records
+                    .get(&storage_id)
+                    .is_some_and(|record| record.live_buffers <= 1)
+                {
+                    for &(start, len) in ended {
                         if len != 0 {
-                            s.audio.committed(audio_id, start, len);
+                            s.audio.committed(buf_audio_id, start, len);
+                        }
+                    }
+                } else {
+                    for &ident in s.buffer_ids.values() {
+                        if let Some(other) = s
+                            .com
+                            .get_identity(&e.sys.objects, ident)
+                            .and_then(|obj| obj.buffer.as_ref())
+                            && other.storage.as_ref().is_some_and(|st| st.id == storage_id)
+                        {
+                            for &(start, len) in ended {
+                                if len != 0 {
+                                    s.audio.committed(other.audio_id, start, len);
+                                }
+                            }
                         }
                     }
                 }
@@ -2452,7 +2523,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
         _ => {
             return Err(CallError::Fail(format!(
-                "unimplemented audio method {full}"
+                "unimplemented audio method {}",
+                e.sys.thunks.get(e.thunk).name
             )));
         }
     };

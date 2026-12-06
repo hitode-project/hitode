@@ -1554,7 +1554,7 @@ fn accepts(env: &Env<'_>, pin: u32, mt: &MediaType) -> bool {
         _ => {}
     }
     if p.dir == INPUT && state.filters[&p.filter].role == Role::DmoDecoder {
-        return super::dmo::accepts_input(mt).is_some();
+        return super::dmo::probe_input(env, p.filter, mt);
     }
     if p.dir == INPUT && state.filters[&p.filter].role == Role::VideoRenderer {
         return super::vmr::accepts_input(mt);
@@ -2669,7 +2669,11 @@ pub(super) fn attach_source(
     } else {
         adv_device::media::demux_reader(std::io::Cursor::new(bytes.clone())).ok()
     };
-    let (decoder, info) = match Decoder::open_reader(std::io::Cursor::new(bytes.clone())) {
+    let (decoder, info) = match Decoder::open_reader_with_wake(
+        std::io::Cursor::new(bytes.clone()),
+        adv_device::media::VideoDevice::current(),
+        env.sys.poll_wake.clone(),
+    ) {
         Ok(decoder) => {
             let info = decoder.info().clone();
             if !generic && !["mpeg", "mpegvideo", "mp3"].contains(&info.container.as_str()) {

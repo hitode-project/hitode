@@ -48,6 +48,8 @@ impl std::error::Error for DecodeError {}
 pub struct Decoder {
     decoder: Box<dyn SymphoniaDecoder>,
     timestamp: u64,
+    s16_scratch: Option<SampleBuffer<i16>>,
+    u8_scratch: Option<SampleBuffer<u8>>,
 }
 impl Decoder {
     pub fn new(config: DecoderConfig) -> Result<Self, DecodeError> {
@@ -76,6 +78,8 @@ impl Decoder {
         Ok(Self {
             decoder,
             timestamp: 0,
+            s16_scratch: None,
+            u8_scratch: None,
         })
     }
 
@@ -97,16 +101,30 @@ impl Decoder {
             .decoder
             .decode(&packet)
             .map_err(|_| DecodeError::InvalidPacket)?;
+        let needed = audio.frames() * audio.spec().channels.count();
         match encoding {
             PcmEncoding::S16Le => {
-                let mut buffer = SampleBuffer::<i16>::new(audio.capacity() as u64, *audio.spec());
+                let buffer = match &mut self.s16_scratch {
+                    Some(buf) if buf.capacity() >= needed => buf,
+                    slot => slot.insert(SampleBuffer::<i16>::new(
+                        audio.capacity() as u64,
+                        *audio.spec(),
+                    )),
+                };
                 buffer.copy_interleaved_ref(audio);
+                output.reserve(buffer.samples().len() * 2);
                 for sample in buffer.samples() {
                     output.extend_from_slice(&sample.to_le_bytes());
                 }
             }
             PcmEncoding::U8 => {
-                let mut buffer = SampleBuffer::<u8>::new(audio.capacity() as u64, *audio.spec());
+                let buffer = match &mut self.u8_scratch {
+                    Some(buf) if buf.capacity() >= needed => buf,
+                    slot => slot.insert(SampleBuffer::<u8>::new(
+                        audio.capacity() as u64,
+                        *audio.spec(),
+                    )),
+                };
                 buffer.copy_interleaved_ref(audio);
                 output.extend_from_slice(buffer.samples());
             }

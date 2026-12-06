@@ -31,7 +31,7 @@ pub enum Command {
     Drain,
     Flush,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
     Video {
         pixel: u32,

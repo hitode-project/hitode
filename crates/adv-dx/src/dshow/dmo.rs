@@ -50,6 +50,7 @@ pub(crate) struct Dmo {
     eos: bool,
     receiving: bool,
     decoder: Option<PacketDecoder>,
+    probed: std::cell::RefCell<Option<(CodecFormat, PacketDecoder)>>,
     /// Host allocator handed to the upstream output; one internal reference.
     input_allocator: u32,
     /// Mixer stream of the audio output.
@@ -133,6 +134,7 @@ impl Dmo {
             eos: false,
             receiving: false,
             decoder: None,
+            probed: std::cell::RefCell::new(None),
             input_allocator: 0,
             audio: None,
             stream_generation: 0,
@@ -226,25 +228,59 @@ pub(super) fn object_pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Op
     }
 }
 
-/// Whether the input pin can decode `mt`.
-pub(crate) fn accepts_input(mt: &MediaType) -> Option<CodecFormat> {
-    let format = mt.codec_format()?;
-    PacketDecoder::open_cpu(&format).ok().map(|_| format)
+/// Whether the input pin can decode `mt`, retaining the opened decoder on the
+/// DMO filter so the immediately following `connect_input` avoids opening
+/// FFmpeg a second time.
+pub(crate) fn probe_input(env: &Env<'_>, filter: u32, mt: &MediaType) -> bool {
+    let Some(format) = mt.codec_format() else {
+        return false;
+    };
+    let Some(dmo) = env
+        .ext
+        .get::<State>()
+        .filters
+        .get(&filter)
+        .and_then(|f| f.dmo.as_ref())
+    else {
+        return PacketDecoder::open_cpu(&format).is_ok();
+    };
+    let mut probed = dmo.probed.borrow_mut();
+    if probed.as_ref().is_some_and(|(cached, _)| *cached == format) {
+        return true;
+    }
+    match PacketDecoder::open_cpu(&format) {
+        Ok(decoder) => {
+            *probed = Some((format, decoder));
+            true
+        }
+        Err(_) => false,
+    }
 }
 
-/// Bind the decoder for a new input connection.
+/// Bind the decoder for a new input connection, reusing the probed decoder when
+/// the media type matches.
 pub(crate) fn connect_input(env: &mut Env<'_>, pin: u32, mt: &MediaType) -> bool {
     let Some(format) = mt.codec_format() else {
         return false;
     };
-    let decoder = match PacketDecoder::open_cpu(&format) {
-        Ok(decoder) => decoder,
-        Err(error) => {
-            log::warn!("DirectShow DMO: {error}");
-            return false;
-        }
-    };
     let filter = filter_of(env, pin);
+    let reused = dmo(env, filter).and_then(|dmo| {
+        let probed = dmo.probed.get_mut();
+        probed
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == format)
+            .then(|| probed.take().unwrap().1)
+    });
+    let decoder = match reused {
+        Some(decoder) => decoder,
+        None => match PacketDecoder::open_cpu(&format) {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                log::warn!("DirectShow DMO: {error}");
+                return false;
+            }
+        },
+    };
     let Some(dmo) = dmo(env, filter) else {
         return false;
     };

@@ -84,6 +84,11 @@ pub enum Effect {
     FxReverb,
 }
 
+const DEFAULT_SCRATCH_FRAMES: usize = 512;
+const DEFAULT_SCRATCH_CHANNELS: usize = 8;
+const INITIAL_VOICE_CAPACITY: usize = 128;
+const INITIAL_BUFFER_CAPACITY: usize = 64;
+
 pub struct Voice {
     pub id: u32,
     pub channels: usize,
@@ -109,6 +114,8 @@ pub struct Voice {
     reverb_rate: u32,
     filter: [f32; 3],
     filter_state: Vec<[f32; 2]>,
+    bus_pass: u64,
+    bus: Vec<f32>,
 }
 impl Voice {
     pub fn new(
@@ -138,11 +145,17 @@ impl Voice {
             playing: stage != 0,
             tails: false,
             position: 0.0,
-            buffers: VecDeque::new(),
+            buffers: VecDeque::with_capacity(if stage == 0 {
+                INITIAL_BUFFER_CAPACITY
+            } else {
+                0
+            }),
             reverbs: Vec::new(),
             reverb_rate: 0,
             filter: [0.0, 1.0, 1.0],
             filter_state: vec![[0.0; 2]; channels],
+            bus_pass: 0,
+            bus: Vec::new(),
         }
     }
     fn bytes_required(&self, output_frames: usize, output_rate: u32) -> u32 {
@@ -215,9 +228,14 @@ pub enum Command {
     Callbacks(Vec<u32>),
     Commit(u32),
 }
+enum InternalCommand {
+    Public(Command),
+    SetEffects(u32, Vec<Effect>, u32, Vec<Option<reverb::Reverb>>),
+    InstallReverbs(u32, u32, Vec<Option<reverb::Reverb>>),
+}
 struct Scheduled {
     set: u32,
-    command: Command,
+    command: InternalCommand,
 }
 /// A guest callback, recorded in the same order as the processing pass.
 pub struct Callback {
@@ -228,131 +246,85 @@ pub struct Callback {
     pub args: Vec<u32>,
     pub due_us: u64,
 }
-pub struct Event {
-    pub callbacks: Vec<Callback>,
-    // Completed storage is destroyed by the execution owner.
-    buffers: Vec<Buffer>,
-    voices: Vec<Voice>,
-    reverbs: Vec<reverb::Reverb>,
-    retired_buses: Vec<Vec<f32>>,
+#[derive(Clone, Copy)]
+struct InlineCallback {
+    voice: u32,
+    generation: u64,
+    object: u32,
+    method: u32,
+    args: [u32; 2],
+    args_len: u8,
+    due_us: u64,
+}
+impl InlineCallback {
+    fn into_callback(self) -> Callback {
+        Callback {
+            voice: self.voice,
+            generation: self.generation,
+            object: self.object,
+            method: self.method,
+            args: self.args[..usize::from(self.args_len)].to_vec(),
+            due_us: self.due_us,
+        }
+    }
+}
+// Completed storage and DSP instances are retired to the producer thread so
+// the RT audio callback never allocates or drops heap/C resources.
+#[allow(dead_code)] // Variants hold retired allocations dropped on the producer thread.
+enum Notice {
+    Callback(InlineCallback),
+    Buffer(Buffer),
+    Voice(Box<Voice>),
+    Reverb(reverb::Reverb),
+    Command(InternalCommand),
+    VecF32(Vec<f32>),
+    VecU32(Vec<u32>),
+    VecSend(Vec<Send>),
+    VecEffect(Vec<Effect>),
+    VecReverbSlot(Vec<Option<reverb::Reverb>>),
+    Effect(Effect),
+    RateChanged(u32),
+}
+
+fn build_reverbs(
+    rate: u32,
+    input_channels: usize,
+    effects: &[Effect],
+) -> Vec<Option<reverb::Reverb>> {
+    let mut channels = input_channels;
+    let mut reverbs = Vec::with_capacity(effects.len());
+    for effect in effects {
+        match effect {
+            Effect::Reverb {
+                channels: next,
+                parameters,
+                ..
+            } => {
+                let mut dsp = reverb::Reverb::new(rate, channels, *next);
+                dsp.parameters(parameters);
+                reverbs.push(Some(dsp));
+                channels = *next;
+            }
+            _ => reverbs.push(None),
+        }
+    }
+    reverbs
 }
 
 pub struct Control {
     commands: Producer<Scheduled>,
-    events: Consumer<Event>,
+    events: Consumer<Notice>,
     pending: VecDeque<Scheduled>,
+    callbacks: VecDeque<Callback>,
+    device_rate: Arc<AtomicU32>,
+    prepared_rate: u32,
+    voice_reverbs: BTreeMap<u32, (usize, Vec<Effect>)>,
 }
 impl Control {
     pub fn send(&mut self, set: u32, command: Command) {
-        self.pending.push_back(Scheduled { set, command });
-        self.maintain();
-    }
-    pub fn maintain(&mut self) {
-        while let Some(command) = self.pending.pop_front() {
-            if let Err(command) = self.commands.push(command) {
-                self.pending.push_front(command);
-                break;
-            }
-        }
-    }
-    pub fn events(&mut self) -> Vec<Callback> {
-        self.maintain();
-        let mut callbacks = Vec::new();
-        while let Some(mut event) = self.events.pop() {
-            callbacks.append(&mut event.callbacks);
-        }
-        callbacks
-    }
-}
-
-pub struct Graph {
-    pub owner: u32,
-    pub generation: u64,
-    commands: Consumer<Scheduled>,
-    events: Producer<Event>,
-    pending_events: VecDeque<Event>,
-    pending: Vec<Scheduled>,
-    voices: BTreeMap<u32, Voice>,
-    callbacks: Vec<u32>,
-    running: bool,
-    tail_hold: u8,
-    render_pass: u64,
-    order_scratch: Vec<(u64, u32)>,
-    buses: BTreeMap<u32, (u64, Vec<f32>)>,
-    source_bus: Vec<f32>,
-    mix_scratch: Vec<f32>,
-    copy_scratch: Vec<f32>,
-}
-impl Graph {
-    pub fn new() -> (Control, Box<Self>) {
-        let (tx, rx) = channel(2048);
-        let (events, notices) = channel(4096);
-        (
-            Control {
-                commands: tx,
-                events: notices,
-                pending: VecDeque::new(),
-            },
-            Box::new(Self {
-                owner: 0,
-                generation: 0,
-                commands: rx,
-                events,
-                pending_events: VecDeque::new(),
-                pending: Vec::new(),
-                voices: BTreeMap::new(),
-                callbacks: Vec::new(),
-                running: true,
-                tail_hold: 0,
-                render_pass: 0,
-                order_scratch: Vec::new(),
-                buses: BTreeMap::new(),
-                source_bus: Vec::new(),
-                mix_scratch: Vec::new(),
-                copy_scratch: Vec::new(),
-            }),
-        )
-    }
-    pub fn service(&mut self) {
-        let mut retired = Event {
-            callbacks: Vec::new(),
-            buffers: Vec::new(),
-            voices: Vec::new(),
-            reverbs: Vec::new(),
-            retired_buses: Vec::new(),
-        };
-        while let Some(scheduled) = self.commands.pop() {
-            if let Command::Commit(set) = scheduled.command {
-                let mut ready = Vec::new();
-                self.pending.retain_mut(|pending| {
-                    if set == 0 || pending.set == set {
-                        ready.push(std::mem::replace(&mut pending.command, Command::Commit(0)));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                for command in ready {
-                    self.apply(command, &mut retired);
-                }
-            } else if scheduled.set != 0 && self.running {
-                self.pending.push(scheduled);
-            } else {
-                self.apply(scheduled.command, &mut retired);
-            }
-        }
-        if !retired.buffers.is_empty()
-            || !retired.voices.is_empty()
-            || !retired.callbacks.is_empty()
-            || !retired.reverbs.is_empty()
-            || !retired.retired_buses.is_empty()
-        {
-            self.pending_events.push_back(retired);
-        }
-        self.publish();
-    }
-    fn apply(&mut self, command: Command, retired: &mut Event) {
-        match command {
+        self.drain_notices();
+        self.sync_rate();
+        let internal = match command {
             Command::Create(mut voice) => {
                 let channels = voice
                     .effects
@@ -363,37 +335,349 @@ impl Graph {
                     });
                 voice.channel_volumes.resize(channels, 1.0);
                 if voice.stage > 0 {
-                    self.buses.insert(voice.id, (0, Vec::new()));
+                    let bus_cap = DEFAULT_SCRATCH_FRAMES * voice.channels.max(channels);
+                    voice.bus = Vec::with_capacity(bus_cap);
                 }
-                self.voices.insert(voice.id, *voice);
+                let reverbs = build_reverbs(self.prepared_rate, voice.channels, &voice.effects);
+                voice.reverbs = reverbs;
+                voice.reverb_rate = self.prepared_rate;
+                self.voice_reverbs
+                    .insert(voice.id, (voice.channels, voice.effects.clone()));
+                InternalCommand::Public(Command::Create(voice))
             }
             Command::Destroy(id) => {
-                self.pending.retain(|scheduled| match &scheduled.command {
-                    Command::Playing(voice, _)
-                    | Command::Tails(voice)
-                    | Command::Volume(voice, _)
-                    | Command::Channels(voice, _)
-                    | Command::Ratio(voice, _)
-                    | Command::Matrix(voice, ..)
-                    | Command::Effect(voice, ..)
-                    | Command::EffectEnabled(voice, ..)
-                    | Command::ExitLoop(voice)
-                    | Command::Filter(voice, _)
-                    | Command::SendFilter(voice, ..) => *voice != id,
-                    _ => true,
-                });
-                if let Some((_, bus)) = self.buses.remove(&id)
-                    && bus.capacity() > 0
+                self.voice_reverbs.remove(&id);
+                InternalCommand::Public(Command::Destroy(id))
+            }
+            Command::Effects(id, effects) => {
+                let reverbs = if let Some((in_ch, tracked)) = self.voice_reverbs.get_mut(&id) {
+                    *tracked = effects.clone();
+                    build_reverbs(self.prepared_rate, *in_ch, &effects)
+                } else {
+                    Vec::new()
+                };
+                InternalCommand::SetEffects(id, effects, self.prepared_rate, reverbs)
+            }
+            Command::Effect(id, index, effect) => {
+                if let Some((_, tracked)) = self.voice_reverbs.get_mut(&id)
+                    && let Some(slot) = tracked.get_mut(index)
                 {
-                    retired.retired_buses.push(bus);
+                    let mut updated = effect.clone();
+                    match (&*slot, &mut updated) {
+                        (Effect::Reverb { enabled, .. }, Effect::Reverb { enabled: value, .. }) => {
+                            *value = *enabled;
+                        }
+                        (Effect::Meter(enabled), Effect::Meter(value)) => *value = *enabled,
+                        _ => {}
+                    }
+                    *slot = updated;
                 }
-                if let Some(voice) = self.voices.remove(&id) {
-                    retired.voices.push(voice);
+                InternalCommand::Public(Command::Effect(id, index, effect))
+            }
+            Command::EffectEnabled(id, index, enabled) => {
+                if let Some((_, tracked)) = self.voice_reverbs.get_mut(&id)
+                    && let Some(slot) = tracked.get_mut(index)
+                {
+                    match slot {
+                        Effect::Meter(value) => *value = enabled,
+                        Effect::Reverb { enabled: value, .. } => *value = enabled,
+                        _ => {}
+                    }
+                }
+                InternalCommand::Public(Command::EffectEnabled(id, index, enabled))
+            }
+            other => InternalCommand::Public(other),
+        };
+        self.pending.push_back(Scheduled {
+            set,
+            command: internal,
+        });
+        self.maintain();
+    }
+    fn drain_notices(&mut self) {
+        while let Some(notice) = self.events.pop() {
+            match notice {
+                Notice::Callback(cb) => self.callbacks.push_back(cb.into_callback()),
+                Notice::RateChanged(rate) if rate >= 4 => {
+                    self.device_rate.store(rate, Ordering::Release);
+                }
+                // All other variants are retired allocations/DSPs dropped here off the RT thread.
+                _ => {}
+            }
+        }
+    }
+    fn sync_rate(&mut self) {
+        let target = self.device_rate.load(Ordering::Acquire);
+        if target < 4 || target == self.prepared_rate {
+            return;
+        }
+        self.prepared_rate = target;
+        let rebuilds: Vec<_> = self
+            .voice_reverbs
+            .iter()
+            .filter(|(_, (_, effects))| effects.iter().any(|e| matches!(e, Effect::Reverb { .. })))
+            .map(|(&id, (in_ch, effects))| (id, build_reverbs(target, *in_ch, effects)))
+            .collect();
+        for (id, reverbs) in rebuilds {
+            self.pending.push_back(Scheduled {
+                set: 0,
+                command: InternalCommand::InstallReverbs(id, target, reverbs),
+            });
+        }
+    }
+    pub fn maintain(&mut self) {
+        self.drain_notices();
+        self.sync_rate();
+        while let Some(command) = self.pending.pop_front() {
+            if let Err(command) = self.commands.push(command) {
+                self.pending.push_front(command);
+                break;
+            }
+        }
+    }
+    pub fn events(&mut self) -> Vec<Callback> {
+        self.maintain();
+        self.callbacks.drain(..).collect()
+    }
+}
+
+pub struct Graph {
+    pub owner: u32,
+    pub generation: u64,
+    commands: Consumer<Scheduled>,
+    events: Producer<Notice>,
+    pending_notices: VecDeque<Notice>,
+    pending: Vec<Scheduled>,
+    ready_scratch: Vec<InternalCommand>,
+    /// Boxed voices are pre-allocated on the control thread and moved back via
+    /// `Notice::Voice` on retire so the RT callback never allocates or drops.
+    #[allow(clippy::vec_box)]
+    voices: Vec<Box<Voice>>,
+    callbacks: Vec<u32>,
+    running: bool,
+    tail_hold: u8,
+    render_pass: u64,
+    device_rate: Arc<AtomicU32>,
+    reported_rate: u32,
+    order_scratch: Vec<(u64, usize)>,
+    source_bus: Vec<f32>,
+    mix_scratch: Vec<f32>,
+    copy_scratch: Vec<f32>,
+}
+impl Graph {
+    pub fn new() -> (Control, Box<Self>) {
+        Self::new_with_rate(44100)
+    }
+    pub fn new_with_rate(rate: u32) -> (Control, Box<Self>) {
+        let rate = rate.max(4);
+        let (tx, rx) = channel(2048);
+        let (events, notices) = channel(4096);
+        let device_rate = Arc::new(AtomicU32::new(rate));
+        (
+            Control {
+                commands: tx,
+                events: notices,
+                pending: VecDeque::new(),
+                callbacks: VecDeque::new(),
+                device_rate: device_rate.clone(),
+                prepared_rate: rate,
+                voice_reverbs: BTreeMap::new(),
+            },
+            Box::new(Self {
+                owner: 0,
+                generation: 0,
+                commands: rx,
+                events,
+                pending_notices: VecDeque::with_capacity(1024),
+                pending: Vec::with_capacity(64),
+                ready_scratch: Vec::with_capacity(64),
+                voices: Vec::with_capacity(INITIAL_VOICE_CAPACITY),
+                callbacks: Vec::new(),
+                running: true,
+                tail_hold: 0,
+                render_pass: 0,
+                device_rate,
+                reported_rate: rate,
+                order_scratch: Vec::with_capacity(INITIAL_VOICE_CAPACITY),
+                source_bus: Vec::with_capacity(DEFAULT_SCRATCH_FRAMES * DEFAULT_SCRATCH_CHANNELS),
+                mix_scratch: Vec::with_capacity(64),
+                copy_scratch: Vec::with_capacity(DEFAULT_SCRATCH_FRAMES * DEFAULT_SCRATCH_CHANNELS),
+            }),
+        )
+    }
+    fn emit(&mut self, notice: Notice) {
+        if self.pending_notices.is_empty() {
+            if let Err(notice) = self.events.push(notice) {
+                self.pending_notices.push_back(notice);
+            }
+        } else {
+            self.pending_notices.push_back(notice);
+        }
+    }
+    fn emit_callback(
+        &mut self,
+        voice: u32,
+        generation: u64,
+        object: u32,
+        method: u32,
+        args: &[u32],
+        due_us: u64,
+    ) {
+        if object == 0 {
+            return;
+        }
+        let mut inline = [0u32; 2];
+        let len = args.len().min(2);
+        inline[..len].copy_from_slice(&args[..len]);
+        self.emit(Notice::Callback(InlineCallback {
+            voice,
+            generation,
+            object,
+            method,
+            args: inline,
+            args_len: len as u8,
+            due_us,
+        }));
+    }
+    fn emit_token(&mut self, voice: u32, generation: u64, token: u32, due_us: u64) {
+        self.emit(Notice::Callback(InlineCallback {
+            voice,
+            generation,
+            object: 0,
+            method: voice,
+            args: [token, 0],
+            args_len: 1,
+            due_us,
+        }));
+    }
+    fn voice_index(&self, id: u32) -> Option<usize> {
+        self.voices.iter().position(|voice| voice.id == id)
+    }
+    pub fn service(&mut self) {
+        while let Some(scheduled) = self.commands.pop() {
+            if let InternalCommand::Public(Command::Commit(set)) = scheduled.command {
+                let mut ready = std::mem::take(&mut self.ready_scratch);
+                ready.clear();
+                let mut write = 0;
+                let len = self.pending.len();
+                for read in 0..len {
+                    if set == 0 || self.pending[read].set == set {
+                        let cmd = std::mem::replace(
+                            &mut self.pending[read].command,
+                            InternalCommand::Public(Command::Commit(0)),
+                        );
+                        ready.push(cmd);
+                    } else {
+                        if write != read {
+                            self.pending.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                self.pending.truncate(write);
+                for command in ready.drain(..) {
+                    self.apply(command);
+                }
+                self.ready_scratch = ready;
+            } else if scheduled.set != 0 && self.running {
+                self.pending.push(scheduled);
+            } else {
+                self.apply(scheduled.command);
+            }
+        }
+        self.publish();
+    }
+    fn apply(&mut self, command: InternalCommand) {
+        match command {
+            InternalCommand::InstallReverbs(id, rate, mut reverbs) => {
+                let Some(pos) = self.voice_index(id) else {
+                    self.emit(Notice::VecReverbSlot(reverbs));
+                    return;
+                };
+                let voice = &mut self.voices[pos];
+                for (effect, slot) in voice.effects.iter().zip(reverbs.iter_mut()) {
+                    if let (Effect::Reverb { parameters, .. }, Some(dsp)) = (effect, slot) {
+                        dsp.parameters(parameters);
+                    }
+                }
+                let old = std::mem::replace(&mut voice.reverbs, reverbs);
+                voice.reverb_rate = rate;
+                if old.capacity() > 0 {
+                    self.emit(Notice::VecReverbSlot(old));
                 }
             }
-            Command::Engine(running) => self.running = running,
-            Command::Callbacks(callbacks) => self.callbacks = callbacks,
-            command => {
+            InternalCommand::SetEffects(id, effects, rate, reverbs) => {
+                let Some(pos) = self.voice_index(id) else {
+                    self.emit(Notice::VecEffect(effects));
+                    self.emit(Notice::VecReverbSlot(reverbs));
+                    return;
+                };
+                let voice = &mut self.voices[pos];
+                let old_reverbs = std::mem::replace(&mut voice.reverbs, reverbs);
+                let old_effects = std::mem::replace(&mut voice.effects, effects);
+                voice.reverb_rate = rate;
+                if old_reverbs.capacity() > 0 {
+                    self.emit(Notice::VecReverbSlot(old_reverbs));
+                }
+                if old_effects.capacity() > 0 {
+                    self.emit(Notice::VecEffect(old_effects));
+                }
+            }
+            InternalCommand::Public(Command::Create(voice)) => {
+                if let Some(pos) = self.voice_index(voice.id) {
+                    let old = std::mem::replace(&mut self.voices[pos], voice);
+                    self.emit(Notice::Voice(old));
+                } else {
+                    self.voices.push(voice);
+                }
+            }
+            InternalCommand::Public(Command::Destroy(id)) => {
+                let mut write = 0;
+                let len = self.pending.len();
+                for read in 0..len {
+                    let drop_it = match &self.pending[read].command {
+                        InternalCommand::Public(
+                            Command::Playing(voice, _)
+                            | Command::Tails(voice)
+                            | Command::Volume(voice, _)
+                            | Command::Channels(voice, _)
+                            | Command::Ratio(voice, _)
+                            | Command::Matrix(voice, ..)
+                            | Command::Effect(voice, ..)
+                            | Command::EffectEnabled(voice, ..)
+                            | Command::ExitLoop(voice)
+                            | Command::Filter(voice, _)
+                            | Command::SendFilter(voice, ..),
+                        ) => *voice == id,
+                        _ => false,
+                    };
+                    if drop_it {
+                        let removed = std::mem::replace(
+                            &mut self.pending[read].command,
+                            InternalCommand::Public(Command::Commit(0)),
+                        );
+                        self.emit(Notice::Command(removed));
+                    } else {
+                        if write != read {
+                            self.pending.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                self.pending.truncate(write);
+                if let Some(pos) = self.voice_index(id) {
+                    let voice = self.voices.swap_remove(pos);
+                    self.emit(Notice::Voice(voice));
+                }
+            }
+            InternalCommand::Public(Command::Engine(running)) => self.running = running,
+            InternalCommand::Public(Command::Callbacks(callbacks)) => {
+                let old = std::mem::replace(&mut self.callbacks, callbacks);
+                if old.capacity() > 0 {
+                    self.emit(Notice::VecU32(old));
+                }
+            }
+            InternalCommand::Public(command) => {
                 let id = match &command {
                     Command::Effect(id, ..)
                     | Command::EffectEnabled(id, ..)
@@ -414,79 +698,100 @@ impl Graph {
                     | Command::SendFilter(id, ..) => *id,
                     _ => return,
                 };
-                let Some(voice) = self.voices.get_mut(&id) else {
+                let Some(pos) = self.voice_index(id) else {
+                    self.emit(Notice::Command(InternalCommand::Public(command)));
                     return;
                 };
                 match command {
                     Command::Submit(_, buffer) => {
-                        voice.buffers.push_back(buffer);
+                        self.voices[pos].buffers.push_back(buffer);
                     }
                     Command::Playing(_, playing) => {
+                        let voice = &mut self.voices[pos];
                         voice.playing = playing;
                         voice.tails = false;
                     }
                     Command::Tails(_) => {
+                        let voice = &mut self.voices[pos];
                         voice.playing = false;
                         voice.tails = true;
                     }
                     Command::Flush(_) => {
                         let keep = usize::from(
-                            voice.playing && voice.buffers.front().is_some_and(|b| b.started),
+                            self.voices[pos].playing
+                                && self.voices[pos].buffers.front().is_some_and(|b| b.started),
                         );
-                        while voice.buffers.len() > keep {
-                            let buffer = voice.buffers.remove(keep).unwrap();
-                            retired.callbacks.push(Callback {
-                                object: 0,
-                                voice: id,
-                                generation: voice.generation,
-                                method: id,
-                                args: vec![buffer.token],
-                                due_us: 0,
-                            });
-                            record(
-                                &mut retired.callbacks,
-                                voice.id,
-                                voice.generation,
-                                voice.callback,
-                                4,
-                                vec![buffer.context],
-                                0,
-                            );
-                            voice.state.queued.fetch_sub(1, Ordering::Release);
-                            retired.buffers.push(buffer);
+                        while self.voices[pos].buffers.len() > keep {
+                            let buffer = self.voices[pos].buffers.remove(keep).unwrap();
+                            let voice_id = self.voices[pos].id;
+                            let voice_gen = self.voices[pos].generation;
+                            let voice_cb = self.voices[pos].callback;
+                            let token = buffer.token;
+                            let context = buffer.context;
+                            self.voices[pos]
+                                .state
+                                .queued
+                                .fetch_sub(1, Ordering::Release);
+                            self.emit_token(id, voice_gen, token, 0);
+                            self.emit_callback(voice_id, voice_gen, voice_cb, 4, &[context], 0);
+                            self.emit(Notice::Buffer(buffer));
                         }
                         if keep == 0 {
+                            let voice = &mut self.voices[pos];
                             voice.position = 0.0;
                             voice.state.context.store(0, Ordering::Release);
                         }
                     }
                     Command::Discontinuity(_) => {
-                        if let Some(buffer) = voice.buffers.back_mut() {
+                        if let Some(buffer) = self.voices[pos].buffers.back_mut() {
                             buffer.eos = true;
                         }
                     }
                     Command::ExitLoop(_) => {
-                        if let Some(buffer) = voice.buffers.front_mut() {
+                        if let Some(buffer) = self.voices[pos].buffers.front_mut() {
                             buffer.loops = 0;
                         }
                     }
-                    Command::Volume(_, volume) => voice.volume = volume,
-                    Command::Channels(_, volumes) => voice.channel_volumes = volumes,
-                    Command::Ratio(_, ratio) => voice.ratio = ratio,
-                    Command::Rate(_, rate) => voice.rate = rate,
-                    Command::Sends(_, sends) => voice.sends = sends,
-                    Command::Matrix(_, destination, matrix) => {
-                        if let Some(send) = voice.sends.iter_mut().find(|s| s.voice == destination)
-                        {
-                            send.matrix = matrix;
+                    Command::Volume(_, volume) => self.voices[pos].volume = volume,
+                    Command::Channels(_, volumes) => {
+                        let old = std::mem::replace(&mut self.voices[pos].channel_volumes, volumes);
+                        if old.capacity() > 0 {
+                            self.emit(Notice::VecF32(old));
                         }
                     }
-                    Command::EffectEnabled(_, index, enabled) => match &mut voice.effects[index] {
-                        Effect::Meter(value) => *value = enabled,
-                        Effect::Reverb { enabled: value, .. } => *value = enabled,
-                        _ => {}
-                    },
+                    Command::Ratio(_, ratio) => self.voices[pos].ratio = ratio,
+                    Command::Rate(_, rate) => self.voices[pos].rate = rate,
+                    Command::Sends(_, sends) => {
+                        let old = std::mem::replace(&mut self.voices[pos].sends, sends);
+                        if old.capacity() > 0 {
+                            self.emit(Notice::VecSend(old));
+                        }
+                    }
+                    Command::Matrix(_, destination, matrix) => {
+                        let old = if let Some(send) = self.voices[pos]
+                            .sends
+                            .iter_mut()
+                            .find(|s| s.voice == destination)
+                        {
+                            Some(std::mem::replace(&mut send.matrix, matrix))
+                        } else {
+                            Some(matrix)
+                        };
+                        if let Some(old) = old
+                            && old.capacity() > 0
+                        {
+                            self.emit(Notice::VecF32(old));
+                        }
+                    }
+                    Command::EffectEnabled(_, index, enabled) => {
+                        match &mut self.voices[pos].effects[index] {
+                            Effect::Meter(value) => *value = enabled,
+                            Effect::Reverb { enabled: value, .. } => *value = enabled,
+                            _ => {}
+                        }
+                    }
                     Command::Effect(_, index, mut effect) => {
+                        let voice = &mut self.voices[pos];
                         match (&voice.effects[index], &mut effect) {
                             (
                                 Effect::Reverb { enabled, .. },
@@ -495,18 +800,34 @@ impl Graph {
                             (Effect::Meter(enabled), Effect::Meter(value)) => *value = *enabled,
                             _ => {}
                         }
-                        voice.effects[index] = effect;
+                        if let Effect::Reverb { parameters, .. } = &effect
+                            && let Some(Some(dsp)) = voice.reverbs.get_mut(index)
+                        {
+                            dsp.parameters(parameters);
+                        }
+                        let old = std::mem::replace(&mut voice.effects[index], effect);
+                        self.emit(Notice::Effect(old));
                     }
                     Command::Effects(_, effects) => {
-                        retired.reverbs.extend(voice.reverbs.drain(..).flatten());
-                        voice.effects = effects;
+                        let old_reverbs = std::mem::take(&mut self.voices[pos].reverbs);
+                        let old_effects = std::mem::replace(&mut self.voices[pos].effects, effects);
+                        if old_reverbs.capacity() > 0 {
+                            self.emit(Notice::VecReverbSlot(old_reverbs));
+                        }
+                        if old_effects.capacity() > 0 {
+                            self.emit(Notice::VecEffect(old_effects));
+                        }
                     }
                     Command::Filter(_, filter) => {
+                        let voice = &mut self.voices[pos];
                         voice.filter = filter;
                         voice.filter_enabled = true;
                     }
                     Command::SendFilter(_, destination, filter) => {
-                        if let Some(send) = voice.sends.iter_mut().find(|s| s.voice == destination)
+                        if let Some(send) = self.voices[pos]
+                            .sends
+                            .iter_mut()
+                            .find(|s| s.voice == destination)
                         {
                             send.filter = Some(filter);
                         }
@@ -522,18 +843,18 @@ impl Graph {
         }
         if self.tail_hold > 0
             || self.callbacks.iter().any(|&cb| cb != 0)
-            || !self.pending_events.is_empty()
+            || !self.pending_notices.is_empty()
         {
             return true;
         }
         self.voices
-            .values()
+            .iter()
             .any(|v| v.stage == 0 && (v.playing || v.tails))
     }
     fn publish(&mut self) {
-        while let Some(event) = self.pending_events.pop_front() {
-            if let Err(event) = self.events.push(event) {
-                self.pending_events.push_front(event);
+        while let Some(notice) = self.pending_notices.pop_front() {
+            if let Err(notice) = self.events.push(notice) {
+                self.pending_notices.push_front(notice);
                 break;
             }
         }
@@ -544,63 +865,67 @@ impl Graph {
             return;
         }
         let frames = output.len() / usize::from(channels);
-        let mut event = Event {
-            callbacks: Vec::new(),
-            buffers: Vec::new(),
-            voices: Vec::new(),
-            reverbs: Vec::new(),
-            retired_buses: Vec::new(),
-        };
-        for &cb in &self.callbacks {
-            record(
-                &mut event.callbacks,
-                self.owner,
-                self.generation,
-                cb,
-                0,
-                vec![],
-                pts as u64,
-            );
+        let owner = self.owner;
+        let generation = self.generation;
+        for cb_idx in 0..self.callbacks.len() {
+            let cb = self.callbacks[cb_idx];
+            self.emit_callback(owner, generation, cb, 0, &[], pts as u64);
         }
         self.render_pass = self.render_pass.wrapping_add(1);
         if self.render_pass == 0 {
-            for (pass, _) in self.buses.values_mut() {
-                *pass = 0;
+            for voice in &mut self.voices {
+                voice.bus_pass = 0;
             }
             self.render_pass = 1;
         }
         let pass = self.render_pass;
         self.order_scratch.clear();
-        for voice in self.voices.values() {
+        for (idx, voice) in self.voices.iter().enumerate() {
             if voice.stage == 0 && !voice.playing && !voice.tails {
                 continue;
             }
-            self.order_scratch.push((voice.stage, voice.id));
+            self.order_scratch.push((voice.stage, idx));
         }
         self.order_scratch.sort_unstable();
         let mut tail_excited = false;
         for index in 0..self.order_scratch.len() {
-            let (_, id) = self.order_scratch[index];
-            let voice = self.voices.get_mut(&id).unwrap();
-            let has_reverb_or_filter = voice.filter_enabled
-                || voice
+            let (_, voice_idx) = self.order_scratch[index];
+            let (
+                id,
+                voice_stage,
+                voice_channels,
+                voice_playing,
+                has_reverb_or_filter,
+                has_meter,
+                from_bus,
+            ) = {
+                let voice = &self.voices[voice_idx];
+                let has_reverb_or_filter = voice.filter_enabled
+                    || voice
+                        .effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Reverb { enabled: true, .. }));
+                let has_meter = voice
                     .effects
                     .iter()
-                    .any(|effect| matches!(effect, Effect::Reverb { enabled: true, .. }));
-            let has_meter = voice
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Meter(true)));
-            let from_bus = self
-                .buses
-                .get(&id)
-                .is_some_and(|(bus_pass, _)| *bus_pass == pass);
-            if voice.stage > 0 && !from_bus && !has_reverb_or_filter && !has_meter {
+                    .any(|effect| matches!(effect, Effect::Meter(true)));
+                let from_bus = voice.stage > 0 && voice.bus_pass == pass;
+                (
+                    voice.id,
+                    voice.stage,
+                    voice.channels,
+                    voice.playing,
+                    has_reverb_or_filter,
+                    has_meter,
+                    from_bus,
+                )
+            };
+            if voice_stage > 0 && !from_bus && !has_reverb_or_filter && !has_meter {
                 continue;
             }
-            let needed = frames * voice.channels;
+            let needed = frames * voice_channels;
             let mut bus = if from_bus {
-                let mut bus = std::mem::take(&mut self.buses.get_mut(&id).unwrap().1);
+                let mut bus = std::mem::take(&mut self.voices[voice_idx].bus);
                 if bus.len() != needed {
                     bus.resize(needed, 0.0);
                 }
@@ -611,91 +936,64 @@ impl Graph {
                 bus.resize(needed, 0.0);
                 bus
             };
-            if voice.stage > 0
+            if voice_stage > 0
                 && has_reverb_or_filter
                 && from_bus
                 && bus.iter().any(|sample| sample.abs() > 1e-6)
             {
                 tail_excited = true;
             }
-            if voice.stage == 0 && voice.playing {
-                let required = voice.bytes_required(frames, rate);
-                record(
-                    &mut event.callbacks,
-                    voice.id,
-                    voice.generation,
-                    voice.callback,
-                    0,
-                    vec![required],
-                    pts as u64,
-                );
+            if voice_stage == 0 && voice_playing {
+                let (required, voice_gen, voice_cb) = {
+                    let voice = &self.voices[voice_idx];
+                    (
+                        voice.bytes_required(frames, rate),
+                        voice.generation,
+                        voice.callback,
+                    )
+                };
+                self.emit_callback(id, voice_gen, voice_cb, 0, &[required], pts as u64);
+                let inv_rate = 1_000_000.0 / f64::from(rate);
                 for frame in 0..frames {
-                    let due = (pts + frame as f64 * 1_000_000.0 / f64::from(rate)) as u64;
-                    while let Some(buffer) = voice.buffers.front_mut() {
+                    let due = (pts + frame as f64 * inv_rate) as u64;
+                    loop {
+                        let voice = &mut self.voices[voice_idx];
+                        let Some(buffer) = voice.buffers.front_mut() else {
+                            break;
+                        };
                         if !buffer.started {
                             buffer.started = true;
                             voice.position = f64::from(buffer.begin);
-                            voice.state.context.store(buffer.context, Ordering::Release);
-                            record(
-                                &mut event.callbacks,
-                                voice.id,
-                                voice.generation,
-                                voice.callback,
-                                3,
-                                vec![buffer.context],
-                                due,
-                            );
+                            let context = buffer.context;
+                            voice.state.context.store(context, Ordering::Release);
+                            self.emit_callback(id, voice_gen, voice_cb, 3, &[context], due);
+                            continue;
                         }
                         if buffer.loops > 0 && voice.position >= f64::from(buffer.loop_end) {
                             voice.position -= f64::from(buffer.loop_end - buffer.loop_begin);
                             if buffer.loops != 255 {
                                 buffer.loops -= 1;
                             }
-                            record(
-                                &mut event.callbacks,
-                                voice.id,
-                                voice.generation,
-                                voice.callback,
-                                5,
-                                vec![buffer.context],
-                                due,
-                            );
+                            let context = buffer.context;
+                            self.emit_callback(id, voice_gen, voice_cb, 5, &[context], due);
                             continue;
                         }
                         if voice.position >= f64::from(buffer.end) {
                             let buffer = voice.buffers.pop_front().unwrap();
                             voice.state.queued.fetch_sub(1, Ordering::Release);
-                            event.callbacks.push(Callback {
-                                object: 0,
-                                voice: id,
-                                generation: voice.generation,
-                                method: id,
-                                args: vec![buffer.token],
-                                due_us: due,
-                            });
-                            record(
-                                &mut event.callbacks,
-                                voice.id,
-                                voice.generation,
-                                voice.callback,
-                                4,
-                                vec![buffer.context],
-                                due,
-                            );
-                            if buffer.eos {
+                            let token = buffer.token;
+                            let context = buffer.context;
+                            let eos = buffer.eos;
+                            if eos {
                                 voice.state.samples.store(0, Ordering::Release);
-                                record(
-                                    &mut event.callbacks,
-                                    voice.id,
-                                    voice.generation,
-                                    voice.callback,
-                                    2,
-                                    vec![],
-                                    due,
-                                );
                             }
                             voice.state.context.store(0, Ordering::Release);
-                            event.buffers.push(buffer);
+                            self.emit_token(id, voice_gen, token, due);
+                            self.emit_callback(id, voice_gen, voice_cb, 4, &[context], due);
+                            if eos {
+                                self.emit_callback(id, voice_gen, voice_cb, 2, &[], due);
+                            }
+                            self.emit(Notice::Buffer(buffer));
                             continue;
                         }
                         let position = voice.position as usize;
@@ -716,17 +1014,17 @@ impl Graph {
                         break;
                     }
                 }
-                record(
-                    &mut event.callbacks,
-                    voice.id,
-                    voice.generation,
-                    voice.callback,
+                self.emit_callback(
+                    id,
+                    voice_gen,
+                    voice_cb,
                     1,
-                    vec![],
-                    (pts + frames as f64 * 1_000_000.0 / f64::from(rate)) as u64,
+                    &[],
+                    (pts + frames as f64 * inv_rate) as u64,
                 );
             }
-            if voice.filter_enabled {
+            if self.voices[voice_idx].filter_enabled {
+                let voice = &mut self.voices[voice_idx];
                 for frame in bus.chunks_mut(voice.channels) {
                     for (channel, sample) in frame.iter_mut().enumerate() {
                         *sample =
@@ -734,13 +1032,29 @@ impl Graph {
                     }
                 }
             }
-            if voice.reverb_rate != rate {
-                event.reverbs.extend(voice.reverbs.drain(..).flatten());
-                voice.reverb_rate = rate;
+            let rate_mismatch = self.voices[voice_idx].reverb_rate != rate
+                && self.voices[voice_idx]
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Reverb { .. }));
+            if rate_mismatch {
+                // Never create or drop C reverb DSP on the RT thread; retire old
+                // instances and signal the producer to rebuild at the new rate.
+                for slot_idx in 0..self.voices[voice_idx].reverbs.len() {
+                    if let Some(dsp) = self.voices[voice_idx].reverbs[slot_idx].take() {
+                        self.emit(Notice::Reverb(dsp));
+                    }
+                }
+                self.voices[voice_idx].reverb_rate = 0;
+                self.device_rate.store(rate, Ordering::Release);
+                if self.reported_rate != rate {
+                    self.reported_rate = rate;
+                    self.emit(Notice::RateChanged(rate));
+                }
             }
-            voice.reverbs.resize_with(voice.effects.len(), || None);
-            let mut output_channels = voice.channels;
-            for (index, effect) in voice.effects.iter().enumerate() {
+            let mut output_channels = voice_channels;
+            let voice = &mut self.voices[voice_idx];
+            for (eff_index, effect) in voice.effects.iter().enumerate() {
                 match effect {
                     Effect::Meter(true) => {
                         for channel in 0..output_channels.min(64) {
@@ -760,27 +1074,25 @@ impl Graph {
                     Effect::Reverb {
                         enabled,
                         channels: next,
-                        parameters,
+                        ..
                     } => {
-                        if *enabled {
-                            let dsp = voice.reverbs[index].get_or_insert_with(|| {
-                                reverb::Reverb::new(rate, output_channels, *next)
-                            });
-                            dsp.parameters(parameters);
-                            let processed = dsp.process(&mut bus, output_channels, *next);
-                            let old = std::mem::replace(&mut bus, processed);
-                            if old.capacity() > 0 {
-                                event.retired_buses.push(old);
-                            }
+                        if *enabled
+                            && voice.reverb_rate == rate
+                            && let Some(Some(dsp)) = voice.reverbs.get_mut(eff_index)
+                        {
+                            self.copy_scratch.clear();
+                            self.copy_scratch.resize(frames * *next, 0.0);
+                            dsp.process(&mut bus, &mut self.copy_scratch, output_channels, *next);
+                            std::mem::swap(&mut bus, &mut self.copy_scratch);
                         } else if output_channels != *next {
                             self.copy_scratch.clear();
-                            self.copy_scratch.resize(frames * next, 0.0);
-                            for (input, output) in bus
+                            self.copy_scratch.resize(frames * *next, 0.0);
+                            for (input, out_frame) in bus
                                 .chunks(output_channels)
                                 .zip(self.copy_scratch.chunks_mut(*next))
                             {
-                                output[0] = input[0];
-                                output[1] = input[output_channels - 1];
+                                out_frame[0] = input[0];
+                                out_frame[1] = input[output_channels - 1];
                             }
                             std::mem::swap(&mut bus, &mut self.copy_scratch);
                         }
@@ -794,13 +1106,13 @@ impl Graph {
                     *sample *= voice.volume * voice.channel_volumes[channel];
                 }
             }
-            if voice.stage > 0
+            if voice_stage > 0
                 && has_reverb_or_filter
                 && bus.iter().any(|sample| sample.abs() > 1e-6)
             {
                 tail_excited = true;
             }
-            if voice.stage == u64::MAX {
+            if voice_stage == u64::MAX {
                 for (frame, source) in output
                     .chunks_mut(usize::from(channels))
                     .zip(bus.chunks(output_channels))
@@ -810,35 +1122,48 @@ impl Graph {
                     }
                 }
             } else {
-                for send in &mut voice.sends {
-                    if let Some((dest_pass, destination)) = self.buses.get_mut(&send.voice) {
-                        if *dest_pass != pass {
-                            *dest_pass = pass;
-                            destination.clear();
-                            destination.resize(frames * send.channels, 0.0);
-                        }
-                        self.mix_scratch.resize(send.channels, 0.0);
-                        for (source, dest) in bus
-                            .chunks(output_channels)
-                            .zip(destination.chunks_mut(send.channels))
-                        {
-                            self.mix_scratch.fill(0.0);
-                            for (d, value) in self.mix_scratch.iter_mut().enumerate() {
-                                for (s, sample) in source.iter().enumerate() {
-                                    *value += sample * send.matrix[d * output_channels + s];
-                                }
-                                if let Some(filter) = send.filter {
-                                    *value =
-                                        filter_sample(*value, filter, &mut send.filter_state[d]);
-                                }
-                                dest[d] += *value;
+                let sends_len = self.voices[voice_idx].sends.len();
+                for send_idx in 0..sends_len {
+                    let dest_id = self.voices[voice_idx].sends[send_idx].voice;
+                    let Some(dest_idx) = self.voice_index(dest_id) else {
+                        continue;
+                    };
+                    if dest_idx == voice_idx || self.voices[dest_idx].stage == 0 {
+                        continue;
+                    }
+                    let (src_voice, dest_voice) = if voice_idx < dest_idx {
+                        let (left, right) = self.voices.split_at_mut(dest_idx);
+                        (&mut left[voice_idx], &mut right[0])
+                    } else {
+                        let (left, right) = self.voices.split_at_mut(voice_idx);
+                        (&mut right[0], &mut left[dest_idx])
+                    };
+                    let send = &mut src_voice.sends[send_idx];
+                    if dest_voice.bus_pass != pass {
+                        dest_voice.bus_pass = pass;
+                        dest_voice.bus.clear();
+                        dest_voice.bus.resize(frames * send.channels, 0.0);
+                    }
+                    self.mix_scratch.resize(send.channels, 0.0);
+                    for (source, dest) in bus
+                        .chunks(output_channels)
+                        .zip(dest_voice.bus.chunks_mut(send.channels))
+                    {
+                        self.mix_scratch.fill(0.0);
+                        for (d, value) in self.mix_scratch.iter_mut().enumerate() {
+                            for (s, sample) in source.iter().enumerate() {
+                                *value += sample * send.matrix[d * output_channels + s];
                             }
+                            if let Some(filter) = send.filter {
+                                *value = filter_sample(*value, filter, &mut send.filter_state[d]);
+                            }
+                            dest[d] += *value;
                         }
                     }
                 }
             }
             if from_bus {
-                self.buses.get_mut(&id).unwrap().1 = bus;
+                self.voices[voice_idx].bus = bus;
             } else {
                 self.source_bus = bus;
             }
@@ -849,23 +1174,10 @@ impl Graph {
         } else if self.tail_hold > 0 {
             self.tail_hold -= 1;
         }
-        for &cb in &self.callbacks {
-            record(
-                &mut event.callbacks,
-                self.owner,
-                self.generation,
-                cb,
-                1,
-                vec![],
-                (pts + frames as f64 * 1_000_000.0 / f64::from(rate)) as u64,
-            );
-        }
-        if !event.callbacks.is_empty()
-            || !event.buffers.is_empty()
-            || !event.reverbs.is_empty()
-            || !event.retired_buses.is_empty()
-        {
-            self.pending_events.push_back(event);
+        let end_due = (pts + frames as f64 * 1_000_000.0 / f64::from(rate)) as u64;
+        for cb_idx in 0..self.callbacks.len() {
+            let cb = self.callbacks[cb_idx];
+            self.emit_callback(owner, generation, cb, 1, &[], end_due);
         }
         self.publish();
     }
@@ -879,27 +1191,6 @@ fn filter_sample(sample: f32, filter: [f32; 3], state: &mut [f32; 2]) -> f32 {
         2 => high,
         3 => high + state[0],
         _ => state[0],
-    }
-}
-
-fn record(
-    events: &mut Vec<Callback>,
-    voice: u32,
-    generation: u64,
-    object: u32,
-    method: u32,
-    args: Vec<u32>,
-    due_us: u64,
-) {
-    if object != 0 {
-        events.push(Callback {
-            voice,
-            generation,
-            object,
-            method,
-            args,
-            due_us,
-        });
     }
 }
 
@@ -1082,11 +1373,20 @@ mod tests {
         let (mut control, mut graph) = make_graph_with_voices(64);
         let mut output = vec![0.0f32; 256 * 2];
 
-        // Render while all 64 source voices are stopped: zero output and no source bus allocated.
+        // Capture pre-sized scratch pointers before the first render: steady-state
+        // and first-frame renders must reuse the exact buffers with zero allocation.
+        let source_ptr = graph.source_bus.as_ptr();
+        let submix_idx = graph.voice_index(500).unwrap();
+        let master_idx = graph.voice_index(1000).unwrap();
+        let submix_ptr = graph.voices[submix_idx].bus.as_ptr();
+        let master_ptr = graph.voices[master_idx].bus.as_ptr();
+        let order_ptr = graph.order_scratch.as_ptr();
+
+        // Render while all 64 source voices are stopped: zero output and buses untouched.
         graph.render(&mut output, 2, 44100, 0.0);
         assert!(output.iter().all(|&s| s == 0.0));
-        assert_eq!(graph.source_bus.capacity(), 0);
-        assert!(graph.buses.values().all(|(_, buf)| buf.capacity() == 0));
+        assert_eq!(graph.source_bus.len(), 0);
+        assert!(graph.voices.iter().all(|v| v.bus.is_empty()));
 
         // Submit and play on voice 1, verify rendered output matches exact input samples.
         let samples: Vec<f32> = (0..512).map(|i| (i as f32 + 1.0) / 1024.0).collect();
@@ -1104,12 +1404,10 @@ mod tests {
         for (actual, expected) in output.iter().zip(samples.iter()) {
             assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
         }
-
-        // Capture scratch pointers after warmup; subsequent renders must reuse the exact buffers.
-        let source_ptr = graph.source_bus.as_ptr();
-        let submix_ptr = graph.buses[&500].1.as_ptr();
-        let master_ptr = graph.buses[&1000].1.as_ptr();
-        let order_ptr = graph.order_scratch.as_ptr();
+        assert_eq!(graph.source_bus.as_ptr(), source_ptr);
+        assert_eq!(graph.voices[submix_idx].bus.as_ptr(), submix_ptr);
+        assert_eq!(graph.voices[master_idx].bus.as_ptr(), master_ptr);
+        assert_eq!(graph.order_scratch.as_ptr(), order_ptr);
 
         let second: Vec<f32> = vec![0.25; 512];
         control.send(
@@ -1120,8 +1418,8 @@ mod tests {
         graph.render(&mut output, 2, 44100, 20_000.0);
         assert!(output.iter().all(|&s| (s - 0.25).abs() < 1e-6));
         assert_eq!(graph.source_bus.as_ptr(), source_ptr);
-        assert_eq!(graph.buses[&500].1.as_ptr(), submix_ptr);
-        assert_eq!(graph.buses[&1000].1.as_ptr(), master_ptr);
+        assert_eq!(graph.voices[submix_idx].bus.as_ptr(), submix_ptr);
+        assert_eq!(graph.voices[master_idx].bus.as_ptr(), master_ptr);
         assert_eq!(graph.order_scratch.as_ptr(), order_ptr);
 
         // Stop voice 1: output is silent and active() becomes false.
@@ -1270,5 +1568,82 @@ mod tests {
             .map(|cb| cb.args[0])
             .collect();
         assert_eq!(eos_req, vec![0]);
+    }
+
+    // spec: WINE-XAUDIO-7
+    #[test]
+    fn reverb_is_prebuilt_off_callback_reuses_scratch_and_rebuilds_on_rate_change() {
+        let (mut control, mut graph) = Graph::new_with_rate(44100);
+        let master = Voice::new(2, 1, 44100, u64::MAX, 0, Arc::new(State::default()));
+        let mut source = Voice::new(1, 1, 44100, 0, 0x2000, Arc::new(State::default()));
+        source.effects = vec![Effect::Reverb {
+            enabled: true,
+            channels: 1,
+            parameters: Vec::new(),
+        }];
+        source.sends = vec![Send {
+            voice: 2,
+            channels: 1,
+            matrix: vec![1.0],
+            filter: None,
+            filter_state: vec![[0.0; 2]],
+        }];
+        control.send(0, Command::Create(Box::new(master)));
+        control.send(0, Command::Create(Box::new(source)));
+        graph.service();
+
+        // Reverb DSP must already be constructed off the RT thread before first render.
+        let src_idx = graph.voice_index(1).unwrap();
+        assert!(graph.voices[src_idx].reverbs[0].is_some());
+        assert_eq!(graph.voices[src_idx].reverb_rate, 44100);
+
+        let copy_ptr = graph.copy_scratch.as_ptr();
+        let src_bus_ptr = graph.source_bus.as_ptr();
+        let mut impulse = vec![0.0f32; 256];
+        impulse[0] = 0.5;
+        control.send(
+            0,
+            Command::Submit(1, Buffer::new(impulse, 42, [0, 256], [0, 256, 0], true)),
+        );
+        control.send(0, Command::Playing(1, true));
+
+        let mut output = vec![0.0f32; 256];
+        for i in 0..8 {
+            output.fill(0.0);
+            graph.render(&mut output, 1, 44100, i as f64 * 5_800.0);
+            assert!(
+                graph.copy_scratch.as_ptr() == copy_ptr
+                    || graph.copy_scratch.as_ptr() == src_bus_ptr,
+                "reverb ping-pong must reuse pre-allocated scratch buffers"
+            );
+            assert!(
+                graph.source_bus.as_ptr() == src_bus_ptr || graph.source_bus.as_ptr() == copy_ptr,
+                "source bus must not reallocate during reverb render"
+            );
+        }
+        assert!(
+            output.iter().any(|s| s.abs() > 1e-6),
+            "reverb tail must render"
+        );
+        let callbacks = control.events();
+        assert!(
+            callbacks
+                .iter()
+                .any(|cb| cb.object == 0x2000 && cb.method == 3 && cb.args == vec![42]),
+            "inline callback payload must round-trip cleanly"
+        );
+
+        // Changing device sample rate during render must NOT construct reverb on RT:
+        // it retires the old DSP and signals the producer to rebuild on maintain().
+        output.fill(0.0);
+        graph.render(&mut output, 1, 48000, 100_000.0);
+        assert!(graph.voices[src_idx].reverbs[0].is_none());
+        assert_eq!(graph.voices[src_idx].reverb_rate, 0);
+
+        // Producer pumps notices and rebuilds reverb at 48 kHz off the RT thread.
+        let _ = control.events();
+        graph.service();
+        assert!(graph.voices[src_idx].reverbs[0].is_some());
+        assert_eq!(graph.voices[src_idx].reverb_rate, 48000);
     }
 }

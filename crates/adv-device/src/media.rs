@@ -224,6 +224,8 @@ pub struct Update {
     pub video: Option<VideoFrame>,
     pub audio: Vec<AudioFrame>,
     pub ended: bool,
+    /// Next known video frame presentation timestamp in media microseconds.
+    pub next_video_us: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -452,16 +454,50 @@ impl Decoder {
         reader: impl ReadSeek + 'static,
         device: VideoDevice,
     ) -> Result<Self, Error> {
+        Self::open_reader_with_wake(reader, device, None)
+    }
+
+    pub fn open_reader_with_wake(
+        reader: impl ReadSeek + 'static,
+        device: VideoDevice,
+        wake: Option<adv_sync::WakeEvent>,
+    ) -> Result<Self, Error> {
         #[cfg(feature = "media")]
         {
             Ok(Self {
-                inner: worker::Worker::open(Box::new(reader), device)?,
+                inner: worker::Worker::open_with_wake(Box::new(reader), device, wake)?,
             })
         }
         #[cfg(not(feature = "media"))]
         {
-            let _ = (reader, device);
+            let _ = (reader, device, wake);
             Err(Error::Unavailable)
+        }
+    }
+
+    /// Attach or replace the wakeup event signaled whenever the decode worker
+    /// publishes a reply, eliminating polling waits for asynchronous frames.
+    pub fn set_wake(&mut self, wake: Option<adv_sync::WakeEvent>) {
+        #[cfg(feature = "media")]
+        {
+            self.inner.set_wake(wake);
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = wake;
+        }
+    }
+
+    /// Returns `true` when the background decode worker has queued a reply
+    /// ready to collect via `poll_frame` / `poll_preroll`.
+    pub fn has_reply(&self) -> bool {
+        #[cfg(feature = "media")]
+        {
+            self.inner.has_reply()
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            false
         }
     }
 
@@ -585,6 +621,8 @@ pub struct RawVideoOutput {
     output: Option<planes::Output>,
     #[cfg(all(feature = "gpu", feature = "media"))]
     dimensions: (u32, u32),
+    #[cfg(all(feature = "gpu", feature = "media"))]
+    frame: Option<ffmpeg_next::frame::Video>,
 }
 
 impl RawVideoOutput {
@@ -599,6 +637,34 @@ impl RawVideoOutput {
         height: u32,
         bgra: Vec<u8>,
     ) -> Result<VideoFrame, Error> {
+        #[cfg(not(feature = "gpu"))]
+        {
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4));
+            if width == 0 || height == 0 || expected != Some(bgra.len()) {
+                return Err(Error::Decode("invalid pushed BGRA frame dimensions".into()));
+            }
+            Ok(VideoFrame {
+                pts_us,
+                width,
+                height,
+                bgra,
+            })
+        }
+        #[cfg(feature = "gpu")]
+        {
+            self.push_bgra_slice(pts_us, width, height, &bgra)
+        }
+    }
+
+    pub fn push_bgra_slice(
+        &mut self,
+        pts_us: u64,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> Result<VideoFrame, Error> {
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4));
@@ -611,7 +677,7 @@ impl RawVideoOutput {
                 pts_us,
                 width,
                 height,
-                bgra,
+                bgra: bgra.to_vec(),
             })
         }
         #[cfg(all(feature = "gpu", feature = "media"))]
@@ -630,9 +696,35 @@ impl RawVideoOutput {
                 )?;
                 self.output = Some(output);
                 self.dimensions = (width, height);
+                self.frame = None;
             }
-            let mut frame =
-                ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::BGRA, width, height);
+            // Reuse the AVFrame shell across frames; only (re)allocate its pixel
+            // buffer when the previous buffer was moved into a retained snapshot.
+            let frame = self
+                .frame
+                .get_or_insert_with(ffmpeg_next::frame::Video::empty);
+            let needs_buffer = unsafe {
+                let raw = frame.as_mut_ptr();
+                (*raw).buf[0].is_null()
+                    || (*raw).width != width as i32
+                    || (*raw).height != height as i32
+                    || ffmpeg_next::ffi::av_frame_is_writable(raw) == 0
+            };
+            if needs_buffer {
+                unsafe {
+                    let raw = frame.as_mut_ptr();
+                    ffmpeg_next::ffi::av_frame_unref(raw);
+                    (*raw).format =
+                        ffmpeg_next::ffi::AVPixelFormat::from(ffmpeg_next::format::Pixel::BGRA)
+                            as i32;
+                    (*raw).width = width as i32;
+                    (*raw).height = height as i32;
+                    let ret = ffmpeg_next::ffi::av_frame_get_buffer(raw, 32);
+                    if ret < 0 {
+                        return Err(ffmpeg_next::Error::from(ret).into());
+                    }
+                }
+            }
             let row_bytes = width as usize * 4;
             let dst_stride = frame.stride(0);
             let dst = frame.data_mut(0);
@@ -642,7 +734,7 @@ impl RawVideoOutput {
                 dst[dst_start..dst_start + row_bytes]
                     .copy_from_slice(&bgra[src_start..src_start + row_bytes]);
             }
-            self.output.as_mut().unwrap().convert(pts_us, &mut frame)
+            self.output.as_mut().unwrap().convert(pts_us, frame)
         }
         #[cfg(all(feature = "gpu", not(feature = "media")))]
         {

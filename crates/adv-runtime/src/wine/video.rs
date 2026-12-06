@@ -545,10 +545,11 @@ fn guest_close(
 
 fn open(env: &mut Env<'_>, filename: u32, then: adv_dx::dshow::Opened) -> Outcome {
     let device = adv_device::media::VideoDevice::current();
+    let wake = env.sys.poll_wake.clone();
     read_on_worker(
         env,
         filename,
-        move |file| Ok(Decoder::open_reader_on(file, device).ok()),
+        move |file| Ok(Decoder::open_reader_with_wake(file, device, wake).ok()),
         then,
     )
 }
