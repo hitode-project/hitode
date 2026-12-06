@@ -830,7 +830,7 @@ impl Translator<'_> {
                 label: slow,
                 state: self.state,
                 vector: self.vector,
-                pushes: Vec::new(),
+                pushes: super::body::BodyPushes::new(),
                 thunk: bound.thunk,
             });
         }

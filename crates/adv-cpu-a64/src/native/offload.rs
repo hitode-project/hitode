@@ -37,6 +37,7 @@ pub(super) struct Offload {
     pub(super) worker_retired: u64,
     pub(super) whole_worker_jobs: u64,
     wake: WakeEstimate,
+    scratch: ExecuteScratch,
 }
 
 #[derive(Default)]
@@ -1375,6 +1376,7 @@ pub(super) struct Session<'a, U, R> {
     fp: &'a mut super::FpDiagnostics,
     region_speculation: &'a mut std::collections::BTreeMap<u32, super::RegionSpeculation>,
     wake_estimate: &'a mut WakeEstimate,
+    scratch: &'a mut ExecuteScratch,
     scope_updates: Vec<u32>,
 }
 
@@ -1426,6 +1428,7 @@ impl<'a, U, R> Session<'a, U, R> {
             fp,
             region_speculation,
             wake_estimate: &mut offload.wake,
+            scratch: &mut offload.scratch,
             scope_updates: Vec::new(),
         })
     }
@@ -1583,7 +1586,7 @@ impl<'a, U, R> Session<'a, U, R> {
         if submitted == 0 {
             return None;
         }
-        let mut total = blocks.drain(&mut self.runtime, &mut ExecuteScratch::default());
+        let mut total = blocks.drain(&mut self.runtime, self.scratch);
         let mut helped = Duration::ZERO;
         self.counts.splits += 1;
         self.counts.scoped += u64::from(scoped);
@@ -1822,7 +1825,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
                         ScopedBatch::new(plan.iterations, policy, self.active.is_empty()),
                     ),
                     &self.signals,
-                    &mut ExecuteScratch::default(),
+                    self.scratch,
                 );
                 self.finish_scope(key, context.cpu(), &mut done);
                 return Some(self.account(key, false, row_work, done));
@@ -1842,7 +1845,6 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
         if policy.scoped {
             return None;
         }
-        let mut scratch = ExecuteScratch::default();
         let mut execution = Duration::ZERO;
         let timing = if plan.is_some() {
             Timing::Sample(&mut execution)
@@ -1856,7 +1858,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
             self.entry,
             (code, u32::from(iteration)),
             (&self.signals, LOCAL),
-            (&mut scratch, timing),
+            (self.scratch, timing),
         );
         if let Some(plan) = plan
             && !done.completion.requires_owner

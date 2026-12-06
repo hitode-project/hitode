@@ -9,6 +9,52 @@ use crate::encode::*;
 use crate::runtime::{self, Exit};
 use crate::translate::front::decode::{Alu, ESP, Op, Src};
 
+/// Stack-allocated push list for forwarded body arguments (avoiding repeated
+/// heap allocations in `body_pushes` and `Cold` entries).
+#[derive(Clone)]
+pub(super) enum BodyPushes {
+    Inline { items: [Src; 8], len: u8 },
+    Heap(Vec<Src>),
+}
+
+impl BodyPushes {
+    pub(super) const fn new() -> Self {
+        Self::Inline {
+            items: [Src::Imm(0); 8],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, src: Src) {
+        match self {
+            Self::Inline { items, len } => {
+                let n = usize::from(*len);
+                if n < items.len() {
+                    items[n] = src;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(items.len() + 4);
+                    vec.extend_from_slice(items);
+                    vec.push(src);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(src),
+        }
+    }
+}
+
+impl std::ops::Deref for BodyPushes {
+    type Target = [Src];
+
+    fn deref(&self) -> &[Src] {
+        match self {
+            Self::Inline { items, len } => &items[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 impl Translator<'_> {
     pub(super) fn body_call(&mut self, body: adv_cpu_core::body::DirectBody) {
         self.body_simd(false);
@@ -92,16 +138,19 @@ impl Translator<'_> {
         }
         match kind {
             Inline::Move | Inline::Set => {
-                let mut chunks = Vec::new();
+                let mut chunks = [(VMem::B, 0u32); 8];
+                let mut chunk_len = 0usize;
                 let mut at = 0;
                 while at < len {
                     let size = [VMem::Q, VMem::D, VMem::S, VMem::H, VMem::B]
                         .into_iter()
                         .find(|size| size.bytes() <= len - at)
                         .unwrap();
-                    chunks.push((size, at));
+                    chunks[chunk_len] = (size, at);
+                    chunk_len += 1;
                     at += size.bytes();
                 }
+                let chunks = &chunks[..chunk_len];
                 if kind == Inline::Set && len != 0 {
                     self.emit(vdup(Arr::new(0, true), VReg::new(0), x2));
                 }
@@ -210,8 +259,17 @@ impl Translator<'_> {
     /// A balanced trace can check its argument-stack page once before its
     /// loop labels. Backedges then reuse that grant until the next dispatch.
     pub(super) fn body_stack_span(&self) -> Option<(i32, u32)> {
+        if let Some(cached) = self.body_stack_span_cache.get() {
+            return cached;
+        }
+        let span = self.compute_body_stack_span();
+        self.body_stack_span_cache.set(Some(span));
+        span
+    }
+
+    fn compute_body_stack_span(&self) -> Option<(i32, u32)> {
         use crate::translate::front::trace::{Edge, Next};
-        if (self.checked)(self.trace.insts[0].pc) {
+        if self.trace.bodies.is_empty() || (self.checked)(self.trace.insts[0].pc) {
             return None;
         }
         let mut offsets = Vec::new();
@@ -409,13 +467,13 @@ impl Translator<'_> {
 
     /// A suffix of adjacent argument pushes has no observer or budget edge.
     /// Its registers cannot change before the call, so cold exits can recreate it.
-    pub(super) fn body_pushes(&self, index: usize) -> Vec<Src> {
+    pub(super) fn body_pushes(&self, index: usize) -> BodyPushes {
         let Op::Body(n) = self.trace.insts[index].op else {
-            return Vec::new();
+            return BodyPushes::new();
         };
         let bound = self.trace.bodies[usize::from(n)];
         if self.body_length(index).is_none() {
-            return Vec::new();
+            return BodyPushes::new();
         }
         let count = bound
             .body
@@ -431,7 +489,7 @@ impl Translator<'_> {
             })
             .max()
             .unwrap_or(0);
-        let mut pushes = Vec::new();
+        let mut pushes = BodyPushes::new();
         for n in (index.saturating_sub(count)..index).rev() {
             if self.trace.head(n + 1) || self.trace.merge[n + 1] {
                 break;
@@ -451,6 +509,9 @@ impl Translator<'_> {
     }
 
     pub(super) fn forwarded_push(&self, index: usize) -> bool {
+        if self.trace.bodies.is_empty() {
+            return false;
+        }
         let mut next = index + 1;
         while next < self.trace.len() && matches!(self.trace.insts[next].op, Op::Push(_)) {
             next += 1;
@@ -642,8 +703,8 @@ mod tests {
                 &|pc| {
                     (pc == 0x40000).then_some(Redirect {
                         target: 0x40100,
-                        original: vec![0xc3],
-                        checks: Vec::new(),
+                        original: &[0xc3],
+                        checks: &[],
                         body: Some(body),
                     })
                 },

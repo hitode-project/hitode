@@ -258,13 +258,13 @@ enum Cold {
         body: adv_cpu_core::body::DirectBody,
         len: u32,
         vector: simd::Vector,
-        pushes: Vec<decode::Src>,
+        pushes: body::BodyPushes,
     },
     BodyFallback {
         label: Label,
         state: State,
         vector: simd::Vector,
-        pushes: Vec<decode::Src>,
+        pushes: body::BodyPushes,
         thunk: u32,
     },
     BodyYield {
@@ -496,6 +496,7 @@ struct Translator<'a> {
     tier1: bool,
     computation: bool,
     resident_links: bool,
+    body_stack_span_cache: std::cell::Cell<Option<Option<(i32, u32)>>>,
     #[cfg(native)]
     computation_facts: Option<ComputationFacts<'a>>,
 }
@@ -687,6 +688,7 @@ impl Jit<'_> {
             tier1: self.tier1,
             computation,
             resident_links: *resident_links && !computation,
+            body_stack_span_cache: std::cell::Cell::new(None),
             #[cfg(native)]
             computation_facts: self.computation_facts,
         };

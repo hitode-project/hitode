@@ -148,10 +148,10 @@ pub struct Boundaries<'a> {
 
 /// Where a function entry's calls go instead (A64-CTL-14): `target` while
 /// the entry still holds `original`, or `body` called in place.
-pub struct Redirect {
+pub struct Redirect<'a> {
     pub target: u32,
-    pub original: Vec<u8>,
-    pub checks: Vec<(u32, Box<[u8]>)>,
+    pub original: &'a [u8],
+    pub checks: &'a [(u32, Box<[u8]>)],
     pub body: Option<adv_cpu_core::body::DirectBody>,
 }
 
@@ -203,12 +203,31 @@ fn slot(pc: u32, frame: u16) -> usize {
     (key.wrapping_mul(0x9E37_79B1) >> (32 - SLOTS.trailing_zeros())) as usize
 }
 
+/// Compare guest memory bytes against `expected` without heap allocation.
+fn bytes_match(memory: &Memory, mut at: u32, mut expected: &[u8]) -> bool {
+    let mut buf = [0u8; 64];
+    while !expected.is_empty() {
+        let len = expected.len().min(buf.len());
+        if memory.read_into(at, &mut buf[..len]).is_err() || buf[..len] != expected[..len] {
+            return false;
+        }
+        expected = &expected[len..];
+        if !expected.is_empty() {
+            let Some(next) = at.checked_add(len as u32) else {
+                return false;
+            };
+            at = next;
+        }
+    }
+    true
+}
+
 /// Resolve forwarding entries whose register and stack effects cancel before
 /// their tail transfer. Every instruction and pointer slot is a code dependency.
-fn forwarded_body(
+fn forwarded_body<'r>(
     memory: &mut Memory,
     mut pc: u32,
-    redirect: &dyn Fn(u32) -> Option<Redirect>,
+    redirect: &dyn Fn(u32) -> Option<Redirect<'r>>,
     stops: &Stops<'_>,
     decodes: &mut Decodes,
 ) -> Option<(Bound, Vec<(u32, u32)>)> {
@@ -242,23 +261,21 @@ fn forwarded_body(
                 checks,
                 body: Some(body),
             }) = redirect(pc)
+            && bytes_match(memory, pc, original)
+            && checks
+                .iter()
+                .all(|(at, bytes)| bytes_match(memory, *at, bytes))
         {
-            let same = |at: u32, original: &[u8]| {
-                let mut bytes = vec![0; original.len()];
-                memory.read_into(at, &mut bytes).is_ok() && bytes == original
-            };
-            if same(pc, &original) && checks.iter().all(|(at, bytes)| same(*at, bytes)) {
-                watched.push((pc, original.len() as u32));
-                watched.extend(checks.iter().map(|(at, bytes)| (*at, bytes.len() as u32)));
-                return Some((
-                    Bound {
-                        body,
-                        thunk: target,
-                        entry: false,
-                    },
-                    watched,
-                ));
-            }
+            watched.push((pc, original.len() as u32));
+            watched.extend(checks.iter().map(|(at, bytes)| (*at, bytes.len() as u32)));
+            return Some((
+                Bound {
+                    body,
+                    thunk: target,
+                    entry: false,
+                },
+                watched,
+            ));
         }
         let (op, size) = fetcher.fetch(memory, pc, decodes)?;
         watched.push((pc, size));
@@ -306,9 +323,9 @@ fn forwarded_body(
 }
 
 type RowObservation<'a> = Option<&'a [u32; 8]>;
-type Callbacks<'a> = (
+type Callbacks<'a, 'r> = (
     &'a dyn Fn(u32, u32) -> Option<u32>,
-    &'a dyn Fn(u32) -> Option<Redirect>,
+    &'a dyn Fn(u32) -> Option<Redirect<'r>>,
     &'a dyn Fn(u32) -> bool,
 );
 
@@ -320,13 +337,13 @@ impl Trace {
     /// Only `loops` permits the larger loop trace; a cold entry takes one
     /// path of at most `MAX_INSTRUCTIONS`.
     #[cfg(test)]
-    pub fn build(
+    pub fn build<'r>(
         &mut self,
         memory: &mut Memory,
         entry: u32,
         stops: &[u32],
         host: &dyn Fn(u32, u32) -> Option<u32>,
-        redirect: &dyn Fn(u32) -> Option<Redirect>,
+        redirect: &dyn Fn(u32) -> Option<Redirect<'r>>,
         loops: bool,
     ) {
         let mut decodes = Decodes::default();
@@ -344,13 +361,13 @@ impl Trace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn build_cached(
+    pub(super) fn build_cached<'r>(
         &mut self,
         memory: &mut Memory,
         entry: u32,
         stops: Boundaries<'_>,
         host: &dyn Fn(u32, u32) -> Option<u32>,
-        redirect: &dyn Fn(u32) -> Option<Redirect>,
+        redirect: &dyn Fn(u32) -> Option<Redirect<'r>>,
         existing: &dyn Fn(u32) -> bool,
         (loops, observed): (bool, Option<&[u32; 8]>),
         decodes: &mut Decodes,
@@ -619,12 +636,12 @@ impl Trace {
     /// Builds the primary path and, for a loop, the paths that return to it.
     /// Returns the stop for a rebuild when the primary path ran past its latch.
     #[allow(clippy::too_many_arguments)]
-    fn build_paths(
+    fn build_paths<'r>(
         &mut self,
         memory: &mut Memory,
         entry: u32,
         stops: Boundaries<'_>,
-        callbacks: Callbacks<'_>,
+        callbacks: Callbacks<'_, 'r>,
         bounds: (usize, Option<(u32, u16)>, RowObservation<'_>),
         decodes: &mut Decodes,
     ) -> Option<(u32, u16)> {
@@ -716,13 +733,13 @@ impl Trace {
     }
 
     /// Walks one fall-through path, reporting a join to an earlier path.
-    fn path(
+    fn path<'r>(
         &mut self,
         (mut pc, mut frame): (u32, u16),
         weight: &mut usize,
         (memory, fetcher, decodes): (&mut Memory, &mut Fetcher, &mut Decodes),
         (limit, stops, stop, observed): (usize, &Stops<'_>, Option<(u32, u16)>, RowObservation<'_>),
-        (host, redirect, existing): Callbacks<'_>,
+        (host, redirect, existing): Callbacks<'_, 'r>,
     ) -> bool {
         let start = self.insts.len();
         loop {
@@ -749,14 +766,11 @@ impl Trace {
             }
             let intact = |entry: u32| {
                 redirect(entry).filter(|redirect| {
-                    let mut bytes = vec![0; redirect.original.len()];
-                    memory.read_into(entry, &mut bytes).is_ok()
-                        && bytes == redirect.original
-                        && redirect.checks.iter().all(|(at, original)| {
-                            let mut bytes = vec![0; original.len()];
-                            memory.read_into(*at, &mut bytes).is_ok()
-                                && bytes.as_slice() == original.as_ref()
-                        })
+                    bytes_match(memory, entry, redirect.original)
+                        && redirect
+                            .checks
+                            .iter()
+                            .all(|(at, original)| bytes_match(memory, *at, original))
                 })
             };
             let helpers = fetcher.helpers.as_ref().unwrap().len();

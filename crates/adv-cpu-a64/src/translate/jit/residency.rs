@@ -244,8 +244,9 @@ pub(super) fn entries(
             guards: Guards::ALL,
         })
         .collect();
+    let mut held = vec![(u16::MAX, Guards::ALL); len];
     loop {
-        let mut held = vec![(u16::MAX, Guards::ALL); len];
+        held.fill((u16::MAX, Guards::ALL));
         let mut state = Entry::default();
         for index in 0..len {
             if trace.head(index) && !trace.merge[index] {

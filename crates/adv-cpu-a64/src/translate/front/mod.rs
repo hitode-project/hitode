@@ -40,13 +40,13 @@ pub struct Unit {
 impl Unit {
     /// Traces the unit at `eip`, ending before any of `stops`.
     /// The code store registers the resulting dependencies before placement.
-    pub fn build(
+    pub fn build<'r>(
         &mut self,
         memory: &mut adv_cpu_core::memory::Memory,
         eip: u32,
         stops: &[u32],
         host: &dyn Fn(u32, u32) -> Option<u32>,
-        redirect: &dyn Fn(u32) -> Option<Redirect>,
+        redirect: &dyn Fn(u32) -> Option<Redirect<'r>>,
         loops: bool,
     ) {
         let mut decodes = Decodes::default();
@@ -63,13 +63,13 @@ impl Unit {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_cached(
+    pub(crate) fn build_cached<'r>(
         &mut self,
         memory: &mut Memory,
         eip: u32,
         stops: Boundaries<'_>,
         host: &dyn Fn(u32, u32) -> Option<u32>,
-        redirect: &dyn Fn(u32) -> Option<Redirect>,
+        redirect: &dyn Fn(u32) -> Option<Redirect<'r>>,
         existing: &dyn Fn(u32) -> bool,
         layout: (bool, Option<&[u32; 8]>),
         decodes: &mut Decodes,

@@ -412,7 +412,7 @@ impl Memory {
             (begin - u64::from(self.base)) as usize,
             (end - u64::from(self.base)) as usize,
         );
-        self.map_generation += 1;
+        let mut changed_bits = false;
         let mut fresh = None;
         for (page, bytes) in page_spans(begin..end) {
             let bits = self
@@ -420,8 +420,12 @@ impl Memory {
                 .entry(page)
                 .or_insert_with(|| Box::new([0; PAGE_SIZE / 64]));
             for (word, mask) in bit_words(bytes) {
-                bits[word] |= mask;
-                self.code_lines[page] |= 1 << word;
+                let prev = bits[word];
+                if prev | mask != prev {
+                    bits[word] = prev | mask;
+                    self.code_lines[page] |= 1 << word;
+                    changed_bits = true;
+                }
             }
             if !self.watched[page] {
                 self.watched[page] = true;
@@ -440,9 +444,12 @@ impl Memory {
                     old.start..page + 1
                 }));
             }
-            self.update_plain_pages(page..page + 1);
+        }
+        if changed_bits || fresh.is_some() {
+            self.map_generation += 1;
         }
         if let Some(pages) = fresh {
+            self.update_plain_pages_bits(pages.clone());
             // Translated code must not store to observed code directly.
             self.sync_window(pages.clone())
                 .expect("write-protect observed code in the guest window");
@@ -866,10 +873,10 @@ impl Memory {
         info.protection & eligible
     }
 
-    fn update_plain_pages(&self, pages: std::ops::Range<usize>) {
+    fn update_plain_pages_bits(&self, pages: std::ops::Range<usize>) {
         #[cfg(unix)]
         if self.window.is_some() {
-            for page in pages.clone() {
+            for page in pages {
                 let mut info = HostRange::EMPTY;
                 self.include_host_page(&mut info, page);
                 let permissions = self.computation_permissions(info);
@@ -885,6 +892,15 @@ impl Memory {
                     word.set((word.get() & !mask) | bit);
                 }
             }
+        }
+        #[cfg(not(unix))]
+        let _ = pages;
+    }
+
+    fn update_plain_pages(&self, pages: std::ops::Range<usize>) {
+        #[cfg(unix)]
+        if self.window.is_some() {
+            self.update_plain_pages_bits(pages.clone());
             self.update_window_spans(pages);
         }
         #[cfg(not(unix))]
@@ -1753,21 +1769,27 @@ impl Memory {
 
         if !changed.is_empty() {
             self.map_generation += 1;
-        }
-        self.private_copy_epoch += changed.len() as u64;
-        for &page in &changed {
-            self.private_copy_pages[page] = Some(false);
-            Arc::make_mut(&mut self.perms)[page] &= !SHARED;
-
-            self.update_plain_pages(page..page + 1);
-            self.fast.invalidate(page..page + 1);
-        }
-        if !changed.is_empty() {
+            self.private_copy_epoch += changed.len() as u64;
+            let perms = Arc::make_mut(&mut self.perms);
+            for &page in &changed {
+                self.private_copy_pages[page] = Some(false);
+                perms[page] &= !SHARED;
+            }
             self.epoch += 1;
             self.code_generation += 1;
-        }
-        for &page in &changed {
-            self.sync_window(page..page + 1)?;
+            let mut idx = 0;
+            while idx < changed.len() {
+                let start = changed[idx];
+                let mut end = start + 1;
+                idx += 1;
+                while idx < changed.len() && changed[idx] == end {
+                    end += 1;
+                    idx += 1;
+                }
+                self.update_plain_pages_bits(start..end);
+                self.fast.invalidate(start..end);
+                self.sync_window(start..end)?;
+            }
         }
         Ok(())
     }
@@ -2168,9 +2190,12 @@ impl Memory {
         for page in &mut Arc::make_mut(&mut self.perms)[pages.clone()] {
             *page = perms | (*page & (SHARED | AUDIO | LINEAR));
         }
-        self.update_plain_pages(pages.clone());
+        self.update_plain_pages_bits(pages.clone());
         #[cfg(unix)]
-        self.keep_overlays_exact(pages.clone())?;
+        if let Err(err) = self.keep_overlays_exact(pages.clone()) {
+            self.update_window_spans(pages);
+            return Err(err);
+        }
         // Revoke validation even if synchronizing host protection fails.
         self.touch(addr, len);
         self.sync_window(pages)?;
@@ -3284,5 +3309,35 @@ mod window_tests {
         }
         assert!(memory.dirty_ranges.is_none());
         assert_eq!(memory.dirty_lines.get(&0x10000), Some(&1u64));
+    }
+
+    // spec: A64-CTL-10, A64-VER-2
+    #[cfg(unix)]
+    #[test]
+    fn watch_code_on_already_watched_bytes_preserves_map_generation() {
+        let native = crate::virtual_memory::host_page_size().unwrap();
+        for host in [4096, 16384].into_iter().filter(|host| host % native == 0) {
+            let mut memory = Memory::window_at_host_size(0x10000, 0x10000, host).unwrap();
+            memory.map(0x10000, 0x10000, READ | WRITE).unwrap();
+            let before = memory.map_generation;
+            memory.watch_code(0x10000, 32);
+            let after_first = memory.map_generation;
+            assert_eq!(after_first, before + 1);
+            // Re-watching the exact span or a strict subset must not bump map_generation.
+            memory.watch_code(0x10000, 32);
+            memory.watch_code(0x10008, 16);
+            assert_eq!(memory.map_generation, after_first);
+            // Extending into unwatched bytes on the same page bumps map_generation once.
+            memory.watch_code(0x10000, 64);
+            assert_eq!(memory.map_generation, after_first + 1);
+            memory.watch_code(0x10020, 32);
+            assert_eq!(memory.map_generation, after_first + 1);
+            // The watched page must remain write-protected in the window.
+            let window = memory.window_base().unwrap();
+            let reservation = memory.reservation.as_ref().unwrap();
+            let start = reservation.ptr.as_ptr() as usize - window;
+            let view = reservation.direct_fault_view().unwrap();
+            assert!(!view.window_allows(0x10000 - start, PAGE_SIZE, Write));
+        }
     }
 }

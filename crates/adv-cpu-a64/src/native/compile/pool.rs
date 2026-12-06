@@ -1,6 +1,7 @@
 //! Background preparation of resident and worker forms.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -358,6 +359,7 @@ struct Pool {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     done: Sender<Compiled>,
     results: Receiver<Compiled>,
+    ready: Arc<AtomicUsize>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -365,11 +367,11 @@ impl Pool {
     fn new() -> Self {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (done, results) = channel();
-        let count =
-            std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let count = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
         let mut workers = Vec::with_capacity(count);
         for _ in 0..count {
-            let (queue, done) = (queue.clone(), done.clone());
+            let (queue, done, ready_count) = (queue.clone(), done.clone(), ready.clone());
             let worker = std::thread::Builder::new()
                 .name("guest compile".into())
                 .spawn(move || {
@@ -395,22 +397,28 @@ impl Pool {
                             }
                         };
                         let mut compiled = compile(request);
-                        let mut queue = lock.lock().unwrap();
-                        if queue.closed {
-                            return;
-                        }
-                        queue.active.remove(&compiled.eip);
-                        if queue
-                            .pending
-                            .iter()
-                            .any(|request| request.eip == compiled.eip)
-                        {
-                            compiled.code = 0;
-                        }
+                        let unblocked_same_eip = {
+                            let mut queue = lock.lock().unwrap();
+                            if queue.closed {
+                                return;
+                            }
+                            queue.active.remove(&compiled.eip);
+                            let same = queue
+                                .pending
+                                .iter()
+                                .any(|request| request.eip == compiled.eip);
+                            if same {
+                                compiled.code = 0;
+                            }
+                            same
+                        };
+                        ready_count.fetch_add(1, Ordering::Release);
                         if done.send(compiled).is_err() {
                             return;
                         }
-                        ready.notify_all();
+                        if unblocked_same_eip {
+                            ready.notify_one();
+                        }
                     }
                 })
                 .expect("compile thread");
@@ -420,6 +428,7 @@ impl Pool {
             queue,
             done,
             results,
+            ready,
             workers,
         }
     }
@@ -429,6 +438,7 @@ impl Pool {
         let mut queue = lock.lock().unwrap();
         if let Some(pending) = queue.pending.iter_mut().find(|r| r.eip == request.eip) {
             let old = std::mem::replace(pending, request);
+            self.ready.fetch_add(1, Ordering::Release);
             self.done.send(Compiled::superseded(old)).unwrap();
         } else {
             queue.pending.push_back(request);
@@ -501,17 +511,23 @@ impl Compiler {
         if self.pending == 0 {
             return None;
         }
-        let results = &self.pool.as_ref().unwrap().results;
+        let pool = self.pool.as_ref().unwrap();
+        if !wait && pool.ready.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let compiled = if wait {
-            results.recv().ok()
+            pool.results.recv().ok()
         } else {
-            match results.try_recv() {
+            match pool.results.try_recv() {
                 Ok(compiled) => Some(compiled),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => panic!("compile threads"),
             }
         };
-        self.pending -= usize::from(compiled.is_some());
+        if compiled.is_some() {
+            self.pending -= 1;
+            pool.ready.fetch_sub(1, Ordering::Relaxed);
+        }
         compiled
     }
 }
@@ -525,9 +541,10 @@ const COMPILE_NICE: libc::c_int = 5;
 /// Below the interactive owner and computation workers, above background work.
 fn set_priority() {
     #[cfg(target_vendor = "apple")]
-    // SAFETY: sets this thread's own QoS class.
+    // SAFETY: sets this thread's own QoS class so background JIT compilation
+    // does not preempt interactive execution or audio/GPU threads on P-cores.
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
     #[cfg(any(target_os = "android", target_os = "linux"))]
     // SAFETY: lowers this thread's own scheduling priority (higher nice value);

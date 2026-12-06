@@ -600,13 +600,26 @@ pub(crate) struct DecodeCounts {
 }
 
 /// Instruction snapshots live until a watched source page changes.
-#[derive(Default)]
 pub(crate) struct Decodes {
     pages: FxHashMap<u32, FxHashMap<u32, Entry>>,
     spare_page: FxHashMap<u32, Entry>,
     pending: Vec<(u32, u32)>,
     pub(super) trace_slots: Vec<u16>,
+    factory: iced_x86::InstructionInfoFactory,
     pub counts: DecodeCounts,
+}
+
+impl Default for Decodes {
+    fn default() -> Self {
+        Self {
+            pages: FxHashMap::default(),
+            spare_page: FxHashMap::default(),
+            pending: Vec::new(),
+            trace_slots: Vec::new(),
+            factory: iced_x86::InstructionInfoFactory::new(),
+            counts: DecodeCounts::default(),
+        }
+    }
 }
 
 impl Decodes {
@@ -654,14 +667,14 @@ impl Decodes {
     }
 
     pub(super) fn summaries(&mut self, trace: &super::trace::Trace) -> Vec<Option<Arc<Summary>>> {
-        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let pages = &mut self.pages;
+        let factory = &mut self.factory;
         trace
             .insts
             .iter()
             .map(|inst| {
                 let pc = inst.pc;
-                let sample = self
-                    .pages
+                let sample = pages
                     .get_mut(&(pc & !0xfff))?
                     .get_mut(&pc)?
                     .sample
@@ -676,7 +689,7 @@ impl Decodes {
                     let instruction = sample.instruction(pc);
                     sample
                         .summary
-                        .insert(Arc::new(Summary::new(&instruction, &mut factory)))
+                        .insert(Arc::new(Summary::new(&instruction, factory)))
                 };
                 Some(Arc::clone(summary))
             })
@@ -687,8 +700,9 @@ impl Decodes {
     /// `reg`. A bound host body follows the call convention and clobbers
     /// EAX, ECX and EDX; an out-of-line call or undecoded instruction
     /// may write any register.
-    pub(super) fn may_write_register(&self, insts: &[super::trace::Inst], reg: u8) -> bool {
-        let mut factory = iced_x86::InstructionInfoFactory::new();
+    pub(super) fn may_write_register(&mut self, insts: &[super::trace::Inst], reg: u8) -> bool {
+        let pages = &self.pages;
+        let factory = &mut self.factory;
         insts.iter().any(|inst| {
             if inst.mode == super::trace::Mode::Real {
                 return true;
@@ -696,7 +710,11 @@ impl Decodes {
             if matches!(inst.op, Op::Body(_)) {
                 return reg < 3;
             }
-            let Some(sample) = self.get(inst.pc) else {
+            let Some(sample) = pages
+                .get(&(inst.pc & !0xfff))
+                .and_then(|page| page.get(&inst.pc))
+                .and_then(|entry| entry.sample.as_ref().ok())
+            else {
                 return true;
             };
             factory

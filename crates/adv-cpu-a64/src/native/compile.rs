@@ -94,7 +94,7 @@ impl Workspace {
 /// registered with `watch_code`, so a store to it reaches the owner.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn translate(
+pub(crate) fn translate<'r>(
     work: &mut Workspace,
     memory: &mut adv_cpu_core::memory::Memory,
     eip: u32,
@@ -105,7 +105,7 @@ pub(crate) fn translate(
     at: usize,
     stubs: Stubs,
     host: &dyn Fn(u32, u32) -> Option<u32>,
-    redirect: &dyn Fn(u32) -> Option<Redirect>,
+    redirect: &dyn Fn(u32) -> Option<Redirect<'r>>,
     admit: &dyn Fn(u32, &[u8]) -> Vec<adv_cpu_core::native_region::NativeRegion>,
     control: u16,
     pe: bool,

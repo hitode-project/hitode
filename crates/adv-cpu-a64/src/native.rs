@@ -1074,6 +1074,14 @@ impl Native {
         runtime.resident_access = (base + access_entry) as u64;
         runtime.resident_checkpoint_exit = base + stubs.exit;
         runtime.plan_observation = plan_observation as *const () as u64;
+        runtime.helper = run::dispatch as *const () as u64;
+        runtime.lookup_miss = run::lookup_miss as *const () as u64;
+        runtime.access = access as *const () as u64;
+        runtime.value = value as *const () as u64;
+        runtime.value_access = value_access as *const () as u64;
+        runtime.locked_access = locked_access as *const () as u64;
+        runtime.call = call as *const () as u64;
+        runtime.timestamp = timestamp as *const () as u64;
         runtime.shadow_top = shadow.top();
         runtime.shadow = shadow.top();
         Ok(Self {
@@ -1083,7 +1091,7 @@ impl Native {
             code: store::CodeStore {
                 resident_exit: base + stubs.resident_exit,
                 rows: FxHashMap::default(),
-                table_sources: FxHashSet::default(),
+                table_sources: FxHashMap::default(),
                 stub_len: cache.used(),
                 faults: Faults {
                     start: base,
@@ -1128,6 +1136,7 @@ impl Native {
                 internal_edges: FxHashMap::default(),
                 tier1_words: FxHashMap::default(),
                 uses_permissions: false,
+                defer_sync: false,
                 placed: Vec::new(),
                 helpers: Vec::new(),
                 generation: 0,
@@ -1281,8 +1290,19 @@ impl Native {
             .chain(self.probes.iter().filter(|site| gone(&old, site)))
             .map(|&(pc, _)| pc)
             .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let _w = crate::cache::write_batch();
+        let mut dropped = false;
         for pc in changed {
-            self.cut(pc, pc.saturating_add(1));
+            let page = pc & !0xfff;
+            for (eip, _) in self.code.pages.remove(&page).unwrap_or_default() {
+                dropped |= self.drop_unit(eip);
+            }
+        }
+        if dropped {
+            self.forget_dynamic();
         }
     }
 
@@ -1441,8 +1461,8 @@ impl Native {
                 let (target, original) = handler.redirect(pc)?;
                 Some(Redirect {
                     target,
-                    original: original.to_vec(),
-                    checks: handler.redirect_checks(pc).to_vec(),
+                    original,
+                    checks: handler.redirect_checks(pc),
                     body: handler.direct_body(pc),
                 })
             },
