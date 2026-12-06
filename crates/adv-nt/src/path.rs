@@ -9,9 +9,42 @@
 mod index;
 mod listing;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use crate::status::{self, Status};
+
+#[derive(Default)]
+struct DriveCache {
+    revision: u64,
+    dosdevices: PathBuf,
+    valid: bool,
+    /// `(component_depth, uppercase_drive_prefix, canonical_root)`, deepest first.
+    drives: Vec<(usize, String, PathBuf)>,
+}
+
+thread_local! {
+    static DRIVES: RefCell<DriveCache> = RefCell::new(DriveCache::default());
+}
+
+fn names_revision() -> u64 {
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    {
+        adv_wineserver::names_revision()
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+    {
+        0
+    }
+}
+
+/// Drop the cached `dosdevices` drive-link map when mounts or links change.
+pub(crate) fn invalidate_drives() {
+    DRIVES.with_borrow_mut(|cache| {
+        cache.valid = false;
+        cache.drives.clear();
+    });
+}
 
 /// Where a name leads.
 #[derive(Debug, PartialEq, Eq)]
@@ -44,20 +77,44 @@ pub fn nt_name(dosdevices: &Path, host: &Path) -> String {
             _ => host.to_owned(),
         }
     });
-    let drives = std::fs::read_dir(dosdevices)
-        .into_iter()
-        .flatten()
-        .flatten();
-    let on_drive = drives
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let root = entry.path().canonicalize().ok()?;
-            let rest = host.strip_prefix(&root).ok()?.to_owned();
-            is_drive(&name).then(|| (root.components().count(), name, rest))
+    let on_drive = DRIVES.with_borrow_mut(|cache| {
+        let rev = names_revision();
+        if !cache.valid || cache.revision != rev || cache.dosdevices != dosdevices {
+            cache.drives.clear();
+            let entries = std::fs::read_dir(dosdevices)
+                .into_iter()
+                .flatten()
+                .flatten();
+            for entry in entries {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !is_drive(&name) {
+                    continue;
+                }
+                let Ok(root) = entry.path().canonicalize() else {
+                    continue;
+                };
+                cache.drives.push((
+                    root.components().count(),
+                    format!(r"\??\{}\", name.to_ascii_uppercase()),
+                    root,
+                ));
+            }
+            cache.drives.sort_by_key(|a| std::cmp::Reverse(a.0));
+            cache.dosdevices.clear();
+            cache.dosdevices.push(dosdevices);
+            cache.revision = rev;
+            cache.valid = true;
+        }
+        cache.drives.iter().find_map(|(_, prefix, root)| {
+            host.strip_prefix(root)
+                .ok()
+                .map(|rest| (prefix.clone(), rest.to_owned()))
         })
-        .max_by_key(|&(depth, ..)| depth);
+    });
     let (prefix, rest) = match on_drive {
-        Some((_, drive, rest)) => (format!(r"\??\{}\", drive.to_ascii_uppercase()), rest),
+        Some(found) => found,
         None => (
             format!(r"\??\{UNIX}\"),
             host.strip_prefix("/").unwrap_or(&host).to_owned(),
@@ -138,6 +195,14 @@ pub fn lookup(dosdevices: &Path, name: &[u16]) -> Result<Lookup, Status> {
 pub(crate) fn invalidate(file: &Path) {
     index::invalidate(file);
     listing::invalidate(file);
+    if let Some(parent) = file.parent() {
+        DRIVES.with_borrow_mut(|cache| {
+            if cache.valid && cache.dosdevices == parent {
+                cache.valid = false;
+                cache.drives.clear();
+            }
+        });
+    }
 }
 
 pub(crate) fn validate_components(name: &str, unix: bool) -> Result<(), Status> {
@@ -306,6 +371,13 @@ mod tests {
                 .replace('/', "\\")
         );
         assert_eq!(nt_name(&devices, &outside), expected);
+        // Relinking a drive and invalidating the drive cache picks up the new target.
+        let relocated = root.join("drive_c_alt/windows/System32");
+        std::fs::create_dir_all(&relocated).unwrap();
+        std::fs::remove_file(root.join("dosdevices/c:")).unwrap();
+        std::os::unix::fs::symlink("../drive_c_alt", root.join("dosdevices/c:")).unwrap();
+        invalidate_drives();
+        assert_eq!(nt_name(&devices, &relocated), r"\??\C:\windows\System32");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

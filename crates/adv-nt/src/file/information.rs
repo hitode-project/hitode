@@ -159,9 +159,10 @@ fn query_in(
         drop(fd);
         return name_info(env, handle, buffer, length - 4).map(|(status, size)| (status, size + 4));
     }
-    let mut bytes = vec![0; size as usize];
+    let mut storage = [0u8; 104];
+    let bytes = &mut storage[..size as usize];
     env.cpu
-        .read(buffer, &mut bytes)
+        .read(buffer, bytes)
         .map_err(|_| status::ACCESS_VIOLATION)?;
     if let Some(standard) = fd.state.as_ref().and_then(|file| file.immutable)
         && matches!(
@@ -174,7 +175,7 @@ fn query_in(
         } else {
             bytes.copy_from_slice(&standard[8..16]);
         }
-        write_bytes(env, buffer, &bytes)?;
+        write_bytes(env, buffer, bytes)?;
         return Ok((status::SUCCESS, size));
     }
     if class == FILE_POSITION_INFORMATION {
@@ -234,7 +235,26 @@ fn query_in(
                 bytes[20] = 0;
                 bytes[21] = u8::from(metadata.is_dir());
             }
-            write_bytes(env, buffer, &bytes)?;
+            write_bytes(env, buffer, bytes)?;
+            return Ok((status::SUCCESS, size));
+        }
+        if class == FILE_INTERNAL_INFORMATION {
+            bytes.copy_from_slice(&metadata.ino().to_le_bytes());
+            drop(fd);
+            write_bytes(env, buffer, bytes)?;
+            return Ok((status::SUCCESS, size));
+        }
+        if class == FILE_ID_INFORMATION {
+            let serial = mounts
+                .info(fd.fd)
+                .map(|info| u64::from(info.serial))
+                .map_or_else(|| volume_serial(env), Ok)?;
+            let ino = metadata.ino();
+            drop(fd);
+            bytes.fill(0);
+            bytes[..8].copy_from_slice(&serial.to_le_bytes());
+            bytes[8..16].copy_from_slice(&ino.to_le_bytes());
+            write_bytes(env, buffer, bytes)?;
             return Ok((status::SUCCESS, size));
         }
         let mut basic = optical.as_ref().map_or_else(
@@ -244,11 +264,19 @@ fn query_in(
         let mut attributes =
             u32::from_le_bytes(basic[32..36].try_into().unwrap()) | dos_attributes(fd.fd);
         let mut reparse_tag = 0;
-        let mut reparse = [0; 16_384];
-        let reparse_size = get_xattr(fd.fd, c"user.WINEREPARSE", &mut reparse);
+        let needs_reparse_tag = matches!(
+            class,
+            FILE_ATTRIBUTE_TAG_INFORMATION | FILE_STAT_INFORMATION
+        );
+        let reparse_size = get_xattr_size(fd.fd, c"user.WINEREPARSE");
         if reparse_size >= 4 {
             attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
-            reparse_tag = u32::from_le_bytes(reparse[..4].try_into().unwrap());
+            if needs_reparse_tag {
+                let mut reparse = vec![0u8; reparse_size as usize];
+                if get_xattr(fd.fd, c"user.WINEREPARSE", &mut reparse) >= 4 {
+                    reparse_tag = u32::from_le_bytes(reparse[..4].try_into().unwrap());
+                }
+            }
         }
         if fd.options & 0x20_0000 != 0 && metadata.is_dir() {
             // SAFETY: stat is a valid output buffer and fd names a live directory.
@@ -281,9 +309,6 @@ fn query_in(
         standard[21] = u8::from(metadata.is_dir());
         match class {
             FILE_BASIC_INFORMATION => bytes[..36].copy_from_slice(&basic[..36]),
-            FILE_STANDARD_INFORMATION => bytes[..22].copy_from_slice(&standard[..22]),
-            FILE_INTERNAL_INFORMATION => bytes.copy_from_slice(&metadata.ino().to_le_bytes()),
-            FILE_END_OF_FILE_INFORMATION => bytes.copy_from_slice(&standard[8..16]),
             FILE_ALL_INFORMATION => {
                 bytes[..36].copy_from_slice(&basic[..36]);
                 bytes[40..62].copy_from_slice(&standard[..22]);
@@ -316,22 +341,11 @@ fn query_in(
                 bytes[64..68].copy_from_slice(&links.to_le_bytes());
                 bytes[68..72].copy_from_slice(&0x1f01ffu32.to_le_bytes());
             }
-            FILE_ID_INFORMATION => {
-                bytes.fill(0);
-                bytes[..8].copy_from_slice(
-                    &mounts
-                        .info(fd.fd)
-                        .map(|info| u64::from(info.serial))
-                        .map_or_else(|| volume_serial(env), Ok)?
-                        .to_le_bytes(),
-                );
-                bytes[8..16].copy_from_slice(&metadata.ino().to_le_bytes());
-            }
             _ => unreachable!(),
         }
     }
     drop(fd);
-    write_bytes(env, buffer, &bytes)?;
+    write_bytes(env, buffer, bytes)?;
     if class == FILE_ALL_INFORMATION {
         let (status, size) = name_info(env, handle, buffer + 96, length - 100)?;
         return Ok((status, size + 100));
@@ -680,6 +694,18 @@ fn lookup_rename(env: &mut Env<'_>, name: &[u16]) -> Result<PathBuf, Error> {
 }
 
 const DOS_ATTRIB: &std::ffi::CStr = c"user.DOSATTRIB";
+
+fn get_xattr_size(fd: i32, name: &std::ffi::CStr) -> isize {
+    // SAFETY: a live descriptor, a NUL-terminated name, and a NULL buffer queries length only.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    unsafe {
+        libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0)
+    }
+}
 
 fn get_xattr(fd: i32, name: &std::ffi::CStr, bytes: &mut [u8]) -> isize {
     // SAFETY: a live descriptor, a NUL-terminated name, and a writable buffer.

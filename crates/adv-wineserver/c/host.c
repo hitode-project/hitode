@@ -594,7 +594,7 @@ int hitode_connect( int fd, const struct sockaddr *addr, socklen_t len )
 struct channel
 {
     unsigned char *data;
-    size_t size, capacity;
+    size_t head, size, capacity;
     unsigned int readers, writers;
     void (*notify)( void *, size_t );
     void *owner;
@@ -713,24 +713,158 @@ void hitode_event_unwatch( void *arg )
     free( watch );
 }
 
+#define FD_EVENT_TABLE_LIMIT 65536
+#define EVENT_NONE ((size_t)-1)
+
 struct channel_event
 {
-    struct channel_event *next;
     int queue, fd, filter;
+    size_t fd_prev, fd_next;
 #ifdef __APPLE__
     struct kevent event;
 #else
     struct epoll_event event;
 #endif
 };
-static struct channel_event *channel_events;
 
-static struct channel_event **find_event( int queue, int fd, int filter )
+struct event_queue_ref
 {
-    struct channel_event **ptr = &channel_events;
-    while (*ptr && ((*ptr)->queue != queue || (*ptr)->fd != fd || (*ptr)->filter != filter))
-        ptr = &(*ptr)->next;
-    return ptr;
+    int fd;
+    size_t count;
+};
+
+static struct channel_event *active_events;
+static size_t active_event_count, active_event_cap;
+static size_t *fd_event_head;
+static size_t fd_event_cap;
+static size_t overflow_event_head = EVENT_NONE;
+static struct event_queue_ref *event_queues;
+static size_t event_queue_count, event_queue_cap;
+
+static size_t *fd_bucket_existing( int fd )
+{
+    if (fd >= 0 && (size_t)fd < FD_EVENT_TABLE_LIMIT)
+        return (size_t)fd < fd_event_cap ? &fd_event_head[fd] : NULL;
+    return &overflow_event_head;
+}
+
+static size_t *fd_bucket_ensure( int fd )
+{
+    if (fd < 0 || (size_t)fd >= FD_EVENT_TABLE_LIMIT)
+        return &overflow_event_head;
+    if ((size_t)fd >= fd_event_cap)
+    {
+        size_t cap = fd_event_cap ? fd_event_cap : 64;
+        while (cap <= (size_t)fd)
+            cap = cap < FD_EVENT_TABLE_LIMIT / 2 ? cap * 2 : FD_EVENT_TABLE_LIMIT;
+        size_t *table = realloc( fd_event_head, cap * sizeof(*table) );
+        if (!table) { errno = ENOMEM; return NULL; }
+        for (size_t i = fd_event_cap; i < cap; i++) table[i] = EVENT_NONE;
+        fd_event_head = table;
+        fd_event_cap = cap;
+    }
+    return &fd_event_head[fd];
+}
+
+static int queue_ref_inc( int queue )
+{
+    for (size_t i = 0; i < event_queue_count; i++)
+    {
+        if (event_queues[i].fd == queue) { event_queues[i].count++; return 0; }
+    }
+    if (event_queue_count == event_queue_cap)
+    {
+        size_t cap = event_queue_cap ? event_queue_cap * 2 : 4;
+        struct event_queue_ref *table = realloc( event_queues, cap * sizeof(*table) );
+        if (!table) { errno = ENOMEM; return -1; }
+        event_queues = table;
+        event_queue_cap = cap;
+    }
+    event_queues[event_queue_count++] = (struct event_queue_ref){ queue, 1 };
+    return 0;
+}
+
+static void queue_ref_dec( int queue )
+{
+    for (size_t i = 0; i < event_queue_count; i++)
+    {
+        if (event_queues[i].fd == queue)
+        {
+            if (!--event_queues[i].count)
+                event_queues[i] = event_queues[--event_queue_count];
+            return;
+        }
+    }
+}
+
+static int is_event_queue( int fd )
+{
+    for (size_t i = 0; i < event_queue_count; i++)
+        if (event_queues[i].fd == fd) return 1;
+    return 0;
+}
+
+static size_t find_event_index( int queue, int fd, int filter )
+{
+    size_t *head = fd_bucket_existing( fd );
+    if (!head) return EVENT_NONE;
+    for (size_t idx = *head; idx != EVENT_NONE; idx = active_events[idx].fd_next)
+    {
+        if (active_events[idx].queue == queue && active_events[idx].fd == fd &&
+            active_events[idx].filter == filter)
+            return idx;
+    }
+    return EVENT_NONE;
+}
+
+static size_t add_event( int queue, int fd, int filter )
+{
+    size_t *head = fd_bucket_ensure( fd );
+    if (!head) return EVENT_NONE;
+    if (active_event_count == active_event_cap)
+    {
+        size_t cap = active_event_cap ? active_event_cap * 2 : 32;
+        struct channel_event *table = realloc( active_events, cap * sizeof(*table) );
+        if (!table) { errno = ENOMEM; return EVENT_NONE; }
+        active_events = table;
+        active_event_cap = cap;
+    }
+    if (queue_ref_inc( queue ) < 0) return EVENT_NONE;
+    size_t idx = active_event_count++;
+    memset( &active_events[idx], 0, sizeof(active_events[idx]) );
+    active_events[idx].queue = queue;
+    active_events[idx].fd = fd;
+    active_events[idx].filter = filter;
+    active_events[idx].fd_prev = EVENT_NONE;
+    active_events[idx].fd_next = *head;
+    if (*head != EVENT_NONE) active_events[*head].fd_prev = idx;
+    *head = idx;
+    return idx;
+}
+
+static void remove_event_at( size_t idx )
+{
+    int fd = active_events[idx].fd;
+    int queue = active_events[idx].queue;
+    size_t *head = fd_bucket_existing( fd );
+    size_t prev = active_events[idx].fd_prev;
+    size_t next = active_events[idx].fd_next;
+    if (prev != EVENT_NONE) active_events[prev].fd_next = next;
+    else if (head) *head = next;
+    if (next != EVENT_NONE) active_events[next].fd_prev = prev;
+    queue_ref_dec( queue );
+
+    size_t last = --active_event_count;
+    if (idx != last)
+    {
+        active_events[idx] = active_events[last];
+        size_t *mhead = fd_bucket_existing( active_events[idx].fd );
+        size_t mprev = active_events[idx].fd_prev;
+        size_t mnext = active_events[idx].fd_next;
+        if (mprev != EVENT_NONE) active_events[mprev].fd_next = idx;
+        else if (mhead) *mhead = idx;
+        if (mnext != EVENT_NONE) active_events[mnext].fd_prev = idx;
+    }
 }
 
 static struct endpoint *endpoint( int fd )
@@ -771,12 +905,29 @@ static void release( struct endpoint end )
 void hitode_channel_forget( int fd )
 {
     struct endpoint *end = endpoint( fd );
-    struct channel_event **ptr = &channel_events, *item;
-    while ((item = *ptr))
+    if (fd >= 0 && (size_t)fd < FD_EVENT_TABLE_LIMIT)
     {
-        if (item->fd != fd && item->queue != fd) { ptr = &item->next; continue; }
-        *ptr = item->next;
-        free( item );
+        if ((size_t)fd < fd_event_cap)
+        {
+            while (fd_event_head[fd] != EVENT_NONE)
+                remove_event_at( fd_event_head[fd] );
+        }
+    }
+    else if (overflow_event_head != EVENT_NONE)
+    {
+        for (size_t i = 0; i < active_event_count;)
+        {
+            if (active_events[i].fd == fd) remove_event_at( i );
+            else i++;
+        }
+    }
+    if (is_event_queue( fd ))
+    {
+        for (size_t i = 0; i < active_event_count;)
+        {
+            if (active_events[i].queue == fd) remove_event_at( i );
+            else i++;
+        }
     }
     if (end && end->channel)
     {
@@ -852,9 +1003,10 @@ ssize_t hitode_read( int fd, void *buf, size_t size )
         return -1;
     }
     if (size > channel->size) size = channel->size;
-    memcpy( buf, channel->data, size );
+    memcpy( buf, channel->data + channel->head, size );
+    channel->head += size;
     channel->size -= size;
-    memmove( channel->data, channel->data + size, channel->size );
+    if (!channel->size) channel->head = 0;
     return size;
 }
 
@@ -869,15 +1021,35 @@ ssize_t hitode_write( int fd, const void *buf, size_t size )
     if (!channel->readers) { errno = EPIPE; return -1; }
     if (!size) return 0;
     old_size = channel->size;
-    if (size > channel->capacity - old_size)
+    if (size > SIZE_MAX - old_size) { errno = ENOMEM; return -1; }
+    if (size > channel->capacity - (channel->head + old_size))
     {
-        size_t capacity = old_size + size;
-        unsigned char *data = realloc( channel->data, capacity );
-        if (!data) { errno = ENOMEM; return -1; }
-        channel->data = data;
-        channel->capacity = capacity;
+        if (channel->head && size <= channel->capacity - old_size)
+        {
+            if (old_size) memmove( channel->data, channel->data + channel->head, old_size );
+            channel->head = 0;
+        }
+        else
+        {
+            size_t needed = old_size + size;
+            size_t capacity = channel->capacity ? channel->capacity : 256;
+            while (capacity < needed)
+            {
+                if (capacity > SIZE_MAX / 2) { capacity = needed; break; }
+                capacity *= 2;
+            }
+            if (channel->head)
+            {
+                if (old_size) memmove( channel->data, channel->data + channel->head, old_size );
+                channel->head = 0;
+            }
+            unsigned char *data = realloc( channel->data, capacity );
+            if (!data) { errno = ENOMEM; return -1; }
+            channel->data = data;
+            channel->capacity = capacity;
+        }
     }
-    memcpy( channel->data + old_size, buf, size );
+    memcpy( channel->data + channel->head + old_size, buf, size );
     channel->size += size;
     if (!server_running && channel->server_read) server_input++;
     if (!old_size && channel->notify) channel->notify( channel->owner, channel->token );
@@ -1076,10 +1248,10 @@ static int channel_kevent( int queue, struct kevent *events, int capacity )
 {
     const struct timespec zero = {0};
     struct kevent queued[capacity];
-    struct channel_event *item;
     int count = 0, ret;
-    for (item = channel_events; item && count < capacity; item = item->next)
+    for (size_t i = 0; i < active_event_count && count < capacity; i++)
     {
+        struct channel_event *item = &active_events[i];
         struct endpoint *end;
         struct channel *channel;
         int eof;
@@ -1121,30 +1293,24 @@ int hitode_kevent( int queue, const struct kevent *changes, int count,
     {
         const struct kevent *ev = &changes[i];
         struct endpoint *end = endpoint( ev->ident );
-        struct channel_event **ptr, *item;
+        size_t idx;
         if (!end || !end->channel) { other[rest++] = *ev; continue; }
         if (server_running && ev->filter == EVFILT_READ) end->channel->server_read = 1;
-        ptr = find_event( queue, ev->ident, ev->filter );
-        item = *ptr;
+        idx = find_event_index( queue, ev->ident, ev->filter );
         if (ev->flags & EV_DELETE)
         {
-            if (!item) { errno = ENOENT; return -1; }
-            *ptr = item->next;
-            free( item );
+            if (idx == EVENT_NONE) { errno = ENOENT; return -1; }
+            remove_event_at( idx );
             continue;
         }
-        if (!item)
+        if (idx == EVENT_NONE)
         {
             if (!(ev->flags & EV_ADD)) { errno = ENOENT; return -1; }
-            if (!(item = calloc( 1, sizeof(*item) ))) { errno = ENOMEM; return -1; }
-            item->queue = queue;
-            item->fd = ev->ident;
-            item->filter = ev->filter;
-            *ptr = item;
+            if ((idx = add_event( queue, ev->ident, ev->filter )) == EVENT_NONE) return -1;
         }
-        if (ev->flags & EV_ADD) item->event = *ev;
-        if (ev->flags & EV_DISABLE) item->event.flags |= EV_DISABLE;
-        if (ev->flags & EV_ENABLE) item->event.flags &= ~EV_DISABLE;
+        if (ev->flags & EV_ADD) active_events[idx].event = *ev;
+        if (ev->flags & EV_DISABLE) active_events[idx].event.flags |= EV_DISABLE;
+        if (ev->flags & EV_ENABLE) active_events[idx].event.flags &= ~EV_DISABLE;
     }
     if (rest)
     {
@@ -1172,7 +1338,7 @@ int hitode_kevent( int queue, const struct kevent *changes, int count,
 int hitode_epoll_ctl( int queue, int op, int fd, struct epoll_event *event )
 {
     struct endpoint *end = endpoint( fd );
-    struct channel_event **ptr, *item;
+    size_t idx;
     if (server_running) server_queue = queue;
     if (!end || !end->channel)
     {
@@ -1182,29 +1348,25 @@ int hitode_epoll_ctl( int queue, int op, int fd, struct epoll_event *event )
     }
     if (server_running && op != EPOLL_CTL_DEL && (event->events & EPOLLIN))
         end->channel->server_read = 1;
-    ptr = find_event( queue, fd, 0 );
-    item = *ptr;
+    idx = find_event_index( queue, fd, 0 );
     if (op == EPOLL_CTL_ADD)
     {
-        if (item) { errno = EEXIST; return -1; }
-        if (!(item = calloc( 1, sizeof(*item) ))) { errno = ENOMEM; return -1; }
-        item->queue = queue;
-        item->fd = fd;
-        *ptr = item;
+        if (idx != EVENT_NONE) { errno = EEXIST; return -1; }
+        if ((idx = add_event( queue, fd, 0 )) == EVENT_NONE) return -1;
     }
-    else if (!item) { errno = ENOENT; return -1; }
-    if (op == EPOLL_CTL_DEL) { *ptr = item->next; free( item ); }
-    else item->event = *event;
+    else if (idx == EVENT_NONE) { errno = ENOENT; return -1; }
+    if (op == EPOLL_CTL_DEL) remove_event_at( idx );
+    else active_events[idx].event = *event;
     return 0;
 }
 
 static int channel_epoll( int queue, struct epoll_event *events, int capacity )
 {
     struct epoll_event queued[capacity];
-    struct channel_event *item;
     int count = 0, ret;
-    for (item = channel_events; item && count < capacity; item = item->next)
+    for (size_t i = 0; i < active_event_count && count < capacity; i++)
     {
+        struct channel_event *item = &active_events[i];
         struct endpoint *end;
         struct channel *channel;
         unsigned int ready = 0;

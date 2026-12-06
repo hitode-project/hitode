@@ -332,3 +332,112 @@ fn non_device_open_ioctl_and_close_reach_libc() {
         assert_eq!(hitode_close(fds[1]), 0);
     }
 }
+
+// spec: SRV-CHAN-1, SRV-EVENT-1
+#[test]
+fn streaming_head_cursor_growth_and_indexed_event_close_preserve_order() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _ = adv_wineserver::PROTOCOL_VERSION;
+    let (reader, writer) = pipe();
+    let mut expected = Vec::new();
+    let mut observed = Vec::new();
+    let mut chunk = [0u8; 137];
+    let mut out = [0u8; 73];
+    // Interleaved writes & partial reads exercise read-head advancement,
+    // prefix compaction, and geometric growth past 64 KiB.
+    for round in 0..700u32 {
+        for (i, byte) in chunk.iter_mut().enumerate() {
+            *byte = ((round as usize * 31 + i) & 0xff) as u8;
+        }
+        assert_eq!(write(&writer, &chunk), chunk.len() as isize);
+        expected.extend_from_slice(&chunk);
+        if round % 3 == 0 {
+            let n = read(&reader, &mut out);
+            assert_eq!(n, out.len() as isize);
+            observed.extend_from_slice(&out);
+        }
+    }
+    let mut drain = [0u8; 4096];
+    loop {
+        let n = read(&reader, &mut drain);
+        if n < 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EAGAIN)
+            );
+            break;
+        }
+        assert!(n > 0);
+        observed.extend_from_slice(&drain[..n as usize]);
+    }
+    assert_eq!(observed, expected);
+
+    // Register many channels in an event queue, close them out-of-order,
+    // and verify indexed lookup/swap-remove keeps remaining registrations intact.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        unsafe extern "C" {
+            fn hitode_kevent(
+                queue: c_int,
+                changes: *const libc::kevent,
+                count: c_int,
+                events: *mut libc::kevent,
+                capacity: c_int,
+                timeout: *const libc::timespec,
+            ) -> c_int;
+        }
+        let queue = Fd(libc::kqueue());
+        assert!(queue.0 >= 0);
+        let mut pipes: Vec<(Fd, Fd)> = (0..64).map(|_| pipe()).collect();
+        for (i, (r, _)) in pipes.iter().enumerate() {
+            let ev = libc::kevent {
+                ident: r.0 as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD,
+                fflags: 0,
+                data: 0,
+                udata: (i + 1) as *mut c_void,
+            };
+            assert_eq!(
+                hitode_kevent(queue.0, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()),
+                0
+            );
+        }
+        // Remove half via close (exercises hitode_channel_forget O(1) bucket unlink).
+        let mut kept = Vec::new();
+        for (i, pair) in pipes.drain(..).enumerate() {
+            if i % 2 == 0 {
+                drop(pair);
+            } else {
+                kept.push((i + 1, pair));
+            }
+        }
+        for (_, (_, w)) in &kept {
+            assert_eq!(write(w, b"x"), 1);
+        }
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut events = vec![std::mem::zeroed::<libc::kevent>(); 64];
+        let count = hitode_kevent(
+            queue.0,
+            std::ptr::null(),
+            0,
+            events.as_mut_ptr(),
+            events.len() as c_int,
+            &zero,
+        );
+        assert_eq!(count as usize, kept.len());
+        let mut tokens: Vec<usize> = events[..count as usize]
+            .iter()
+            .map(|e| e.udata as usize)
+            .collect();
+        tokens.sort_unstable();
+        let expected_tokens: Vec<usize> = kept.iter().map(|(t, _)| *t).collect();
+        assert_eq!(tokens, expected_tokens);
+        // Closing the queue clears all remaining registrations cleanly.
+        drop(queue);
+        drop(kept);
+    }
+}

@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 struct Cache {
-    #[cfg(target_vendor = "apple")]
     volumes: HashMap<u64, bool>,
     directories: VecDeque<Index>,
 }
@@ -103,14 +102,11 @@ impl Cache {
         result
     }
 
-    fn case_sensitive(&mut self, directory: &Path, _device: u64) -> bool {
-        #[cfg(target_vendor = "apple")]
-        return *self
+    fn case_sensitive(&mut self, directory: &Path, device: u64) -> bool {
+        *self
             .volumes
-            .entry(_device)
-            .or_insert_with(|| case_sensitive(directory));
-        #[cfg(not(target_vendor = "apple"))]
-        case_sensitive(directory)
+            .entry(device)
+            .or_insert_with(|| case_sensitive(directory))
     }
 }
 

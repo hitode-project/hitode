@@ -232,6 +232,10 @@ pub struct Sys {
     /// just woke a blocked peer context; hand off at trap completion so the
     /// woken waiter can acquire the resource before the signaler spins on it.
     peer_handoff: bool,
+    /// A non-parking host call made a peer context runnable during a quantum-free run.
+    peer_woke: bool,
+    /// Whether the current `cpu.run` has a periodic quantum armed.
+    quantum_armed: bool,
     #[cfg(test)]
     scheduler_work: sched::SchedulerWork,
 }
@@ -521,6 +525,9 @@ impl Sys {
         context.suspend_count = old.saturating_sub(1);
         if old == 1 && context.is_ready() {
             self.invalidate_offer();
+            if id != self.current {
+                self.peer_woke = true;
+            }
         }
         Some(old)
     }
@@ -648,6 +655,9 @@ impl Sys {
                 .slot,
         );
         self.invalidate_offer();
+        if id != self.current {
+            self.peer_woke = true;
+        }
         self.next_tid += 4;
         Ok(id)
     }
@@ -734,11 +744,15 @@ impl Sys {
         })
     }
 
-    fn active_contexts(&self) -> impl Iterator<Item = &Context> {
+    pub fn active_contexts(&self) -> impl Iterator<Item = &Context> {
         self.wakes
             .entries()
             .iter()
             .map(|entry| &self.contexts[entry.id as usize])
+    }
+
+    pub fn any_ready(&self) -> bool {
+        self.active_contexts().any(|c| c.is_ready())
     }
 
     fn retire_context(&mut self, id: CtxId) {
@@ -796,16 +810,15 @@ impl Sys {
         image.index = index;
         let mut allocated = Vec::new();
         let result = (|| {
-            for context in self.contexts.iter().filter(|context| !context.is_done()) {
-                let directory = cpu.read_u32(context.teb + teb::TLS_POINTER)?;
+            for active in 0..self.wakes.entries().len() {
+                let id = self.wakes.entries()[active].id as usize;
+                let teb = self.contexts[id].teb;
+                let directory = cpu.read_u32(teb + teb::TLS_POINTER)?;
                 if directory == 0 {
-                    return Err(MemFault {
-                        addr: context.teb,
-                        len: 4,
-                    });
+                    return Err(MemFault { addr: teb, len: 4 });
                 }
                 let block = allocate_tls_block(&mut self.vm, cpu, &image)?;
-                allocated.push((context.id, directory + 4 * index, block));
+                allocated.push((id as CtxId, directory + 4 * index, block));
             }
             for &(_, slot, block) in &allocated {
                 cpu.write_u32(slot, block)?;
@@ -836,18 +849,16 @@ impl Sys {
     }
 
     pub fn remove_static_tls(&mut self, cpu: &mut dyn Guest, index: u32) -> Result<(), MemFault> {
-        for context in self
-            .contexts
-            .iter_mut()
-            .filter(|context| !context.is_done())
-        {
-            let directory = cpu.read_u32(context.teb + teb::TLS_POINTER)?;
+        for active in 0..self.wakes.entries().len() {
+            let id = self.wakes.entries()[active].id as usize;
+            let teb = self.contexts[id].teb;
+            let directory = cpu.read_u32(teb + teb::TLS_POINTER)?;
             let slot = directory + index * 4;
             let block = cpu.read_u32(slot)?;
             cpu.write_u32(slot, 0)?;
             if block != 0 {
                 self.vm.free(cpu, block)?;
-                if let Some(storage) = &mut context.storage {
+                if let Some(storage) = &mut self.contexts[id].storage {
                     storage.tls_blocks.retain(|&(_, owned)| owned != block);
                 }
             }
@@ -975,7 +986,7 @@ impl Sys {
         priority: WakePriority,
         signaler: Option<CtxId>,
     ) -> bool {
-        let valid = match self.objects.get_mut(h) {
+        let valid = match self.objects.get_mut_preserving_context(h) {
             Some(Object::Event { signaled, .. }) => {
                 *signaled = true;
                 true
@@ -998,7 +1009,7 @@ impl Sys {
         priority: WakePriority,
         signaler: Option<CtxId>,
     ) -> bool {
-        let valid = match self.objects.get_mut(h) {
+        let valid = match self.objects.get_mut_preserving_context(h) {
             Some(Object::Event { signaled, .. }) => {
                 *signaled = true;
                 true
@@ -1021,19 +1032,22 @@ impl Sys {
     }
     /// Commit a validated mutex release and deliver its newly available signal.
     pub fn release_mutex(&mut self, h: Handle) {
-        let Some(Object::Mutex { owner, recursion }) = self.objects.get_mut(h) else {
+        let Some(Object::Mutex { owner, recursion }) = self.objects.get_mut_preserving_context(h)
+        else {
             unreachable!()
         };
         *recursion -= 1;
         if *recursion == 0 {
             *owner = None;
+            self.objects.sync_handle_context_index(h);
             self.signal_waiters(h);
         }
     }
 
     /// Commit a validated semaphore release before its caller can reacquire.
     pub fn release_semaphore(&mut self, h: Handle, release: u32) {
-        let Some(Object::Semaphore { count, .. }) = self.objects.get_mut(h) else {
+        let Some(Object::Semaphore { count, .. }) = self.objects.get_mut_preserving_context(h)
+        else {
             unreachable!()
         };
         *count += release;
@@ -1091,6 +1105,9 @@ impl Sys {
                 }
             }
         }
+        if woke_peer {
+            self.peer_woke = true;
+        }
         woke_peer
     }
 
@@ -1127,7 +1144,7 @@ impl Sys {
     }
 
     pub fn reset_event(&mut self, h: Handle) -> bool {
-        match self.objects.get_mut(h) {
+        match self.objects.get_mut_preserving_context(h) {
             Some(Object::Event { signaled, .. }) => {
                 *signaled = false;
                 true
@@ -1986,6 +2003,7 @@ impl Dispatch<'_> {
 
     fn host_call(&mut self, cpu: &mut dyn Guest, index: u32) -> Result<(), Parked> {
         self.sys.peer_handoff = false;
+        self.sys.peer_woke = false;
         let binding = self.sys.thunks.get(index);
         let (audio, f) = (binding.audio, binding.f);
         if audio {
@@ -2059,12 +2077,22 @@ impl Dispatch<'_> {
                 // Return/Call has already committed its stack and continuation state.
                 // Parking here does not fabricate a Sleep or re-execute the host call.
                 self.sys.peer_handoff = false;
+                self.sys.peer_woke = false;
                 self.parked = Some(Parked::HostYield {
                     resume_eip: cpu.reg(Reg::Eip),
                 });
                 TrapAction::Park
             }
-            Ok(()) if std::mem::take(&mut self.sys.peer_handoff) => {
+            Ok(())
+                if std::mem::take(&mut self.sys.peer_handoff)
+                    || (!self.sys.quantum_armed
+                        && std::mem::take(&mut self.sys.peer_woke)
+                        && self
+                            .sys
+                            .active_contexts()
+                            .any(|c| c.id != self.sys.current && c.is_ready())) =>
+            {
+                self.sys.peer_woke = false;
                 self.parked = Some(Parked::PeerHandoff {
                     resume_eip: cpu.reg(Reg::Eip),
                 });
@@ -2076,11 +2104,13 @@ impl Dispatch<'_> {
             }
             Err(Parked::Raise(fault)) => {
                 self.sys.peer_handoff = false;
+                self.sys.peer_woke = false;
                 let res = self.exception(cpu, exception::Exception::Fault(fault));
                 self.action(cpu, res, frame_before)
             }
             Err(p) => {
                 self.sys.peer_handoff = false;
+                self.sys.peer_woke = false;
                 self.parked = Some(p);
                 TrapAction::Park
             }
@@ -2470,6 +2500,8 @@ impl<B: Backend> Machine<B> {
             wait_deadlines: Default::default(),
             finished_contexts: Vec::new(),
             peer_handoff: false,
+            peer_woke: false,
+            quantum_armed: true,
             rr_last: None,
             #[cfg(test)]
             scheduler_work: sched::SchedulerWork::default(),
@@ -2681,12 +2713,9 @@ impl<B: Backend> Machine<B> {
             Some(id) => Some(id),
             // The thread that ran last may have exited, and an ended thread
             // has no server channel: host work then runs as a live thread.
-            None if done(&self.sys, self.sys.current) => self
-                .sys
-                .contexts
-                .iter()
-                .find(|c| !c.is_done())
-                .map(|c| c.id),
+            None if done(&self.sys, self.sys.current) => {
+                self.sys.active_contexts().next().map(|c| c.id)
+            }
             None => None,
         };
         if let Some(id) = target {
@@ -3054,8 +3083,9 @@ impl<B: Backend> Machine<B> {
                     self.sys.wakes.begin_slice();
                 }
                 poll_generation = generation;
-                for context in &mut self.sys.contexts {
-                    context.progress.new_work();
+                for index in 0..self.sys.wakes.entries().len() {
+                    let id = self.sys.wakes.entries()[index].id as usize;
+                    self.sys.contexts[id].progress.new_work();
                 }
             }
             // Real time: polling contexts would spin the host. Hand control back so the host
@@ -3271,6 +3301,7 @@ impl<B: Backend> Machine<B> {
             // The frontend's slice is not a guest thread's timeslice. A compute
             // thread must not keep a sleeping renderer unobserved until the entire
             // host slice ends. Virtual time is deliberately not mapped to host time.
+            let mut competitive = false;
             let reschedule = self
                 .scheduling_quantum
                 .filter(|_| {
@@ -3283,22 +3314,16 @@ impl<B: Backend> Machine<B> {
                         Duration::from_micros(deadline.saturating_sub(self.sys.clock.now_us()))
                     });
                     if !latency_mode {
+                        competitive = true;
                         Some(wake.map_or(quantum, |wake| quantum.min(wake)))
                     } else {
-                        let competitive = self.sys.active_contexts().any(|c| {
-                            c.id != id
-                                && matches!(
-                                    c.state,
-                                    State::Ready { .. }
-                                        | State::Blocked {
-                                            wait: Wait::Object { .. } | Wait::Objects { .. },
-                                            ..
-                                        }
-                                )
-                        });
-                        // Object signals may be produced inside a non-parking host call.
-                        // Keep the quantum guard for those; pure timed sleepers have a
-                        // known deadline and need no intervening context polls.
+                        competitive = self
+                            .sys
+                            .active_contexts()
+                            .any(|c| c.id != id && c.is_ready());
+                        // Blocked object waiters wake immediately on host-call signals
+                        // (triggering PeerHandoff when no quantum is armed), so a sole
+                        // runnable context needs only the next deadline, not a 1 ms poll.
                         scheduling::reschedule_after(quantum, competitive, wake)
                     }
                 });
@@ -3347,6 +3372,7 @@ impl<B: Backend> Machine<B> {
             let frame_before = self.sys.completed_frames;
             let computation = !self.computation.take_decline(id);
             self.sys.publish_offer_policy(computation);
+            self.sys.quantum_armed = !latency_mode || competitive;
             let mut d = Dispatch {
                 sys: &mut self.sys,
                 ext: &mut self.ext,
@@ -3360,6 +3386,7 @@ impl<B: Backend> Machine<B> {
             let retired_before = self.cpu.retired_instructions();
             let exit = self.cpu.run(&mut d);
             let parked = d.parked.take();
+            self.sys.quantum_armed = true;
             let run_elapsed = run_started.elapsed();
             let retired = self.cpu.retired_instructions() - retired_before;
             if let Some(c) = self.sys.contexts.get_mut(id as usize) {

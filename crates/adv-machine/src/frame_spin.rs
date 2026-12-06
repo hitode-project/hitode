@@ -54,7 +54,12 @@ impl Sys {
     pub(crate) fn frame_spin_round(&mut self, soon: u64) -> Option<u64> {
         let held = self.frame_pacer.as_ref().is_none_or(|p| p.input_held());
         let mut wait = (!held).then_some(u64::MAX);
-        for c in self.contexts.iter_mut().filter(|c| c.is_ready()) {
+        for index in 0..self.wakes.entries().len() {
+            let id = self.wakes.entries()[index].id as usize;
+            let c = &mut self.contexts[id];
+            if !c.is_ready() {
+                continue;
+            }
             let spin = &mut c.spin;
             wait = wait.zip(spin.until).and_then(|(w, until)| {
                 (spin.rounds > 0 && spin.ran_us < SPIN_RUN_US && until > soon)
@@ -64,8 +69,12 @@ impl Sys {
             spin.ran_us = 0;
         }
         if wait.is_some() {
-            for c in self.contexts.iter_mut().filter(|c| c.is_ready()) {
-                c.spin.until = None;
+            for index in 0..self.wakes.entries().len() {
+                let id = self.wakes.entries()[index].id as usize;
+                let c = &mut self.contexts[id];
+                if c.is_ready() {
+                    c.spin.until = None;
+                }
             }
             self.scheduling.frame_spin_waits += 1;
         }

@@ -6,8 +6,8 @@ use super::information::read_i64;
 use super::*;
 use crate::object::read_bytes;
 use crate::protocol::{
-    AddFdCompletionRequest, CreateNamedPipeRequest, GetFileInfoRequest, IoctlRequest,
-    QueueApcRequest, ReadRequest, WriteRequest,
+    AddFdCompletionRequest, CreateNamedPipeRequest, IoctlRequest, QueueApcRequest, ReadRequest,
+    WriteRequest,
 };
 
 const PENDING: u32 = 0x103;
@@ -38,15 +38,7 @@ pub fn read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         Err(error) => return status::finish(Err(error)),
     };
     let result = (|| {
-        let mut request = GetFileInfoRequest {
-            handle,
-            info_class: 8,
-            ..Default::default()
-        };
-        let mut access = [0; 4];
-        let (reply, _) = server::request(env, &mut request, &[], &mut access)?;
-        status::check(reply.header.error)?;
-        if u32::from_le_bytes(access) & 1 == 0 {
+        if fd.access & 1 == 0 {
             return Err(0xc000_0022u32.into());
         }
         if !env.cpu.accessible(buffer, length, Prot::WRITE) {
@@ -615,15 +607,7 @@ pub fn cancel_sync(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 /// Wine checks descriptor access even when the host descriptor permits more.
 fn fd_access(env: &mut Env<'_>, handle: u32, wanted: u32) -> Result<server::HandleFd, Error> {
     let fd = server::handle_fd(env, handle)?;
-    let mut request = GetFileInfoRequest {
-        handle,
-        info_class: 8,
-        ..Default::default()
-    };
-    let mut access = [0; 4];
-    let (reply, _) = server::request(env, &mut request, &[], &mut access)?;
-    status::check(reply.header.error)?;
-    if u32::from_le_bytes(access) & wanted != wanted {
+    if fd.access & wanted != wanted {
         return Err(0xc000_0022u32.into());
     }
     Ok(fd)
@@ -1100,5 +1084,176 @@ fn segmented_io(env: &mut Env<'_>, args: &[u32], writing: bool) -> Outcome {
     match result {
         Ok(code) => Outcome::Return(code),
         Err(error) => status::finish(Err(error)),
+    }
+}
+
+#[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
+mod tests {
+    use super::*;
+    use crate::protocol::{GetFileInfoRequest, Request};
+    use adv_cpu::{
+        Cpu,
+        backend::{GuestExt, Prot},
+    };
+    use adv_machine::{Clock, Machine, Outcome, layout::PARK_ADDR};
+
+    // spec: NT-FILE-1
+    #[test]
+    fn cached_read_access_skips_get_file_info_and_invalidates_on_close() {
+        if adv_wineserver::started() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("adv-nt-read-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let nls = install.join("share/wine/nls");
+        std::fs::create_dir_all(&nls).unwrap();
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(
+            manifest.join("../../vendor/wine/nls/l_intl.nls"),
+            nls.join("l_intl.nls"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        let file_path = root.join("sample.bin");
+        std::fs::write(&file_path, b"hello cached access!").unwrap();
+
+        struct Runtime(adv_wineserver::Server);
+        struct Time;
+        impl adv_wineserver::Clock for Time {
+            fn monotonic(&self) -> u64 {
+                0
+            }
+            fn unix(&self) -> u64 {
+                0
+            }
+        }
+        impl server::Progress for Runtime {
+            fn run_server(&mut self, _: server::Time) {
+                self.0.step(&Time);
+            }
+        }
+
+        let srv = adv_wineserver::Server::start(
+            &adv_wineserver::Config {
+                prefix: root.clone(),
+                server_dir: root.join("server"),
+                install,
+                debug: 0,
+            },
+            &Time,
+        )
+        .unwrap();
+        let socket = srv.socket_dir().unwrap();
+        let mut runtime = Runtime(srv);
+        let (connection, first) =
+            server::Connection::connect(&socket, &mut runtime, server::Time::default()).unwrap();
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, true).unwrap(),
+            crate::dispatch::Platform,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let main = machine.spawn("io", PARK_ADDR, &[], 0x10000).unwrap();
+        let scratch = machine
+            .sys
+            .vm
+            .alloc(&mut machine.cpu, 0x2000, Prot::RW)
+            .unwrap();
+        machine.ext.insert(Files {
+            dosdevices: root.join("dosdevices"),
+        });
+        let link = server::Link::new(
+            connection,
+            Box::new(runtime),
+            server::Time::default(),
+            main,
+            first.tid,
+            &mut machine.sys,
+        );
+        machine.sys.stats.enabled = true;
+        machine.ext.insert(link);
+
+        let nt_path: Vec<u16> = format!(
+            r"\??\unix{}",
+            file_path.to_string_lossy().replace('/', "\\")
+        )
+        .encode_utf16()
+        .collect();
+
+        machine
+            .visit_context(Some(main), |env| {
+                server::set_time(env);
+                // Open with FILE_READ_DATA (0x1) | SYNCHRONIZE (0x100000), synchronous I/O (0x20).
+                let h_read = open_path(env, nt_path.clone(), 0x0010_0001, 7, 0x20).unwrap();
+                let io_addr = scratch;
+                let buf_addr = scratch + 0x100;
+
+                // First read populates cached fd + access; MUST NOT send GetFileInfoRequest.
+                assert!(matches!(
+                    read(env, &[h_read, 0, 0, 0, io_addr, buf_addr, 5, 0, 0]),
+                    Outcome::Return(0)
+                ));
+                let mut out = [0u8; 5];
+                env.cpu.read(buf_addr, &mut out).unwrap();
+                assert_eq!(&out, b"hello");
+                assert!(
+                    !env.ext
+                        .get::<server::Link>()
+                        .requests
+                        .contains_key(&GetFileInfoRequest::NUMBER),
+                    "NtReadFile must not send GetFileInfoRequest"
+                );
+
+                // Second read uses cached fd + access: zero server requests at all!
+                let requests_before: u64 = env
+                    .ext
+                    .get::<server::Link>()
+                    .requests
+                    .values()
+                    .map(|t| t.calls)
+                    .sum();
+                assert!(matches!(
+                    read(env, &[h_read, 0, 0, 0, io_addr, buf_addr, 7, 0, 0]),
+                    Outcome::Return(0)
+                ));
+                let mut out2 = [0u8; 7];
+                env.cpu.read(buf_addr, &mut out2).unwrap();
+                assert_eq!(&out2, b" cached");
+                let requests_after: u64 = env
+                    .ext
+                    .get::<server::Link>()
+                    .requests
+                    .values()
+                    .map(|t| t.calls)
+                    .sum();
+                assert_eq!(
+                    requests_after, requests_before,
+                    "cached NtReadFile should make zero wineserver requests"
+                );
+
+                // Close handle -> invalidates cached fd + access.
+                server::close(env, h_read).unwrap();
+
+                // Reopen write-only (FILE_WRITE_DATA = 0x2, no FILE_READ_DATA) which may reuse handle slot.
+                let h_write = open_path(env, nt_path.clone(), 0x0010_0002, 7, 0x20).unwrap();
+                // NtReadFile on write-only handle MUST fail with STATUS_ACCESS_DENIED (0xc000_0022).
+                assert!(matches!(
+                    read(env, &[h_write, 0, 0, 0, io_addr, buf_addr, 4, 0, 0]),
+                    Outcome::Return(0xc000_0022)
+                ));
+                // NtWriteFile fast path (shared_bytes) writes cleanly without allocating fallback.
+                env.cpu.write(buf_addr, b"WXYZ").unwrap();
+                assert!(matches!(
+                    write(env, &[h_write, 0, 0, 0, io_addr, buf_addr, 4, 0, 0]),
+                    Outcome::Return(0)
+                ));
+                assert_eq!(env.cpu.read_u32(io_addr + 4).unwrap(), 4);
+                server::close(env, h_write).unwrap();
+            })
+            .unwrap();
+
+        assert_eq!(&std::fs::read(&file_path).unwrap()[..4], b"WXYZ");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

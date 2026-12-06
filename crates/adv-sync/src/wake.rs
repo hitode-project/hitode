@@ -101,20 +101,97 @@ mod os {
                 };
                 #[cfg(target_vendor = "apple")]
                 let result = {
-                    let timespec = remaining.map(|d| libc::timespec {
-                        tv_sec: d.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
-                        tv_nsec: d.subsec_nanos().into(),
-                    });
-                    let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
-                    unsafe {
-                        libc::kevent(
-                            self.queue,
-                            std::ptr::null(),
-                            0,
-                            event.as_mut_ptr(),
-                            1,
-                            timespec.as_ref().map_or(std::ptr::null(), |t| t),
-                        )
+                    const TIMER_IDENT: libc::uintptr_t = 1;
+                    // Short interactive/frame waits use a critical oneshot kqueue
+                    // timer so macOS timer coalescing does not add 0.5-1+ ms jitter.
+                    const CRITICAL_LIMIT: Duration = Duration::from_millis(100);
+                    let delete_timer = || {
+                        let delete = libc::kevent {
+                            ident: TIMER_IDENT,
+                            filter: libc::EVFILT_TIMER,
+                            flags: libc::EV_DELETE,
+                            fflags: 0,
+                            data: 0,
+                            udata: std::ptr::null_mut(),
+                        };
+                        unsafe {
+                            libc::kevent(
+                                self.queue,
+                                &delete,
+                                1,
+                                std::ptr::null_mut(),
+                                0,
+                                std::ptr::null(),
+                            );
+                        }
+                    };
+                    match remaining {
+                        Some(d) if !d.is_zero() && d <= CRITICAL_LIMIT => {
+                            let timer = libc::kevent {
+                                ident: TIMER_IDENT,
+                                filter: libc::EVFILT_TIMER,
+                                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                                fflags: libc::NOTE_NSECONDS | libc::NOTE_CRITICAL,
+                                data: d.as_nanos() as libc::intptr_t,
+                                udata: std::ptr::null_mut(),
+                            };
+                            let mut events = [std::mem::MaybeUninit::<libc::kevent>::uninit(); 2];
+                            let n = unsafe {
+                                libc::kevent(
+                                    self.queue,
+                                    &timer,
+                                    1,
+                                    events.as_mut_ptr().cast(),
+                                    events.len() as libc::c_int,
+                                    std::ptr::null(),
+                                )
+                            };
+                            if n < 0 {
+                                let error = std::io::Error::last_os_error();
+                                delete_timer();
+                                if error.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                            let mut read_ready = false;
+                            let mut timer_fired = false;
+                            for event in &events[..n as usize] {
+                                let event = unsafe { event.assume_init_ref() };
+                                if event.filter == libc::EVFILT_READ {
+                                    read_ready = true;
+                                } else if event.filter == libc::EVFILT_TIMER {
+                                    timer_fired = true;
+                                }
+                            }
+                            if !timer_fired {
+                                delete_timer();
+                            }
+                            if read_ready {
+                                1
+                            } else if timeout.is_some_and(|limit| started.elapsed() < limit) {
+                                continue;
+                            } else {
+                                0
+                            }
+                        }
+                        _ => {
+                            let timespec = remaining.map(|d| libc::timespec {
+                                tv_sec: d.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+                                tv_nsec: d.subsec_nanos().into(),
+                            });
+                            let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+                            unsafe {
+                                libc::kevent(
+                                    self.queue,
+                                    std::ptr::null(),
+                                    0,
+                                    event.as_mut_ptr(),
+                                    1,
+                                    timespec.as_ref().map_or(std::ptr::null(), |t| t),
+                                )
+                            }
+                        }
                     }
                 };
                 #[cfg(not(any(

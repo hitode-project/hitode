@@ -93,10 +93,17 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
             return Err(status::INVALID_PARAMETER.into());
         }
-        let mut bytes = vec![0; length as usize];
-        env.cpu
-            .read(buffer, &mut bytes)
-            .map_err(|_| status::ACCESS_VIOLATION)?;
+        let mut fallback = None;
+        let bytes = match env.cpu.shared_bytes(buffer, length as usize) {
+            Some(bytes) => bytes,
+            None => {
+                let scratch = fallback.insert(vec![0; length as usize]);
+                env.cpu
+                    .read(buffer, scratch)
+                    .map_err(|_| status::ACCESS_VIOLATION)?;
+                scratch.as_slice()
+            }
+        };
         let result = (|| {
             if position == Some(FILE_WRITE_TO_END_OF_FILE) {
                 // SAFETY: a zeroed stat is a valid buffer for fstat to fill.

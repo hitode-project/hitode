@@ -195,6 +195,7 @@ impl Thread {
 struct Cached {
     fd: OwnedFd,
     kind: i32,
+    access: u32,
     options: u32,
 }
 
@@ -203,6 +204,8 @@ pub struct HandleFd {
     pub fd: RawFd,
     /// The server's `enum server_fd_type`.
     pub kind: i32,
+    /// Granted NT access mask of the handle (immutable for the handle's lifetime).
+    pub access: u32,
     pub options: u32,
     /// Closed when this is dropped, for a descriptor the server does not
     /// let the process cache.
@@ -689,6 +692,7 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
         return Ok(HandleFd {
             fd: cached.fd.as_raw_fd(),
             kind: cached.kind,
+            access: cached.access,
             options: cached.options,
             _owned: None,
             file: link.files.get(handle).filter(|file| file.kind == 1),
@@ -716,6 +720,7 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
             Cached {
                 fd,
                 kind: reply.r#type,
+                access: reply.access,
                 options: reply.options,
             },
         );
@@ -741,6 +746,7 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
     Ok(HandleFd {
         fd: raw,
         kind: reply.r#type,
+        access: reply.access,
         options: reply.options,
         _owned: owned,
         file,
@@ -790,6 +796,7 @@ pub fn close(env: &mut Env<'_>, handle: u32) -> Result<(), crate::status::Error>
     link(env)?.files.remove(handle);
     link(env)?.fds.remove(&handle);
     link(env)?.inproc.remove(&handle);
+    crate::sync::forget_timer(env, handle);
     Ok(())
 }
 

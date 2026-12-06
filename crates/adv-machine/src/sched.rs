@@ -66,7 +66,7 @@ impl ActiveContexts {
         let slot = self.entries[index].slot;
         self.queue.retire(slot);
         self.slots[slot as usize] = None;
-        self.entries.retain(|entry| entry.id != id);
+        self.entries.remove(index);
         true
     }
 
@@ -491,7 +491,8 @@ pub(crate) fn poll_object(
     waiter: CtxId,
     consume: bool,
 ) -> bool {
-    match objects.get_mut(handle) {
+    let mut mutex_changed = None;
+    let signaled = match objects.get_mut_preserving_context(handle) {
         Some(Object::Process { identity, .. }) => identity.completion.exit_code().is_some(),
         Some(Object::RemoteThread { identity, .. }) => identity.completion.exit_code().is_some(),
         Some(Object::Semaphore { count, .. }) => {
@@ -506,6 +507,7 @@ pub(crate) fn poll_object(
             if s && consume {
                 if *owner != Some(waiter) {
                     *recursion = 0;
+                    mutex_changed = Some(handle);
                 }
                 *owner = Some(waiter);
                 *recursion += 1;
@@ -531,7 +533,11 @@ pub(crate) fn poll_object(
         }
         Some(Object::Thread { ctx }) => contexts[*ctx as usize].is_done(),
         _ => false,
+    };
+    if let Some(handle) = mutex_changed {
+        objects.sync_handle_context_index(handle);
     }
+    signaled
 }
 
 /// WaitAll must check the entire set before modifying any object. In particular,
@@ -666,6 +672,8 @@ mod active_tests {
             wait_deadlines: Default::default(),
             finished_contexts: Vec::new(),
             peer_handoff: false,
+            peer_woke: false,
+            quantum_armed: true,
             rr_last: None,
             scheduler_work: sched::SchedulerWork::default(),
         }
