@@ -48,6 +48,10 @@ fn reuse_fixture() -> (Fixture, u32) {
 }
 fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
     let pointer = f.device;
+    assert!(matches!(
+        dirty::flush_bound(&mut env(f), pointer, |_| Outcome::Return(0)),
+        Outcome::Return(0)
+    ));
     let outcome = indexed(&mut env(f), pointer, (4, 1, indices), |env| {
         builds.set(builds.get() + 1);
         programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
