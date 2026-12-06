@@ -137,18 +137,23 @@ void hitode_names_changed( void )
     atomic_fetch_add_explicit( &names_revision, 1, memory_order_release );
 }
 
-/* Background registry branch writer: keeps periodic registry disk writes and
- * atomic renames off adv-execution while preserving synchronous finalization
- * on flush_registry() / server shutdown (WINE-SES-10, HOST-SES-5). */
+/* Background registry branch writer: keeps periodic registry formatting, disk
+ * writes, and atomic renames off adv-execution while preserving synchronous
+ * finalization on flush_registry() / server shutdown (WINE-SES-10, HOST-SES-5). */
 #define REGISTRY_MAX_BRANCHES 3
+
+typedef int (*hitode_registry_format_fn)( const unsigned char *snap, size_t snap_size,
+                                          char **out_data, size_t *out_size,
+                                          size_t *size_hint );
 
 struct registry_slot
 {
     int pending;
     int dir_fd;
     const char *filename;
-    char *data;
-    size_t size;
+    unsigned char *snap;
+    size_t snap_size;
+    hitode_registry_format_fn format;
 };
 
 struct registry_writer
@@ -162,6 +167,7 @@ struct registry_writer
     int busy;
     unsigned int failed_mask;
     uint64_t async_writes;
+    size_t text_hint[REGISTRY_MAX_BRANCHES];
     struct registry_slot slots[REGISTRY_MAX_BRANCHES];
 };
 
@@ -266,14 +272,24 @@ static void *registry_writer_thread( void *arg )
         }
         struct registry_slot job = reg_writer.slots[found];
         reg_writer.slots[found].pending = 0;
-        reg_writer.slots[found].data = NULL;
+        reg_writer.slots[found].snap = NULL;
+        reg_writer.slots[found].snap_size = 0;
+        reg_writer.slots[found].format = NULL;
         reg_writer.slots[found].dir_fd = -1;
         reg_writer.busy = 1;
         pthread_mutex_unlock( &reg_writer.lock );
 
-        int ok = write_registry_file( job.dir_fd, job.filename, job.data, job.size );
+        int ok = 0;
+        char *formatted = NULL;
+        size_t formatted_size = 0;
+        if (job.format && job.format( job.snap, job.snap_size, &formatted, &formatted_size,
+                                      &reg_writer.text_hint[found] ))
+        {
+            ok = write_registry_file( job.dir_fd, job.filename, formatted, formatted_size );
+            free( formatted );
+        }
         close( job.dir_fd );
-        free( job.data );
+        free( job.snap );
 
         pthread_mutex_lock( &reg_writer.lock );
         reg_writer.busy = 0;
@@ -291,12 +307,13 @@ static void *registry_writer_thread( void *arg )
     return NULL;
 }
 
-int hitode_registry_enqueue( int dir_fd, const char *filename, char *data,
-                             size_t size, unsigned int branch )
+int hitode_registry_enqueue( int dir_fd, const char *filename, unsigned char *snap,
+                             size_t snap_size, unsigned int branch,
+                             hitode_registry_format_fn format )
 {
     int dup_fd;
 
-    if (branch >= REGISTRY_MAX_BRANCHES || dir_fd < 0) return 0;
+    if (branch >= REGISTRY_MAX_BRANCHES || dir_fd < 0 || !format) return 0;
     if ((dup_fd = fcntl( dir_fd, F_DUPFD_CLOEXEC, 0 )) == -1) return 0;
 
     pthread_mutex_lock( &reg_writer.lock );
@@ -314,13 +331,14 @@ int hitode_registry_enqueue( int dir_fd, const char *filename, char *data,
     if (reg_writer.slots[branch].pending)
     {
         close( reg_writer.slots[branch].dir_fd );
-        free( reg_writer.slots[branch].data );
+        free( reg_writer.slots[branch].snap );
     }
     reg_writer.slots[branch].pending = 1;
     reg_writer.slots[branch].dir_fd = dup_fd;
     reg_writer.slots[branch].filename = filename;
-    reg_writer.slots[branch].data = data;
-    reg_writer.slots[branch].size = size;
+    reg_writer.slots[branch].snap = snap;
+    reg_writer.slots[branch].snap_size = snap_size;
+    reg_writer.slots[branch].format = format;
     reg_writer.failed_mask &= ~(1u << branch);
     pthread_cond_signal( &reg_writer.work_cv );
     pthread_mutex_unlock( &reg_writer.lock );

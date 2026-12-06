@@ -89,6 +89,8 @@ pub(crate) struct Session {
     compressed: Option<VecDeque<(u32, adv_device::media::Packet)>>,
     /// Media time a video-only stream has reached without a reference clock.
     free_us: Option<u64>,
+    /// Reused RGB conversion scratch buffer for guest video delivery.
+    video_scratch: Vec<u8>,
 }
 
 /// The delivery thread of one guest audio input.
@@ -229,6 +231,7 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
             decoded_end: false,
             compressed: None,
             free_us: None,
+            video_scratch: Vec::new(),
         },
     );
     // Decoded audio for a guest renderer (not a guest decoder taking the
@@ -1212,10 +1215,13 @@ fn deliver(
         log::debug!("DirectShow: no free sample; dropping a frame");
         return then(env);
     };
-    let bytes = convert(&frame, &mt);
+    let mut bytes = std::mem::take(&mut session(env, id).video_scratch);
+    convert_into(&frame, &mt, &mut bytes);
     let s = &state(env).samples[&sample];
     let (buffer, length) = (s.buffer, bytes.len().min(mt.sample_size as usize));
-    if env.cpu.write(buffer, &bytes[..length]).is_err() {
+    let write_ok = env.cpu.write(buffer, &bytes[..length]).is_ok();
+    session(env, id).video_scratch = bytes;
+    if !write_ok {
         release(env, sample);
         return then(env);
     }
@@ -1241,8 +1247,9 @@ fn deliver(
     })
 }
 
-/// Top-down BGRA into the negotiated RGB layout (bottom-up for positive heights).
-pub(crate) fn convert(frame: &VideoFrame, mt: &MediaType) -> Vec<u8> {
+/// Top-down BGRA into the negotiated RGB layout (bottom-up for positive heights),
+/// reusing `out`'s existing allocation across frames.
+pub(crate) fn convert_into(frame: &VideoFrame, mt: &MediaType, out: &mut Vec<u8>) {
     if let Some((width, height, bits)) = mt.video_geometry() {
         let rows = height.unsigned_abs();
         if width == frame.width && rows == frame.height {
@@ -1255,33 +1262,46 @@ pub(crate) fn convert(frame: &VideoFrame, mt: &MediaType) -> Vec<u8> {
             };
             if let Some(format) = format {
                 let stride = ((width as usize * format.bytes_per_pixel()) + 3) & !3;
-                let mut out = vec![0u8; stride * rows as usize];
-                if frame.write_rgb(format, height > 0, stride, &mut out) {
-                    return out;
+                let total = stride * rows as usize;
+                out.resize(total, 0);
+                let row_bytes = width as usize * format.bytes_per_pixel();
+                if stride > row_bytes {
+                    for row in out.chunks_mut(stride).take(rows as usize) {
+                        row[row_bytes..].fill(0);
+                    }
+                }
+                if frame.write_rgb(format, height > 0, stride, out) {
+                    return;
                 }
             }
         }
     }
-    convert_bgra(frame.width, frame.height, &frame.bgra(), mt)
+    convert_bgra_into(frame.width, frame.height, &frame.bgra(), mt, out);
 }
 
-pub(crate) fn convert_bgra(
+pub(crate) fn convert_bgra_into(
     frame_width: u32,
     frame_height: u32,
     bgra: &[u8],
     mt: &MediaType,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let Some((width, height, bits)) = mt.video_geometry() else {
-        return Vec::new();
+        out.clear();
+        return;
     };
     let rows = height.unsigned_abs();
     let bytes_per = usize::from(bits / 8);
     let stride = ((width as usize * bytes_per) + 3) & !3;
-    let mut out = vec![0u8; stride * rows as usize];
+    let total = stride * rows as usize;
+    out.resize(total, 0);
     let (w, h) = (
         width.min(frame_width) as usize,
         rows.min(frame_height) as usize,
     );
+    if w < width as usize || h < rows as usize || stride > w * bytes_per {
+        out.fill(0);
+    }
     let rgb565 = mt.sub == MEDIASUBTYPE_RGB565;
     for y in 0..h {
         let src = &bgra[y * frame_width as usize * 4..];
@@ -1304,6 +1324,16 @@ pub(crate) fn convert_bgra(
             }
         }
     }
+}
+
+pub(crate) fn convert_bgra(
+    frame_width: u32,
+    frame_height: u32,
+    bgra: &[u8],
+    mt: &MediaType,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    convert_bgra_into(frame_width, frame_height, bgra, mt, &mut out);
     out
 }
 
@@ -1577,6 +1607,7 @@ mod tests {
                 decoded_end: false,
                 compressed: None,
                 free_us: None,
+                video_scratch: Vec::new(),
             },
         );
         (m, graph, events, wake)

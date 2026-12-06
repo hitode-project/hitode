@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn hitode_recvmsg(fd: i32, msg: *mut libc::msghdr, flags: i32) -> isize;
     fn hitode_registry_wait();
     fn hitode_registry_async_writes() -> u64;
+    fn hitode_registry_verify_parity(branch: u32) -> i32;
 }
 
 struct ChannelFd(OwnedFd);
@@ -442,6 +443,84 @@ fn periodic_save_offloads_without_cache_invalidation_and_flush_persists_atomical
         "Escaped\"Name",
         "Line1\nTab\tUni\u{3042}0\\End",
     );
+    // Cover additional formatting edge cases for strict byte-for-byte parity:
+    // default unnamed value, REG_EXPAND_SZ, REG_QWORD, empty binary, malformed
+    // non-NUL REG_SZ, malformed REG_DWORD, octal/hex lookahead, and bracketed key names.
+    set_string_value(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        hkey,
+        "",
+        "DefaultVal",
+    );
+    set_raw_value(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        hkey,
+        "ExpandVal",
+        2, // REG_EXPAND_SZ
+        &utf16_nul_bytes("%SystemRoot%\\x\x010\x018\u{3042}a\u{3042}z"),
+    );
+    set_raw_value(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        hkey,
+        "NonNulSz",
+        1, // REG_SZ without trailing NUL -> must fall back to hex(1):
+        &utf16_bytes("NoNul"),
+    );
+    set_raw_value(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        hkey,
+        "ShortDword",
+        4, // REG_DWORD with 2 bytes -> must fall back to hex(4):
+        &[0xaa, 0xbb],
+    );
+    set_raw_value(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        hkey,
+        "EmptyBin",
+        3, // REG_BINARY
+        &[],
+    );
+    set_raw_value(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        hkey,
+        "QwordVal",
+        11, // REG_QWORD
+        &0x0102_0304_0506_0708_u64.to_le_bytes(),
+    );
+    let bracket_key = create_key(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        "\\Registry\\Machine\\Software\\HitodeAsyncRegTest\\[Bracket]Sub",
+    );
+    set_string_value(
+        &mut server,
+        &clock,
+        &request_pipe,
+        &reply_pipe,
+        bracket_key,
+        "Inside",
+        "Bracketed",
+    );
     for idx in 0..400u32 {
         let sub = create_key(
             &mut server,
@@ -458,6 +537,17 @@ fn periodic_save_offloads_without_cache_invalidation_and_flush_persists_atomical
             sub,
             "Entry",
             "SyntheticPayloadValueForFastSerializer",
+        );
+    }
+
+    // Verify 100% byte-for-byte parity between snapshot + async background
+    // formatter and Wine's unmodified synchronous save_all_subkeys().
+    for branch in 0..2u32 {
+        // SAFETY: server coroutine is suspended; reads live branch trees only.
+        assert_eq!(
+            unsafe { hitode_registry_verify_parity(branch) },
+            1,
+            "async formatted registry branch {branch} must match synchronous save byte-for-byte"
         );
     }
 

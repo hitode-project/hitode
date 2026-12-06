@@ -7,6 +7,8 @@
 use adv_device::media::{AudioFrame, CodecFormat, Decoded, PacketDecoder, VideoFrame};
 use adv_device::mixer::PcmBlock;
 use adv_machine::{Env, Handle, Object, Outcome, Wait};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use super::filter::{INPUT, OUTPUT, Role};
 use super::*;
@@ -45,11 +47,212 @@ const EC_ERRORABORT: u32 = 3;
 const E_FAIL: u32 = 0x8000_4005;
 const POLL_US: u64 = 10_000;
 
+struct DmoJob {
+    generation: u64,
+    kind: DmoJobKind,
+}
+
+enum DmoJobKind {
+    Decode {
+        data: Vec<u8>,
+        time_100ns: Option<u64>,
+        video_mt: Option<MediaType>,
+    },
+    Drain {
+        video_mt: Option<MediaType>,
+    },
+    Reset,
+}
+
+enum DmoFrame {
+    VideoConverted {
+        pts_us: u64,
+        bytes: Vec<u8>,
+        mt_sub: [u8; 16],
+        mt_height: i32,
+    },
+    VideoRaw(VideoFrame),
+    Audio(AudioFrame),
+}
+
+impl From<Decoded> for DmoFrame {
+    fn from(value: Decoded) -> Self {
+        match value {
+            Decoded::Video(frame) => Self::VideoRaw(frame),
+            Decoded::Audio(frame) => Self::Audio(frame),
+        }
+    }
+}
+
+struct DmoReply {
+    generation: u64,
+    result: Result<Vec<DmoFrame>, adv_device::media::Error>,
+}
+
+struct DmoWorker {
+    tx: mpsc::Sender<DmoJob>,
+    rx: mpsc::Receiver<DmoReply>,
+    recycle_in: mpsc::Receiver<Vec<u8>>,
+    recycle_out: mpsc::SyncSender<Vec<u8>>,
+    wake: Handle,
+    ready: Arc<AtomicBool>,
+}
+
+struct DmoWorkerNotify {
+    ready: Arc<AtomicBool>,
+    wake: Option<adv_sync::WakeEvent>,
+}
+
+impl DmoWorkerNotify {
+    fn signal(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
+    }
+}
+
+impl Drop for DmoWorkerNotify {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+// SAFETY: FFmpeg packet decoders have no thread affinity; `PacketDecoder` moves
+// to its dedicated worker thread once and is accessed exclusively there.
+struct OwnedDecoder(PacketDecoder);
+unsafe impl Send for OwnedDecoder {}
+impl OwnedDecoder {
+    fn into_inner(self) -> PacketDecoder {
+        self.0
+    }
+}
+
+fn spawn_dmo_worker(env: &mut Env<'_>, decoder: PacketDecoder) -> Option<DmoWorker> {
+    let (job_tx, job_rx) = mpsc::channel::<DmoJob>();
+    let (reply_tx, reply_rx) = mpsc::channel::<DmoReply>();
+    let (recycle_in_tx, recycle_in_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+    let (recycle_out_tx, recycle_out_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+    let ready = Arc::new(AtomicBool::new(false));
+    let worker_notify = DmoWorkerNotify {
+        ready: Arc::clone(&ready),
+        wake: env.sys.poll_wake.clone(),
+    };
+    let wake = env.sys.objects.insert(Object::Event {
+        manual_reset: true,
+        signaled: false,
+    });
+    let owned = OwnedDecoder(decoder);
+    let spawned = std::thread::Builder::new()
+        .name("dmo-decode".into())
+        .spawn(move || {
+            let mut decoder = owned.into_inner();
+            let notifier = worker_notify;
+            let convert_frames = |frames: Vec<Decoded>,
+                                  video_mt: Option<&MediaType>,
+                                  recycle_out_rx: &mpsc::Receiver<Vec<u8>>|
+             -> Vec<DmoFrame> {
+                frames
+                    .into_iter()
+                    .map(|frame| match frame {
+                        Decoded::Video(frame) => {
+                            if let Some(mt) = video_mt {
+                                let mut buf = recycle_out_rx.try_recv().unwrap_or_default();
+                                stream::convert_into(&frame, mt, &mut buf);
+                                let mt_height = mt.video_geometry().map_or(0, |(_, h, _)| h);
+                                DmoFrame::VideoConverted {
+                                    pts_us: frame.pts_us,
+                                    bytes: buf,
+                                    mt_sub: mt.sub,
+                                    mt_height,
+                                }
+                            } else {
+                                DmoFrame::VideoRaw(frame)
+                            }
+                        }
+                        Decoded::Audio(frame) => DmoFrame::Audio(frame),
+                    })
+                    .collect()
+            };
+            while let Ok(job) = job_rx.recv() {
+                match job.kind {
+                    DmoJobKind::Decode {
+                        data,
+                        time_100ns,
+                        video_mt,
+                    } => {
+                        let result = decoder.decode(&data, time_100ns).map(|frames| {
+                            convert_frames(frames, video_mt.as_ref(), &recycle_out_rx)
+                        });
+                        let _ = recycle_in_tx.try_send(data);
+                        if reply_tx
+                            .send(DmoReply {
+                                generation: job.generation,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        notifier.signal();
+                    }
+                    DmoJobKind::Drain { video_mt } => {
+                        let result = decoder.drain().map(|frames| {
+                            convert_frames(frames, video_mt.as_ref(), &recycle_out_rx)
+                        });
+                        if reply_tx
+                            .send(DmoReply {
+                                generation: job.generation,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        notifier.signal();
+                    }
+                    DmoJobKind::Reset => decoder.reset(),
+                }
+            }
+        });
+    if spawned.is_err() {
+        env.sys.objects.close(wake);
+        return None;
+    }
+    Some(DmoWorker {
+        tx: job_tx,
+        rx: reply_rx,
+        recycle_in: recycle_in_rx,
+        recycle_out: recycle_out_tx,
+        wake,
+        ready,
+    })
+}
+
+/// Signal machine events for any DMO decode workers that have completed work.
+pub(super) fn pump<B: adv_cpu::backend::Backend>(machine: &mut adv_machine::Machine<B>) {
+    let wakes: Vec<Handle> = machine
+        .ext
+        .try_get::<State>()
+        .into_iter()
+        .flat_map(|s| s.filters.values())
+        .filter_map(|f| f.dmo.as_ref()?.worker.as_ref())
+        .filter_map(|w| w.ready.load(Ordering::Acquire).then_some(w.wake))
+        .collect();
+    for wake in wakes {
+        machine.sys.set_event(wake);
+    }
+}
+
 pub(crate) struct Dmo {
     object: u32,
     eos: bool,
     receiving: bool,
     decoder: Option<PacketDecoder>,
+    worker: Option<DmoWorker>,
+    input_scratch: Vec<u8>,
+    video_scratch: Vec<u8>,
+    audio_scratch: Vec<u8>,
     probed: std::cell::RefCell<Option<(CodecFormat, PacketDecoder)>>,
     /// Host allocator handed to the upstream output; one internal reference.
     input_allocator: u32,
@@ -134,6 +337,10 @@ impl Dmo {
             eos: false,
             receiving: false,
             decoder: None,
+            worker: None,
+            input_scratch: Vec::new(),
+            video_scratch: Vec::new(),
+            audio_scratch: Vec::new(),
             probed: std::cell::RefCell::new(None),
             input_allocator: 0,
             audio: None,
@@ -284,7 +491,11 @@ pub(crate) fn connect_input(env: &mut Env<'_>, pin: u32, mt: &MediaType) -> bool
     let Some(dmo) = dmo(env, filter) else {
         return false;
     };
+    let old_worker = dmo.worker.take();
     dmo.decoder = Some(decoder);
+    if let Some(worker) = old_worker {
+        env.sys.objects.close(worker.wake);
+    }
     log::info!("DirectShow DMO: decoding {}", summary(&format));
     true
 }
@@ -445,14 +656,18 @@ pub(crate) fn disconnected(env: &mut Env<'_>, pin: u32) {
     if state(env).pins[&pin].dir != INPUT {
         return;
     }
-    let allocator = match dmo(env, filter) {
+    let (allocator, worker_wake) = match dmo(env, filter) {
         Some(dmo) => {
             dmo.stream_generation = dmo.stream_generation.wrapping_add(1);
             dmo.decoder = None;
-            std::mem::take(&mut dmo.input_allocator)
+            let worker_wake = dmo.worker.take().map(|w| w.wake);
+            (std::mem::take(&mut dmo.input_allocator), worker_wake)
         }
         None => return,
     };
+    if let Some(wake) = worker_wake {
+        env.sys.objects.close(wake);
+    }
     if allocator != 0 {
         release(env, allocator);
     }
@@ -460,17 +675,17 @@ pub(crate) fn disconnected(env: &mut Env<'_>, pin: u32) {
 
 /// Wake host waits and return guest input pins that may hold upstream calls.
 pub(crate) fn begin_stop(env: &mut Env<'_>, graph: u32) -> Vec<u32> {
-    let wakes: Vec<Handle> = state(env)
-        .filters
-        .values_mut()
-        .filter(|f| f.graph == graph)
-        .filter_map(|f| {
-            let d = f.dmo.as_mut()?;
+    let mut wakes: Vec<Handle> = Vec::new();
+    for f in state(env).filters.values_mut().filter(|f| f.graph == graph) {
+        if let Some(d) = f.dmo.as_mut() {
             d.stopping = true;
             d.stream_generation = d.stream_generation.wrapping_add(1);
-            Some(d.wake)
-        })
-        .collect();
+            wakes.push(d.wake);
+            if let Some(worker) = &d.worker {
+                wakes.push(worker.wake);
+            }
+        }
+    }
     for wake in wakes {
         env.sys.set_event(wake);
     }
@@ -514,17 +729,27 @@ pub(crate) fn state_changed(env: &mut Env<'_>, filter: u32, value: u32) {
         return;
     };
     let wake = dmo.wake;
+    let worker_wake = dmo.worker.as_ref().map(|w| w.wake);
     dmo.stopping = false;
     if value == graph::STOPPED {
         dmo.stream_generation = dmo.stream_generation.wrapping_add(1);
+        let generation = dmo.stream_generation;
         dmo.prerolled = false;
         dmo.discontinuity = true;
-        if let Some(decoder) = dmo.decoder.as_mut() {
+        if let Some(worker) = dmo.worker.as_ref() {
+            let _ = worker.tx.send(DmoJob {
+                generation,
+                kind: DmoJobKind::Reset,
+            });
+        } else if let Some(decoder) = dmo.decoder.as_mut() {
             decoder.reset();
         }
         close_audio(env, filter);
     }
     env.sys.set_event(wake);
+    if let Some(wake) = worker_wake {
+        env.sys.set_event(wake);
+    }
 }
 
 /// Remove the mixer stream; a busy mixer keeps it until the next attempt.
@@ -544,6 +769,9 @@ fn close_audio(env: &mut Env<'_>, filter: u32) {
 pub(crate) fn destroyed(env: &mut Env<'_>, dmo: Dmo) {
     if let (Some(stream), Some(sound)) = (dmo.audio, env.ext.try_get_mut::<Sound>()) {
         let _ = sound.audio.remove_pcm(stream);
+    }
+    if let Some(worker) = dmo.worker {
+        env.sys.objects.close(worker.wake);
     }
     env.sys.objects.close(dmo.wake);
 }
@@ -638,6 +866,95 @@ fn receive(env: &mut Env<'_>, filter: u32, sample: u32) -> Outcome {
 
 pub(super) type Done = Box<dyn FnOnce(&mut Env<'_>, u32) -> Outcome>;
 
+fn output_video_mt(env: &Env<'_>, filter: u32) -> Option<MediaType> {
+    let out = pin_of(env, filter, OUTPUT)?;
+    let pin = env.ext.get::<State>().pins.get(&out)?;
+    (pin.mem != 0 && pin.allocator != 0)
+        .then(|| {
+            pin.mt
+                .as_ref()
+                .filter(|mt| mt.major == MEDIATYPE_VIDEO)
+                .cloned()
+        })
+        .flatten()
+}
+
+fn ensure_dmo_worker(env: &mut Env<'_>, filter: u32) {
+    if env.sys.poll_wake.is_none() {
+        return;
+    }
+    let decoder = match dmo(env, filter) {
+        Some(d) if d.worker.is_none() => d.decoder.take(),
+        _ => None,
+    };
+    if let Some(decoder) = decoder
+        && let Some(worker) = spawn_dmo_worker(env, decoder)
+    {
+        if let Some(d) = dmo(env, filter) {
+            d.worker = Some(worker);
+        } else {
+            env.sys.objects.close(worker.wake);
+        }
+    }
+}
+
+fn await_worker_reply(env: &mut Env<'_>, filter: u32, generation: u64, done: Done) -> Outcome {
+    let (wake, ready) = match dmo(env, filter) {
+        Some(d) if !d.flushing && !d.stopping && d.stream_generation == generation => {
+            let Some(worker) = d.worker.as_ref() else {
+                return done(env, S_FALSE);
+            };
+            (worker.wake, Arc::clone(&worker.ready))
+        }
+        _ => return done(env, S_FALSE),
+    };
+    loop {
+        let recv = {
+            let Some(worker) = dmo(env, filter).and_then(|d| d.worker.as_ref()) else {
+                return done(env, S_FALSE);
+            };
+            worker.rx.try_recv()
+        };
+        match recv {
+            Ok(reply) if reply.generation != generation => continue,
+            Ok(reply) => match reply.result {
+                Ok(frames) => return emit_frames(env, filter, generation, frames.into(), done),
+                Err(error) => {
+                    log::warn!("DirectShow DMO: {error}");
+                    return abort(env, filter, done);
+                }
+            },
+            Err(mpsc::TryRecvError::Empty) => {
+                ready.store(false, Ordering::SeqCst);
+                env.sys.reset_event(wake);
+                let retry = dmo(env, filter)
+                    .and_then(|d| d.worker.as_ref())
+                    .map(|w| w.rx.try_recv());
+                if let Some(Ok(reply)) = retry {
+                    if reply.generation != generation {
+                        continue;
+                    }
+                    return match reply.result {
+                        Ok(frames) => emit_frames(env, filter, generation, frames.into(), done),
+                        Err(error) => {
+                            log::warn!("DirectShow DMO: {error}");
+                            abort(env, filter, done)
+                        }
+                    };
+                }
+                return Outcome::block(
+                    Wait::Object {
+                        handle: wake,
+                        deadline: None,
+                    },
+                    move |env, _| await_worker_reply(env, filter, generation, done),
+                );
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return abort(env, filter, done),
+        }
+    }
+}
+
 fn receive_then(env: &mut Env<'_>, filter: u32, sample: u32, done: Done) -> Outcome {
     if is_object(env, filter) {
         return object::receive(env, filter, sample, done);
@@ -660,19 +977,58 @@ fn receive_then(env: &mut Env<'_>, filter: u32, sample: u32, done: Done) -> Outc
         );
         return done(env, E_NOTIMPL);
     };
-    let mut data = vec![0u8; s.actual as usize];
-    if env.cpu.read(s.buffer, &mut data).is_err() {
+    ensure_dmo_worker(env, filter);
+    let has_worker = dmo(env, filter).is_some_and(|d| d.worker.is_some());
+    if has_worker {
+        let video_mt = output_video_mt(env, filter);
+        let mut data = dmo(env, filter)
+            .and_then(|d| d.worker.as_ref()?.recycle_in.try_recv().ok())
+            .unwrap_or_default();
+        data.resize(s.actual as usize, 0);
+        if env.cpu.read(s.buffer, &mut data).is_err() {
+            return done(env, E_POINTER);
+        }
+        let d = dmo(env, filter).unwrap();
+        if s.discontinuity {
+            d.discontinuity = true;
+        }
+        let generation = d.stream_generation;
+        let worker = d.worker.as_ref().unwrap();
+        let wake = worker.wake;
+        worker.ready.store(false, Ordering::SeqCst);
+        let sent = worker.tx.send(DmoJob {
+            generation,
+            kind: DmoJobKind::Decode {
+                data,
+                time_100ns: s.time.map(|(start, _)| start.max(0) as u64),
+                video_mt,
+            },
+        });
+        env.sys.reset_event(wake);
+        if sent.is_err() {
+            return abort(env, filter, done);
+        }
+        return await_worker_reply(env, filter, generation, done);
+    }
+    let mut data = std::mem::take(&mut dmo(env, filter).unwrap().input_scratch);
+    data.resize(s.actual as usize, 0);
+    let read_ok = env.cpu.read(s.buffer, &mut data).is_ok();
+    let d = dmo(env, filter).unwrap();
+    d.input_scratch = data;
+    if !read_ok {
         return done(env, E_POINTER);
     }
-    let d = dmo(env, filter).unwrap();
     if s.discontinuity {
         d.discontinuity = true;
     }
+    let generation = d.stream_generation;
     let Some(decoder) = d.decoder.as_mut() else {
         return done(env, VFW_E_NOT_CONNECTED);
     };
-    let generation = d.stream_generation;
-    let frames = match decoder.decode(&data, s.time.map(|(start, _)| start.max(0) as u64)) {
+    let frames = match decoder.decode(
+        &d.input_scratch,
+        s.time.map(|(start, _)| start.max(0) as u64),
+    ) {
         Ok(frames) => frames,
         Err(error) => {
             log::warn!("DirectShow DMO: {error}");
@@ -702,7 +1058,23 @@ fn emit(
     env: &mut Env<'_>,
     filter: u32,
     generation: u64,
-    mut frames: VecDeque<Decoded>,
+    frames: VecDeque<Decoded>,
+    done: Done,
+) -> Outcome {
+    emit_frames(
+        env,
+        filter,
+        generation,
+        frames.into_iter().map(DmoFrame::from).collect(),
+        done,
+    )
+}
+
+fn emit_frames(
+    env: &mut Env<'_>,
+    filter: u32,
+    generation: u64,
+    mut frames: VecDeque<DmoFrame>,
     done: Done,
 ) -> Outcome {
     if dmo(env, filter)
@@ -714,7 +1086,42 @@ fn emit(
         return done(env, S_OK);
     };
     match frame {
-        Decoded::Video(frame) => {
+        DmoFrame::VideoConverted {
+            pts_us,
+            bytes,
+            mt_sub,
+            mt_height,
+        } => {
+            let segment = dmo(env, filter).map_or(0, |d| d.segment);
+            let due = pts_us as i64 * 10 + segment;
+            when_due(
+                env,
+                filter,
+                generation,
+                due,
+                move |env, ready| match ready {
+                    Ready::Now => deliver_video(
+                        env,
+                        filter,
+                        DmoFrame::VideoConverted {
+                            pts_us,
+                            bytes,
+                            mt_sub,
+                            mt_height,
+                        },
+                        move |env, hr| {
+                            if hr & 0x8000_0000 != 0 || hr == S_FALSE {
+                                return done(env, hr);
+                            }
+                            emit_frames(env, filter, generation, frames, done)
+                        },
+                    ),
+                    Ready::Stopped => done(env, VFW_E_WRONG_STATE),
+                    Ready::Flushing => done(env, S_FALSE),
+                },
+            )
+        }
+        DmoFrame::VideoRaw(frame) => {
             let segment = dmo(env, filter).map_or(0, |d| d.segment);
             let due = frame.pts_us as i64 * 10 + segment;
             when_due(
@@ -723,22 +1130,24 @@ fn emit(
                 generation,
                 due,
                 move |env, ready| match ready {
-                    Ready::Now => deliver_video(env, filter, frame, move |env, hr| {
-                        if hr & 0x8000_0000 != 0 || hr == S_FALSE {
-                            return done(env, hr);
-                        }
-                        emit(env, filter, generation, frames, done)
-                    }),
+                    Ready::Now => {
+                        deliver_video(env, filter, DmoFrame::VideoRaw(frame), move |env, hr| {
+                            if hr & 0x8000_0000 != 0 || hr == S_FALSE {
+                                return done(env, hr);
+                            }
+                            emit_frames(env, filter, generation, frames, done)
+                        })
+                    }
                     Ready::Stopped => done(env, VFW_E_WRONG_STATE),
                     Ready::Flushing => done(env, S_FALSE),
                 },
             )
         }
-        Decoded::Audio(frame) => push_audio(env, filter, generation, frame, move |env, hr| {
+        DmoFrame::Audio(frame) => push_audio(env, filter, generation, frame, move |env, hr| {
             if hr != S_OK {
                 return done(env, hr);
             }
-            emit(env, filter, generation, frames, done)
+            emit_frames(env, filter, generation, frames, done)
         }),
     }
 }
@@ -800,7 +1209,7 @@ fn when_due(
 fn deliver_video(
     env: &mut Env<'_>,
     filter: u32,
-    frame: VideoFrame,
+    frame: DmoFrame,
     then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
 ) -> Outcome {
     let Some(out) = pin_of(env, filter, OUTPUT) else {
@@ -816,10 +1225,32 @@ fn deliver_video(
         log::debug!("DirectShow DMO: no free output sample; dropping a frame");
         return then(env, S_OK);
     };
-    let bytes = stream::convert(&frame, &mt);
-    let s = &state(env).samples[&sample];
-    let (buffer, length) = (s.buffer, bytes.len().min(mt.sample_size as usize));
-    if env.cpu.write(buffer, &bytes[..length]).is_err() {
+    let buffer = state(env).samples[&sample].buffer;
+    let (pts_us, length, write_ok) = match frame {
+        DmoFrame::VideoConverted {
+            pts_us,
+            bytes,
+            mt_sub: _,
+            mt_height: _,
+        } => {
+            let length = bytes.len().min(mt.sample_size as usize);
+            let ok = env.cpu.write(buffer, &bytes[..length]).is_ok();
+            if let Some(worker) = dmo(env, filter).and_then(|d| d.worker.as_ref()) {
+                let _ = worker.recycle_out.try_send(bytes);
+            }
+            (pts_us, length, ok)
+        }
+        DmoFrame::VideoRaw(frame) => {
+            let mut bytes = std::mem::take(&mut dmo(env, filter).unwrap().video_scratch);
+            stream::convert_into(&frame, &mt, &mut bytes);
+            let length = bytes.len().min(mt.sample_size as usize);
+            let ok = env.cpu.write(buffer, &bytes[..length]).is_ok();
+            dmo(env, filter).unwrap().video_scratch = bytes;
+            (frame.pts_us, length, ok)
+        }
+        DmoFrame::Audio(_) => unreachable!("audio frame routed to deliver_video"),
+    };
+    if !write_ok {
         release(env, sample);
         return then(env, E_POINTER);
     }
@@ -831,7 +1262,7 @@ fn deliver_video(
     let d = dmo(env, filter).unwrap();
     d.prerolled = true;
     let discontinuity = std::mem::take(&mut d.discontinuity);
-    let start = frame.pts_us as i64 * 10;
+    let start = pts_us as i64 * 10;
     let s = state(env).samples.get_mut(&sample).unwrap();
     s.actual = length as u32;
     s.time = Some((start, start + frame_100ns));
@@ -965,15 +1396,20 @@ fn deliver_audio(
     then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
 ) -> Outcome {
     let channels = usize::from(frame.channels);
-    let bytes: Vec<u8> = frame
-        .samples
-        .chunks_exact(channels)
-        .flat_map(|values| values.iter().take(2))
-        .flat_map(|value| ((*value * 32768.0) as i16).to_le_bytes())
-        .collect();
+    let mut bytes = std::mem::take(&mut dmo(env, filter).unwrap().audio_scratch);
+    bytes.clear();
+    bytes.reserve((frame.samples.len() / channels) * channels.min(2) * 2);
+    for values in frame.samples.chunks_exact(channels) {
+        for value in values.iter().take(2) {
+            bytes.extend_from_slice(&((*value * 32768.0) as i16).to_le_bytes());
+        }
+    }
     let s = &state(env).samples[&sample];
     let (buffer, capacity) = (s.buffer, s.size as usize);
-    if bytes.len() > capacity || env.cpu.write(buffer, &bytes).is_err() {
+    let len = bytes.len();
+    let ok = len <= capacity && env.cpu.write(buffer, &bytes).is_ok();
+    dmo(env, filter).unwrap().audio_scratch = bytes;
+    if !ok {
         release(env, sample);
         return then(env, E_FAIL);
     }
@@ -982,7 +1418,7 @@ fn deliver_audio(
         (frame.samples.len() / channels) as i64 * 10_000_000 / i64::from(frame.sample_rate);
     let discontinuity = std::mem::take(&mut dmo(env, filter).unwrap().discontinuity);
     let s = state(env).samples.get_mut(&sample).unwrap();
-    s.actual = bytes.len() as u32;
+    s.actual = len as u32;
     s.time = Some((start, start + duration));
     s.discontinuity = discontinuity;
     guest_call(env, mem, 6, vec![sample], move |env, hr| {
@@ -1013,7 +1449,14 @@ pub(crate) fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Ou
             let d = dmo(env, filter)?;
             d.flushing = true;
             d.stream_generation = d.stream_generation.wrapping_add(1);
-            if let Some(decoder) = d.decoder.as_mut() {
+            let generation = d.stream_generation;
+            let worker_wake = d.worker.as_ref().map(|w| w.wake);
+            if let Some(worker) = d.worker.as_ref() {
+                let _ = worker.tx.send(DmoJob {
+                    generation,
+                    kind: DmoJobKind::Reset,
+                });
+            } else if let Some(decoder) = d.decoder.as_mut() {
                 decoder.reset();
             }
             let (wake, audio) = (d.wake, d.audio);
@@ -1021,6 +1464,9 @@ pub(crate) fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Ou
                 let _ = sound.audio.flush_pcm(stream);
             }
             env.sys.set_event(wake);
+            if let Some(wake) = worker_wake {
+                env.sys.set_event(wake);
+            }
             Some(forward(env, 15, vec![]))
         }
         "EndFlush" => {
@@ -1036,7 +1482,11 @@ pub(crate) fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Ou
             d.segment = start;
             d.stream_generation = d.stream_generation.wrapping_add(1);
             let wake = d.wake;
+            let worker_wake = d.worker.as_ref().map(|w| w.wake);
             env.sys.set_event(wake);
+            if let Some(wake) = worker_wake {
+                env.sys.set_event(wake);
+            }
             let args = (1..7).map(|i| env.arg(i)).collect();
             Some(forward(env, 17, args))
         }
@@ -1053,6 +1503,32 @@ fn end_of_stream(env: &mut Env<'_>, filter: u32, downstream: Option<u32>) -> Out
         return Outcome::Return(S_FALSE);
     }
     let generation = d.stream_generation;
+    if d.worker.is_some() {
+        let video_mt = output_video_mt(env, filter);
+        let d = dmo(env, filter).unwrap();
+        let worker = d.worker.as_ref().unwrap();
+        let wake = worker.wake;
+        worker.ready.store(false, Ordering::SeqCst);
+        let sent = worker.tx.send(DmoJob {
+            generation,
+            kind: DmoJobKind::Drain { video_mt },
+        });
+        env.sys.reset_event(wake);
+        if sent.is_err() {
+            return abort(env, filter, Box::new(|_, hr| Outcome::Return(hr)));
+        }
+        return await_worker_reply(
+            env,
+            filter,
+            generation,
+            Box::new(move |env, hr| {
+                if hr != S_OK {
+                    return Outcome::Return(hr);
+                }
+                finish_stream(env, filter, generation, downstream, false)
+            }),
+        );
+    }
     let frames = match d.decoder.as_mut().map(PacketDecoder::drain) {
         Some(Ok(frames)) => frames,
         Some(Err(error)) => {

@@ -34,6 +34,22 @@ const MAX_REGISTRY_KEYS: usize = 4096;
 /// Small-file threshold (1 MiB) for computing a baseline content digest on
 /// writable section creation to catch same-second in-place writes.
 const DIGEST_LIMIT_BYTES: u64 = 1024 * 1024;
+/// Chunk size for `pread_digest` and `fast_digest_path` (128 KiB -> at most 8 syscalls for 1 MiB).
+const DIGEST_CHUNK_BYTES: usize = 128 * 1024;
+
+thread_local! {
+    static DIGEST_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_digest_buf<T>(f: impl FnOnce(&mut [u8]) -> T) -> T {
+    DIGEST_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < DIGEST_CHUNK_BYTES {
+            buf.resize(DIGEST_CHUNK_BYTES, 0);
+        }
+        f(&mut buf[..DIGEST_CHUNK_BYTES])
+    })
+}
 
 const KEY_NAME_INFORMATION: i32 = 3;
 const REG_OPTION_VOLATILE: u32 = 1;
@@ -124,6 +140,24 @@ impl WriteJournal {
             return;
         }
         self.push_event(JournalEvent::Deleted { path });
+    }
+
+    pub fn cached_baseline_digest(
+        &self,
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: (i64, i64),
+    ) -> Option<Option<u64>> {
+        self.mapped_candidates
+            .iter()
+            .find(|item| {
+                item.dev == dev
+                    && item.ino == ino
+                    && item.baseline_size == size
+                    && item.baseline_mtime == mtime
+            })
+            .map(|item| item.baseline_digest)
     }
 
     pub fn record_mapped_candidate(&mut self, candidate: MappedCandidate) -> Option<usize> {
@@ -370,7 +404,10 @@ pub(crate) fn prepare_writable_section(
     if fd.kind != 1 || crate::file::volume::mounts(env).info(fd.fd).is_some() {
         return None;
     }
-    let baseline = stat_baseline(fd.fd)?;
+    let baseline = {
+        let journal = env.ext.try_get::<SharedJournal>().map(|j| j.borrow());
+        stat_baseline_with_cache(fd.fd, journal.as_deref())?
+    };
     drop(fd);
     let cached = env
         .ext
@@ -590,19 +627,20 @@ pub fn fast_digest_path(path: &Path) -> Option<u64> {
         return None;
     }
     let mut reader = file;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut buf = [0u8; 8192];
-    loop {
-        let read = reader.read(&mut buf).ok()?;
-        if read == 0 {
-            break;
+    with_digest_buf(|buf| {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        loop {
+            let read = reader.read(buf).ok()?;
+            if read == 0 {
+                break;
+            }
+            for &byte in &buf[..read] {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
         }
-        for &byte in &buf[..read] {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    Some(hash)
+        Some(hash)
+    })
 }
 
 struct FileBaseline {
@@ -613,7 +651,12 @@ struct FileBaseline {
     digest: Option<u64>,
 }
 
+#[cfg(test)]
 fn stat_baseline(fd: RawFd) -> Option<FileBaseline> {
+    stat_baseline_with_cache(fd, None)
+}
+
+fn stat_baseline_with_cache(fd: RawFd, journal: Option<&WriteJournal>) -> Option<FileBaseline> {
     // SAFETY: zeroed stat is a valid output buffer for fstat.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is a live file descriptor owned by the server.
@@ -623,18 +666,29 @@ fn stat_baseline(fd: RawFd) -> Option<FileBaseline> {
     if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return None;
     }
+    let dev = stat.st_dev as u64;
+    let ino = stat.st_ino as u64;
     let size = stat.st_size.max(0) as u64;
-    let digest = (size <= DIGEST_LIMIT_BYTES)
-        .then(|| pread_digest(fd, size))
-        .flatten();
     #[allow(
         clippy::unnecessary_cast,
         reason = "libc stat time field types differ between Apple and Android hosts"
     )]
     let mtime = (stat.st_mtime as i64, stat.st_mtime_nsec as i64);
+    if let Some(digest) = journal.and_then(|j| j.cached_baseline_digest(dev, ino, size, mtime)) {
+        return Some(FileBaseline {
+            dev,
+            ino,
+            size,
+            mtime,
+            digest,
+        });
+    }
+    let digest = (size <= DIGEST_LIMIT_BYTES)
+        .then(|| pread_digest(fd, size))
+        .flatten();
     Some(FileBaseline {
-        dev: stat.st_dev as u64,
-        ino: stat.st_ino as u64,
+        dev,
+        ino,
         size,
         mtime,
         digest,
@@ -642,30 +696,31 @@ fn stat_baseline(fd: RawFd) -> Option<FileBaseline> {
 }
 
 fn pread_digest(fd: RawFd, size: u64) -> Option<u64> {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut offset = 0u64;
-    let mut buf = [0u8; 8192];
-    while offset < size {
-        let to_read = (size - offset).min(buf.len() as u64) as usize;
-        // SAFETY: `fd` is a live regular file descriptor and `buf[..to_read]` is writable.
-        let count =
-            unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), to_read, offset as libc::off_t) };
-        if count < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
+    with_digest_buf(|buf| {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut offset = 0u64;
+        while offset < size {
+            let to_read = (size - offset).min(buf.len() as u64) as usize;
+            // SAFETY: `fd` is a live regular file descriptor and `buf[..to_read]` is writable.
+            let count =
+                unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), to_read, offset as libc::off_t) };
+            if count < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return None;
             }
-            return None;
+            if count == 0 {
+                break;
+            }
+            for &byte in &buf[..count as usize] {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            offset += count as u64;
         }
-        if count == 0 {
-            break;
-        }
-        for &byte in &buf[..count as usize] {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        offset += count as u64;
-    }
-    Some(hash)
+        Some(hash)
+    })
 }
 
 #[cfg(test)]
@@ -768,6 +823,51 @@ mod tests {
         let from_fd = stat_baseline(file.as_raw_fd()).unwrap().digest;
         assert_eq!(file.stream_position().unwrap(), 5);
         assert_eq!(from_fd, fast_digest_path(&path));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    // spec: NT-FILE-6
+    #[test]
+    fn stat_baseline_reuses_cached_digest_until_file_metadata_changes() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        let path =
+            std::env::temp_dir().join(format!("adv-nt-journal-cache-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&vec![0x5au8; 192 * 1024]).unwrap();
+
+        let initial = stat_baseline_with_cache(file.as_raw_fd(), None).unwrap();
+        assert_eq!(initial.digest, fast_digest_path(&path));
+
+        let mut journal = WriteJournal::default();
+        let sentinel = 0xdead_beef_cafe_babe;
+        journal.record_mapped_candidate(MappedCandidate {
+            path: path.clone(),
+            dev: initial.dev,
+            ino: initial.ino,
+            baseline_size: initial.size,
+            baseline_mtime: initial.mtime,
+            baseline_digest: Some(sentinel),
+            mapped_rw: false,
+        });
+
+        // Matching (dev, ino, size, mtime) returns the recorded baseline without re-hashing.
+        let cached = stat_baseline_with_cache(file.as_raw_fd(), Some(&journal)).unwrap();
+        assert_eq!(cached.digest, Some(sentinel));
+
+        // Modifying file size invalidates the cache match and recomputes the real digest.
+        file.write_all(b"tail").unwrap();
+        let refreshed = stat_baseline_with_cache(file.as_raw_fd(), Some(&journal)).unwrap();
+        assert_ne!(refreshed.digest, Some(sentinel));
+        assert_eq!(refreshed.digest, fast_digest_path(&path));
 
         let _ = std::fs::remove_file(path);
     }

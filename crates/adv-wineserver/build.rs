@@ -17,6 +17,7 @@ const EXPORTS: &[&str] = &[
     "server_dir",
     "master_socket_timeout",
     "flush_registry",
+    "hitode_registry_verify_parity",
 ];
 
 fn main() {

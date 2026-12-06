@@ -236,10 +236,12 @@ pub(super) struct Native {
     /// `read_ahead_audio` so prefetching never shifts audio delivery.
     audio_packets: VecDeque<ff::Packet>,
     audio_packet_bytes: usize,
-    /// Decoded future frames in pts order; `prefetch` keeps [`AHEAD`] of them.
+    /// Decoded future frames in pts order; `converted` + `next` hold up to [`AHEAD`].
     next: VecDeque<(u64, frame::Video)>,
-    /// The front of `next`, already converted by `prefetch`.
-    converted: Option<VideoFrame>,
+    /// Bounded prefetch ring of already-converted frames preceding `next` in pts order.
+    converted: VecDeque<VideoFrame>,
+    /// Set when background conversion hits temporary GPU pool exhaustion; cleared on request/seek.
+    convert_blocked: bool,
     #[cfg(feature = "gpu")]
     free_video: Vec<frame::Video>,
     /// Skip GPU presentable YUV buffers when pictures are consumed on CPU only.
@@ -625,7 +627,8 @@ impl Native {
                     VecDeque::new()
                 }
             },
-            converted: None,
+            converted: VecDeque::with_capacity(AHEAD),
+            convert_blocked: false,
             #[cfg(feature = "gpu")]
             free_video: (0..AHEAD + 1).map(|_| frame::Video::empty()).collect(),
             cpu_only: false,
@@ -898,11 +901,30 @@ impl Native {
             return;
         }
         self.cpu_only = cpu_only;
-        self.converted = None;
+        self.convert_blocked = false;
         #[cfg(feature = "gpu")]
         if cpu_only && let Some(video) = self.video.as_mut() {
             video.output = None;
         }
+    }
+
+    fn peek_pts(&self) -> Option<u64> {
+        self.converted
+            .front()
+            .map(|frame| frame.pts_us)
+            .or_else(|| self.next.front().map(|&(pts, _)| pts))
+    }
+
+    fn buffered_frames(&self) -> usize {
+        self.converted.len() + self.next.len()
+    }
+
+    fn has_prefetch_work(&self) -> bool {
+        (!self.convert_blocked && !self.next.is_empty() && self.converted.len() < AHEAD)
+            || (self.buffered_frames() < AHEAD
+                && !self.eof
+                && self.audio_packets.len() < MAX_QUEUED_AUDIO_PACKETS
+                && self.audio_packet_bytes < MAX_QUEUED_AUDIO_BYTES)
     }
 
     pub fn seek(&mut self, media_us: u64) -> Result<(), Error> {
@@ -928,7 +950,8 @@ impl Native {
             .extend(self.next.drain(..).map(|(_, frame)| frame));
         #[cfg(not(feature = "gpu"))]
         self.next.clear();
-        self.converted = None;
+        self.converted.clear();
+        self.convert_blocked = false;
         self.deferred = None;
         self.video_packets.clear();
         self.video_packet_bytes = 0;
@@ -972,9 +995,14 @@ impl Native {
                 next_video_us: None,
             });
         }
-        let (mut due, mut ready) = (None, None);
+        enum PendingFrame {
+            Converted(VideoFrame),
+            Decoded(u64, frame::Video),
+        }
+
+        let mut selected = None;
         loop {
-            if self.next.is_empty() && !self.eof {
+            if self.converted.is_empty() && self.next.is_empty() && !self.eof {
                 if let Some(error) = self.deferred.take() {
                     return Err(error);
                 }
@@ -986,49 +1014,59 @@ impl Native {
                     Err(e) => return Err(e),
                 };
             }
-            if self.next.front().is_none_or(|(pts, _)| *pts > media_us) {
+            if self.peek_pts().is_none_or(|pts| pts > media_us) {
                 break;
             }
             #[cfg(feature = "gpu")]
-            if let Some((_, old)) = due.take() {
+            if let Some(PendingFrame::Decoded(_, old)) = selected.take() {
                 self.free_video.push(old);
             }
-            due = self.next.pop_front();
-            ready = self.converted.take();
+            selected = if let Some(frame) = self.converted.pop_front() {
+                Some(PendingFrame::Converted(frame))
+            } else {
+                self.next
+                    .pop_front()
+                    .map(|(pts, frame)| PendingFrame::Decoded(pts, frame))
+            };
         }
         // Some MPEG-PS inputs have no usable index and report a successful seek to a
         // future keyframe. Decode from the beginning rather than show it early.
-        if self.seek_pending && media_us > 0 && due.is_none() {
+        if self.seek_pending && media_us > 0 && selected.is_none() {
             return self.restart_at(media_us, preroll);
         }
-        if preroll && due.is_none() {
-            if self.next.is_empty() && !self.eof {
+        if preroll && selected.is_none() {
+            if self.converted.is_empty() && self.next.is_empty() && !self.eof {
                 if let Some(error) = self.deferred.take() {
                     return Err(error);
                 }
                 let next = self.next_video()?;
                 self.next.extend(next);
             }
-            due = self.next.pop_front();
-            ready = self.converted.take();
+            selected = if let Some(frame) = self.converted.pop_front() {
+                Some(PendingFrame::Converted(frame))
+            } else {
+                self.next
+                    .pop_front()
+                    .map(|(pts, frame)| PendingFrame::Decoded(pts, frame))
+            };
         }
         self.seek_pending = false;
+        self.convert_blocked = false;
         self.read_ahead_audio(media_us)?;
-        let video = if let Some((pts_us, mut decoded)) = due {
-            let result = match ready {
-                Some(frame) => Ok(frame),
-                None => convert(
+        let video = match selected {
+            Some(PendingFrame::Converted(frame)) => Some(frame),
+            Some(PendingFrame::Decoded(pts_us, mut decoded)) => {
+                let result = convert(
                     self.video.as_mut().unwrap(),
                     self.cpu_only,
                     pts_us,
                     &mut decoded,
-                ),
-            };
-            #[cfg(feature = "gpu")]
-            self.free_video.push(decoded);
-            Some(result?)
-        } else {
-            ready
+                );
+                #[cfg(feature = "gpu")]
+                self.free_video.push(decoded);
+                Some(result?)
+            }
+            None => None,
         };
         if video.is_some() {
             self.stats.converted_frames += 1;
@@ -1038,7 +1076,7 @@ impl Native {
             .last_video_us
             .saturating_add(frame_duration)
             .max(self.audio.as_ref().map_or(0, |a| a.next_us));
-        let next_video_us = self.next.front().map(|&(pts, _)| pts).or_else(|| {
+        let next_video_us = self.peek_pts().or_else(|| {
             (!self.eof && frame_duration > 0).then(|| {
                 self.last_video_us
                     .saturating_add(frame_duration)
@@ -1053,15 +1091,37 @@ impl Native {
         })
     }
 
-    /// Perform one bounded unit of background prefetch work (either decoding
-    /// one future video frame or converting the next buffered frame). Returns
-    /// `true` while further prefetch work remains so callers can check for new
-    /// requests between frames.
+    /// Perform one bounded unit of background prefetch work (either converting
+    /// one decoded frame into the 4-frame prefetch ring or decoding one future
+    /// video frame). Returns `true` while further prefetch work remains so
+    /// callers can check for new requests between frames.
     pub fn prefetch_step(&mut self) -> bool {
         if self.video.is_none() || self.seek_pending || self.deferred.is_some() {
             return false;
         }
-        if self.next.len() < AHEAD
+        if !self.convert_blocked
+            && self.converted.len() < AHEAD
+            && let Some((pts_us, decoded)) = self.next.front_mut()
+        {
+            let pts_us = *pts_us;
+            match convert(self.video.as_mut().unwrap(), self.cpu_only, pts_us, decoded) {
+                Ok(frame) => {
+                    let (_, decoded) = self.next.pop_front().unwrap();
+                    #[cfg(feature = "gpu")]
+                    self.free_video.push(decoded);
+                    #[cfg(not(feature = "gpu"))]
+                    let _ = decoded;
+                    self.converted.push_back(frame);
+                    return self.has_prefetch_work();
+                }
+                Err(_) => {
+                    // GPU present pool may be temporarily held by display;
+                    // continue decoding raw frames ahead and retry conversion on request.
+                    self.convert_blocked = true;
+                }
+            }
+        }
+        if self.buffered_frames() < AHEAD
             && !self.eof
             && self.audio_packets.len() < MAX_QUEUED_AUDIO_PACKETS
             && self.audio_packet_bytes < MAX_QUEUED_AUDIO_BYTES
@@ -1073,16 +1133,19 @@ impl Native {
                     return false;
                 }
             }
-            return true;
-        }
-        if !self.cpu_only
-            && self.converted.is_none()
-            && let Some((pts_us, decoded)) = self.next.front_mut()
-        {
-            // A failed conversion is retried, and reported, by the request.
-            self.converted = convert(self.video.as_mut().unwrap(), false, *pts_us, decoded).ok();
+            return self.has_prefetch_work();
         }
         false
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefetched_converted_len(&self) -> usize {
+        self.converted.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefetched_decoded_len(&self) -> usize {
+        self.next.len()
     }
 
     /// Work a request would otherwise do while its caller waits: decode up to

@@ -104,6 +104,7 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 scratch.as_slice()
             }
         };
+        let mut file_id = None;
         let result = (|| {
             if position == Some(FILE_WRITE_TO_END_OF_FILE) {
                 // SAFETY: a zeroed stat is a valid buffer for fstat to fill.
@@ -112,6 +113,7 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 if unsafe { libc::fstat(fd.fd, &mut stat) } != 0 {
                     return Err(write_error());
                 }
+                file_id = Some((stat.st_dev as u64, stat.st_ino as u64));
                 position = Some(stat.st_size);
             }
             loop {
@@ -149,6 +151,14 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             }
         })();
         let regular_file = fd.kind == FD_TYPE_FILE;
+        if regular_file && result.is_ok() {
+            let id = file_id.or_else(|| crate::journal::fd_file_id(fd.fd));
+            if let Some((dev, ino)) = id {
+                probes::invalidate_file(dev, ino);
+            } else {
+                probes::invalidate_all();
+            }
+        }
         drop(fd);
         write_u32(
             env,

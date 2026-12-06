@@ -191,11 +191,12 @@ A name whose directory exists as written MUST resolve by looking up its last com
 
 ### WINE-SYS-14 Name probe cache
 
-**Rule**: Attribute queries by name MUST repeat their last result until a revision ends, which opening and closing alone MUST NOT do. Server calls that create, truncate, remove, rename, link or chmod a name MUST end it, as MUST file writes, flushes, mappings and information changes. A probe overtaken by a revision MUST NOT be kept.
+**Rule**: Attribute queries by name MUST repeat their last result until invalidated, which opening and closing alone MUST NOT do. Name mutations, flushes, mappings and information changes MUST end the revision, while regular file writes MUST invalidate matching file identities. Unrelated cached probes MAY survive a regular file write, and a probe overtaken by any invalidation MUST NOT be kept.
 **Verification**: Test
 
-Caches hold at most 16384 names per process. Host changes made outside the
-process family may stay unseen until the revision ends.
+Caches hold at most 16384 names per process. File-identity invalidations apply
+across the process family. Host changes made outside the process family may stay
+unseen until the revision ends.
 
 ### WINE-SYS-15 Directory listings for absent names
 

@@ -1194,93 +1194,207 @@ fn filter_sample(sample: f32, filter: [f32; 3], state: &mut [f32; 2]) -> f32 {
     }
 }
 
-/// Convert a submitted Windows audio buffer into host PCM before it enters
-/// the device queue. Compressed packets use the shared media decoder.
-pub fn decode(format: &[u8], data: &[u8]) -> Result<Vec<f32>, String> {
-    let u16_at = |at| u16::from_le_bytes([format[at], format[at + 1]]);
-    let u32_at = |at| u32::from_le_bytes(format[at..at + 4].try_into().unwrap());
-    let mut tag = u16_at(0);
-    if tag == 0xfffe && format.len() >= 40 {
-        tag = u16_at(24);
-    }
-    let bits = u16_at(14);
-    if tag == 3 && bits == 16 {
-        tag = 1;
-    }
-    if tag == 1 || tag == 3 {
-        let width = usize::from(bits) / 8;
-        if !matches!((tag, bits), (1, 8 | 16 | 24 | 32) | (3, 32)) {
-            return Err("unsupported PCM layout".into());
+enum SourceCodec {
+    Pcm {
+        tag: u16,
+        bits: u16,
+    },
+    Adpcm {
+        decoder: crate::codec::Decoder,
+        frames: u16,
+        block_align: usize,
+        scratch: Vec<u8>,
+    },
+    Compressed {
+        decoder: crate::media::PacketDecoder,
+        block_align: usize,
+    },
+}
+
+/// Persistent per-voice decoder that retains FFmpeg/ADPCM codec contexts and
+/// scratch buffers across consecutive `SubmitSourceBuffer` calls.
+pub struct SourceDecoder {
+    format: Vec<u8>,
+    codec: SourceCodec,
+    opens: u64,
+}
+
+impl SourceDecoder {
+    fn build_codec(format: &[u8]) -> Result<SourceCodec, String> {
+        if format.len() < 18 {
+            return Err("truncated WAVEFORMATEX".into());
         }
-        return Ok(data
-            .chunks_exact(width)
-            .map(|b| match (tag, bits) {
-                (3, 32) => f32::from_le_bytes(b.try_into().unwrap()),
-                (_, 8) => (f32::from(b[0]) - 128.0) / 128.0,
-                (_, 16) => f32::from(i16::from_le_bytes(b.try_into().unwrap())) / 32768.0,
-                (_, 24) => {
-                    (((i32::from(b[0]) << 8) | (i32::from(b[1]) << 16) | (i32::from(b[2]) << 24))
-                        >> 8) as f32
-                        / 8388607.0
-                }
-                _ => (i32::from_le_bytes(b.try_into().unwrap()) >> 8) as f32 / 8388607.0,
+        let u16_at = |at| u16::from_le_bytes([format[at], format[at + 1]]);
+        let u32_at = |at| u32::from_le_bytes(format[at..at + 4].try_into().unwrap());
+        let mut tag = u16_at(0);
+        if tag == 0xfffe && format.len() >= 40 {
+            tag = u16_at(24);
+        }
+        let bits = u16_at(14);
+        if tag == 3 && bits == 16 {
+            tag = 1;
+        }
+        if tag == 1 || tag == 3 {
+            if !matches!((tag, bits), (1, 8 | 16 | 24 | 32) | (3, 32)) {
+                return Err("unsupported PCM layout".into());
+            }
+            return Ok(SourceCodec::Pcm { tag, bits });
+        }
+        if tag == 2 {
+            if format.len() < 20 {
+                return Err("truncated ADPCM format".into());
+            }
+            let block_align = usize::from(u16_at(12));
+            if block_align == 0 {
+                return Err("invalid ADPCM block align".into());
+            }
+            let frames = u16_at(18);
+            let decoder = crate::codec::Decoder::new(crate::codec::DecoderConfig {
+                codec: crate::codec::Codec::MicrosoftAdpcm,
+                sample_rate: u32_at(4),
+                channels: u16_at(2),
+                bits_per_sample: bits,
+                frames_per_block: frames,
+                max_frames_per_packet: usize::from(frames),
             })
-            .collect());
-    }
-    if tag == 2 {
-        let frames = u16_at(18);
-        let mut decoder = crate::codec::Decoder::new(crate::codec::DecoderConfig {
-            codec: crate::codec::Codec::MicrosoftAdpcm,
-            sample_rate: u32_at(4),
-            channels: u16_at(2),
-            bits_per_sample: bits,
-            frames_per_block: frames,
-            max_frames_per_packet: usize::from(frames),
-        })
-        .map_err(|error| error.to_string())?;
-        let mut decoded = Vec::new();
-        for block in data.chunks_exact(usize::from(u16_at(12))) {
-            decoder
-                .decode_into(
-                    block,
-                    u64::from(frames),
-                    crate::codec::PcmEncoding::S16Le,
-                    &mut decoded,
-                )
-                .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?;
+            return Ok(SourceCodec::Adpcm {
+                decoder,
+                frames,
+                block_align,
+                scratch: Vec::new(),
+            });
         }
-        return Ok(decoded
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| f32::from(i16::from_le_bytes(*bytes)) / 32768.0)
-            .collect());
+        let block_align = usize::from(u16_at(12));
+        if block_align == 0 {
+            return Err("invalid compressed block align".into());
+        }
+        let codec = crate::media::CodecFormat::Audio {
+            format_tag: tag,
+            rate: u32_at(4),
+            channels: u16_at(2),
+            block_align: u16_at(12),
+            bits,
+            bytes_per_second: u32_at(8),
+            extradata: format[18..].to_vec(),
+        };
+        let decoder = crate::media::PacketDecoder::open(&codec).map_err(|e| e.to_string())?;
+        Ok(SourceCodec::Compressed {
+            decoder,
+            block_align,
+        })
     }
-    let codec = crate::media::CodecFormat::Audio {
-        format_tag: tag,
-        rate: u32_at(4),
-        channels: u16_at(2),
-        block_align: u16_at(12),
-        bits,
-        bytes_per_second: u32_at(8),
-        extradata: format[18..].to_vec(),
-    };
-    let mut decoder = crate::media::PacketDecoder::open(&codec).map_err(|e| e.to_string())?;
-    let align = usize::from(u16_at(12));
-    let mut samples = Vec::new();
-    for packet in data.chunks(align) {
-        for frame in decoder.decode(packet, None).map_err(|e| e.to_string())? {
-            if let crate::media::Decoded::Audio(frame) = frame {
-                samples.extend_from_slice(&frame.samples);
+
+    pub fn new(format: &[u8]) -> Result<Self, String> {
+        let codec = Self::build_codec(format)?;
+        Ok(Self {
+            format: format.to_vec(),
+            codec,
+            opens: 1,
+        })
+    }
+
+    pub fn open_count(&self) -> u64 {
+        self.opens
+    }
+
+    pub fn reset(&mut self) {
+        match &mut self.codec {
+            SourceCodec::Pcm { .. } => {}
+            SourceCodec::Adpcm { scratch, .. } => scratch.clear(),
+            SourceCodec::Compressed { decoder, .. } => decoder.reset(),
+        }
+    }
+
+    pub fn decode_with_format(
+        &mut self,
+        format: &[u8],
+        data: &[u8],
+        eos: bool,
+    ) -> Result<Vec<f32>, String> {
+        if self.format.as_slice() != format {
+            self.codec = Self::build_codec(format)?;
+            self.format.clear();
+            self.format.extend_from_slice(format);
+            self.opens += 1;
+        }
+        self.decode_buffer(data, eos)
+    }
+
+    pub fn decode_buffer(&mut self, data: &[u8], eos: bool) -> Result<Vec<f32>, String> {
+        match &mut self.codec {
+            SourceCodec::Pcm { tag, bits } => {
+                let width = usize::from(*bits) / 8;
+                Ok(data
+                    .chunks_exact(width)
+                    .map(|b| match (*tag, *bits) {
+                        (3, 32) => f32::from_le_bytes(b.try_into().unwrap()),
+                        (_, 8) => (f32::from(b[0]) - 128.0) / 128.0,
+                        (_, 16) => f32::from(i16::from_le_bytes(b.try_into().unwrap())) / 32768.0,
+                        (_, 24) => {
+                            (((i32::from(b[0]) << 8)
+                                | (i32::from(b[1]) << 16)
+                                | (i32::from(b[2]) << 24))
+                                >> 8) as f32
+                                / 8388607.0
+                        }
+                        _ => (i32::from_le_bytes(b.try_into().unwrap()) >> 8) as f32 / 8388607.0,
+                    })
+                    .collect())
+            }
+            SourceCodec::Adpcm {
+                decoder,
+                frames,
+                block_align,
+                scratch,
+            } => {
+                scratch.clear();
+                for block in data.chunks_exact(*block_align) {
+                    decoder
+                        .decode_into(
+                            block,
+                            u64::from(*frames),
+                            crate::codec::PcmEncoding::S16Le,
+                            scratch,
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(scratch
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from(i16::from_le_bytes(*bytes)) / 32768.0)
+                    .collect())
+            }
+            SourceCodec::Compressed {
+                decoder,
+                block_align,
+            } => {
+                let mut samples = Vec::new();
+                for packet in data.chunks(*block_align) {
+                    for frame in decoder.decode(packet, None).map_err(|e| e.to_string())? {
+                        if let crate::media::Decoded::Audio(frame) = frame {
+                            samples.extend_from_slice(&frame.samples);
+                        }
+                    }
+                }
+                if eos {
+                    for frame in decoder.drain().map_err(|e| e.to_string())? {
+                        if let crate::media::Decoded::Audio(frame) = frame {
+                            samples.extend_from_slice(&frame.samples);
+                        }
+                    }
+                }
+                Ok(samples)
             }
         }
     }
-    for frame in decoder.drain().map_err(|e| e.to_string())? {
-        if let crate::media::Decoded::Audio(frame) = frame {
-            samples.extend_from_slice(&frame.samples);
-        }
-    }
-    Ok(samples)
+}
+
+/// Convert a submitted Windows audio buffer into host PCM before it enters
+/// the device queue. Compressed packets use the shared media decoder.
+pub fn decode(format: &[u8], data: &[u8]) -> Result<Vec<f32>, String> {
+    SourceDecoder::new(format)?.decode_buffer(data, true)
 }
 
 #[cfg(test)]

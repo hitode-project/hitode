@@ -338,4 +338,53 @@ mod tests {
             "video stream must report exact next frame PTS deadline"
         );
     }
+
+    // spec: MEDIA-STREAM-4, WINE-MEDIA-3
+    #[test]
+    #[cfg_attr(
+        all(
+            feature = "gpu",
+            not(any(target_vendor = "apple", target_os = "android"))
+        ),
+        ignore = "decoded video needs presentable YUV pools, which exist only on Apple and Android"
+    )]
+    fn video_prefetch_ring_buffers_four_converted_frames_and_clears_on_seek() {
+        let movie =
+            include_bytes!("../../../adv-dx/src/dshow/graph/render/fixtures/guest_movie.mpg");
+        let mut native = Native::open(
+            Box::new(std::io::Cursor::new(movie.to_vec())),
+            super::super::VideoDevice::current(),
+        )
+        .unwrap();
+        let first = native.preroll_at(0).unwrap();
+        assert!(first.video.is_some());
+        drop(first);
+
+        native.prefetch();
+        assert_eq!(
+            native.prefetched_converted_len(),
+            4,
+            "prefetch ring should convert up to 4 frames ahead when pool buffers are free"
+        );
+        assert_eq!(native.prefetched_decoded_len(), 0);
+
+        // Consuming one frame from the ring leaves 3 already converted.
+        let next_pts = native.preroll_at(0).unwrap().next_video_us;
+        assert_eq!(native.prefetched_converted_len(), 3);
+        let _ = next_pts;
+
+        // Seeking clears the entire prefetch ring cleanly.
+        native.seek(0).unwrap();
+        assert_eq!(native.prefetched_converted_len(), 0);
+        assert_eq!(native.prefetched_decoded_len(), 0);
+
+        // CPU-only mode also buffers 4 converted frames and clears on seek.
+        native.set_cpu_only(true);
+        let first_cpu = native.preroll_at(0).unwrap();
+        assert!(first_cpu.video.is_some());
+        native.prefetch();
+        assert_eq!(native.prefetched_converted_len(), 4);
+        native.seek(0).unwrap();
+        assert_eq!(native.prefetched_converted_len(), 0);
+    }
 }

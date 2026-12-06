@@ -134,6 +134,7 @@ struct Voice {
     parameters: BTreeMap<u32, Vec<u8>>,
     buffers: VecDeque<Submitted>,
     fallback_allocations: Vec<u32>,
+    decoder: Option<device::SourceDecoder>,
 }
 struct Submitted {
     token: u32,
@@ -1190,6 +1191,7 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
                 parameters: BTreeMap::new(),
                 buffers: VecDeque::new(),
                 fallback_allocations: Vec::new(),
+                decoder: None,
             };
             let unknown: Vec<_> = voice.effects.iter().map(|e| e.0).collect();
             let mut device_voice = device::Voice::new(
@@ -1623,11 +1625,41 @@ fn native_change(
             (args[2], Command::Tails(this))
         }
         19 | 20 => {
+            if index == 20 {
+                let voice = env.ext.get_mut::<State>().voices.get_mut(&this).unwrap();
+                if voice.state.queued.load(Ordering::Acquire) == 0
+                    && let Some(decoder) = voice.decoder.as_mut()
+                {
+                    decoder.reset();
+                }
+            }
             cache(env, engine, args[2], Command::Playing(this, index == 19));
             (args[2], Command::Playing(this, index == 19))
         }
-        22 => (0, Command::Flush(this)),
-        23 => (0, Command::Discontinuity(this)),
+        22 => {
+            if let Some(decoder) = env
+                .ext
+                .get_mut::<State>()
+                .voices
+                .get_mut(&this)
+                .and_then(|v| v.decoder.as_mut())
+            {
+                decoder.reset();
+            }
+            (0, Command::Flush(this))
+        }
+        23 => {
+            if let Some(decoder) = env
+                .ext
+                .get_mut::<State>()
+                .voices
+                .get_mut(&this)
+                .and_then(|v| v.decoder.as_mut())
+            {
+                decoder.reset();
+            }
+            (0, Command::Discontinuity(this))
+        }
         24 => (args[1], Command::ExitLoop(this)),
         26 => {
             let voice = env.ext.get_mut::<State>().voices.get_mut(&this).unwrap();
@@ -1655,12 +1687,30 @@ fn native_change(
 fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
     let prepared = (|| {
         let descriptor: [u32; 9] = words(env, args[1], 9)?.try_into().unwrap();
-        let voice = &env.ext.get::<State>().voices[&this];
-        if voice.state.queued.load(Ordering::Acquire) >= 64 {
+        if env.ext.get::<State>().voices[&this]
+            .state
+            .queued
+            .load(Ordering::Acquire)
+            >= 64
+        {
             return Ok(None);
         }
         let data = bytes(env, descriptor[2], descriptor[1] as usize)?;
-        let mut samples = device::decode(&voice.format, &data)?;
+        let eos = descriptor[0] & 0x40 != 0;
+        let drain = eos || descriptor[7] != 0;
+        let mut samples = {
+            let voice = env.ext.get_mut::<State>().voices.get_mut(&this).unwrap();
+            match &mut voice.decoder {
+                Some(decoder) => decoder.decode_with_format(&voice.format, &data, drain)?,
+                None => {
+                    let mut decoder = device::SourceDecoder::new(&voice.format)?;
+                    let samples = decoder.decode_buffer(&data, drain)?;
+                    voice.decoder = Some(decoder);
+                    samples
+                }
+            }
+        };
+        let voice = &env.ext.get::<State>().voices[&this];
         let wma = if args[2] == 0 {
             Vec::new()
         } else {

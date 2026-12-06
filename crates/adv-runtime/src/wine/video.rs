@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
@@ -381,6 +381,7 @@ impl Drop for GuestWriter {
 struct GuestReads {
     pending: HashMap<adv_machine::Handle, GuestWriter>,
     active: HashMap<adv_machine::Handle, Weak<SharedRead>>,
+    worker_waits: HashMap<adv_machine::Handle, Arc<AtomicBool>>,
 }
 
 fn buffer_file() -> io::Result<File> {
@@ -457,17 +458,26 @@ fn read_thread(env: &mut Env<'_>) -> Outcome {
     copy_requested(env, writer, buffer, vec![0; CHUNK as usize])
 }
 
-/// Deliver a host reader's request onto the guest copy thread.
+/// Deliver host reader and async media-open notifications onto guest threads.
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(super) fn pump_reads<B: Backend>(machine: &mut Machine<B>) {
     if let Some(reads) = machine.ext.try_get::<GuestReads>() {
+        let mut to_signal = Vec::new();
         for (&wake, shared) in &reads.active {
             if let Some(shared) = shared.upgrade() {
                 let p = shared.progress.lock().unwrap();
                 if p.closed || p.requested > p.written {
-                    machine.sys.set_event(wake);
+                    to_signal.push(wake);
                 }
             }
+        }
+        for (&wake, done) in &reads.worker_waits {
+            if done.load(Ordering::Acquire) {
+                to_signal.push(wake);
+            }
+        }
+        for wake in to_signal {
+            machine.sys.set_event(wake);
         }
     }
 }
@@ -571,17 +581,37 @@ fn read_on_worker<T: Send + 'static>(
                 Err(hr) => return then(env, Err(hr)),
             };
             let (send, receive) = std::sync::mpsc::channel();
+            let done = Arc::new(AtomicBool::new(false));
+            let worker_done = Arc::clone(&done);
+            let poll_wake = env.sys.poll_wake.clone();
+            let wake = env.sys.objects.insert(adv_machine::Object::Event {
+                manual_reset: true,
+                signaled: false,
+            });
+            env.ext
+                .get_or_default::<GuestReads>()
+                .worker_waits
+                .insert(wake, Arc::clone(&done));
             if std::thread::Builder::new()
                 .name("media-open".into())
                 .spawn(move || {
                     let _ = send.send(work(file));
+                    worker_done.store(true, Ordering::Release);
+                    if let Some(poll_wake) = poll_wake {
+                        poll_wake.signal();
+                    }
                 })
                 .is_err()
             {
+                env.ext
+                    .get_or_default::<GuestReads>()
+                    .worker_waits
+                    .remove(&wake);
+                env.sys.objects.close(wake);
                 release(env, handle);
                 return then(env, Err(E_FAIL));
             }
-            read_result(env, handle, receive, then)
+            read_result(env, handle, wake, done, receive, then)
         }),
     )
 }
@@ -589,19 +619,43 @@ fn read_on_worker<T: Send + 'static>(
 fn read_result<T: 'static>(
     env: &mut Env<'_>,
     handle: Option<u32>,
+    wake: adv_machine::Handle,
+    done: Arc<AtomicBool>,
     receive: Receiver<Result<T, u32>>,
     then: ReadDone<T>,
 ) -> Outcome {
+    let finish = |env: &mut Env<'_>| {
+        if let Some(reads) = env.ext.try_get_mut::<GuestReads>() {
+            reads.worker_waits.remove(&wake);
+        }
+        env.sys.objects.close(wake);
+    };
     let error = match receive.try_recv() {
-        Ok(Ok(value)) => return then(env, Ok((value, handle))),
+        Ok(Ok(value)) => {
+            finish(env);
+            return then(env, Ok((value, handle)));
+        }
         Ok(Err(hr)) => hr,
         Err(TryRecvError::Empty) => {
-            return Outcome::block(Wait::Until(env.sys.clock.now_us() + 1000), move |env, _| {
-                read_result(env, handle, receive, then)
-            });
+            if done.load(Ordering::Acquire) {
+                return read_result(env, handle, wake, done, receive, then);
+            }
+            let deadline = env
+                .sys
+                .poll_wake
+                .is_none()
+                .then(|| env.sys.clock.now_us() + 1000);
+            return Outcome::block(
+                Wait::Object {
+                    handle: wake,
+                    deadline,
+                },
+                move |env, _| read_result(env, handle, wake, done, receive, then),
+            );
         }
         Err(TryRecvError::Disconnected) => E_FAIL,
     };
+    finish(env);
     release(env, handle);
     then(env, Err(error))
 }
