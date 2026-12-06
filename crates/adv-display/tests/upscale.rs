@@ -413,6 +413,7 @@ fn conservative_damage_matches_whole_frames_in_all_forms_and_buffer_ages() {
         damage_hints: true,
         presentable_compressed: false,
         tile: gpu.device.caps().limits.tile,
+        warm_buffers: 0,
     };
     let presentation_pipeline = output::pipeline(&gpu.device, Format::Rgba8Unorm, false).unwrap();
     let matrix = adv_gpu::Features::MATRIX_F16_8X8

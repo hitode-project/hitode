@@ -58,6 +58,7 @@ fn caps() -> CompositorCaps {
         damage_hints: true,
         presentable_compressed: false,
         tile: (16, 16),
+        warm_buffers: 0,
     }
 }
 fn settings() -> Settings {
@@ -2187,4 +2188,309 @@ fn repeated_resizes_on_static_frame_preserve_canvas_pixels_and_avoid_double_upsc
         .unwrap()
         .unwrap();
     assert_eq!(captured.bgra, pixels);
+}
+
+// spec: HOST-VIEW-11, GFX-REC-5
+#[test]
+fn triple_buffer_burst_reuses_warm_slots_without_growth_or_full_redraw() {
+    /// Simulates Core Animation / WindowServer holding both the scanned-out
+    /// surface and the newly committed surface until the next commit finishes.
+    struct TripleBurstCompositor {
+        caps: CompositorCaps,
+        showing: Option<u64>,
+        retired: Option<u64>,
+        presented: Vec<Presented>,
+        released: Vec<Released>,
+    }
+    impl Compositor for TripleBurstCompositor {
+        fn detach(&mut self) -> Option<adv_gpu::queue::Fence> {
+            self.showing = None;
+            self.retired = None;
+            None
+        }
+        fn caps(&self) -> CompositorCaps {
+            self.caps.clone()
+        }
+        fn present(
+            &mut self,
+            _: &Layers,
+            _: &Tiles,
+            images: &mut [AcquiredImage],
+            serial: u64,
+            at: std::time::Instant,
+        ) -> std::result::Result<(), crate::compositor::Error> {
+            if images.iter().any(|i| i.layer == LayerId::Base) {
+                if let Some(old) = self.retired.take() {
+                    self.released.push(Released {
+                        serial: old,
+                        layer: LayerId::Base,
+                        fence: None,
+                    });
+                }
+                self.retired = self.showing.replace(serial);
+            }
+            self.presented.push(Presented {
+                serial,
+                latched: Some(at),
+                shown: Some(at),
+            });
+            Ok(())
+        }
+        fn drain(&mut self, p: &mut Vec<Presented>, r: &mut Vec<Released>) {
+            p.append(&mut self.presented);
+            r.append(&mut self.released);
+        }
+    }
+
+    let (d, mut q) = Device::open(&queue::DeviceOptions {
+        validation: !cfg!(target_os = "android"),
+        ..Default::default()
+    })
+    .unwrap();
+    let triple_caps = CompositorCaps {
+        warm_buffers: 3,
+        ..caps()
+    };
+    let mut display = Display::new(
+        d.clone(),
+        Box::new(TripleBurstCompositor {
+            caps: triple_caps,
+            showing: None,
+            retired: None,
+            presented: vec![],
+            released: vec![],
+        }),
+        settings(),
+    )
+    .unwrap();
+    let image = private(&d, &mut q);
+
+    for serial in 1..=20 {
+        let damage = cells(&[Rect {
+            x: ((serial as u32 * 16) % 48),
+            y: 0,
+            w: 16,
+            h: 16,
+        }]);
+        display
+            .present(&mut q, frame(serial, &image, damage))
+            .unwrap();
+        if serial >= 4 {
+            let rec = display.recorder().latest().unwrap();
+            assert!(
+                rec.plan.targets[0].buffer < 3,
+                "pool grew past 3 slots at serial {serial}"
+            );
+            let Stage::Output { tiles, .. } = &rec.plan.stages[0] else {
+                panic!("expected output stage");
+            };
+            let pixels: u64 = tiles
+                .rects
+                .iter()
+                .map(|r| u64::from(r.w) * u64::from(r.h))
+                .sum();
+            assert!(
+                pixels < 64 * 48,
+                "unexpected full-canvas redraw ({pixels} px) at serial {serial}"
+            );
+        }
+    }
+    assert_eq!(display.ledger().pools[0].buffers.len(), 3);
+    crate::recorder::replay(&crate::recorder::parse(&display.recorder().dump()).unwrap()).unwrap();
+}
+
+// spec: HOST-VIEW-9, HOST-VIEW-11
+#[test]
+fn display_with_pipeline_cache_builds_presents_and_reloads() {
+    let (d, mut q) = Device::open(&queue::DeviceOptions {
+        validation: !cfg!(target_os = "android"),
+        ..Default::default()
+    })
+    .unwrap();
+    let cache = Arc::new(adv_gpu::pipeline::PipelineCache::load(&[]));
+    let history = Arc::default();
+    let mut display = Display::with_cache(
+        d.clone(),
+        compositor(&history),
+        settings(),
+        Some(cache.clone()),
+    )
+    .unwrap();
+    let image = private(&d, &mut q);
+    display.present(&mut q, frame(1, &image, all())).unwrap();
+    assert_eq!(display.totals().presents, 1);
+
+    let serialized = cache.serialize().unwrap();
+    let reloaded = Arc::new(adv_gpu::pipeline::PipelineCache::load(&serialized));
+    let mut second = Display::with_cache(
+        d.clone(),
+        compositor(&Arc::default()),
+        settings(),
+        Some(reloaded),
+    )
+    .unwrap();
+    second.present(&mut q, frame(1, &image, all())).unwrap();
+    assert_eq!(second.totals().presents, 1);
+}
+
+// spec: HOST-SES-10, HOST-VIEW-11
+#[test]
+fn two_unlatched_transactions_overlap_and_third_holds_and_merges_until_latch() {
+    let (d, mut q) = Device::open(&queue::DeviceOptions {
+        validation: !cfg!(target_os = "android"),
+        ..Default::default()
+    })
+    .unwrap();
+    let triple_caps = CompositorCaps {
+        warm_buffers: 3,
+        ..caps()
+    };
+
+    // Case 1: without a frame clock, 2 transactions overlap in flight; frames
+    // 3 and 4 coalesce/merge damage and retire superseded swaps until latch 1.
+    let history = Arc::new(Mutex::new(vec![]));
+    let events = Arc::new(Mutex::new(vec![]));
+    let mut display = Display::new(
+        d.clone(),
+        Box::new(Controlled {
+            headless: HeadlessCompositor::new(triple_caps.clone()),
+            history: history.clone(),
+            latch: events.clone(),
+        }),
+        settings(),
+    )
+    .unwrap();
+    let mut pool = d
+        .create_present_pool(&PoolDesc {
+            color: None,
+            width: 64,
+            height: 48,
+            format: adv_gpu::present::COLOR_FORMAT,
+            count: 4,
+            storage: false,
+            label: "two unlatched swaps",
+        })
+        .unwrap();
+    let mut superseded = 0;
+    for (serial, x) in [(1, 0), (2, 16), (3, 32), (4, 48)] {
+        let mut image = pool.acquire(&mut q).unwrap().unwrap();
+        if serial == 3 {
+            superseded = image.index();
+        }
+        let encoder = q.encoder("swap ready");
+        let ready = q.submit_present(encoder, &mut [&mut image]).unwrap();
+        display
+            .present(
+                &mut q,
+                Frame {
+                    info: info(
+                        serial,
+                        BaseKind::Gpu { presentable: true },
+                        cells(&[Rect {
+                            x,
+                            y: 0,
+                            w: 1,
+                            h: 1,
+                        }]),
+                    ),
+                    base: Base::Presentable { image, ready },
+                    video: vec![],
+                    windows: vec![],
+                    published_at: std::time::Instant::now(),
+                    on_read: None,
+                },
+            )
+            .unwrap();
+    }
+    // Frames 1 and 2 both submitted while unlatched; frame 3 was superseded by 4.
+    assert_eq!(history.lock().unwrap().len(), 2);
+    assert_eq!(display.recorder().latest().unwrap().frame.serial, 2);
+    assert!(
+        pool.acquire_index(&mut q, superseded, true)
+            .unwrap()
+            .is_some(),
+        "superseded deferred swap must retire immediately"
+    );
+    // Strict FIFO latch of transaction 1 submits the merged frame 4 without a timer.
+    latch(&events, 1);
+    display.service(&mut q).unwrap();
+    let record = display.recorder().latest().unwrap();
+    assert_eq!(record.frame.serial, 4);
+    assert_eq!(
+        record.frame.damage,
+        cells(&[
+            Rect {
+                x: 32,
+                y: 0,
+                w: 1,
+                h: 1
+            },
+            Rect {
+                x: 48,
+                y: 0,
+                w: 1,
+                h: 1
+            },
+        ])
+    );
+    assert_eq!(history.lock().unwrap().len(), 3);
+
+    // Case 2: with a frame clock, refresh 2 encodes and attaches while refresh 1
+    // is still unlatched; refresh 3 encodes and holds until refresh 1 latches.
+    let history2 = Arc::new(Mutex::new(vec![]));
+    let events2 = Arc::new(Mutex::new(vec![]));
+    let mut paced = Display::new(
+        d.clone(),
+        Box::new(Controlled {
+            headless: HeadlessCompositor::new(triple_caps),
+            history: history2.clone(),
+            latch: events2.clone(),
+        }),
+        settings(),
+    )
+    .unwrap();
+    let image = private(&d, &mut q);
+    paced.refreshed(1);
+    paced.present(&mut q, frame(1, &image, all())).unwrap();
+    assert_eq!(history2.lock().unwrap().len(), 1);
+    paced.refreshed(2);
+    paced
+        .present(
+            &mut q,
+            frame(
+                2,
+                &image,
+                cells(&[Rect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                }]),
+            ),
+        )
+        .unwrap();
+    assert_eq!(history2.lock().unwrap().len(), 2);
+    paced.refreshed(3);
+    paced
+        .present(
+            &mut q,
+            frame(
+                3,
+                &image,
+                cells(&[Rect {
+                    x: 16,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                }]),
+            ),
+        )
+        .unwrap();
+    // Third frame is encoded and held while both transactions 1 and 2 remain unlatched.
+    assert_eq!(history2.lock().unwrap().len(), 2);
+    latch(&events2, 1);
+    paced.service(&mut q).unwrap();
+    assert_eq!(history2.lock().unwrap().len(), 3);
+    assert_eq!(paced.recorder().latest().unwrap().frame.serial, 3);
+    crate::recorder::replay(&crate::recorder::parse(&paced.recorder().dump()).unwrap()).unwrap();
 }

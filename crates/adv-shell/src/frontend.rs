@@ -807,9 +807,77 @@ impl PeriodEstimator {
         self.inferred
     }
 }
-#[cfg(any(mobile, test))]
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn request_vsync(next: Option<Instant>, pending: bool) -> bool {
     !pending && next.is_some_and(|next| next <= Instant::now())
+}
+
+/// Idle-hysteresis controller for Apple `CADisplayLink` keep-alive.
+///
+/// Keeps the display link active across frame bursts (including frames that
+/// cross a vsync boundary) so ProMotion holds its 60 Hz cadence and
+/// `vsync.phase(now)` stays fresh without per-frame pause/unpause churn. After
+/// `IDLE_THRESHOLD` consecutive quiet callbacks with no new frame activity, or
+/// immediately on hide/minimize/occlude/sleep/pause/stop, the link pauses so
+/// still screens return to 0 Hz with zero wakeups (HOST-SES-2, HOST-SES-10).
+#[cfg(any(target_vendor = "apple", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DisplayLinkHysteresis {
+    running: bool,
+    activity: bool,
+    idle_callbacks: u8,
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+impl DisplayLinkHysteresis {
+    /// Consecutive callbacks without new frame activity before pausing.
+    pub(crate) const IDLE_THRESHOLD: u8 = 4;
+
+    /// Records new frame activity and returns `true` if the link transitions
+    /// from paused to running (caller must call `setPaused(false)`).
+    pub(crate) fn request(&mut self) -> bool {
+        self.activity = true;
+        self.idle_callbacks = 0;
+        if self.running {
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+
+    /// Advances state on a `CADisplayLink` callback and returns `true` when
+    /// the idle threshold is reached (caller must call `setPaused(true)`).
+    pub(crate) fn on_callback(&mut self) -> bool {
+        if !self.running {
+            return true;
+        }
+        if self.activity {
+            self.activity = false;
+            self.idle_callbacks = 0;
+            return false;
+        }
+        self.idle_callbacks = self.idle_callbacks.saturating_add(1);
+        if self.idle_callbacks >= Self::IDLE_THRESHOLD {
+            self.running = false;
+            self.idle_callbacks = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately pauses the link (hide, minimize, occlude, sleep, pause, stop).
+    pub(crate) fn pause(&mut self) {
+        self.running = false;
+        self.activity = false;
+        self.idle_callbacks = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running
+    }
 }
 impl Drop for Ui {
     fn drop(&mut self) {
@@ -1022,6 +1090,51 @@ mod tests {
             }
         }
     }
+    // spec: HOST-SES-2, HOST-SES-10
+    #[test]
+    fn display_link_hysteresis_keeps_bursts_active_and_pauses_when_idle_or_hidden() {
+        let mut clock = DisplayLinkHysteresis::default();
+        assert!(!clock.is_running());
+
+        // First frame unpauses the display link.
+        assert!(clock.request());
+        assert!(clock.is_running());
+
+        // Active 60 Hz burst: repeated request + callback never pauses or churns.
+        for _ in 0..8 {
+            assert!(!clock.on_callback());
+            assert!(clock.is_running());
+            assert!(!clock.request(), "already running; must not toggle paused");
+        }
+
+        // A slow burst frame crossing 3 vsync boundaries stays active without pausing.
+        assert!(!clock.on_callback()); // consumes prior activity
+        for _ in 0..DisplayLinkHysteresis::IDLE_THRESHOLD - 1 {
+            assert!(!clock.on_callback());
+            assert!(clock.is_running());
+        }
+        // Frame finishes before the 4th quiet callback: resets hysteresis cleanly.
+        assert!(!clock.request());
+        assert!(!clock.on_callback());
+        assert!(clock.is_running());
+
+        // Still screen: 4 consecutive quiet callbacks pause the display link (0 Hz).
+        for step in 1..=DisplayLinkHysteresis::IDLE_THRESHOLD {
+            let paused = clock.on_callback();
+            assert_eq!(paused, step == DisplayLinkHysteresis::IDLE_THRESHOLD);
+        }
+        assert!(!clock.is_running());
+
+        // Next frame unpauses again cleanly.
+        assert!(clock.request());
+        assert!(clock.is_running());
+
+        // Hide / minimize / suspend / stop pauses immediately regardless of budget.
+        clock.pause();
+        assert!(!clock.is_running());
+        assert!(clock.on_callback());
+    }
+
     // spec: AND-APP-10
     #[test]
     fn vsync_is_requested_only_for_pending_content_and_coalesces_wakes() {

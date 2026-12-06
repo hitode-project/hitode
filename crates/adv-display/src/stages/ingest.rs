@@ -1,7 +1,9 @@
 //! One instanced tile draw decodes a software source into a presentable buffer.
 use crate::plan::Tiles;
 use adv_gpu::encode::{Bind, Load};
-use adv_gpu::pipeline::{ColorTarget, Cull, Primitive, RenderPipelineDesc, Topology};
+use adv_gpu::pipeline::{
+    ColorTarget, Cull, PipelineCache, Primitive, RenderPipelineDesc, Topology,
+};
 use adv_gpu::{Device, Format, Rect, RenderPass, RenderPipeline, Ring, Span};
 
 /// Packed software encodings understood by the ingest shader.
@@ -33,6 +35,14 @@ pub struct Source<'a> {
 pub const SOFTWARE_WGSL: &str = include_str!("software.wgsl");
 
 pub fn pipeline(device: &Device, format: Format) -> adv_gpu::Result<RenderPipeline> {
+    pipeline_with_cache(device, format, None)
+}
+
+pub fn pipeline_with_cache(
+    device: &Device,
+    format: Format,
+    cache: Option<&PipelineCache>,
+) -> adv_gpu::Result<RenderPipeline> {
     let shader = device.create_shader(adv_gpu::shader::ShaderDesc {
         source: adv_gpu::shader::Source::Precompiled {
             spirv: &include!(concat!(env!("OUT_DIR"), "/ingest.spv.rs")),
@@ -67,7 +77,7 @@ pub fn pipeline(device: &Device, format: Format) -> adv_gpu::Result<RenderPipeli
             alpha_to_coverage: false,
             label: "software ingest",
         },
-        None,
+        cache,
     )
 }
 

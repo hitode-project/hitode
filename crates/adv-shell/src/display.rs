@@ -236,6 +236,53 @@ struct Presenter {
     reported: Option<(u64, u64, bool, bool, bool)>,
     /// Presents the UI has been told of.
     attached: u64,
+    pipeline_cache: Option<(Arc<adv_gpu::pipeline::PipelineCache>, std::path::PathBuf)>,
+}
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Some((cache, path)) = self.pipeline_cache.take() {
+            save_display_pipeline_cache(&cache, &path);
+        }
+    }
+}
+fn display_pipeline_cache_path(cache_dir: &std::path::Path) -> std::path::PathBuf {
+    cache_dir.join("display-pipelines.bin")
+}
+fn load_display_pipeline_cache(
+    cache_dir: Option<&std::path::Path>,
+) -> (
+    Arc<adv_gpu::pipeline::PipelineCache>,
+    Option<std::path::PathBuf>,
+) {
+    let Some(dir) = cache_dir else {
+        return (Arc::new(adv_gpu::pipeline::PipelineCache::load(&[])), None);
+    };
+    let path = display_pipeline_cache_path(dir);
+    let bytes = std::fs::read(&path).unwrap_or_default();
+    (
+        Arc::new(adv_gpu::pipeline::PipelineCache::load(&bytes)),
+        Some(path),
+    )
+}
+fn save_display_pipeline_cache(cache: &adv_gpu::pipeline::PipelineCache, path: &std::path::Path) {
+    let Ok(bytes) = cache.serialize() else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("display-pipelines.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 pub(crate) fn platform_caps(device: Option<&Device>) -> plan::CompositorCaps {
     plan::CompositorCaps {
@@ -252,6 +299,7 @@ pub(crate) fn platform_caps(device: Option<&Device>) -> plan::CompositorCaps {
                 .contains(adv_gpu::FormatCaps::PRESENTABLE_COMPRESSED)
         }),
         tile: device.map_or((0, 0), |d| d.caps().limits.tile),
+        warm_buffers: 0,
     }
 }
 #[allow(dead_code)]
@@ -288,12 +336,23 @@ pub(crate) fn open_with<T>(
     )
     .map_err(|e| e.to_string())?
 }
+#[allow(dead_code)]
 pub(crate) fn channel(
     device: Device,
     queue: Queue,
     compositor: Box<dyn Compositor>,
     view: (u32, u32),
     wake: WakeEvent,
+) -> adv_gpu::Result<(Startup, Ui)> {
+    channel_with_cache(device, queue, compositor, view, wake, None)
+}
+pub(crate) fn channel_with_cache(
+    device: Device,
+    queue: Queue,
+    compositor: Box<dyn Compositor>,
+    view: (u32, u32),
+    wake: WakeEvent,
+    cache_dir: Option<&std::path::Path>,
 ) -> adv_gpu::Result<(Startup, Ui)> {
     let settings = plan::Settings {
         view,
@@ -306,7 +365,13 @@ pub(crate) fn channel(
     };
     #[cfg(target_os = "android")]
     let caps = compositor.caps();
-    let display = Display::new(device.clone(), compositor, settings.clone())?;
+    let (cache, cache_path) = load_display_pipeline_cache(cache_dir);
+    let display = Display::with_cache(
+        device.clone(),
+        compositor,
+        settings.clone(),
+        Some(cache.clone()),
+    )?;
     let shared = Arc::new(Shared {
         #[cfg(target_os = "macos")]
         damage_hud: display.damage_hud(),
@@ -330,6 +395,7 @@ pub(crate) fn channel(
                 shared: shared.clone(),
                 reported: None,
                 attached: 0,
+                pipeline_cache: cache_path.map(|path| (cache, path)),
             },
         },
         Ui {
@@ -346,11 +412,20 @@ pub(crate) fn headless(
     wake: WakeEvent,
     cache_dir: Option<std::path::PathBuf>,
 ) -> Result<Startup, String> {
+    let pipeline_cache_dir = cache_dir.clone();
     open_with(software, cache_dir, |device, queue| {
         let c = Box::new(adv_display::compositor::HeadlessCompositor::new(
             platform_caps(Some(&device)),
         ));
-        Ok(Ok(channel(device, queue, c, view, wake.clone())?.0))
+        Ok(Ok(channel_with_cache(
+            device,
+            queue,
+            c,
+            view,
+            wake.clone(),
+            pipeline_cache_dir.as_deref(),
+        )?
+        .0))
     })
 }
 #[cfg(target_vendor = "apple")]
@@ -361,6 +436,7 @@ pub(crate) fn apple_channel(
     scale: f64,
     view: (u32, u32),
     wake: WakeEvent,
+    cache_dir: Option<&std::path::Path>,
 ) -> Result<(Startup, Ui), String> {
     let c = adv_display::compositor::LayerCompositor::new(
         root,
@@ -369,8 +445,8 @@ pub(crate) fn apple_channel(
         platform_caps(Some(&device)),
         objc2::MainThreadMarker::new().unwrap(),
     );
-    let (startup, mut ui) =
-        channel(device, queue, Box::new(c), view, wake).map_err(|e| e.to_string())?;
+    let (startup, mut ui) = channel_with_cache(device, queue, Box::new(c), view, wake, cache_dir)
+        .map_err(|e| e.to_string())?;
     ui.update(view, scale);
     Ok((startup, ui))
 }
@@ -1128,5 +1204,46 @@ mod tests {
             _ => panic!("expected Presented superseding trailing Statistics"),
         }
         assert!(ui.poll().unwrap().is_none());
+    }
+
+    // spec: HOST-VIEW-9
+    #[test]
+    fn display_pipeline_cache_persists_and_reloads_across_sessions() {
+        let dir =
+            std::env::temp_dir().join(format!("adv-shell-display-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (device, queue) = open(false, Some(dir.clone())).unwrap();
+        let wake = WakeEvent::new().unwrap();
+        let (startup, _ui) = channel_with_cache(
+            device.clone(),
+            queue,
+            Box::new(adv_display::compositor::HeadlessCompositor::new(
+                platform_caps(Some(&device)),
+            )),
+            (640, 480),
+            wake.clone(),
+            Some(&dir),
+        )
+        .unwrap();
+        drop(startup);
+        let cache_file = display_pipeline_cache_path(&dir);
+        assert!(
+            cache_file.exists(),
+            "display pipeline cache should persist on presenter drop"
+        );
+        let (device2, queue2) = open(false, Some(dir.clone())).unwrap();
+        let (startup2, _ui2) = channel_with_cache(
+            device2.clone(),
+            queue2,
+            Box::new(adv_display::compositor::HeadlessCompositor::new(
+                platform_caps(Some(&device2)),
+            )),
+            (640, 480),
+            wake,
+            Some(&dir),
+        )
+        .unwrap();
+        drop(startup2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

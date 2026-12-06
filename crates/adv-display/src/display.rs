@@ -11,10 +11,11 @@ use crate::{
 };
 use adv_gpu::{
     Device, Format, Image, ImageView, PresentImage, PresentPool, Queue, RenderPipeline, Ring,
-    Sampler, Span, Token,
+    Sampler, Span, Token, pipeline::PipelineCache,
 };
 use std::{
     collections::{HashMap, VecDeque},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -180,46 +181,64 @@ impl Upscaled {
         choice: Upscaler,
         canvas: (u32, u32),
         half: bool,
+        cache: Option<&PipelineCache>,
     ) -> adv_gpu::Result<(Self, Option<upscale::Check>)> {
         let model = upscale::model(device, choice, half);
         let check = if half {
-            upscale::Check::new(device, model)?
+            upscale::Check::new_with_cache(device, model, cache)?
         } else {
             None
         };
-        let upscaling = upscale::Upscaling::with_precision(device, model, canvas, half)?;
+        let upscaling =
+            upscale::Upscaling::with_precision_and_cache(device, model, canvas, half, cache)?;
         let upscaled = Self {
             choice,
             upscaling,
-            pipelines: Pipelines::new(device, upscale::INPUT)?,
+            pipelines: Pipelines::new(device, upscale::INPUT, cache)?,
         };
         Ok((upscaled, check))
     }
 }
 impl Pipelines {
-    fn new(device: &Device, format: Format) -> adv_gpu::Result<Self> {
-        let (video, sampler) = video::resources(device, format)?;
-        let software_video = video::software_resources(device, format)?.0;
-        let ingest = ingest::pipeline(device, format)?;
-        let output = output::pipeline(device, format, false)?;
-        let software = output::pipeline(device, format, true)?;
+    fn new(
+        device: &Device,
+        format: Format,
+        cache: Option<&PipelineCache>,
+    ) -> adv_gpu::Result<Self> {
+        let (video, sampler) = video::resources_with_cache(device, format, cache)?;
+        let software_video = video::software_resources_with_cache(device, format, cache)?.0;
+        let ingest = ingest::pipeline_with_cache(device, format, cache)?;
+        let output = output::pipeline_with_cache(device, format, false, cache)?;
+        let software = output::pipeline_with_cache(device, format, true, cache)?;
         #[cfg(target_os = "android")]
         if device
             .caps()
             .format(Format::Nv21)
             .contains(adv_gpu::FormatCaps::PRESENTABLE)
         {
-            let check_pool = device.create_present_pool(&adv_gpu::present::PoolDesc {
-                color: Some(adv_gpu::present::YuvColor::Bt601Limited),
-                width: 2,
-                height: 2,
-                format: Format::Nv21,
-                count: 1,
-                storage: false,
-                label: "video pipeline check",
-            })?;
-            let _ = video::converted_resources(device, format, &check_pool)?;
-            let _ = video::converted_software_resources(device, format, &check_pool)?;
+            for color in [
+                adv_gpu::present::YuvColor::Bt601Limited,
+                adv_gpu::present::YuvColor::Bt709Limited,
+            ] {
+                if let Ok(check_pool) = device.create_present_pool(&adv_gpu::present::PoolDesc {
+                    color: Some(color),
+                    width: 2,
+                    height: 2,
+                    format: Format::Nv21,
+                    count: 1,
+                    storage: false,
+                    label: "video pipeline check",
+                }) {
+                    let _ =
+                        video::converted_resources_with_cache(device, format, &check_pool, cache);
+                    let _ = video::converted_software_resources_with_cache(
+                        device,
+                        format,
+                        &check_pool,
+                        cache,
+                    );
+                }
+            }
         }
         Ok(Self {
             software_video,
@@ -285,6 +304,7 @@ pub struct Display {
     pools: PoolState,
     allocations: HashMap<PoolId, PresentPool>,
     pool_ids: HashMap<usize, PoolId>,
+    pipeline_cache: Option<Arc<PipelineCache>>,
     pipelines: Pipelines,
     /// Keyed by decoder pool, software base and target format.
     converted: HashMap<(usize, bool, Format), Converted>,
@@ -309,7 +329,7 @@ pub struct Display {
     totals: Totals,
     origin: Instant,
     wake: Option<Wake>,
-    unlatched: Option<u64>,
+    unlatched: VecDeque<u64>,
     /// The display refreshes counted so far, once a frame clock reports them,
     /// and the counts at the last encode and attach: one each per refresh.
     refresh: Option<u64>,
@@ -337,8 +357,21 @@ impl Display {
         compositor: Box<dyn Compositor>,
         settings: Settings,
     ) -> adv_gpu::Result<Self> {
+        Self::with_cache(device, compositor, settings, None)
+    }
+
+    pub fn with_cache(
+        device: Device,
+        compositor: Box<dyn Compositor>,
+        settings: Settings,
+        pipeline_cache: Option<Arc<PipelineCache>>,
+    ) -> adv_gpu::Result<Self> {
         let ring = device.ring(4 << 20)?;
-        let pipelines = Pipelines::new(&device, adv_gpu::present::COLOR_FORMAT)?;
+        let pipelines = Pipelines::new(
+            &device,
+            adv_gpu::present::COLOR_FORMAT,
+            pipeline_cache.as_deref(),
+        )?;
         let mut this = Self {
             caps: compositor.caps(),
             compositor: Some(compositor),
@@ -351,6 +384,7 @@ impl Display {
             pools: Default::default(),
             allocations: HashMap::new(),
             pool_ids: HashMap::new(),
+            pipeline_cache,
             pipelines,
             converted: HashMap::new(),
             upscaled: None,
@@ -367,7 +401,7 @@ impl Display {
             totals: Totals::default(),
             origin: Instant::now(),
             wake: None,
-            unlatched: None,
+            unlatched: VecDeque::with_capacity(2),
             refresh: None,
             encoded_refresh: 0,
             attached_refresh: 0,
@@ -691,7 +725,7 @@ impl Display {
                     .expect("detach fence duplication");
             }
         }
-        self.unlatched = None;
+        self.unlatched.clear();
         self.recorder
             .record(recorder::Event::Lifecycle("surface detached".into()));
         self.trim();
@@ -727,7 +761,7 @@ impl Display {
                 diagnostic_layers = record.plan.layers.clone();
                 crate::damage::prepare(
                     &mut self.overlay,
-                    (&self.device, queue),
+                    (&self.device, queue, self.pipeline_cache.as_deref()),
                     (record, self.settings.damage_overlay, None),
                     &mut diagnostic_layers,
                     &mut images,
@@ -749,7 +783,7 @@ impl Display {
             // On failure they wait for the next compositor.
             self.screen.extend(images.into_iter().map(|a| (serial, a)));
             result.map_err(Error::Compositor)?;
-            self.unlatched = Some(serial);
+            self.unlatched.push_back(serial);
         }
         self.recorder
             .record(recorder::Event::Lifecycle("surface attached".into()));
@@ -818,9 +852,12 @@ impl Display {
     fn showing(&self) -> bool {
         self.compositor.is_some() && self.settings.view.0 != 0 && self.settings.view.1 != 0
     }
+    fn max_unlatched(&self) -> usize {
+        if self.caps.warm_buffers >= 3 { 2 } else { 1 }
+    }
     fn attachable(&self) -> bool {
         self.showing()
-            && self.unlatched.is_none()
+            && self.unlatched.len() < self.max_unlatched()
             && self.refresh.is_none_or(|r| r > self.attached_refresh)
     }
     /// Whether a waiting frame should be encoded now: once per refresh, so it
@@ -833,7 +870,7 @@ impl Display {
             && self.held.is_none()
             && match self.refresh {
                 Some(r) => r > self.encoded_refresh,
-                None => self.unlatched.is_none(),
+                None => self.unlatched.len() < self.max_unlatched(),
             }
     }
     pub fn present(&mut self, queue: &mut Queue, mut frame: Frame) -> Result<Token, Failure> {
@@ -902,7 +939,7 @@ impl Display {
             let mut layers = pending.record.plan.layers.clone();
             crate::damage::prepare(
                 &mut self.overlay,
-                (&self.device, queue),
+                (&self.device, queue, self.pipeline_cache.as_deref()),
                 (&pending.record, self.settings.damage_overlay, upscaling),
                 &mut layers,
                 &mut pending.images,
@@ -952,24 +989,29 @@ impl Display {
             .extend(pending.images.into_iter().map(|a| (serial, a)));
         self.pools.after_present(&pending.record.plan);
         self.video = pending.video;
-        self.unlatched = Some(serial);
+        self.unlatched.push_back(serial);
         self.attached_refresh = self.refresh.unwrap_or(0);
         self.invalid = pending.retained;
         self.recorder
             .record(recorder::Event::Present(Box::new(pending.record)));
         Ok(())
     }
-    fn drain(&mut self, queue: &mut Queue) -> Result<(), Error> {
+    fn drain_compositor(&mut self) -> Result<(), Error> {
         let mut shown = vec![];
         let mut released = vec![];
         if let Some(c) = &mut self.compositor {
             c.drain(&mut shown, &mut released);
         }
         for p in shown {
-            let current = self.unlatched == Some(p.serial);
-            if current {
-                self.unlatched = None;
-            }
+            let was_unlatched = if self.unlatched.front() == Some(&p.serial) {
+                self.unlatched.pop_front();
+                true
+            } else if let Some(pos) = self.unlatched.iter().position(|&s| s == p.serial) {
+                self.unlatched.drain(..=pos);
+                true
+            } else {
+                false
+            };
             if let Some(r) = self.recorder.get_mut(p.serial) {
                 r.statistics.latched = p
                     .latched
@@ -979,7 +1021,7 @@ impl Display {
                     .shown
                     .map(|i| i.saturating_duration_since(self.origin))
                     .or(r.statistics.shown);
-                if current && p.latched.is_some() {
+                if was_unlatched && p.latched.is_some() {
                     self.publication = Some(Publication {
                         presentation: p.serial,
                         serial: r.frame.serial,
@@ -1020,6 +1062,10 @@ impl Display {
             let (_, acquired) = self.screen.swap_remove(i);
             self.retire(acquired, r.fence)?;
         }
+        Ok(())
+    }
+    fn drain(&mut self, queue: &mut Queue) -> Result<(), Error> {
+        self.drain_compositor()?;
         if !self.timings.is_empty() {
             let completed = queue.poll()?;
             while self.timings.front().is_some_and(|t| t.token <= completed) {
@@ -1049,6 +1095,9 @@ impl Display {
         Ok(())
     }
     pub fn service(&mut self, queue: &mut Queue) -> Result<(), Error> {
+        // Re-check compositor releases (e.g. `IOSurface::is_in_use`) before
+        // deciding whether an upscaler redraw or deferred present needs a new slot.
+        self.drain_compositor()?;
         if self.install(queue)?
             && let Some(frame) = self.redraw_frame()
         {
@@ -1073,10 +1122,11 @@ impl Display {
         let pool = video_image(&self.leases, &self.screen, v.id).pool();
         let key = (pool.id(), software, format);
         if !self.converted.contains_key(&key) {
+            let cache = self.pipeline_cache.as_deref();
             let pipeline = if software {
-                video::converted_software_resources(&self.device, format, pool)?
+                video::converted_software_resources_with_cache(&self.device, format, pool, cache)?
             } else {
-                video::converted_resources(&self.device, format, pool)?
+                video::converted_resources_with_cache(&self.device, format, pool, cache)?
             };
             let pool = pool.weak();
             self.converted.insert(key, Converted { pool, pipeline });
@@ -1163,7 +1213,11 @@ impl Display {
     }
     fn start_upscale_build(&mut self, key: (Upscaler, (u32, u32))) {
         let (choice, canvas) = key;
-        let (device, wake) = (self.device.clone(), self.wake.clone());
+        let (device, wake, cache) = (
+            self.device.clone(),
+            self.wake.clone(),
+            self.pipeline_cache.clone(),
+        );
         let half = device
             .caps()
             .features
@@ -1190,8 +1244,9 @@ impl Display {
             .name("adv-upscale-build".into())
             .spawn(move || {
                 let probe = format!("upscale:{choice:?}:{}", if half { "f16" } else { "f32" });
-                let built =
-                    device.guard_compile(&probe, || Upscaled::new(&device, choice, canvas, half));
+                let built = device.guard_compile(&probe, || {
+                    Upscaled::new(&device, choice, canvas, half, cache.as_deref())
+                });
                 let _ = send.send(built);
                 if let Some(wake) = wake {
                     wake();
@@ -1433,7 +1488,14 @@ impl Display {
     }
     /// Plan around every image a compositor or this frame may still read.
     /// A window without a size plans at the last presented view.
-    fn plan(&mut self, info: &FrameInfo, reading: Option<&PresentImage>) -> (Settings, Plan) {
+    fn plan(
+        &mut self,
+        info: &FrameInfo,
+        reading: Option<&PresentImage>,
+    ) -> Result<(Settings, Plan), Error> {
+        // Poll freshly released compositor surfaces (e.g. Apple `IOSurface::is_in_use`)
+        // right before marking occupied slots so bursts reuse warm buffers promptly.
+        self.drain_compositor()?;
         let leased = self.screen.iter().map(|(_, a)| &a.image).chain(reading);
         self.pools.occupy(leased.filter_map(|i| {
             let size = i.image().desc().size;
@@ -1452,7 +1514,7 @@ impl Display {
                 .map_or(info.canvas, |r| r.settings.view);
         }
         let planned = plan(info, &settings, &self.caps, &self.pools);
-        (settings, planned)
+        Ok((settings, planned))
     }
     /// Acquire the planned target buffers, reallocating pools whose size changed.
     fn targets(
@@ -1461,24 +1523,44 @@ impl Display {
         planned: &Plan,
     ) -> Result<[Option<PresentImage>; 3], Error> {
         let mut targets: [Option<PresentImage>; 3] = std::array::from_fn(|_| None);
+        let warm = usize::from(self.caps.warm_buffers);
+        let base_pool = match planned.layers.base.source {
+            Source::Pool(pool) => Some(pool),
+            _ => None,
+        };
         // The upscaler's pool is its own private images.
         for target in planned.targets.iter().filter(|t| t.pool != UPSCALE) {
+            let warm_base = Some(target.pool) == base_pool && warm > 1;
+            let count = if warm_base {
+                warm.max(target.buffer + 1)
+            } else {
+                target.buffer + 1
+            };
             let replace = self.allocations.get(&target.pool).is_none_or(|p| {
                 let d = p.description();
                 (d.width, d.height) != target.size
             });
             if replace {
-                let pool = self
+                let mut pool = self
                     .device
                     .create_present_pool(&adv_gpu::present::PoolDesc {
                         color: None,
                         width: target.size.0,
                         height: target.size.1,
                         format: adv_gpu::present::COLOR_FORMAT,
-                        count: (target.buffer + 1) as u32,
+                        count: count as u32,
                         storage: false,
                         label: "display target",
                     })?;
+                if warm_base {
+                    // Pre-allocate the triple-buffer backing surfaces upfront
+                    // on pool creation (first frame / resize), never mid-burst.
+                    for slot in 0..warm {
+                        if let Some(image) = pool.acquire_index(queue, slot, true)? {
+                            image.released(None);
+                        }
+                    }
+                }
                 self.pool_ids.insert(pool.id(), target.pool);
                 if let Some(old) = self.allocations.insert(target.pool, pool) {
                     self.pool_ids.remove(&old.id());
@@ -1536,7 +1618,7 @@ impl Display {
                 .any(|s| matches!(s, Stage::Upscale { video: false, .. }))
         }) && self.pools.target_age(UPSCALE, frame.info.canvas)
             == Some(1);
-        let (settings, planned) = self.plan(&frame.info, reading);
+        let (settings, planned) = self.plan(&frame.info, reading)?;
         let mut targets = self.targets(queue, &planned)?;
         let retired = self.update_leases(&mut frame.video);
         for stage in &planned.stages {
@@ -2248,6 +2330,7 @@ mod tests {
             damage_hints: true,
             presentable_compressed: false,
             tile: (16, 16),
+            warm_buffers: 0,
         };
         let settings = Settings {
             placement: Placement::Fit,
@@ -2293,7 +2376,7 @@ mod tests {
                 .name("adv-upscale-build-test".into())
                 .spawn(move || {
                     let _ = gate_rx.recv();
-                    let built = Upscaled::new(&dev, key.0, key.1, false);
+                    let built = Upscaled::new(&dev, key.0, key.1, false, None);
                     active.fetch_sub(1, Ordering::SeqCst);
                     let _ = send.send(built);
                     if let Some(wake) = wake {

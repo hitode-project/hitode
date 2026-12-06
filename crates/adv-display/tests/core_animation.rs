@@ -66,6 +66,7 @@ mod macos {
         root.setBounds(rect(0.0, 0.0, 200.0, 100.0));
         let mut compositor =
             LayerCompositor::new(root.clone(), 2.0, queue.main_notifier(), caps(), mtm);
+        assert_eq!(compositor.caps().warm_buffers, 3);
         let mut presented = vec![];
         let mut released = vec![];
         // Drains until `serial` committed and `releases` images came back;
@@ -303,6 +304,7 @@ mod macos {
             damage_hints: false,
             presentable_compressed: true,
             tile: (32, 32),
+            warm_buffers: 0,
         }
     }
 

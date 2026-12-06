@@ -2,7 +2,9 @@
 use super::{bindings, ingest};
 use crate::plan::{Rotation, Scale, Tiles, Transform};
 use adv_gpu::encode::Bind;
-use adv_gpu::pipeline::{ColorTarget, Cull, Primitive, RenderPipelineDesc, Topology};
+use adv_gpu::pipeline::{
+    ColorTarget, Cull, PipelineCache, Primitive, RenderPipelineDesc, Topology,
+};
 use adv_gpu::{Device, Extent, Format, ImageView, RenderPass, RenderPipeline, Ring, Span};
 
 pub enum Source<'a> {
@@ -18,6 +20,15 @@ pub fn pipeline(
     device: &Device,
     format: Format,
     software: bool,
+) -> adv_gpu::Result<RenderPipeline> {
+    pipeline_with_cache(device, format, software, None)
+}
+
+pub fn pipeline_with_cache(
+    device: &Device,
+    format: Format,
+    software: bool,
+    cache: Option<&PipelineCache>,
 ) -> adv_gpu::Result<RenderPipeline> {
     let shader = device.create_shader(adv_gpu::shader::ShaderDesc {
         source: adv_gpu::shader::Source::Precompiled {
@@ -67,7 +78,7 @@ pub fn pipeline(
             alpha_to_coverage: false,
             label: "display output",
         },
-        None,
+        cache,
     )
 }
 
