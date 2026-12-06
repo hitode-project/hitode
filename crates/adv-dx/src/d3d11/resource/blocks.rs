@@ -12,9 +12,18 @@ pub struct Blocks {
     data: Arc<Mutex<Data>>,
 }
 
+struct CachedView {
+    image: Image,
+    /// Per-subresource dirty flags: true when `Data::bytes[subresource]` changed
+    /// since it was last decoded and uploaded into `image`.
+    dirty: Vec<bool>,
+}
+
 struct Data {
     bytes: Vec<Option<Vec<u8>>>,
-    views: BTreeMap<u32, Image>,
+    views: BTreeMap<u32, CachedView>,
+    #[cfg(test)]
+    decoded_subresources: usize,
 }
 
 impl Blocks {
@@ -24,6 +33,8 @@ impl Blocks {
             data: Arc::new(Mutex::new(Data {
                 bytes: vec![None; (desc.layers() * desc.levels()) as usize],
                 views: BTreeMap::new(),
+                #[cfg(test)]
+                decoded_subresources: 0,
             })),
         }
     }
@@ -53,53 +64,78 @@ impl Blocks {
         {
             bytes[range].copy_from_slice(row);
         }
-        // Earlier recorded draws retain the images containing their versions.
-        data.views.clear();
+        // Mark only the modified subresource dirty in every cached view image;
+        // subsequent uploads stream in draw order so earlier draws still read
+        // their original contents while untouched mips/layers stay GPU-resident.
+        for cached in data.views.values_mut() {
+            cached.dirty[subresource as usize] = true;
+        }
     }
 
     pub fn view(&self, gpu: &Gpu, view: &View) -> Result<ImageView, Error> {
         let mut data = self.data.lock().unwrap();
-        if let Some(image) = data.views.get(&view.format()) {
-            return image_view(image, view, image.desc().format);
-        }
-        let bc = native_format(view.format()).unwrap();
-        let decoded = adv_device::gpu::decoded_bc_format(bc).unwrap();
-        let dimension = texture_dimension(self.desc);
-        let extent = self.desc.extent(0);
-        let image = gpu.device().create_image(&ImageDesc {
-            dimension,
-            size: Extent {
-                width: extent[0],
-                height: extent[1],
-                depth_or_layers: if dimension == Dimension::D3 {
-                    extent[2]
-                } else {
-                    self.desc.layers()
+        let format = view.format();
+        let bc = native_format(format).unwrap();
+        if !data.views.contains_key(&format) {
+            let decoded = adv_device::gpu::decoded_bc_format(bc).unwrap();
+            let dimension = texture_dimension(self.desc);
+            let extent = self.desc.extent(0);
+            let image = gpu.device().create_image(&ImageDesc {
+                dimension,
+                size: Extent {
+                    width: extent[0],
+                    height: extent[1],
+                    depth_or_layers: if dimension == Dimension::D3 {
+                        extent[2]
+                    } else {
+                        self.desc.layers()
+                    },
                 },
-            },
-            format: decoded,
-            mips: self.desc.levels(),
-            samples: 1,
-            usage: Usage::SAMPLED | Usage::COPY_DST,
-            view_formats: &[],
-            label: "D3D11 decoded BC texture",
-        })?;
-        for (subresource, bytes) in data.bytes.iter().enumerate() {
-            let Some(bytes) = bytes else { continue };
-            let destination = region(&image, self.desc, subresource as u32);
-            let extent = destination.extent;
-            let pixels = adv_device::gpu::decode_bc(bc, extent, bytes).unwrap();
-            let row = pixels.len() as u32 / (extent.height * extent.depth_or_layers);
-            let source = transfer_buffer(gpu, row, extent.height, extent.depth_or_layers, &pixels)?;
-            gpu.transfer(adv_device::gpu::ModernTransfer::UploadStaged {
-                source,
-                rows: extent.height,
-                destination,
+                format: decoded,
+                mips: self.desc.levels(),
+                samples: 1,
+                usage: if cfg!(test) {
+                    Usage::SAMPLED | Usage::COPY_DST | Usage::COPY_SRC
+                } else {
+                    Usage::SAMPLED | Usage::COPY_DST
+                },
+                view_formats: &[],
+                label: "D3D11 decoded BC texture",
             })?;
+            let dirty = data.bytes.iter().map(Option::is_some).collect();
+            data.views.insert(format, CachedView { image, dirty });
         }
-        let result = image_view(&image, view, decoded)?;
-        data.views.insert(view.format(), image);
-        Ok(result)
+        let Data {
+            bytes,
+            views,
+            #[cfg(test)]
+            decoded_subresources,
+        } = &mut *data;
+        let cached = views.get_mut(&format).unwrap();
+        for (subresource, dirty) in cached.dirty.iter_mut().enumerate() {
+            if !*dirty {
+                continue;
+            }
+            if let Some(sub_bytes) = &bytes[subresource] {
+                let destination = region(&cached.image, self.desc, subresource as u32);
+                let extent = destination.extent;
+                let pixels = adv_device::gpu::decode_bc(bc, extent, sub_bytes).unwrap();
+                let row = pixels.len() as u32 / (extent.height * extent.depth_or_layers);
+                let source =
+                    transfer_buffer(gpu, row, extent.height, extent.depth_or_layers, &pixels)?;
+                gpu.transfer(adv_device::gpu::ModernTransfer::UploadStaged {
+                    source,
+                    rows: extent.height,
+                    destination,
+                })?;
+                #[cfg(test)]
+                {
+                    *decoded_subresources += 1;
+                }
+            }
+            *dirty = false;
+        }
+        image_view(&cached.image, view, cached.image.desc().format)
     }
 
     fn layout(&self, subresource: u32, at: [u32; 3], extent: [u32; 3]) -> BlockRows {
@@ -137,5 +173,147 @@ impl BlockRows {
                 at..at + self.row
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d3d11::caps::{Coverage, Report};
+    use adv_abi::types::{D3D11_TEXTURE2D_DESC, DXGI_SAMPLE_DESC};
+
+    fn solid_bc1(rgb565: u16) -> [u8; 8] {
+        let [lo, hi] = rgb565.to_le_bytes();
+        // color0 = rgb565, color1 = 0, all 16 pixel indices = 0 (selects color0).
+        [lo, hi, 0, 0, 0, 0, 0, 0]
+    }
+
+    fn read_subresource(gpu: &Gpu, image: &Image, mip: u32, layer: u32) -> Vec<u8> {
+        let width = (image.desc().size.width >> mip).max(1);
+        let height = (image.desc().size.height >> mip).max(1);
+        let pitch = width * 4;
+        let len = (pitch * height) as usize;
+        let buf = gpu
+            .device()
+            .create_buffer(&BufferDesc {
+                size: u64::from(pitch * height),
+                usage: BufferUsage::COPY_DST,
+                memory: Memory::Readback,
+                label: "bc1 readback",
+            })
+            .unwrap();
+        gpu.copy_image_to_buffer(image, mip, layer, buf.clone(), pitch)
+            .unwrap();
+        let done = gpu.completion().unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        // SAFETY: `done` signaled GPU completion of `copy_image_to_buffer`.
+        unsafe { &buf.mapped().unwrap().as_ref()[..len] }.to_vec()
+    }
+
+    // spec: GFX-CAP-5, GFX-REC-7
+    #[test]
+    fn partial_bc1_subresource_write_updates_only_dirty_subresource_and_preserves_others() {
+        let gpu = match Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android"))) {
+            Ok(gpu) => gpu,
+            Err(_) if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() => return,
+            Err(error) => panic!("open gpu: {error:?}"),
+        };
+        let caps = gpu.device().caps();
+        let production = crate::d3d11::caps::production_formats(caps);
+        let formats = production.iter().map(|row| row.path()).collect::<Vec<_>>();
+        let coverage = Coverage {
+            formats: &formats,
+            ..Coverage::production()
+        };
+        let report = Report::derive(caps, coverage).unwrap();
+        let desc = Texture::new_2d(
+            D3D11_TEXTURE2D_DESC {
+                Width: 4,
+                Height: 4,
+                MipLevels: 2,
+                ArraySize: 2,
+                Format: 71, // DXGI_FORMAT_BC1_UNORM
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: 0,     // D3D11_USAGE_DEFAULT
+                BindFlags: 8, // D3D11_BIND_SHADER_RESOURCE
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            },
+            false,
+            &report,
+        )
+        .unwrap();
+        let view = View::new(
+            ViewKind::ShaderResource,
+            Resource::Texture(desc),
+            None,
+            &report,
+        )
+        .unwrap();
+
+        let red = solid_bc1(0xf800);
+        let green = solid_bc1(0x07e0);
+        let blue = solid_bc1(0x001f);
+        let white = solid_bc1(0xffff);
+        let yellow = solid_bc1(0xffe0);
+
+        let blocks = Blocks::new(desc);
+        // Subresource index = layer * levels + mip:
+        // 0 = (layer 0, mip 0, 4x4), 1 = (layer 0, mip 1, 2x2)
+        // 2 = (layer 1, mip 0, 4x4), 3 = (layer 1, mip 1, 2x2)
+        blocks.write(0, [0, 0, 0], [4, 4, 1], &red);
+        blocks.write(1, [0, 0, 0], [2, 2, 1], &green);
+        blocks.write(2, [0, 0, 0], [4, 4, 1], &blue);
+        blocks.write(3, [0, 0, 0], [2, 2, 1], &white);
+
+        assert!(blocks.view(&gpu, &view).is_ok());
+        let (image_id_initial, decoded_initial) = {
+            let data = blocks.data.lock().unwrap();
+            (data.views[&71].image.id(), data.decoded_subresources)
+        };
+        assert_eq!(decoded_initial, 4);
+
+        // Second view with no writes must decode zero additional subresources.
+        assert!(blocks.view(&gpu, &view).is_ok());
+        assert_eq!(blocks.data.lock().unwrap().decoded_subresources, 4);
+
+        // Update ONLY subresource 1 (layer 0, mip 1) to yellow.
+        blocks.write(1, [0, 0, 0], [2, 2, 1], &yellow);
+        assert!(blocks.view(&gpu, &view).is_ok());
+        let (image_after, decoded_after) = {
+            let data = blocks.data.lock().unwrap();
+            (data.views[&71].image.clone(), data.decoded_subresources)
+        };
+        assert_eq!(
+            image_after.id(),
+            image_id_initial,
+            "partial write must update existing GPU image in place"
+        );
+        assert_eq!(
+            decoded_after, 5,
+            "partial write must decode and upload only the 1 modified subresource"
+        );
+
+        // Verify GPU pixels across all 4 subresources: only subresource 1 changed.
+        assert_eq!(
+            read_subresource(&gpu, &image_after, 0, 0),
+            [255, 0, 0, 255].repeat(16)
+        );
+        assert_eq!(
+            read_subresource(&gpu, &image_after, 1, 0),
+            [255, 255, 0, 255].repeat(4)
+        );
+        assert_eq!(
+            read_subresource(&gpu, &image_after, 0, 1),
+            [0, 0, 255, 255].repeat(16)
+        );
+        assert_eq!(
+            read_subresource(&gpu, &image_after, 1, 1),
+            [255, 255, 255, 255].repeat(4)
+        );
     }
 }

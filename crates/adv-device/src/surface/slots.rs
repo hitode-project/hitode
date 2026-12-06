@@ -61,6 +61,7 @@ impl Slots {
     fn acquire(&mut self, gate: &Gate, mut flush: impl FnMut()) -> Result<usize, String> {
         let mut flushed = false;
         loop {
+            let epoch = gate.retired_epoch();
             let completed = gate.completed();
             for offset in 0..3 {
                 let i = (self.next + offset) % 3;
@@ -78,7 +79,7 @@ impl Slots {
                 flush();
                 flushed = true;
             }
-            gate.wait_retired();
+            gate.wait_retired_since(epoch);
         }
     }
     #[allow(clippy::too_many_arguments)]

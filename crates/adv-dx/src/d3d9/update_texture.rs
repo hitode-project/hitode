@@ -86,6 +86,19 @@ fn update(
     else {
         return Outcome::Return(INVALID);
     };
+    if let Some(dst_id) = com(env).identity::<Payload>(&env.sys.objects, destination.addr())
+        && resources::resource(env, destination.addr()).is_some_and(|dst| {
+            dst.device == device
+                && dst.desc.Pool == 0
+                && !resources::locked(env, dst)
+                && dirty::needs_flush(env, dst_id, dst)
+        })
+    {
+        let outcome = dirty::flush(env, destination.addr());
+        return recording::follow(env, outcome, move |env| {
+            update(env, this, source, destination)
+        });
+    }
     if env.ext.try_get::<Transfers>().is_none() {
         env.ext.insert(Transfers::default());
     }

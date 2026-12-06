@@ -252,7 +252,7 @@ impl Device {
 
                 // Reap temporary buffers, views, samplers and bindless heap slots
                 // dropped at the end of each canary before handing the device back.
-                queue.poll()?;
+                queue.trim()?;
                 if let Some(heap) = &device.inner.0.heap {
                     heap.reset_free_order();
                 }
@@ -1277,6 +1277,7 @@ impl Device {
                 descriptor_pushes: AtomicU64::new(0),
                 eds,
                 pipelines: Mutex::new(pipeline::Pipelines::default()),
+                spirv_cache: Mutex::new(shader::SpirvCache::default()),
                 heap,
                 native_limits: l,
                 max_push_descriptors: push_descriptors.max_push_descriptors,

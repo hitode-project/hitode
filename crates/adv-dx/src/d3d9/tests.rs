@@ -483,6 +483,7 @@ pub(in crate::d3d9) fn flush_recordings(env: &mut Env<'_>) {
         })
         .collect();
     for owner in ids {
+        let _ = dirty::flush_all(env, owner, |_| Outcome::Return(0));
         let token = 1;
         recording::flush(env, owner, token, recording::Reason::Readback).unwrap();
         recording::unlock(env, owner, token);

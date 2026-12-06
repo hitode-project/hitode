@@ -1879,8 +1879,12 @@ struct Color {rgba:vec4<f32>}
         producer.push(clear(rect(0, 0, 256, 128), [1., 0., 0., 1.]));
         producer.push(Command::Submit);
         let deadline = Instant::now() + TIMEOUT;
-        while gate.completed() == 0 && Instant::now() < deadline {
-            gate.wait_retired();
+        while Instant::now() < deadline {
+            let epoch = gate.retired_epoch();
+            if gate.completed() > 0 {
+                break;
+            }
+            gate.wait_retired_since(epoch);
         }
         let completed = gate.completed();
         drop(producer);

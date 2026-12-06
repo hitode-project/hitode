@@ -56,6 +56,7 @@ struct DeviceState {
     /// Metal's initial depth-stencil state; encoders cannot be reset to nil.
     default_depth: Object<dyn MTLDepthStencilState>,
     pipelines: Mutex<pipeline::Pipelines>,
+    resolve_pool: Mutex<encode::ResolveScratchPool>,
 }
 
 impl Device {

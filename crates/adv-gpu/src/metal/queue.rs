@@ -55,6 +55,7 @@ impl Device {
                 clears: Mutex::new(HashMap::new()),
                 default_depth,
                 pipelines: Mutex::new(pipeline::Pipelines::default()),
+                resolve_pool: Mutex::new(encode::ResolveScratchPool::default()),
             })),
         };
         let queue = crate::Queue {
@@ -107,12 +108,19 @@ impl Queue {
         let command = encoder.inner.command.clone();
         let spans = std::mem::take(&mut encoder.inner.spans);
         let resolves = std::mem::take(&mut encoder.inner.resolves);
+        let resolve_scratch = std::mem::take(&mut encoder.inner.resolve_scratch);
         if let Some(bindings) = encoder.inner.bindings.take() {
             self.bindings = Some(bindings);
         }
         let visibility = encoder.inner.visibility.take();
         let token = Token(self.next);
         self.next += 1;
+        if !resolve_scratch.is_empty() {
+            let mut pool = self.device.inner.0.resolve_pool.lock().unwrap();
+            for (key, scratch) in resolve_scratch {
+                pool.release(key, scratch, token.0);
+            }
+        }
         if let Some(visibility) = visibility {
             self.visibility_pool.push_back((token.0, visibility));
         }
@@ -178,6 +186,25 @@ impl Queue {
         self.rings(|ring| ring.retire(completed));
         self.device.inner.check()?;
         Ok(Token(completed))
+    }
+    pub(crate) fn trim(&mut self) -> Result<Token> {
+        let token = self.poll()?;
+        self.device
+            .inner
+            .0
+            .resolve_pool
+            .lock()
+            .unwrap()
+            .trim(token.0);
+        Ok(token)
+    }
+    pub(crate) fn wait_idle(&mut self) -> Result<()> {
+        if self.next > 1 {
+            let last = Token(self.next - 1);
+            let _ = self.wait(last, Duration::MAX)?;
+        }
+        let _ = self.trim()?;
+        Ok(())
     }
     pub(crate) fn wait(&mut self, token: Token, timeout: Duration) -> Result<bool> {
         self.device.inner.check()?;

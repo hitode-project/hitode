@@ -68,9 +68,10 @@ impl TranslationCache {
             }
             result
         }));
-        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 1024;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
         if bytes <= MAX_BYTES {
-            while self.entries.len() == 256 || self.bytes + bytes > MAX_BYTES {
+            while self.entries.len() == MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
                 let oldest = self
                     .entries
                     .iter()

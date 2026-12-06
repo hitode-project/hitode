@@ -272,8 +272,23 @@ pub(super) fn snapshot_with_hash(
     let required = span(format, pitch, width, height)?;
     let mut pixels = vec![0; required as usize];
     cpu.read(address, &mut pixels).ok()?;
+    let compressed = is_compressed(format);
+    if compressed && let Some(hash) = &mut hash {
+        // Hash the 4x-8x smaller compressed guest blocks (domain-tagged with
+        // format and logical dimensions) instead of the expanded BGRA8 output.
+        let row_bytes = self::pitch(format, width)? as usize;
+        let rows = row_count(format, height) as usize;
+        hash.update(b"DXT-BLOCKS-V1\0");
+        hash.update(&format.to_le_bytes());
+        hash.update(&width.to_le_bytes());
+        hash.update(&height.to_le_bytes());
+        for y in 0..rows {
+            let start = y * pitch as usize;
+            hash.update(&pixels[start..start + row_bytes]);
+        }
+    }
     let (pixels, pitch) = upload(format, pixels, pitch, width, height)?;
-    if let Some(hash) = &mut hash {
+    if !compressed && let Some(hash) = &mut hash {
         for row in pixels.chunks(pitch as usize).take(height as usize) {
             hash.update(&row[..width as usize * 4]);
         }
@@ -582,5 +597,87 @@ mod tests {
         for pixel in decoded.as_chunks::<4>().0 {
             assert_eq!(pixel, &[0, 255, 0, 128]);
         }
+    }
+
+    // spec: GFX-REC-7, GFX-SAMPLER-6
+    #[test]
+    fn dxt_whole_image_snapshot_hashes_compressed_blocks_with_format_and_size_tags() {
+        let mut fixture = crate::d3d9::stretch::tests::Fixture::new();
+        let red_dxt1: [u8; 8] = [0x00, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let blue_dxt1: [u8; 8] = [0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let dxt3_block: [u8; 16] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0xf8, 0x00, 0x00, 0, 0, 0, 0,
+        ];
+        // Same DXT1 block with different row padding must produce identical content key.
+        let mut padded_red = [0u8; 32];
+        padded_red[..8].copy_from_slice(&red_dxt1);
+        padded_red[8..16].fill(0xaa); // row 0 padding (ignored)
+        padded_red[16..24].copy_from_slice(&red_dxt1);
+        padded_red[24..32].fill(0x55); // row 1 padding (ignored)
+        let mut tight_red = [0u8; 16];
+        tight_red[..8].copy_from_slice(&red_dxt1);
+        tight_red[8..16].copy_from_slice(&red_dxt1);
+
+        let a_red = fixture.packet(red_dxt1);
+        let a_blue = fixture.packet(blue_dxt1);
+        let a_dxt3 = fixture.packet(dxt3_block);
+        let a_padded = fixture.packet(padded_red);
+        let a_tight = fixture.packet(tight_red);
+
+        let state = fixture.m.ext.get_mut::<super::super::State>();
+        let gpu = state.gpu.as_mut().unwrap();
+        let img4x4 = gpu
+            .texture(4, 4, 1, adv_device::gpu::TexelFormat::Bgra8)
+            .unwrap();
+        let img2x2 = gpu
+            .texture(2, 2, 1, adv_device::gpu::TexelFormat::Bgra8)
+            .unwrap();
+        let img4x8 = gpu
+            .texture(4, 8, 1, adv_device::gpu::TexelFormat::Bgra8)
+            .unwrap();
+
+        let whole = |img: &Image| Rect {
+            x: 0,
+            y: 0,
+            w: img.width(),
+            h: img.height(),
+        };
+        let mut snap = |fmt, addr, pitch, img: &Image| -> u128 {
+            let key = snapshot(
+                &fixture.m.cpu,
+                gpu,
+                &mut state.upload_admission,
+                &mut state.upload_scratch,
+                (fmt, addr, pitch),
+                (img.width(), img.height()),
+                (img, whole(img)),
+            )
+            .unwrap()
+            .0
+            .key();
+            match key {
+                UploadKey::Content(digest) => digest,
+                UploadKey::Admission(_) => panic!("expected content digest for whole DXT upload"),
+            }
+        };
+
+        let k_red_4x4 = snap(DXT1, a_red, 8, &img4x4);
+        let k_red_4x4_again = snap(DXT1, a_red, 8, &img4x4);
+        let k_blue_4x4 = snap(DXT1, a_blue, 8, &img4x4);
+        let k_red_2x2 = snap(DXT1, a_red, 8, &img2x2);
+        let k_dxt3_4x4 = snap(DXT3, a_dxt3, 16, &img4x4);
+        let k_dxt2_4x4 = snap(DXT2, a_dxt3, 16, &img4x4);
+        let k_padded_4x8 = snap(DXT1, a_padded, 16, &img4x8);
+        let k_tight_4x8 = snap(DXT1, a_tight, 8, &img4x8);
+
+        assert_eq!(k_red_4x4, k_red_4x4_again);
+        assert_ne!(k_red_4x4, k_blue_4x4, "distinct blocks must differ");
+        assert_ne!(k_red_4x4, k_red_2x2, "distinct dimensions must differ");
+        assert_ne!(k_red_4x4, k_dxt3_4x4, "distinct BC formats must differ");
+        assert_ne!(k_dxt3_4x4, k_dxt2_4x4, "DXT2 vs DXT3 tag must differ");
+        assert_eq!(
+            k_padded_4x8, k_tight_4x8,
+            "guest row padding must not affect DXT content hash"
+        );
     }
 }

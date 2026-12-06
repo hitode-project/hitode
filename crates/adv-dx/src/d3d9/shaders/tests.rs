@@ -728,7 +728,7 @@ fn translation_cache_evicts_without_changing_retained_programs() {
     let mut cache = TranslationCache::default();
     let first = crate::shader::Shader::parse(PS).unwrap();
     let retained = cache.translate(&first, None).unwrap();
-    for index in 0..256 {
+    for index in 0..1024 {
         let mut tokens = PS[..PS.len() - 1].to_vec();
         // Comments change bytecode identity without changing the authored shader.
         tokens.extend_from_slice(&[0x0001fffe, index, 0xffff]);
@@ -738,7 +738,7 @@ fn translation_cache_evicts_without_changing_retained_programs() {
             retained.source
         );
     }
-    assert_eq!(cache.entries.len(), 256);
+    assert_eq!(cache.entries.len(), 1024);
     let (recent_tokens, (recent_entry, _, _)) = cache
         .entries
         .iter()
@@ -762,7 +762,7 @@ fn translation_cache_lru_keeps_actively_used_entry_across_evictions() {
     let hot = crate::shader::Shader::parse(PS).unwrap();
     let hot_arc = cache.translate(&hot, None).unwrap();
     let mut cold = None;
-    for index in 0..255u32 {
+    for index in 0..1023u32 {
         let mut tokens = PS[..PS.len() - 1].to_vec();
         tokens.extend_from_slice(&[0x0001fffe, index, 0xffff]);
         let parsed = crate::shader::Shader::parse(&tokens).unwrap();
@@ -771,7 +771,7 @@ fn translation_cache_lru_keeps_actively_used_entry_across_evictions() {
             cold = Some((parsed, translated));
         }
     }
-    assert_eq!(cache.entries.len(), 256);
+    assert_eq!(cache.entries.len(), 1024);
     // Touch `hot` so it becomes MRU; `cold` (index 0) is now the LRU entry.
     assert!(Arc::ptr_eq(&hot_arc, &cache.translate(&hot, None).unwrap()));
     // Insert one more entry to force a single eviction.
@@ -779,7 +779,7 @@ fn translation_cache_lru_keeps_actively_used_entry_across_evictions() {
     extra_tokens.extend_from_slice(&[0x0001fffe, 9999, 0xffff]);
     let extra = crate::shader::Shader::parse(&extra_tokens).unwrap();
     let _ = cache.translate(&extra, None).unwrap();
-    assert_eq!(cache.entries.len(), 256);
+    assert_eq!(cache.entries.len(), 1024);
     // Hot shader survived; untouched oldest (`cold`) was evicted.
     assert!(Arc::ptr_eq(&hot_arc, &cache.translate(&hot, None).unwrap()));
     let (cold_shader, cold_arc) = cold.unwrap();
@@ -793,7 +793,7 @@ fn translation_cache_lru_keeps_actively_used_entry_across_evictions() {
 #[test]
 fn translation_cache_bounds_large_bytecode_payloads() {
     let mut cache = TranslationCache::default();
-    for index in 0..40 {
+    for index in 0..140 {
         let mut tokens = PS[..PS.len() - 1].to_vec();
         for _ in 0..2 {
             tokens.push((32_000 << 16) | 0xfffe);
@@ -802,10 +802,10 @@ fn translation_cache_bounds_large_bytecode_payloads() {
         tokens.push(0xffff);
         let shader = crate::shader::Shader::parse(&tokens).unwrap();
         cache.translate(&shader, None).unwrap();
-        assert!(cache.bytes <= 8 * 1024 * 1024);
+        assert!(cache.bytes <= 32 * 1024 * 1024);
     }
     assert!(
-        cache.entries.len() < 40,
+        cache.entries.len() < 140,
         "byte budget must evict before the entry limit"
     );
 }

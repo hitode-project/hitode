@@ -236,10 +236,20 @@ impl Queue {
     pub fn submit(&mut self, encoder: Encoder) -> Result<Token> {
         self.inner.submit(encoder)
     }
-    /// The latest completed token. Retires ring spans and deferred
-    /// destructions up to it. Never blocks.
+    /// The latest completed token. Retires ring spans and a bounded budget of
+    /// deferred destructions up to it. Never blocks.
     pub fn poll(&mut self) -> Result<Token> {
         self.inner.poll()
+    }
+    /// Retires all completed deferred destructions and idle scratch pools
+    /// without blocking on pending GPU work.
+    pub fn trim(&mut self) -> Result<Token> {
+        self.inner.trim()
+    }
+    /// Waits for all submitted GPU work to finish and drains all deferred
+    /// destructions unconditionally.
+    pub fn wait_idle(&mut self) -> Result<()> {
+        self.inner.wait_idle()
     }
     /// Block until `token` completes or `timeout` passes. For readbacks the
     /// guest must wait for; never on a frame path.

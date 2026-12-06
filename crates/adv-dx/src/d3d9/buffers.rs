@@ -704,8 +704,10 @@ fn draw(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, start: u32, count: u32
             fixed::empty_draw(env, this.addr(), kind).map_or_else(|e| e, |()| 0),
         );
     }
-    recording::bound(env, this.addr(), kind, count, start, |env| {
-        fixed::prepare_bound(env, this.addr(), kind, count, start, None)
+    dirty::flush_bound(env, this.addr(), move |env| {
+        recording::bound(env, this.addr(), kind, count, start, |env| {
+            fixed::prepare_bound(env, this.addr(), kind, count, start, None)
+        })
     })
 }
 fn decode_indices(
@@ -761,6 +763,21 @@ fn draw_indexed(
             fixed::empty_draw(env, this.addr(), kind).map_or_else(|e| e, |()| 0),
         );
     }
+    dirty::flush_bound(env, this.addr(), move |env| {
+        draw_indexed_body(env, this, kind, base, minimum, vertices, start, count)
+    })
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_indexed_body(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    kind: i32,
+    base: i32,
+    minimum: u32,
+    vertices: u32,
+    start: u32,
+    count: u32,
+) -> Outcome {
     let result = (|| {
         if kind == 1 {
             return Err(INVALID);
@@ -834,18 +851,21 @@ fn draw_indexed_up(
         clear_up_bindings(env, this.addr(), true);
         return Outcome::Return(0);
     }
-    let result = (|| {
-        if kind == 1 {
-            return Err(INVALID);
+    dirty::flush_bound(env, this.addr(), move |env| {
+        let result = (|| {
+            if kind == 1 {
+                return Err(INVALID);
+            }
+            let length = fixed::primitive_length(kind, count)?;
+            let indices =
+                decode_indices(env, indices.addr(), format, length, minimum, vertices, 0)?;
+            fixed::prepare(env, this.addr(), kind, count, data, stride, Some(&indices))
+        })();
+        match result {
+            Ok(draw) => submit(env, this.addr(), draw, Some(true)),
+            Err(error) => Outcome::Return(error),
         }
-        let length = fixed::primitive_length(kind, count)?;
-        let indices = decode_indices(env, indices.addr(), format, length, minimum, vertices, 0)?;
-        fixed::prepare(env, this.addr(), kind, count, data, stride, Some(&indices))
-    })();
-    match result {
-        Ok(draw) => submit(env, this.addr(), draw, Some(true)),
-        Err(error) => Outcome::Return(error),
-    }
+    })
 }
 pub(super) fn reset_bindings(env: &mut Env<'_>, device: Id) {
     let Some(Payload::Device(device)) = com(env).get_identity_mut(&mut env.sys.objects, device)

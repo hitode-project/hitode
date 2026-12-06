@@ -43,7 +43,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const MAX_PIPELINES: usize = 512;
+const MAX_PIPELINES: usize = 2048;
+const MAX_ARCHIVE_RECIPES: usize = 512;
 const ARCHIVE_LIMIT: usize = 8 << 20;
 const ARCHIVE_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const MAGIC: &[u8; 8] = b"ADVNAT01";
@@ -415,7 +416,7 @@ impl Compiler {
             }
             // Speculation does not write the persistent driver cache. Only
             // recipes actually demanded by a draw reach the archive.
-            let task = job(
+            let task = speculative_job(
                 &self.device,
                 Arc::new(recipe),
                 None,
@@ -868,6 +869,18 @@ fn job(
         Ok(build(&device, &recipe, cache.as_deref()))
     })
 }
+fn speculative_job(
+    device: &Device,
+    recipe: Arc<Recipe>,
+    cache: Option<Arc<p::PipelineCache>>,
+    counters: CompileCounters,
+    bytes: usize,
+) -> Compile<Result<Built, Error>> {
+    let device = device.clone();
+    Compile::spawn_background(bytes, counters, move || {
+        Ok(build(&device, &recipe, cache.as_deref()))
+    })
+}
 /// Set in a program's sampling flags when its sampler addresses a border:
 /// only then does the pipeline carry the shader's border filtering. That
 /// code inlines at every sample, and compiled for seconds on Adreno 750.
@@ -971,7 +984,7 @@ impl Archive {
         {
             return false;
         }
-        while self.recipes.len() == MAX_PIPELINES || self.bytes + size > ARCHIVE_LIMIT / 2 {
+        while self.recipes.len() == MAX_ARCHIVE_RECIPES || self.bytes + size > ARCHIVE_LIMIT / 2 {
             self.recipes.pop_front().unwrap();
             self.identities.remove(&self.order.pop_front().unwrap());
             self.bytes -= self.sizes.pop_front().unwrap();
@@ -1023,7 +1036,7 @@ fn load_archive(path: &Path, identity: &str) -> Option<(VecDeque<Arc<Recipe>>, V
     let disk: Disk = serde_json::from_slice(&bytes[ARCHIVE_HEADER..meta_end]).ok()?;
     if disk.version != ARCHIVE_VERSION
         || disk.identity != identity
-        || disk.recipes.len() > MAX_PIPELINES
+        || disk.recipes.len() > MAX_ARCHIVE_RECIPES
         || disk.recipes.iter().any(|r| !valid_recipe(r))
     {
         return None;

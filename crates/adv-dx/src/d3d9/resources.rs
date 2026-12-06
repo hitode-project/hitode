@@ -860,17 +860,17 @@ pub(super) fn texture_lock(
     output: GuestPtr<D3DLOCKED_RECT>,
     rectangle: GuestPtr<RECT>,
     flags: u32,
-) -> u32 {
+) -> Outcome {
     if resource(env, this.addr())
         .is_some_and(|r| dc::leased(env, r) || update_texture::reserved(env, r))
     {
-        return INVALID;
+        return Outcome::Return(INVALID);
     }
     let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
-        return INVALID;
+        return Outcome::Return(INVALID);
     };
     let Some(selected) = r.levels.get(level as usize).copied() else {
-        return INVALID;
+        return Outcome::Return(INVALID);
     };
     let flags = if r.desc.Usage & 0x200 == 0 {
         flags & !0x2000
@@ -888,7 +888,33 @@ pub(super) fn texture_lock(
                 || !rectangle.is_null()
                 || flags & 0x10 != 0))
     {
-        return INVALID;
+        return Outcome::Return(INVALID);
+    }
+    // Preserve GFX-SAMPLER-3 (draws while locked sample the last unlocked
+    // contents) and D3DLOCK_NO_DIRTY_UPDATE (writes without dirty marks must
+    // not overwrite deferred dirty pixels): flush pending dirty levels before
+    // lending writable guest storage when the texture is bound or NO_DIRTY_UPDATE.
+    if r.desc.Pool < 2
+        && flags & 0x10 == 0
+        && !locked(env, r)
+        && r.levels.iter().any(|l| l.dirty.is_some())
+    {
+        let tex_id = com(env).identity::<Payload>(&env.sys.objects, this.addr());
+        let is_bound = tex_id.is_some_and(|id| {
+            matches!(
+                com(env).get_identity(&env.sys.objects, r.device),
+                Some(Payload::Device(d)) if {
+                    let hot = d.hot.borrow();
+                    hot.texture == Some(id) || hot.shaders.textures[1..].contains(&Some(id))
+                }
+            )
+        });
+        if flags & 0x8000 != 0 || is_bound {
+            let outcome = dirty::flush(env, this.addr());
+            return recording::follow(env, outcome, move |env| {
+                texture_lock(env, this, level, output, rectangle, flags)
+            });
+        }
     }
     let rect = if rectangle.is_null() {
         Rect {
@@ -899,7 +925,7 @@ pub(super) fn texture_lock(
         }
     } else {
         let Ok(rect) = rectangle.read(env.cpu) else {
-            return INVALID;
+            return Outcome::Return(INVALID);
         };
         if rect.left < 0
             || rect.top < 0
@@ -908,7 +934,7 @@ pub(super) fn texture_lock(
             || rect.right as u32 > selected.desc.Width
             || rect.bottom as u32 > selected.desc.Height
         {
-            return INVALID;
+            return Outcome::Return(INVALID);
         }
         Rect {
             x: rect.left as u32,
@@ -923,13 +949,13 @@ pub(super) fn texture_lock(
         selected.desc.Height,
         rect,
     ) {
-        return INVALID;
+        return Outcome::Return(INVALID);
     }
     let Some(pitch) = format::pitch(selected.desc.Format, selected.desc.Width) else {
-        return INVALID;
+        return Outcome::Return(INVALID);
     };
     let Some(offset) = format::offset(selected.desc.Format, pitch, rect.x, rect.y) else {
-        return INVALID;
+        return Outcome::Return(INVALID);
     };
     let owner = r.device;
     let storage = r.storage + selected.offset;
@@ -944,7 +970,7 @@ pub(super) fn texture_lock(
         )
         .is_err()
     {
-        return INVALID;
+        return Outcome::Return(INVALID);
     }
     if let Some(Payload::Resource(r)) =
         com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
@@ -972,7 +998,7 @@ pub(super) fn texture_lock(
     }
     #[cfg(feature = "d3d9-counters")]
     env.ext.get_mut::<State>().frames.mapped(flags & 0x10 != 0);
-    0
+    Outcome::Return(0)
 }
 #[win32(d3d9,name="IDirect3DTexture9::UnlockRect",level=implement)]
 pub(super) fn texture_unlock(env: &mut Env<'_>, this: GuestPtr<()>, level: u32) -> Outcome {
@@ -980,6 +1006,11 @@ pub(super) fn texture_unlock(env: &mut Env<'_>, this: GuestPtr<()>, level: u32) 
         return Outcome::Return(INVALID);
     }
     texture_unlock_internal(env, this, level)
+}
+pub(super) fn has_cpu_dirty_storage(r: &Resource) -> bool {
+    r.kind == Kind::Texture
+        && r.storage != 0
+        && (r.desc.Pool == 1 || (r.desc.Pool == 0 && r.desc.Usage & 0x200 != 0))
 }
 pub(super) fn texture_unlock_internal(
     env: &mut Env<'_>,
@@ -995,20 +1026,33 @@ pub(super) fn texture_unlock_internal(
     let Some(selected) = r.levels.get(level as usize).copied() else {
         return Outcome::Return(INVALID);
     };
+    let owner = r.device;
+    let dirty_capable = has_cpu_dirty_storage(r);
     let Some(lock) = selected.lock else {
         // The authored native oracle confirms repeated UnlockRect on a valid
         // texture level succeeds. Invalid interfaces/levels still fail above.
-        return dirty::flush(env, this.addr());
+        if dirty_capable
+            && r.levels.iter().any(|l| l.dirty.is_some())
+            && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
+        {
+            dirty::mark_pending(env, owner, id);
+        }
+        return Outcome::Return(0);
     };
     if !lock.ready {
         return Outcome::Return(INVALID);
     }
+    let mut has_dirty = false;
     if let Some(Payload::Resource(r)) =
         com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
     {
         r.levels[level as usize].lock = None;
+        has_dirty = dirty_capable && r.levels.iter().any(|l| l.dirty.is_some());
     }
-    dirty::flush(env, this.addr())
+    if has_dirty && let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
+        dirty::mark_pending(env, owner, id);
+    }
+    Outcome::Return(0)
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetTexture",level=state)]
 pub(super) fn set_texture(
@@ -1027,11 +1071,11 @@ pub(super) fn set_texture(
         return Outcome::Return(INVALID);
     }
     if !texture.is_null()
+        && let Some(tex_id) = com(env).identity::<Payload>(&env.sys.objects, texture.addr())
         && resource(env, texture.addr()).is_some_and(|r| {
             r.kind == Kind::Texture
-                && r.desc.Pool == 1
-                && (residency::cold(env, texture.addr())
-                    || r.levels.iter().any(|level| level.dirty.is_some()))
+                && ((r.desc.Pool == 1 && residency::cold(env, texture.addr()))
+                    || dirty::needs_flush(env, tex_id, r))
         })
     {
         let Some(r) = resource(env, texture.addr()).filter(|r| r.device == device) else {
@@ -1080,11 +1124,19 @@ fn texture_restored(
     }
 }
 pub(super) fn is_texture_clean(env: &Env<'_>, pointer: u32) -> bool {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+        return false;
+    };
     resource(env, pointer).is_some_and(|r| {
-        r.desc.Pool != 1
-            || (!residency::cold(env, pointer)
+        if r.desc.Pool == 1 {
+            !residency::cold(env, pointer)
                 && !r.levels.iter().any(|l| l.dirty.is_some())
-                && !locked(env, r))
+                && !locked(env, r)
+        } else if has_cpu_dirty_storage(r) {
+            !dirty::is_pending(env, r.device, id) && !locked(env, r)
+        } else {
+            true
+        }
     })
 }
 pub(super) fn invalidate_hot_texture(env: &Env<'_>, id: Id) {
@@ -1548,6 +1600,13 @@ fn generate_mips(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
     if r.desc.Usage & 0x400 == 0 || r.levels.len() <= 1 {
         return Outcome::Return(0);
     }
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
+        && !locked(env, r)
+        && dirty::needs_flush(env, id, r)
+    {
+        let outcome = dirty::flush(env, this.addr());
+        return recording::follow(env, outcome, move |env| generate_next(env, this.addr(), 1));
+    }
     generate_next(env, this.addr(), 1)
 }
 fn generate_next(env: &mut Env<'_>, pointer: u32, index: usize) -> Outcome {
@@ -1917,7 +1976,7 @@ mod tests {
             Some(base + 128)
         );
         let locked_rect = GuestPtr::new(alloc(&mut env, 8).unwrap());
-        assert_eq!(
+        assert!(matches!(
             texture_lock(
                 &mut env,
                 GuestPtr::new(texture),
@@ -1926,8 +1985,8 @@ mod tests {
                 GuestPtr::new(0),
                 0x800
             ),
-            0
-        );
+            Outcome::Return(0)
+        ));
         let lock = locked_rect.read(env.cpu).unwrap();
         assert_eq!((lock.Pitch, lock.pBits), (16, base + 128));
         assert!(

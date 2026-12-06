@@ -295,12 +295,18 @@ impl Queue {
     pub(crate) fn poll(&mut self) -> Result<Token> {
         self.shared.poll()
     }
+    pub(crate) fn trim(&mut self) -> Result<Token> {
+        self.shared.poll_with_budget(None)
+    }
+    pub(crate) fn wait_idle(&mut self) -> Result<()> {
+        self.shared.wait_idle()
+    }
     pub(crate) fn wait(&mut self, token: Token, timeout: Duration) -> Result<bool> {
         self.shared.context.check()?;
         let mut state = self.shared.state.lock().unwrap();
         if token.0 <= state.completed {
             drop(state);
-            self.shared.poll()?;
+            self.shared.poll_with_budget(None)?;
             return Ok(true);
         }
         if token.0 >= state.next {
@@ -331,7 +337,7 @@ impl Queue {
                 .map(|s| s.fence)
             else {
                 drop(state);
-                self.shared.poll()?;
+                self.shared.poll_with_budget(None)?;
                 return Ok(true);
             };
             state.begin_fence_wait(fence);
@@ -349,7 +355,7 @@ impl Queue {
             return Ok(false);
         }
         context.result(result)?;
-        self.shared.poll()?;
+        self.shared.poll_with_budget(None)?;
         Ok(true)
     }
     pub(crate) fn on_complete(&mut self, token: Token, callback: Callback) {
@@ -475,6 +481,19 @@ impl Shared {
         Ok(completed)
     }
     fn poll(&self) -> Result<Token> {
+        self.poll_with_budget(Some(REAP_BUDGET_PER_POLL))
+    }
+
+    fn wait_idle(&self) -> Result<()> {
+        self.context.check()?;
+        self.context
+            .result(unsafe { self.context.device.device_wait_idle() })?;
+        let _ = self.poll_with_budget(None)?;
+        self.context.reap(u64::MAX);
+        Ok(())
+    }
+
+    fn poll_with_budget(&self, budget: Option<usize>) -> Result<Token> {
         self.context.check()?;
         let _reaping = self.context.reaping.lock().unwrap();
         let mut retired_resources = Vec::new();
@@ -530,7 +549,7 @@ impl Shared {
                 false
             }
         });
-        self.context.reap_locked(completed);
+        self.context.reap_locked(completed, budget);
         Ok(Token(completed))
     }
 }

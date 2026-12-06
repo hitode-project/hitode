@@ -335,8 +335,9 @@ fn mip_dirty_expansion_waits_for_last_lock_and_failed_storage_read_can_be_retrie
     lock(&mut m, texture, 0, 0, 0);
     let page = storage & !4095;
     m.cpu.protect(page, 4096, Prot(0)).unwrap();
+    okay(unlock(&mut m, texture, 0));
     assert!(matches!(
-        unlock(&mut m, texture, 0),
+        dirty::flush(&mut env(&mut m), texture),
         Outcome::Return(INVALID)
     ));
     assert!(
@@ -345,7 +346,7 @@ fn mip_dirty_expansion_waits_for_last_lock_and_failed_storage_read_can_be_retrie
             .is_some()
     );
     m.cpu.protect(page, 4096, Prot::RW).unwrap();
-    okay(unlock(&mut m, texture, 0));
+    okay(dirty::flush(&mut env(&mut m), texture));
     assert!(
         resources::resource(&env(&mut m), texture)
             .unwrap()
@@ -366,6 +367,7 @@ fn partial_locks_upload_only_their_rectangle_and_scale_to_sublevels() {
     okay(unlock(&mut m, texture, 0));
     okay(unlock(&mut m, texture, 1));
     okay(unlock(&mut m, texture, 2));
+    okay(dirty::flush(&mut env(&mut m), texture));
     // Bytes outside the locked rectangle change too, but only the rectangle
     // is marked, so the GPU keeps the earlier texels around it.
     let storage = resources::resource(&env(&mut m), texture).unwrap().storage;
@@ -407,7 +409,8 @@ fn busy_upload_preserves_new_marks_and_cancellation_releases_only_the_reservatio
         m.ext.get::<State>().gpu.as_ref().unwrap(),
     )
     .unwrap();
-    let Outcome::Block { then, .. } = add_rect(&mut m, texture, 0) else {
+    okay(add_rect(&mut m, texture, 0));
+    let Outcome::Block { then, .. } = dirty::flush(&mut env(&mut m), texture) else {
         panic!("paused GPU must wait");
     };
     okay(add_rect(&mut m, texture, 0)); // Must survive the older pending upload.
@@ -432,7 +435,8 @@ fn busy_upload_preserves_new_marks_and_cancellation_releases_only_the_reservatio
         m.ext.get::<State>().gpu.as_ref().unwrap(),
     )
     .unwrap();
-    let outcome = add_rect(&mut m, texture, 0);
+    okay(add_rect(&mut m, texture, 0));
+    let outcome = dirty::flush(&mut env(&mut m), texture);
     assert!(matches!(outcome, Outcome::Block { .. }));
     super::super::cancel_pending(&mut m);
     drop(outcome);
@@ -445,7 +449,7 @@ fn busy_upload_preserves_new_marks_and_cancellation_releases_only_the_reservatio
     }
     assert_eq!(m.sys.objects.object_count(), objects);
     assert!(m.ext.get::<State>().pending.is_empty());
-    okay(unlock(&mut m, texture, 0));
+    okay(dirty::flush(&mut env(&mut m), texture));
     assert_eq!(release(&mut env(&mut m), texture), 0);
 }
 
@@ -1128,6 +1132,7 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     assert_eq!(locked.Pitch, 256);
     m.cpu.write(locked.pBits, &pattern).unwrap();
     okay(unlock(&mut m, large, 0));
+    okay(dirty::flush(&mut env(&mut m), large));
     let probe1 = resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe;
     assert!(probe1.is_some());
 
@@ -1135,6 +1140,7 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     let locked = lock(&mut m, large, 0, 0, 0);
     m.cpu.write(locked.pBits, &pattern).unwrap();
     okay(unlock(&mut m, large, 0));
+    okay(dirty::flush(&mut env(&mut m), large));
     let probe2 = resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe;
     assert!(probe2.is_some() && probe2 != probe1);
 
@@ -1143,6 +1149,7 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     let locked = lock(&mut m, large, 0, 0, 0);
     m.cpu.write(locked.pBits, &pattern).unwrap();
     okay(unlock(&mut m, large, 0));
+    okay(dirty::flush(&mut env(&mut m), large));
     assert_eq!(
         resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe,
         probe2
@@ -1162,6 +1169,7 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
     let locked = lock(&mut m, large, 0, partial, 0);
     m.cpu.write(locked.pBits, &[0x44u8; 32 * 4]).unwrap();
     okay(unlock(&mut m, large, 0));
+    okay(dirty::flush(&mut env(&mut m), large));
     assert_eq!(
         resources::resource(&env(&mut m), large).unwrap().levels[0].upload_probe,
         None
@@ -1169,4 +1177,93 @@ fn large_whole_texture_probe_tracks_changes_and_resets_on_partial_upload() {
 
     assert_eq!(release(&mut env(&mut m), small), 0);
     assert_eq!(release(&mut env(&mut m), large), 0);
+}
+
+// spec: GFX-SAMPLER-3, DEV-UPDATE-4
+#[test]
+fn repeated_unlock_and_add_dirty_rect_coalesce_until_bind_and_preserve_locked_draw_semantics() {
+    let (mut m, device_pointer) = machine(true);
+    let tex = texture(&mut m, device_pointer, 1, 1);
+    let tex_img = image(&mut m, tex, 0);
+
+    // Three separate UnlockRect / AddDirtyRect updates while unbound must coalesce
+    // into zero recorded commands until bind/draw.
+    let commands_before = m.ext.get::<State>().frames.recorded_commands;
+    let r1 = packet(
+        &mut m,
+        RECT {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        },
+    );
+    let l1 = lock(&mut m, tex, 0, r1, 0);
+    m.cpu.write(l1.pBits, &[0x11; 8]).unwrap();
+    m.cpu.write(l1.pBits + l1.Pitch as u32, &[0x11; 8]).unwrap();
+    okay(unlock(&mut m, tex, 0));
+
+    let r2 = packet(
+        &mut m,
+        RECT {
+            left: 2,
+            top: 2,
+            right: 4,
+            bottom: 4,
+        },
+    );
+    let l2 = lock(&mut m, tex, 0, r2, 0);
+    m.cpu.write(l2.pBits, &[0x22; 8]).unwrap();
+    m.cpu.write(l2.pBits + l2.Pitch as u32, &[0x22; 8]).unwrap();
+    okay(unlock(&mut m, tex, 0));
+
+    okay(add_rect(&mut m, tex, r1));
+    assert_eq!(
+        m.ext.get::<State>().frames.recorded_commands,
+        commands_before,
+        "repeated UnlockRect/AddDirtyRect must coalesce before bind/draw"
+    );
+
+    // Binding the texture flushes the coalesced dirty union in ONE upload command.
+    okay(call(
+        &mut m,
+        "IDirect3DDevice9::SetTexture",
+        &[device_pointer, 0, tex],
+    ));
+    assert_eq!(
+        m.ext.get::<State>().frames.recorded_commands,
+        commands_before + 1,
+        "SetTexture must flush coalesced updates as a single upload"
+    );
+    let gpu_pixels = pixels(&mut m, &tex_img);
+    assert_eq!(&gpu_pixels[0..8], &[0x11; 8]);
+    assert_eq!(&gpu_pixels[40..48], &[0x22; 8]);
+
+    // GFX-SAMPLER-3 with already-bound texture: Lock->write 255->Unlock->Lock->write 0->Draw
+    // MUST still sample 255 (the last unlocked contents), then 0 after the second Unlock.
+    let target = attach_target(&mut m, device_pointer);
+    okay(call(
+        &mut m,
+        "IDirect3DDevice9::SetFVF",
+        &[device_pointer, 0x144],
+    ));
+    let l = lock(&mut m, tex, 0, 0, 0);
+    m.cpu.write(l.pBits, &[255u8; 64]).unwrap();
+    okay(unlock(&mut m, tex, 0));
+    let l = lock(&mut m, tex, 0, 0, 0);
+    m.cpu.write(l.pBits, &[0u8; 64]).unwrap();
+    okay(draw_quad(&mut m, device_pointer));
+    let drawn = pixels(&mut m, &target);
+    assert!(drawn.as_chunks::<4>().0.iter().all(|p| p[..3] == [255; 3]));
+    okay(unlock(&mut m, tex, 0));
+    okay(draw_quad(&mut m, device_pointer));
+    let drawn = pixels(&mut m, &target);
+    assert!(drawn.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
+
+    okay(call(
+        &mut m,
+        "IDirect3DDevice9::SetTexture",
+        &[device_pointer, 0, 0],
+    ));
+    assert_eq!(release(&mut env(&mut m), tex), 0);
 }

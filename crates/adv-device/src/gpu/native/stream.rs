@@ -187,6 +187,7 @@ struct State {
     closed: bool,
     consumer_closed: bool,
     poked: bool,
+    retired_epoch: u64,
     captures: Vec<crate::frame::CaptureReply>,
 }
 
@@ -198,6 +199,7 @@ struct Shared {
     /// whose ring is full can reserve again.
     retired: Condvar,
     completed: std::sync::atomic::AtomicU64,
+    retired_epoch: std::sync::atomic::AtomicU64,
     #[cfg(feature = "graphics-counters")]
     traffic: Traffic,
     #[cfg(feature = "test-support")]
@@ -223,6 +225,7 @@ pub(crate) fn channel(ring: Ring) -> (Producer, Consumer) {
             chunk: Chunk::default(),
             ring,
             small: None,
+            chunk_generation: 0,
         },
         Consumer { shared },
     )
@@ -299,9 +302,15 @@ pub(crate) struct Producer {
     ring: Ring,
     /// The chunk's span for small data and its next free byte.
     small: Option<(u16, u64)>,
+    /// Incremented whenever the active chunk is handed off; cached `Bytes`
+    /// handles are valid only while this generation matches.
+    chunk_generation: u64,
 }
 
 impl Producer {
+    pub fn chunk_generation(&self) -> u64 {
+        self.chunk_generation
+    }
     /// Append a command. Chunks go to the owner when full, at frame and
     /// readback boundaries, and at a target change while the owner is idle.
     pub fn push(&mut self, command: Command) {
@@ -479,6 +488,10 @@ impl Producer {
 
     fn span(&mut self, size: u64, align: u64) -> adv_gpu::Result<u16> {
         let span = loop {
+            let before = self
+                .shared
+                .retired_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
             match self.ring.reserve(size, align) {
                 Ok(span) => break span,
                 Err(adv_gpu::Error::Busy) => {
@@ -487,7 +500,7 @@ impl Producer {
                     }
                     // The ring is in flight or held by recorded commands: have
                     // the owner submit everything, then wait for completions.
-                    self.wait();
+                    self.wait_since(before);
                 }
                 Err(error) => return Err(error),
             }
@@ -496,13 +509,13 @@ impl Producer {
         Ok((self.chunk.spans.len() - 1) as u16)
     }
 
-    pub fn wait(&mut self) {
+    fn wait_since(&mut self, before: u64) {
         self.push(Command::Submit);
         let state = self.shared.state.lock().unwrap();
         drop(
             self.shared
                 .retired
-                .wait_timeout(state, std::time::Duration::from_millis(1))
+                .wait_while(state, |s| !s.consumer_closed && s.retired_epoch == before)
                 .unwrap(),
         );
     }
@@ -517,6 +530,7 @@ impl Producer {
         }
         drop(state);
         self.small = None;
+        self.chunk_generation = self.chunk_generation.wrapping_add(1);
     }
 }
 
@@ -582,9 +596,14 @@ impl Consumer {
 
     /// Submissions completed: a producer waiting for ring space may retry.
     pub fn retired(&self, completed: adv_gpu::Token) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.retired_epoch = state.retired_epoch.wrapping_add(1);
         self.shared
             .completed
             .store(completed.0, std::sync::atomic::Ordering::Release);
+        self.shared
+            .retired_epoch
+            .store(state.retired_epoch, std::sync::atomic::Ordering::Release);
         self.shared.retired.notify_all();
     }
 }
@@ -630,15 +649,20 @@ impl Gate {
     pub fn completed(&self) -> u64 {
         self.0.completed.load(std::sync::atomic::Ordering::Acquire)
     }
+    pub fn retired_epoch(&self) -> u64 {
+        self.0
+            .retired_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn consumer_closed(&self) -> bool {
         self.0.state.lock().unwrap().consumer_closed
     }
-    pub fn wait_retired(&self) {
+    pub fn wait_retired_since(&self, before: u64) {
         let state = self.0.state.lock().unwrap();
         drop(
             self.0
                 .retired
-                .wait_timeout(state, std::time::Duration::from_millis(1))
+                .wait_while(state, |s| !s.consumer_closed && s.retired_epoch == before)
                 .unwrap(),
         );
     }

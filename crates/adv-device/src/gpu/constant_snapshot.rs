@@ -89,6 +89,19 @@ impl ConstantSnapshot {
             Storage::Block(_) => std::mem::size_of::<ConstantBlock>(),
         }
     }
+
+    /// Bit-exact equality over the active registers in `usage`, with an O(1)
+    /// pointer fast path when both snapshots share backing storage.
+    pub fn eq_for_usage(&self, other: &Self, usage: ConstantUsage) -> bool {
+        match (&self.0, &other.0) {
+            (Storage::Packed(a), Storage::Packed(b)) if Arc::ptr_eq(a, b) => return true,
+            (Storage::Block(a), Storage::Block(b)) if Arc::ptr_eq(a, b) => return true,
+            _ => {}
+        }
+        self.ranges(usage)
+            .zip(other.ranges(usage))
+            .all(|((_, a), (_, b))| a == b)
+    }
 }
 impl Default for ConstantSnapshot {
     fn default() -> Self {

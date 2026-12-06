@@ -255,6 +255,13 @@ fn release(env: &mut Env<'_>, this: GuestPtr<()>, dc: Handle) -> Outcome {
                 return Outcome::Return(INVALID);
             }
             let outcome = readback::unlock_internal(env, this);
+            let outcome = recording::follow(env, outcome, move |env| {
+                if let Some(container) = resources::container_pointer(env, this.addr()) {
+                    dirty::flush(env, container)
+                } else {
+                    Outcome::Return(0)
+                }
+            });
             released(env, lease.owner, outcome)
         }),
     )

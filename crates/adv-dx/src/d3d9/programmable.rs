@@ -63,7 +63,8 @@ impl ProgramCache {
     }
 
     fn insert(&mut self, key: ProgramKey, program: Program, program_key: u128) {
-        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 1024;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
         let size = program.source().len();
         if size > MAX_BYTES {
             return;
@@ -77,7 +78,7 @@ impl ProgramCache {
             *last_used = stamp;
             return;
         }
-        while self.entries.len() == 256 || self.bytes + size > MAX_BYTES {
+        while self.entries.len() == MAX_ENTRIES || self.bytes + size > MAX_BYTES {
             let oldest = self
                 .entries
                 .iter()
@@ -812,17 +813,21 @@ mod cache_tests {
     #[test]
     fn program_cache_lru_keeps_hot_entry_and_evicts_least_recently_used() {
         let mut cache = ProgramCache::default();
-        for i in 0..256u32 {
+        for i in 0..1024u32 {
             let prog = Program::new(Arc::from(format!("// shader {i}")), Vec::new());
             cache.insert(key(i), prog, u128::from(i));
         }
-        assert_eq!(cache.entries.len(), 256);
+        assert_eq!(cache.entries.len(), 1024);
         // Refresh key(0); key(1) becomes the least recently used entry.
         assert_eq!(cache.get(&key(0)).unwrap().1, 0);
-        cache.insert(key(256), Program::new(Arc::from("// new"), Vec::new()), 256);
-        assert_eq!(cache.entries.len(), 256);
+        cache.insert(
+            key(1024),
+            Program::new(Arc::from("// new"), Vec::new()),
+            1024,
+        );
+        assert_eq!(cache.entries.len(), 1024);
         assert!(cache.get(&key(0)).is_some());
         assert!(cache.get(&key(1)).is_none());
-        assert!(cache.get(&key(256)).is_some());
+        assert!(cache.get(&key(1024)).is_some());
     }
 }
