@@ -1100,9 +1100,27 @@ mod tests {
     // spec: NT-FILE-1
     #[test]
     fn cached_read_access_skips_get_file_info_and_invalidates_on_close() {
-        if adv_wineserver::started() {
-            return;
-        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file::io::tests::cached_read_access_subprocess",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn subprocess fixture");
+        assert!(
+            output.status.success(),
+            "subprocess failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture: one Wine server per process"]
+    fn cached_read_access_subprocess() {
         let root = std::env::temp_dir().join(format!("adv-nt-read-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let install = root.join("install");
