@@ -126,7 +126,7 @@ impl Vm {
                 return None;
             }
         }
-        (cursor.checked_sub(DYN_START)? >= size).then_some(cursor - size)
+        (cursor.checked_sub(DYN_START)? >= size).then(|| cursor - size)
     }
 
     /// The highest free granule-aligned range of `size` bytes inside `[DYN_START, DYN_END)`.
@@ -630,6 +630,7 @@ mod tests {
     #[test]
     fn find_top_free_never_crosses_below_dyn_start() {
         let mut vm = Vm::new();
+        assert_eq!(vm.find_top_free(0x7100_0000), None);
         assert!(vm.reserve_at(0x1000, PAGE));
         assert!(vm.reserve_at(DYN_START + GRANULE, DYN_END - (DYN_START + GRANULE)));
         assert_eq!(vm.find_top_free(GRANULE), Some(DYN_START));

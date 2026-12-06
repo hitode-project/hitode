@@ -1372,14 +1372,28 @@ impl SourceDecoder {
             } => {
                 let mut samples = Vec::new();
                 for packet in data.chunks(*block_align) {
-                    for frame in decoder.decode(packet, None).map_err(|e| e.to_string())? {
+                    let frames = match decoder.decode(packet, None) {
+                        Ok(frames) => frames,
+                        Err(error) => {
+                            decoder.reset();
+                            return Err(error.to_string());
+                        }
+                    };
+                    for frame in frames {
                         if let crate::media::Decoded::Audio(frame) = frame {
                             samples.extend_from_slice(&frame.samples);
                         }
                     }
                 }
                 if eos {
-                    for frame in decoder.drain().map_err(|e| e.to_string())? {
+                    let frames = match decoder.drain() {
+                        Ok(frames) => frames,
+                        Err(error) => {
+                            decoder.reset();
+                            return Err(error.to_string());
+                        }
+                    };
+                    for frame in frames {
                         if let crate::media::Decoded::Audio(frame) = frame {
                             samples.extend_from_slice(&frame.samples);
                         }

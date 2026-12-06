@@ -1696,27 +1696,36 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
             return Ok(None);
         }
         let data = bytes(env, descriptor[2], descriptor[1] as usize)?;
-        let eos = descriptor[0] & 0x40 != 0;
-        let drain = eos || descriptor[7] != 0;
-        let mut samples = {
-            let voice = env.ext.get_mut::<State>().voices.get_mut(&this).unwrap();
-            match &mut voice.decoder {
-                Some(decoder) => decoder.decode_with_format(&voice.format, &data, drain)?,
-                None => {
-                    let mut decoder = device::SourceDecoder::new(&voice.format)?;
-                    let samples = decoder.decode_buffer(&data, drain)?;
-                    voice.decoder = Some(decoder);
-                    samples
-                }
-            }
-        };
-        let voice = &env.ext.get::<State>().voices[&this];
         let wma = if args[2] == 0 {
             Vec::new()
         } else {
             let count = read(env, args[2] + 4)?;
             bytes(env, read(env, args[2])?, count as usize * 4)?
         };
+        // Reject descriptor-only parameter errors before decoding, and always
+        // drain+flush each submitted buffer on the persistent per-voice decoder
+        // so every buffer owns its complete PCM (preserving PlayBegin/PlayLength,
+        // pBufferWMA truncation, and OnBufferEnd timing) and rejected calls leave
+        // no residual codec history.
+        if (descriptor[7] == 0 && (descriptor[5] != 0 || descriptor[6] != 0))
+            || (descriptor[4] != 0 && descriptor[3].checked_add(descriptor[4]).is_none())
+            || (descriptor[6] != 0 && descriptor[5].checked_add(descriptor[6]).is_none())
+        {
+            return Ok(None);
+        }
+        let mut samples = {
+            let voice = env.ext.get_mut::<State>().voices.get_mut(&this).unwrap();
+            match &mut voice.decoder {
+                Some(decoder) => decoder.decode_with_format(&voice.format, &data, true)?,
+                None => {
+                    let mut decoder = device::SourceDecoder::new(&voice.format)?;
+                    let samples = decoder.decode_buffer(&data, true)?;
+                    voice.decoder = Some(decoder);
+                    samples
+                }
+            }
+        };
+        let voice = &env.ext.get::<State>().voices[&this];
         if let Some(cumulative) = wma.as_chunks::<4>().0.last() {
             let bits = u16::from_le_bytes(voice.format[14..16].try_into().unwrap());
             samples.truncate(u32::from_le_bytes(*cumulative) as usize / (usize::from(bits) / 8));

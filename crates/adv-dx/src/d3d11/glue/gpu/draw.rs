@@ -727,7 +727,7 @@ fn slots_for(
                             .set(binding, StorageBinding::ImageAlias(alias));
                     }
                     (backing @ (Backing::Image(_) | Backing::Blocks(_)), _) => {
-                        let view = backing.view(&execution(env.ext)?.gpu, &view.desc)?;
+                        let view = stage_backing_view(env, view.resource, &backing, &view.desc)?;
                         if location.group == 1 {
                             slots.images.set(binding, view);
                         } else {

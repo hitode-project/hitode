@@ -1557,6 +1557,21 @@ fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
     }
 }
 
+pub(super) fn stage_backing_view(
+    env: &mut Env<'_>,
+    resource: u32,
+    backing: &Backing,
+    view: &View,
+) -> Result<ImageView, Error> {
+    let (resolved, uploads) = backing.view_staged(&execution(env.ext)?.gpu, view)?;
+    for upload in uploads {
+        let write = key(env, resource, upload.subresource);
+        let extent = extent_rect([upload.extent[0], upload.extent[1], 1]);
+        execution(env.ext)?.append(Command::Transfer(upload.transfer), extent, None, write)?;
+    }
+    Ok(resolved)
+}
+
 fn image_view(
     env: &mut Env<'_>,
     pointer: u32,
@@ -1586,7 +1601,7 @@ fn image_view(
         };
         staging_access(env, resource, desc, subresource, &backing, access)?;
     }
-    Ok((backing.view(&execution(env.ext)?.gpu, &view)?, key))
+    Ok((stage_backing_view(env, resource, &backing, &view)?, key))
 }
 
 fn view_rect(view: &ImageView) -> Rect {

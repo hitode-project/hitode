@@ -1471,6 +1471,12 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
         synth.active = false;
         synth.events.clear();
         synth.clock_anchor = None;
+        if let Some(engine) = synth.primary_engine.as_mut() {
+            for &mut (slot, ref mut running) in synth.group_slots.values_mut() {
+                let _ = engine.event_group(slot, MidiEvent::Silence);
+                *running = 0;
+            }
+        }
         for gs in synth.synths.values_mut() {
             let _ = gs.engine.event(MidiEvent::Silence);
             gs.running = 0;
@@ -2581,6 +2587,53 @@ mod tests {
                 Outcome::Call { .. } => {}
                 _ => panic!("expected COM clock refresh after cache expiry"),
             }
+
+            // Holding a note in primary_engine (group 1) then calling Activate(FALSE)
+            // must silence the primary engine slot and clear its running status.
+            let synth = env
+                .ext
+                .get_mut::<State>()
+                .synths
+                .get_mut(&synth_ptr)
+                .unwrap();
+            apply_event(synth, 1, MidiEvent::Short(0xc0)).unwrap();
+            apply_event(synth, 1, MidiEvent::Short(0x0064_4590)).unwrap();
+            assert_eq!(synth.group_slots[&1].1, 0x90);
+            let mut active_pcm = Vec::new();
+            synth
+                .primary_engine
+                .as_mut()
+                .unwrap()
+                .render_into(1024, &mut active_pcm);
+            assert!(active_pcm.iter().any(|&v| v.abs() > 0.001));
+
+            assert!(matches!(
+                synth_activate(&mut env, synth_ptr, 0),
+                Outcome::Return(S_OK)
+            ));
+            let synth = env
+                .ext
+                .get_mut::<State>()
+                .synths
+                .get_mut(&synth_ptr)
+                .unwrap();
+            assert_eq!(synth.group_slots[&1].1, 0);
+            // Drain oxisynth's reverb tail (~0.5s), then verify the held note is
+            // gone (an unsilenced held note would keep ringing well above 0.01).
+            synth
+                .primary_engine
+                .as_mut()
+                .unwrap()
+                .render_into(22050, &mut active_pcm);
+            synth
+                .primary_engine
+                .as_mut()
+                .unwrap()
+                .render_into(1024, &mut active_pcm);
+            assert!(
+                active_pcm.iter().all(|&v| v.abs() < 0.001),
+                "deactivated primary_engine group must not keep ringing"
+            );
         }
     }
 }

@@ -119,8 +119,8 @@ impl Probes {
         }
     }
 
-    fn sync(&mut self) {
-        let global = (REVISION.get(), adv_wineserver::names_revision());
+    fn sync_with(&mut self, names_rev: u64) {
+        let global = (REVISION.get(), names_rev);
         if self.revision != global {
             self.names.clear();
             self.by_file.clear();
@@ -158,12 +158,20 @@ impl Probes {
     }
 
     pub(crate) fn get(&mut self, key: &Key) -> Option<Found> {
-        self.sync();
+        self.get_at(key, adv_wineserver::names_revision())
+    }
+
+    fn get_at(&mut self, key: &Key, names_rev: u64) -> Option<Found> {
+        self.sync_with(names_rev);
         self.names.get(key).cloned()
     }
 
     pub(crate) fn insert(&mut self, since: Revision, key: Key, found: Found) {
-        self.sync();
+        self.insert_at(since, key, found, adv_wineserver::names_revision());
+    }
+
+    fn insert_at(&mut self, since: Revision, key: Key, found: Found, names_rev: u64) {
+        self.sync_with(names_rev);
         if self.revision != (since.0, since.1) || self.file_revision != since.2 {
             return;
         }
@@ -263,45 +271,55 @@ mod tests {
 
         let mut proc1 = Probes::default();
         let mut proc2 = Probes::default();
-        let rev = revision();
+        // Pin the process-global wineserver names revision so concurrent tests
+        // mutating the filesystem cannot wipe these caches mid-assertion.
+        const NAMES_REV: u64 = 0;
+        let rev = (REVISION.get(), NAMES_REV, FILE_REVISION.get());
         for probes in [&mut proc1, &mut proc2] {
-            probes.insert(
+            probes.insert_at(
                 rev,
                 key_a1.clone(),
                 Ok((path_a.clone(), meta_a.clone(), meta_a.clone())),
+                NAMES_REV,
             );
-            probes.insert(
+            probes.insert_at(
                 rev,
                 key_a2.clone(),
                 Ok((path_a.clone(), meta_a.clone(), meta_a.clone())),
+                NAMES_REV,
             );
-            probes.insert(
+            probes.insert_at(
                 rev,
                 key_b.clone(),
                 Ok((path_b.clone(), meta_b.clone(), meta_b.clone())),
+                NAMES_REV,
             );
-            probes.insert(rev, key_missing.clone(), Err(0xc000_0034));
+            probes.insert_at(rev, key_missing.clone(), Err(0xc000_0034), NAMES_REV);
         }
 
         // Writing file A invalidates every spelling of file A in both processes,
         // while preserving unrelated file B and missing-file probes.
         invalidate_file(meta_a.dev(), meta_a.ino());
         for probes in [&mut proc1, &mut proc2] {
-            assert!(probes.get(&key_a1).is_none());
-            assert!(probes.get(&key_a2).is_none());
-            assert!(probes.get(&key_b).is_some());
-            assert!(probes.get(&key_missing).is_some());
+            assert!(probes.get_at(&key_a1, NAMES_REV).is_none());
+            assert!(probes.get_at(&key_a2, NAMES_REV).is_none());
+            assert!(probes.get_at(&key_b, NAMES_REV).is_some());
+            assert!(probes.get_at(&key_missing, NAMES_REV).is_some());
         }
 
         // A probe overtaken by a scoped file write is not kept.
-        let since = revision();
+        let since = (REVISION.get(), NAMES_REV, FILE_REVISION.get());
         invalidate_file(meta_b.dev(), meta_b.ino());
-        proc1.insert(
+        proc1.insert_at(
             since,
             key_b.clone(),
             Ok((path_b.clone(), meta_b.clone(), meta_b.clone())),
+            NAMES_REV,
         );
-        assert!(proc1.get(&key_b).is_none());
+        assert!(proc1.get_at(&key_b, NAMES_REV).is_none());
+
+        // A global wineserver names revision bump still clears all remaining probes.
+        assert!(proc2.get_at(&key_missing, NAMES_REV + 1).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

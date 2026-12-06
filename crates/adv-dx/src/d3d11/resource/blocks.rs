@@ -6,6 +6,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// A decoded BC subresource upload queued into the caller's command recording so
+/// updates execute in strict draw order rather than ahead of recorded draws.
+pub struct StagedUpload {
+    pub subresource: u32,
+    pub extent: [u32; 2],
+    pub transfer: adv_device::gpu::ModernTransfer,
+}
+
 #[derive(Clone)]
 pub struct Blocks {
     desc: Texture,
@@ -72,7 +80,11 @@ impl Blocks {
         }
     }
 
-    pub fn view(&self, gpu: &Gpu, view: &View) -> Result<ImageView, Error> {
+    pub fn view_staged(
+        &self,
+        gpu: &Gpu,
+        view: &View,
+    ) -> Result<(ImageView, Vec<StagedUpload>), Error> {
         let mut data = self.data.lock().unwrap();
         let format = view.format();
         let bc = native_format(format).unwrap();
@@ -112,6 +124,7 @@ impl Blocks {
             decoded_subresources,
         } = &mut *data;
         let cached = views.get_mut(&format).unwrap();
+        let mut uploads = Vec::new();
         for (subresource, dirty) in cached.dirty.iter_mut().enumerate() {
             if !*dirty {
                 continue;
@@ -123,11 +136,15 @@ impl Blocks {
                 let row = pixels.len() as u32 / (extent.height * extent.depth_or_layers);
                 let source =
                     transfer_buffer(gpu, row, extent.height, extent.depth_or_layers, &pixels)?;
-                gpu.transfer(adv_device::gpu::ModernTransfer::UploadStaged {
-                    source,
-                    rows: extent.height,
-                    destination,
-                })?;
+                uploads.push(StagedUpload {
+                    subresource: subresource as u32,
+                    extent: [extent.width, extent.height],
+                    transfer: adv_device::gpu::ModernTransfer::UploadStaged {
+                        source,
+                        rows: extent.height,
+                        destination,
+                    },
+                });
                 #[cfg(test)]
                 {
                     *decoded_subresources += 1;
@@ -135,7 +152,8 @@ impl Blocks {
             }
             *dirty = false;
         }
-        image_view(&cached.image, view, cached.image.desc().format)
+        let image_view = image_view(&cached.image, view, cached.image.desc().format)?;
+        Ok((image_view, uploads))
     }
 
     fn layout(&self, subresource: u32, at: [u32; 3], extent: [u32; 3]) -> BlockRows {
@@ -270,7 +288,11 @@ mod tests {
         blocks.write(2, [0, 0, 0], [4, 4, 1], &blue);
         blocks.write(3, [0, 0, 0], [2, 2, 1], &white);
 
-        assert!(blocks.view(&gpu, &view).is_ok());
+        let (_, uploads) = blocks.view_staged(&gpu, &view).ok().expect("staged view");
+        assert_eq!(uploads.len(), 4);
+        for upload in uploads {
+            gpu.transfer(upload.transfer).unwrap();
+        }
         let (image_id_initial, decoded_initial) = {
             let data = blocks.data.lock().unwrap();
             (data.views[&71].image.id(), data.decoded_subresources)
@@ -278,16 +300,29 @@ mod tests {
         assert_eq!(decoded_initial, 4);
 
         // Second view with no writes must decode zero additional subresources.
-        assert!(blocks.view(&gpu, &view).is_ok());
+        let (_, uploads) = blocks.view_staged(&gpu, &view).ok().expect("staged view");
+        assert!(uploads.is_empty());
         assert_eq!(blocks.data.lock().unwrap().decoded_subresources, 4);
 
         // Update ONLY subresource 1 (layer 0, mip 1) to yellow.
         blocks.write(1, [0, 0, 0], [2, 2, 1], &yellow);
-        assert!(blocks.view(&gpu, &view).is_ok());
+        let (_, uploads) = blocks.view_staged(&gpu, &view).ok().expect("staged view");
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].subresource, 1);
         let (image_after, decoded_after) = {
             let data = blocks.data.lock().unwrap();
             (data.views[&71].image.clone(), data.decoded_subresources)
         };
+        // Before the caller submits the staged transfer in command-stream order,
+        // the GPU image still holds the prior contents (green) so earlier recorded
+        // draws never sample the later UpdateSubresource write.
+        assert_eq!(
+            read_subresource(&gpu, &image_after, 1, 0),
+            [0, 255, 0, 255].repeat(4)
+        );
+        for upload in uploads {
+            gpu.transfer(upload.transfer).unwrap();
+        }
         assert_eq!(
             image_after.id(),
             image_id_initial,

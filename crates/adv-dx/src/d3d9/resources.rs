@@ -893,12 +893,10 @@ pub(super) fn texture_lock(
     // Preserve GFX-SAMPLER-3 (draws while locked sample the last unlocked
     // contents) and D3DLOCK_NO_DIRTY_UPDATE (writes without dirty marks must
     // not overwrite deferred dirty pixels): flush pending dirty levels before
-    // lending writable guest storage when the texture is bound or NO_DIRTY_UPDATE.
-    if r.desc.Pool < 2
-        && flags & 0x10 == 0
-        && !locked(env, r)
-        && r.levels.iter().any(|l| l.dirty.is_some())
-    {
+    // granting locks on bound textures, resident read-only locks (which cannot
+    // coalesce with a new write and may be bound while locked), or writable
+    // NO_DIRTY_UPDATE locks, while keeping evicted unbound textures cold.
+    if has_cpu_dirty_storage(r) && !locked(env, r) && r.levels.iter().any(|l| l.dirty.is_some()) {
         let tex_id = com(env).identity::<Payload>(&env.sys.objects, this.addr());
         let is_bound = tex_id.is_some_and(|id| {
             matches!(
@@ -909,7 +907,9 @@ pub(super) fn texture_lock(
                 }
             )
         });
-        if flags & 0x8000 != 0 || is_bound {
+        let resident = r.levels.iter().all(|l| l.surface.is_some());
+        if is_bound || (flags & 0x10 == 0 && flags & 0x8000 != 0) || (resident && flags & 0x10 != 0)
+        {
             let outcome = dirty::flush(env, this.addr());
             return recording::follow(env, outcome, move |env| {
                 texture_lock(env, this, level, output, rectangle, flags)

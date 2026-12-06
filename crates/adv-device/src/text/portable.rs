@@ -1057,7 +1057,63 @@ fn listed(family: &str) -> bool {
 enum VerticalSubst {
     None,
     Map(HashMap<u32, u32>),
+    /// No GSUB `vert` feature (or no GSUB/morx/mort tables): apply HarfBuzz's
+    /// Unicode vertical presentation form fallback directly via the face cmap.
+    UnicodeFallback,
     CachedFallback(Mutex<HashMap<u32, GlyphId>>),
+}
+
+/// HarfBuzz / Rustybuzz Unicode vertical presentation form fallback table used
+/// when shaping `Direction::TopToBottom` on a face without a GSUB `vert` feature.
+fn unicode_vertical_fallback(c: char) -> Option<char> {
+    Some(match u32::from(c) >> 8 {
+        0x20 => match c {
+            '\u{2013}' => '\u{fe32}',
+            '\u{2014}' => '\u{fe31}',
+            '\u{2025}' => '\u{fe30}',
+            '\u{2026}' => '\u{fe19}',
+            _ => return None,
+        },
+        0x30 => match c {
+            '\u{3001}' => '\u{fe11}',
+            '\u{3002}' => '\u{fe12}',
+            '\u{3008}' => '\u{fe3f}',
+            '\u{3009}' => '\u{fe40}',
+            '\u{300a}' => '\u{fe3d}',
+            '\u{300b}' => '\u{fe3e}',
+            '\u{300c}' => '\u{fe41}',
+            '\u{300d}' => '\u{fe42}',
+            '\u{300e}' => '\u{fe43}',
+            '\u{300f}' => '\u{fe44}',
+            '\u{3010}' => '\u{fe3b}',
+            '\u{3011}' => '\u{fe3c}',
+            '\u{3014}' => '\u{fe39}',
+            '\u{3015}' => '\u{fe3a}',
+            '\u{3016}' => '\u{fe17}',
+            '\u{3017}' => '\u{fe18}',
+            _ => return None,
+        },
+        0xfe => match c {
+            '\u{fe4f}' => '\u{fe34}',
+            _ => return None,
+        },
+        0xff => match c {
+            '\u{ff01}' => '\u{fe15}',
+            '\u{ff08}' => '\u{fe35}',
+            '\u{ff09}' => '\u{fe36}',
+            '\u{ff0c}' => '\u{fe10}',
+            '\u{ff1a}' => '\u{fe13}',
+            '\u{ff1b}' => '\u{fe14}',
+            '\u{ff1f}' => '\u{fe16}',
+            '\u{ff3b}' => '\u{fe47}',
+            '\u{ff3d}' => '\u{fe48}',
+            '\u{ff3f}' => '\u{fe33}',
+            '\u{ff5b}' => '\u{fe37}',
+            '\u{ff5d}' => '\u{fe38}',
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 fn extract_single_subst(
@@ -1096,16 +1152,16 @@ fn build_vertical_subst(font: &FontRef<'_>) -> VerticalSubst {
         {
             return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
         }
-        return VerticalSubst::None;
+        return VerticalSubst::UnicodeFallback;
     };
     let Ok(script_list) = gsub.script_list() else {
-        return VerticalSubst::None;
+        return VerticalSubst::UnicodeFallback;
     };
     let Ok(feature_list) = gsub.feature_list() else {
-        return VerticalSubst::None;
+        return VerticalSubst::UnicodeFallback;
     };
     let Ok(lookup_list) = gsub.lookup_list() else {
-        return VerticalSubst::None;
+        return VerticalSubst::UnicodeFallback;
     };
     let feature_records = feature_list.feature_records();
     let global_vert_feature = feature_records
@@ -1210,7 +1266,16 @@ fn build_vertical_subst(font: &FontRef<'_>) -> VerticalSubst {
         }
     }
     if expected.is_empty() {
-        return VerticalSubst::None;
+        return if global_vert_feature.is_none() {
+            VerticalSubst::UnicodeFallback
+        } else {
+            VerticalSubst::None
+        };
+    }
+    if global_vert_feature.is_none() {
+        // Other default GSUB lookups exist without `vert`, so Rustybuzz applies
+        // Unicode vertical fallback before GSUB; delegate to the cached shaper.
+        return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
     }
     let mut composed: HashMap<u32, u32> = HashMap::new();
     for lookup_idx in expected {
@@ -1264,6 +1329,9 @@ impl Face {
             .get_or_init(|| build_vertical_subst(font));
         match subst {
             VerticalSubst::None => Ok(glyph),
+            VerticalSubst::UnicodeFallback => Ok(unicode_vertical_fallback(c)
+                .and_then(|vert| font.charmap().map(vert))
+                .unwrap_or(glyph)),
             VerticalSubst::Map(map) => Ok(map
                 .get(&glyph.to_u32())
                 .copied()
@@ -3874,6 +3942,30 @@ mod tests {
             let realized = text.font(&req).unwrap();
             check_face(&realized.primary, &sample_codes);
         }
+
+        // Verify a font with NO GSUB/morx/mort tables still applies HarfBuzz's
+        // Unicode vertical punctuation fallback (e.g. U+3002 -> U+FE12).
+        let stripped_ttf = {
+            let mut bytes =
+                include_bytes!("../../tests/fixtures/font-resource-japanese.ttf").to_vec();
+            let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            for i in 0..num_tables {
+                let off = 12 + i * 16;
+                if matches!(&bytes[off..off + 4], b"GSUB" | b"morx" | b"mort") {
+                    bytes[off..off + 4].copy_from_slice(b"XXXX");
+                }
+            }
+            bytes
+        };
+        let mut stripped_text = Text::with_font_directories(&[]);
+        stripped_text
+            .add_file_resource(&stripped_ttf, true)
+            .unwrap();
+        let mut req = font("ADV Japanese Fixture");
+        req.encoding = Encoding::Japanese;
+        let stripped = stripped_text.font(&req).unwrap();
+        assert!(stripped.primary.font().unwrap().gsub().is_err());
+        check_face(&stripped.primary, &sample_codes);
 
         // Also test against an installed macOS GSUB `vert` CJK font when present.
         #[cfg(target_os = "macos")]

@@ -8,7 +8,7 @@ use adv_device::media::{AudioFrame, CodecFormat, Decoded, PacketDecoder, VideoFr
 use adv_device::mixer::PcmBlock;
 use adv_machine::{Env, Handle, Object, Outcome, Wait};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use super::filter::{INPUT, OUTPUT, Role};
 use super::*;
@@ -128,7 +128,10 @@ impl OwnedDecoder {
     }
 }
 
-fn spawn_dmo_worker(env: &mut Env<'_>, decoder: PacketDecoder) -> Option<DmoWorker> {
+fn spawn_dmo_worker(
+    env: &mut Env<'_>,
+    decoder: PacketDecoder,
+) -> Result<DmoWorker, Box<PacketDecoder>> {
     let (job_tx, job_rx) = mpsc::channel::<DmoJob>();
     let (reply_tx, reply_rx) = mpsc::channel::<DmoReply>();
     let (recycle_in_tx, recycle_in_rx) = mpsc::sync_channel::<Vec<u8>>(4);
@@ -142,12 +145,22 @@ fn spawn_dmo_worker(env: &mut Env<'_>, decoder: PacketDecoder) -> Option<DmoWork
         manual_reset: true,
         signaled: false,
     });
-    let owned = OwnedDecoder(decoder);
+    let decoder_slot = Arc::new(Mutex::new(Some(OwnedDecoder(decoder))));
+    let worker_slot = Arc::clone(&decoder_slot);
     let spawned = std::thread::Builder::new()
         .name("dmo-decode".into())
         .spawn(move || {
-            let mut decoder = owned.into_inner();
+            // Declared first so `notifier` drops AFTER `reply_tx` closes on every exit path.
             let notifier = worker_notify;
+            let reply_tx = reply_tx;
+            let Some(mut decoder) = worker_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+                .map(OwnedDecoder::into_inner)
+            else {
+                return;
+            };
             let convert_frames = |frames: Vec<Decoded>,
                                   video_mt: Option<&MediaType>,
                                   recycle_out_rx: &mpsc::Receiver<Vec<u8>>|
@@ -217,9 +230,15 @@ fn spawn_dmo_worker(env: &mut Env<'_>, decoder: PacketDecoder) -> Option<DmoWork
         });
     if spawned.is_err() {
         env.sys.objects.close(wake);
-        return None;
+        let decoder = decoder_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+            .expect("decoder unconsumed on thread spawn failure")
+            .into_inner();
+        return Err(Box::new(decoder));
     }
-    Some(DmoWorker {
+    Ok(DmoWorker {
         tx: job_tx,
         rx: reply_rx,
         recycle_in: recycle_in_rx,
@@ -887,13 +906,20 @@ fn ensure_dmo_worker(env: &mut Env<'_>, filter: u32) {
         Some(d) if d.worker.is_none() => d.decoder.take(),
         _ => None,
     };
-    if let Some(decoder) = decoder
-        && let Some(worker) = spawn_dmo_worker(env, decoder)
-    {
-        if let Some(d) = dmo(env, filter) {
-            d.worker = Some(worker);
-        } else {
-            env.sys.objects.close(worker.wake);
+    if let Some(decoder) = decoder {
+        match spawn_dmo_worker(env, decoder) {
+            Ok(worker) => {
+                if let Some(d) = dmo(env, filter) {
+                    d.worker = Some(worker);
+                } else {
+                    env.sys.objects.close(worker.wake);
+                }
+            }
+            Err(decoder) => {
+                if let Some(d) = dmo(env, filter) {
+                    d.decoder = Some(*decoder);
+                }
+            }
         }
     }
 }

@@ -5317,7 +5317,9 @@ mod tests {
 
         let pool = Pool::with_limit(4).expect("4-worker pool");
         assert_eq!(pool.idle(), 4);
-        let barrier = Arc::new(Barrier::new(4));
+        // 5-party barrier (4 workers + main thread) keeps all 4 workers occupied
+        // until the saturation check finishes, then proves all 4 wake concurrently.
+        let barrier = Arc::new(Barrier::new(5));
         let (tx, rx) = sync_channel(4);
         for _ in 0..4 {
             let barrier = barrier.clone();
@@ -5328,8 +5330,9 @@ mod tests {
                 tx.send(std::thread::current().id()).unwrap();
             }))));
         }
-        // Pool is saturated until workers finish.
+        // Pool is guaranteed saturated while workers are held at the barrier.
         assert!(!pool.submit(Job::Probe(Box::new(|| {}))));
+        barrier.wait();
         let mut threads = HashSet::new();
         for _ in 0..4 {
             threads.insert(

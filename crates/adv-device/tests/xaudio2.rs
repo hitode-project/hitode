@@ -295,6 +295,22 @@ fn adpcm_and_xwma_decode_to_host_pcm() {
     assert_eq!(persistent.open_count(), 1);
     assert!(!replay.is_empty());
 
+    // Per-buffer drained decoding (used by XAudio2 SubmitSourceBuffer) yields
+    // non-empty PCM even for the first 2 WMA packets, matches stateless decode
+    // bit-for-bit, and leaves no residual codec state across retries/rejections.
+    let first_two = chunk_bytes(0..2.min(total_packets));
+    let stateless_two = decode(&format, &first_two).unwrap();
+    assert!(!stateless_two.is_empty());
+    let first_run = persistent
+        .decode_with_format(&format, &first_two, true)
+        .unwrap();
+    let retry_run = persistent
+        .decode_with_format(&format, &first_two, true)
+        .unwrap();
+    assert_eq!(persistent.open_count(), 1);
+    assert_eq!(first_run, stateless_two);
+    assert_eq!(retry_run, stateless_two);
+
     // Format change cleanly recreates the underlying codec context.
     let mut pcm_fmt = vec![0u8; 18];
     pcm_fmt[0..2].copy_from_slice(&1u16.to_le_bytes());

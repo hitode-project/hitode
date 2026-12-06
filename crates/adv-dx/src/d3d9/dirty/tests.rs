@@ -1260,6 +1260,17 @@ fn repeated_unlock_and_add_dirty_rect_coalesce_until_bind_and_preserve_locked_dr
     let drawn = pixels(&mut m, &target);
     assert!(drawn.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
 
+    // GFX-SAMPLER-3 with D3DLOCK_READONLY (0x10): Lock->write 180->Unlock->
+    // Lock(READONLY)->Draw MUST sample 180 (the last unlocked contents), not 0.
+    let l = lock(&mut m, tex, 0, 0, 0);
+    m.cpu.write(l.pBits, &[180u8; 64]).unwrap();
+    okay(unlock(&mut m, tex, 0));
+    let _ro = lock(&mut m, tex, 0, 0, 0x10);
+    okay(draw_quad(&mut m, device_pointer));
+    let drawn = pixels(&mut m, &target);
+    assert!(drawn.as_chunks::<4>().0.iter().all(|p| p[..3] == [180; 3]));
+    okay(unlock(&mut m, tex, 0));
+
     okay(call(
         &mut m,
         "IDirect3DDevice9::SetTexture",

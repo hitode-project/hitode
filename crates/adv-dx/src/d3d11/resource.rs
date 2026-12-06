@@ -161,10 +161,14 @@ impl Backing {
         Ok(Self::Image(image))
     }
 
-    pub fn view(&self, gpu: &Gpu, view: &View) -> Result<ImageView, Error> {
+    pub fn view_staged(
+        &self,
+        gpu: &Gpu,
+        view: &View,
+    ) -> Result<(ImageView, Vec<blocks::StagedUpload>), Error> {
         let image = match self {
             Self::Image(image) => image,
-            Self::Blocks(blocks) => return blocks.view(gpu, view),
+            Self::Blocks(blocks) => return blocks.view_staged(gpu, view),
             Self::Buffer(_) | Self::Constant(_) => return Err(Error::InvalidArgument),
         };
         let format = if view.format() == 65 && view.kind() != ViewKind::ShaderResource {
@@ -179,7 +183,7 @@ impl Backing {
         } else {
             backing_format(gpu.device().caps(), view.format()).ok_or(Error::InvalidArgument)?
         };
-        image_view(image, view, format)
+        Ok((image_view(image, view, format)?, Vec::new()))
     }
 
     pub fn upload_texture(

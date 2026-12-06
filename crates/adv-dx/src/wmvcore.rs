@@ -1212,7 +1212,9 @@ fn prepare_native(env: &mut Env<'_>, this: u32, bytes: Vec<u8>) -> Outcome {
         wake: env.sys.poll_wake.clone(),
     };
     std::thread::spawn(move || {
+        // Declared first so `_notifier` drops AFTER `send` closes on every exit path.
         let _notifier = notifier;
+        let send = send;
         let result = demux(bytes).map_err(|error| {
             log::warn!("IWMSyncReader::Open: {size} bytes: {error}");
             NS_E_INVALID_INPUT_FORMAT
@@ -1314,7 +1316,10 @@ fn spawn_decoded(
         wake: poll_wake,
     };
     std::thread::spawn(move || {
+        // Declared first so `notifier` drops AFTER `tx` closes on every exit path,
+        // ensuring the reader sees Disconnected rather than Empty on the final wakeup.
         let notifier = notifier;
+        let tx = tx;
         let input = &media.streams[index];
         let mut decoder = match media::PacketDecoder::open_cpu(&input.format) {
             Ok(decoder) => decoder,

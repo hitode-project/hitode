@@ -65,6 +65,8 @@ pub struct Synth {
     engine: Engine,
     font_id: SoundFontId,
     groups: u8,
+    group_volume: [u16; 15],
+    channel_volume: [u8; 240],
 }
 impl Drop for Synth {
     fn drop(&mut self) {
@@ -96,6 +98,8 @@ impl Synth {
             engine,
             font_id,
             groups,
+            group_volume: [16383; 15],
+            channel_volume: [100; 240],
         };
         for group in 1..groups {
             synth.init_drum_channel(group);
@@ -107,6 +111,19 @@ impl Synth {
         let drum_ch = group * 16 + 9;
         let _ = self.engine.select_bank(drum_ch, 128);
         let _ = self.engine.select_program(drum_ch, self.font_id, 128, 0);
+    }
+
+    fn scaled_volume(logical_cc7: u8, group_volume: u16) -> u8 {
+        if group_volume >= 16383 {
+            return logical_cc7.min(127);
+        }
+        if group_volume == 0 || logical_cc7 == 0 {
+            return 0;
+        }
+        // SoundFont 2 CC7 attenuation follows a concave (cc / 127)^2 amplitude
+        // curve, so linear master-volume gain scales CC7 by sqrt(gain).
+        let gain = f32::from(group_volume) / 16383.0;
+        ((f32::from(logical_cc7.min(127)) * gain.sqrt()).round() as u8).min(127)
     }
 
     pub fn event(&mut self, event: MidiEvent) -> Result<(), String> {
@@ -148,10 +165,21 @@ impl Synth {
                         if group > 0 && local_ch == 9 && matches!(first, 0 | 32) {
                             return Ok(());
                         }
-                        Event::ControlChange {
-                            channel,
-                            ctrl: first,
-                            value: second,
+                        if self.groups > 1 && first == 7 {
+                            self.channel_volume[usize::from(channel)] = second;
+                            let scaled =
+                                Self::scaled_volume(second, self.group_volume[usize::from(group)]);
+                            Event::ControlChange {
+                                channel,
+                                ctrl: 7,
+                                value: scaled,
+                            }
+                        } else {
+                            Event::ControlChange {
+                                channel,
+                                ctrl: first,
+                                value: second,
+                            }
                         }
                     }
                     0xc0 => Event::ProgramChange {
@@ -190,7 +218,24 @@ impl Synth {
                 return Ok(());
             }
             MidiEvent::Volume(volume) => {
-                self.engine.set_gain(0.2 * f32::from(volume) / 16383.0);
+                let volume = volume.min(16383);
+                if self.groups == 1 {
+                    self.engine.set_gain(0.2 * f32::from(volume) / 16383.0);
+                    return Ok(());
+                }
+                self.group_volume[usize::from(group)] = volume;
+                for ch in 0..16u8 {
+                    let channel = base + ch;
+                    let scaled =
+                        Self::scaled_volume(self.channel_volume[usize::from(channel)], volume);
+                    self.engine
+                        .send_event(Event::ControlChange {
+                            channel,
+                            ctrl: 7,
+                            value: scaled,
+                        })
+                        .map_err(|error| format!("MIDI event: {error:?}"))?;
+                }
                 return Ok(());
             }
         };
@@ -209,9 +254,11 @@ impl Synth {
             self.engine.set_gain(0.2);
             return Ok(());
         }
+        self.group_volume[usize::from(group)] = 16383;
         let base = group * 16;
         for ch in 0..16u8 {
             let channel = base + ch;
+            self.channel_volume[usize::from(channel)] = 100;
             self.engine
                 .send_event(Event::AllSoundOff { channel })
                 .map_err(|error| format!("MIDI event: {error:?}"))?;
@@ -222,6 +269,15 @@ impl Synth {
                     value: 0,
                 })
                 .map_err(|error| format!("MIDI event: {error:?}"))?;
+            for (ctrl, value) in [(7, 100), (10, 64), (11, 127)] {
+                self.engine
+                    .send_event(Event::ControlChange {
+                        channel,
+                        ctrl,
+                        value,
+                    })
+                    .map_err(|error| format!("MIDI event: {error:?}"))?;
+            }
             let bank = if ch == 9 { 128 } else { 0 };
             let _ = self.engine.select_bank(channel, bank);
             let _ = self.engine.select_program(channel, self.font_id, bank, 0);
@@ -306,5 +362,42 @@ mod tests {
         multi.render_into(1024, &mut scratch);
         assert_eq!(scratch.len(), 2048);
         assert!(scratch.iter().any(|v| v.abs() > 0.001));
+
+        // Master volume on group 0 must silence group 0 without attenuating
+        // group 1, and Reset on group 0 must restore group 0's volume.
+        let mut dual = Synth::new_groups(2).unwrap();
+        dual.event_group(0, MidiEvent::Volume(0)).unwrap();
+        dual.event_group(0, MidiEvent::Short(0xc0)).unwrap();
+        dual.event_group(0, MidiEvent::Short(0x0064_4590)).unwrap();
+        let g0_muted_peak = dual
+            .render(2048)
+            .iter()
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        assert!(
+            g0_muted_peak < 0.0001,
+            "group 0 must be silent at Volume(0) (peak={g0_muted_peak})"
+        );
+        dual.event_group(0, MidiEvent::Silence).unwrap();
+        dual.event_group(1, MidiEvent::Short(0xc0)).unwrap();
+        dual.event_group(1, MidiEvent::Short(0x0064_4590)).unwrap();
+        let g1_peak = dual
+            .render(2048)
+            .iter()
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        assert!(
+            g1_peak > 0.001,
+            "muting group 0 must not attenuate group 1 (peak={g1_peak})"
+        );
+        dual.event_group(1, MidiEvent::Silence).unwrap();
+        dual.event_group(0, MidiEvent::Reset).unwrap();
+        dual.event_group(0, MidiEvent::Short(0x0064_4590)).unwrap();
+        let g0_restored_peak = dual
+            .render(2048)
+            .iter()
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        assert!(
+            g0_restored_peak > 0.001,
+            "group 0 reset must restore volume (peak={g0_restored_peak})"
+        );
     }
 }
