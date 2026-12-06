@@ -509,6 +509,54 @@ impl Memory {
         })
     }
 
+    /// Whether `addr` lies on an unwatched guest-writable ordinary page whose
+    /// window host page denies writes only because a sibling 4 KiB page in the
+    /// same host page is code-watched (A64-MEM-6).
+    pub fn mixed_watched_sibling_store(&self, addr: u32) -> bool {
+        #[cfg(unix)]
+        {
+            use crate::virtual_memory::GuestAccess;
+            let Some(view) = self
+                .reservation
+                .as_ref()
+                .and_then(|res| res.direct_fault_view())
+                .filter(|view| view.host_page_size() > PAGE_SIZE)
+            else {
+                return false;
+            };
+            let Ok(range) = self.range(addr, 1) else {
+                return false;
+            };
+            let page = range.start / PAGE_SIZE;
+            let perms = self.perms[page];
+            if !self.mapped[page]
+                || perms & (WRITE | SHARED) != WRITE
+                || self.watched[page]
+                || self.stores_code(addr, 1)
+            {
+                return false;
+            }
+            let slack = self.window_slack();
+            let offset = slack + page * PAGE_SIZE;
+            if view.host_allows(offset, GuestAccess::Write) {
+                return false;
+            }
+            let span = view.host_page_size() / PAGE_SIZE;
+            let slack_pages = slack / PAGE_SIZE;
+            let aligned = ((slack_pages + page) / span) * span;
+            let first = aligned.saturating_sub(slack_pages);
+            let last = (aligned + span)
+                .saturating_sub(slack_pages)
+                .min(self.watched.len());
+            (first..last).any(|sibling| sibling != page && self.watched[sibling])
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = addr;
+            false
+        }
+    }
+
     /// Search the existing page table in one bounded metadata slice pass. This
     /// does not issue a guest access/protection query for every empty page.
     pub fn next_mapped_page(&self, addr: u32, limit: u64) -> Option<u32> {

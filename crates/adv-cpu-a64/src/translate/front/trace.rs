@@ -329,6 +329,26 @@ type Callbacks<'a, 'r> = (
     &'a dyn Fn(u32) -> bool,
 );
 
+/// Snapshot of the `MAX_INSTRUCTIONS` prefix during a `LOOP_LIMIT` primary walk
+/// so a trace with no back-edge can truncate in place instead of re-decoding.
+#[derive(Clone, Copy)]
+struct ColdCut {
+    insts_len: usize,
+    edge: Edge,
+    code_len: usize,
+    last_code: Option<(u32, u32)>,
+    bodies_len: usize,
+    helpers_len: usize,
+    frames_len: usize,
+    failure: u8,
+}
+
+#[derive(Default)]
+struct ColdFallback {
+    diverged: bool,
+    cut: Option<ColdCut>,
+}
+
 impl Trace {
     /// Traces from `entry`, ending before any of `stops` except at the
     /// entry. `redirect` gives, for a function entry whose calls go
@@ -374,6 +394,7 @@ impl Trace {
     ) {
         self.slots = std::mem::take(&mut decodes.trace_slots);
         let limit = if loops { LOOP_LIMIT } else { MAX_INSTRUCTIONS };
+        let mut cold = ColdFallback::default();
         match self.build_paths(
             memory,
             entry,
@@ -381,6 +402,7 @@ impl Trace {
             (host, redirect, existing),
             (limit, None, observed),
             decodes,
+            loops.then_some(&mut cold),
         ) {
             Some(end) => {
                 self.build_paths(
@@ -390,17 +412,23 @@ impl Trace {
                     (host, redirect, existing),
                     (LOOP_LIMIT, Some(end), observed),
                     decodes,
+                    None,
                 );
             }
             None if loops && self.last_backedge(&Stops::new(stops)).is_none() => {
-                self.build_paths(
-                    memory,
-                    entry,
-                    stops,
-                    (host, redirect, existing),
-                    (MAX_INSTRUCTIONS, None, observed),
-                    decodes,
-                );
+                if cold.diverged {
+                    self.build_paths(
+                        memory,
+                        entry,
+                        stops,
+                        (host, redirect, existing),
+                        (MAX_INSTRUCTIONS, None, observed),
+                        decodes,
+                        None,
+                    );
+                } else if let Some(cut) = cold.cut {
+                    self.truncate_to_cold(cut);
+                }
             }
             None => {}
         }
@@ -633,6 +661,31 @@ impl Trace {
         }
     }
 
+    fn truncate_to_cold(&mut self, cut: ColdCut) {
+        // Reverse insertion order preserves the slot probe chains.
+        while self.insts.len() > cut.insts_len {
+            let id = self.insts.len() as u16;
+            let inst = self.insts.pop().unwrap();
+            let mut at = slot(inst.pc, inst.frame);
+            while self.slots[at] != id {
+                at = (at + 1) & (SLOTS - 1);
+            }
+            self.slots[at] = 0;
+        }
+        if cut.insts_len > 0 {
+            self.insts[cut.insts_len - 1].next = Next::Edge(cut.edge);
+        }
+        self.primary = cut.insts_len;
+        self.code.truncate(cut.code_len);
+        if let Some(last) = cut.last_code {
+            self.code[cut.code_len - 1] = last;
+        }
+        self.bodies.truncate(cut.bodies_len);
+        self.helpers.truncate(cut.helpers_len);
+        self.frames.truncate(cut.frames_len);
+        self.failure = cut.failure;
+    }
+
     /// Builds the primary path and, for a loop, the paths that return to it.
     /// Returns the stop for a rebuild when the primary path ran past its latch.
     #[allow(clippy::too_many_arguments)]
@@ -644,6 +697,7 @@ impl Trace {
         callbacks: Callbacks<'_, 'r>,
         bounds: (usize, Option<(u32, u16)>, RowObservation<'_>),
         decodes: &mut Decodes,
+        cold: Option<&mut ColdFallback>,
     ) -> Option<(u32, u16)> {
         let (limit, end, observed) = bounds;
         self.memory_pages = (memory.base >> 12, (memory.len >> 12) as u32);
@@ -672,6 +726,7 @@ impl Trace {
             (&mut *memory, &mut fetcher, decodes),
             bounds,
             callbacks,
+            cold,
         );
         self.primary = self.insts.len();
         if limit == LOOP_LIMIT
@@ -704,6 +759,7 @@ impl Trace {
                         (&mut *memory, &mut fetcher, decodes),
                         bounds,
                         callbacks,
+                        None,
                     ) {
                         // Reverse insertion order preserves the slot probe chains.
                         while self.insts.len() > start {
@@ -740,6 +796,7 @@ impl Trace {
         (memory, fetcher, decodes): (&mut Memory, &mut Fetcher, &mut Decodes),
         (limit, stops, stop, observed): (usize, &Stops<'_>, Option<(u32, u16)>, RowObservation<'_>),
         (host, redirect, existing): Callbacks<'_, 'r>,
+        mut cold: Option<&mut ColdFallback>,
     ) -> bool {
         let start = self.insts.len();
         loop {
@@ -763,6 +820,24 @@ impl Trace {
             if let Some(edge) = end {
                 self.insts[len - 1].next = Next::Edge(edge);
                 return matches!(edge, Edge::Internal(to) if to < start);
+            }
+            if let Some(cold) = cold.as_deref_mut()
+                && !cold.diverged
+                && cold.cut.is_none()
+                && (len == MAX_INSTRUCTIONS
+                    || *weight >= MAX_INSTRUCTIONS
+                    || (len > 0 && frame == 0 && existing(pc) && !self.may_close_spin(memory, pc)))
+            {
+                cold.cut = Some(ColdCut {
+                    insts_len: len,
+                    edge: Edge::Exit(pc),
+                    code_len: self.code.len(),
+                    last_code: self.code.last().copied(),
+                    bodies_len: self.bodies.len(),
+                    helpers_len: fetcher.helpers.as_ref().unwrap().len(),
+                    frames_len: self.frames.len(),
+                    failure: self.failure,
+                });
             }
             let intact = |entry: u32| {
                 redirect(entry).filter(|redirect| {
@@ -988,8 +1063,24 @@ impl Trace {
                         && !stops.contains(target)
                         && (limit == LOOP_LIMIT || !existing(target))
                     {
+                        if let Some(cold) = cold.as_deref_mut()
+                            && !cold.diverged
+                            && cold.cut.is_none()
+                            && (depth >= COLD_MAX_DEPTH
+                                || *weight + 1 + INLINE_ROOM > MAX_INSTRUCTIONS
+                                || existing(target))
+                        {
+                            cold.diverged = true;
+                        }
                         Some((target, self.callee(frame, next_pc, depth)))
                     } else if continuation() {
+                        if let Some(cold) = cold.as_deref_mut()
+                            && !cold.diverged
+                            && cold.cut.is_none()
+                            && *weight + 4 >= MAX_INSTRUCTIONS
+                        {
+                            cold.diverged = true;
+                        }
                         inst.mode = Mode::Real;
                         Some((next_pc, frame))
                     } else {
@@ -998,6 +1089,13 @@ impl Trace {
                     }
                 }
                 Op::CallIndirect(_) if start == 0 && continuation() => {
+                    if let Some(cold) = cold.as_deref_mut()
+                        && !cold.diverged
+                        && cold.cut.is_none()
+                        && *weight + 4 >= MAX_INSTRUCTIONS
+                    {
+                        cold.diverged = true;
+                    }
                     inst.mode = Mode::Real;
                     Some((next_pc, frame))
                 }
@@ -1365,5 +1463,94 @@ impl Trace {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_cpu_core::memory::{EXEC, READ};
+
+    fn assert_traces_equal(a: &Trace, b: &Trace, label: &str) {
+        assert_eq!(a.insts, b.insts, "{label}: insts");
+        assert_eq!(a.primary, b.primary, "{label}: primary");
+        assert_eq!(a.code, b.code, "{label}: code");
+        assert_eq!(a.merge, b.merge, "{label}: merge");
+        assert_eq!(a.live_in, b.live_in, "{label}: live_in");
+        assert_eq!(a.live_out, b.live_out, "{label}: live_out");
+        assert_eq!(a.observe_in, b.observe_in, "{label}: observe_in");
+        assert_eq!(a.observe_out, b.observe_out, "{label}: observe_out");
+        assert_eq!(a.bodies.len(), b.bodies.len(), "{label}: bodies");
+        assert_eq!(a.helpers.len(), b.helpers.len(), "{label}: helpers");
+    }
+
+    // spec: A64-TR-3
+    #[test]
+    fn build_cached_single_pass_matches_cold_when_no_backedge() {
+        const CODE: u32 = 0x1_0000;
+        let mut memory = Memory::new(0, 0x4_0000).unwrap();
+        memory.protect(CODE, 0x2000, READ | EXEC).unwrap();
+
+        // 1. Short non-looping trace (< MAX_INSTRUCTIONS).
+        let short = [0x40u8, 0x40, 0x40, 0xc3]; // inc eax x3; ret
+        memory.write(CODE, &short).unwrap();
+
+        // 2. Long straight-line trace (> MAX_INSTRUCTIONS), exercising in-place truncation.
+        let long_pc = CODE + 0x100;
+        let mut long = vec![0x40u8; MAX_INSTRUCTIONS + 32]; // inc eax * 128
+        long.push(0xc3);
+        memory.write(long_pc, &long).unwrap();
+
+        // 3. Nested calls deeper than COLD_MAX_DEPTH (diverged fallback).
+        let caller = CODE + 0x400;
+        let mid = CODE + 0x500;
+        let leaf = CODE + 0x600;
+        let call_rel = |from: u32, to: u32| -> [u8; 5] {
+            let rel = to.wrapping_sub(from + 5).to_le_bytes();
+            [0xe8, rel[0], rel[1], rel[2], rel[3]]
+        };
+        let mut caller_bytes = Vec::new();
+        caller_bytes.extend_from_slice(&call_rel(caller, mid));
+        caller_bytes.push(0xc3);
+        memory.write(caller, &caller_bytes).unwrap();
+        let mut mid_bytes = Vec::new();
+        mid_bytes.extend_from_slice(&call_rel(mid, leaf));
+        mid_bytes.push(0xc3);
+        memory.write(mid, &mid_bytes).unwrap();
+        memory.write(leaf, &[0x40, 0xc3]).unwrap();
+
+        for (label, entry, existing_pc) in [
+            ("short", CODE, None),
+            ("long", long_pc, None),
+            ("long_existing", long_pc, Some(long_pc + 10)),
+            ("deep_call", caller, None),
+        ] {
+            let mut decodes_loop = Decodes::default();
+            let mut decodes_cold = Decodes::default();
+            let mut t_loop = Trace::default();
+            let mut t_cold = Trace::default();
+            let existing = |pc: u32| existing_pc == Some(pc);
+            t_loop.build_cached(
+                &mut memory,
+                entry,
+                Boundaries::default(),
+                &|_, _| None,
+                &|_| None,
+                &existing,
+                (true, None),
+                &mut decodes_loop,
+            );
+            t_cold.build_cached(
+                &mut memory,
+                entry,
+                Boundaries::default(),
+                &|_, _| None,
+                &|_| None,
+                &existing,
+                (false, None),
+                &mut decodes_cold,
+            );
+            assert_traces_equal(&t_loop, &t_cold, label);
+        }
     }
 }

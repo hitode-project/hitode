@@ -9,11 +9,11 @@ use adv_cpu_core::CpuState;
 use rustc_hash::FxHashSet;
 
 use crate::translate::front::{
-    Unit,
+    SummaryFactory, Unit,
     decode::Op,
     trace::{Mode, Trace},
 };
-use crate::translate::jit::Code;
+use crate::translate::jit::{Code, Features, RelocatableComputation};
 use crate::translate::lower::resident::RowTarget;
 use crate::translate::opt::computation::Proof;
 use crate::translate::opt::{back, front};
@@ -42,6 +42,7 @@ pub(in crate::native) struct Request {
     pub refused_domains: FxHashSet<u32>,
     pub cuts: FxHashSet<u32>,
     pub count_entries: bool,
+    pub features: Features,
 }
 
 pub(in crate::native) struct Compiled {
@@ -103,6 +104,7 @@ pub(in crate::native) struct ResidentRecovery {
 
 pub(in crate::native) struct Job {
     pub proof: Proof,
+    pub code: Option<RelocatableComputation>,
     pub form: Option<JobForm>,
     pub scoped: Option<Arc<Unit>>,
 }
@@ -151,13 +153,17 @@ fn scoped_form(unit: &Unit, proof: &Proof, at: &CpuState) -> Option<JobForm> {
     Some(JobForm { built, lowered })
 }
 
-fn compile(request: Request) -> Compiled {
+fn compile(
+    request: Request,
+    computation_code: &mut Code,
+    summaries: &mut SummaryFactory,
+) -> Compiled {
     let Request {
         eip,
         generation,
         code,
         task,
-        unit,
+        mut unit,
         proof,
         at,
         checked,
@@ -166,7 +172,11 @@ fn compile(request: Request) -> Compiled {
         refused_domains,
         cuts,
         count_entries,
+        features,
     } = request;
+    if unit.needs_summaries() {
+        Arc::make_mut(&mut unit).materialize_summaries(summaries);
+    }
     let proof = if task == Task::Discover {
         proof.or_else(|| computation_proof(&unit.trace))
     } else {
@@ -250,9 +260,17 @@ fn compile(request: Request) -> Compiled {
                     back::lower_rows(&built.func, &built.assumed, &domain, count_entries, offer)?;
                 if let Some((latch, taken)) = proof.scoped_latch() {
                     worker.trace.end_at_latch(latch, taken);
+                    let lowered_computation = super::lower_computation_relocatable(
+                        &worker,
+                        computation_code,
+                        eip,
+                        features,
+                        (at.x87.control, at.x87.status & 0x20 != 0, Some(&proof)),
+                    );
                     let form = scoped_form(&worker, &proof, &at);
                     scoped_job = Some(Job {
                         proof,
+                        code: lowered_computation,
                         form,
                         scoped: Some(Arc::new(worker)),
                     });
@@ -302,6 +320,15 @@ fn compile(request: Request) -> Compiled {
     };
     let job = if scoped_job.is_none() && matches!(task, Task::Discover | Task::Job) {
         proof.map(|proof| {
+            let lowered_computation = (task == Task::Discover).then(|| {
+                super::lower_computation_relocatable(
+                    &unit,
+                    computation_code,
+                    eip,
+                    features,
+                    (at.x87.control, at.x87.status & 0x20 != 0, Some(&proof)),
+                )
+            });
             let form = if proof.scoped_latch().is_some() {
                 scoped_form(&unit, &proof, &at)
             } else {
@@ -312,6 +339,7 @@ fn compile(request: Request) -> Compiled {
             };
             Job {
                 proof,
+                code: lowered_computation.flatten(),
                 form,
                 scoped: None,
             }
@@ -377,6 +405,8 @@ impl Pool {
                 .spawn(move || {
                     set_priority();
                     let (lock, ready) = &*queue;
+                    let mut computation_code = Code::default();
+                    let mut summaries = SummaryFactory::new();
                     loop {
                         let request = {
                             let mut queue = lock.lock().unwrap();
@@ -396,7 +426,7 @@ impl Pool {
                                 queue = ready.wait(queue).unwrap();
                             }
                         };
-                        let mut compiled = compile(request);
+                        let mut compiled = compile(request, &mut computation_code, &mut summaries);
                         let unblocked_same_eip = {
                             let mut queue = lock.lock().unwrap();
                             if queue.closed {
@@ -466,6 +496,7 @@ impl Drop for Pool {
 pub(in crate::native) struct Compiler {
     pub tier1: Workspace,
     pub computation: Code,
+    summaries: SummaryFactory,
     inline: Option<VecDeque<Compiled>>,
     pool: Option<Pool>,
     pending: usize,
@@ -483,6 +514,7 @@ impl Compiler {
         Self {
             tier1: Workspace::default(),
             computation: Code::default(),
+            summaries: SummaryFactory::new(),
             inline: None,
             pool: None,
             pending: 0,
@@ -494,9 +526,29 @@ impl Compiler {
         self.inline = inline.then(VecDeque::new);
     }
 
+    #[cfg(test)]
+    pub fn ready_count(&self) -> usize {
+        if let Some(ready) = &self.inline {
+            ready.len()
+        } else {
+            self.pool
+                .as_ref()
+                .map_or(0, |pool| pool.ready.load(Ordering::Acquire))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pending_count(&self) -> usize {
+        if let Some(ready) = &self.inline {
+            ready.len()
+        } else {
+            self.pending
+        }
+    }
+
     pub fn request(&mut self, request: Request) {
         if let Some(ready) = &mut self.inline {
-            ready.push_back(compile(request));
+            ready.push_back(compile(request, &mut self.computation, &mut self.summaries));
         } else {
             self.pool.get_or_insert_with(Pool::new).request(request);
             self.pending += 1;

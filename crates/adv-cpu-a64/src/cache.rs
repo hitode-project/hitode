@@ -20,6 +20,16 @@ use adv_cpu_core::code_pool::{CodeLease, CodePool};
 mod backend;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-wide monotonic counter bumped whenever any `CodeCache` synchronizes
+/// dirty ranges (A64-CTL-3), so shared worker threads only run `isb` once per
+/// published code update across all caches.
+static SYNC_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_sync_generation() -> u64 {
+    SYNC_GENERATION.fetch_add(1, Ordering::Release) + 1
+}
 
 /// Direct branches reach ±128 MiB.
 pub const MAX_LEN: usize = 128 << 20;
@@ -44,6 +54,8 @@ pub struct CodeCache {
     storage: Storage,
     /// Writes not yet synchronized, as offset and length.
     dirty: Vec<(usize, usize)>,
+    /// Monotonic generation updated after every icache synchronization (A64-CTL-3).
+    sync_generation: u64,
 }
 
 /// Sort and coalesce overlapping or nearby dirty ranges (within one 128-byte
@@ -134,6 +146,7 @@ impl CodeCache {
             used: 0,
             storage,
             dirty: Vec::new(),
+            sync_generation: next_sync_generation(),
         })
     }
 
@@ -148,6 +161,11 @@ impl CodeCache {
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Monotonic generation of the last completed instruction-cache sync.
+    pub fn sync_generation(&self) -> u64 {
+        self.sync_generation
     }
 
     /// Whether this cache can still grow within the prepared pool.
@@ -261,6 +279,7 @@ impl CodeCache {
         // SAFETY: every range is inside the live mapping.
         unsafe { backend::synchronize(self.write.as_ptr(), self.exec.as_ptr(), &self.dirty) };
         self.dirty.clear();
+        self.sync_generation = next_sync_generation();
     }
 
     /// Forgets everything after the first `keep` bytes.

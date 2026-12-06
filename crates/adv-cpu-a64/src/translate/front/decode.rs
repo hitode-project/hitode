@@ -15,7 +15,7 @@ use iced_x86::{
     Register,
 };
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::translate::front::flags::FlagSet;
 
@@ -569,13 +569,37 @@ enum Form {
     Full(Instruction),
 }
 
+/// Immutable decoded form whose [`Summary`] is materialized lazily on a
+/// background compile worker rather than on the execution thread.
+pub(crate) struct SummarySlot {
+    form: Form,
+    pc: u32,
+    summary: OnceLock<Arc<Summary>>,
+}
+
+impl SummarySlot {
+    pub(crate) fn resolve(&self, factory: &mut super::summary::SummaryFactory) -> Arc<Summary> {
+        Arc::clone(self.summary.get_or_init(|| {
+            let instruction = match self.form {
+                Form::Quick(op) => quick_form::instruction(op, self.pc),
+                Form::Full(ins) => ins,
+            };
+            Arc::new(Summary::new(&instruction, &mut factory.inner))
+        }))
+    }
+
+    pub(crate) fn get_cached(&self) -> Option<&Summary> {
+        self.summary.get().map(Arc::as_ref)
+    }
+}
+
 struct Sample {
     form: Form,
     len: u32,
     op: Option<Op>,
     opcode: Option<u16>,
     locked: bool,
-    summary: Option<Arc<Summary>>,
+    summary: Option<Arc<SummarySlot>>,
 }
 
 struct Entry {
@@ -666,9 +690,11 @@ impl Decodes {
         Some(self.pages.get(&(pc & !0xfff))?.get(&pc)?.span)
     }
 
-    pub(super) fn summaries(&mut self, trace: &super::trace::Trace) -> Vec<Option<Arc<Summary>>> {
+    pub(super) fn summary_slots(
+        &mut self,
+        trace: &super::trace::Trace,
+    ) -> Vec<Option<Arc<SummarySlot>>> {
         let pages = &mut self.pages;
-        let factory = &mut self.factory;
         trace
             .insts
             .iter()
@@ -683,14 +709,33 @@ impl Decodes {
                 if inst.next_pc.wrapping_sub(pc) != sample.len {
                     return None;
                 }
-                let summary = if let Some(summary) = &sample.summary {
-                    summary
-                } else {
-                    let instruction = sample.instruction(pc);
-                    sample
-                        .summary
-                        .insert(Arc::new(Summary::new(&instruction, factory)))
-                };
+                let slot = sample.summary.get_or_insert_with(|| {
+                    Arc::new(SummarySlot {
+                        form: sample.form,
+                        pc,
+                        summary: OnceLock::new(),
+                    })
+                });
+                Some(Arc::clone(slot))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn summaries(&mut self, trace: &super::trace::Trace) -> Vec<Option<Arc<Summary>>> {
+        let slots = self.summary_slots(trace);
+        let factory = &mut self.factory;
+        slots
+            .into_iter()
+            .map(|slot| {
+                let slot = slot?;
+                let summary = slot.summary.get_or_init(|| {
+                    let instruction = match slot.form {
+                        Form::Quick(op) => quick_form::instruction(op, slot.pc),
+                        Form::Full(ins) => ins,
+                    };
+                    Arc::new(Summary::new(&instruction, factory))
+                });
                 Some(Arc::clone(summary))
             })
             .collect()

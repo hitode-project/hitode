@@ -352,6 +352,10 @@ impl<R> CodeStore<R> {
         self.cache.next()
     }
 
+    pub(super) fn sync_generation(&self) -> u64 {
+        self.cache.sync_generation()
+    }
+
     pub(super) fn install_tier1_version(
         &mut self,
         eip: u32,
@@ -1361,6 +1365,10 @@ impl<R> CodeStore<R> {
         self.shadow.top()
     }
 
+    pub(super) fn reset_shadow(&self) -> u64 {
+        self.shadow.top()
+    }
+
     pub(super) fn clear(&mut self) {
         self.cache.truncate(self.stub_len);
         self.tier1.clear();
@@ -1447,6 +1455,10 @@ impl<R> CodeStore<R> {
         self.repoint_internal_edges(eip, None, None);
         let dropped = self.tier1.remove(&eip).is_some() | self.chains.remove(&eip).is_some();
         self.tier1_chains.remove(&eip);
+        let slot = &mut self.table[runtime::table_slot(eip)];
+        if slot[0] == u64::from(eip) {
+            *slot = EMPTY;
+        }
         if let Some(targets) = self.table_sources.remove(&eip) {
             for target in targets {
                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
@@ -1524,6 +1536,33 @@ impl<R> CodeStore<R> {
                 page = page.wrapping_add(4096);
             }
         }
+    }
+
+    /// Appends a pre-lowered computation unit, patching its far branches to
+    /// `stubs.exit` and `stubs.fault` at placement time.
+    pub(super) fn place_worker_relocatable(
+        &mut self,
+        words: &mut [u32],
+        far: &[(usize, bool)],
+        sites: &[(usize, Site)],
+    ) -> Option<WorkerCode> {
+        if !self.cache.ensure(words.len() * 4) {
+            return None;
+        }
+        let at = self.cache.next();
+        for &(index, is_fault) in far {
+            let to = if is_fault {
+                self.stubs.fault
+            } else {
+                self.stubs.exit
+            };
+            let offset = to as i64 - (at + 4 * index) as i64;
+            let offset = i32::try_from(offset)
+                .ok()
+                .filter(|offset| (-(1 << 27)..(1 << 27)).contains(offset))?;
+            words[index] = b(offset);
+        }
+        self.place_worker(words, sites)
     }
 
     /// Appends a unit for `eip` whose `sites` are at byte offsets.
@@ -1789,6 +1828,8 @@ pub(super) struct Faults {
 pub(super) struct FaultCapture {
     /// The site that faulted, written in signal context.
     pub(super) pc: Cell<usize>,
+    /// The host address that faulted, written in signal context.
+    pub(super) address: Cell<usize>,
     /// Whether the fault landed on the second access of a paired `LDP`/`STP`.
     pub(super) second_lane: Cell<bool>,
     /// v8-v23 captured before the fault stub restores host SIMD.
@@ -1858,6 +1899,7 @@ impl FaultCapture {
             temps: [snapshot.gpr[7], snapshot.gpr[8]],
         });
         self.pc.set(pc);
+        self.address.set(address);
         let second = site.pair_second.is_some_and(|(_, split)| {
             (address as u64) >= snapshot.gpr[17].wrapping_add_signed(i64::from(split))
         });

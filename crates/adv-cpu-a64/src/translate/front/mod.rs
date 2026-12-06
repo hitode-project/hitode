@@ -18,11 +18,12 @@ pub(crate) mod tags {
     pub use iced_x86::{Code, ConditionCode, Mnemonic, OpAccess, Register, RflagsBits};
 }
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use adv_cpu_core::{Memory, native_region::NativeRegion};
-use decode::Helper;
 pub(crate) use decode::{DecodeCounts, Decodes};
+use decode::{Helper, SummarySlot};
+pub(crate) use summary::SummaryFactory;
 use trace::{Boundaries, Redirect, Trace};
 
 /// The inputs lowerings share for one trace shape (A64A-ROLE-2).
@@ -34,6 +35,7 @@ pub struct Unit {
     pub(crate) trace: Trace,
     pub(super) regions: Vec<(usize, NativeRegion)>,
     resident_links: OnceLock<Option<Trace>>,
+    pending_summaries: Vec<Option<Arc<SummarySlot>>>,
     pub(crate) table_target: bool,
 }
 
@@ -76,6 +78,7 @@ impl Unit {
     ) {
         self.regions.clear();
         self.resident_links.take();
+        self.pending_summaries.clear();
         self.trace.build_cached(
             memory, eip, stops, host, redirect, existing, layout, decodes,
         );
@@ -86,8 +89,53 @@ impl Unit {
             && decodes.table_target(eip);
     }
 
+    #[cfg(test)]
     pub(crate) fn summarize(&mut self, decodes: &mut Decodes) {
         self.trace.x86 = decodes.summaries(&self.trace);
+    }
+
+    /// Captures immutable decoded instruction snapshots so access summaries
+    /// can be materialized on the background compile worker off the execution thread.
+    pub(crate) fn capture_summaries(&mut self, decodes: &mut Decodes) {
+        self.pending_summaries = decodes.summary_slots(&self.trace);
+    }
+
+    /// Materializes `trace.x86` from captured snapshots if not already populated.
+    #[cfg(native)]
+    pub(crate) fn materialize_summaries(&mut self, factory: &mut SummaryFactory) {
+        if !self.trace.x86.is_empty() || self.pending_summaries.is_empty() {
+            return;
+        }
+        self.trace.x86 = self
+            .pending_summaries
+            .iter()
+            .map(|slot| slot.as_ref().map(|slot| slot.resolve(factory)))
+            .collect();
+    }
+
+    /// Returns whether this unit still needs `materialize_summaries`.
+    #[cfg(native)]
+    pub(crate) fn needs_summaries(&self) -> bool {
+        self.trace.x86.is_empty() && !self.pending_summaries.is_empty()
+    }
+
+    /// Returns the addressing stream of instruction `index`, reading from
+    /// materialized summaries or lazily resolving its captured snapshot.
+    #[cfg(native)]
+    pub(crate) fn summary_stream(
+        &self,
+        index: usize,
+        factory: &mut Option<SummaryFactory>,
+    ) -> Option<summary::Stream> {
+        if let Some(summary) = self.trace.x86.get(index) {
+            return summary.as_ref()?.stream;
+        }
+        let slot = self.pending_summaries.get(index)?.as_ref()?;
+        if let Some(summary) = slot.get_cached() {
+            return summary.stream;
+        }
+        let factory = factory.get_or_insert_with(SummaryFactory::new);
+        slot.resolve(factory).stream
     }
 
     pub(super) fn jit_trace(&self, resident_links: bool) -> &Trace {
@@ -116,6 +164,7 @@ impl Unit {
     pub(crate) fn cut(&self, cut: &[bool]) -> Self {
         Self {
             trace: self.trace.cut(cut),
+            pending_summaries: self.pending_summaries.clone(),
             ..Self::default()
         }
     }
