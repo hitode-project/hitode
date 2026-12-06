@@ -767,7 +767,7 @@ A clipped primitive can execute whole or in pieces. Each invocation sees the cov
 
 ### GFX-CACHE-1 Pipeline variants
 
-**Rule**: Pipeline keys MUST include immutable program identity, texture visibility, vertex layout, and blend, depth, and raster state. Program construction MUST assign an identity retained by clones. The pipeline cache MUST retain at most 512 entries with LRU eviction.
+**Rule**: Pipeline keys MUST include immutable program identity, texture visibility, vertex layout, and blend, depth, and raster state. Program construction MUST assign an identity retained by clones. The pipeline cache MUST retain at most 2048 entries with LRU eviction.
 **Verification**: Test — identity and LRU eviction are covered, but complete key-component coverage also requires review.
 
 D3D11 caches translated and parsed stage variants per device. Entries compare the shader
@@ -793,7 +793,7 @@ the D3D11 frame of the last miss.
 
 ### GFX-CACHE-5 Repeated shader creation
 
-**Rule**: Identical bytecode MAY reuse successful translations while preserving independent shader objects and exact GetFunction bytes. Each process translation cache MUST retain at most 256 entries, with at most 8 MiB of bytecode, WGSL, and sampler payloads. Translation and assembled-program caches MUST evict oldest entries individually instead of clearing unrelated entries.
+**Rule**: Identical bytecode MAY reuse successful translations while preserving independent shader objects and exact GetFunction bytes. Each process translation cache MUST retain at most 1024 entries, with at most 32 MiB of bytecode, WGSL, and sampler payloads. Translation and assembled-program caches MUST evict oldest entries individually instead of clearing unrelated entries.
 **Verification**: Test
 
 ### GFX-CACHE-7 Background compilation

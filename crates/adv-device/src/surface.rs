@@ -745,7 +745,7 @@ fn encode_pixel(format: PixelFormat, palette: Option<&[[u8; 4]; 256]>, pixel: [u
 
 /// Destination bounds before clipping. Signed origins preserve the sampling phase
 /// when a front clips a scaled transfer against the surface edge.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitRect {
     pub x: i64,
     pub y: i64,
@@ -800,6 +800,27 @@ pub struct VideoLayer {
     pub canvas: (u32, u32),
     pub visible: bool,
     pub hide_cursor: bool,
+}
+
+#[cfg(feature = "gpu")]
+fn video_layout_matches(a: &Arc<[(u64, VideoLayer)]>, b: &Arc<[(u64, VideoLayer)]>) -> bool {
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|((id_a, la), (id_b, lb))| {
+            id_a == id_b
+                && la.source == lb.source
+                && la.destination == lb.destination
+                && la.background == lb.background
+                && la.clip == lb.clip
+                && la.canvas == lb.canvas
+                && la.visible == lb.visible
+                && la.hide_cursor == lb.hide_cursor
+                && la.frame.width == lb.frame.width
+                && la.frame.height == lb.frame.height
+                && la.frame.picture.is_some() == lb.frame.picture.is_some()
+        })
 }
 
 /// Visible geometry in completed-frame pixels, shared by software capture and
@@ -2410,7 +2431,7 @@ impl<P: Presenter> Surfaces<P> {
             || self
                 .software_video
                 .as_ref()
-                .is_none_or(|video| !Arc::ptr_eq(video, &self.video_layers));
+                .is_none_or(|video| !video_layout_matches(video, &self.video_layers));
         let damage = if whole {
             Region::whole((s.width, s.height))
         } else {
@@ -3454,5 +3475,61 @@ impl<P: Presenter> Surfaces<P> {
             m.write(address, &self.blit_row)?;
         }
         Ok(clipped)
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod video_layout_tests {
+    use super::*;
+
+    fn sample_layer(pixel: u8, dest_x: i64, visible: bool) -> VideoLayer {
+        VideoLayer {
+            frame: VideoFrame {
+                width: 16,
+                height: 16,
+                pitch: 16 * 4,
+                bgra: Arc::from(vec![pixel; 16 * 16 * 4]),
+                picture: None,
+            },
+            source: Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+            },
+            destination: BlitRect {
+                x: dest_x,
+                y: 0,
+                w: 16,
+                h: 16,
+            },
+            background: None,
+            clip: Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+            },
+            canvas: (64, 64),
+            visible,
+            hide_cursor: false,
+        }
+    }
+
+    // spec: DEV-FRAME-6 DEV-FRAME-10
+    #[test]
+    fn unchanged_video_layer_layout_matches_across_frame_pixel_updates() {
+        let a: Arc<[(u64, VideoLayer)]> = Arc::from([(1, sample_layer(10, 4, true))]);
+        let b: Arc<[(u64, VideoLayer)]> = Arc::from([(1, sample_layer(200, 4, true))]);
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(video_layout_matches(&a, &b));
+
+        // Moving, hiding, adding, or removing a layer invalidates the layout.
+        let moved: Arc<[(u64, VideoLayer)]> = Arc::from([(1, sample_layer(200, 8, true))]);
+        assert!(!video_layout_matches(&a, &moved));
+        let hidden: Arc<[(u64, VideoLayer)]> = Arc::from([(1, sample_layer(200, 4, false))]);
+        assert!(!video_layout_matches(&a, &hidden));
+        let removed: Arc<[(u64, VideoLayer)]> = Arc::from([]);
+        assert!(!video_layout_matches(&a, &removed));
     }
 }

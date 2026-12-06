@@ -4,8 +4,8 @@ use super::*;
 
 pub(super) struct Reference {
     pub id: text::FontResourceId,
-    count: u32,
-    faces: u32,
+    pub(super) count: u32,
+    pub(super) faces: u32,
 }
 pub(super) fn register(registry: &mut Registry) {
     for api in [
@@ -186,9 +186,7 @@ pub(super) fn add(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
             return 0;
         };
         reference.count = count;
-        let faces = reference.faces;
-        fonts.text.invalidate_fonts();
-        return faces as i32;
+        return reference.faces as i32;
     }
     let Some(bytes) = read(env, path) else {
         return 0;
@@ -226,7 +224,6 @@ pub(super) fn remove(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
     };
     if reference.count > 1 {
         reference.count -= 1;
-        fonts.text.invalidate_fonts();
         return 1;
     }
     let id = reference.id;
@@ -247,16 +244,12 @@ pub(super) fn make_dir(env: &mut Env<'_>, a: &[u32]) -> Outcome {
     let Some(bytes) = read(env, &path) else {
         return Outcome::Return(0);
     };
-    let fonts = env.ext.get_mut::<Fonts>();
-    let Ok((id, _)) = fonts.text.add_resource(&bytes) else {
-        return Outcome::Return(0);
-    };
-    let result = (|| {
-        let request = fonts.text.resource_font(id, 0, 100, 0).ok()?;
-        fonts.text.outline_metrics(&request).ok()
-    })();
-    let _ = fonts.text.remove_resource(id);
-    let Some(outline) = result else {
+    let Ok(outline) = env
+        .ext
+        .get::<Fonts>()
+        .text
+        .probe_outline_metrics(&bytes, 0, 100)
+    else {
         return Outcome::Return(0);
     };
     let m = &outline.text;

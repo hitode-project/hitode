@@ -253,6 +253,77 @@ fn adpcm_and_xwma_decode_to_host_pcm() {
     assert!(pcm.len() > 19000, "{} decoded frames", pcm.len());
     assert!(pcm.iter().any(|sample| sample.abs() > 0.05));
     assert!(pcm.iter().all(|sample| sample.is_finite()));
+
+    // Persistent SourceDecoder reuses the same FFmpeg decoder across consecutive
+    // buffers, matches whole-stream decode bit-for-bit, resets cleanly without
+    // reopening, and reopens only on format changes.
+    let mut persistent = adv_device::xaudio2::SourceDecoder::new(&format).unwrap();
+    assert_eq!(persistent.open_count(), 1);
+    let total_packets = stream.packets.len();
+    let split_a = total_packets / 3;
+    let split_b = (total_packets * 2) / 3;
+    let chunk_bytes = |range: std::ops::Range<usize>| -> Vec<u8> {
+        stream.packets[range]
+            .iter()
+            .flat_map(|p| p.data.iter().copied())
+            .collect()
+    };
+    let mut streamed = Vec::new();
+    streamed.extend(
+        persistent
+            .decode_with_format(&format, &chunk_bytes(0..split_a), false)
+            .unwrap(),
+    );
+    streamed.extend(
+        persistent
+            .decode_with_format(&format, &chunk_bytes(split_a..split_b), false)
+            .unwrap(),
+    );
+    streamed.extend(
+        persistent
+            .decode_with_format(&format, &chunk_bytes(split_b..total_packets), true)
+            .unwrap(),
+    );
+    assert_eq!(persistent.open_count(), 1);
+    assert_eq!(streamed, pcm);
+
+    // Flush/reset keeps the same decoder instance alive for subsequent playback.
+    persistent.reset();
+    let replay = persistent
+        .decode_with_format(&format, &chunk_bytes(0..split_a), true)
+        .unwrap();
+    assert_eq!(persistent.open_count(), 1);
+    assert!(!replay.is_empty());
+
+    // Per-buffer drained decoding (used by XAudio2 SubmitSourceBuffer) yields
+    // non-empty PCM even for the first 2 WMA packets, matches stateless decode
+    // bit-for-bit, and leaves no residual codec state across retries/rejections.
+    let first_two = chunk_bytes(0..2.min(total_packets));
+    let stateless_two = decode(&format, &first_two).unwrap();
+    assert!(!stateless_two.is_empty());
+    let first_run = persistent
+        .decode_with_format(&format, &first_two, true)
+        .unwrap();
+    let retry_run = persistent
+        .decode_with_format(&format, &first_two, true)
+        .unwrap();
+    assert_eq!(persistent.open_count(), 1);
+    assert_eq!(first_run, stateless_two);
+    assert_eq!(retry_run, stateless_two);
+
+    // Format change cleanly recreates the underlying codec context.
+    let mut pcm_fmt = vec![0u8; 18];
+    pcm_fmt[0..2].copy_from_slice(&1u16.to_le_bytes());
+    pcm_fmt[2..4].copy_from_slice(&1u16.to_le_bytes());
+    pcm_fmt[4..8].copy_from_slice(&44100u32.to_le_bytes());
+    pcm_fmt[8..12].copy_from_slice(&88200u32.to_le_bytes());
+    pcm_fmt[12..14].copy_from_slice(&2u16.to_le_bytes());
+    pcm_fmt[14..16].copy_from_slice(&16u16.to_le_bytes());
+    let switched = persistent
+        .decode_with_format(&pcm_fmt, &16384i16.to_le_bytes(), true)
+        .unwrap();
+    assert_eq!(persistent.open_count(), 2);
+    assert!((switched[0] - 0.5).abs() < 1e-6);
 }
 
 // spec: WINE-XAUDIO-1

@@ -3,7 +3,11 @@
 //! converts the frames the next request is likely to need, so the caller (the
 //! guest's single execution thread) waits only for work it could not foresee.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use adv_sync::WakeEvent;
 
 use super::native::Native;
 use super::{Error, ReadSeek, Stats, StreamInfo, Update};
@@ -19,6 +23,9 @@ type Reply = (Result<Option<Update>, Error>, Stats);
 pub(super) struct Worker {
     requests: Sender<Request>,
     replies: Receiver<Reply>,
+    wake: Arc<Mutex<Option<WakeEvent>>>,
+    reply_count: Arc<AtomicU64>,
+    received_count: u64,
     pending: bool,
     seeks: usize,
     pub info: StreamInfo,
@@ -31,18 +38,34 @@ struct Owned(Native);
 unsafe impl Send for Owned {}
 
 impl Worker {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(reader: Box<dyn ReadSeek>, device: super::VideoDevice) -> Result<Self, Error> {
+        Self::open_with_wake(reader, device, None)
+    }
+
+    pub fn open_with_wake(
+        reader: Box<dyn ReadSeek>,
+        device: super::VideoDevice,
+        wake: Option<WakeEvent>,
+    ) -> Result<Self, Error> {
         let native = Native::open(reader, device)?;
         let (info, stats) = (native.info.clone(), native.stats);
         let (requests, inbox) = channel();
         let (outbox, replies) = channel();
+        let wake = Arc::new(Mutex::new(wake));
+        let worker_wake = wake.clone();
+        let reply_count = Arc::new(AtomicU64::new(0));
+        let worker_replies = reply_count.clone();
         let owned = Owned(native);
         std::thread::Builder::new()
             .name("media-decode".into())
-            .spawn(move || serve(owned, &inbox, &outbox))?;
+            .spawn(move || serve(owned, &inbox, &outbox, &worker_wake, &worker_replies))?;
         Ok(Self {
             requests,
             replies,
+            wake,
+            reply_count,
+            received_count: 0,
             pending: false,
             seeks: 0,
             info,
@@ -50,10 +73,22 @@ impl Worker {
         })
     }
 
+    pub fn set_wake(&mut self, wake: Option<WakeEvent>) {
+        *self
+            .wake
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = wake;
+    }
+
+    pub fn has_reply(&self) -> bool {
+        self.reply_count.load(Ordering::Acquire) > self.received_count
+    }
+
     fn call(&mut self, request: Request) -> Result<Option<Update>, Error> {
         let lost = || Error::Decode("decoder thread ended".into());
         self.requests.send(request).map_err(|_| lost())?;
         let (result, stats) = self.replies.recv().map_err(|_| lost())?;
+        self.received_count += 1;
         self.stats = stats;
         result
     }
@@ -71,6 +106,7 @@ impl Worker {
         while self.seeks != 0 {
             match self.replies.try_recv() {
                 Ok((result, stats)) => {
+                    self.received_count += 1;
                     self.stats = stats;
                     if result?.is_some() {
                         self.pending = false;
@@ -90,6 +126,7 @@ impl Worker {
         }
         match self.replies.try_recv() {
             Ok((result, stats)) => {
+                self.received_count += 1;
                 self.pending = false;
                 self.stats = stats;
                 result
@@ -135,7 +172,13 @@ impl Worker {
     }
 }
 
-fn serve(owned: Owned, inbox: &Receiver<Request>, outbox: &Sender<Reply>) {
+fn serve(
+    owned: Owned,
+    inbox: &Receiver<Request>,
+    outbox: &Sender<Reply>,
+    wake: &Mutex<Option<WakeEvent>>,
+    reply_count: &AtomicU64,
+) {
     let Owned(mut native) = owned;
     let mut want_prefetch = false;
     // Ends when the `Worker` is dropped.
@@ -172,6 +215,16 @@ fn serve(owned: Owned, inbox: &Receiver<Request>, outbox: &Sender<Reply>) {
         let failed = result.is_err();
         if outbox.send((result, native.stats)).is_err() {
             return;
+        }
+        // Publish reply visibility before signaling the WakeEvent so a caller
+        // checking `has_reply()` / `try_recv()` can never miss a wakeup.
+        reply_count.fetch_add(1, Ordering::Release);
+        if let Some(wake) = wake
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+        {
+            wake.signal();
         }
         want_prefetch = !failed && should_prefetch;
     }
@@ -243,5 +296,95 @@ mod tests {
             .map(|&t| answer(worker.frame_at(t)))
             .collect();
         assert_eq!(threaded, run(false));
+    }
+
+    // spec: MEDIA-STREAM-4, WINE-MEDIA-2
+    #[test]
+    #[cfg_attr(
+        all(
+            feature = "gpu",
+            not(any(target_vendor = "apple", target_os = "android"))
+        ),
+        ignore = "decoded video needs presentable YUV pools, which exist only on Apple and Android"
+    )]
+    fn worker_signals_wake_event_and_reports_next_video_deadline() {
+        let movie =
+            include_bytes!("../../../adv-dx/src/dshow/graph/render/fixtures/guest_movie.mpg");
+        let wake = WakeEvent::new().unwrap();
+        let mut worker = Worker::open_with_wake(
+            Box::new(std::io::Cursor::new(movie.to_vec())),
+            super::super::VideoDevice::current(),
+            Some(wake.clone()),
+        )
+        .unwrap();
+        assert!(!worker.has_reply());
+        let first = match worker.poll_frame(0).unwrap() {
+            Some(update) => update,
+            None => {
+                assert!(
+                    wake.wait(Some(std::time::Duration::from_secs(5))).unwrap(),
+                    "worker must signal WakeEvent when reply is ready"
+                );
+                assert!(
+                    worker.has_reply(),
+                    "has_reply must be visible before WakeEvent fires"
+                );
+                worker.poll_frame(0).unwrap().expect("reply must be ready")
+            }
+        };
+        assert!(!worker.has_reply());
+        assert!(
+            first.next_video_us.is_some(),
+            "video stream must report exact next frame PTS deadline"
+        );
+    }
+
+    // spec: MEDIA-STREAM-4, WINE-MEDIA-3
+    #[test]
+    #[cfg_attr(
+        all(
+            feature = "gpu",
+            not(any(target_vendor = "apple", target_os = "android"))
+        ),
+        ignore = "decoded video needs presentable YUV pools, which exist only on Apple and Android"
+    )]
+    fn video_prefetch_ring_buffers_four_converted_frames_and_clears_on_seek() {
+        let movie =
+            include_bytes!("../../../adv-dx/src/dshow/graph/render/fixtures/guest_movie.mpg");
+        let mut native = Native::open(
+            Box::new(std::io::Cursor::new(movie.to_vec())),
+            super::super::VideoDevice::current(),
+        )
+        .unwrap();
+        let first = native.preroll_at(0).unwrap();
+        assert!(first.video.is_some());
+        drop(first);
+
+        native.prefetch();
+        assert_eq!(
+            native.prefetched_converted_len(),
+            4,
+            "prefetch ring should convert up to 4 frames ahead when pool buffers are free"
+        );
+        assert_eq!(native.prefetched_decoded_len(), 0);
+
+        // Consuming one frame from the ring leaves 3 already converted.
+        let next_pts = native.preroll_at(0).unwrap().next_video_us;
+        assert_eq!(native.prefetched_converted_len(), 3);
+        let _ = next_pts;
+
+        // Seeking clears the entire prefetch ring cleanly.
+        native.seek(0).unwrap();
+        assert_eq!(native.prefetched_converted_len(), 0);
+        assert_eq!(native.prefetched_decoded_len(), 0);
+
+        // CPU-only mode also buffers 4 converted frames and clears on seek.
+        native.set_cpu_only(true);
+        let first_cpu = native.preroll_at(0).unwrap();
+        assert!(first_cpu.video.is_some());
+        native.prefetch();
+        assert_eq!(native.prefetched_converted_len(), 4);
+        native.seek(0).unwrap();
+        assert_eq!(native.prefetched_converted_len(), 0);
     }
 }

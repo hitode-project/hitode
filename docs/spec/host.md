@@ -223,7 +223,7 @@ On integer multiples of 60 Hz, presentation counts strictly every whole-multiple
 
 **Rule**: Published frames MUST schedule upload, scaling and presentation outside guest execution as soon as the presentation cap permits. Display links MUST publish refresh timing without gating submission or running without pending content. Hosts without display links MUST retain deadline timers.
 
-The executor MUST keep at most one unlatched transaction and one newest held frame. Replacing a held frame MUST merge its damage and retire its software, swap and video resources after their reads; latch notifications MUST submit the held frame without a timer.
+The executor MUST keep at most two unlatched transactions and one newest held frame. Replacing a held frame MUST merge its damage and retire its software, swap and video resources after their reads. Latch notifications MUST submit the held frame without a timer.
 **Verification**: Test
 
 ### HOST-SES-11 Requested display rate

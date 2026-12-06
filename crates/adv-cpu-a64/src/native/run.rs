@@ -13,18 +13,14 @@ use super::offload::{Entry, Notifications, Session};
 use super::plan::{
     self, ColdAction, Decline, JobPlan, MISSES, PROBATION, Probation, RowAction, SAMPLE, Tier1Miss,
 };
-use super::store::{self, ACTIVE, Active, Faults, Tier1Chain, Tier1Unit, Version, WorkerCode};
-use super::{
-    CLEAR_GATE, Checks, Native, Owner, Run, SLICE, STALE_GATE, access, call, locked_access,
-    timestamp, value, value_access,
-};
+use super::store::{self, ACTIVE, Active, Faults, Tier1Chain, Tier1Unit, Version};
+use super::{CLEAR_GATE, Checks, Native, Owner, Run, SLICE, STALE_GATE};
 use crate::facts::{self, Key};
 use crate::policy::proved::{ROW_SAMPLE, RowFailure};
 use crate::runtime::record_branch;
 use crate::runtime::{Event, ExecutionContext, Exit, PlanEvent, Runtime, ScopedOffer, alias_base};
 use crate::translate::front::{Unit, decode::Fetcher};
 use crate::translate::lower::resident::ResidentCold;
-use crate::translate::opt::computation::Proof;
 use crate::translate::opt::recovery;
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
@@ -201,14 +197,6 @@ impl Native {
         let returned = unsafe {
             (*runtime).countdown = budget;
             (*runtime).cpu = cpu;
-            (*runtime).helper = dispatch as *const () as u64;
-            (*runtime).lookup_miss = lookup_miss as *const () as u64;
-            (*runtime).access = access as *const () as u64;
-            (*runtime).value = value as *const () as u64;
-            (*runtime).value_access = value_access as *const () as u64;
-            (*runtime).locked_access = locked_access as *const () as u64;
-            (*runtime).call = call as *const () as u64;
-            (*runtime).timestamp = timestamp as *const () as u64;
             (*runtime).owner = &raw mut owner as u64;
             (*runtime).body.memory = owner.memory;
             let previous = ACTIVE.replace(Active::Owner(faults));
@@ -278,12 +266,13 @@ impl Native {
         };
         if exit == Exit::Event(Event::Replay) {
             let pc = self.code.faults.capture.pc.get();
+            let address = self.code.faults.capture.address.get();
             let site = self.code.faults.site(pc).expect("faulting site");
             self.code.faults.capture.recover(cpu, site);
             retired -= u64::from(site.refund);
             if !site.checked {
                 self.unchecked_faults += 1;
-                self.strike(memory, site.eip, pc, cpu);
+                self.strike(memory, site.eip, pc, address, cpu);
             } else {
                 self.diagnostics.checked_faults += 1;
                 if let Some(paths) = &mut self.code.slow_paths {
@@ -428,6 +417,7 @@ impl Native {
             (word.as_ptr(), self.pending_mask)
         });
         self.code.faults.capture.pc.set(0);
+        self.code.faults.capture.address.set(0);
         self.code.faults.capture.second_lane.set(false);
         let runtime = &mut *self.runtime;
         if self.count_resident_entries {
@@ -524,6 +514,7 @@ impl Native {
             window: self.runtime.window,
             alias: alias_base(memory),
             fault: self.code.stubs.fault,
+            code_generation: self.code.sync_generation(),
         };
         let mut updates = Vec::new();
         if let Some(mut session) = Session::new(
@@ -595,7 +586,11 @@ impl Native {
     fn clear_full(&mut self) {
         self.clear();
         if self.code.cache.can_grow() {
-            self.want_relocate = true;
+            if self.runtime.owner == 0 {
+                self.relocate_cache();
+            } else {
+                self.want_relocate = true;
+            }
         }
     }
 
@@ -739,10 +734,24 @@ impl Native {
     }
 
     /// Counts a fault at an unchecked site of `eip`, at host address `pc`.
-    /// From `CHECK_AFTER` on, `eip` is checked and a new unit supersedes
-    /// the one holding `pc`.
-    pub(super) fn strike(&mut self, memory: &mut Memory, eip: u32, pc: usize, cpu: &CpuState) {
-        if !self.plans.strike(eip) {
+    /// From `CHECK_AFTER` on, or on the first fault for a mixed host-page
+    /// false-sharing store (A64-MEM-6), `eip` is checked and a new unit
+    /// supersedes the one holding `pc`.
+    pub(super) fn strike(
+        &mut self,
+        memory: &mut Memory,
+        eip: u32,
+        pc: usize,
+        address: usize,
+        cpu: &CpuState,
+    ) {
+        let fast_upgrade = address
+            .checked_sub(self.runtime.window as usize)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .is_some_and(|addr| memory.mixed_watched_sibling_store(addr));
+        if fast_upgrade {
+            self.plans.mark_checked(eip);
+        } else if !self.plans.strike(eip) {
             return;
         }
         let index = self.code.placed.partition_point(|&(start, _)| start <= pc);
@@ -838,6 +847,7 @@ impl Native {
         if memory.dirty_ranges.as_ref().is_none_or(|r| !r.is_empty()) {
             memory.dirty_ranges = Some(Vec::new());
         }
+        let _w = crate::cache::write_batch();
         let mut dropped = false;
         for page in dirty_pages.into_keys() {
             self.decodes.invalidate(page);
@@ -867,7 +877,7 @@ impl Native {
         }
         if dropped {
             self.plans.reset_samples();
-            self.forget_dynamic();
+            self.forget_shadow();
         }
     }
 
@@ -885,8 +895,15 @@ impl Native {
         dropped
     }
 
-    /// Empties the indirect table and the shadow stack, which may lead to
-    /// dropped units.
+    /// Empties the shadow stack, which may lead to dropped units, while
+    /// preserving surviving indirect-table slots (A64-CTL-5, A64-CTL-6).
+    pub(super) fn forget_shadow(&mut self) {
+        Arc::make_mut(&mut self.shadow_generation);
+        self.runtime.shadow = self.code.reset_shadow();
+    }
+
+    /// Empties the whole indirect table and the shadow stack, which may lead
+    /// to dropped units (A64-CTL-6).
     pub(super) fn forget_dynamic(&mut self) {
         self.diagnostics.global_invalidations += 1;
         Arc::make_mut(&mut self.shadow_generation);
@@ -920,7 +937,7 @@ impl Native {
             }
         }
         if dropped {
-            self.forget_dynamic();
+            self.forget_shadow();
         }
     }
 
@@ -959,6 +976,7 @@ impl Native {
         eip: u32,
         observed: Key,
     ) -> Result<Tier1Unit, String> {
+        let _w = crate::cache::write_batch();
         self.code.points.clear();
         let entry = match self.emit(memory, eip, observed) {
             Some(entry) => entry,
@@ -969,10 +987,12 @@ impl Native {
                     .ok_or("a64 unit does not fit an empty cache")?
             }
         };
-        // Only the first unit's main path is translated ahead: deeper
-        // successors are less certain to run.
+        // Only the first unit's main path is translated ahead, capped to avoid
+        // synchronous scene-transition bursts while still patching already
+        // translated hot targets.
         let first = self.code.points.len();
         let mut index = 0;
+        let mut eager = 0;
         while let Some(&(point, target, main)) = self.code.points.get(index) {
             index += 1;
             // The owner must see stops.
@@ -984,9 +1004,11 @@ impl Native {
                 // A full cache waits for the next miss to clear it.
                 None if main
                     && index <= first
+                    && eager < crate::policy::tier1::MAX_EAGER_SUCCESSORS
                     && self.ran(target)
                     && Fetcher::fetchable(memory, target) =>
                 {
+                    eager += 1;
                     match self.emit(memory, target, observed) {
                         Some(entry) => entry.unit,
                         None => break,
@@ -1326,6 +1348,7 @@ impl Native {
             refused_domains: head.refused_domains.clone(),
             cuts: head.cuts.clone(),
             count_entries: self.count_resident_entries,
+            features: self.features,
         });
     }
 
@@ -1535,117 +1558,133 @@ impl Native {
     }
 
     pub(super) fn install_optimized(&mut self, wait: bool) {
-        while let Some(done) = self.compiler.next(wait) {
-            let eip = done.eip;
-            if done.generation != self.code.generation {
-                continue;
-            }
-            if done.task == compile::Task::Job {
-                if !self.finish_job(eip, done.code, done.job) {
+        let Some(first) = self.compiler.next(wait) else {
+            return;
+        };
+        let mut next = Some(first);
+        let mut installed = 0usize;
+        self.code.defer_sync = true;
+        {
+            let _w = crate::cache::write_batch();
+            while let Some(done) = next.take().or_else(|| {
+                (wait || installed < crate::policy::resident::MAX_INSTALLS_PER_RUN)
+                    .then(|| self.compiler.next(wait))
+                    .flatten()
+            }) {
+                let eip = done.eip;
+                if done.generation != self.code.generation {
                     continue;
                 }
-                if let Some(head) = self.plans.resident_mut(eip) {
-                    head.pending = None;
-                    if let Some(period) = head.retry_period() {
-                        self.code.publish_resident(eip, Some(period));
+                installed += 1;
+                if done.task == compile::Task::Job {
+                    if !self.finish_job(eip, done.code, done.job) {
+                        continue;
                     }
-                    self.rebuild_resident(eip);
-                }
-                continue;
-            }
-            let Some(head) = self
-                .plans
-                .resident_mut(eip)
-                .filter(|head| head.code == done.code)
-            else {
-                continue;
-            };
-            head.pending = None;
-            if head.accepts(done.task) {
-                let mut scoped = done.job;
-                head.has_proof |= scoped.is_some();
-                if scoped.as_ref().is_some_and(|job| job.scoped.is_none()) {
-                    let job = scoped.take().unwrap();
-                    self.place_job(eip, &done.at, Arc::clone(&done.unit), job, None);
-                    self.install_offer_link(eip);
-                }
-                match (done.resident, done.pass_through) {
-                    (Some(Ok(form)), _) => {
-                        let site = self.code.resident(eip).unwrap();
-                        if site.row_entry.as_ref().is_some_and(|row| {
-                            form.lowered
-                                .row_target
-                                .is_none_or(|target| row.slot != (target.base, target.offset))
-                        }) {
-                            if done.task != compile::Task::Append {
-                                self.decline_resident(eip, Decline::CacheFull);
-                            }
-                            self.rebuild_resident(eip);
-                            continue;
+                    if let Some(head) = self.plans.resident_mut(eip) {
+                        head.pending = None;
+                        if let Some(period) = head.retry_period() {
+                            self.code.publish_resident(eip, Some(period));
                         }
-                        let at = done.at;
-                        let index = match done.task {
-                            compile::Task::Replace(index) => index,
-                            _ => self.code.resident(eip).unwrap().versions.len(),
-                        };
-                        match self.install_resident(
-                            eip,
-                            index,
-                            at.clone(),
-                            form,
-                            Arc::clone(&done.unit),
-                        ) {
-                            Ok(()) => {
-                                if let Some(job) = scoped {
-                                    self.place_job(eip, &at, done.unit, job, Some(index as u8));
+                        self.rebuild_resident(eip);
+                    }
+                    continue;
+                }
+                let Some(head) = self
+                    .plans
+                    .resident_mut(eip)
+                    .filter(|head| head.code == done.code)
+                else {
+                    continue;
+                };
+                head.pending = None;
+                if head.accepts(done.task) {
+                    let mut scoped = done.job;
+                    head.has_proof |= scoped.is_some();
+                    if scoped.as_ref().is_some_and(|job| job.scoped.is_none()) {
+                        let job = scoped.take().unwrap();
+                        self.place_job(eip, Arc::clone(&done.unit), job, None);
+                        self.install_offer_link(eip);
+                    }
+                    match (done.resident, done.pass_through) {
+                        (Some(Ok(form)), _) => {
+                            let site = self.code.resident(eip).unwrap();
+                            if site.row_entry.as_ref().is_some_and(|row| {
+                                form.lowered
+                                    .row_target
+                                    .is_none_or(|target| row.slot != (target.base, target.offset))
+                            }) {
+                                if done.task != compile::Task::Append {
+                                    self.decline_resident(eip, Decline::CacheFull);
                                 }
-                                self.publish_scope(eip);
+                                self.rebuild_resident(eip);
+                                continue;
                             }
-                            Err(Decline::Unprofitable)
-                                if done.task == compile::Task::Append
-                                    && self.code.resident(eip).unwrap().row_entry.is_none() =>
-                            {
+                            let at = done.at;
+                            let index = match done.task {
+                                compile::Task::Replace(index) => index,
+                                _ => self.code.resident(eip).unwrap().versions.len(),
+                            };
+                            match self.install_resident(
+                                eip,
+                                index,
+                                at.clone(),
+                                form,
+                                Arc::clone(&done.unit),
+                            ) {
+                                Ok(()) => {
+                                    if let Some(job) = scoped {
+                                        self.place_job(eip, done.unit, job, Some(index as u8));
+                                    }
+                                    self.publish_scope(eip);
+                                }
+                                Err(Decline::Unprofitable)
+                                    if done.task == compile::Task::Append
+                                        && self.code.resident(eip).unwrap().row_entry.is_none() =>
+                                {
+                                    self.restore_resident_retry(eip);
+                                }
+                                Err(reason) => self.decline_resident(eip, reason),
+                            }
+                        }
+                        (Some(Err(reject)), target) => {
+                            let head = self.plans.resident_mut(eip).unwrap();
+                            let slot = match (done.task, target) {
+                                (compile::Task::Discover, Some(target)) => {
+                                    head.row_targets.push(target.value);
+                                    Some((target.base, target.offset))
+                                }
+                                (compile::Task::Append, _) => self
+                                    .code
+                                    .resident(eip)
+                                    .unwrap()
+                                    .row_entry
+                                    .as_ref()
+                                    .map(|row| row.slot),
+                                _ => None,
+                            };
+                            if let Some(slot) = slot {
+                                if self.code.publish_row_targets(eip, slot, &head.row_targets) {
+                                    self.repoint_resident_edges(
+                                        eip,
+                                        self.code.resident(eip).unwrap().entry(),
+                                    );
+                                } else {
+                                    self.decline_resident(eip, Decline::CacheFull);
+                                }
+                            } else if done.task != compile::Task::Append {
+                                self.decline_resident(eip, Decline::Compile(reject));
+                            } else {
                                 self.restore_resident_retry(eip);
                             }
-                            Err(reason) => self.decline_resident(eip, reason),
                         }
+                        _ => {}
                     }
-                    (Some(Err(reject)), target) => {
-                        let head = self.plans.resident_mut(eip).unwrap();
-                        let slot = match (done.task, target) {
-                            (compile::Task::Discover, Some(target)) => {
-                                head.row_targets.push(target.value);
-                                Some((target.base, target.offset))
-                            }
-                            (compile::Task::Append, _) => self
-                                .code
-                                .resident(eip)
-                                .unwrap()
-                                .row_entry
-                                .as_ref()
-                                .map(|row| row.slot),
-                            _ => None,
-                        };
-                        if let Some(slot) = slot {
-                            if self.code.publish_row_targets(eip, slot, &head.row_targets) {
-                                self.repoint_resident_edges(
-                                    eip,
-                                    self.code.resident(eip).unwrap().entry(),
-                                );
-                            } else {
-                                self.decline_resident(eip, Decline::CacheFull);
-                            }
-                        } else if done.task != compile::Task::Append {
-                            self.decline_resident(eip, Decline::Compile(reject));
-                        } else {
-                            self.restore_resident_retry(eip);
-                        }
-                    }
-                    _ => {}
                 }
+                self.rebuild_resident(eip);
             }
-            self.rebuild_resident(eip);
         }
+        self.code.defer_sync = false;
+        self.code.sync();
     }
 
     fn install_resident(
@@ -2061,21 +2100,24 @@ impl Native {
         true
     }
 
-    fn place_job(
-        &mut self,
-        eip: u32,
-        at: &CpuState,
-        unit: Arc<Unit>,
-        job: compile::Job,
-        version: Option<u8>,
-    ) {
+    fn place_job(&mut self, eip: u32, unit: Arc<Unit>, job: compile::Job, version: Option<u8>) {
         let unit = job.scoped.unwrap_or(unit);
-        if let Some(code) = self.emit_computation(
-            &unit,
-            eip,
-            (at.x87.control, at.x87.status & 0x20 != 0),
-            &job.proof,
-        ) {
+        let retired = unit.trace.prepaid(0);
+        let Some(mut lowered) = job.code else {
+            return;
+        };
+        if let Some(code) =
+            self.code
+                .place_worker_relocatable(&mut lowered.words, &lowered.far, &lowered.sites)
+        {
+            crate::jit_map::record(
+                code.entry,
+                &lowered.words,
+                eip,
+                retired,
+                &lowered.marks,
+                "a64",
+            );
             let splits = job.proof.splits();
             self.diagnostics.split_proofs += u64::from(splits);
             let iterates = unit.trace.returns_at_head();
@@ -2092,7 +2134,7 @@ impl Native {
                         .map_or_else(|| Arc::from([]), |frame| Arc::from(frame.cells.as_slice())),
                 },
                 proof: job.proof,
-                retired: unit.trace.prepaid(0),
+                retired,
                 unit,
                 entry_registers,
             };
@@ -2136,28 +2178,6 @@ impl Native {
         true
     }
 
-    fn emit_computation(
-        &mut self,
-        unit: &Unit,
-        eip: u32,
-        (control, pe): (u16, bool),
-        proof: &Proof,
-    ) -> Option<WorkerCode> {
-        let retired = unit.trace.prepaid(0);
-        let code = compile::lower_computation(
-            unit,
-            &mut self.compiler.computation,
-            eip,
-            self.features,
-            self.code.next(),
-            self.code.stubs,
-            (control, pe, Some(proof)),
-        )?;
-        let placed = self.code.place_worker(code.words, code.sites)?;
-        crate::jit_map::record(placed.entry, code.words, eip, retired, code.marks, "a64");
-        Some(placed)
-    }
-
     fn request_optimized(&mut self, eip: u32, mut at: CpuState) {
         at.refresh_mmx();
         let prepared = &self.worker_jobs[&eip];
@@ -2182,6 +2202,7 @@ impl Native {
             refused_domains: FxHashSet::default(),
             cuts: FxHashSet::default(),
             count_entries: false,
+            features: self.features,
         });
         self.install_optimized(false);
     }

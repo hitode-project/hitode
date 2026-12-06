@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 
 use adv_cpu::backend::{Guest, GuestExt, Prot};
-use adv_machine::layout::{DYN_END, DYN_START, GRANULE, PAGE};
+#[cfg(test)]
+use adv_machine::layout::DYN_START;
+use adv_machine::layout::{DYN_END, GRANULE, PAGE};
 use adv_machine::vm::align_up;
 use adv_machine::{Env, Outcome, Vm};
 
@@ -452,8 +454,10 @@ fn pages(address: u32, size: u32) -> Result<(u32, u32), Status> {
 /// A free granule-aligned range of `size` bytes in the dynamic area.
 pub fn find_free(vm: &Vm, size: u32, top_down: bool) -> Option<u32> {
     let size = align_up(size, GRANULE);
-    let mut cursor = if top_down { DYN_START } else { vm.first_free() };
-    let mut found = None;
+    if top_down {
+        return vm.find_top_free(size);
+    }
+    let mut cursor = vm.first_free();
     while cursor < DYN_END {
         if let Some((base, extent)) = vm.containing(cursor) {
             let end = u64::from(base) + u64::from(extent);
@@ -462,18 +466,11 @@ pub fn find_free(vm: &Vm, size: u32, top_down: bool) -> Option<u32> {
         }
         let end = vm.next_region(cursor).unwrap_or(DYN_END).min(DYN_END);
         if end - cursor >= size {
-            found = Some(if top_down {
-                (end - size) & !(GRANULE - 1)
-            } else {
-                cursor
-            });
-            if !top_down {
-                break;
-            }
+            return Some(cursor);
         }
         cursor = end;
     }
-    found
+    None
 }
 
 fn finish(result: Result<(), Status>) -> Outcome {
@@ -681,6 +678,41 @@ pub fn free(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     finish(free_in(env, args))
 }
 
+struct CommittedRuns<'a> {
+    pages: &'a [Page],
+    start: u32,
+    index: usize,
+}
+
+impl Iterator for CommittedRuns<'_> {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.index < self.pages.len() && self.pages[self.index].is_none() {
+            self.index += 1;
+        }
+        if self.index >= self.pages.len() {
+            return None;
+        }
+        let begin = self.index;
+        while self.index < self.pages.len() && self.pages[self.index].is_some() {
+            self.index += 1;
+        }
+        Some((
+            self.start + begin as u32 * PAGE,
+            (self.index - begin) as u32 * PAGE,
+        ))
+    }
+}
+
+fn committed_runs(pages: &[Page], start: u32) -> CommittedRuns<'_> {
+    CommittedRuns {
+        pages,
+        start,
+        index: 0,
+    }
+}
+
 fn unmap_committed(cpu: &mut dyn Guest, pages: &mut [Page], start: u32) {
     let mut index = 0;
     while index < pages.len() {
@@ -746,8 +778,14 @@ fn free_in(env: &mut Env<'_>, args: &[u32]) -> Result<(), Status> {
                     return Err(status::UNABLE_TO_FREE_VM);
                 }
             }
-            memory(env).regions.remove(&base);
-            let _ = env.sys.vm.free(env.cpu, base);
+            if let Some(region) = memory(env).regions.remove(&base) {
+                let _ = env
+                    .sys
+                    .vm
+                    .free_runs(env.cpu, base, committed_runs(&region.pages, base));
+            } else {
+                let _ = env.sys.vm.free(env.cpu, base);
+            }
             write(env, base_out, base)?;
             write(env, size_out, end - base)
         }
@@ -2058,5 +2096,37 @@ mod target_bits_tests {
         // The enclave bit is not a target bit at allocation, so `prot`
         // rejects it as an invalid protection.
         assert_eq!(allocate(0x2000_0040), Ok(0x2000_0040));
+    }
+
+    #[test]
+    fn mem_top_down_and_committed_runs_match_expected_layout() {
+        let mut vm = Vm::new();
+        assert!(vm.reserve_at(0x0040_0000, 0x0010_0000));
+        assert!(vm.reserve_at(DYN_END - GRANULE, 0x2000));
+        let top1 = find_free(&vm, GRANULE, true).unwrap();
+        assert_eq!(top1, DYN_END - 2 * GRANULE);
+        assert!(vm.reserve_at(top1, GRANULE));
+        let top2 = find_free(&vm, 2 * GRANULE, true).unwrap();
+        assert_eq!(top2, top1 - 2 * GRANULE);
+        assert!(vm.reserve_at(top2, 2 * GRANULE));
+        // Releasing a hole above reuses it top-down.
+        vm.release_reservation(top1);
+        assert_eq!(find_free(&vm, GRANULE, true), Some(top1));
+
+        // Committed runs coalesce contiguous pages and skip uncommitted holes.
+        let mut pages = vec![None; 16];
+        pages[1] = Some(PAGE_READWRITE);
+        pages[2] = Some(PAGE_READWRITE);
+        pages[3] = Some(PAGE_READONLY);
+        pages[10] = Some(PAGE_READWRITE);
+        pages[11] = Some(PAGE_READWRITE);
+        let runs: Vec<_> = committed_runs(&pages, 0x2000_0000).collect();
+        assert_eq!(
+            runs,
+            vec![
+                (0x2000_0000 + PAGE, 3 * PAGE),
+                (0x2000_0000 + 10 * PAGE, 2 * PAGE),
+            ]
+        );
     }
 }

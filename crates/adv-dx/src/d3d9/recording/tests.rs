@@ -2060,6 +2060,10 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
     let locked: D3DLOCKED_RECT = GuestPtr::new(lock_out).read(&f.m.cpu).unwrap();
     f.m.cpu.write(locked.pBits, &[0x55u8; 64]).unwrap();
     f.okay("IDirect3DTexture9::UnlockRect", &[small, 0]);
+    assert!(matches!(
+        dirty::flush(&mut env(&mut f), small),
+        Outcome::Return(0)
+    ));
     let small_key = frame(&mut env(&mut f), owner)
         .commands()
         .find_map(|op| match op {
@@ -2104,6 +2108,13 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
         assert_eq!(locked.Pitch, 256);
         f.m.cpu.write(locked.pBits, bytes).unwrap();
         f.okay("IDirect3DTexture9::UnlockRect", &[large, 0]);
+        clear(f, 0);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+        f.okay(
+            "IDirect3DDevice9::DrawPrimitiveUP",
+            &[d, 5, 2, vertices, 28],
+        );
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
         let key = frame(&mut env(f), owner)
             .commands()
             .rev()
@@ -2126,13 +2137,6 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
                 _ => None,
             })
             .unwrap();
-        clear(f, 0);
-        f.okay("IDirect3DDevice9::BeginScene", &[d]);
-        f.okay(
-            "IDirect3DDevice9::DrawPrimitiveUP",
-            &[d, 5, 2, vertices, 28],
-        );
-        f.okay("IDirect3DDevice9::EndScene", &[d]);
         present(f);
         key
     };

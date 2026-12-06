@@ -129,12 +129,22 @@ pub(crate) struct Hub {
     menus: RefCell<menu::Runtime>,
     menu_sink: RefCell<Option<MenuSink>>,
     dialogs: dialog::Output,
-    /// The view's display link (macOS 14 and later), paused between requests.
+    /// The view's display link (macOS 14 and later), kept alive across bursts
+    /// with idle hysteresis and paused immediately when hidden or stopped.
     link: RefCell<Option<Retained<objc2_quartz_core::CADisplayLink>>>,
+    frame_clock: Cell<crate::frontend::DisplayLinkHysteresis>,
     on_frame: RefCell<Option<Rc<dyn Fn()>>>,
     pub(crate) vsync: Arc<adv_sync::vsync::Vsync>,
 }
 impl Hub {
+    pub(crate) fn pause_frame_clock(&self) {
+        let mut clock = self.frame_clock.get();
+        clock.pause();
+        self.frame_clock.set(clock);
+        if let Some(link) = self.link.borrow().as_ref() {
+            link.setPaused(true);
+        }
+    }
     pub(crate) fn push(&self, event: Event) {
         self.events.borrow_mut().push_back(event);
         if let Some(wake) = self.wake.borrow().as_ref() {
@@ -163,6 +173,9 @@ impl Hub {
             },
         });
         self.occluded.set(minimized);
+        if minimized {
+            self.pause_frame_clock();
+        }
         self.push(Event::Repaint);
     }
     /// The game's window lost key status; focus is lost unless a guest
@@ -175,14 +188,23 @@ impl Hub {
     }
     pub(crate) fn set_occluded(&self, occluded: bool) {
         self.occluded.set(occluded);
+        if occluded {
+            self.pause_frame_clock();
+        }
         self.push(Event::Repaint);
     }
     pub(crate) fn sleep(&self, sleeping: bool) {
         self.sleeping.set(sleeping);
+        if sleeping {
+            self.pause_frame_clock();
+        }
         self.push(Event::AudioSuspended(sleeping));
         self.push(Event::Repaint);
     }
     pub(crate) fn pause(&self, paused: bool) {
+        if paused {
+            self.pause_frame_clock();
+        }
         self.push(Event::Paused(paused));
     }
     pub(crate) fn request_close(&self) {
@@ -709,6 +731,7 @@ impl Window {
 
     pub fn hide(&mut self) {
         self.hub.occluded.set(true);
+        self.hub.pause_frame_clock();
         self.projection.borrow_mut().hide();
         self.window.orderOut(None);
     }

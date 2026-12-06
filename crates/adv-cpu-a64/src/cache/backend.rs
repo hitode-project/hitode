@@ -25,6 +25,47 @@ impl Drop for Mapping {
 pub(super) use os::{debugged, finish_preparation};
 pub(super) use os::{synchronize, writable};
 
+/// Keeps the calling thread's JIT mapping writable across a batch of code
+/// writes/patches on macOS, toggling `pthread_jit_write_protect_np` once
+/// instead of per 4-byte patch (A64-CTL-2). No-op on dual-view platforms.
+pub(crate) struct WriteBatch {
+    #[cfg(target_os = "macos")]
+    _private: (),
+}
+
+#[cfg(target_os = "macos")]
+std::thread_local! {
+    static WRITABLE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn write_batch() -> WriteBatch {
+    #[cfg(target_os = "macos")]
+    WRITABLE_DEPTH.with(|depth| {
+        let prev = depth.get();
+        depth.set(prev + 1);
+        if prev == 0 {
+            os::writable_raw(true);
+        }
+    });
+    WriteBatch {
+        #[cfg(target_os = "macos")]
+        _private: (),
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WriteBatch {
+    fn drop(&mut self) {
+        WRITABLE_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            if next == 0 {
+                os::writable_raw(false);
+            }
+        });
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CacheType {
@@ -216,10 +257,18 @@ mod os {
         Ok((view, view))
     }
 
-    /// Flips this thread's view of every MAP_JIT range.
-    pub fn writable(enabled: bool) {
+    /// Flips this thread's view of every MAP_JIT range unconditionally.
+    pub(super) fn writable_raw(enabled: bool) {
         // SAFETY: affects only the calling thread's JIT permission.
         unsafe { pthread_jit_write_protect_np(libc::c_int::from(!enabled)) };
+    }
+
+    /// Flips this thread's view of every MAP_JIT range unless held open by an
+    /// active `WriteBatch`.
+    pub fn writable(enabled: bool) {
+        if super::WRITABLE_DEPTH.with(|depth| depth.get() == 0) {
+            writable_raw(enabled);
+        }
     }
 
     /// # Safety

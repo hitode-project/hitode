@@ -631,8 +631,10 @@ fn draw_up(
         super::buffers::clear_up_bindings(env, this.addr(), false);
         return Outcome::Return(0);
     }
-    let outcome = recording::up(env, this.addr(), kind, count, data.addr(), stride, |env| {
-        prepare(env, this.addr(), kind, count, data, stride, None)
+    let outcome = dirty::flush_bound(env, this.addr(), move |env| {
+        recording::up(env, this.addr(), kind, count, data.addr(), stride, |env| {
+            prepare(env, this.addr(), kind, count, data, stride, None)
+        })
     });
     if let Outcome::Return(error) = &outcome
         && *error != 0

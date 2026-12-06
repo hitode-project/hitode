@@ -9,7 +9,8 @@ use adv_gpu::{
     Result, Ring, Sampler,
     encode::Bind,
     pipeline::{
-        BindingKind, ColorTarget, Cull, Primitive, RenderPipelineDesc, Topology, VideoPipelineDesc,
+        BindingKind, ColorTarget, Cull, PipelineCache, Primitive, RenderPipelineDesc, Topology,
+        VideoPipelineDesc,
     },
     present::YuvColor,
     resource::{Address, BorderColor, BufferSlice, Filter, SamplerDesc},
@@ -27,19 +28,39 @@ pub struct Geometry {
 
 /// Create once for the canvas format, off the encoding path.
 pub fn resources(device: &Device, format: Format) -> Result<(RenderPipeline, Sampler)> {
-    resources_for(device, format, false)
+    resources_with_cache(device, format, None)
+}
+
+/// Create once for the canvas format using an optional shared pipeline cache.
+pub fn resources_with_cache(
+    device: &Device,
+    format: Format,
+    cache: Option<&PipelineCache>,
+) -> Result<(RenderPipeline, Sampler)> {
+    resources_for(device, format, false, cache)
 }
 
 /// Create the pipeline that decodes the software base in the video draw.
 pub fn software_resources(device: &Device, format: Format) -> Result<(RenderPipeline, Sampler)> {
-    resources_for(device, format, true)
+    software_resources_with_cache(device, format, None)
 }
+
+/// Create the software-base video pipeline using an optional shared pipeline cache.
+pub fn software_resources_with_cache(
+    device: &Device,
+    format: Format,
+    cache: Option<&PipelineCache>,
+) -> Result<(RenderPipeline, Sampler)> {
+    resources_for(device, format, true, cache)
+}
+
 fn resources_for(
     device: &Device,
     format: Format,
     software: bool,
+    cache: Option<&PipelineCache>,
 ) -> Result<(RenderPipeline, Sampler)> {
-    let pipeline = pipeline(device, format, software, None)?;
+    let pipeline = pipeline(device, format, software, None, cache)?;
     let sampler = device.sampler(&SamplerDesc {
         min: Filter::Linear,
         mag: Filter::Linear,
@@ -61,7 +82,17 @@ pub fn converted_resources(
     format: Format,
     pool: &PresentPool,
 ) -> Result<RenderPipeline> {
-    pipeline(device, format, false, Some(pool))
+    converted_resources_with_cache(device, format, pool, None)
+}
+
+/// Build once for the converted-video pool using an optional shared pipeline cache.
+pub fn converted_resources_with_cache(
+    device: &Device,
+    format: Format,
+    pool: &PresentPool,
+    cache: Option<&PipelineCache>,
+) -> Result<RenderPipeline> {
+    pipeline(device, format, false, Some(pool), cache)
 }
 
 /// Decode the software base inline with a converted video picture.
@@ -70,7 +101,18 @@ pub fn converted_software_resources(
     format: Format,
     pool: &PresentPool,
 ) -> Result<RenderPipeline> {
-    pipeline(device, format, true, Some(pool))
+    converted_software_resources_with_cache(device, format, pool, None)
+}
+
+/// Decode the software base inline with a converted video picture using an
+/// optional shared pipeline cache.
+pub fn converted_software_resources_with_cache(
+    device: &Device,
+    format: Format,
+    pool: &PresentPool,
+    cache: Option<&PipelineCache>,
+) -> Result<RenderPipeline> {
+    pipeline(device, format, true, Some(pool), cache)
 }
 
 fn pipeline(
@@ -78,6 +120,7 @@ fn pipeline(
     format: Format,
     software: bool,
     pool: Option<&PresentPool>,
+    cache: Option<&PipelineCache>,
 ) -> Result<RenderPipeline> {
     let converted = pool.is_some() && cfg!(target_os = "android");
     let label = match (converted, software) {
@@ -152,10 +195,10 @@ fn pipeline(
                 pipeline: &desc,
                 pool,
             },
-            None,
+            cache,
         )
     } else {
-        device.create_render_pipeline(&desc, None)
+        device.create_render_pipeline(&desc, cache)
     }
 }
 

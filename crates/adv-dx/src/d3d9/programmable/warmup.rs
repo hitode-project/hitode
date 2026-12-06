@@ -135,7 +135,7 @@ fn schedule(
     cache.warming_order.push_back((key.clone(), bytes));
     cache.warming_bytes += bytes;
     let features = (false, key.features.0, key.features.1, key.fixed);
-    let job = Compile::spawn(bytes, cache.counters.clone(), move || {
+    let job = Compile::spawn_background(bytes, cache.counters.clone(), move || {
         let translations = stages
             .each_ref()
             .map(|s| s.as_ref().map(|(_, t)| t.0.resolve().clone()).transpose())

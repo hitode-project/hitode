@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <string.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <sys/ucontext.h>
@@ -124,15 +125,40 @@ int adv_posix_fault_fp(const void *raw, uint32_t *control, uint32_t *status,
     if (!context->uc_mcontext) return 0;
     *control = context->uc_mcontext->__ns.__fpcr;
     *status = context->uc_mcontext->__ns.__fpsr;
-    const unsigned char *source = (const unsigned char *)context->uc_mcontext->__ns.__v;
-    for (unsigned index = 0; index < 32 * 16; ++index) vectors[index] = source[index];
+    memcpy(vectors, context->uc_mcontext->__ns.__v, 32 * 16);
 #else
     const struct adv_fpsimd_context *fp = adv_fpsimd(context);
     if (!fp) return 0;
     *control = fp->fpcr;
     *status = fp->fpsr;
-    const unsigned char *source = (const unsigned char *)fp->vregs;
-    for (unsigned index = 0; index < 32 * 16; ++index) vectors[index] = source[index];
+    memcpy(vectors, fp->vregs, 32 * 16);
+#endif
+    return 1;
+}
+
+int adv_posix_fault_capture(const void *raw, uint64_t gpr[31], uint64_t *sp,
+                            uint64_t *flags, uint32_t *control, uint32_t *status,
+                            unsigned char *vectors) {
+    const ucontext_t *context = raw;
+#if defined(__APPLE__)
+    if (!context->uc_mcontext) return 0;
+    memcpy(gpr, context->uc_mcontext->__ss.__x, 29 * sizeof(uint64_t));
+    gpr[29] = context->uc_mcontext->__ss.__fp;
+    gpr[30] = context->uc_mcontext->__ss.__lr;
+    *sp = context->uc_mcontext->__ss.__sp;
+    *flags = context->uc_mcontext->__ss.__cpsr;
+    *control = context->uc_mcontext->__ns.__fpcr;
+    *status = context->uc_mcontext->__ns.__fpsr;
+    memcpy(vectors, context->uc_mcontext->__ns.__v, 32 * 16);
+#else
+    const struct adv_fpsimd_context *fp = adv_fpsimd(context);
+    if (!fp) return 0;
+    memcpy(gpr, context->uc_mcontext.regs, 31 * sizeof(uint64_t));
+    *sp = context->uc_mcontext.sp;
+    *flags = context->uc_mcontext.pstate;
+    *control = fp->fpcr;
+    *status = fp->fpsr;
+    memcpy(vectors, fp->vregs, 32 * 16);
 #endif
     return 1;
 }

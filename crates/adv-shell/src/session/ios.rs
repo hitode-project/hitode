@@ -30,12 +30,28 @@ define_class!(
     impl FrameTarget {
         #[unsafe(method(frame:))]
         fn frame(&self, link: &CADisplayLink) {
-            link.setPaused(true);
             let Some(driver) = self.ivars().driver.upgrade() else {
+                link.setPaused(true);
                 return;
             };
-            if let Some(main_loop) = driver.main_loop.borrow().as_ref() {
-                main_loop.pending.set(false);
+            if !driver.view.frame_clock_allowed() {
+                if let Some(main_loop) = driver.main_loop.borrow().as_ref() {
+                    main_loop.pause_display_link();
+                } else {
+                    link.setPaused(true);
+                }
+                return;
+            }
+            let pause = if let Some(main_loop) = driver.main_loop.borrow().as_ref() {
+                let mut clock = main_loop.clock.get();
+                let pause = clock.on_callback();
+                main_loop.clock.set(clock);
+                pause
+            } else {
+                true
+            };
+            if pause {
+                link.setPaused(true);
             }
             let period = link.targetTimestamp() - link.timestamp();
             if period > 0.0 {
@@ -56,7 +72,7 @@ pub(super) struct MainLoop {
     source: CFRetained<CFRunLoopSource>,
     timer: CFRetained<CFRunLoopTimer>,
     link: Retained<CADisplayLink>,
-    pending: Cell<bool>,
+    clock: Cell<crate::frontend::DisplayLinkHysteresis>,
 }
 
 impl MainLoop {
@@ -126,15 +142,33 @@ impl MainLoop {
             source,
             timer,
             link,
-            pending: Cell::new(false),
+            clock: Cell::new(Default::default()),
         })
     }
 
+    pub(super) fn pause_display_link(&self) {
+        let mut clock = self.clock.get();
+        clock.pause();
+        self.clock.set(clock);
+        self.link.setPaused(true);
+    }
+
     /// Sample the display clock for new content without delaying submission.
-    pub(super) fn arm(&self, next: Option<Instant>, frame: bool) -> Result<(), String> {
-        if crate::frontend::request_vsync(frame.then(Instant::now), self.pending.get()) {
-            self.pending.set(true);
-            self.link.setPaused(false);
+    pub(super) fn arm(
+        &self,
+        next: Option<Instant>,
+        frame: bool,
+        allowed: bool,
+    ) -> Result<(), String> {
+        if !allowed {
+            self.pause_display_link();
+        } else if frame {
+            let mut clock = self.clock.get();
+            let unpause = clock.request();
+            self.clock.set(clock);
+            if unpause {
+                self.link.setPaused(false);
+            }
         }
         let date = next.map_or(f64::MAX, |next| {
             CFAbsoluteTimeGetCurrent()

@@ -4,6 +4,91 @@ use super::*;
 use arrayvec::ArrayVec;
 use std::ops::Range;
 
+const RESOLVE_SCRATCH_CAP: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ResolveScratchKey {
+    width: usize,
+    height: usize,
+    format: usize,
+    samples: usize,
+}
+
+struct ResolveEntry<T> {
+    key: ResolveScratchKey,
+    retire_token: u64,
+    last_used: u64,
+    texture: T,
+}
+
+/// Bounded LRU pool of single-sample resolve scratch textures for bounded MSAA
+/// render passes, gated by Metal shared-event completion tokens so an in-flight
+/// scratch texture is never overwritten while still read by the GPU.
+pub(super) struct ResolveScratchPool<T = Object<dyn MTLTexture>> {
+    entries: Vec<ResolveEntry<T>>,
+    tick: u64,
+    capacity: usize,
+}
+
+// SAFETY: Metal textures are thread-safe to transfer when synchronized behind
+// `Mutex` and gated by shared-event completion tokens.
+unsafe impl Send for ResolveScratchPool<Object<dyn MTLTexture>> {}
+
+impl<T> Default for ResolveScratchPool<T> {
+    fn default() -> Self {
+        Self::with_capacity(RESOLVE_SCRATCH_CAP)
+    }
+}
+
+impl<T> ResolveScratchPool<T> {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            tick: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(super) fn acquire(&mut self, key: ResolveScratchKey, completed: u64) -> Option<T> {
+        let index = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.key == key && e.retire_token <= completed)
+            .max_by_key(|(_, e)| e.last_used)
+            .map(|(i, _)| i)?;
+        Some(self.entries.swap_remove(index).texture)
+    }
+
+    pub(super) fn release(&mut self, key: ResolveScratchKey, texture: T, retire_token: u64) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.entries.len() >= self.capacity
+            && let Some((evict, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(evict);
+        }
+        self.entries.push(ResolveEntry {
+            key,
+            retire_token,
+            last_used: self.tick,
+            texture,
+        });
+    }
+
+    pub(super) fn trim(&mut self, completed: u64) {
+        self.entries.retain(|e| e.retire_token > completed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub(crate) struct Encoder {
     pub(super) device: Device,
     pub(super) command: Object<dyn MTLCommandBuffer>,
@@ -16,12 +101,20 @@ pub(crate) struct Encoder {
     visibility_offset: usize,
     /// Timestamp resolves, encoded after this submission completes.
     pub(super) resolves: Vec<Resolve>,
+    /// Bounded MSAA resolve scratch textures checked out for this command buffer.
+    pub(super) resolve_scratch: Vec<(ResolveScratchKey, Object<dyn MTLTexture>)>,
     timestamp_event: Option<(Object<dyn MTLEvent>, u64)>,
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
         self.finish_blit();
+        if !self.resolve_scratch.is_empty() {
+            let mut pool = self.device.0.resolve_pool.lock().unwrap();
+            for (key, scratch) in self.resolve_scratch.drain(..) {
+                pool.release(key, scratch, 0);
+            }
+        }
     }
 }
 
@@ -78,6 +171,7 @@ impl Encoder {
             visibility_needs_zero: true,
             visibility_offset: 0,
             resolves: Vec::new(),
+            resolve_scratch: Vec::new(),
             timestamp_event: None,
         }
     }
@@ -149,21 +243,40 @@ impl Encoder {
                     // Metal resolves every pixel of an active tile, including
                     // pixels outside the scissor. Copy only the area from an
                     // intermediate resolve so the destination keeps its border.
-                    let texture = MTLTextureDescriptor::new();
-                    texture.setPixelFormat(color.view.inner.raw.pixelFormat());
-                    texture.setTextureType(MTLTextureType::Type2D);
-                    unsafe {
-                        texture.setWidth(color.view.size().width as usize);
-                        texture.setHeight(color.view.size().height as usize);
-                    }
-                    texture.setStorageMode(MTLStorageMode::Private);
-                    texture.setHazardTrackingMode(MTLHazardTrackingMode::Tracked);
-                    texture.setUsage(MTLTextureUsage::RenderTarget);
-                    let scratch = self
+                    let width = color.view.size().width as usize;
+                    let height = color.view.size().height as usize;
+                    let pixel_format = color.view.inner.raw.pixelFormat();
+                    let key = ResolveScratchKey {
+                        width,
+                        height,
+                        format: pixel_format.0,
+                        samples: color.view.inner.raw.sampleCount(),
+                    };
+                    let completed = self.device.0.event.signaledValue();
+                    let pooled = self
                         .device
-                        .new_texture(&texture)
-                        .expect("Metal bounded resolve");
+                        .0
+                        .resolve_pool
+                        .lock()
+                        .unwrap()
+                        .acquire(key, completed);
+                    let scratch = pooled.unwrap_or_else(|| {
+                        let texture = MTLTextureDescriptor::new();
+                        texture.setPixelFormat(pixel_format);
+                        texture.setTextureType(MTLTextureType::Type2D);
+                        unsafe {
+                            texture.setWidth(width);
+                            texture.setHeight(height);
+                        }
+                        texture.setStorageMode(MTLStorageMode::Private);
+                        texture.setHazardTrackingMode(MTLHazardTrackingMode::Tracked);
+                        texture.setUsage(MTLTextureUsage::RenderTarget);
+                        self.device
+                            .new_texture(&texture)
+                            .expect("Metal bounded resolve")
+                    });
                     attachment.setResolveTexture(Some(&scratch));
+                    self.resolve_scratch.push((key, scratch.clone()));
                     resolves.push((scratch, resolve.inner.raw.clone()));
                 } else {
                     attachment.setResolveTexture(Some(&resolve.inner.raw));
@@ -1411,5 +1524,48 @@ impl Bindings {
                 self.sent[stage] = Some(values);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod resolve_pool_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_scratch_pool_gates_by_completion_token_and_evicts_lru() {
+        let mut pool = ResolveScratchPool::<u32>::with_capacity(2);
+        let key_a = ResolveScratchKey {
+            width: 640,
+            height: 480,
+            format: 80,
+            samples: 4,
+        };
+        let key_b = ResolveScratchKey {
+            width: 1280,
+            height: 720,
+            format: 80,
+            samples: 4,
+        };
+        let key_c = ResolveScratchKey {
+            width: 320,
+            height: 240,
+            format: 80,
+            samples: 4,
+        };
+        pool.release(key_a, 10, 5);
+        pool.release(key_b, 20, 6);
+        assert_eq!(pool.len(), 2);
+        // Token 5 has not completed yet.
+        assert_eq!(pool.acquire(key_a, 4), None);
+        // Once token 5 completes, key_a is reusable while key_b (token 6) is still in flight.
+        assert_eq!(pool.acquire(key_a, 5), Some(10));
+        assert_eq!(pool.acquire(key_b, 5), None);
+        // Re-release key_a (now most recent); inserting key_c must evict LRU key_b.
+        pool.release(key_a, 10, 7);
+        pool.release(key_c, 30, 8);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.acquire(key_b, 100), None);
+        assert_eq!(pool.acquire(key_a, 100), Some(10));
+        assert_eq!(pool.acquire(key_c, 100), Some(30));
     }
 }

@@ -849,7 +849,9 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
                     return Outcome::Return(0);
                 }
             }
-            Operation::Seek { target: 0 } if s.codec.header_count() == 3 => {
+            Operation::Seek { target }
+                if s.codec.header_count() == 3 && s.codec.pcm_position() == *target =>
+            {
                 s.busy = false;
                 Provider::put(&mut e.sys.objects, identity, s);
                 publish(e, vf);
@@ -974,6 +976,32 @@ fn publish(e: &mut Env<'_>, vf: u32) {
     );
 }
 
+struct BisectBest {
+    offset: u64,
+    granule: u64,
+    bytes: Vec<u8>,
+}
+
+struct Bisect {
+    vf: u32,
+    identity: Identity<StreamSlot>,
+    datasource: u32,
+    callbacks: [u32; 4],
+    scratch: u32,
+    serial: u32,
+    target: u64,
+    lo: u64,
+    hi: u64,
+    iterations: u8,
+    probe_at: u64,
+    probe: Vec<u8>,
+    best: Option<BisectBest>,
+}
+
+const BISECT_MAX_ITERS: u8 = 24;
+const BISECT_CONVERGE_BYTES: u64 = 8 * 1024;
+const BISECT_MAX_PROBE: usize = 2 * 65_307;
+
 fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
     let Some(s) = e.ext.get::<Provider>().get(&e.sys.objects, vf) else {
         return error(OV_EINVAL);
@@ -984,17 +1012,287 @@ fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
     if target > i64::MAX as u64 || s.codec.total_frames().is_some_and(|total| target > total) {
         return error(OV_EINVAL);
     }
-    let (seek_callback, datasource) = (s.callbacks[1], s.datasource);
     let identity = e
         .ext
         .get::<Provider>()
         .identity(&e.sys.objects, vf)
         .unwrap();
+    let callbacks = s.callbacks;
+    let datasource = s.datasource;
+    let scratch = s.arena;
+    let serial = s.codec.format().serial;
+    let data_offset = s.codec.data_position();
+    let source_length = s.codec.source_length();
+    let ready_for_bisect = target > 0 && s.codec.header_count() == 3 && callbacks[3] != 0;
     e.ext
         .get::<Provider>()
         .get_mut(&mut e.sys.objects, vf)
         .unwrap()
         .busy = true;
+    if !ready_for_bisect {
+        return seek_linear(e, vf, identity, callbacks[1], datasource, target);
+    }
+    let bisect = Bisect {
+        vf,
+        identity,
+        datasource,
+        callbacks,
+        scratch,
+        serial,
+        target,
+        lo: data_offset,
+        hi: source_length.unwrap_or(0),
+        iterations: 0,
+        probe_at: 0,
+        probe: Vec::new(),
+        best: None,
+    };
+    if let Some(end) = source_length {
+        if data_offset >= end {
+            return seek_linear(e, vf, identity, callbacks[1], datasource, target);
+        }
+        return bisect_step(e, bisect);
+    }
+    // Discover total byte length via SEEK_END + Tell once, then bisect.
+    callback(
+        e,
+        Callback::Seek,
+        callbacks[1],
+        [datasource, 0, 0, 2],
+        move |e, r| {
+            if Provider::at(&e.sys.objects, bisect.identity).is_none() {
+                return error(OV_EINVAL);
+            }
+            if r.value() as i32 != 0 {
+                return seek_linear(
+                    e,
+                    bisect.vf,
+                    bisect.identity,
+                    bisect.callbacks[1],
+                    bisect.datasource,
+                    bisect.target,
+                );
+            }
+            callback(
+                e,
+                Callback::Tell,
+                bisect.callbacks[3],
+                [bisect.datasource],
+                move |e, r| {
+                    let mut bisect = bisect;
+                    let Some(s) = Provider::at_mut(&mut e.sys.objects, bisect.identity) else {
+                        return error(OV_EINVAL);
+                    };
+                    if (r.value() as i32) < 0 {
+                        return seek_linear(
+                            e,
+                            bisect.vf,
+                            bisect.identity,
+                            bisect.callbacks[1],
+                            bisect.datasource,
+                            bisect.target,
+                        );
+                    }
+                    let end = u64::from(r.value());
+                    s.codec.set_source_length(end);
+                    bisect.hi = end;
+                    if bisect.lo >= bisect.hi {
+                        return seek_linear(
+                            e,
+                            bisect.vf,
+                            bisect.identity,
+                            bisect.callbacks[1],
+                            bisect.datasource,
+                            bisect.target,
+                        );
+                    }
+                    bisect_step(e, bisect)
+                },
+            )
+        },
+    )
+}
+
+fn bisect_step(e: &mut Env<'_>, mut bisect: Bisect) -> Outcome {
+    if bisect.hi.saturating_sub(bisect.lo) <= BISECT_CONVERGE_BYTES
+        || bisect.iterations >= BISECT_MAX_ITERS
+    {
+        return bisect_finish(e, bisect);
+    }
+    bisect.iterations += 1;
+    let mid = bisect.lo + (bisect.hi - bisect.lo) / 2;
+    bisect.probe_at = mid;
+    bisect.probe.clear();
+    callback(
+        e,
+        Callback::Seek,
+        bisect.callbacks[1],
+        [bisect.datasource, mid as u32, (mid >> 32) as u32, 0],
+        move |e, r| {
+            if Provider::at(&e.sys.objects, bisect.identity).is_none() {
+                return error(OV_EINVAL);
+            }
+            if r.value() as i32 != 0 {
+                return seek_linear(
+                    e,
+                    bisect.vf,
+                    bisect.identity,
+                    bisect.callbacks[1],
+                    bisect.datasource,
+                    bisect.target,
+                );
+            }
+            bisect_read(e, bisect)
+        },
+    )
+}
+
+fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
+    let max_bytes = bisect
+        .hi
+        .saturating_sub(bisect.probe_at)
+        .min(BISECT_MAX_PROBE as u64) as usize;
+    let remaining = max_bytes.saturating_sub(bisect.probe.len());
+    if remaining == 0 {
+        let mut bisect = bisect;
+        bisect.hi = bisect.probe_at;
+        return bisect_step(e, bisect);
+    }
+    let request = remaining.min(READ_SIZE as usize) as u32;
+    callback(
+        e,
+        Callback::Read,
+        bisect.callbacks[0],
+        [bisect.scratch, 1, request, bisect.datasource],
+        move |e, r| {
+            let mut bisect = bisect;
+            if Provider::at(&e.sys.objects, bisect.identity).is_none() {
+                return error(OV_EINVAL);
+            }
+            let length = r.value();
+            if length > request {
+                return seek_linear(
+                    e,
+                    bisect.vf,
+                    bisect.identity,
+                    bisect.callbacks[1],
+                    bisect.datasource,
+                    bisect.target,
+                );
+            }
+            if length == 0 {
+                bisect.hi = bisect.probe_at;
+                return bisect_step(e, bisect);
+            }
+            e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
+            let old_len = bisect.probe.len();
+            bisect.probe.resize(old_len + length as usize, 0);
+            if e.cpu
+                .read(bisect.scratch, &mut bisect.probe[old_len..])
+                .is_err()
+            {
+                return seek_linear(
+                    e,
+                    bisect.vf,
+                    bisect.identity,
+                    bisect.callbacks[1],
+                    bisect.datasource,
+                    bisect.target,
+                );
+            }
+            // Inspect any CRC-verified Ogg pages already in the probe buffer.
+            let mut scan_pos = 0usize;
+            while let Some(page) = adv_device::vorbis::scan_page(&bisect.probe[scan_pos..]) {
+                let page_rel = scan_pos + page.offset;
+                let page_abs = bisect.probe_at + page_rel as u64;
+                if page.serial != bisect.serial || (page.flags & 2 != 0) {
+                    // Chained Ogg stream after our bitstream: search earlier.
+                    bisect.hi = bisect.probe_at;
+                    return bisect_step(e, bisect);
+                }
+                if page.granule == u64::MAX {
+                    scan_pos = page_rel + page.len;
+                    continue;
+                }
+                if page.granule <= bisect.target {
+                    if page.granule > 0
+                        && page.has_local_packet
+                        && bisect
+                            .best
+                            .as_ref()
+                            .is_none_or(|b| page.granule > b.granule)
+                    {
+                        bisect.best = Some(BisectBest {
+                            offset: page_abs,
+                            granule: page.granule,
+                            bytes: bisect.probe[page_rel..page_rel + page.len].to_vec(),
+                        });
+                    }
+                    let next_lo = (page_abs + page.len as u64).min(bisect.hi);
+                    if next_lo <= bisect.lo {
+                        return bisect_finish(e, bisect);
+                    }
+                    bisect.lo = next_lo;
+                    return bisect_step(e, bisect);
+                }
+                let next_hi = if page_abs < bisect.hi {
+                    page_abs
+                } else {
+                    bisect.probe_at
+                };
+                if next_hi >= bisect.hi {
+                    return bisect_finish(e, bisect);
+                }
+                bisect.hi = next_hi;
+                return bisect_step(e, bisect);
+            }
+            bisect_read(e, bisect)
+        },
+    )
+}
+
+fn bisect_finish(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
+    let Some(best) = bisect.best else {
+        return seek_linear(
+            e,
+            bisect.vf,
+            bisect.identity,
+            bisect.callbacks[1],
+            bisect.datasource,
+            bisect.target,
+        );
+    };
+    let next_pos = best.offset + best.bytes.len() as u64;
+    let vf = bisect.vf;
+    let identity = bisect.identity;
+    let seek_cb = bisect.callbacks[1];
+    let datasource = bisect.datasource;
+    let target = bisect.target;
+    callback(
+        e,
+        Callback::Seek,
+        seek_cb,
+        [datasource, next_pos as u32, (next_pos >> 32) as u32, 0],
+        move |e, r| {
+            let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
+                return error(OV_EINVAL);
+            };
+            if r.value() as i32 != 0 || s.codec.seek_to_page(best.offset, &best.bytes).is_err() {
+                return seek_linear(e, vf, identity, seek_cb, datasource, target);
+            }
+            advance(e, vf, Operation::Seek { target })
+        },
+    )
+}
+
+fn seek_linear(
+    e: &mut Env<'_>,
+    vf: u32,
+    identity: Identity<StreamSlot>,
+    seek_callback: u32,
+    datasource: u32,
+    target: u64,
+) -> Outcome {
     callback(
         e,
         Callback::Seek,

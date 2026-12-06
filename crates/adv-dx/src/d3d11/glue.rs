@@ -680,6 +680,18 @@ pub(super) fn array<T: Pod>(env: &Env<'_>, address: u32, count: u32) -> Result<V
     Ok(values)
 }
 
+pub(super) fn read_bytes_into(env: &Env<'_>, address: u32, out: &mut [u8]) -> Result<(), Error> {
+    let bytes = u32::try_from(out.len()).map_err(|_| Error::InvalidArgument)?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    adv_abi::guest::check_range(env.cpu, address, bytes, Prot::READ)
+        .map_err(|_| Error::InvalidArgument)?;
+    env.cpu
+        .read(address, out)
+        .map_err(|_| Error::InvalidArgument)
+}
+
 fn output(
     env: &mut Env<'_>,
     address: u32,

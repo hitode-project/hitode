@@ -738,11 +738,7 @@ fn serve(machine: &mut Machine<Cpu>) -> Result<bool, String> {
 }
 
 fn any_ready(machine: &Machine<Cpu>) -> bool {
-    machine
-        .sys
-        .contexts
-        .iter()
-        .any(|context| context.is_ready())
+    machine.sys.any_ready()
 }
 
 impl Session {
@@ -1218,13 +1214,11 @@ impl Session {
             self.metrics.wait_time += waited;
             let sys = &mut self.machine.sys;
             sys.host_idle(waited, !signaled);
-            if let Some(diagnostics) = &mut sys.stats.wait_diagnostics {
-                diagnostics.host_wait(
-                    Some(wait),
-                    waited,
-                    !signaled,
-                    sys.contexts.iter().any(|context| context.is_ready()),
-                );
+            if sys.stats.wait_diagnostics.is_some() {
+                let ready = sys.any_ready();
+                if let Some(diagnostics) = &mut sys.stats.wait_diagnostics {
+                    diagnostics.host_wait(Some(wait), waited, !signaled, ready);
+                }
             }
             if let Some(budget) = &mut sys.stats.frame_budget {
                 budget.wait(Some(wait), waited, !signaled);

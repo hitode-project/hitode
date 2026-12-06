@@ -660,23 +660,58 @@ fn deadline_us(env: &mut Env<'_>, timeout: i64) -> u64 {
 }
 
 /// Timer handles whose next expiration may wake a server wait. The server
-/// remains the owner of timer state and APC queues.
+/// remains the owner of timer state and APC queues; we cache the next known
+/// expiration to avoid querying every armed timer over IPC on every wait.
 #[derive(Default)]
 struct Timers {
-    handles: std::collections::BTreeSet<u32>,
+    armed: std::collections::BTreeMap<u32, TimerEntry>,
     waits: std::collections::HashMap<adv_machine::CtxId, adv_machine::sched::Handle>,
 }
 
+#[derive(Clone, Copy)]
+struct TimerEntry {
+    deadline_us: u64,
+}
+
+pub(crate) fn forget_timer(env: &mut Env<'_>, handle: u32) {
+    if let Some(timers) = env.ext.try_get_mut::<Timers>() {
+        timers.armed.remove(&handle);
+    }
+}
+
+fn has_due_timer(env: &Env<'_>) -> bool {
+    let Some(timers) = env.ext.try_get::<Timers>() else {
+        return false;
+    };
+    if timers.armed.is_empty() {
+        return false;
+    }
+    let now = env.sys.clock.now_us();
+    timers.armed.values().any(|entry| entry.deadline_us <= now)
+}
+
 fn timer_deadline(env: &mut Env<'_>) -> Result<Option<u64>, status::Error> {
-    let handles: Vec<_> = env
-        .ext
-        .get_or_default::<Timers>()
-        .handles
-        .iter()
-        .copied()
-        .collect();
-    let mut deadline = None;
-    for handle in handles {
+    let now = env.sys.clock.now_us();
+    let (mut deadline, expired) = {
+        let Some(timers) = env.ext.try_get::<Timers>() else {
+            return Ok(None);
+        };
+        if timers.armed.is_empty() {
+            return Ok(None);
+        }
+        let mut min_future: Option<u64> = None;
+        let mut expired = Vec::new();
+        for (&handle, &entry) in &timers.armed {
+            if entry.deadline_us > now {
+                min_future =
+                    Some(min_future.map_or(entry.deadline_us, |old| old.min(entry.deadline_us)));
+            } else {
+                expired.push(handle);
+            }
+        }
+        (min_future, expired)
+    };
+    for handle in expired {
         let mut request = GetTimerInfoRequest {
             handle,
             ..Default::default()
@@ -707,8 +742,12 @@ fn timer_deadline(env: &mut Env<'_>) -> Result<Option<u64>, status::Error> {
             reply.when.unsigned_abs().div_ceil(10)
         };
         if reply.header.error != status::SUCCESS || reply.when == TIMEOUT_INFINITE || when <= now {
-            env.ext.get_mut::<Timers>().handles.remove(&handle);
+            env.ext.get_mut::<Timers>().armed.remove(&handle);
         } else {
+            env.ext
+                .get_mut::<Timers>()
+                .armed
+                .insert(handle, TimerEntry { deadline_us: when });
             deadline = Some(deadline.map_or(when, |old: u64| old.min(when)));
         }
     }
@@ -918,8 +957,13 @@ pub fn set_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             write_bytes(env, state, &[reply.signaled as u8])?;
         }
         status::check(reply.header.error)?;
+        let when = (expire != TIMEOUT_INFINITE).then(|| deadline_us(env, expire));
         let timers = env.ext.get_or_default::<Timers>();
-        timers.handles.insert(handle);
+        if let Some(deadline_us) = when {
+            timers.armed.insert(handle, TimerEntry { deadline_us });
+        } else {
+            timers.armed.remove(&handle);
+        }
         for &wake in timers.waits.values() {
             env.sys.set_event(wake);
         }
@@ -944,7 +988,11 @@ pub fn cancel_timer(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if state != 0 {
             write_bytes(env, state, &[reply.signaled as u8])?;
         }
-        status::check(reply.header.error)
+        status::check(reply.header.error)?;
+        if let Some(timers) = env.ext.try_get_mut::<Timers>() {
+            timers.armed.remove(&handle);
+        }
+        Ok(())
     })())
 }
 
@@ -2395,7 +2443,9 @@ fn run_inproc_wait(env: &mut Env<'_>, mut wait: InprocWait, then: Then) -> Outco
             deadline,
         },
         move |env, _| {
-            server::run(env);
+            if wait.pending.result().is_none() || has_due_timer(env) {
+                server::run(env);
+            }
             run_inproc_wait(env, wait, then)
         },
     )

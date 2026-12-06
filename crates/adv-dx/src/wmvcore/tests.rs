@@ -855,3 +855,106 @@ fn reader_interface_aliases_share_identity_and_references() {
     }
     assert_eq!(call(&mut m, "IWMSyncReader2::Release", &[reader]), 0);
 }
+
+#[cfg(feature = "media")]
+#[test]
+// spec: MEDIA-WMV-3, WINE-MEDIA-2, WINE-MEDIA-9
+fn native_reader_signals_wake_event_and_converts_video_on_worker() {
+    use adv_cpu::backend::Reg;
+    use adv_machine::{Resume, Wait};
+
+    let demuxed =
+        demux(include_bytes!("../../../adv-device/src/media/packets/ramp.wmv").to_vec()).unwrap();
+    let video_number = demuxed
+        .streams
+        .iter()
+        .find(|s| matches!(s.format, CodecFormat::Video { .. }))
+        .unwrap()
+        .number;
+    let mut m = machine();
+    let wake = adv_sync::WakeEvent::new().unwrap();
+    m.sys.poll_wake = Some(wake.clone());
+    let reader = reader_mode(&mut m, Some(demuxed), true);
+
+    m.resolve_import("wmvcore.dll", "IWMSyncReader2::GetNextSample")
+        .unwrap();
+    let thunk = m
+        .sys
+        .thunks
+        .iter()
+        .find(|(_, t)| t.module == "wmvcore.dll" && t.name == "IWMSyncReader2::GetNextSample")
+        .unwrap()
+        .0;
+    let handler = m.sys.thunks.get(thunk).f.handler;
+    let args = [
+        reader,
+        u32::from(video_number),
+        DATA,
+        DATA + 8,
+        DATA + 16,
+        DATA + 24,
+        DATA + 28,
+        DATA + 32,
+    ];
+    m.cpu.set_reg(Reg::Esp, crate::dshow::tests::STACK);
+    for (i, &arg) in args.iter().enumerate() {
+        m.cpu
+            .write_u32(crate::dshow::tests::STACK + 4 + i as u32 * 4, arg)
+            .unwrap();
+    }
+    let mut outcome = handler(&mut Env {
+        context: m.sys.current,
+        cpu: &mut m.cpu,
+        sys: &mut m.sys,
+        ext: &mut m.ext,
+        thunk,
+    });
+    loop {
+        match outcome {
+            Outcome::Return(hr) => {
+                assert_eq!(hr, S_OK);
+                break;
+            }
+            Outcome::Block {
+                wait: Wait::Object { handle, deadline },
+                then,
+                ..
+            } => {
+                assert!(
+                    deadline.is_none(),
+                    "with poll_wake attached, GetNextSample must wait on WakeEvent without timer polling"
+                );
+                assert!(wake.wait(Some(std::time::Duration::from_secs(5))).unwrap());
+                pump(&mut m);
+                assert!(matches!(
+                    m.sys.objects.get(handle),
+                    Some(adv_machine::Object::Event { signaled: true, .. })
+                ));
+                outcome = then(
+                    &mut Env {
+                        context: m.sys.current,
+                        cpu: &mut m.cpu,
+                        sys: &mut m.sys,
+                        ext: &mut m.ext,
+                        thunk,
+                    },
+                    Resume::Woke(adv_machine::WakeReason::Signaled),
+                );
+            }
+            _ => panic!("unexpected outcome"),
+        }
+    }
+    let buffer = m.cpu.read_u32(DATA).unwrap();
+    assert_eq!(
+        call(
+            &mut m,
+            "INSSBuffer::GetBufferAndLength",
+            &[buffer, DATA + 40, DATA + 44]
+        ),
+        S_OK
+    );
+    // 64x48 default RGB24 output -> 64 * 3 * 48 = 9216 bytes, converted on worker thread.
+    assert_eq!(m.cpu.read_u32(DATA + 44).unwrap(), 64 * 3 * 48);
+    assert_eq!(call(&mut m, "INSSBuffer::Release", &[buffer]), 0);
+    assert_eq!(call(&mut m, "IWMSyncReader2::Release", &[reader]), 0);
+}

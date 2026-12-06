@@ -115,7 +115,9 @@ impl Vm {
     fn find_free(&self, size: u32) -> Option<u32> {
         let mut cursor = self.top_free;
         for (&start, &len) in self.used.range(..self.top_free).rev() {
-            let end = (u64::from(start) + u64::from(len)).next_multiple_of(u64::from(GRANULE));
+            let end = (u64::from(start) + u64::from(len))
+                .next_multiple_of(u64::from(GRANULE))
+                .max(u64::from(DYN_START));
             if end <= u64::from(cursor) && u64::from(cursor) - end >= u64::from(size) {
                 return Some(cursor - size);
             }
@@ -124,7 +126,13 @@ impl Vm {
                 return None;
             }
         }
-        (cursor.checked_sub(DYN_START)? >= size).then_some(cursor - size)
+        (cursor.checked_sub(DYN_START)? >= size).then(|| cursor - size)
+    }
+
+    /// The highest free granule-aligned range of `size` bytes inside `[DYN_START, DYN_END)`.
+    pub fn find_top_free(&self, size: u32) -> Option<u32> {
+        let size = size.max(1).checked_add(GRANULE - 1)? & !(GRANULE - 1);
+        self.find_free(size)
     }
 
     /// Reserve `[addr, addr + size)` without mapping. Fails if any part is taken.
@@ -236,14 +244,95 @@ impl Vm {
             .copied()
             .ok_or(MemFault { addr, len: 0 })?;
         if cpu.unmap(addr, size).is_err() {
-            for offset in (0..size).step_by(PAGE as usize) {
-                let _ = cpu.unmap(addr + offset, PAGE);
+            let limit = u64::from(addr) + u64::from(size);
+            let mut cursor = addr;
+            let mut coalesced = true;
+            let mut first_run = true;
+            while u64::from(cursor) < limit {
+                let Some(run_start) = (match cpu.next_mapped_page(cursor, limit) {
+                    Ok(page) => page,
+                    Err(_) => {
+                        coalesced = false;
+                        break;
+                    }
+                }) else {
+                    break;
+                };
+                if first_run && run_start > addr {
+                    let remaining = (limit - u64::from(run_start)) as u32;
+                    if cpu.unmap(run_start, remaining).is_ok() {
+                        break;
+                    }
+                }
+                first_run = false;
+                let mut run_end = u64::from(run_start) + u64::from(PAGE);
+                while run_end < limit {
+                    match cpu.next_mapped_page(run_end as u32, run_end + u64::from(PAGE)) {
+                        Ok(Some(page)) if u64::from(page) == run_end => {
+                            run_end += u64::from(PAGE);
+                        }
+                        Ok(_) => break,
+                        Err(_) => {
+                            coalesced = false;
+                            break;
+                        }
+                    }
+                }
+                if !coalesced {
+                    break;
+                }
+                let run_len = (run_end - u64::from(run_start)) as u32;
+                if cpu.unmap(run_start, run_len).is_err() {
+                    for offset in (0..run_len).step_by(PAGE as usize) {
+                        let _ = cpu.unmap(run_start + offset, PAGE);
+                    }
+                }
+                if run_end >= limit {
+                    break;
+                }
+                cursor = run_end as u32;
+            }
+            if !coalesced {
+                for offset in (0..size).step_by(PAGE as usize) {
+                    let _ = cpu.unmap(addr + offset, PAGE);
+                }
             }
             // The guard-page fallback must not hide a failed physical unpin or
             // make an allocation available for reuse while its pins still live.
             if cpu.has_locked_pages(addr, size) {
                 return Err(MemFault { addr, len: size });
             }
+        }
+        self.used.remove(&addr);
+        self.released(addr, size);
+        Ok(())
+    }
+
+    /// Unmap the known mapped `(start, len)` runs of the region starting at
+    /// `addr`, then release its reservation.
+    pub fn free_runs(
+        &mut self,
+        cpu: &mut dyn Guest,
+        addr: u32,
+        runs: impl IntoIterator<Item = (u32, u32)>,
+    ) -> Result<(), MemFault> {
+        let size = self
+            .used
+            .get(&addr)
+            .copied()
+            .ok_or(MemFault { addr, len: 0 })?;
+        for (start, len) in runs {
+            if len == 0 {
+                continue;
+            }
+            if cpu.unmap(start, len).is_err() {
+                for offset in (0..len).step_by(PAGE as usize) {
+                    let _ = cpu.unmap(start + offset, PAGE);
+                }
+            }
+        }
+        if cpu.has_locked_pages(addr, size) {
+            return Err(MemFault { addr, len: size });
         }
         self.used.remove(&addr);
         self.released(addr, size);
@@ -434,5 +523,117 @@ mod tests {
         assert!(vm.reserve_at(DYN_START + GRANULE, 0u32.wrapping_sub(DYN_START + GRANULE)));
         assert_eq!(vm.reserve(PAGE), Some(DYN_START));
         assert_eq!(vm.reserve(PAGE), None);
+    }
+
+    #[test]
+    fn free_coalesces_guarded_and_sparse_mapped_runs() {
+        #[derive(Default)]
+        struct SparseGuest {
+            mapped: std::collections::BTreeSet<u32>,
+            unmap_calls: Vec<(u32, u32)>,
+        }
+        impl Guest for SparseGuest {
+            fn reg(&self, _: Reg) -> u32 {
+                0
+            }
+            fn set_reg(&mut self, _: Reg, _: u32) {}
+            fn read(&self, addr: u32, data: &mut [u8]) -> Result<(), MemFault> {
+                Err(MemFault {
+                    addr,
+                    len: data.len() as u32,
+                })
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), MemFault> {
+                Err(MemFault {
+                    addr,
+                    len: data.len() as u32,
+                })
+            }
+            fn next_mapped_page(&self, addr: u32, limit: u64) -> Result<Option<u32>, MemFault> {
+                Ok(self
+                    .mapped
+                    .range(addr..)
+                    .next()
+                    .copied()
+                    .filter(|&p| u64::from(p) < limit))
+            }
+            fn map(&mut self, addr: u32, len: u32, _: Prot) -> Result<(), MemFault> {
+                for off in (0..len).step_by(PAGE as usize) {
+                    self.mapped.insert(addr + off);
+                }
+                Ok(())
+            }
+            fn protect(&mut self, _: u32, _: u32, _: Prot) -> Result<(), MemFault> {
+                Ok(())
+            }
+            fn unmap(&mut self, addr: u32, len: u32) -> Result<(), MemFault> {
+                self.unmap_calls.push((addr, len));
+                let all_mapped = (0..len)
+                    .step_by(PAGE as usize)
+                    .all(|off| self.mapped.contains(&(addr + off)));
+                if !all_mapped {
+                    return Err(MemFault { addr, len });
+                }
+                for off in (0..len).step_by(PAGE as usize) {
+                    self.mapped.remove(&(addr + off));
+                }
+                Ok(())
+            }
+        }
+
+        // 1 MiB guarded stack: coalesces to one unmap call for [addr + PAGE, addr + 1 MiB).
+        let mut vm = Vm::new();
+        let mut guest = SparseGuest::default();
+        let stack = vm
+            .alloc_with_guard(&mut guest, 1024 * 1024 - PAGE, PAGE, Prot::RW)
+            .unwrap();
+        vm.free(&mut guest, stack).unwrap();
+        assert!(guest.mapped.is_empty());
+        assert_eq!(
+            guest.unmap_calls,
+            vec![(stack, 1024 * 1024), (stack + PAGE, 1024 * 1024 - PAGE)]
+        );
+
+        // Two sparse committed runs inside one 1 MiB reservation.
+        guest.unmap_calls.clear();
+        let base = vm.reserve(1024 * 1024).unwrap();
+        guest.map(base + 2 * PAGE, 5 * PAGE, Prot::RW).unwrap();
+        guest.map(base + 20 * PAGE, 10 * PAGE, Prot::RW).unwrap();
+        vm.free(&mut guest, base).unwrap();
+        assert!(guest.mapped.is_empty());
+        assert!(
+            guest.unmap_calls.len() <= 4,
+            "expected O(runs) unmap calls, got {:?}",
+            guest.unmap_calls
+        );
+        assert!(guest.unmap_calls.contains(&(base + 2 * PAGE, 5 * PAGE)));
+        assert!(guest.unmap_calls.contains(&(base + 20 * PAGE, 10 * PAGE)));
+
+        // free_runs unmaps only the known runs directly.
+        guest.unmap_calls.clear();
+        let base = vm.reserve(1024 * 1024).unwrap();
+        guest.map(base + PAGE, 3 * PAGE, Prot::RW).unwrap();
+        guest.map(base + 64 * PAGE, 4 * PAGE, Prot::RW).unwrap();
+        vm.free_runs(
+            &mut guest,
+            base,
+            [(base + PAGE, 3 * PAGE), (base + 64 * PAGE, 4 * PAGE)],
+        )
+        .unwrap();
+        assert!(guest.mapped.is_empty());
+        assert_eq!(
+            guest.unmap_calls,
+            vec![(base + PAGE, 3 * PAGE), (base + 64 * PAGE, 4 * PAGE)]
+        );
+    }
+
+    #[test]
+    fn find_top_free_never_crosses_below_dyn_start() {
+        let mut vm = Vm::new();
+        assert_eq!(vm.find_top_free(0x7100_0000), None);
+        assert!(vm.reserve_at(0x1000, PAGE));
+        assert!(vm.reserve_at(DYN_START + GRANULE, DYN_END - (DYN_START + GRANULE)));
+        assert_eq!(vm.find_top_free(GRANULE), Some(DYN_START));
+        assert_eq!(vm.find_top_free(2 * GRANULE), None);
     }
 }

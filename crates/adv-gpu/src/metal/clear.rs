@@ -89,10 +89,19 @@ impl Device {
         {
             return false;
         }
-        let mut clears = self.0.clears.lock().unwrap();
-        let pipeline = clears
-            .entry(key.clone())
-            .or_insert_with(|| self.clear_pipeline(&key));
+        let pipeline = {
+            let clears = self.0.clears.lock().unwrap();
+            clears.get(&key).cloned()
+        };
+        let pipeline = match pipeline {
+            Some(pipeline) => pipeline,
+            None => {
+                // Release `clears` lock across Metal shader & pipeline compilation.
+                let built = Arc::new(self.clear_pipeline(&key));
+                let mut clears = self.0.clears.lock().unwrap();
+                clears.entry(key).or_insert(built).clone()
+            }
+        };
         encoder.setRenderPipelineState(&pipeline.raw);
         encoder.setDepthStencilState(Some(&pipeline.depth));
         encoder.setStencilReferenceValue(stencil_value);

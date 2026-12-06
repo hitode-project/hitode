@@ -1,6 +1,11 @@
 //! Wine render stream buffers, playback cursors and timer-thread continuations.
 use super::*;
 use adv_machine::sched::Wait;
+use std::cell::RefCell;
+
+thread_local! {
+    static PCM_SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
 
 /// Refresh from the mixer's consumed source frontier before exposing ring space.
 fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
@@ -181,37 +186,54 @@ pub(super) fn call(
                         },
                     )?;
                 }
-                let mut input = vec![0; (frames * s.format.align) as usize];
-                env.cpu.read(at, &mut input).map_err(|e| e.to_string())?;
-                let mut output =
-                    Vec::with_capacity(frames as usize * usize::from(s.format.channels) * 2);
-                if s.mix == s.ring {
-                    output = input;
-                } else {
-                    for sample in input.chunks_exact(usize::from(s.format.bits / 8)) {
-                        let value = match (s.format.tag, s.format.bits) {
-                            (1, 8) => (i16::from(sample[0]) - 128) << 8,
-                            (1, 16) => i16::from_le_bytes(sample.try_into().unwrap()),
-                            (1, 24) => i16::from_le_bytes([sample[1], sample[2]]),
-                            (1, 32) => i16::from_le_bytes([sample[2], sample[3]]),
-                            (3, 32) => (f32::from_le_bytes(sample.try_into().unwrap()) * 32768.0)
-                                .round() as i16,
-                            (3, 64) => (f64::from_le_bytes(sample.try_into().unwrap()) * 32768.0)
-                                .round() as i16,
-                            _ => unreachable!(),
-                        };
-                        output.extend_from_slice(&value.to_le_bytes());
-                    }
-                }
                 let align = s.format.mixer_align();
                 let first = frames.min(s.frames - s.write);
-                env.cpu
-                    .write(s.mix + s.write * align, &output[..(first * align) as usize])
-                    .map_err(|e| e.to_string())?;
-                if first != frames {
-                    env.cpu
-                        .write(s.mix, &output[(first * align) as usize..])
-                        .map_err(|e| e.to_string())?;
+                if !(s.mix == s.ring && s.pending > 0) {
+                    PCM_SCRATCH.with(|cell| -> Result<(), String> {
+                        let mut scratch = cell.borrow_mut();
+                        let (input, output) = &mut *scratch;
+                        let input_len = (frames * s.format.align) as usize;
+                        input.resize(input_len, 0);
+                        env.cpu
+                            .read(at, &mut input[..input_len])
+                            .map_err(|e| e.to_string())?;
+                        let src: &[u8] = if s.mix == s.ring {
+                            &input[..input_len]
+                        } else {
+                            output.clear();
+                            output.reserve(frames as usize * usize::from(s.format.channels) * 2);
+                            for sample in
+                                input[..input_len].chunks_exact(usize::from(s.format.bits / 8))
+                            {
+                                let value = match (s.format.tag, s.format.bits) {
+                                    (1, 8) => (i16::from(sample[0]) - 128) << 8,
+                                    (1, 16) => i16::from_le_bytes(sample.try_into().unwrap()),
+                                    (1, 24) => i16::from_le_bytes([sample[1], sample[2]]),
+                                    (1, 32) => i16::from_le_bytes([sample[2], sample[3]]),
+                                    (3, 32) => {
+                                        (f32::from_le_bytes(sample.try_into().unwrap()) * 32768.0)
+                                            .round() as i16
+                                    }
+                                    (3, 64) => {
+                                        (f64::from_le_bytes(sample.try_into().unwrap()) * 32768.0)
+                                            .round() as i16
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                output.extend_from_slice(&value.to_le_bytes());
+                            }
+                            output.as_slice()
+                        };
+                        env.cpu
+                            .write(s.mix + s.write * align, &src[..(first * align) as usize])
+                            .map_err(|e| e.to_string())?;
+                        if first != frames {
+                            env.cpu
+                                .write(s.mix, &src[(first * align) as usize..])
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    })?;
                 }
                 if !audio.written(source_id(env.sys.pid, id), s.write * align, frames * align) {
                     return Err("audio command limit".into());

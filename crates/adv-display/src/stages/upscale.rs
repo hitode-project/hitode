@@ -34,7 +34,7 @@ static SHADERS: &[(&str, Option<Compiled>, Option<Compiled>)] =
 use crate::Rect;
 use crate::plan::Upscaler;
 use adv_gpu::encode::{Bind, ComputePassDesc};
-use adv_gpu::pipeline::ComputePipelineDesc;
+use adv_gpu::pipeline::{ComputePipelineDesc, PipelineCache};
 use adv_gpu::resource::{
     Address, BorderColor, BufferDesc, BufferUsage, Dimension, Filter, ImageDesc, Memory,
     SamplerDesc, Usage,
@@ -267,6 +267,7 @@ fn pipeline(
     model: &Model,
     pass: &Pass,
     half: bool,
+    cache: Option<&PipelineCache>,
 ) -> adv_gpu::Result<ComputePipeline> {
     let (_, h, s) = SHADERS
         .iter()
@@ -293,7 +294,7 @@ fn pipeline(
             bindings: pass.layout(model),
             label: "upscale pass",
         },
-        None,
+        cache,
     )
 }
 
@@ -326,6 +327,17 @@ impl Upscaling {
         model: Model,
         size: (u32, u32),
         half: bool,
+    ) -> adv_gpu::Result<Self> {
+        Self::with_precision_and_cache(device, model, size, half, None)
+    }
+
+    /// As [`Self::with_precision`], using an optional shared pipeline cache.
+    pub fn with_precision_and_cache(
+        device: &Device,
+        model: Model,
+        size: (u32, u32),
+        half: bool,
+        cache: Option<&PipelineCache>,
     ) -> adv_gpu::Result<Self> {
         let max = device.caps().limits.max_image_2d;
         let (columns, rows) = (size.0.div_ceil(8), size.1.div_ceil(8));
@@ -381,7 +393,7 @@ impl Upscaling {
         let pipelines = model
             .passes
             .iter()
-            .map(|pass| pipeline(device, &model, pass, half))
+            .map(|pass| pipeline(device, &model, pass, half, cache))
             .collect::<adv_gpu::Result<_>>()?;
         let sampler = |filter| {
             device.sampler(&SamplerDesc {
@@ -589,7 +601,7 @@ impl Upscaling {
                     bindings: bindings.to_vec(),
                     label: "upscale stage",
                 },
-                None,
+                cache,
             )
         };
         Ok(Self {
@@ -1173,6 +1185,15 @@ impl Check {
     /// Blocking pipeline creation, like [`Upscaling::new`]. `None` when
     /// `model` has no half form.
     pub fn new(device: &Device, model: Model) -> adv_gpu::Result<Option<Self>> {
+        Self::new_with_cache(device, model, None)
+    }
+
+    /// As [`Self::new`], using an optional shared pipeline cache.
+    pub fn new_with_cache(
+        device: &Device,
+        model: Model,
+        cache: Option<&PipelineCache>,
+    ) -> adv_gpu::Result<Option<Self>> {
         let halves = model.passes.iter().any(|pass| {
             SHADERS
                 .iter()
@@ -1181,7 +1202,7 @@ impl Check {
         if !halves {
             return Ok(None);
         }
-        let run = |half| Upscaling::with_precision(device, model, CHECK, half);
+        let run = |half| Upscaling::with_precision_and_cache(device, model, CHECK, half, cache);
         let mut seed = 0x2545_f491u32;
         let mut level = || {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
@@ -1311,7 +1332,7 @@ mod precision_tests {
             for (i, (_, m, pass, half)) in cases.iter().enumerate().skip(start.parse().unwrap()) {
                 writeln!(out, "{i}").unwrap();
                 out.flush().unwrap();
-                pipeline(&device, m, pass, *half).unwrap();
+                pipeline(&device, m, pass, *half, None).unwrap();
             }
             return;
         }

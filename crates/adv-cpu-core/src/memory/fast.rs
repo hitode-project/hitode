@@ -74,7 +74,34 @@ impl FastPermissions {
                 first,
                 Rc::new(UnsafeCell::new(vec![0; 1 << 20].into_boxed_slice())),
             ));
-            self.invalidate(0..self.bytes.len());
+            // Unmapped pages (permission 0) already map to body_class == 0,
+            // matching the zero-initialized table; only invalidate non-zero runs
+            // once `self.bytes` has been populated by a snapshot.
+            if self.version == 0 && self.dirty.is_empty() {
+                self.invalidate(0..self.bytes.len());
+            } else {
+                let len = self.bytes.len();
+                let mut page = 0usize;
+                while page < len {
+                    let bytes = self.bytes.as_slice();
+                    while page + 8 <= len
+                        && u64::from_ne_bytes(bytes[page..page + 8].try_into().unwrap()) == 0
+                    {
+                        page += 8;
+                    }
+                    while page < len && bytes[page] == 0 {
+                        page += 1;
+                    }
+                    if page >= len {
+                        break;
+                    }
+                    let start = page;
+                    while page < len && bytes[page] != 0 {
+                        page += 1;
+                    }
+                    self.invalidate(start..page);
+                }
+            }
         }
         // SAFETY: the shared allocation is stable and native execution is paused.
         unsafe { (&*self.body.as_ref().unwrap().1.get()).as_ptr() }
@@ -427,5 +454,84 @@ mod tests {
         assert_eq!(next[0] & super::super::FAST_READ, super::super::FAST_READ);
         assert_eq!(next[1] & SHARED, 0);
         assert_eq!(running[0], READ | WRITE);
+    }
+
+    // spec: A64-MEM-8, A64-CALL-4
+    #[test]
+    fn body_table_sparse_init_matches_full_table_classes() {
+        let len = 4096usize;
+        let mut permissions = vec![0u8; len];
+        let mut watched = vec![false; len];
+        let mut private_copies = vec![None; len];
+        // Populate sparse runs at aligned and unaligned u64 offsets.
+        for &(page, perm, is_watched, private_copy) in &[
+            (0, READ | WRITE, false, None),
+            (1, READ | EXEC, true, None),
+            (7, READ, false, None),
+            (8, READ | WRITE | EXEC, false, None),
+            (9, READ | WRITE | EXEC, true, None),
+            (15, READ | SHARED, false, None),
+            (16, READ | WRITE | SHARED, false, Some(true)),
+            (17, READ | WRITE | SHARED | AUDIO, false, None),
+            (1023, READ | WRITE, false, None),
+            (1024, READ | LINEAR | SHARED, false, None),
+            (4095, READ | WRITE, true, None),
+        ] {
+            permissions[page] = perm;
+            watched[page] = is_watched;
+            private_copies[page] = private_copy;
+        }
+        // Emulate 16 KiB host pages (4 guest subpages per host page).
+        let allows = |page: usize| {
+            let base = page & !3;
+            let mut acc = READ | WRITE;
+            for p in base..base + 4 {
+                let raw = permissions[p];
+                if raw == 0 || raw & (SHARED | AUDIO) != 0 && raw & LINEAR == 0 {
+                    acc = 0;
+                    break;
+                }
+                acc &= raw;
+                if watched[p] {
+                    acc &= !WRITE;
+                }
+            }
+            acc
+        };
+
+        // Reference: full invalidation after creating body_table.
+        let mut reference = FastPermissions::new(len);
+        let ref_body = reference.body_table(0);
+        reference.invalidate(0..len);
+        drop(reference.snapshot(
+            &permissions,
+            Some(&watched),
+            &private_copies,
+            Some((4, &allows)),
+        ));
+
+        // Sparse: snapshot first, then lazily create body_table and refresh.
+        let mut sparse = FastPermissions::new(len);
+        sparse.invalidate(0..len);
+        drop(sparse.snapshot(
+            &permissions,
+            Some(&watched),
+            &private_copies,
+            Some((4, &allows)),
+        ));
+        let sparse_body = sparse.body_table(0);
+        drop(sparse.snapshot(
+            &permissions,
+            Some(&watched),
+            &private_copies,
+            Some((4, &allows)),
+        ));
+
+        for page in 0..len {
+            // SAFETY: both body tables stay alive for the duration of the test.
+            let expected = unsafe { *ref_body.add(page) };
+            let actual = unsafe { *sparse_body.add(page) };
+            assert_eq!(actual, expected, "body_class mismatch at page {page}");
+        }
     }
 }

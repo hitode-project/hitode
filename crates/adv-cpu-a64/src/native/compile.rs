@@ -13,14 +13,21 @@ pub(super) use crate::translate::{lower::resident::ResidentCold, opt::front::Rej
 
 #[cfg(native)]
 pub(super) fn stream_sites(unit: &Unit, site: u32) -> impl Iterator<Item = u32> + '_ {
-    let sites = unit.trace.insts.iter().zip(&unit.trace.x86);
-    let key = sites
-        .clone()
-        .find(|(inst, _)| inst.pc == site)
-        .and_then(|(_, summary)| summary.as_ref()?.stream);
-    sites.filter_map(move |(inst, summary)| {
-        (key.is_some() && summary.as_ref()?.stream == key).then_some(inst.pc)
-    })
+    let mut factory = None;
+    let key = unit
+        .trace
+        .insts
+        .iter()
+        .enumerate()
+        .find(|(_, inst)| inst.pc == site)
+        .and_then(|(i, _)| unit.summary_stream(i, &mut factory));
+    unit.trace
+        .insts
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, inst)| {
+            (key.is_some() && unit.summary_stream(i, &mut factory) == key).then_some(inst.pc)
+        })
 }
 
 #[cfg(native)]
@@ -94,7 +101,7 @@ impl Workspace {
 /// registered with `watch_code`, so a store to it reaches the owner.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn translate(
+pub(crate) fn translate<'r>(
     work: &mut Workspace,
     memory: &mut adv_cpu_core::memory::Memory,
     eip: u32,
@@ -105,7 +112,7 @@ pub(crate) fn translate(
     at: usize,
     stubs: Stubs,
     host: &dyn Fn(u32, u32) -> Option<u32>,
-    redirect: &dyn Fn(u32) -> Option<Redirect>,
+    redirect: &dyn Fn(u32) -> Option<Redirect<'r>>,
     admit: &dyn Fn(u32, &[u8]) -> Vec<adv_cpu_core::native_region::NativeRegion>,
     control: u16,
     pe: bool,
@@ -177,16 +184,8 @@ impl Workspace {
 }
 
 #[cfg(native)]
-pub(crate) fn lower_computation<'a>(
-    unit: &Unit,
-    code: &'a mut Code,
-    eip: u32,
-    features: Features,
-    at: usize,
-    stubs: Stubs,
-    (control, pe, proof): (u16, bool, Option<&Proof>),
-) -> Option<jit::ComputationCode<'a>> {
-    let assumptions = proof.map(|proof| jit::ComputationFacts {
+fn computation_facts(proof: &Proof) -> jit::ComputationFacts<'_> {
+    jit::ComputationFacts {
         frame_cache: if proof.scope_frame().is_none() {
             proof.frame_cache()
         } else {
@@ -196,7 +195,32 @@ pub(crate) fn lower_computation<'a>(
         scope_mmx: proof.scoped_mmx(),
         scope_gpr_writes: proof.scoped_gpr_writes(),
         divisions: proof.divisions(),
-    });
+    }
+}
+
+#[cfg(native)]
+pub(crate) fn lower_computation_relocatable(
+    unit: &Unit,
+    code: &mut Code,
+    eip: u32,
+    features: Features,
+    (control, pe, proof): (u16, bool, Option<&Proof>),
+) -> Option<jit::RelocatableComputation> {
+    let assumptions = proof.map(computation_facts);
+    jit::lower_computation_relocatable(unit, code, eip, features, (control, pe, assumptions))
+}
+
+#[cfg(all(native, test))]
+pub(crate) fn lower_computation<'a>(
+    unit: &Unit,
+    code: &'a mut Code,
+    eip: u32,
+    features: Features,
+    at: usize,
+    stubs: Stubs,
+    (control, pe, proof): (u16, bool, Option<&Proof>),
+) -> Option<jit::ComputationCode<'a>> {
+    let assumptions = proof.map(computation_facts);
     jit::lower_computation(
         unit,
         code,

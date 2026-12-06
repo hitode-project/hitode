@@ -1,11 +1,64 @@
 //! Texture dirtiness lives in the shared mip metadata as each level's bounding
-//! rectangle; only that rectangle is uploaded, after every lock is released.
+//! rectangle; repeated `UnlockRect` / `AddDirtyRect` updates coalesce into each
+//! level's bounding rectangle and upload once on bind, draw, copy, or present.
 use super::*;
 use adv_device::surface::Rect;
 use resources::{Kind, Lock};
 
+/// Per-device set of Pool 0/1 textures with deferred dirty levels awaiting
+/// upload at the next bind, draw, copy, or present boundary.
+#[derive(Default)]
+struct PendingDirty(Vec<(Id, Vec<Id>)>);
+
 pub(super) fn register(registry: &mut Registry) {
     registry.register(add_ABI);
+}
+
+pub(super) fn mark_pending(env: &mut Env<'_>, device: Id, id: Id) {
+    if env.ext.try_get::<PendingDirty>().is_none() {
+        env.ext.insert(PendingDirty::default());
+    }
+    let pending = &mut env.ext.get_mut::<PendingDirty>().0;
+    if let Some((_, list)) = pending.iter_mut().find(|(owner, _)| *owner == device) {
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    } else {
+        pending.push((device, vec![id]));
+    }
+}
+
+fn clear_pending(env: &mut Env<'_>, device: Id, id: Id) {
+    if let Some(pending) = env.ext.try_get_mut::<PendingDirty>()
+        && let Some(pos) = pending.0.iter().position(|(owner, _)| *owner == device)
+    {
+        let list = &mut pending.0[pos].1;
+        list.retain(|&entry| entry != id);
+        if list.is_empty() {
+            pending.0.swap_remove(pos);
+        }
+    }
+}
+
+pub(super) fn is_pending(env: &Env<'_>, device: Id, id: Id) -> bool {
+    env.ext
+        .try_get::<PendingDirty>()
+        .and_then(|p| p.0.iter().find(|(owner, _)| *owner == device))
+        .is_some_and(|(_, list)| list.contains(&id))
+}
+
+pub(super) fn needs_flush(env: &Env<'_>, id: Id, r: &Resource) -> bool {
+    if !resources::has_cpu_dirty_storage(r) || !r.levels.iter().any(|l| l.dirty.is_some()) {
+        return false;
+    }
+    r.desc.Pool == 1 || is_pending(env, r.device, id)
+}
+
+fn has_pending(env: &Env<'_>, device: Id) -> bool {
+    env.ext
+        .try_get::<PendingDirty>()
+        .and_then(|p| p.0.iter().find(|(owner, _)| *owner == device))
+        .is_some_and(|(_, list)| !list.is_empty())
 }
 
 #[win32(d3d9, name = "IDirect3DTexture9::AddDirtyRect", level = implement)]
@@ -36,9 +89,8 @@ fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outc
             h: (rectangle.bottom - rectangle.top) as u32,
         });
     }
-    // An upload can complete before its ReleaseDC continuation runs. Keep
-    // dirtiness, but do not start another upload while the DC lease is live.
-    let deferred = dc::leased(env, r);
+    let pool = r.desc.Pool;
+    let owner = r.device;
     let Some(Payload::Resource(r)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
     else {
         return Outcome::Return(INVALID);
@@ -52,12 +104,11 @@ fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outc
     }
     if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) {
         resources::invalidate_hot_texture(env, id);
+        if pool < 2 {
+            mark_pending(env, owner, id);
+        }
     }
-    if deferred {
-        Outcome::Return(0)
-    } else {
-        flush(env, this.addr())
-    }
+    Outcome::Return(0)
 }
 
 pub(super) fn flush(env: &mut Env<'_>, pointer: u32) -> Outcome {
@@ -67,6 +118,105 @@ pub(super) fn flush(env: &mut Env<'_>, pointer: u32) -> Outcome {
     next(env, id)
 }
 
+pub(super) fn flush_if_container(
+    env: &mut Env<'_>,
+    surface_ptr: u32,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    let Some(container) = resources::container_pointer(env, surface_ptr) else {
+        return then(env);
+    };
+    let Some(container_id) = com(env).identity::<Payload>(&env.sys.objects, container) else {
+        return then(env);
+    };
+    let should_flush = resources::resource(env, container)
+        .is_some_and(|r| !resources::locked(env, r) && needs_flush(env, container_id, r));
+    if !should_flush {
+        return then(env);
+    }
+    let outcome = flush(env, container);
+    recording::follow(env, outcome, then)
+}
+
+pub(super) fn flush_bound(
+    env: &mut Env<'_>,
+    device_ptr: u32,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    let Some(owner) = com(env)
+        .identity::<Payload>(&env.sys.objects, device_ptr)
+        .filter(|_| device(env, device_ptr).is_some())
+    else {
+        return then(env);
+    };
+    if !has_pending(env, owner) {
+        return then(env);
+    }
+    let mut to_flush = Vec::new();
+    if let Some(d) = device(env, device_ptr) {
+        let hot = d.hot.borrow();
+        let bound = std::iter::once(hot.texture).chain(hot.shaders.textures[1..].iter().copied());
+        for tex_id in bound.flatten() {
+            if !to_flush.contains(&tex_id)
+                && matches!(
+                    com(env).get_identity(&env.sys.objects, tex_id),
+                    Some(Payload::Resource(r))
+                        if !resources::locked(env, r) && needs_flush(env, tex_id, r)
+                )
+            {
+                to_flush.push(tex_id);
+            }
+        }
+    }
+    flush_list(env, to_flush, then)
+}
+
+pub(super) fn flush_all(
+    env: &mut Env<'_>,
+    owner: Id,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    if !has_pending(env, owner) {
+        return then(env);
+    }
+    let candidates = env
+        .ext
+        .try_get::<PendingDirty>()
+        .and_then(|p| p.0.iter().find(|(d, _)| *d == owner))
+        .map(|(_, list)| list.clone())
+        .unwrap_or_default();
+    let mut to_flush = Vec::new();
+    let mut stale = Vec::new();
+    for id in candidates {
+        match com(env).get_identity(&env.sys.objects, id) {
+            Some(Payload::Resource(r)) if resources::has_cpu_dirty_storage(r) => {
+                if !r.levels.iter().any(|l| l.dirty.is_some()) {
+                    stale.push(id);
+                } else if !resources::locked(env, r) {
+                    to_flush.push(id);
+                }
+            }
+            _ => stale.push(id),
+        }
+    }
+    for id in stale {
+        clear_pending(env, owner, id);
+    }
+    flush_list(env, to_flush, then)
+}
+
+fn flush_list(
+    env: &mut Env<'_>,
+    mut ids: Vec<Id>,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    let Some(id) = ids.pop() else {
+        return then(env);
+    };
+    let outcome = next(env, id);
+    recording::follow(env, outcome, move |env| flush_list(env, ids, then))
+}
+
 fn next(env: &mut Env<'_>, id: Id) -> Outcome {
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return Outcome::Return(INVALID);
@@ -74,9 +224,10 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
     if r.kind != Kind::Texture {
         return Outcome::Return(INVALID);
     }
-    // System-memory textures keep dirty metadata for a future explicit copy;
-    // they have no GPU image and cannot be sampled by the existing device.
-    if r.desc.Pool >= 2 || r.levels.iter().any(|level| level.lock.is_some()) {
+    let owner = r.device;
+    // Only managed and dynamic textures own CPU shadow storage that uploads
+    // dirty levels to a GPU image.
+    if !resources::has_cpu_dirty_storage(r) || r.levels.iter().any(|level| level.lock.is_some()) {
         return Outcome::Return(0);
     }
     let pointer = r.pointer;
@@ -93,6 +244,7 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
         .enumerate()
         .find_map(|(index, level)| Some((index as u32, *level, level.dirty?)))
     else {
+        clear_pending(env, owner, id);
         return Outcome::Return(0);
     };
     let state = env.ext.get::<State>();
@@ -192,11 +344,18 @@ fn uploaded(env: &mut Env<'_>, id: Id, index: u32, rectangle: Rect, outcome: Out
     match outcome {
         Outcome::Return(0) => next(env, id),
         Outcome::Return(error) => {
+            let mut owner = None;
             if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id)
             {
                 r.levels[index as usize].mark(rectangle);
                 r.levels[index as usize].upload_probe = None;
                 r.levels[index as usize].lock = None;
+                if r.desc.Pool < 2 {
+                    owner = Some(r.device);
+                }
+            }
+            if let Some(owner) = owner {
+                mark_pending(env, owner, id);
             }
             resources::invalidate_hot_texture(env, id);
             Outcome::Return(error)

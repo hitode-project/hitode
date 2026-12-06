@@ -102,7 +102,7 @@ pub(crate) struct Context {
     /// `Token(T)` observes completed `drop(retired_resources)` and `destroy()`
     /// without blocking `submit()` or foreground `retire()`.
     reaping: Mutex<()>,
-    passes: Mutex<HashMap<encode::PassKey, encode::LegacyPass>>,
+    passes: Mutex<encode::LegacyPassCache>,
     samplers: Mutex<HashMap<SamplerDesc, Weak<SamplerCore>>>,
     rings: Mutex<Vec<Weak<ring::RingCore>>>,
     dynamic: ash::khr::dynamic_rendering::Device,
@@ -114,6 +114,7 @@ pub(crate) struct Context {
     max_anisotropy: f32,
     mirror_clamp: bool,
     pipelines: Mutex<pipeline::Pipelines>,
+    spirv_cache: Mutex<shader::SpirvCache>,
     heap: Option<binding::Heap>,
     max_heap_uniform_slots: u32,
     native_limits: vk::PhysicalDeviceLimits,
@@ -225,6 +226,11 @@ impl Eds {
     }
 }
 
+/// Maximum retired heavy Vulkan objects destroyed per non-blocking active
+/// frame `poll()` call; blocking waits, `wait_idle()`, `trim()`, OOM recovery,
+/// and `Drop` drain 100% unconditionally.
+pub(super) const REAP_BUDGET_PER_POLL: usize = 16;
+
 const LOST: &str = "Vulkan device lost";
 
 impl Context {
@@ -295,23 +301,26 @@ impl Context {
     /// destruction finishes.
     pub(super) fn reap(&self, completed: u64) {
         let _reaping = self.reaping.lock().unwrap();
-        self.reap_locked(completed);
+        self.reap_locked(completed, None);
     }
-    pub(super) fn reap_locked(&self, completed: u64) {
+    pub(super) fn reap_locked(&self, completed: u64, budget: Option<usize>) -> usize {
         let ready: Vec<Retired> = {
             let mut retired = self.retired.lock().unwrap();
             let count = retired
                 .iter()
                 .take_while(|(token, _)| *token <= completed)
                 .count();
-            if count == 0 {
-                return;
+            let take = budget.map_or(count, |limit| count.min(limit));
+            if take == 0 {
+                return 0;
             }
-            retired.drain(..count).map(|(_, item)| item).collect()
+            retired.drain(..take).map(|(_, item)| item).collect()
         };
+        let destroyed = ready.len();
         for item in ready {
             self.destroy(item);
         }
+        destroyed
     }
     fn destroy(&self, item: Retired) {
         let heap = self.heap.as_ref();
@@ -364,13 +373,7 @@ impl Context {
                             }
                         }
                     }
-                    let removed: Vec<encode::LegacyPass> = {
-                        let mut passes = self.passes.lock().unwrap();
-                        passes
-                            .extract_if(|key, _| key.uses(handle))
-                            .map(|(_, pass)| pass)
-                            .collect()
-                    };
+                    let removed = self.passes.lock().unwrap().remove_view(handle);
                     for pass in removed {
                         self.device.destroy_framebuffer(pass.framebuffer, None);
                         self.device.destroy_render_pass(pass.pass, None);
@@ -462,28 +465,38 @@ impl Context {
         if lazy {
             prefer(vk::MemoryPropertyFlags::LAZILY_ALLOCATED);
         }
-        let mut allocator = self.allocator.lock().unwrap();
-        let allocator = allocator.as_mut().unwrap();
-        #[cfg(feature = "counters")]
-        let capacity = allocator.capacity();
-        let allocation = allocator
-            .allocate(&AllocationCreateDesc {
-                name,
-                requirements,
-                location,
-                linear,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|error| match error {
-                gpu_allocator::AllocationError::OutOfMemory => Error::OutOfMemory,
-                _ => Error::Unavailable(format!("memory allocation: {error}")),
-            })?;
-        // A successful suballocation adds at most one block. Frees use the same lock.
-        #[cfg(feature = "counters")]
-        if allocator.capacity() > capacity {
-            self.creations.device_memory.fetch_add(1, Ordering::Relaxed);
+        let try_alloc = |requirements| {
+            let mut allocator = self.allocator.lock().unwrap();
+            let allocator = allocator.as_mut().unwrap();
+            #[cfg(feature = "counters")]
+            let capacity = allocator.capacity();
+            let allocation = allocator
+                .allocate(&AllocationCreateDesc {
+                    name,
+                    requirements,
+                    location,
+                    linear,
+                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                })
+                .map_err(|error| match error {
+                    gpu_allocator::AllocationError::OutOfMemory => Error::OutOfMemory,
+                    _ => Error::Unavailable(format!("memory allocation: {error}")),
+                })?;
+            // A successful suballocation adds at most one block. Frees use the same lock.
+            #[cfg(feature = "counters")]
+            if allocator.capacity() > capacity {
+                self.creations.device_memory.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(allocation)
+        };
+        match try_alloc(requirements) {
+            Err(Error::OutOfMemory) => {
+                // Drain any deferred retired allocations before reporting OOM.
+                self.reap(self.completed.load(Ordering::Acquire));
+                try_alloc(requirements)
+            }
+            other => other,
         }
-        Ok(allocation)
     }
     fn free(&self, allocation: Allocation) {
         let _ = self

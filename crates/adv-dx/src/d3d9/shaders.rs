@@ -28,9 +28,9 @@ type TranslationKey = (bool, Arc<[u32]>);
 #[derive(Default)]
 pub(super) struct TranslationCache {
     pub ieee_f32: bool,
-    entries: BTreeMap<TranslationKey, TranslationJob>,
+    entries: BTreeMap<TranslationKey, (TranslationJob, usize, u64)>,
     bytes: usize,
-    order: std::collections::VecDeque<(TranslationKey, usize)>,
+    clock: u64,
     pub counters: CompileCounters,
     failures: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -41,13 +41,15 @@ impl TranslationCache {
         directory: Option<&std::path::Path>,
     ) -> TranslationJob {
         let key = (self.ieee_f32, Arc::from(shader.bytecode()));
-        if let Some(translation) = self.entries.get(&key) {
+        if let Some((translation, _, last_used)) = self.entries.get_mut(&key) {
+            self.clock += 1;
+            *last_used = self.clock;
             return translation.clone();
         }
         self.bytes = 0;
-        for (tokens, bytes) in &mut self.order {
-            *bytes = translation_bytes(&tokens.1, &self.entries[tokens]);
-            self.bytes += *bytes;
+        for (tokens, (entry, entry_bytes, _)) in &mut self.entries {
+            *entry_bytes = translation_bytes(&tokens.1, entry);
+            self.bytes += *entry_bytes;
         }
         let bytes = shader.bytecode().len() * 4 + crate::shader::MAX_TRANSLATION_BYTES;
         let parsed = shader.clone();
@@ -66,15 +68,21 @@ impl TranslationCache {
             }
             result
         }));
-        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 1024;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
         if bytes <= MAX_BYTES {
-            while self.entries.len() == 256 || self.bytes + bytes > MAX_BYTES {
-                let (oldest, bytes) = self.order.pop_front().unwrap();
-                self.entries.remove(&oldest);
-                self.bytes -= bytes;
+            while self.entries.len() == MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, _, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                    .unwrap();
+                let (_, removed_bytes, _) = self.entries.remove(&oldest).unwrap();
+                self.bytes -= removed_bytes;
             }
-            self.order.push_back((key.clone(), bytes));
-            self.entries.insert(key, job.clone());
+            self.clock += 1;
+            self.entries.insert(key, (job.clone(), bytes, self.clock));
             self.bytes += bytes;
         }
         job

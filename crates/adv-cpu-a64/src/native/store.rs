@@ -295,8 +295,8 @@ pub(super) struct CodeStore<R> {
     /// Switch-table slots by guest target: source entry, host slot and
     /// original shared stub. Dispatch looks targets up on every miss.
     pub(super) rows: FxHashMap<u32, Vec<(u32, usize, usize)>>,
-    /// Entries of units that own switch tables.
-    pub(super) table_sources: FxHashSet<u32>,
+    /// Target EIPs indexed by the source unit owning each switch table.
+    pub(super) table_sources: FxHashMap<u32, Vec<u32>>,
     pub(super) cache: CodeCache,
     pub(super) enter: Enter,
     pub(super) opt_enter: Enter,
@@ -329,6 +329,8 @@ pub(super) struct CodeStore<R> {
     /// Emitted instruction lengths by entry and guest EIP for probation.
     pub(super) tier1_words: FxHashMap<u32, FxHashMap<u32, u32>>,
     pub(super) uses_permissions: bool,
+    /// When true, `sync` defers icache invalidation to the enclosing batch.
+    pub(super) defer_sync: bool,
     /// Each placed unit's host address and entry, ascending.
     pub(super) placed: Vec<(usize, u32)>,
     /// Prepared operand operations, indexed by generated value calls.
@@ -348,6 +350,10 @@ impl<R> CodeStore<R> {
 
     pub(super) fn next(&self) -> usize {
         self.cache.next()
+    }
+
+    pub(super) fn sync_generation(&self) -> u64 {
+        self.cache.sync_generation()
     }
 
     pub(super) fn install_tier1_version(
@@ -810,6 +816,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn publish_resident(&mut self, eip: u32, period: Option<u32>) {
+        let _w = crate::cache::write_batch();
         let fallback = self.resident_fallback(eip).unwrap();
         let site = self
             .chains
@@ -868,6 +875,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn repoint_resident_fallback(&mut self, eip: u32, target: usize) {
+        let _w = crate::cache::write_batch();
         if let Some((_, fallback)) = self.offer(eip) {
             self.repoint(fallback, target);
         }
@@ -1034,6 +1042,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn repoint_tier1(&mut self, eip: u32, checked: usize, counting: bool, offer: bool) {
+        let _w = crate::cache::write_batch();
         let slot = &mut self.table[runtime::table_slot(eip)];
         if slot[0] == u64::from(eip) {
             slot[1] = checked as u64;
@@ -1062,6 +1071,7 @@ impl<R> CodeStore<R> {
         counting: bool,
         offer: bool,
     ) {
+        let _w = crate::cache::write_batch();
         if let Some((_, [point, _])) = self.resident(eip).and_then(|site| site.row_retry)
             && let Some(target) = resident
         {
@@ -1138,6 +1148,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn publish_switch(&mut self, eip: u32, target: usize) {
+        let _w = crate::cache::write_batch();
         for &(_, point, _) in self.rows.get(&eip).into_iter().flatten() {
             self.cache.patch(point, target as u32);
             self.cache.patch(point + 4, ((target as u64) >> 32) as u32);
@@ -1149,6 +1160,9 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn sync(&mut self) {
+        if self.defer_sync {
+            return;
+        }
         self.cache.sync();
         self.faults.end.set(self.cache.next());
     }
@@ -1159,6 +1173,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn stop_counting(&mut self, eip: u32) {
+        let _w = crate::cache::write_batch();
         let mut next = self.links.get(&eip).copied().unwrap_or(u32::MAX);
         while let Some(link) = self.linked.get(next as usize).copied() {
             next = link.next;
@@ -1177,6 +1192,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn restore_internal_counting(&mut self, eip: u32) {
+        let _w = crate::cache::write_batch();
         for edge in self.internal_edges.get(&eip).into_iter().flatten() {
             if let Some((sensor, words)) = edge.sensor
                 && self.contains_unit(edge.source, edge.unit)
@@ -1284,31 +1300,34 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn measure_cold(&mut self, eip: u32, period: Option<u32>) {
-        let site = self
-            .chains
-            .get_mut(&eip)
-            .unwrap()
-            .resident
-            .as_mut()
-            .unwrap();
-        if let Some(period) = period {
-            site.cold_completions.set(period);
-        }
-        let enabled = period.is_some();
-        let counter = site.cold_completions.as_ptr() as u64;
-        for version in &mut site.versions {
-            if !version.probation {
-                if enabled && version.row_price.is_none() {
-                    version.slot.entries.set(0);
-                    version.slot.countdown[1].set(0);
-                }
-                version.account(&mut self.cache, enabled);
-                if enabled {
-                    self.cache.patch(version.probation_counter, counter as u32);
-                    self.cache
-                        .patch(version.probation_counter + 4, (counter >> 32) as u32);
-                    for &(point, active) in &version.probation_sensors {
-                        self.cache.patch(point, active);
+        {
+            let _w = crate::cache::write_batch();
+            let site = self
+                .chains
+                .get_mut(&eip)
+                .unwrap()
+                .resident
+                .as_mut()
+                .unwrap();
+            if let Some(period) = period {
+                site.cold_completions.set(period);
+            }
+            let enabled = period.is_some();
+            let counter = site.cold_completions.as_ptr() as u64;
+            for version in &mut site.versions {
+                if !version.probation {
+                    if enabled && version.row_price.is_none() {
+                        version.slot.entries.set(0);
+                        version.slot.countdown[1].set(0);
+                    }
+                    version.account(&mut self.cache, enabled);
+                    if enabled {
+                        self.cache.patch(version.probation_counter, counter as u32);
+                        self.cache
+                            .patch(version.probation_counter + 4, (counter >> 32) as u32);
+                        for &(point, active) in &version.probation_sensors {
+                            self.cache.patch(point, active);
+                        }
                     }
                 }
             }
@@ -1343,6 +1362,10 @@ impl<R> CodeStore<R> {
 
     pub(super) fn forget_dynamic(&mut self) -> u64 {
         self.table.fill(EMPTY);
+        self.shadow.top()
+    }
+
+    pub(super) fn reset_shadow(&self) -> u64 {
         self.shadow.top()
     }
 
@@ -1413,6 +1436,7 @@ impl<R> CodeStore<R> {
     }
 
     pub(super) fn invalidate_unit(&mut self, eip: u32) -> bool {
+        let _w = crate::cache::write_batch();
         if let Some(pages) = self.pages_by_unit.remove(&eip) {
             for page in pages {
                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
@@ -1431,11 +1455,22 @@ impl<R> CodeStore<R> {
         self.repoint_internal_edges(eip, None, None);
         let dropped = self.tier1.remove(&eip).is_some() | self.chains.remove(&eip).is_some();
         self.tier1_chains.remove(&eip);
-        if self.table_sources.remove(&eip) {
-            self.rows.retain(|_, slots| {
-                slots.retain(|&(source, _, _)| source != eip);
-                !slots.is_empty()
-            });
+        let slot = &mut self.table[runtime::table_slot(eip)];
+        if slot[0] == u64::from(eip) {
+            *slot = EMPTY;
+        }
+        if let Some(targets) = self.table_sources.remove(&eip) {
+            for target in targets {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.rows.entry(target)
+                {
+                    let slots = entry.get_mut();
+                    slots.retain(|&(source, _, _)| source != eip);
+                    if slots.is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
         }
         for &(_, point, stub) in self.rows.get(&eip).into_iter().flatten() {
             self.cache.patch(point, stub as u32);
@@ -1503,6 +1538,33 @@ impl<R> CodeStore<R> {
         }
     }
 
+    /// Appends a pre-lowered computation unit, patching its far branches to
+    /// `stubs.exit` and `stubs.fault` at placement time.
+    pub(super) fn place_worker_relocatable(
+        &mut self,
+        words: &mut [u32],
+        far: &[(usize, bool)],
+        sites: &[(usize, Site)],
+    ) -> Option<WorkerCode> {
+        if !self.cache.ensure(words.len() * 4) {
+            return None;
+        }
+        let at = self.cache.next();
+        for &(index, is_fault) in far {
+            let to = if is_fault {
+                self.stubs.fault
+            } else {
+                self.stubs.exit
+            };
+            let offset = to as i64 - (at + 4 * index) as i64;
+            let offset = i32::try_from(offset)
+                .ok()
+                .filter(|offset| (-(1 << 27)..(1 << 27)).contains(offset))?;
+            words[index] = b(offset);
+        }
+        self.place_worker(words, sites)
+    }
+
     /// Appends a unit for `eip` whose `sites` are at byte offsets.
     pub(super) fn place_worker_form(
         &mut self,
@@ -1544,6 +1606,7 @@ impl<R> CodeStore<R> {
         record_cost: bool,
         mut counter: impl FnMut(u32) -> (u64, u32),
     ) -> Option<Tier1Unit> {
+        let _w = crate::cache::write_batch();
         let entry = self.install_unit(
             eip,
             work.words,
@@ -1555,13 +1618,16 @@ impl<R> CodeStore<R> {
         assert!(!work.far_overflow, "far branch out of range inside cache");
         let at = entry.unit;
         if !unit.tables.is_empty() {
-            self.table_sources.insert(eip);
-        }
-        for (table, &(offset, stub)) in unit.tables.iter().zip(work.table_positions) {
-            for (index, &target) in table.targets.iter().enumerate() {
-                let slot = (eip, at + offset + index * 8, at + stub);
-                self.rows.entry(target).or_default().push(slot);
+            let source_targets = self.table_sources.entry(eip).or_default();
+            for (table, &(offset, stub)) in unit.tables.iter().zip(work.table_positions) {
+                for (index, &target) in table.targets.iter().enumerate() {
+                    let slot = (eip, at + offset + index * 8, at + stub);
+                    self.rows.entry(target).or_default().push(slot);
+                    source_targets.push(target);
+                }
             }
+            source_targets.sort_unstable();
+            source_targets.dedup();
         }
         let proofs = if key.mask() == 0 {
             key
@@ -1762,6 +1828,8 @@ pub(super) struct Faults {
 pub(super) struct FaultCapture {
     /// The site that faulted, written in signal context.
     pub(super) pc: Cell<usize>,
+    /// The host address that faulted, written in signal context.
+    pub(super) address: Cell<usize>,
     /// Whether the fault landed on the second access of a paired `LDP`/`STP`.
     pub(super) second_lane: Cell<bool>,
     /// v8-v23 captured before the fault stub restores host SIMD.
@@ -1775,14 +1843,22 @@ pub(super) fn site_at(sites: &[(usize, Site)], pc: usize) -> Option<Site> {
 
 impl Faults {
     fn append(&mut self, base: usize, sites: &[(usize, Site)]) {
-        let from = self.sites.len().saturating_sub(1);
+        if sites.is_empty() {
+            return;
+        }
+        let prev_len = self.sites.len();
+        let prev_max = self.sites.last().map(|&(at, _)| at);
         let base = base - self.start;
         self.sites.extend(
             sites
                 .iter()
                 .map(|&(offset, site)| ((base + offset) as u32, site)),
         );
-        if !self.sites[from..].is_sorted_by_key(|&(at, _)| at) {
+        let suffix = &mut self.sites[prev_len..];
+        if !suffix.is_sorted_by_key(|&(at, _)| at) {
+            suffix.sort_unstable_by_key(|&(at, _)| at);
+        }
+        if prev_max.is_some_and(|max| self.sites[prev_len].0 < max) {
             self.sites.sort_unstable_by_key(|&(at, _)| at);
         }
     }
@@ -1823,6 +1899,7 @@ impl FaultCapture {
             temps: [snapshot.gpr[7], snapshot.gpr[8]],
         });
         self.pc.set(pc);
+        self.address.set(address);
         let second = site.pair_second.is_some_and(|(_, split)| {
             (address as u64) >= snapshot.gpr[17].wrapping_add_signed(i64::from(split))
         });
@@ -1943,6 +2020,76 @@ pub(super) fn recover(cpu: &mut CpuState, site: Site, temps: [u64; 2]) {
         cpu.eflags = cpu.eflags & !0x04 | pf << 2;
         if let Some(adjust) = adjust {
             cpu.eflags = cpu.eflags & !0x10 | adjust & 0x10;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_site(eip: u32) -> Site {
+        Site {
+            eip,
+            refund: 0,
+            sense: Sense::Subtraction,
+            carry: crate::translate::Carry::Host,
+            recipe: crate::translate::Recipe::Canonical,
+            nz: None,
+            overflow: crate::translate::lower::flags::Overflow::Host,
+            checked: false,
+            simd_dirty: 0,
+            resume: 0,
+            opt_record: None,
+            pair_second: None,
+        }
+    }
+
+    // spec: A64-MEM-10
+    #[test]
+    fn faults_append_keeps_sorted_order_on_out_of_order_suffix() {
+        let mut faults = Faults {
+            start: 0x10000,
+            end: Cell::new(0x20000),
+            sites: Vec::new(),
+            stub: 0,
+            capture: FaultCapture::default(),
+            guard: (0, 0),
+            reset: 0,
+            resume: std::ptr::null_mut(),
+        };
+        faults.append(0x10000, &[]);
+        assert!(faults.sites.is_empty());
+
+        // Ascending prefix.
+        faults.append(0x10000, &[(0, dummy_site(0x1)), (16, dummy_site(0x2))]);
+        // Out-of-order suffix strictly beyond prev_max (uses suffix-only sort).
+        faults.append(
+            0x10100,
+            &[
+                (24, dummy_site(0x3)),
+                (4, dummy_site(0x4)),
+                (12, dummy_site(0x5)),
+            ],
+        );
+        assert!(faults.sites.is_sorted_by_key(|&(at, _)| at));
+        assert_eq!(faults.site(0x10104).unwrap().eip, 0x4);
+        assert_eq!(faults.site(0x1010c).unwrap().eip, 0x5);
+        assert_eq!(faults.site(0x10118).unwrap().eip, 0x3);
+
+        // Interleaving suffix whose minimum precedes prev_max (triggers full sort).
+        faults.append(0x10000, &[(8, dummy_site(0x6)), (4, dummy_site(0x7))]);
+        assert!(faults.sites.is_sorted_by_key(|&(at, _)| at));
+        for (pc, expected) in [
+            (0x10000, 0x1),
+            (0x10004, 0x7),
+            (0x10008, 0x6),
+            (0x10010, 0x2),
+            (0x10104, 0x4),
+            (0x1010c, 0x5),
+            (0x10118, 0x3),
+        ] {
+            assert_eq!(faults.site(pc).unwrap().eip, expected);
         }
     }
 }

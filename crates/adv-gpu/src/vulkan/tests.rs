@@ -2265,3 +2265,60 @@ fn dropped_pipelines_evict_from_cache_and_retire_after_gpu_completion() {
         42
     );
 }
+
+#[test]
+fn budgeted_reap_caps_per_poll_and_drains_all_on_wait_idle_and_trim() {
+    let (device, mut queue) = test_device!(DeviceOptions {
+        software: !cfg!(target_os = "android"),
+        validation: !cfg!(target_os = "android"),
+        ..DeviceOptions::default()
+    });
+    let total = super::REAP_BUDGET_PER_POLL * 2 + 5;
+    let buffers: Vec<_> = (0..total)
+        .map(|_| {
+            device
+                .create_buffer(&BufferDesc {
+                    size: 64,
+                    usage: BufferUsage::COPY_DST,
+                    memory: Memory::Device,
+                    label: "reap budget test",
+                })
+                .unwrap()
+        })
+        .collect();
+    // Drop with no open encoder so every item's retire token is already <= completed.
+    drop(buffers);
+    assert_eq!(device.inner.0.retired.lock().unwrap().len(), total);
+
+    // One non-blocking poll reaps at most REAP_BUDGET_PER_POLL items.
+    queue.poll().unwrap();
+    let after_one = device.inner.0.retired.lock().unwrap().len();
+    assert_eq!(after_one, total - super::REAP_BUDGET_PER_POLL);
+
+    // Second poll reaps another REAP_BUDGET_PER_POLL items.
+    queue.poll().unwrap();
+    let after_two = device.inner.0.retired.lock().unwrap().len();
+    assert_eq!(after_two, total - super::REAP_BUDGET_PER_POLL * 2);
+
+    // `wait_idle()` drains 100% unconditionally.
+    queue.wait_idle().unwrap();
+    assert!(device.inner.0.retired.lock().unwrap().is_empty());
+
+    // `trim()` also drains 100% of completed items in one call.
+    let more: Vec<_> = (0..total)
+        .map(|_| {
+            device
+                .create_buffer(&BufferDesc {
+                    size: 64,
+                    usage: BufferUsage::COPY_DST,
+                    memory: Memory::Device,
+                    label: "trim test",
+                })
+                .unwrap()
+        })
+        .collect();
+    drop(more);
+    assert_eq!(device.inner.0.retired.lock().unwrap().len(), total);
+    queue.trim().unwrap();
+    assert!(device.inner.0.retired.lock().unwrap().is_empty());
+}

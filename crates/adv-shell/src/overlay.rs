@@ -90,10 +90,11 @@ pub type PointerId = u64;
 
 /// Routes pointer events by the latest [`OverlayInput`], keeping each press
 /// with the view it started in.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Router {
     input: OverlayInput,
     pressed: Vec<(PointerId, Target)>,
+    revision: u64,
 }
 
 impl Router {
@@ -101,6 +102,7 @@ impl Router {
         Self {
             input,
             pressed: Vec::new(),
+            revision: 0,
         }
     }
 
@@ -108,10 +110,16 @@ impl Router {
         &self.input
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Replaces the overlay's claim. Presses already in progress keep their
     /// targets; the keyboard target is re-read through [`Router::keyboard`].
     pub fn set_input(&mut self, input: OverlayInput) {
         self.input = input;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// A pointer went down. A pointer that is already down (a missed release)
@@ -122,6 +130,7 @@ impl Router {
             Some(press) => press.1 = target,
             None => self.pressed.push((pointer, target)),
         }
+        self.revision = self.revision.wrapping_add(1);
         target
     }
 
@@ -136,7 +145,10 @@ impl Router {
     /// receives the release.
     pub fn up(&mut self, pointer: PointerId, x: f64, y: f64) -> Target {
         match self.pressed.iter().position(|(id, _)| *id == pointer) {
-            Some(index) => self.pressed.swap_remove(index).1,
+            Some(index) => {
+                self.revision = self.revision.wrapping_add(1);
+                self.pressed.swap_remove(index).1
+            }
             None => self.input.target_at(x, y),
         }
     }

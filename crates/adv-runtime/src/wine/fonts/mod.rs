@@ -40,6 +40,10 @@ pub(super) struct Fonts {
     apis: Registry,
     dwrite: std::collections::BTreeMap<u32, (text::FontResourceId, u32)>,
     realizations: std::collections::BTreeMap<u32, FontRequest>,
+    /// Cached base address of `win32u.so`, revalidated against `Images` in O(log N).
+    win32u_base: std::cell::Cell<Option<u32>>,
+    /// Small MRU cache from exact raw 92-byte guest `LOGFONTW` bytes to parsed `FontRequest`.
+    logfont_cache: std::cell::RefCell<Vec<([u8; 92], FontRequest)>>,
     /// The fonts text records name, by key (WINE-UNIX-8).
     pub(super) recorded: Vec<FontRequest>,
 }
@@ -75,6 +79,8 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         eudc: None,
         dwrite: Default::default(),
         realizations: Default::default(),
+        win32u_base: std::cell::Cell::new(None),
+        logfont_cache: std::cell::RefCell::new(Vec::with_capacity(16)),
         recorded: Vec::new(),
     });
     machine
@@ -86,11 +92,27 @@ fn set_last_error(env: &mut Env<'_>, value: u32) {
         .cpu
         .write_u32(env.ctx().teb + adv_machine::layout::teb::LAST_ERROR, value);
 }
+/// Cached `win32u.so` base address, revalidated against `Images` on every lookup
+/// so unloads or relocations are observed immediately without linear scans.
+fn win32u_base(env: &Env<'_>) -> Option<u32> {
+    let images = env.ext.try_get::<adv_nt::identity::Images>()?;
+    if let Some(fonts) = env.ext.try_get::<Fonts>()
+        && let Some(base) = fonts.win32u_base.get()
+        && images.0.get(&base).is_some_and(|m| m.name == "win32u.so")
+    {
+        return Some(base);
+    }
+    let base = images.0.values().find(|m| m.name == "win32u.so")?.base;
+    if let Some(fonts) = env.ext.try_get::<Fonts>() {
+        fonts.win32u_base.set(Some(base));
+    }
+    Some(base)
+}
 /// The address of the win32u data symbol `pick` selects.
 fn data(env: &Env<'_>, pick: fn(&layout::Layout) -> u32) -> Option<u32> {
     let images = env.ext.try_get::<adv_nt::identity::Images>()?;
-    let module = images.0.values().find(|m| m.name == "win32u.so")?;
-    Some(module.base + pick(layout::bound(images).ok()?))
+    let base = win32u_base(env)?;
+    Some(base + pick(layout::bound(images).ok()?))
 }
 fn object(env: &Env<'_>, handle: u32, kind: u8) -> Option<u32> {
     let shared = env.cpu.read_u32(data(env, |l| l.gdi_shared)?).ok()?;
@@ -117,6 +139,9 @@ fn reject_dc(env: &mut Env<'_>, dc: u32) -> bool {
 }
 fn font_request(env: &Env<'_>, dc: u32) -> FontRequest {
     let dc = dc_pointer(env, dc).expect("validated DC");
+    font_request_for_dc(env, dc)
+}
+fn font_request_for_dc(env: &Env<'_>, dc: u32) -> FontRequest {
     let font = env.cpu.read_u32(dc + layout::dc::hFont).unwrap();
     let mut request = request_for_handle(env, font);
     let attr = env.cpu.read_u32(dc + layout::dc::attr).unwrap();
@@ -153,16 +178,48 @@ fn request_for_handle(env: &Env<'_>, font: u32) -> FontRequest {
     env.cpu
         .read(pointer + layout::font::logfont, &mut raw)
         .unwrap();
-    let units: Vec<_> = raw[28..]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|u| u16::from_le_bytes(*u))
-        .take_while(|&u| u != 0)
-        .collect();
+    if let Some(fonts) = env.ext.try_get::<Fonts>() {
+        let mut cache = fonts.logfont_cache.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(cached, _)| *cached == raw) {
+            if pos != 0 {
+                let entry = cache.remove(pos);
+                cache.insert(0, entry);
+            }
+            return cache[0].1.clone();
+        }
+        let mut units = [0u16; 32];
+        let mut len = 0;
+        for chunk in raw[28..].as_chunks::<2>().0 {
+            let u = u16::from_le_bytes(*chunk);
+            if u == 0 {
+                break;
+            }
+            units[len] = u;
+            len += 1;
+        }
+        let request = from_font(&LogFont {
+            raw,
+            face: String::from_utf16_lossy(&units[..len]),
+        });
+        if cache.len() >= 16 {
+            cache.pop();
+        }
+        cache.insert(0, (raw, request.clone()));
+        return request;
+    }
+    let mut units = [0u16; 32];
+    let mut len = 0;
+    for chunk in raw[28..].as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*chunk);
+        if u == 0 {
+            break;
+        }
+        units[len] = u;
+        len += 1;
+    }
     from_font(&LogFont {
         raw,
-        face: String::from_utf16_lossy(&units),
+        face: String::from_utf16_lossy(&units[..len]),
     })
 }
 

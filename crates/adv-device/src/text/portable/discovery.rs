@@ -9,11 +9,11 @@ use objc2_core_foundation::{CFArray, CFRetained, CFString, CFURL};
 use objc2_core_text::{
     CTFontCollection, CTFontDescriptor, kCTFontFamilyNameAttribute, kCTFontURLAttribute,
 };
+use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::collections::BTreeSet;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
-#[cfg(any(target_os = "macos", target_os = "ios", test))]
 use std::sync::Arc;
 use std::{
     fs::File,
@@ -96,6 +96,75 @@ pub(super) fn face_metadata(path: &Path, index: u32, charmap: bool) -> io::Resul
         .iter()
         .any(|entry| &entry[..4] == b"glyf");
     Ok((metadata(&mut file, offset, charmap)?, truetype))
+}
+/// Minimal single-table sfnt buffers containing only `cmap` for every face in
+/// `path`, deduplicated across TTC faces that share the same table offset.
+pub(super) fn file_cmaps(path: &Path) -> io::Result<Vec<Option<Arc<[u8]>>>> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() > MAX_SYSTEM_FONT_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "system font exceeds data limit",
+        ));
+    }
+    let header = read(&mut file, 0, 12)?;
+    let offsets = if &header[..4] == b"ttcf" {
+        let count = u32_at(&header, 8) as usize;
+        read(
+            &mut file,
+            12,
+            count.checked_mul(4).ok_or(io::ErrorKind::InvalidData)?,
+        )?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32_at(bytes, 0))
+        .collect()
+    } else {
+        vec![0]
+    };
+    let mut unique: BTreeMap<(u32, u32), Arc<[u8]>> = BTreeMap::new();
+    let mut result = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        let sfnt = read(&mut file, u64::from(offset), 12)?;
+        if !matches!(&sfnt[..4], [0, 1, 0, 0] | b"OTTO" | b"true" | b"typ1") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let count = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+        let directory = read(&mut file, u64::from(offset) + 12, count * 16)?;
+        let Some(entry) = directory
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .find(|entry| &entry[..4] == b"cmap")
+        else {
+            result.push(None);
+            continue;
+        };
+        let table_offset = u32_at(entry, 8);
+        let table_length = u32_at(entry, 12);
+        if let Some(cached) = unique.get(&(table_offset, table_length)) {
+            result.push(Some(Arc::clone(cached)));
+            continue;
+        }
+        let content = read(&mut file, u64::from(table_offset), table_length as usize)?;
+        let padded = content.len().next_multiple_of(4);
+        let mut data = Vec::with_capacity(28 + padded);
+        data.extend_from_slice(&sfnt[..4]);
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(&16u16.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        let mut record = *entry;
+        record[8..12].copy_from_slice(&28u32.to_be_bytes());
+        data.extend_from_slice(&record);
+        data.extend_from_slice(&content);
+        data.resize(28 + padded, 0);
+        let arc: Arc<[u8]> = Arc::from(data);
+        unique.insert((table_offset, table_length), Arc::clone(&arc));
+        result.push(Some(arc));
+    }
+    Ok(result)
 }
 #[cfg(any(target_os = "macos", test))]
 fn load_file(db: &mut Database, path: &Path) -> io::Result<()> {

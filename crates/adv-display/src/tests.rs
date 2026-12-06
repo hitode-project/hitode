@@ -51,6 +51,7 @@ fn caps() -> CompositorCaps {
         damage_hints: true,
         presentable_compressed: false,
         tile: (0, 0),
+        warm_buffers: 0,
     }
 }
 fn run(f: &FrameInfo, s: &Settings, c: &CompositorCaps, p: &PoolState) -> Plan {
@@ -1043,4 +1044,60 @@ fn custom_placement_supports_arbitrary_aspect_and_zoom_clamped_to_view() {
     }
     .rectangle((1000., 500.), (320, 240));
     assert_eq!(clamped, [250., 167., 500., 166.]);
+}
+
+// spec: HOST-VIEW-11, GFX-REC-5
+#[test]
+fn triple_buffered_pool_avoids_mid_burst_growth_and_age_none() {
+    let apple = CompositorCaps {
+        warm_buffers: 3,
+        ..caps()
+    };
+    let s = settings();
+    let mut pools = PoolState::default();
+    let mut shown = [None, None];
+    let patch = |serial: u64| FrameInfo {
+        serial,
+        base: BaseKind::Software { indexed: false },
+        damage: cells(&[rect((serial as u32 * 16) % 240, 0, 16, 16)]),
+        ..frame()
+    };
+
+    // Warm the 3 base target slots across the first 3 frames.
+    for serial in 1..=3 {
+        let f = patch(serial);
+        let p = run(&f, &s, &apple, &pools);
+        assert_eq!(p.targets[0].buffer, (serial - 1) as usize);
+        pools.after_present(&p);
+        shown = [shown[1], Some(p.targets[0])];
+        pools.occupy(shown.into_iter().flatten());
+    }
+    assert_eq!(pools.pools[0].buffers.len(), 3);
+
+    // Sustained burst where 2 surfaces (scanned-out + newly committed) stay
+    // simultaneously in use: must keep reusing the 3rd warm slot with bounded
+    // age and incremental tiles, never growing to slot 3 or redrawing whole.
+    for serial in 4..=40 {
+        let f = patch(serial);
+        let p = run(&f, &s, &apple, &pools);
+        assert!(
+            p.targets[0].buffer < 3,
+            "unexpected slot growth to {} at serial {serial}",
+            p.targets[0].buffer
+        );
+        let tiles = stage_tiles(&p.stages[0])[0];
+        let drawn: u64 = tiles
+            .rects
+            .iter()
+            .map(|r| u64::from(r.w) * u64::from(r.h))
+            .sum();
+        assert!(
+            drawn < 320 * 240,
+            "unexpected whole-canvas redraw ({drawn} px) at serial {serial}"
+        );
+        pools.after_present(&p);
+        shown = [shown[1], Some(p.targets[0])];
+        pools.occupy(shown.into_iter().flatten());
+    }
+    assert_eq!(pools.pools[0].buffers.len(), 3);
 }

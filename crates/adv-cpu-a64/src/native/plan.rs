@@ -461,6 +461,7 @@ pub(super) struct Arbiter {
     seen: FxHashSet<u32>,
     sites: FxHashMap<u32, SitePlan>,
     checked: usize,
+    sample_epoch: u64,
     pub(super) baseline_only: bool,
     pub(super) offer_resume: Option<u32>,
 }
@@ -479,6 +480,7 @@ const MAX_VALIDATION_REPROBES: u8 = 2;
 #[derive(Default)]
 pub(super) struct SitePlan {
     samples: u8,
+    sample_epoch: u64,
     promoted: bool,
     strikes: u32,
     checked: bool,
@@ -559,9 +561,14 @@ impl Arbiter {
     }
 
     pub(super) fn sample(&mut self, eip: u32, threshold: u8) -> bool {
+        let epoch = self.sample_epoch;
         let plan = self.site(eip);
         if plan.promoted {
             return false;
+        }
+        if plan.sample_epoch != epoch {
+            plan.sample_epoch = epoch;
+            plan.samples = 0;
         }
         plan.samples += 1;
         if plan.samples < threshold {
@@ -658,9 +665,7 @@ impl Arbiter {
     }
 
     pub(super) fn reset_samples(&mut self) {
-        for site in self.sites.values_mut() {
-            site.samples = 0;
-        }
+        self.sample_epoch = self.sample_epoch.wrapping_add(1);
     }
 }
 
@@ -1191,5 +1196,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    // spec: A64-TR-3
+    #[test]
+    fn reset_samples_epoch_matches_full_sample_reset() {
+        let mut arbiter = Arbiter::new(false);
+        assert!(!arbiter.sample(0x1000, 3));
+        assert!(!arbiter.sample(0x1000, 3));
+        assert!(!arbiter.sample(0x2000, 3));
+
+        // O(1) epoch bump clears prior counts for every site.
+        arbiter.reset_samples();
+        assert!(!arbiter.sample(0x1000, 3));
+        assert!(!arbiter.sample(0x1000, 3));
+        assert!(arbiter.sample(0x1000, 3));
+
+        // Promoted state survives further sample calls and resets.
+        assert!(!arbiter.sample(0x1000, 3));
+        arbiter.reset_samples();
+        assert!(!arbiter.sample(0x1000, 3));
+
+        // Site sampled before the first reset also starts fresh at 0.
+        assert!(!arbiter.sample(0x2000, 3));
+        assert!(!arbiter.sample(0x2000, 3));
+        assert!(arbiter.sample(0x2000, 3));
     }
 }

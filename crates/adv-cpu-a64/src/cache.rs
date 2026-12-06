@@ -20,9 +20,22 @@ use adv_cpu_core::code_pool::{CodeLease, CodePool};
 mod backend;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-wide monotonic counter bumped whenever any `CodeCache` synchronizes
+/// dirty ranges (A64-CTL-3), so shared worker threads only run `isb` once per
+/// published code update across all caches.
+static SYNC_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_sync_generation() -> u64 {
+    SYNC_GENERATION.fetch_add(1, Ordering::Release) + 1
+}
 
 /// Direct branches reach ±128 MiB.
 pub const MAX_LEN: usize = 128 << 20;
+
+/// Keeps the calling thread's JIT mapping writable across a batch of writes.
+pub(crate) use backend::write_batch;
 
 /// A fresh resident worker enters the shared code in execute mode.
 #[cfg(native)]
@@ -41,6 +54,35 @@ pub struct CodeCache {
     storage: Storage,
     /// Writes not yet synchronized, as offset and length.
     dirty: Vec<(usize, usize)>,
+    /// Monotonic generation updated after every icache synchronization (A64-CTL-3).
+    sync_generation: u64,
+}
+
+/// Sort and coalesce overlapping or nearby dirty ranges (within one 128-byte
+/// cache line) so macOS/iOS issue far fewer `sys_icache_invalidate` FFI +
+/// barrier calls. Every merged span stays strictly within `0..self.len`.
+fn coalesce_dirty(dirty: &mut Vec<(usize, usize)>) {
+    if dirty.len() <= 1 {
+        return;
+    }
+    const MERGE_GAP: usize = 128;
+    dirty.sort_unstable_by_key(|&(start, _)| start);
+    let mut out = 0usize;
+    for i in 1..dirty.len() {
+        let (next_start, next_len) = dirty[i];
+        let (cur_start, cur_len) = &mut dirty[out];
+        let cur_end = *cur_start + *cur_len;
+        let next_end = next_start + next_len;
+        if next_start <= cur_end.saturating_add(MERGE_GAP) {
+            if next_end > cur_end {
+                *cur_len = next_end - *cur_start;
+            }
+        } else {
+            out += 1;
+            dirty[out] = (next_start, next_len);
+        }
+    }
+    dirty.truncate(out + 1);
 }
 
 impl CodeCache {
@@ -104,6 +146,7 @@ impl CodeCache {
             used: 0,
             storage,
             dirty: Vec::new(),
+            sync_generation: next_sync_generation(),
         })
     }
 
@@ -118,6 +161,11 @@ impl CodeCache {
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Monotonic generation of the last completed instruction-cache sync.
+    pub fn sync_generation(&self) -> u64 {
+        self.sync_generation
     }
 
     /// Whether this cache can still grow within the prepared pool.
@@ -227,9 +275,11 @@ impl CodeCache {
         if self.dirty.is_empty() {
             return;
         }
+        coalesce_dirty(&mut self.dirty);
         // SAFETY: every range is inside the live mapping.
         unsafe { backend::synchronize(self.write.as_ptr(), self.exec.as_ptr(), &self.dirty) };
         self.dirty.clear();
+        self.sync_generation = next_sync_generation();
     }
 
     /// Forgets everything after the first `keep` bytes.
@@ -503,5 +553,45 @@ mod tests {
         assert!(cache.len() >= 2 * page);
         cache.sync();
         assert_eq!(call(entry), 19);
+    }
+
+    // spec: A64-CTL-2
+    #[test]
+    fn dirty_ranges_coalesce_and_nested_write_batch_restores_execute_mode() {
+        let mut ranges = vec![
+            (612, 8),
+            (16, 4),
+            (20, 4),   // adjacent to (16, 4)
+            (100, 12), // within 128B gap of 24
+            (104, 4),  // contained inside (100, 12)
+            (240, 8),  // gap == 128 from 112 -> merges
+            (377, 4),  // gap == 129 from 248 -> stays separate
+            (600, 16), // gap == 219 from 381 -> separate, overlaps (612, 8)
+        ];
+        coalesce_dirty(&mut ranges);
+        assert_eq!(ranges, vec![(16, 232), (377, 4), (600, 20)]);
+
+        let mut cache = CodeCache::new(page_size().unwrap()).unwrap();
+        let (first, second) = {
+            let _outer = write_batch();
+            let first = cache
+                .append(&[movz(W, Reg::new(0), 1, 0), ret(Reg::LR)])
+                .unwrap();
+            let _pad = cache.append(&[NOP; 64]).unwrap();
+            let second = cache
+                .append(&[movz(W, Reg::new(0), 2, 0), ret(Reg::LR)])
+                .unwrap();
+            {
+                let _inner = write_batch();
+                cache.patch(first, movz(W, Reg::new(0), 11, 0));
+            }
+            // Still writable in outer batch after inner drops.
+            cache.patch(second, movz(W, Reg::new(0), 22, 0));
+            (first, second)
+        };
+        // Outer WriteBatch dropped: execute mode must be restored on macOS.
+        cache.sync();
+        assert_eq!(call(first), 11);
+        assert_eq!(call(second), 22);
     }
 }

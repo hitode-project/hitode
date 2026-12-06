@@ -47,10 +47,12 @@ impl Format {
         ((tag == 1 && matches!(f.bits, 8 | 16 | 24 | 32)) || (tag == 3 && f.bits == 32))
             .then_some(f)
     }
-    pub fn samples(self, bytes: &[u8]) -> Vec<f32> {
-        bytes
-            .chunks_exact(usize::from(self.bits / 8))
-            .map(|b| match (self.tag, self.bits) {
+    pub fn samples_into(self, bytes: &[u8], out: &mut Vec<f32>) {
+        let width = usize::from(self.bits / 8);
+        out.clear();
+        out.reserve(bytes.len() / width);
+        for b in bytes.chunks_exact(width) {
+            let sample = match (self.tag, self.bits) {
                 (3, 32) => f32::from_le_bytes(b.try_into().unwrap()),
                 (_, 8) => (f32::from(b[0]) - 128.0) / 128.0,
                 (_, 16) => f32::from(i16::from_le_bytes(b.try_into().unwrap())) / 32768.0,
@@ -59,8 +61,9 @@ impl Format {
                         / 2147483648.0
                 }
                 _ => i32::from_le_bytes(b.try_into().unwrap()) as f32 / 2147483648.0,
-            })
-            .collect()
+            };
+            out.push(sample);
+        }
     }
 }
 struct Header {
@@ -79,6 +82,8 @@ struct Wave {
     device: u32,
     callback: Callback,
     headers: Vec<Header>,
+    read_scratch: Vec<u8>,
+    free_samples: Vec<Vec<f32>>,
     index: usize,
     offset: usize,
     loop_start: Option<usize>,
@@ -91,6 +96,21 @@ struct Wave {
     played: u64,
     paused: Option<u64>,
     volume: u32,
+}
+impl Wave {
+    fn recycle_headers(&mut self) {
+        const MAX_POOLED_BUFFERS: usize = 8;
+        const MAX_POOLED_SAMPLES: usize = 65_536;
+        for mut header in self.headers.drain(..) {
+            if self.free_samples.len() < MAX_POOLED_BUFFERS
+                && header.samples.capacity() > 0
+                && header.samples.capacity() <= MAX_POOLED_SAMPLES
+            {
+                header.samples.clear();
+                self.free_samples.push(header.samples);
+            }
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Waves {
@@ -197,18 +217,22 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             } else {
                 let length = read(env, a[1] + 4)? / u32::from(wave.format.align)
                     * u32::from(wave.format.align);
-                let mut bytes = vec![0; length as usize];
+                let byte_len = length as usize;
+                wave.read_scratch.resize(byte_len, 0);
                 env.cpu
-                    .read(read(env, a[1])?, &mut bytes)
+                    .read(read(env, a[1])?, &mut wave.read_scratch[..byte_len])
                     .map_err(|e| e.to_string())?;
                 if let Some(last) = wave.headers.last() {
                     write(env, last.at + 24, a[1])?;
                 }
                 write(env, a[1] + 24, 0)?;
                 write(env, a[1] + 16, (flags | 16) & !1)?;
+                let mut samples = wave.free_samples.pop().unwrap_or_default();
+                wave.format
+                    .samples_into(&wave.read_scratch[..byte_len], &mut samples);
                 wave.headers.push(Header {
                     at: a[1],
-                    samples: wave.format.samples(&bytes),
+                    samples,
                     flags,
                     loops: read(env, a[1] + 20)?,
                 });
@@ -246,7 +270,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
                     complete(env, wave.callback, header.at)?;
                 }
             }
-            wave.headers.clear();
+            wave.recycle_headers();
             wave.spans.clear();
             wave.done.clear();
             wave.index = 0;
@@ -378,7 +402,7 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
             }
         }
         if wave.spans.is_empty() && wave.done.is_empty() && wave.index == wave.headers.len() {
-            wave.headers.clear();
+            wave.recycle_headers();
             wave.index = 0;
         }
         if wave.tail < now {
@@ -495,6 +519,8 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
         instance: 0,
         flags: 0,
     };
+    let mut samples = Vec::new();
+    format.samples_into(bytes, &mut samples);
     waves.devices.insert(
         handle,
         Wave {
@@ -503,7 +529,7 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
             callback,
             headers: vec![Header {
                 at: 0,
-                samples: format.samples(bytes),
+                samples,
                 flags: if looping { 12 } else { 0 },
                 loops: if looping { u32::MAX } else { 0 },
             }],
@@ -519,6 +545,8 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
             played: 0,
             paused: None,
             volume: u32::MAX,
+            read_scratch: Vec::new(),
+            free_samples: Vec::new(),
         },
     );
     env.ext.get_mut::<Stats>().wave_headers += 1;
@@ -577,6 +605,8 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
             device: if args[1] == 0 { 0 } else { u32::MAX },
             callback,
             headers: Vec::new(),
+            read_scratch: Vec::new(),
+            free_samples: Vec::new(),
             index: 0,
             offset: 0,
             loop_start: None,

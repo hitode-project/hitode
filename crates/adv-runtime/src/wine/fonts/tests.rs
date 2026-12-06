@@ -352,3 +352,214 @@ fn default_and_macintosh_requests_realize_a_charset_the_face_declares() {
     with_charset(&mut machine, dc, 128, |_, _| ());
     assert_eq!(invoke(&mut machine, data, "GetTextCharset", &[dc]), 128);
 }
+
+// spec: DEV-FONT-1 WINE-UNIX-6
+#[test]
+fn logfont_cache_observes_guest_mutations_immediately() {
+    let (mut machine, _, dc) = fixture();
+    let read_req = |machine: &mut Machine<JitCpu>| {
+        let env = Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        };
+        font_request(&env, dc)
+    };
+    let initial = read_req(&mut machine);
+    assert_eq!(initial.height, -24);
+    assert_eq!(initial.face, "Arial");
+    // Repeated reads hit the cached LOGFONTW and win32u base.
+    assert_eq!(read_req(&mut machine), initial);
+    assert!(machine.ext.get::<Fonts>().win32u_base.get().is_some());
+
+    // Mutate height and face name directly in guest memory.
+    {
+        let env = Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        };
+        let font = env
+            .cpu
+            .read_u32(dc_pointer(&env, dc).unwrap() + layout::dc::hFont)
+            .unwrap();
+        let ptr = object(&env, font, 10).unwrap();
+        env.cpu
+            .write(ptr + layout::font::logfont, &(-36i32).to_le_bytes())
+            .unwrap();
+        let new_face: Vec<u8> = "Gothic\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        env.cpu
+            .write(ptr + layout::font::logfont + 28, &new_face)
+            .unwrap();
+    }
+    let mutated = read_req(&mut machine);
+    assert_eq!(mutated.height, -36);
+    assert_eq!(mutated.face, "Gothic");
+}
+
+// spec: DEV-FONT-1 WINE-UNIX-6
+#[test]
+fn dwrite_font_object_lifecycle_preserves_gdi_font_and_glyph_caches() {
+    let (mut machine, data, dc) = fixture();
+    let matrix = data + 64;
+    machine.cpu.write_u32(matrix, 1 << 16).unwrap();
+    machine.cpu.write_u32(matrix + 12, 1 << 16).unwrap();
+    assert_ne!(
+        invoke(
+            &mut machine,
+            data,
+            "GetGlyphOutlineW",
+            &[dc, b'A' as u32, 6, data, 0, 0, matrix]
+        ),
+        GDI_ERROR
+    );
+    let before = machine.ext.get::<Fonts>().text.stats();
+    assert_eq!((before.fonts, before.glyphs), (1, 1));
+
+    let ttf = include_bytes!("../../../../adv-device/tests/fixtures/font-resource.ttf");
+    let font_mem = machine
+        .sys
+        .vm
+        .alloc(
+            &mut machine.cpu,
+            ((ttf.len() + 4095) & !4095) as u32,
+            Prot::RW,
+        )
+        .unwrap();
+    machine.cpu.write(font_mem, ttf).unwrap();
+    let params = data + 256;
+    let handle_out = data + 320;
+    machine.cpu.write_u32(params, font_mem).unwrap();
+    machine.cpu.write_u32(params + 8, ttf.len() as u32).unwrap();
+    machine.cpu.write_u32(params + 16, 0).unwrap();
+    machine.cpu.write_u32(params + 20, handle_out).unwrap();
+    let outcome = dwrite::run(
+        &mut Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        },
+        "create_font_object",
+        &[params],
+    );
+    assert!(matches!(outcome, Outcome::Return(0)));
+    assert_eq!(
+        machine.ext.get::<Fonts>().text.stats(),
+        before,
+        "create_font_object must not wipe GDI font/glyph caches"
+    );
+
+    let handle = machine.cpu.read_u32(handle_out).unwrap();
+    let release_params = data + 352;
+    machine.cpu.write_u32(release_params, handle).unwrap();
+    let outcome = dwrite::run(
+        &mut Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        },
+        "release_font_object",
+        &[release_params],
+    );
+    assert!(matches!(outcome, Outcome::Return(0)));
+    assert_eq!(
+        machine.ext.get::<Fonts>().text.stats(),
+        before,
+        "release_font_object must not wipe GDI font/glyph caches"
+    );
+}
+
+// spec: DEV-FONT-1 WINE-UNIX-6
+#[test]
+fn font_resource_refcount_changes_preserve_caches_until_final_removal() {
+    let (mut machine, data, dc) = fixture();
+    let ttf = include_bytes!("../../../../adv-device/tests/fixtures/font-resource.ttf");
+    let (id, faces) = machine
+        .ext
+        .get_mut::<Fonts>()
+        .text
+        .add_file_resource(ttf, true)
+        .unwrap();
+    let path = r"C:\test\custom.ttf";
+    let key = (format!(r"\??\{path}").to_lowercase(), 0u32);
+    machine.ext.get_mut::<Fonts>().resources.insert(
+        key,
+        resource::Reference {
+            id,
+            count: 1,
+            faces,
+        },
+    );
+
+    let matrix = data + 64;
+    machine.cpu.write_u32(matrix, 1 << 16).unwrap();
+    machine.cpu.write_u32(matrix + 12, 1 << 16).unwrap();
+    assert_ne!(
+        invoke(
+            &mut machine,
+            data,
+            "GetGlyphOutlineW",
+            &[dc, b'A' as u32, 6, data, 0, 0, matrix]
+        ),
+        GDI_ERROR
+    );
+    let before = machine.ext.get::<Fonts>().text.stats();
+    assert_eq!((before.fonts, before.glyphs), (1, 1));
+
+    // Refcount 1 -> 2 must NOT wipe cached fonts/glyphs.
+    let added = resource::add(
+        &mut Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        },
+        path,
+        0,
+    );
+    assert_eq!(added, faces as i32);
+    assert_eq!(machine.ext.get::<Fonts>().text.stats(), before);
+
+    // Refcount 2 -> 1 must NOT wipe cached fonts/glyphs.
+    let removed = resource::remove(
+        &mut Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        },
+        path,
+        0,
+    );
+    assert_eq!(removed, 1);
+    assert_eq!(machine.ext.get::<Fonts>().text.stats(), before);
+
+    // Final removal 1 -> 0 removes the resource and invalidates caches.
+    let removed = resource::remove(
+        &mut Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        },
+        path,
+        0,
+    );
+    assert_eq!(removed, 1);
+    let after = machine.ext.get::<Fonts>().text.stats();
+    assert_eq!((after.fonts, after.glyphs), (0, 0));
+}

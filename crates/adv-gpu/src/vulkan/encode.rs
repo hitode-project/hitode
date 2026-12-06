@@ -108,15 +108,69 @@ struct AttachmentKey {
     stencil_store: i32,
     layout: i32,
 }
-impl PassKey {
-    pub(super) fn uses(&self, view: vk::ImageView) -> bool {
-        self.attachments.iter().any(|a| a.view == view.as_raw())
-    }
-}
 /// Destroyed with the first of its views to retire.
 pub(super) struct LegacyPass {
     pub(super) pass: vk::RenderPass,
     pub(super) framebuffer: vk::Framebuffer,
+}
+
+#[derive(Default)]
+pub(super) struct LegacyPassCache {
+    passes: HashMap<PassKey, LegacyPass>,
+    by_view: HashMap<u64, Vec<PassKey>>,
+}
+
+impl LegacyPassCache {
+    pub(super) fn get(&self, key: &PassKey) -> Option<&LegacyPass> {
+        self.passes.get(key)
+    }
+
+    pub(super) fn insert(&mut self, key: PassKey, pass: LegacyPass) {
+        if self.passes.insert(key.clone(), pass).is_none() {
+            let mut seen = ArrayVec::<u64, 17>::new();
+            for attachment in &key.attachments {
+                let view = attachment.view;
+                if !seen.contains(&view) {
+                    seen.push(view);
+                    self.by_view.entry(view).or_default().push(key.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove_view(&mut self, handle: vk::ImageView) -> Vec<LegacyPass> {
+        let target = handle.as_raw();
+        let Some(keys) = self.by_view.remove(&target) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(pass) = self.passes.remove(&key) else {
+                continue;
+            };
+            let mut seen = ArrayVec::<u64, 17>::new();
+            for attachment in &key.attachments {
+                let view = attachment.view;
+                if view == target || seen.contains(&view) {
+                    continue;
+                }
+                seen.push(view);
+                if let Some(list) = self.by_view.get_mut(&view) {
+                    list.retain(|k| k != &key);
+                    if list.is_empty() {
+                        self.by_view.remove(&view);
+                    }
+                }
+            }
+            removed.push(pass);
+        }
+        removed
+    }
+
+    pub(super) fn drain(&mut self) -> std::collections::hash_map::Drain<'_, PassKey, LegacyPass> {
+        self.by_view.clear();
+        self.passes.drain()
+    }
 }
 
 impl Encoder {

@@ -977,3 +977,120 @@ fn dropped_pipelines_evict_from_cache_while_in_flight_work_completes() {
         77
     );
 }
+
+#[test]
+fn bounded_msaa_resolve_scratch_pool_reuses_retired_textures_and_preserves_border() {
+    let (device, mut queue) = test_device!(DeviceOptions::default());
+    let size = Extent {
+        width: 8,
+        height: 8,
+        depth_or_layers: 1,
+    };
+    let msaa = device
+        .create_image(&ImageDesc {
+            dimension: Dimension::D2,
+            size,
+            format: Format::Rgba8Unorm,
+            mips: 1,
+            samples: 4,
+            usage: Usage::COLOR,
+            view_formats: &[],
+            label: "msaa color",
+        })
+        .unwrap();
+    let dst = device
+        .create_image(&ImageDesc {
+            dimension: Dimension::D2,
+            size,
+            format: Format::Rgba8Unorm,
+            mips: 1,
+            samples: 1,
+            usage: Usage::COLOR | Usage::COPY_SRC | Usage::COPY_DST,
+            view_formats: &[],
+            label: "resolve dst",
+        })
+        .unwrap();
+    let out = readback(&device, 8 * 8 * 4);
+
+    // Seed destination with solid blue [0, 0, 255, 255].
+    let mut encoder = queue.encoder("seed dst");
+    {
+        let _pass = encoder.render_pass(&color_pass(
+            dst.view(),
+            Load::Clear([0.0, 0.0, 1.0, 1.0]),
+            Store::Store,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+            },
+        ));
+    }
+    finish(&mut queue, encoder);
+
+    // Run repeated bounded 4x MSAA resolves into the interior 4x4 rect.
+    let inner = Rect {
+        x: 2,
+        y: 2,
+        w: 4,
+        h: 4,
+    };
+    for pass_idx in 0..4u32 {
+        let mut encoder = queue.encoder("bounded msaa resolve");
+        {
+            let _pass = encoder.render_pass(&RenderPassDesc {
+                colors: [ColorAttachment {
+                    view: msaa.view(),
+                    resolve: Some(dst.view()),
+                    load: Load::Clear([1.0, 0.0, 0.0, 1.0]),
+                    store: Store::DontCare,
+                }]
+                .into_iter()
+                .collect(),
+                depth_stencil: None,
+                area: inner,
+                timestamps: None,
+                label: "bounded resolve",
+            });
+        }
+        if pass_idx == 3 {
+            encoder.copy_image_to_buffer(
+                ImageCopy {
+                    image: &dst,
+                    mip: 0,
+                    layer: 0,
+                    origin: (0, 0, 0),
+                },
+                BufferCopy {
+                    buffer: &out,
+                    offset: 0,
+                    row_pitch: 0,
+                    rows: 0,
+                },
+                size,
+            );
+        }
+        finish(&mut queue, encoder);
+        // After each completed pass, exactly one scratch texture lives in the pool.
+        assert_eq!(device.inner.0.resolve_pool.lock().unwrap().len(), 1);
+    }
+
+    // Interior pixels resolved to red while border kept blue.
+    let pixels = bytes(&out);
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let at = (y * 8 + x) * 4;
+            let expected = if (2..6).contains(&x) && (2..6).contains(&y) {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            assert_eq!(&pixels[at..at + 4], &expected, "pixel ({x}, {y})");
+        }
+    }
+
+    // `trim()` drops completed idle scratch entries.
+    queue.trim().unwrap();
+    assert_eq!(device.inner.0.resolve_pool.lock().unwrap().len(), 0);
+}

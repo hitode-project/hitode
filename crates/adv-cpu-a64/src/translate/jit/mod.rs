@@ -258,13 +258,13 @@ enum Cold {
         body: adv_cpu_core::body::DirectBody,
         len: u32,
         vector: simd::Vector,
-        pushes: Vec<decode::Src>,
+        pushes: body::BodyPushes,
     },
     BodyFallback {
         label: Label,
         state: State,
         vector: simd::Vector,
-        pushes: Vec<decode::Src>,
+        pushes: body::BodyPushes,
         thunk: u32,
     },
     BodyYield {
@@ -496,6 +496,7 @@ struct Translator<'a> {
     tier1: bool,
     computation: bool,
     resident_links: bool,
+    body_stack_span_cache: std::cell::Cell<Option<Option<(i32, u32)>>>,
     #[cfg(native)]
     computation_facts: Option<ComputationFacts<'a>>,
 }
@@ -687,6 +688,7 @@ impl Jit<'_> {
             tier1: self.tier1,
             computation,
             resident_links: *resident_links && !computation,
+            body_stack_span_cache: std::cell::Cell::new(None),
             #[cfg(native)]
             computation_facts: self.computation_facts,
         };
@@ -737,14 +739,85 @@ pub(crate) struct ComputationFacts<'a> {
     pub divisions: &'a [Option<Division>],
 }
 
-#[cfg(native)]
+#[cfg(all(native, test))]
 pub(crate) struct ComputationCode<'a> {
     pub words: &'a [u32],
     pub sites: &'a [(usize, Site)],
     pub marks: &'a [Mark],
 }
 
+/// A lowered worker computation artifact ready to be copied and far-branch
+/// patched at placement time without running Tier-1 lowering on the execution
+/// thread (A64A-ROLE-4).
 #[cfg(native)]
+pub(crate) struct RelocatableComputation {
+    pub words: Vec<u32>,
+    pub sites: Vec<(usize, Site)>,
+    pub marks: Vec<Mark>,
+    /// `(word_index, is_fault)` for every far branch (`stubs.fault` if true,
+    /// `stubs.exit` if false).
+    pub far: Vec<(usize, bool)>,
+}
+
+#[cfg(native)]
+pub(crate) fn lower_computation_relocatable(
+    unit: &Unit,
+    code: &mut Code,
+    eip: u32,
+    features: Features,
+    (control, pe, computation_facts): (u16, bool, Option<ComputationFacts<'_>>),
+) -> Option<RelocatableComputation> {
+    const SENTINEL_EXIT: usize = 0x1000;
+    const SENTINEL_FAULT: usize = 0x2000;
+    let stubs = Stubs {
+        exit: SENTINEL_EXIT,
+        dispatch: 0,
+        lookup: 0,
+        lookup_slow: 0,
+        ret_miss: 0,
+        access: 0,
+        call: 0,
+        fault: SENTINEL_FAULT,
+        opt_exit: 0,
+        x87: None,
+    };
+    Jit {
+        code,
+        features,
+        at: SENTINEL_EXIT,
+        stubs,
+        checked: &|_| false,
+        helpers: 0,
+        facts: Key::x87(control, pe),
+        tier1: false,
+        arrivals: 0,
+        computation_facts,
+    }
+    .lower_form(unit, eip, true);
+    if code.uses_permissions
+        || code.far_overflow
+        || !code.links.is_empty()
+        || !code
+            .far
+            .iter()
+            .all(|&(_, to)| to == SENTINEL_EXIT || to == SENTINEL_FAULT)
+    {
+        return None;
+    }
+    let far = code
+        .far
+        .iter()
+        .map(|&(index, to)| (index, to == SENTINEL_FAULT))
+        .collect();
+    Some(RelocatableComputation {
+        words: code.asm.words().to_vec(),
+        sites: code.sites.clone(),
+        marks: code.marks.clone(),
+        far,
+    })
+}
+
+#[cfg(all(native, test))]
 pub(crate) fn lower_computation<'a>(
     unit: &Unit,
     code: &'a mut Code,

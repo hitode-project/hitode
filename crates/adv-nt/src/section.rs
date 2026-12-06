@@ -615,16 +615,14 @@ fn map_data(
                 mapped
             }
             _ => {
-                let bytes = crate::file::volume::read_all(&crate::file::volume::mounts(env), fd.fd)
+                let bytes = read_fd_range(fd.fd, offset, size as usize)
                     .map_err(|error| Error::Unsupported(format!("section file: {error}")))?;
-                let start = (offset as usize).min(bytes.len());
-                let end = (start + size as usize).min(bytes.len());
                 let memory = env.ext.get_or_default::<Memory>();
                 memory::map_view(
                     env.cpu,
                     &mut env.sys.vm,
                     memory,
-                    &bytes[start..end],
+                    &bytes,
                     size,
                     protection,
                     base,
@@ -651,6 +649,35 @@ fn map_data(
         crate::journal::on_map_writable_section(env, candidate, fd_id);
     }
     Ok((base, align_up(size, PAGE)))
+}
+
+/// Reads only the requested `[offset, offset + size)` range from a host file
+/// descriptor without reading the rest of the file or moving its file offset.
+fn read_fd_range(fd: std::os::fd::RawFd, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileExt;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `fd` is kept open by the caller; `ManuallyDrop` borrows without closing.
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let file_len = file.metadata()?.len();
+    let to_read = (size as u64).min(file_len.saturating_sub(offset)) as usize;
+    if to_read == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bytes = vec![0u8; to_read];
+    let mut read = 0usize;
+    while read < to_read {
+        match file.read_at(&mut bytes[read..], offset + read as u64) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    bytes.truncate(read);
+    Ok(bytes)
 }
 
 /// NtUnmapViewOfSection(process, address)
@@ -1083,5 +1110,52 @@ mod tests {
             builtin_code(&file, &pe).collect::<Vec<_>>(),
             [(code, 0x2000)]
         );
+    }
+
+    #[test]
+    // spec: WINE-SYS-3
+    fn cow_partial_view_read_stays_within_bounds_and_preserves_file_position() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!("adv-nt-cow-range-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let page = 65_536usize;
+        for marker in 1u8..=4 {
+            file.write_all(&vec![marker; page]).unwrap();
+        }
+        file.seek(SeekFrom::Start(123)).unwrap();
+
+        // Reading only page 1 returns exactly 64 KiB of page 1 without moving the fd cursor.
+        let view = read_fd_range(file.as_raw_fd(), page as u64, page).unwrap();
+        assert_eq!(view.len(), page);
+        assert!(view.iter().all(|&b| b == 2));
+        assert_eq!(file.stream_position().unwrap(), 123);
+
+        // A view crossing EOF returns only the available tail bytes.
+        let tail = read_fd_range(file.as_raw_fd(), (4 * page - 1000) as u64, page).unwrap();
+        assert_eq!(tail.len(), 1000);
+        assert!(tail.iter().all(|&b| b == 4));
+
+        // A view starting at or past EOF returns empty bytes.
+        assert!(
+            read_fd_range(file.as_raw_fd(), (4 * page) as u64, page)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_fd_range(file.as_raw_fd(), (8 * page) as u64, page)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(file.stream_position().unwrap(), 123);
+
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -3,7 +3,11 @@
 use super::*;
 use adv_device::gpu::{DispatchArguments, ModernShader, SlotBindings, StorageBinding};
 use adv_gpu::resource::{BufferDesc, Memory};
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 pub(super) fn clear(
     execution: &mut Execution,
@@ -119,13 +123,22 @@ impl Pattern {
         range: Range<u32>,
         pitch: u32,
     ) -> Result<(), Error> {
-        let mut source = crate::shader::wgsl::clear_pattern(
-            resource::storage_format(self.format)?,
-            self.integer,
-        )
-        .map_err(|_| Error::InvalidArgument)?;
-        source.push_str(
-            r#"
+        let storage_format = resource::storage_format(self.format)?;
+        type ClearShaderCache = HashMap<(naga::StorageFormat, bool), Arc<ModernShader>>;
+        static SHADERS: OnceLock<Mutex<ClearShaderCache>> = OnceLock::new();
+        let shaders = SHADERS.get_or_init(|| Mutex::new(HashMap::new()));
+        let shader = if let Some(existing) = shaders
+            .lock()
+            .unwrap()
+            .get(&(storage_format, self.integer))
+            .cloned()
+        {
+            existing
+        } else {
+            let mut source = crate::shader::wgsl::clear_pattern(storage_format, self.integer)
+                .map_err(|_| Error::InvalidArgument)?;
+            source.push_str(
+                r#"
 struct Clear {
     value: vec4<u32>,
     bounds: vec4<u32>,
@@ -161,29 +174,29 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>,
     data[word] = value;
 }
 "#,
-        );
-        let shader = Arc::new(ModernShader::wgsl(
-            xxhash_rust::xxh3::xxh3_64(source.as_bytes()),
-            &source,
-            "main",
-            adv_gpu::shader::Stage::Compute,
-        )?);
+            );
+            let built = Arc::new(ModernShader::wgsl(
+                xxhash_rust::xxh3::xxh3_64(source.as_bytes()),
+                &source,
+                "main",
+                adv_gpu::shader::Stage::Compute,
+            )?);
+            shaders
+                .lock()
+                .unwrap()
+                .entry((storage_format, self.integer))
+                .or_insert(built)
+                .clone()
+        };
         let pipeline = Arc::new(execution.gpu.prepare_dispatch(shader)?);
         let params = [self.raw, [range.start, range.end, pitch, self.unit]];
-        let uniform = resource::upload(
-            &execution.gpu,
-            bytemuck::bytes_of(&params),
-            BufferUsage::UNIFORM,
-            32,
-        )?;
+        let uniform = execution.gpu.uniform_window(32, |out| {
+            out.copy_from_slice(bytemuck::bytes_of(&params));
+            Ok::<_, Error>(())
+        })?;
         let size = buffer.desc().size;
         let bindings = SlotBindings {
-            uniforms: [BufferRange {
-                buffer: uniform,
-                range: 0..32,
-            }
-            .into()]
-            .into(),
+            uniforms: [BufferWindow::Uniform(uniform)].into(),
             storage: [StorageBinding::Buffer(BufferRange {
                 buffer,
                 range: 0..size,

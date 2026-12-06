@@ -44,7 +44,7 @@ pub(super) fn stages(stages: Stages) -> vk::ShaderStageFlags {
 }
 /// Where a heap binding's index, and a storage buffer's element offset, live
 /// in the push block. Resolved once per compiled pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Field {
     pub(super) word: u32,
     pub(super) shift: u32,
@@ -57,7 +57,7 @@ pub(super) struct Field {
 }
 /// Heap indices share words when they fit in 16 bits. Each storage offset
 /// has its own full word; register numbers do not consume gaps.
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PushLayout {
     /// By group, indexed by slot.
     fields: [Vec<Option<Field>>; 4],

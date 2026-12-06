@@ -84,29 +84,299 @@ fn decoded(env: &mut Env<'_>, pointer: u32, count: i32, ansi: bool) -> Result<Ve
         placement::units(bytes)
     })
 }
-fn widths(
-    env: &mut Env<'_>,
-    request: &FontRequest,
-    units: &[u16],
-    tab: i32,
-    expand: bool,
-) -> Vec<i32> {
-    let mut dx = driver::positions(env, request, units, false, 0, 0, 0)
-        .unwrap()
-        .0;
-    let mut old = 0;
+fn cum_widths(units: &[u16], unit_widths: &[i32], tab: i32, expand: bool) -> Vec<i32> {
+    let mut out = Vec::with_capacity(units.len());
     let mut cursor = 0;
-    for (i, &unit) in units.iter().enumerate() {
-        let width = dx[i] - old;
-        old = dx[i];
+    for (&unit, &w) in units.iter().zip(unit_widths) {
         cursor = if expand && unit == 9 {
             (cursor / tab + 1) * tab
         } else {
-            cursor + width
+            cursor + w
         };
-        dx[i] = cursor;
+        out.push(cursor);
     }
-    dx
+    out
+}
+
+fn total_width(units: &[u16], unit_widths: &[i32], tab: i32, expand: bool) -> i32 {
+    let mut cursor = 0;
+    for (&unit, &w) in units.iter().zip(unit_widths) {
+        cursor = if expand && unit == 9 {
+            (cursor / tab + 1) * tab
+        } else {
+            cursor + w
+        };
+    }
+    cursor
+}
+
+type FormattedLines = (Vec<(Vec<u16>, Vec<i32>)>, Vec<Vec<usize>>, usize);
+
+/// Find whether `tail` exceeds `max_width` and how many leading units fit within
+/// `max_width`, using O(log N) binary search on prefix sums when tabs are not
+/// expanded and an O(line_len) early-stopping scan when tabs are expanded.
+#[allow(clippy::too_many_arguments)]
+fn line_fit(
+    tail: &[u16],
+    tail_widths: &[i32],
+    prefix_sum: Option<&[i32]>,
+    start: usize,
+    monotone: bool,
+    tab: i32,
+    expand: bool,
+    max_width: i32,
+) -> Option<usize> {
+    if !expand
+        && monotone
+        && let Some(ps) = prefix_sum
+    {
+        let base = ps[start];
+        let total = *ps.last().unwrap() - base;
+        if total <= max_width {
+            return None;
+        }
+        return Some(ps[start + 1..].partition_point(|&s| s - base <= max_width));
+    }
+    if expand && monotone {
+        let mut cursor = 0;
+        for (i, (&unit, &w)) in tail.iter().zip(tail_widths).enumerate() {
+            cursor = if unit == 9 {
+                (cursor / tab + 1) * tab
+            } else {
+                cursor + w
+            };
+            if cursor > max_width {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    let dx = cum_widths(tail, tail_widths, tab, expand);
+    if dx.last().copied().unwrap_or(0) <= max_width {
+        return None;
+    }
+    Some(
+        dx.iter()
+            .take_while(|&&x| x <= max_width)
+            .count()
+            .min(tail.len()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_paragraphs(
+    paragraphs: Vec<Vec<u16>>,
+    prefixes: Vec<Vec<usize>>,
+    paragraph_widths: Vec<Vec<i32>>,
+    dot_width: i32,
+    flags: u32,
+    tab: i32,
+    max_width: i32,
+    visible_limit: Option<usize>,
+) -> FormattedLines {
+    let expand = flags & TABS != 0;
+    let mut formatted: Vec<(Vec<u16>, Vec<i32>)> = Vec::new();
+    let mut prefix_lines = Vec::new();
+    for ((paragraph, prefixes), p_widths) in
+        paragraphs.into_iter().zip(prefixes).zip(paragraph_widths)
+    {
+        let monotone = p_widths.iter().all(|&w| w >= 0);
+        let prefix_sum = (!expand && monotone).then(|| {
+            let mut ps = Vec::with_capacity(p_widths.len() + 1);
+            ps.push(0);
+            let mut acc = 0;
+            for &w in &p_widths {
+                acc += w;
+                ps.push(acc);
+            }
+            ps
+        });
+        let mut start = 0;
+        loop {
+            let tail = &paragraph[start..];
+            let tail_w = &p_widths[start..];
+            let mut end = tail.len();
+            let mut skip = end;
+            if flags & 0x10 != 0
+                && flags & SINGLE == 0
+                && let Some(fit) = line_fit(
+                    tail,
+                    tail_w,
+                    prefix_sum.as_deref(),
+                    start,
+                    monotone,
+                    tab,
+                    expand,
+                    max_width,
+                )
+            {
+                // Completed tab-separated segments stay on this line. Word
+                // breaking applies to the segment after the expanded stop.
+                let mut segment = if expand {
+                    tail[..fit]
+                        .iter()
+                        .rposition(|&c| c == 9)
+                        .map_or(0, |i| i + 1)
+                } else {
+                    0
+                };
+                if expand && tail.get(fit) == Some(&9) {
+                    segment = fit + 1;
+                    while tail.get(segment) == Some(&9) {
+                        segment += 1;
+                    }
+                }
+                let boundary = (segment + 1..=fit).rev().find(|&i| {
+                    tail[i - 1] == 32
+                        || (i < tail.len()
+                            && flags & 0x80000 == 0
+                            && (cjk(tail[i - 1]) || cjk(tail[i]))
+                            && !matches!(
+                                tail[i - 1],
+                                0x3008
+                                    | 0x300a
+                                    | 0x300c
+                                    | 0x300e
+                                    | 0x3010
+                                    | 0xff08
+                                    | 0xff3b
+                                    | 0xff5b
+                            )
+                            && !matches!(
+                                tail[i],
+                                0x3001
+                                    | 0x3002
+                                    | 0x3009
+                                    | 0x300b
+                                    | 0x300d
+                                    | 0x300f
+                                    | 0x3011
+                                    | 0xff09
+                                    | 0xff0c
+                                    | 0xff0e
+                                    | 0xff3d
+                                    | 0xff5d
+                            ))
+                });
+                if let Some(boundary) = boundary {
+                    end = boundary;
+                    if flags & 3 != 0 && tail[end - 1] == 32 {
+                        end -= 1;
+                    }
+                    skip = boundary + usize::from(tail.get(boundary) == Some(&32));
+                } else if flags & (0x2000 | 0x40000 | 0x4000) == 0x2000 {
+                    end = fit.max(segment + 1).min(tail.len());
+                    skip = end;
+                } else {
+                    let from = fit.max(segment);
+                    end = tail[from..]
+                        .iter()
+                        .position(|&c| c == 32 || (expand && c == 9))
+                        .map_or(tail.len(), |n| from + n);
+                    skip = end + usize::from(tail.get(end) == Some(&32));
+                }
+                if end > 0
+                    && end < tail.len()
+                    && (0xd800..=0xdbff).contains(&tail[end - 1])
+                    && (0xdc00..=0xdfff).contains(&tail[end])
+                {
+                    end += 1;
+                    skip = skip.max(end);
+                }
+            }
+            let mut line = tail[..end].to_vec();
+            let mut line_w = tail_w[..end].to_vec();
+            let ellipsis = flags & (0x8000 | 0x4000 | 0x40000) != 0;
+            if ellipsis {
+                let line_total = if let Some(ps) = &prefix_sum {
+                    ps[start + end] - ps[start]
+                } else {
+                    total_width(&line, &line_w, tab, expand)
+                };
+                if line_total > max_width {
+                    let dots = [46u16; 3];
+                    let ew = dot_width * 3;
+                    if flags & 0x4000 != 0 {
+                        let last = line.iter().rposition(|&c| c == 92 || c == 47).unwrap_or(0);
+                        let suffix = line[last..].to_vec();
+                        let suffix_w = line_w[last..].to_vec();
+                        let sw: i32 = suffix_w.iter().sum();
+                        line.truncate(last);
+                        line_w.truncate(last);
+                        let mut pw: i32 = line_w.iter().sum();
+                        while let Some(&w) = line_w.last() {
+                            if pw + ew + sw <= max_width {
+                                break;
+                            }
+                            line.pop();
+                            line_w.pop();
+                            pw -= w;
+                        }
+                        line.extend(dots);
+                        line_w.extend([dot_width; 3]);
+                        line.extend(suffix);
+                        line_w.extend(suffix_w);
+                    }
+                    if flags & (0x8000 | 0x40000) != 0 {
+                        let mut lw: i32 = line_w.iter().sum();
+                        while let Some(&w) = line_w.last() {
+                            if lw + ew <= max_width {
+                                break;
+                            }
+                            line.pop();
+                            line_w.pop();
+                            lw -= w;
+                        }
+                        line.extend(dots);
+                        line_w.extend([dot_width; 3]);
+                    }
+                }
+            }
+            prefix_lines.push(
+                prefixes
+                    .iter()
+                    .copied()
+                    .filter(|&p| p >= start && p < start + end)
+                    .map(|p| p - start)
+                    .collect::<Vec<_>>(),
+            );
+            formatted.push((line, line_w));
+            if skip >= tail.len() {
+                break;
+            }
+            start += skip;
+        }
+    }
+    let mut extra_empty = 0;
+    if let Some(visible) = visible_limit
+        && formatted.len() > visible
+    {
+        extra_empty = usize::from(formatted.last().is_some_and(|(line, _)| line.is_empty()));
+        formatted.truncate(visible);
+        prefix_lines.truncate(visible);
+        if flags & (0x8000 | 0x40000) != 0
+            && let Some((line, line_w)) = formatted.last_mut()
+        {
+            let dots = [46u16; 3];
+            let ew = dot_width * 3;
+            let mut cum = cum_widths(line, line_w, tab, expand);
+            while !line.is_empty() && cum.last().copied().unwrap_or(0) + ew > max_width {
+                line.pop();
+                line_w.pop();
+                cum.pop();
+            }
+            line.extend(dots);
+            line_w.extend([dot_width; 3]);
+        }
+    }
+    let formatted_with_cum = formatted
+        .into_iter()
+        .map(|(line, line_w)| {
+            let cum = cum_widths(&line, &line_w, tab, expand);
+            (line, cum)
+        })
+        .collect();
+    (formatted_with_cum, prefix_lines, extra_empty)
 }
 fn prefix_positions(input: &[u16], flags: u32) -> Vec<Vec<usize>> {
     let mut output = vec![Vec::new()];
@@ -194,198 +464,44 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     };
     let tab = metrics.average_width.max(1) * if tab_chars == 0 { 8 } else { tab_chars };
     let max_width = (rect[2] - rect[0] - left_margin - right_margin).max(0);
-    let mut formatted = Vec::new();
     let paragraphs = lines(&units, flags);
     let prefixes = prefix_positions(&units, flags);
-    let mut prefix_lines = Vec::new();
-    for (paragraph, prefixes) in paragraphs.into_iter().zip(prefixes) {
-        let mut start = 0;
-        loop {
-            let tail = &paragraph[start..];
-            let dx = widths(env, &request, tail, tab, flags & TABS != 0);
-            let mut end = tail.len();
-            let mut skip = end;
-            if flags & 0x10 != 0
-                && flags & SINGLE == 0
-                && dx.last().copied().unwrap_or(0) > max_width
-            {
-                let fit = dx
-                    .iter()
-                    .take_while(|&&x| x <= max_width)
-                    .count()
-                    .min(tail.len());
-                // Completed tab-separated segments stay on this line. Word
-                // breaking applies to the segment after the expanded stop.
-                let mut segment = if flags & TABS != 0 {
-                    tail[..fit]
-                        .iter()
-                        .rposition(|&c| c == 9)
-                        .map_or(0, |i| i + 1)
-                } else {
-                    0
-                };
-                if flags & TABS != 0 && tail.get(fit) == Some(&9) {
-                    segment = fit + 1;
-                    while tail.get(segment) == Some(&9) {
-                        segment += 1;
-                    }
-                }
-                let boundary = (segment + 1..=fit).rev().find(|&i| {
-                    tail[i - 1] == 32
-                        || (i < tail.len()
-                            && flags & 0x80000 == 0
-                            && (cjk(tail[i - 1]) || cjk(tail[i]))
-                            && !matches!(
-                                tail[i - 1],
-                                0x3008
-                                    | 0x300a
-                                    | 0x300c
-                                    | 0x300e
-                                    | 0x3010
-                                    | 0xff08
-                                    | 0xff3b
-                                    | 0xff5b
-                            )
-                            && !matches!(
-                                tail[i],
-                                0x3001
-                                    | 0x3002
-                                    | 0x3009
-                                    | 0x300b
-                                    | 0x300d
-                                    | 0x300f
-                                    | 0x3011
-                                    | 0xff09
-                                    | 0xff0c
-                                    | 0xff0e
-                                    | 0xff3d
-                                    | 0xff5d
-                            ))
-                });
-                if let Some(boundary) = boundary {
-                    end = boundary;
-                    if flags & 3 != 0 && tail[end - 1] == 32 {
-                        end -= 1;
-                    }
-                    skip = boundary + usize::from(tail.get(boundary) == Some(&32));
-                } else if flags & (0x2000 | 0x40000 | 0x4000) == 0x2000 {
-                    end = fit.max(segment + 1).min(tail.len());
-                    skip = end;
-                } else {
-                    let from = fit.max(segment);
-                    end = tail[from..]
-                        .iter()
-                        .position(|&c| c == 32 || (flags & TABS != 0 && c == 9))
-                        .map_or(tail.len(), |n| from + n);
-                    skip = end + usize::from(tail.get(end) == Some(&32));
-                }
-                if end > 0
-                    && end < tail.len()
-                    && (0xd800..=0xdbff).contains(&tail[end - 1])
-                    && (0xdc00..=0xdfff).contains(&tail[end])
-                {
-                    end += 1;
-                    skip = skip.max(end);
-                }
-            }
-            let mut line = tail[..end].to_vec();
-            let ellipsis = flags & (0x8000 | 0x4000 | 0x40000) != 0;
-            if ellipsis
-                && widths(env, &request, &line, tab, flags & TABS != 0)
-                    .last()
-                    .copied()
-                    .unwrap_or(0)
-                    > max_width
-            {
-                let dots = [46u16; 3];
-                let ew = widths(env, &request, &dots, tab, false)
-                    .last()
-                    .copied()
-                    .unwrap_or(0);
-                if flags & 0x4000 != 0 {
-                    let last = line.iter().rposition(|&c| c == 92 || c == 47).unwrap_or(0);
-                    let suffix = line[last..].to_vec();
-                    let sw = widths(env, &request, &suffix, tab, false)
-                        .last()
-                        .copied()
-                        .unwrap_or(0);
-                    line.truncate(last);
-                    while !line.is_empty()
-                        && widths(env, &request, &line, tab, false)
-                            .last()
-                            .copied()
-                            .unwrap_or(0)
-                            + ew
-                            + sw
-                            > max_width
-                    {
-                        line.pop();
-                    }
-                    line.extend(dots);
-                    line.extend(suffix);
-                }
-                if flags & (0x8000 | 0x40000) != 0 {
-                    while !line.is_empty()
-                        && widths(env, &request, &line, tab, false)
-                            .last()
-                            .copied()
-                            .unwrap_or(0)
-                            + ew
-                            > max_width
-                    {
-                        line.pop();
-                    }
-                    line.extend(dots);
-                }
-            }
-            prefix_lines.push(
-                prefixes
-                    .iter()
-                    .copied()
-                    .filter(|&p| p >= start && p < start + end)
-                    .map(|p| p - start)
-                    .collect::<Vec<_>>(),
-            );
-            formatted.push(line);
-            if skip >= tail.len() {
-                break;
-            }
-            start += skip;
-        }
-    }
-    let mut extra_empty = 0;
-    if flags & (CALC | SINGLE | 0x100) == 0 {
-        let visible = if flags & 0x2000 != 0 {
+    let mut horizontal = request.clone();
+    horizontal.baseline_angle = 0;
+    horizontal.glyph_angle = 0;
+    let paragraph_widths: Vec<Vec<i32>> = {
+        let text = &mut env.ext.get_mut::<Fonts>().text;
+        paragraphs
+            .iter()
+            .map(|p| text.unit_widths(&horizontal, p).unwrap())
+            .collect()
+    };
+    let dot_width = if flags & (0x8000 | 0x4000 | 0x40000) != 0 {
+        env.ext
+            .get_mut::<Fonts>()
+            .text
+            .unit_widths(&horizontal, &[46])
+            .unwrap()[0]
+    } else {
+        0
+    };
+    let visible_limit = (flags & (CALC | SINGLE | 0x100) == 0).then(|| {
+        if flags & 0x2000 != 0 {
             ((rect[3] - rect[1]) / line_height).max(0) as usize
         } else {
             ((rect[3] - rect[1] - 1) / line_height).max(0) as usize + 1
-        };
-        if formatted.len() > visible {
-            extra_empty = usize::from(formatted.last().is_some_and(Vec::is_empty));
-            formatted.truncate(visible);
-            prefix_lines.truncate(visible);
-            if flags & (0x8000 | 0x40000) != 0
-                && let Some(line) = formatted.last_mut()
-            {
-                let dots = [46u16; 3];
-                let ew = widths(env, &request, &dots, tab, false)
-                    .last()
-                    .copied()
-                    .unwrap_or(0);
-                while !line.is_empty()
-                    && widths(env, &request, line, tab, flags & TABS != 0)
-                        .last()
-                        .copied()
-                        .unwrap_or(0)
-                        + ew
-                        > max_width
-                {
-                    line.pop();
-                }
-                line.extend(dots);
-            }
         }
-    }
+    });
+    let (formatted, prefix_lines, extra_empty) = format_paragraphs(
+        paragraphs,
+        prefixes,
+        paragraph_widths,
+        dot_width,
+        flags,
+        tab,
+        max_width,
+        visible_limit,
+    );
     let empty = units.first().is_none_or(|&c| c == 0) && flags & SINGLE == 0;
     let height = if empty {
         0
@@ -394,12 +510,7 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     };
     let maximum = formatted
         .iter()
-        .map(|line| {
-            widths(env, &request, line, tab, flags & TABS != 0)
-                .last()
-                .copied()
-                .unwrap_or(0)
-        })
+        .map(|(_, cum)| cum.last().copied().unwrap_or(0))
         .max()
         .unwrap_or(0);
     if params != 0 {
@@ -413,7 +524,7 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     }
     if flags & 0x10000 != 0 {
         let mut modified = Vec::new();
-        for (i, line) in formatted.iter().enumerate() {
+        for (i, (line, _)) in formatted.iter().enumerate() {
             if i != 0 {
                 modified.extend([13u16, 10]);
             }
@@ -441,14 +552,11 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     let align = env.cpu.read_u16(at).unwrap();
     env.cpu.write(at, &0u16.to_le_bytes()).unwrap();
     let mut drawing = std::collections::VecDeque::new();
-    for (line, prefixes) in formatted.into_iter().zip(prefix_lines) {
+    for ((line, cum), prefixes) in formatted.into_iter().zip(prefix_lines) {
         if flags & 0x2000 != 0 && y + line_height > rect[3] {
             break;
         }
-        let width = widths(env, &request, &line, tab, flags & TABS != 0)
-            .last()
-            .copied()
-            .unwrap_or(0);
+        let width = cum.last().copied().unwrap_or(0);
         let x = rect[0]
             + left_margin
             + match flags & 3 {
@@ -456,7 +564,6 @@ pub(super) fn dispatch(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
                 2 => max_width - width,
                 _ => 0,
             };
-        let cum = widths(env, &request, &line, tab, flags & TABS != 0);
         let mut old = 0;
         let dx: Vec<_> = cum
             .iter()
@@ -617,5 +724,288 @@ fn tabbed(env: &mut Env<'_>, name: &str, a: &[u32], ansi: bool) -> Outcome {
         .draw(env)
     } else {
         Outcome::Return(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn char_width(c: u16) -> i32 {
+        if cjk(c) {
+            16
+        } else if c == 32 {
+            4
+        } else if c == 46 {
+            3
+        } else {
+            7 + i32::from(c % 5)
+        }
+    }
+
+    fn naive_widths(units: &[u16], tab: i32, expand: bool) -> Vec<i32> {
+        let mut cursor = 0;
+        let mut out = Vec::with_capacity(units.len());
+        for &unit in units {
+            let w = char_width(unit);
+            cursor = if expand && unit == 9 {
+                (cursor / tab + 1) * tab
+            } else {
+                cursor + w
+            };
+            out.push(cursor);
+        }
+        out
+    }
+
+    fn reference_format(
+        paragraphs: Vec<Vec<u16>>,
+        prefixes: Vec<Vec<usize>>,
+        flags: u32,
+        tab: i32,
+        max_width: i32,
+        visible_limit: Option<usize>,
+    ) -> FormattedLines {
+        let mut formatted = Vec::new();
+        let mut prefix_lines = Vec::new();
+        for (paragraph, prefixes) in paragraphs.into_iter().zip(prefixes) {
+            let mut start = 0;
+            loop {
+                let tail = &paragraph[start..];
+                let dx = naive_widths(tail, tab, flags & TABS != 0);
+                let mut end = tail.len();
+                let mut skip = end;
+                if flags & 0x10 != 0
+                    && flags & SINGLE == 0
+                    && dx.last().copied().unwrap_or(0) > max_width
+                {
+                    let fit = dx
+                        .iter()
+                        .take_while(|&&x| x <= max_width)
+                        .count()
+                        .min(tail.len());
+                    let mut segment = if flags & TABS != 0 {
+                        tail[..fit]
+                            .iter()
+                            .rposition(|&c| c == 9)
+                            .map_or(0, |i| i + 1)
+                    } else {
+                        0
+                    };
+                    if flags & TABS != 0 && tail.get(fit) == Some(&9) {
+                        segment = fit + 1;
+                        while tail.get(segment) == Some(&9) {
+                            segment += 1;
+                        }
+                    }
+                    let boundary = (segment + 1..=fit).rev().find(|&i| {
+                        tail[i - 1] == 32
+                            || (i < tail.len()
+                                && flags & 0x80000 == 0
+                                && (cjk(tail[i - 1]) || cjk(tail[i]))
+                                && !matches!(
+                                    tail[i - 1],
+                                    0x3008
+                                        | 0x300a
+                                        | 0x300c
+                                        | 0x300e
+                                        | 0x3010
+                                        | 0xff08
+                                        | 0xff3b
+                                        | 0xff5b
+                                )
+                                && !matches!(
+                                    tail[i],
+                                    0x3001
+                                        | 0x3002
+                                        | 0x3009
+                                        | 0x300b
+                                        | 0x300d
+                                        | 0x300f
+                                        | 0x3011
+                                        | 0xff09
+                                        | 0xff0c
+                                        | 0xff0e
+                                        | 0xff3d
+                                        | 0xff5d
+                                ))
+                    });
+                    if let Some(boundary) = boundary {
+                        end = boundary;
+                        if flags & 3 != 0 && tail[end - 1] == 32 {
+                            end -= 1;
+                        }
+                        skip = boundary + usize::from(tail.get(boundary) == Some(&32));
+                    } else if flags & (0x2000 | 0x40000 | 0x4000) == 0x2000 {
+                        end = fit.max(segment + 1).min(tail.len());
+                        skip = end;
+                    } else {
+                        let from = fit.max(segment);
+                        end = tail[from..]
+                            .iter()
+                            .position(|&c| c == 32 || (flags & TABS != 0 && c == 9))
+                            .map_or(tail.len(), |n| from + n);
+                        skip = end + usize::from(tail.get(end) == Some(&32));
+                    }
+                    if end > 0
+                        && end < tail.len()
+                        && (0xd800..=0xdbff).contains(&tail[end - 1])
+                        && (0xdc00..=0xdfff).contains(&tail[end])
+                    {
+                        end += 1;
+                        skip = skip.max(end);
+                    }
+                }
+                let mut line = tail[..end].to_vec();
+                let ellipsis = flags & (0x8000 | 0x4000 | 0x40000) != 0;
+                if ellipsis
+                    && naive_widths(&line, tab, flags & TABS != 0)
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
+                        > max_width
+                {
+                    let dots = [46u16; 3];
+                    let ew = naive_widths(&dots, tab, false).last().copied().unwrap_or(0);
+                    if flags & 0x4000 != 0 {
+                        let last = line.iter().rposition(|&c| c == 92 || c == 47).unwrap_or(0);
+                        let suffix = line[last..].to_vec();
+                        let sw = naive_widths(&suffix, tab, false)
+                            .last()
+                            .copied()
+                            .unwrap_or(0);
+                        line.truncate(last);
+                        while !line.is_empty()
+                            && naive_widths(&line, tab, false).last().copied().unwrap_or(0)
+                                + ew
+                                + sw
+                                > max_width
+                        {
+                            line.pop();
+                        }
+                        line.extend(dots);
+                        line.extend(suffix);
+                    }
+                    if flags & (0x8000 | 0x40000) != 0 {
+                        while !line.is_empty()
+                            && naive_widths(&line, tab, false).last().copied().unwrap_or(0) + ew
+                                > max_width
+                        {
+                            line.pop();
+                        }
+                        line.extend(dots);
+                    }
+                }
+                prefix_lines.push(
+                    prefixes
+                        .iter()
+                        .copied()
+                        .filter(|&p| p >= start && p < start + end)
+                        .map(|p| p - start)
+                        .collect::<Vec<_>>(),
+                );
+                formatted.push(line);
+                if skip >= tail.len() {
+                    break;
+                }
+                start += skip;
+            }
+        }
+        let mut extra_empty = 0;
+        if let Some(visible) = visible_limit
+            && formatted.len() > visible
+        {
+            extra_empty = usize::from(formatted.last().is_some_and(Vec::is_empty));
+            formatted.truncate(visible);
+            prefix_lines.truncate(visible);
+            if flags & (0x8000 | 0x40000) != 0
+                && let Some(line) = formatted.last_mut()
+            {
+                let dots = [46u16; 3];
+                let ew = naive_widths(&dots, tab, false).last().copied().unwrap_or(0);
+                while !line.is_empty()
+                    && naive_widths(line, tab, flags & TABS != 0)
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
+                        + ew
+                        > max_width
+                {
+                    line.pop();
+                }
+                line.extend(dots);
+            }
+        }
+        let with_cum = formatted
+            .into_iter()
+            .map(|line| {
+                let cum = naive_widths(&line, tab, flags & TABS != 0);
+                (line, cum)
+            })
+            .collect();
+        (with_cum, prefix_lines, extra_empty)
+    }
+
+    #[test]
+    fn drawtext_wrapping_and_ellipsis_match_reference_exactly() {
+        let samples = [
+            "Hello world this is a long dialogue sentence with &prefixes and multiple words to wrap neatly.",
+            "C:\\Program Files\\Visual Novel\\GameData\\Saves\\chapter_01_very_long_filename.sav",
+            "Col1\tCol2\tLongerColumnValue\tTail word wrap test here\nSecond\tline\twith\ttabs",
+            "「こんにちは、世界。」これは日本語の長いテキストで、禁則処理と折り返しを確認します。\r\n次の段落です。",
+            "SupercalifragilisticexpialidociousWithoutAnySpacesAtAll",
+            "",
+        ];
+        let flag_sets = [
+            0x10,
+            0x10 | 0x40,
+            0x10 | 0x2000,
+            0x10 | 0x8000,
+            0x10 | 0x4000,
+            0x10 | 0x4000 | 0x8000,
+            0x10 | 0x40000,
+            0x10 | 0x40 | 0x8000,
+            0x20 | 0x8000,
+            0x20 | 0x4000,
+            0x10 | 1 | 0x8000,
+            0x10 | 2 | 0x40,
+        ];
+        for text in samples {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            for &flags in &flag_sets {
+                for max_width in [24, 60, 120, 240] {
+                    for visible_limit in [None, Some(1), Some(2)] {
+                        let paragraphs = lines(&units, flags);
+                        let prefixes = prefix_positions(&units, flags);
+                        let p_widths: Vec<Vec<i32>> = paragraphs
+                            .iter()
+                            .map(|p| p.iter().map(|&c| char_width(c)).collect())
+                            .collect();
+                        let fast = format_paragraphs(
+                            paragraphs.clone(),
+                            prefixes.clone(),
+                            p_widths,
+                            char_width(46),
+                            flags,
+                            32,
+                            max_width,
+                            visible_limit,
+                        );
+                        let slow = reference_format(
+                            paragraphs,
+                            prefixes,
+                            flags,
+                            32,
+                            max_width,
+                            visible_limit,
+                        );
+                        assert_eq!(
+                            fast, slow,
+                            "DrawText mismatch for flags={flags:#x} max_width={max_width} visible={visible_limit:?} text={text:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

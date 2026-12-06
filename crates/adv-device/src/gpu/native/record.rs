@@ -186,6 +186,7 @@ pub(super) type PipelineJobs = Arc<Mutex<HashMap<[u8; 32], super::pipelines::Pip
 #[cfg(test)]
 type PipelineInspector = Box<dyn FnOnce(&mut Pipelines, &adv_gpu::Device) + Send>;
 type FacadeInitReply = Result<(PipelineJobs, gpu::compile::CompileCounters), Error>;
+type PipelineCacheOpenReply = (PipelineJobs, Option<Arc<adv_gpu::pipeline::PipelineCache>>);
 
 pub(super) enum WorkerItem {
     CreateFacade {
@@ -318,7 +319,7 @@ pub(super) enum WorkerItem {
     SetPipelineCacheDir {
         facade: u64,
         directory: Option<std::path::PathBuf>,
-        reply: mpsc::SyncSender<PipelineJobs>,
+        reply: mpsc::SyncSender<PipelineCacheOpenReply>,
     },
     FlushPipelineCache {
         facade: u64,
@@ -354,6 +355,7 @@ struct WorkerQueue {
     free_verts_total: usize,
     idle: bool,
     closed: bool,
+    space_waiters: usize,
 }
 
 pub(super) struct WorkerShared {
@@ -365,6 +367,8 @@ pub(super) struct WorkerShared {
     in_flight_frames: AtomicUsize,
     owner_closed: AtomicBool,
     wakes: Mutex<Vec<(u64, Arc<adv_sync::WakeEvent>)>>,
+    #[cfg(test)]
+    uniform_reuses: AtomicU64,
 }
 
 impl WorkerShared {
@@ -378,18 +382,28 @@ impl WorkerShared {
             in_flight_frames: AtomicUsize::new(0),
             owner_closed: AtomicBool::new(false),
             wakes: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            uniform_reuses: AtomicU64::new(0),
         }
     }
 
     pub(super) fn retire_frame(&self) {
         self.in_flight_frames.fetch_sub(1, Ordering::AcqRel);
-        self.space_cv.notify_all();
+        {
+            let q = self.queue.lock().unwrap();
+            if q.space_waiters > 0 {
+                self.space_cv.notify_all();
+            }
+        }
         self.signal_wake();
     }
 
     pub(super) fn close_owner(&self) {
         self.owner_closed.store(true, Ordering::Release);
-        self.space_cv.notify_all();
+        {
+            let _q = self.queue.lock().unwrap();
+            self.space_cv.notify_all();
+        }
         self.signal_wake();
     }
 
@@ -545,74 +559,67 @@ impl WorkerHandle {
             cmds < MAX_QUEUED_CMDS
                 && (queued_bytes == 0 || queued_bytes.saturating_add(bytes) <= MAX_QUEUED_BYTES)
         };
-        loop {
-            if within_budget() {
-                return Ok(());
-            }
-            self.flush_batch();
-            if within_budget() {
-                return Ok(());
-            }
-            if nonblocking {
-                if self.shared.queue.lock().unwrap().closed {
-                    return Err(Error::Device("adv-gfx-worker stopped".into()));
-                }
-                return Err(Error::Busy);
-            }
-            let q = self.shared.queue.lock().unwrap();
-            if q.closed {
+        if within_budget() {
+            return Ok(());
+        }
+        self.flush_batch();
+        if within_budget() {
+            return Ok(());
+        }
+        if nonblocking {
+            if self.shared.queue.lock().unwrap().closed {
                 return Err(Error::Device("adv-gfx-worker stopped".into()));
             }
-            if within_budget() {
-                return Ok(());
-            }
-            drop(
-                self.shared
-                    .space_cv
-                    .wait_timeout(q, std::time::Duration::from_millis(1))
-                    .unwrap(),
-            );
+            return Err(Error::Busy);
         }
+        let mut q = self.shared.queue.lock().unwrap();
+        q.space_waiters += 1;
+        while !q.closed && !within_budget() {
+            q = self.shared.space_cv.wait(q).unwrap();
+        }
+        q.space_waiters -= 1;
+        if q.closed {
+            return Err(Error::Device("adv-gfx-worker stopped".into()));
+        }
+        Ok(())
     }
 
     pub(super) fn admit_present(&self, nonblocking: bool) -> Result<(), Error> {
-        loop {
-            if self.shared.owner_closed.load(Ordering::Acquire) {
-                return Err(Error::Device("GPU owner stopped".into()));
-            }
-            if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
-                return Ok(());
-            }
-            self.flush_batch();
-            if self.shared.owner_closed.load(Ordering::Acquire) {
-                return Err(Error::Device("GPU owner stopped".into()));
-            }
-            if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
-                return Ok(());
-            }
-            if nonblocking {
-                if self.shared.queue.lock().unwrap().closed {
-                    return Err(Error::Device("adv-gfx-worker stopped".into()));
-                }
-                return Err(Error::Busy);
-            }
-            let q = self.shared.queue.lock().unwrap();
-            if q.closed {
+        if self.shared.owner_closed.load(Ordering::Acquire) {
+            return Err(Error::Device("GPU owner stopped".into()));
+        }
+        if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
+            return Ok(());
+        }
+        self.flush_batch();
+        if self.shared.owner_closed.load(Ordering::Acquire) {
+            return Err(Error::Device("GPU owner stopped".into()));
+        }
+        if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
+            return Ok(());
+        }
+        if nonblocking {
+            if self.shared.queue.lock().unwrap().closed {
                 return Err(Error::Device("adv-gfx-worker stopped".into()));
             }
-            if self.shared.owner_closed.load(Ordering::Acquire) {
-                return Err(Error::Device("GPU owner stopped".into()));
-            }
-            if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
-                return Ok(());
-            }
-            drop(
-                self.shared
-                    .space_cv
-                    .wait_timeout(q, std::time::Duration::from_millis(1))
-                    .unwrap(),
-            );
+            return Err(Error::Busy);
         }
+        let mut q = self.shared.queue.lock().unwrap();
+        q.space_waiters += 1;
+        while !q.closed
+            && !self.shared.owner_closed.load(Ordering::Acquire)
+            && self.shared.in_flight_frames.load(Ordering::Acquire) >= MAX_IN_FLIGHT_FRAMES
+        {
+            q = self.shared.space_cv.wait(q).unwrap();
+        }
+        q.space_waiters -= 1;
+        if q.closed {
+            return Err(Error::Device("adv-gfx-worker stopped".into()));
+        }
+        if self.shared.owner_closed.load(Ordering::Acquire) {
+            return Err(Error::Device("GPU owner stopped".into()));
+        }
+        Ok(())
     }
 
     pub(super) fn push(&self, item: WorkerItem, bytes: usize) {
@@ -665,7 +672,7 @@ impl WorkerHandle {
         &self,
         facade: u64,
         directory: Option<std::path::PathBuf>,
-    ) -> Arc<Mutex<HashMap<[u8; 32], super::pipelines::PipelineJob>>> {
+    ) -> PipelineCacheOpenReply {
         let (reply, rx) = mpsc::sync_channel(1);
         self.push_boundary(
             WorkerItem::SetPipelineCacheDir {
@@ -743,10 +750,27 @@ impl Drop for WorkerExit {
     fn drop(&mut self) {
         if let Ok(mut q) = self.0.queue.lock() {
             q.closed = true;
+            self.0.space_cv.notify_all();
+        } else {
+            self.0.space_cv.notify_all();
         }
-        self.0.space_cv.notify_all();
         self.0.signal_wake();
     }
+}
+
+struct CachedVsUniform {
+    chunk_gen: u64,
+    usage: crate::constants::ConstantUsage,
+    constants: gpu::ConstantSnapshot,
+    parameters: [[u32; 4]; 40],
+    bytes: Bytes,
+}
+
+struct CachedPsUniform {
+    chunk_gen: u64,
+    usage: crate::constants::ConstantUsage,
+    constants: gpu::ConstantSnapshot,
+    bytes: Bytes,
 }
 
 struct WorkerState {
@@ -759,6 +783,8 @@ struct WorkerState {
     owner_waker: Option<super::stream::Waker>,
     pending_cmds: usize,
     pending_bytes: usize,
+    last_vs_uniform: Option<CachedVsUniform>,
+    last_ps_uniform: Option<CachedPsUniform>,
 }
 
 fn worker_loop(
@@ -777,6 +803,8 @@ fn worker_loop(
         owner_waker,
         pending_cmds: 0,
         pending_bytes: 0,
+        last_vs_uniform: None,
+        last_ps_uniform: None,
     };
     loop {
         let batch = {
@@ -807,8 +835,10 @@ fn worker_loop(
             if q.free_batches.len() < 16 {
                 q.free_batches.push(batch);
             }
+            if q.space_waiters > 0 {
+                shared.space_cv.notify_all();
+            }
         }
-        shared.space_cv.notify_all();
         shared.signal_wake();
     }
     // Drop facades (flushing pipeline disk archives) before Producer closes.
@@ -831,6 +861,12 @@ impl WorkerState {
         }
         if bytes > 0 {
             self.shared.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        }
+        if cmds > 0 || bytes > 0 {
+            let q = self.shared.queue.lock().unwrap();
+            if q.space_waiters > 0 {
+                self.shared.space_cv.notify_all();
+            }
         }
     }
 
@@ -1533,64 +1569,172 @@ impl WorkerState {
             None
         };
         let alignment = self.data_alignment() as usize;
-        let parameters_offset = CONSTANT_SIZE;
-        let pixel_offset = (CONSTANT_SIZE + 640).next_multiple_of(alignment);
-        let mut cursor = (pixel_offset + CONSTANT_SIZE).next_multiple_of(alignment);
-        let mut stream_ranges = arrayvec::ArrayVec::<(u32, u32), 16>::new();
-        for stream in &draw.streams {
-            stream_ranges.push((cursor as u32, stream.bytes.len().next_multiple_of(4) as u32));
-            cursor = (cursor + stream.bytes.len().next_multiple_of(4)).next_multiple_of(alignment);
-        }
-        let index_offset = cursor;
-        cursor += draw.indices.as_ref().map_or(0, |i| i.len() * 4);
         // Keep draw ranges and clips with their shared ring span.
         let draws = areas.len() * line_ranges.len().max(1);
         self.stream.ensure_room(draws);
-        let data = self
-            .stream
-            .bytes(cursor as u32, alignment as u32, |bytes| {
-                // Programs read only their used registers (GFX-REC-7), so the
-                // rest of each window keeps whatever the ring held.
-                for (stage, constants) in [&draw.vertex_constants, &draw.pixel_constants]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let base = if stage == 0 { 0 } else { pixel_offset };
-                    for register in draw.program.constants[stage]
-                        .ranges()
-                        .flat_map(|range| range.start / 16..range.end / 16)
-                    {
-                        bytes[base + register * 16..base + (register + 1) * 16]
-                            .copy_from_slice(bytemuck::bytes_of(&constants.register(register)));
-                    }
+        let vs_usage = draw.program.constants[0];
+        let ps_usage = draw.program.constants[1];
+        let (vs_bytes, ps_bytes, stream_ranges, index_offset, data) = loop {
+            let gen_before = self.stream.chunk_generation();
+            let reuse_vs = self
+                .last_vs_uniform
+                .as_ref()
+                .filter(|cached| {
+                    cached.chunk_gen == gen_before
+                        && cached.usage == vs_usage
+                        && cached.parameters == draw.parameters
+                        && cached
+                            .constants
+                            .eq_for_usage(&draw.vertex_constants, vs_usage)
+                })
+                .map(|cached| cached.bytes);
+            let reuse_ps = self
+                .last_ps_uniform
+                .as_ref()
+                .filter(|cached| {
+                    cached.chunk_gen == gen_before
+                        && cached.usage == ps_usage
+                        && cached
+                            .constants
+                            .eq_for_usage(&draw.pixel_constants, ps_usage)
+                })
+                .map(|cached| cached.bytes);
+
+            let mut cursor = 0usize;
+            let vs_offset = if reuse_vs.is_none() {
+                let off = cursor;
+                cursor = (cursor + CONSTANT_SIZE + 640).next_multiple_of(alignment);
+                Some(off)
+            } else {
+                None
+            };
+            let ps_offset = if reuse_ps.is_none() {
+                let off = cursor;
+                cursor = (cursor + CONSTANT_SIZE).next_multiple_of(alignment);
+                Some(off)
+            } else {
+                None
+            };
+            let mut stream_ranges = arrayvec::ArrayVec::<(u32, u32), 16>::new();
+            for stream in &draw.streams {
+                let padded = stream.bytes.len().next_multiple_of(4);
+                stream_ranges.push((cursor as u32, padded as u32));
+                cursor = (cursor + padded).next_multiple_of(alignment);
+            }
+            let index_offset = cursor;
+            cursor += draw.indices.as_ref().map_or(0, |i| i.len() * 4);
+
+            let data = if cursor > 0 {
+                Some(
+                    self.stream
+                        .bytes(cursor as u32, alignment as u32, |bytes| {
+                            // Programs read only their used registers (GFX-REC-7), so the
+                            // rest of each window keeps whatever the ring held.
+                            if let Some(base) = vs_offset {
+                                for register in vs_usage
+                                    .ranges()
+                                    .flat_map(|range| range.start / 16..range.end / 16)
+                                {
+                                    bytes[base + register * 16..base + (register + 1) * 16]
+                                        .copy_from_slice(bytemuck::bytes_of(
+                                            &draw.vertex_constants.register(register),
+                                        ));
+                                }
+                                let params_at = base + CONSTANT_SIZE;
+                                bytes[params_at..params_at + 640]
+                                    .copy_from_slice(bytemuck::bytes_of(&draw.parameters));
+                            }
+                            if let Some(base) = ps_offset {
+                                for register in ps_usage
+                                    .ranges()
+                                    .flat_map(|range| range.start / 16..range.end / 16)
+                                {
+                                    bytes[base + register * 16..base + (register + 1) * 16]
+                                        .copy_from_slice(bytemuck::bytes_of(
+                                            &draw.pixel_constants.register(register),
+                                        ));
+                                }
+                            }
+                            for (stream, &(offset, len)) in draw.streams.iter().zip(&stream_ranges)
+                            {
+                                let (offset, end) = (offset as usize, (offset + len) as usize);
+                                let written = offset + stream.bytes.len();
+                                stream.bytes.copy_to(&mut bytes[offset..written]);
+                                // The last word of a stream is read whole.
+                                bytes[written..end].fill(0);
+                            }
+                            if let Some(indices) = &draw.indices {
+                                bytes[index_offset..]
+                                    .copy_from_slice(bytemuck::cast_slice(indices.as_slice()));
+                            }
+                        })
+                        .map_err(gpu_error)?,
+                )
+            } else {
+                None
+            };
+            // If `self.stream.bytes` filled the ring and handed off the chunk,
+            // any `Bytes` reused from `gen_before` belong to the previous chunk.
+            // Retry once in the fresh chunk (where neither cache entry matches).
+            if (reuse_vs.is_some() || reuse_ps.is_some())
+                && self.stream.chunk_generation() != gen_before
+            {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                let hits = u64::from(reuse_vs.is_some()) + u64::from(reuse_ps.is_some());
+                if hits > 0 {
+                    self.shared
+                        .uniform_reuses
+                        .fetch_add(hits, Ordering::Relaxed);
                 }
-                bytes[parameters_offset..parameters_offset + 640]
-                    .copy_from_slice(bytemuck::bytes_of(&draw.parameters));
-                for (stream, &(offset, len)) in draw.streams.iter().zip(&stream_ranges) {
-                    let (offset, end) = (offset as usize, (offset + len) as usize);
-                    let written = offset + stream.bytes.len();
-                    stream.bytes.copy_to(&mut bytes[offset..written]);
-                    // The last word of a stream is read whole.
-                    bytes[written..end].fill(0);
+            }
+            let chunk_gen = self.stream.chunk_generation();
+            let vs_bytes = match reuse_vs {
+                Some(b) => b,
+                None => {
+                    let b = part(
+                        data.unwrap(),
+                        vs_offset.unwrap() as u32,
+                        (CONSTANT_SIZE + 640) as u32,
+                    );
+                    self.last_vs_uniform = Some(CachedVsUniform {
+                        chunk_gen,
+                        usage: vs_usage,
+                        constants: draw.vertex_constants.clone(),
+                        parameters: draw.parameters,
+                        bytes: b,
+                    });
+                    b
                 }
-                if let Some(indices) = &draw.indices {
-                    bytes[index_offset..].copy_from_slice(bytemuck::cast_slice(indices.as_slice()));
+            };
+            let ps_bytes = match reuse_ps {
+                Some(b) => b,
+                None => {
+                    let b = part(
+                        data.unwrap(),
+                        ps_offset.unwrap() as u32,
+                        CONSTANT_SIZE as u32,
+                    );
+                    self.last_ps_uniform = Some(CachedPsUniform {
+                        chunk_gen,
+                        usage: ps_usage,
+                        constants: draw.pixel_constants.clone(),
+                        bytes: b,
+                    });
+                    b
                 }
-            })
-            .map_err(gpu_error)?;
+            };
+            break (vs_bytes, ps_bytes, stream_ranges, index_offset, data);
+        };
         let mut bindings = arrayvec::ArrayVec::<(u32, Binding), 58>::new();
-        bindings.push((
-            slot::VERTEX_UNIFORMS,
-            Binding::Uniform(part(data, 0, (CONSTANT_SIZE + 640) as u32)),
-        ));
-        bindings.push((
-            slot::FRAGMENT_UNIFORMS,
-            Binding::Uniform(part(data, pixel_offset as u32, CONSTANT_SIZE as u32)),
-        ));
+        bindings.push((slot::VERTEX_UNIFORMS, Binding::Uniform(vs_bytes)));
+        bindings.push((slot::FRAGMENT_UNIFORMS, Binding::Uniform(ps_bytes)));
         for (i, &(offset, len)) in stream_ranges.iter().enumerate() {
             bindings.push((
                 slot::STREAMS + i as u32,
-                Binding::Storage(part(data, offset, len)),
+                Binding::Storage(part(data.unwrap(), offset, len)),
             ));
         }
         let mut pixel = 0;
@@ -1620,7 +1764,11 @@ impl WorkerState {
         command.writes_depth |= draw.program.writes_depth;
         command.index = draw.indices.as_ref().map(|i| {
             (
-                Binding::Storage(part(data, index_offset as u32, (i.len() * 4) as u32)),
+                Binding::Storage(part(
+                    data.unwrap(),
+                    index_offset as u32,
+                    (i.len() * 4) as u32,
+                )),
                 adv_gpu::encode::IndexFormat::U32,
             )
         });
@@ -3906,6 +4054,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(5));
             shared.in_flight_frames.store(0, Ordering::Release);
+            let _q = shared.queue.lock().unwrap();
             shared.space_cv.notify_all();
         });
         peer.admit_present().unwrap();
@@ -4049,5 +4198,67 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         }
         gpu.admit_present().unwrap();
         gpu.set_wake(None);
+    }
+
+    // spec: GFX-BUFFER-2, GFX-REC-7
+    #[test]
+    fn adjacent_programmable_draws_reuse_identical_constant_ring_offsets() {
+        let Some(mut gpu) = executor() else { return };
+        let target = gpu.target(4, 1, false).unwrap();
+        gpu.clear(&target, Some([0.; 4]), None).unwrap();
+
+        let mut draw = program();
+        draw.pixel_constants.floats[0] = [0., 1., 0., 1.];
+        let mut state = DrawState::new(4, 1);
+
+        // Draw 1: cold upload (0 reuses) into x = 0.
+        state.scissor = Some(Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        });
+        gpu.draw_programmable(&target, &draw, &state).unwrap();
+
+        // Draws 2..=4: identical VS + PS constants & parameters -> both VS and PS reuse (6 reuses).
+        for x in 1..3u32 {
+            state.scissor = Some(Rect {
+                x,
+                y: 0,
+                w: 1,
+                h: 1,
+            });
+            gpu.draw_programmable(&target, &draw, &state).unwrap();
+        }
+        // Draw 5: change PS constant to red while VS stays identical -> VS reuses (+1), PS uploads.
+        let mut red = draw.clone();
+        red.pixel_constants.floats[0] = [1., 0., 0., 1.];
+        state.scissor = Some(Rect {
+            x: 3,
+            y: 0,
+            w: 1,
+            h: 1,
+        });
+        gpu.draw_programmable(&target, &red, &state).unwrap();
+
+        let pixels = read(&mut gpu, &target.image);
+        assert_eq!(
+            pixels,
+            [
+                0, 255, 0, 255, // x=0 green
+                0, 255, 0, 255, // x=1 green (reused VS+PS)
+                0, 255, 0, 255, // x=2 green (reused VS+PS)
+                0, 0, 255, 255, // x=3 red (reused VS, updated PS)
+            ]
+        );
+        // 2 full reuses (VS+PS each = 4) + 1 VS-only reuse = 5 total uniform reuses.
+        assert_eq!(
+            gpu.execution
+                .worker
+                .shared
+                .uniform_reuses
+                .load(Ordering::Relaxed),
+            5
+        );
     }
 }

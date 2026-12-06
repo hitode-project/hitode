@@ -20,7 +20,7 @@ pub(super) fn run(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
             return Outcome::Return(0xc000000d);
         };
         let fonts = env.ext.get_mut::<Fonts>();
-        let Ok((id, _)) = fonts.text.add_resource(&bytes) else {
+        let Ok((id, _)) = fonts.text.add_direct_resource(&bytes) else {
             return Outcome::Return(0xc000000d);
         };
         fonts.next_memory += 1;
@@ -34,7 +34,7 @@ pub(super) fn run(env: &mut Env<'_>, name: &str, a: &[u32]) -> Outcome {
     let handle = word(env, p, 0);
     if name == "release_font_object" {
         if let Some((id, _)) = env.ext.get_mut::<Fonts>().dwrite.remove(&handle) {
-            let _ = env.ext.get_mut::<Fonts>().text.remove_resource(id);
+            let _ = env.ext.get_mut::<Fonts>().text.remove_direct_resource(id);
         }
         return Outcome::Return(0);
     }

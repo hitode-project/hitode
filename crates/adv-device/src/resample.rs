@@ -16,6 +16,12 @@ const SINC_LEN: usize = 256;
 /// Exact tables up to the 640 phases of 11025 Hz into 48 kHz.
 const EXACT_PHASES: u32 = 640;
 const CUBIC_PHASES: usize = 128;
+/// Bounded LRU capacity for shared sinc tables (protects against unbounded RAM
+/// growth under continuous 3D Doppler / pitch sweeps).
+const MAX_TABLES: usize = 64;
+/// Quantization grid for cubic-phase downsampling cutoffs (always rounded down
+/// so anti-aliasing rejection never weakens).
+const CUBIC_CUTOFF_STEPS: f32 = 128.0;
 
 struct Shared(Arc<NeonInterpolator<f32>>);
 impl SincInterpolator<f32> for Shared {
@@ -30,28 +36,58 @@ impl SincInterpolator<f32> for Shared {
     }
 }
 
-/// As rubato's own construction: downsampling lowers the cutoff by the ratio.
-fn table(phases: usize, ratio: f64) -> Result<Shared, String> {
-    type Tables = Vec<(usize, u32, Arc<NeonInterpolator<f32>>)>;
-    static TABLES: Mutex<Tables> = Mutex::new(Vec::new());
-    let cutoff = if ratio >= 1.0 {
+type TableCache = Vec<(usize, u32, Arc<NeonInterpolator<f32>>)>;
+static TABLES: Mutex<TableCache> = Mutex::new(Vec::new());
+
+fn table_cutoff(ratio: f64, quantize: bool) -> f32 {
+    if ratio >= 1.0 {
         0.95
+    } else if quantize {
+        ((0.95 * ratio as f32 * CUBIC_CUTOFF_STEPS).floor() / CUBIC_CUTOFF_STEPS)
+            .clamp(1.0 / CUBIC_CUTOFF_STEPS, 0.95)
     } else {
         0.95 * ratio as f32
-    };
-    let mut tables = TABLES.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some((.., table)) = tables
-        .iter()
-        .find(|&&(count, bits, _)| (count, bits) == (phases, cutoff.to_bits()))
-    {
-        return Ok(Shared(table.clone()));
     }
-    let table = Arc::new(
+}
+
+/// As rubato's own construction: downsampling lowers the cutoff by the ratio.
+/// Builds new tables outside the global cache mutex so `adv-audio-device` is
+/// never blocked during sinc-table generation, and evicts LRU entries beyond
+/// `MAX_TABLES`.
+fn table(phases: usize, ratio: f64, quantize_downsampling: bool) -> Result<Shared, String> {
+    let cutoff = table_cutoff(ratio, quantize_downsampling);
+    let key = (phases, cutoff.to_bits());
+    {
+        let mut tables = TABLES.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(pos) = tables
+            .iter()
+            .position(|&(count, bits, _)| (count, bits) == key)
+        {
+            let entry = tables.remove(pos);
+            let shared = Shared(entry.2.clone());
+            tables.push(entry);
+            return Ok(shared);
+        }
+    }
+    let built = Arc::new(
         NeonInterpolator::new(SINC_LEN, phases, cutoff, WindowFunction::BlackmanHarris2)
             .map_err(|error| error.to_string())?,
     );
-    tables.push((phases, cutoff.to_bits(), table.clone()));
-    Ok(Shared(table))
+    let mut tables = TABLES.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(pos) = tables
+        .iter()
+        .position(|&(count, bits, _)| (count, bits) == key)
+    {
+        let entry = tables.remove(pos);
+        let shared = Shared(entry.2.clone());
+        tables.push(entry);
+        return Ok(shared);
+    }
+    if tables.len() >= MAX_TABLES {
+        tables.remove(0);
+    }
+    tables.push((key.0, key.1, built.clone()));
+    Ok(Shared(built))
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -79,17 +115,17 @@ impl Converter {
         } else {
             let ratio = f64::from(rate) / f64::from(frequency);
             let phases = rate / gcd(rate, frequency);
-            let (interpolation, phases) = if phases <= EXACT_PHASES {
-                (SincInterpolationType::Nearest, phases as usize)
+            let (interpolation, phases, quantize) = if phases <= EXACT_PHASES {
+                (SincInterpolationType::Nearest, phases as usize, false)
             } else {
-                (SincInterpolationType::Cubic, CUBIC_PHASES)
+                (SincInterpolationType::Cubic, CUBIC_PHASES, true)
             };
             Some(
                 SincFixedOut::<f32>::new_with_interpolator(
                     ratio,
                     1.0,
                     interpolation,
-                    Box::new(table(phases, ratio)?),
+                    Box::new(table(phases, ratio, quantize)?),
                     128,
                     2,
                 )
@@ -343,5 +379,46 @@ mod tests {
             }
             assert_eq!(reused_input, fresh_input, "input consumption at {rate}");
         }
+    }
+
+    #[test]
+    fn doppler_downsampling_sweep_quantizes_cutoffs_and_bounds_lru_cache() {
+        // Sweep across 200 distinct prime/arbitrary downsampling frequencies (cubic path)
+        // to simulate continuous 3D Doppler pitch shifting.
+        for step in 0..200u32 {
+            let freq = 48_007 + step * 137;
+            let _ = Converter::new(freq, 48_000).unwrap();
+        }
+        let len = TABLES
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+        assert!(
+            len <= MAX_TABLES,
+            "TABLES cache grew beyond LRU bound: {len} > {MAX_TABLES}"
+        );
+        // Quantized cubic downsampling must still reject 20 kHz alias at 16 kHz output.
+        let mut converter = Converter::new(48_001, 16_000).unwrap();
+        let mut input_frame = 0usize;
+        let mut square = 0.0f64;
+        let mut frames = 0usize;
+        for i in 0..8000 {
+            let sample = converter.next(|| {
+                let value = (input_frame as f64 * std::f64::consts::TAU * 20_000.0 / 48_001.0).sin()
+                    as f32
+                    * 0.5;
+                input_frame += 1;
+                [value, value]
+            });
+            if i > 1024 {
+                square += f64::from(sample[0]).powi(2);
+                frames += 1;
+            }
+        }
+        let rms = (square / frames as f64).sqrt();
+        assert!(
+            rms < 0.00005,
+            "quantized cubic downsampling must reject aliases: {rms}"
+        );
     }
 }

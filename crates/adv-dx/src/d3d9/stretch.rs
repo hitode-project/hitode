@@ -48,6 +48,29 @@ fn stretch(
     destination_rect: GuestPtr<RECT>,
     filter: i32,
 ) -> Outcome {
+    dirty::flush_if_container(env, source.addr(), move |env| {
+        dirty::flush_if_container(env, destination.addr(), move |env| {
+            stretch_body(
+                env,
+                this,
+                source,
+                source_rect,
+                destination,
+                destination_rect,
+                filter,
+            )
+        })
+    })
+}
+fn stretch_body(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    source: GuestPtr<()>,
+    source_rect: GuestPtr<RECT>,
+    destination: GuestPtr<()>,
+    destination_rect: GuestPtr<RECT>,
+    filter: i32,
+) -> Outcome {
     let Some(owner) = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .filter(|_| device(env, this.addr()).is_some())
@@ -194,6 +217,25 @@ fn stretch(
 
 #[win32(d3d9, name = "IDirect3DDevice9::UpdateSurface", level = implement)]
 fn update_surface(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    source: GuestPtr<()>,
+    source_rect: GuestPtr<RECT>,
+    destination: GuestPtr<()>,
+    destination_point: GuestPtr<POINT>,
+) -> Outcome {
+    dirty::flush_if_container(env, destination.addr(), move |env| {
+        update_surface_body(
+            env,
+            this,
+            source,
+            source_rect,
+            destination,
+            destination_point,
+        )
+    })
+}
+fn update_surface_body(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<()>,

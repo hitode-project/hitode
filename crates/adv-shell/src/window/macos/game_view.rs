@@ -162,6 +162,7 @@ impl GameView {
         let layer = self.layer().unwrap();
         let scale = self.native_scale();
         let size = self.native_client_size()?;
+        let pipeline_cache_dir = cache_dir.clone();
         crate::display::open_with(software, cache_dir, |device, queue| {
             Ok(crate::display::apple_channel(
                 device,
@@ -170,6 +171,7 @@ impl GameView {
                 scale,
                 size,
                 wake.clone(),
+                pipeline_cache_dir.as_deref(),
             ))
         })
     }
@@ -236,7 +238,9 @@ impl GameView {
     }
     pub(crate) fn hide(&self) {
         self.setHidden(true);
-        self.hub().occluded.set(true);
+        let hub = self.hub();
+        hub.occluded.set(true);
+        hub.pause_frame_clock();
     }
     /// The window goes to the Dock; deminiaturizing it restores the guest.
     pub(crate) fn minimize(&self) {
@@ -258,8 +262,8 @@ impl GameView {
     }
 
     /// Starts the display-link frame clock where AppKit provides one (macOS
-    /// 14). It stays paused until `request_frame`; each callback publishes the
-    /// vsync grid for guest pacing and runs `on_frame` once.
+    /// 14). It stays paused until `request_frame`, stays active across bursts
+    /// via idle hysteresis, and pauses cleanly after quiet callbacks or hide.
     pub(crate) fn start_frame_clock(&self, on_frame: Rc<dyn Fn()>) {
         let hub = self.hub();
         let available: bool =
@@ -281,29 +285,51 @@ impl GameView {
                 objc2_foundation::NSRunLoopCommonModes,
             );
         }
+        hub.frame_clock.set(Default::default());
         *hub.on_frame.borrow_mut() = Some(on_frame);
         *hub.link.borrow_mut() = Some(link);
     }
     /// Invalidating the link releases its strong reference to this view.
     pub(crate) fn stop_frame_clock(&self) {
         let hub = self.hub();
+        hub.pause_frame_clock();
         if let Some(link) = hub.link.borrow_mut().take() {
             link.invalidate();
         }
         hub.on_frame.borrow_mut().take();
         hub.vsync.clear();
     }
-    /// Arms one display-link callback; false when the timer fallback is in use.
+    /// Keeps the display link active for this frame and its burst tail; false
+    /// when the timer fallback is in use.
     pub(crate) fn request_frame(&self) -> bool {
-        let Some(link) = self.hub().link.borrow().clone() else {
+        let hub = self.hub();
+        let Some(link) = hub.link.borrow().clone() else {
             return false;
         };
-        link.setPaused(false);
+        if hub.occluded.get() || hub.sleeping.get() {
+            hub.pause_frame_clock();
+            return true;
+        }
+        let mut clock = hub.frame_clock.get();
+        let unpause = clock.request();
+        hub.frame_clock.set(clock);
+        if unpause {
+            link.setPaused(false);
+        }
         true
     }
     fn frame(&self, link: &CADisplayLink) {
         let hub = self.hub();
-        link.setPaused(true);
+        if hub.occluded.get() || hub.sleeping.get() {
+            hub.pause_frame_clock();
+            return;
+        }
+        let mut clock = hub.frame_clock.get();
+        let pause = clock.on_callback();
+        hub.frame_clock.set(clock);
+        if pause {
+            link.setPaused(true);
+        }
 
         let period = link.duration();
         if period > 0.0 {

@@ -1074,6 +1074,14 @@ impl Native {
         runtime.resident_access = (base + access_entry) as u64;
         runtime.resident_checkpoint_exit = base + stubs.exit;
         runtime.plan_observation = plan_observation as *const () as u64;
+        runtime.helper = run::dispatch as *const () as u64;
+        runtime.lookup_miss = run::lookup_miss as *const () as u64;
+        runtime.access = access as *const () as u64;
+        runtime.value = value as *const () as u64;
+        runtime.value_access = value_access as *const () as u64;
+        runtime.locked_access = locked_access as *const () as u64;
+        runtime.call = call as *const () as u64;
+        runtime.timestamp = timestamp as *const () as u64;
         runtime.shadow_top = shadow.top();
         runtime.shadow = shadow.top();
         Ok(Self {
@@ -1083,7 +1091,7 @@ impl Native {
             code: store::CodeStore {
                 resident_exit: base + stubs.resident_exit,
                 rows: FxHashMap::default(),
-                table_sources: FxHashSet::default(),
+                table_sources: FxHashMap::default(),
                 stub_len: cache.used(),
                 faults: Faults {
                     start: base,
@@ -1128,6 +1136,7 @@ impl Native {
                 internal_edges: FxHashMap::default(),
                 tier1_words: FxHashMap::default(),
                 uses_permissions: false,
+                defer_sync: false,
                 placed: Vec::new(),
                 helpers: Vec::new(),
                 generation: 0,
@@ -1281,8 +1290,19 @@ impl Native {
             .chain(self.probes.iter().filter(|site| gone(&old, site)))
             .map(|&(pc, _)| pc)
             .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let _w = crate::cache::write_batch();
+        let mut dropped = false;
         for pc in changed {
-            self.cut(pc, pc.saturating_add(1));
+            let page = pc & !0xfff;
+            for (eip, _) in self.code.pages.remove(&page).unwrap_or_default() {
+                dropped |= self.drop_unit(eip);
+            }
+        }
+        if dropped {
+            self.forget_shadow();
         }
     }
 
@@ -1317,7 +1337,7 @@ impl Native {
     #[cfg(test)]
     pub(crate) fn discard_switch_target(&mut self, eip: u32) {
         assert!(self.drop_unit(eip));
-        self.forget_dynamic();
+        self.forget_shadow();
     }
 
     #[cfg(test)]
@@ -1441,8 +1461,8 @@ impl Native {
                 let (target, original) = handler.redirect(pc)?;
                 Some(Redirect {
                     target,
-                    original: original.to_vec(),
-                    checks: handler.redirect_checks(pc).to_vec(),
+                    original,
+                    checks: handler.redirect_checks(pc),
                     body: handler.direct_body(pc),
                 })
             },
@@ -1455,7 +1475,7 @@ impl Native {
             handler.map_or_else(Vec::new, |handler| handler.native_region(pc, code))
         });
         if summarize {
-            unit.summarize(decodes);
+            unit.capture_summaries(decodes);
         }
         if transient {
             decodes.recycle();
@@ -3444,6 +3464,16 @@ mod tests {
             native.code.table[runtime::table_slot(target)] = [u64::from(target), 42];
         }
         native.discard_switch_target(targets[0]);
+        assert_eq!(native.code.table[runtime::table_slot(targets[0])], EMPTY);
+        assert_eq!(
+            native.code.table[runtime::table_slot(targets[1])],
+            [u64::from(targets[1]), 42]
+        );
+        assert_eq!(
+            native.code.table[runtime::table_slot(targets[2])],
+            [u64::from(targets[2]), 42]
+        );
+        native.clear();
         assert!(native.code.table.iter().all(|entry| *entry == EMPTY));
     }
     // spec: A64-MEM-8, EXEC-CALL-3
@@ -4522,5 +4552,288 @@ mod tests {
         assert!(native.diagnostics.fp.fp_opt_spills >= lowered.spills as u64);
         assert!(native.diagnostics.fp.fp_opt_vector_spills >= lowered.vector_spills as u64);
         assert!(native.diagnostics.fp.fp_opt_spill_cells >= lowered.spill_cells as u64);
+    }
+
+    // spec: A64-OPT-8 A64A-PLACE-4
+    #[test]
+    fn install_optimized_budgets_nonblocking_slices_and_drains_on_wait() {
+        use adv_cpu_core::memory::EXEC;
+
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.set_async_compilation(true);
+        let heads: Vec<u32> = (0..7).map(|i| HEAD + i * 0x100).collect();
+        memory.map(HEAD, 0x4000, READ | EXEC).unwrap();
+        memory.map(OUTPUT, 0x4000, READ | WRITE).unwrap();
+        for &head in &heads {
+            memory.write(head, STORE_LOOP).unwrap();
+            let mut state = cpu(head, DATA, 8);
+            state.regs[7] = OUTPUT;
+            native
+                .translate(&mut memory, head, crate::facts::Key::default())
+                .unwrap();
+            native.discover(&mut memory, head, head, state);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while native.compiler.ready_count() < heads.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for background compiles: ready={}",
+                native.compiler.ready_count()
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(native.compiler.ready_count(), heads.len());
+        native.install_optimized(false);
+        let expected_left = heads.len() - crate::policy::resident::MAX_INSTALLS_PER_RUN;
+        assert_eq!(native.compiler.ready_count(), expected_left);
+        assert_eq!(native.compiler.pending_count(), expected_left);
+        let installed = heads
+            .iter()
+            .filter(|&&h| {
+                native
+                    .plans
+                    .resident(h)
+                    .is_some_and(|p| p.pending.is_none())
+            })
+            .count();
+        assert_eq!(installed, crate::policy::resident::MAX_INSTALLS_PER_RUN);
+
+        // Blocking wait drains every remaining ready optimization deterministically.
+        native.install_optimized(true);
+        assert_eq!(native.compiler.ready_count(), 0);
+        assert_eq!(native.compiler.pending_count(), 0);
+        assert!(heads.iter().all(|&h| {
+            native
+                .plans
+                .resident(h)
+                .is_some_and(|p| p.pending.is_none())
+        }));
+    }
+
+    // spec: A64-TR-2 A64-TR-3
+    #[test]
+    fn translate_caps_eager_main_path_successors() {
+        use adv_cpu_core::memory::EXEC;
+
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        let code = HEAD;
+        let helper = HEAD + 0x100;
+        let targets: Vec<u32> = (0..7).map(|i| HEAD + 0x400 + i * 0x40).collect();
+        memory.map(code, 0x4000, READ | EXEC).unwrap();
+        memory.map(DATA, 0x4000, READ | WRITE).unwrap();
+        let call_rel = |from: u32, to: u32| -> [u8; 5] {
+            let rel = to.wrapping_sub(from + 5).to_le_bytes();
+            [0xe8, rel[0], rel[1], rel[2], rel[3]]
+        };
+        // HEAD inlines `helper` (depth 1 == COLD_MAX_DEPTH), so every call
+        // inside `helper` becomes an out-of-line main-path link point.
+        let mut entry_bytes = Vec::new();
+        entry_bytes.extend_from_slice(&call_rel(code, helper));
+        let stop = code + entry_bytes.len() as u32;
+        entry_bytes.push(0xcc);
+        memory.write(code, &entry_bytes).unwrap();
+        native.observe_stop(stop);
+
+        let mut helper_bytes = Vec::new();
+        for &target in &targets {
+            let at = helper + helper_bytes.len() as u32;
+            helper_bytes.extend_from_slice(&call_rel(at, target));
+        }
+        helper_bytes.push(0xc3);
+        memory.write(helper, &helper_bytes).unwrap();
+        for &target in &targets {
+            // inc eax; ret
+            memory.write(target, &[0x40, 0xc3]).unwrap();
+        }
+        // Pre-translate the last target so we also verify already-translated
+        // targets beyond the eager cap stay linked.
+        native
+            .translate(&mut memory, targets[6], crate::facts::Key::default())
+            .unwrap();
+        native
+            .translate(&mut memory, code, crate::facts::Key::default())
+            .unwrap();
+        let newly_translated = targets[..6]
+            .iter()
+            .filter(|&&t| native.code.tier1(t).is_some())
+            .count();
+        assert_eq!(newly_translated, crate::policy::tier1::MAX_EAGER_SUCCESSORS);
+        assert!(native.code.tier1(targets[6]).is_some());
+
+        // Executing from HEAD still runs all 7 callees cleanly to `stop`.
+        let mut state = cpu(code, DATA + 0x1000, 0);
+        state.regs[0] = 0;
+        let run = native
+            .run(&mut state, &mut memory, stop, 4096, std::ptr::null_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.exit, Exit::Dispatch);
+        assert_eq!(state.eip, stop);
+        assert_eq!(state.regs[0], 7);
+    }
+
+    // spec: A64A-ROLE-2 A64A-ROLE-4 A64-OPT-1
+    #[test]
+    fn discover_defers_summaries_and_lowers_relocatable_computation_identically() {
+        use adv_cpu_core::memory::EXEC;
+
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.set_async_compilation(true);
+        memory.map(HEAD, 0x4000, READ | EXEC).unwrap();
+        memory.map(OUTPUT, 0x4000, READ | WRITE).unwrap();
+        memory.write(HEAD, STORE_LOOP).unwrap();
+        let mut state = cpu(HEAD, DATA, 8);
+        state.regs[7] = OUTPUT;
+        native
+            .translate(&mut memory, HEAD, crate::facts::Key::default())
+            .unwrap();
+        native.discover(&mut memory, HEAD, HEAD, state.clone());
+        // Summaries were NOT built synchronously on the execution thread.
+        let site_unit = Arc::clone(native.code.resident(HEAD).unwrap().unit.as_ref().unwrap());
+        assert!(site_unit.trace.x86.is_empty());
+
+        native.install_optimized(true);
+        let job = native.worker_jobs.get(&HEAD).expect("compiled worker job");
+        assert_eq!(job.unit.trace.x86.len(), job.unit.trace.insts.len());
+        assert!(job.unit.trace.x86.iter().all(Option::is_some));
+
+        // Relocatable lowering + placement fixup matches direct lowering word-for-word.
+        let mut reloc_code = crate::translate::jit::Code::default();
+        let mut reloc = compile::lower_computation_relocatable(
+            &job.unit,
+            &mut reloc_code,
+            HEAD,
+            native.features,
+            (
+                state.x87.control,
+                state.x87.status & 0x20 != 0,
+                Some(&job.proof),
+            ),
+        )
+        .expect("relocatable computation");
+        let at = native.code.next();
+        let mut direct_code = crate::translate::jit::Code::default();
+        let direct = compile::lower_computation(
+            &job.unit,
+            &mut direct_code,
+            HEAD,
+            native.features,
+            at,
+            native.code.stubs,
+            (
+                state.x87.control,
+                state.x87.status & 0x20 != 0,
+                Some(&job.proof),
+            ),
+        )
+        .expect("direct computation");
+        let direct_words = direct.words.to_vec();
+        let direct_sites = direct.sites.to_vec();
+        let direct_marks = direct.marks.to_vec();
+        let placed = native
+            .code
+            .place_worker_relocatable(&mut reloc.words, &reloc.far, &reloc.sites)
+            .expect("place relocatable");
+        assert_eq!(placed.entry, at);
+        assert_eq!(reloc.words, direct_words);
+        assert_eq!(reloc.sites, direct_sites);
+        assert_eq!(reloc.marks, direct_marks);
+    }
+
+    // spec: A64-CTL-5 A64-CTL-6
+    #[test]
+    fn targeted_invalidation_clears_only_discarded_indirect_slot() {
+        use adv_cpu_core::memory::EXEC;
+
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        let a = 0x1_0000u32;
+        let b = 0x2_0000u32;
+        assert_ne!(runtime::table_slot(a), runtime::table_slot(b));
+        memory.map(a, 0x4000, READ | WRITE | EXEC).unwrap();
+        memory.map(b, 0x4000, READ | WRITE | EXEC).unwrap();
+        memory.write(a, &[0x40, 0xc3]).unwrap();
+        memory.write(b, &[0x40, 0xc3]).unwrap();
+        let ua = native
+            .translate(&mut memory, a, crate::facts::Key::default())
+            .unwrap()
+            .unit;
+        let ub = native
+            .translate(&mut memory, b, crate::facts::Key::default())
+            .unwrap()
+            .unit;
+        native.code.publish_indirect(a, ua);
+        native.code.publish_indirect(b, ub);
+        // Simulate a non-empty shadow stack.
+        native.runtime.shadow = native.runtime.shadow_top - 16;
+        let invalidations = native.diagnostics.global_invalidations;
+
+        // Writing watched code at `a` invalidates only `a`'s indirect slot and resets shadow stack.
+        memory.write(a, &[0x90]).unwrap();
+        native.invalidate(&mut memory);
+        assert_eq!(native.code.table[runtime::table_slot(a)], EMPTY);
+        assert_eq!(
+            native.code.table[runtime::table_slot(b)],
+            [u64::from(b), ub as u64]
+        );
+        assert_eq!(native.runtime.shadow, native.runtime.shadow_top);
+        assert_eq!(native.diagnostics.global_invalidations, invalidations);
+    }
+
+    // spec: A64-MEM-6 A64-VER-2
+    #[test]
+    fn mixed_16k_watched_sibling_store_upgrades_to_checked_on_first_fault() {
+        use adv_cpu_core::memory::EXEC;
+
+        let mut memory = Memory::window_at_host_size(0, 1 << 32, 16384).unwrap();
+        let mut native = Native::new(memory.window_base().unwrap()).unwrap();
+        native.first_visits = false;
+        // Same 16 KiB host page: 0x1_0000 (code, watched) and 0x1_1000..0x1_4000 (writable data, unwatched).
+        let code_page = 0x1_0000u32;
+        let sibling_data = 0x1_1000u32;
+        memory.map(code_page, 0x1000, READ | WRITE | EXEC).unwrap();
+        memory.map(sibling_data, 0x3000, READ | WRITE).unwrap();
+        // mov [edi], eax; int3
+        memory.write(code_page, &[0x89, 0x07, 0xcc]).unwrap();
+        let stop = code_page + 2;
+        native.observe_stop(stop);
+
+        // First translate watches `code_page` (write-protecting the whole 16 KiB host page).
+        native
+            .translate(&mut memory, code_page, crate::facts::Key::default())
+            .unwrap();
+        assert!(memory.mixed_watched_sibling_store(sibling_data));
+        // Data on the watched page itself is NOT a sibling false-sharing store.
+        assert!(!memory.mixed_watched_sibling_store(code_page + 0x800));
+
+        let old_unit = native.code.tier1(code_page).unwrap().unit;
+        let mut state = cpu(code_page, 0, 0);
+        state.regs[0] = 0xdead_beef;
+        state.regs[7] = sibling_data;
+        let run = native
+            .run(&mut state, &mut memory, stop, 64, std::ptr::null_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.exit, Exit::Event(runtime::Event::Replay));
+        // Upgraded immediately on the very first fault instead of waiting for CHECK_AFTER.
+        assert_eq!(native.unchecked_faults, 1);
+        assert!(native.plans.checked(code_page));
+        assert_ne!(native.code.tier1(code_page).unwrap().unit, old_unit);
+
+        // Re-running now executes the checked store through the alias with zero further faults.
+        let run2 = native
+            .run(&mut state, &mut memory, stop, 64, std::ptr::null_mut())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run2.exit, Exit::Dispatch);
+        assert_eq!(state.eip, stop);
+        assert_eq!(native.unchecked_faults, 1);
+        assert_eq!(
+            memory.read(sibling_data, 4).unwrap(),
+            &0xdead_beefu32.to_le_bytes()
+        );
     }
 }

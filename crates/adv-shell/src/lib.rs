@@ -1701,7 +1701,7 @@ fn configure_execution_thread(adpf_session: bool, adpf_threads: usize) -> String
     )
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 fn configure_execution_thread() -> String {
     // The guest produces the next interactive frame on this worker.
     let error = unsafe {

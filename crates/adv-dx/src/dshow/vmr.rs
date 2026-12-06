@@ -295,6 +295,8 @@ pub(crate) struct Vmr {
     pub prerolled: bool,
     pub allocator: u32,
     pub output: Option<RawVideoOutput>,
+    sample_pool: Vec<Vec<u8>>,
+    bgra_pool: Vec<Vec<u8>>,
 }
 
 impl Vmr {
@@ -327,6 +329,32 @@ impl Vmr {
             prerolled: false,
             allocator: 0,
             output: None,
+            sample_pool: Vec::new(),
+            bgra_pool: Vec::new(),
+        }
+    }
+
+    fn take_sample_buf(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = self.sample_pool.pop().unwrap_or_default();
+        buf.resize(len, 0);
+        buf
+    }
+
+    fn return_sample_buf(&mut self, mut buf: Vec<u8>) {
+        if self.sample_pool.len() < 2 && buf.capacity() > 0 && buf.capacity() <= 32 * 1024 * 1024 {
+            buf.clear();
+            self.sample_pool.push(buf);
+        }
+    }
+
+    fn take_bgra_buf(&mut self) -> Vec<u8> {
+        self.bgra_pool.pop().unwrap_or_default()
+    }
+
+    fn return_bgra_buf(&mut self, mut buf: Vec<u8>) {
+        if self.bgra_pool.len() < 2 && buf.capacity() > 0 && buf.capacity() <= 32 * 1024 * 1024 {
+            buf.clear();
+            self.bgra_pool.push(buf);
         }
     }
 }
@@ -1516,8 +1544,12 @@ fn receive_then(env: &mut Env<'_>, pin: u32, sample: u32, done: Done) -> Outcome
     };
     if let Some(s) = canonical(env, sample).and_then(|c| state(env).samples.get(&c).cloned()) {
         let len = s.actual as usize;
-        let mut bytes = vec![0u8; len];
+        let mut bytes =
+            filter_vmr(env, filter).map_or_else(|| vec![0u8; len], |v| v.take_sample_buf(len));
         if len > 0 && env.cpu.read(s.buffer, &mut bytes).is_err() {
+            if let Some(v) = filter_vmr(env, filter) {
+                v.return_sample_buf(bytes);
+            }
             return done(env, E_POINTER);
         }
         return present_sample(
@@ -1532,7 +1564,7 @@ fn receive_then(env: &mut Env<'_>, pin: u32, sample: u32, done: Done) -> Outcome
             done,
         );
     }
-    read_guest_sample(env, sample, move |env, result| match result {
+    read_guest_sample(env, filter, sample, move |env, result| match result {
         Ok(read) => present_sample(env, delivery, fmt, read, done),
         Err(hr) => done(env, hr),
     })
@@ -1540,6 +1572,7 @@ fn receive_then(env: &mut Env<'_>, pin: u32, sample: u32, done: Done) -> Outcome
 
 fn read_guest_sample(
     env: &mut Env<'_>,
+    filter: u32,
     sample: u32,
     then: impl FnOnce(&mut Env<'_>, Result<ReadSample, u32>) -> Outcome + 'static,
 ) -> Outcome {
@@ -1554,8 +1587,19 @@ fn read_guest_sample(
         }
         guest_call(env, sample, 11, vec![], move |env, actual| {
             let len = (actual as i32).max(0) as usize;
-            let mut bytes = vec![0u8; len];
+            let mut bytes = env
+                .ext
+                .try_get_mut::<State>()
+                .and_then(|s| s.filters.get_mut(&filter)?.vmr.as_mut())
+                .map_or_else(|| vec![0u8; len], |v| v.take_sample_buf(len));
             if len > 0 && env.cpu.read(ptr, &mut bytes).is_err() {
+                if let Some(v) = env
+                    .ext
+                    .try_get_mut::<State>()
+                    .and_then(|s| s.filters.get_mut(&filter)?.vmr.as_mut())
+                {
+                    v.return_sample_buf(bytes);
+                }
                 free(env, scratch);
                 return then(env, Err(E_POINTER));
             }
@@ -1610,12 +1654,22 @@ fn present_sample(
     sample: ReadSample,
     done: Done,
 ) -> Outcome {
-    let bgra = match to_bgra(&sample.bytes, fmt) {
-        Ok(bgra) => bgra,
-        Err(hr) => return done(env, hr),
-    };
+    let mut bgra = filter_vmr(env, delivery.filter).map_or_else(Vec::new, Vmr::take_bgra_buf);
+    let conv = to_bgra_into(&sample.bytes, fmt, &mut bgra);
+    if let Some(v) = filter_vmr(env, delivery.filter) {
+        v.return_sample_buf(sample.bytes);
+    }
+    if let Err(hr) = conv {
+        if let Some(v) = filter_vmr(env, delivery.filter) {
+            v.return_bgra_buf(bgra);
+        }
+        return done(env, hr);
+    }
     wait_due(env, delivery, sample.start_100ns, move |env, hr| {
         if hr != S_OK {
+            if let Some(v) = filter_vmr(env, delivery.filter) {
+                v.return_bgra_buf(bgra);
+            }
             return done(env, hr);
         }
         if filter_vmr(env, delivery.filter).unwrap().mode == VMR_MODE_RENDERLESS {
@@ -1698,11 +1752,15 @@ fn publish_frame(
         return done(env, VFW_E_WRONG_STATE);
     };
     if delivery.cancelled(v) {
+        v.return_bgra_buf(bgra);
         return done(env, S_FALSE);
     }
     let output = v.output.get_or_insert_with(RawVideoOutput::new);
-    let frame = match output.push_bgra(pts_us, fmt.width, fmt.height, bgra.clone()) {
-        Ok(frame) => frame,
+    let frame = match output.push_bgra_slice(pts_us, fmt.width, fmt.height, &bgra) {
+        Ok(frame) => {
+            v.return_bgra_buf(bgra);
+            frame
+        }
         Err(adv_device::media::Error::Decode(message)) if message.contains("exhausted") => {
             let wake = v.wake;
             let now = env.sys.clock.now_us();
@@ -1716,6 +1774,7 @@ fn publish_frame(
             );
         }
         Err(_) => {
+            v.return_bgra_buf(bgra);
             if state(env).graphs.contains_key(&graph) {
                 graph::notify(env, graph, EC_ERRORABORT, E_FAIL, 0);
                 return graph::flush_posts(env, Box::new(move |env, _| done(env, E_FAIL)));
@@ -1770,6 +1829,9 @@ fn present_renderless(
     let _ = env.cpu.write_u32(scratch, 124);
     guest_call(env, surface, 25, vec![0, scratch, 1, 0], move |env, hr| {
         if hr != S_OK {
+            if let Some(v) = filter_vmr(env, filter) {
+                v.return_bgra_buf(bgra);
+            }
             free(env, scratch);
             return done(env, hr);
         }
@@ -1780,6 +1842,9 @@ fn present_renderless(
             let _ = env
                 .cpu
                 .write(pixels + y * pitch, &bgra[row..row + fmt.width as usize * 4]);
+        }
+        if let Some(v) = filter_vmr(env, filter) {
+            v.return_bgra_buf(bgra);
         }
         guest_call(env, surface, 32, vec![0], move |env, _| {
             if !delivery.current(env) {
@@ -1851,7 +1916,7 @@ fn hold_sample(env: &mut Env<'_>, delivery: Delivery, done: Done) -> Outcome {
     )
 }
 
-fn to_bgra(src: &[u8], fmt: PixelFormat) -> Result<Vec<u8>, u32> {
+fn to_bgra_into(src: &[u8], fmt: PixelFormat, dst: &mut Vec<u8>) -> Result<(), u32> {
     let width = fmt.width as usize;
     let height = fmt.height as usize;
     let bpp = if fmt.sub == MEDIASUBTYPE_RGB32 || fmt.sub == MEDIASUBTYPE_ARGB32 {
@@ -1865,7 +1930,7 @@ fn to_bgra(src: &[u8], fmt: PixelFormat) -> Result<Vec<u8>, u32> {
     if src.len() < src_stride * height {
         return Err(E_INVALIDARG);
     }
-    let mut dst = vec![0u8; width * height * 4];
+    dst.resize(width * height * 4, 0);
     for y in 0..height {
         let src_y = if fmt.top_down { y } else { height - 1 - y };
         let srow = &src[src_y * src_stride..src_y * src_stride + width * bpp];
@@ -1930,7 +1995,7 @@ fn to_bgra(src: &[u8], fmt: PixelFormat) -> Result<Vec<u8>, u32> {
             }
         }
     }
-    Ok(dst)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2895,7 +2960,7 @@ mod tests {
         };
         let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
         let out = captured.clone();
-        let mut outcome = read_guest_sample(&mut env, sample_obj, move |_, res| {
+        let mut outcome = read_guest_sample(&mut env, 0, sample_obj, move |_, res| {
             *out.borrow_mut() = Some(res);
             Outcome::Return(0)
         });

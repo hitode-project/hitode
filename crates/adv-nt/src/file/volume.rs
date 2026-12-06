@@ -297,6 +297,7 @@ impl Mounts {
         let ns = Rc::get_mut(&mut self.0).expect("mounts precede process startup");
         let mounted = ns.mount(root, source)?;
         ns.volumes.get_mut().insert(letter, mounted);
+        crate::path::invalidate_drives();
         Ok(())
     }
     /// Puts another medium in drive `letter` and returns the directory it
@@ -316,6 +317,7 @@ impl Mounts {
         if let Some(out) = self.0.volumes.borrow_mut().insert(letter, mounted) {
             self.0.removed.borrow_mut().push((letter, out.root.clone()));
         }
+        crate::path::invalidate_drives();
         Ok(root)
     }
     /// Opens that resolve to `original` reach `file` instead (NT-FILE-5).

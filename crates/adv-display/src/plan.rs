@@ -176,6 +176,11 @@ pub struct CompositorCaps {
     pub presentable_compressed: bool,
     /// `adv_gpu::Limits::tile`, or `(0, 0)` when unknown.
     pub tile: (u32, u32),
+    /// Minimum presentable buffers to pre-warm and rotate for the base target
+    /// (e.g. 3 on Core Animation so WindowServer holding 2 surfaces still
+    /// leaves a warm surface with known age). `0` allocates strictly on demand.
+    #[serde(default)]
+    pub warm_buffers: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -422,13 +427,49 @@ impl PoolState {
     }
 
     pub(crate) fn target_age(&self, id: PoolId, size: (u32, u32)) -> Option<u32> {
-        self.target(id, size).1
+        self.target(id, size, 0).1
     }
 
-    fn target(&self, id: PoolId, size: (u32, u32)) -> (Target, Option<u32>) {
+    fn target(&self, id: PoolId, size: (u32, u32), warm: usize) -> (Target, Option<u32>) {
         let pool = self.pools.iter().find(|p| p.id == id && p.size == size);
-        let buffer = pool
-            .and_then(|p| {
+        let buffer = if warm > 1 {
+            match pool {
+                None => 0,
+                Some(p) => {
+                    // Warm up to `warm` slots before reusing, then rotate the
+                    // oldest free warm slot so every slot in the ring keeps a
+                    // initialized, bounded age even when bursts hold 2 slots.
+                    if p.buffers.len() < warm {
+                        p.buffers.len()
+                    } else if let Some(cold) = p
+                        .buffers
+                        .iter()
+                        .take(warm)
+                        .position(|b| !b.in_use && b.age.is_none())
+                    {
+                        cold
+                    } else {
+                        p.buffers
+                            .iter()
+                            .enumerate()
+                            .take(warm)
+                            .filter(|(_, b)| !b.in_use)
+                            .max_by_key(|(_, b)| b.age.unwrap_or(u32::MAX))
+                            .or_else(|| {
+                                p.buffers
+                                    .iter()
+                                    .enumerate()
+                                    .skip(warm)
+                                    .filter(|(_, b)| !b.in_use)
+                                    .min_by_key(|(_, b)| b.age.unwrap_or(u32::MAX))
+                            })
+                            .map(|(i, _)| i)
+                            .unwrap_or(p.buffers.len())
+                    }
+                }
+            }
+        } else {
+            pool.and_then(|p| {
                 p.buffers
                     .iter()
                     .enumerate()
@@ -436,7 +477,8 @@ impl PoolState {
                     .min_by_key(|(_, b)| b.age.unwrap_or(u32::MAX))
                     .map(|(i, _)| i)
             })
-            .unwrap_or_else(|| pool.map_or(0, |p| p.buffers.len()));
+            .unwrap_or_else(|| pool.map_or(0, |p| p.buffers.len()))
+        };
         let age = pool
             .filter(|p| p.size == size)
             .and_then(|p| p.buffers.get(buffer))
@@ -796,9 +838,11 @@ pub fn plan(
             ));
         }
     }
+    let warm = usize::from(caps.warm_buffers);
     let mut source = Source::Base;
     if compose_video && !upscale {
-        let (target, age) = pools.target(VIDEO, canvas);
+        let video_warm = if output_needed { 0 } else { warm };
+        let (target, age) = pools.target(VIDEO, canvas, video_warm);
         let work = pools.damage(&damage, age);
         result.stages.push(Stage::Video {
             from: source,
@@ -809,7 +853,7 @@ pub fn plan(
         source = Source::Pool(VIDEO);
     }
     if upscale {
-        let (target, age) = pools.target(UPSCALE, canvas);
+        let (target, age) = pools.target(UPSCALE, canvas, 0);
         let work = pools.damage(&damage, age);
         result.stages.push(Stage::Upscale {
             video: compose_video,
@@ -844,7 +888,7 @@ pub fn plan(
         } else {
             (canvas.0 * prescale.0, canvas.1 * prescale.1)
         };
-        let (target, age) = pools.target(OUTPUT, swapped(output, rotation));
+        let (target, age) = pools.target(OUTPUT, swapped(output, rotation), warm);
         let work = pools.damage(&damage, age);
         // What this pass does. With compositor scaling it only prescales by
         // the integer part (1 when it exists for rotation alone) and the layer
@@ -900,7 +944,7 @@ pub fn plan(
             result.layers.base.damage = covering(canvas, &tiles.rects);
         }
     } else if matches!(frame.base, BaseKind::Software { .. }) {
-        let (target, age) = pools.target(CANVAS, canvas);
+        let (target, age) = pools.target(CANVAS, canvas, warm);
         let work = pools.damage(&damage, age);
         let tile = tiles(&work, canvas, canvas, Rotation::None, 0, size);
         result.layers.base.source = Source::Pool(CANVAS);

@@ -1,6 +1,7 @@
 //! Background preparation of resident and worker forms.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -8,11 +9,11 @@ use adv_cpu_core::CpuState;
 use rustc_hash::FxHashSet;
 
 use crate::translate::front::{
-    Unit,
+    SummaryFactory, Unit,
     decode::Op,
     trace::{Mode, Trace},
 };
-use crate::translate::jit::Code;
+use crate::translate::jit::{Code, Features, RelocatableComputation};
 use crate::translate::lower::resident::RowTarget;
 use crate::translate::opt::computation::Proof;
 use crate::translate::opt::{back, front};
@@ -41,6 +42,7 @@ pub(in crate::native) struct Request {
     pub refused_domains: FxHashSet<u32>,
     pub cuts: FxHashSet<u32>,
     pub count_entries: bool,
+    pub features: Features,
 }
 
 pub(in crate::native) struct Compiled {
@@ -102,6 +104,7 @@ pub(in crate::native) struct ResidentRecovery {
 
 pub(in crate::native) struct Job {
     pub proof: Proof,
+    pub code: Option<RelocatableComputation>,
     pub form: Option<JobForm>,
     pub scoped: Option<Arc<Unit>>,
 }
@@ -150,13 +153,17 @@ fn scoped_form(unit: &Unit, proof: &Proof, at: &CpuState) -> Option<JobForm> {
     Some(JobForm { built, lowered })
 }
 
-fn compile(request: Request) -> Compiled {
+fn compile(
+    request: Request,
+    computation_code: &mut Code,
+    summaries: &mut SummaryFactory,
+) -> Compiled {
     let Request {
         eip,
         generation,
         code,
         task,
-        unit,
+        mut unit,
         proof,
         at,
         checked,
@@ -165,7 +172,11 @@ fn compile(request: Request) -> Compiled {
         refused_domains,
         cuts,
         count_entries,
+        features,
     } = request;
+    if unit.needs_summaries() {
+        Arc::make_mut(&mut unit).materialize_summaries(summaries);
+    }
     let proof = if task == Task::Discover {
         proof.or_else(|| computation_proof(&unit.trace))
     } else {
@@ -249,9 +260,17 @@ fn compile(request: Request) -> Compiled {
                     back::lower_rows(&built.func, &built.assumed, &domain, count_entries, offer)?;
                 if let Some((latch, taken)) = proof.scoped_latch() {
                     worker.trace.end_at_latch(latch, taken);
+                    let lowered_computation = super::lower_computation_relocatable(
+                        &worker,
+                        computation_code,
+                        eip,
+                        features,
+                        (at.x87.control, at.x87.status & 0x20 != 0, Some(&proof)),
+                    );
                     let form = scoped_form(&worker, &proof, &at);
                     scoped_job = Some(Job {
                         proof,
+                        code: lowered_computation,
                         form,
                         scoped: Some(Arc::new(worker)),
                     });
@@ -301,6 +320,15 @@ fn compile(request: Request) -> Compiled {
     };
     let job = if scoped_job.is_none() && matches!(task, Task::Discover | Task::Job) {
         proof.map(|proof| {
+            let lowered_computation = (task == Task::Discover).then(|| {
+                super::lower_computation_relocatable(
+                    &unit,
+                    computation_code,
+                    eip,
+                    features,
+                    (at.x87.control, at.x87.status & 0x20 != 0, Some(&proof)),
+                )
+            });
             let form = if proof.scoped_latch().is_some() {
                 scoped_form(&unit, &proof, &at)
             } else {
@@ -311,6 +339,7 @@ fn compile(request: Request) -> Compiled {
             };
             Job {
                 proof,
+                code: lowered_computation.flatten(),
                 form,
                 scoped: None,
             }
@@ -358,6 +387,7 @@ struct Pool {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     done: Sender<Compiled>,
     results: Receiver<Compiled>,
+    ready: Arc<AtomicUsize>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -365,16 +395,18 @@ impl Pool {
     fn new() -> Self {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (done, results) = channel();
-        let count =
-            std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let count = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
         let mut workers = Vec::with_capacity(count);
         for _ in 0..count {
-            let (queue, done) = (queue.clone(), done.clone());
+            let (queue, done, ready_count) = (queue.clone(), done.clone(), ready.clone());
             let worker = std::thread::Builder::new()
                 .name("guest compile".into())
                 .spawn(move || {
                     set_priority();
                     let (lock, ready) = &*queue;
+                    let mut computation_code = Code::default();
+                    let mut summaries = SummaryFactory::new();
                     loop {
                         let request = {
                             let mut queue = lock.lock().unwrap();
@@ -394,23 +426,29 @@ impl Pool {
                                 queue = ready.wait(queue).unwrap();
                             }
                         };
-                        let mut compiled = compile(request);
-                        let mut queue = lock.lock().unwrap();
-                        if queue.closed {
-                            return;
-                        }
-                        queue.active.remove(&compiled.eip);
-                        if queue
-                            .pending
-                            .iter()
-                            .any(|request| request.eip == compiled.eip)
-                        {
-                            compiled.code = 0;
-                        }
+                        let mut compiled = compile(request, &mut computation_code, &mut summaries);
+                        let unblocked_same_eip = {
+                            let mut queue = lock.lock().unwrap();
+                            if queue.closed {
+                                return;
+                            }
+                            queue.active.remove(&compiled.eip);
+                            let same = queue
+                                .pending
+                                .iter()
+                                .any(|request| request.eip == compiled.eip);
+                            if same {
+                                compiled.code = 0;
+                            }
+                            same
+                        };
+                        ready_count.fetch_add(1, Ordering::Release);
                         if done.send(compiled).is_err() {
                             return;
                         }
-                        ready.notify_all();
+                        if unblocked_same_eip {
+                            ready.notify_one();
+                        }
                     }
                 })
                 .expect("compile thread");
@@ -420,6 +458,7 @@ impl Pool {
             queue,
             done,
             results,
+            ready,
             workers,
         }
     }
@@ -429,6 +468,7 @@ impl Pool {
         let mut queue = lock.lock().unwrap();
         if let Some(pending) = queue.pending.iter_mut().find(|r| r.eip == request.eip) {
             let old = std::mem::replace(pending, request);
+            self.ready.fetch_add(1, Ordering::Release);
             self.done.send(Compiled::superseded(old)).unwrap();
         } else {
             queue.pending.push_back(request);
@@ -456,6 +496,7 @@ impl Drop for Pool {
 pub(in crate::native) struct Compiler {
     pub tier1: Workspace,
     pub computation: Code,
+    summaries: SummaryFactory,
     inline: Option<VecDeque<Compiled>>,
     pool: Option<Pool>,
     pending: usize,
@@ -473,6 +514,7 @@ impl Compiler {
         Self {
             tier1: Workspace::default(),
             computation: Code::default(),
+            summaries: SummaryFactory::new(),
             inline: None,
             pool: None,
             pending: 0,
@@ -484,9 +526,29 @@ impl Compiler {
         self.inline = inline.then(VecDeque::new);
     }
 
+    #[cfg(test)]
+    pub fn ready_count(&self) -> usize {
+        if let Some(ready) = &self.inline {
+            ready.len()
+        } else {
+            self.pool
+                .as_ref()
+                .map_or(0, |pool| pool.ready.load(Ordering::Acquire))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pending_count(&self) -> usize {
+        if let Some(ready) = &self.inline {
+            ready.len()
+        } else {
+            self.pending
+        }
+    }
+
     pub fn request(&mut self, request: Request) {
         if let Some(ready) = &mut self.inline {
-            ready.push_back(compile(request));
+            ready.push_back(compile(request, &mut self.computation, &mut self.summaries));
         } else {
             self.pool.get_or_insert_with(Pool::new).request(request);
             self.pending += 1;
@@ -501,17 +563,23 @@ impl Compiler {
         if self.pending == 0 {
             return None;
         }
-        let results = &self.pool.as_ref().unwrap().results;
+        let pool = self.pool.as_ref().unwrap();
+        if !wait && pool.ready.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let compiled = if wait {
-            results.recv().ok()
+            pool.results.recv().ok()
         } else {
-            match results.try_recv() {
+            match pool.results.try_recv() {
                 Ok(compiled) => Some(compiled),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => panic!("compile threads"),
             }
         };
-        self.pending -= usize::from(compiled.is_some());
+        if compiled.is_some() {
+            self.pending -= 1;
+            pool.ready.fetch_sub(1, Ordering::Relaxed);
+        }
         compiled
     }
 }
@@ -525,9 +593,10 @@ const COMPILE_NICE: libc::c_int = 5;
 /// Below the interactive owner and computation workers, above background work.
 fn set_priority() {
     #[cfg(target_vendor = "apple")]
-    // SAFETY: sets this thread's own QoS class.
+    // SAFETY: sets this thread's own QoS class so background JIT compilation
+    // does not preempt interactive execution or audio/GPU threads on P-cores.
     unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
     #[cfg(any(target_os = "android", target_os = "linux"))]
     // SAFETY: lowers this thread's own scheduling priority (higher nice value);

@@ -85,15 +85,19 @@ fn open(env: &mut Env<'_>, filename: u32, then: Opened) -> Outcome {
                     return then(env, Err(error));
                 }
             };
-            let decoder = Decoder::open_reader(reader)
-                .inspect_err(|error| {
-                    adv_abi::warn_unavailable(
-                        env,
-                        "IGraphBuilder::AddSourceFilter",
-                        &error.to_string(),
-                    );
-                })
-                .ok();
+            let decoder = Decoder::open_reader_with_wake(
+                reader,
+                adv_device::media::VideoDevice::current(),
+                env.sys.poll_wake.clone(),
+            )
+            .inspect_err(|error| {
+                adv_abi::warn_unavailable(
+                    env,
+                    "IGraphBuilder::AddSourceFilter",
+                    &error.to_string(),
+                );
+            })
+            .ok();
             then(env, Ok((decoder, Some(handle))))
         },
     )

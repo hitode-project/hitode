@@ -39,6 +39,10 @@ pub struct LayerCompositor {
     /// The newest acquire token: every commit waits for it, so commits run in
     /// serial order even when a present brings no image.
     last: Token,
+    /// Latest committed serial seen by `drain`, to reset recheck backoff on progress.
+    last_committed: u64,
+    /// Adaptive `is_in_use()` recheck step (`1 ms -> 2 ms -> 4 ms`, capped at 4 ms).
+    recheck_step: u8,
 }
 
 #[derive(Default)]
@@ -95,6 +99,7 @@ impl LayerCompositor {
     ) -> Self {
         root.setOpaque(true);
         caps.yuv_layers = true;
+        caps.warm_buffers = caps.warm_buffers.max(3);
         Self {
             caps,
             notifier,
@@ -115,6 +120,8 @@ impl LayerCompositor {
             showing: vec![],
             retired: vec![],
             last: Token(0),
+            last_committed: 0,
+            recheck_step: 0,
         }
     }
 }
@@ -156,6 +163,8 @@ impl Compositor for LayerCompositor {
         done.recv().unwrap();
         self.retired.clear();
         self.showing.clear();
+        self.last_committed = 0;
+        self.recheck_step = 0;
         None
     }
 
@@ -301,10 +310,13 @@ impl Compositor for LayerCompositor {
             presented.append(&mut shared.presented);
             shared.committed
         };
+        let committed_advanced = committed > self.last_committed;
+        self.last_committed = committed;
         // A CATransaction completion block fires when the client commits the
         // transaction, before WindowServer finishes scanning out the previous
         // IOSurface. Hold retired surfaces until their system use count drops
         // to zero so pooled reuse cannot overwrite a buffer still on screen.
+        let before_released = released.len();
         let done = self.retired.extract_if(.., |(_, by, _, surface)| {
             *by <= committed && !surface.0.is_in_use()
         });
@@ -313,28 +325,44 @@ impl Compositor for LayerCompositor {
             layer,
             fence: None,
         }));
+        let released_any = released.len() > before_released;
         // WindowServer provides no push notification when an IOSurface leaves
         // scanout. While any committed retirement is still in use, schedule
-        // one coalesced wake so a blocked owner re-drains promptly; nothing
-        // runs once retired surfaces are released.
+        // one coalesced adaptive wake (1 ms -> 2 ms -> 4 ms) so a blocked owner
+        // re-drains promptly; stop and reset as soon as retired surfaces clear.
         if self.retired.iter().any(|(_, by, _, _)| *by <= committed) {
+            if committed_advanced || released_any {
+                self.recheck_step = 0;
+            }
             self.schedule_recheck();
+        } else {
+            self.recheck_step = 0;
         }
     }
 }
 
+fn recheck_delay_ns(step: u8) -> i64 {
+    match step {
+        0 => 1_000_000,
+        1 => 2_000_000,
+        _ => 4_000_000,
+    }
+}
+
 impl LayerCompositor {
-    fn schedule_recheck(&self) {
+    fn schedule_recheck(&mut self) {
         let mut shared = self.shared.lock().unwrap();
         if shared.recheck_scheduled || shared.wake.is_none() {
             return;
         }
         shared.recheck_scheduled = true;
         drop(shared);
+        let delay_ns = recheck_delay_ns(self.recheck_step);
+        self.recheck_step = self.recheck_step.saturating_add(1).min(2);
         let shared = Arc::downgrade(&self.shared);
-        // 4 ms is short enough to wake within a single 60-120 Hz scanout
-        // interval without spinning, and stops as soon as `is_in_use` clears.
-        let when = DispatchTime::NOW.time(4_000_000);
+        // Adaptive 1 ms -> 2 ms -> 4 ms recheck catches scanout release quickly
+        // during 60 fps bursts without spinning, and stops once `is_in_use` clears.
+        let when = DispatchTime::NOW.time(delay_ns);
         let _ = DispatchQueue::main().after(when, move || {
             let Some(shared) = shared.upgrade() else {
                 return;
@@ -510,5 +538,19 @@ fn completion(done: Box<dyn FnOnce() + Send>) {
     });
     unsafe {
         CATransaction::setCompletionBlock(Some(&block));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recheck_delay_ns;
+
+    // spec: HOST-VIEW-11
+    #[test]
+    fn recheck_delay_backs_off_from_one_to_four_ms() {
+        assert_eq!(recheck_delay_ns(0), 1_000_000);
+        assert_eq!(recheck_delay_ns(1), 2_000_000);
+        assert_eq!(recheck_delay_ns(2), 4_000_000);
+        assert_eq!(recheck_delay_ns(3), 4_000_000);
     }
 }

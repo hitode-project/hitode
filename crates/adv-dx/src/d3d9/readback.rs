@@ -190,14 +190,7 @@ pub(super) fn lock_internal(
         return outcome;
     }
     if let Some((container, level)) = resources::container_level(env, this.addr()) {
-        return Outcome::Return(resources::texture_lock(
-            env,
-            GuestPtr::new(container),
-            level,
-            output,
-            rect,
-            flags,
-        ));
+        return resources::texture_lock(env, GuestPtr::new(container), level, output, rect, flags);
     }
     let Some(r) = resources::resource(env, this.addr()) else {
         return Outcome::Return(INVALID);

@@ -27,6 +27,9 @@ pub(crate) mod tier1 {
     pub const PROMOTION: u8 = 4;
     #[cfg(native)]
     pub const CHECK_AFTER: u32 = 8;
+    /// Maximum ahead-of-time main-path successor units emitted in one `translate` call.
+    #[cfg(native)]
+    pub const MAX_EAGER_SUCCESSORS: usize = 4;
 }
 
 pub(crate) mod resident {
@@ -49,6 +52,9 @@ pub(crate) mod resident {
     pub const PROBATION: u32 = 256;
     #[cfg(native)]
     pub const CHECKED_FAULTS: u64 = 2;
+    /// Maximum finished optimizations installed in one non-blocking owner run slice.
+    #[cfg(native)]
+    pub const MAX_INSTALLS_PER_RUN: usize = 4;
 
     #[cfg(native)]
     pub fn cut_pays(exits: u64, visits: u64) -> bool {
@@ -128,7 +134,7 @@ pub(crate) mod proved {
 
 pub(crate) mod worker {
     pub const COMPUTATION_SLICE: u32 = 1 << 16;
-    pub const RECALL_GRACE: u32 = 64;
+    pub const RECALL_GRACE: u32 = 8;
     pub const PROOF_STEPS: usize = 128 * 1024;
     pub const PARAMETER_WORDS: usize = 32;
     pub const GATHERED_WORDS: usize = 4096;

@@ -346,7 +346,7 @@ fn restore_operation(env: &Env<'_>, owner: Id) -> Option<Operation> {
         resources: [d.back_buffer?; 2],
     })
 }
-fn follow(
+pub(super) fn follow(
     env: &mut Env<'_>,
     outcome: Outcome,
     then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
@@ -970,21 +970,23 @@ pub(super) fn present_operation(
     deadline: Option<u64>,
     copy: Option<(Id, presentation::Copy)>,
 ) -> Outcome {
-    if crate::text::on(env) {
-        note_present(env, owner, copy.map(|(_, copy)| copy));
-    }
-    let token = token(env, owner);
-    dispatch_now(
-        env,
-        owner,
-        Operation::Present {
+    dirty::flush_all(env, owner, move |env| {
+        if crate::text::on(env) {
+            note_present(env, owner, copy.map(|(_, copy)| copy));
+        }
+        let token = token(env, owner);
+        dispatch_now(
+            env,
             owner,
-            token,
-            surface,
-            deadline,
-            copy,
-        },
-    )
+            Operation::Present {
+                owner,
+                token,
+                surface,
+                deadline,
+                copy,
+            },
+        )
+    })
 }
 
 /// Note for text records that the device shows its back buffer in its window.

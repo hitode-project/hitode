@@ -2021,3 +2021,84 @@ fn guest_win32_factory_creates_a_windowless_composition_chain() {
     }
     assert!(frames.try_recv().is_err());
 }
+
+// spec: GFX-REC-7
+#[test]
+fn batched_download_preserves_multiple_disjoint_dirty_rects() {
+    let mut machine = machine();
+    let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    machine.ext.get_mut::<State>().execution = Some(gpu::Execution::new(gpu));
+    let (device, context) = create(&mut machine, 1, 0, &[0xb000]);
+
+    // 8x8 RGBA8 source texture with distinct per-texel values `y * 8 + x + 1`.
+    let src_pixels: [u32; 64] = std::array::from_fn(|i| 0xff00_0000 | (i as u32 + 1));
+    let src_addr = ARRAY + 64;
+    write_value(&mut machine, src_addr, src_pixels);
+    write_value(
+        &mut machine,
+        ARRAY,
+        D3D11_SUBRESOURCE_DATA {
+            pSysMem: src_addr,
+            SysMemPitch: 32,
+            SysMemSlicePitch: 256,
+        },
+    );
+    let source = texture(&mut machine, device, 0, Bind::SHADER, 0, ARRAY, 8);
+    // Staging texture initialized with sentinel `0xdead_beef`.
+    let staging = texture(&mut machine, device, 3, 0, 0x30000, 0, 8);
+    let mapped = map(&mut machine, context, staging, 3);
+    for row in 0..8u32 {
+        write_value(
+            &mut machine,
+            mapped.pData + row * mapped.RowPitch,
+            [0xdead_beefu32; 8],
+        );
+    }
+    assert_eq!(method(&mut machine, context, 15, &[staging, 0]), 0);
+
+    // Copy three disjoint sub-rectangles into staging so Map(READ) batches all
+    // three dirty rects into one readback submission.
+    let rects: [(u32, u32, u32, u32); 3] = [(0, 0, 2, 2), (5, 1, 3, 2), (2, 5, 4, 2)];
+    for (x, y, w, h) in rects {
+        write_value(
+            &mut machine,
+            DESCRIPTOR,
+            D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + w,
+                bottom: y + h,
+                back: 1,
+            },
+        );
+        assert_eq!(
+            method(
+                &mut machine,
+                context,
+                46,
+                &[staging, 0, x, y, 0, source, 0, DESCRIPTOR]
+            ),
+            0
+        );
+    }
+
+    let mapped = map(&mut machine, context, staging, 1);
+    for y in 0..8u32 {
+        let row: [u32; 8] = GuestPtr::new(mapped.pData + y * mapped.RowPitch)
+            .read(&machine.cpu)
+            .unwrap();
+        for x in 0..8u32 {
+            let inside = rects
+                .iter()
+                .any(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh);
+            let expected = if inside {
+                src_pixels[(y * 8 + x) as usize]
+            } else {
+                0xdead_beef
+            };
+            assert_eq!(row[x as usize], expected, "texel ({x}, {y})");
+        }
+    }
+    assert_eq!(method(&mut machine, context, 15, &[staging, 0]), 0);
+}

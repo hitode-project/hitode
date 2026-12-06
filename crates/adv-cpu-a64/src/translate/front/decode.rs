@@ -15,7 +15,7 @@ use iced_x86::{
     Register,
 };
 use rustc_hash::FxHashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::translate::front::flags::FlagSet;
 
@@ -569,13 +569,37 @@ enum Form {
     Full(Instruction),
 }
 
+/// Immutable decoded form whose [`Summary`] is materialized lazily on a
+/// background compile worker rather than on the execution thread.
+pub(crate) struct SummarySlot {
+    form: Form,
+    pc: u32,
+    summary: OnceLock<Arc<Summary>>,
+}
+
+impl SummarySlot {
+    pub(crate) fn resolve(&self, factory: &mut super::summary::SummaryFactory) -> Arc<Summary> {
+        Arc::clone(self.summary.get_or_init(|| {
+            let instruction = match self.form {
+                Form::Quick(op) => quick_form::instruction(op, self.pc),
+                Form::Full(ins) => ins,
+            };
+            Arc::new(Summary::new(&instruction, &mut factory.inner))
+        }))
+    }
+
+    pub(crate) fn get_cached(&self) -> Option<&Summary> {
+        self.summary.get().map(Arc::as_ref)
+    }
+}
+
 struct Sample {
     form: Form,
     len: u32,
     op: Option<Op>,
     opcode: Option<u16>,
     locked: bool,
-    summary: Option<Arc<Summary>>,
+    summary: Option<Arc<SummarySlot>>,
 }
 
 struct Entry {
@@ -600,13 +624,26 @@ pub(crate) struct DecodeCounts {
 }
 
 /// Instruction snapshots live until a watched source page changes.
-#[derive(Default)]
 pub(crate) struct Decodes {
     pages: FxHashMap<u32, FxHashMap<u32, Entry>>,
     spare_page: FxHashMap<u32, Entry>,
     pending: Vec<(u32, u32)>,
     pub(super) trace_slots: Vec<u16>,
+    factory: iced_x86::InstructionInfoFactory,
     pub counts: DecodeCounts,
+}
+
+impl Default for Decodes {
+    fn default() -> Self {
+        Self {
+            pages: FxHashMap::default(),
+            spare_page: FxHashMap::default(),
+            pending: Vec::new(),
+            trace_slots: Vec::new(),
+            factory: iced_x86::InstructionInfoFactory::new(),
+            counts: DecodeCounts::default(),
+        }
+    }
 }
 
 impl Decodes {
@@ -653,15 +690,17 @@ impl Decodes {
         Some(self.pages.get(&(pc & !0xfff))?.get(&pc)?.span)
     }
 
-    pub(super) fn summaries(&mut self, trace: &super::trace::Trace) -> Vec<Option<Arc<Summary>>> {
-        let mut factory = iced_x86::InstructionInfoFactory::new();
+    pub(super) fn summary_slots(
+        &mut self,
+        trace: &super::trace::Trace,
+    ) -> Vec<Option<Arc<SummarySlot>>> {
+        let pages = &mut self.pages;
         trace
             .insts
             .iter()
             .map(|inst| {
                 let pc = inst.pc;
-                let sample = self
-                    .pages
+                let sample = pages
                     .get_mut(&(pc & !0xfff))?
                     .get_mut(&pc)?
                     .sample
@@ -670,14 +709,33 @@ impl Decodes {
                 if inst.next_pc.wrapping_sub(pc) != sample.len {
                     return None;
                 }
-                let summary = if let Some(summary) = &sample.summary {
-                    summary
-                } else {
-                    let instruction = sample.instruction(pc);
-                    sample
-                        .summary
-                        .insert(Arc::new(Summary::new(&instruction, &mut factory)))
-                };
+                let slot = sample.summary.get_or_insert_with(|| {
+                    Arc::new(SummarySlot {
+                        form: sample.form,
+                        pc,
+                        summary: OnceLock::new(),
+                    })
+                });
+                Some(Arc::clone(slot))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn summaries(&mut self, trace: &super::trace::Trace) -> Vec<Option<Arc<Summary>>> {
+        let slots = self.summary_slots(trace);
+        let factory = &mut self.factory;
+        slots
+            .into_iter()
+            .map(|slot| {
+                let slot = slot?;
+                let summary = slot.summary.get_or_init(|| {
+                    let instruction = match slot.form {
+                        Form::Quick(op) => quick_form::instruction(op, slot.pc),
+                        Form::Full(ins) => ins,
+                    };
+                    Arc::new(Summary::new(&instruction, factory))
+                });
                 Some(Arc::clone(summary))
             })
             .collect()
@@ -687,8 +745,9 @@ impl Decodes {
     /// `reg`. A bound host body follows the call convention and clobbers
     /// EAX, ECX and EDX; an out-of-line call or undecoded instruction
     /// may write any register.
-    pub(super) fn may_write_register(&self, insts: &[super::trace::Inst], reg: u8) -> bool {
-        let mut factory = iced_x86::InstructionInfoFactory::new();
+    pub(super) fn may_write_register(&mut self, insts: &[super::trace::Inst], reg: u8) -> bool {
+        let pages = &self.pages;
+        let factory = &mut self.factory;
         insts.iter().any(|inst| {
             if inst.mode == super::trace::Mode::Real {
                 return true;
@@ -696,7 +755,11 @@ impl Decodes {
             if matches!(inst.op, Op::Body(_)) {
                 return reg < 3;
             }
-            let Some(sample) = self.get(inst.pc) else {
+            let Some(sample) = pages
+                .get(&(inst.pc & !0xfff))
+                .and_then(|page| page.get(&inst.pc))
+                .and_then(|entry| entry.sample.as_ref().ok())
+            else {
                 return true;
             };
             factory

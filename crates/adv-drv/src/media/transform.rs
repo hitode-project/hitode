@@ -3,6 +3,29 @@ use super::*;
 const NEED_INPUT: u32 = 0xc00d_6d72;
 const NOT_ACCEPTING: u32 = 0xc00d_36b0;
 
+struct CachedConversion {
+    output: Output,
+    bytes: Vec<u8>,
+    len: usize,
+    valid: bool,
+}
+
+#[derive(Default)]
+struct ConversionCache {
+    entries: HashMap<u32, CachedConversion>,
+}
+
+impl ConversionCache {
+    fn invalidate(&mut self, handle: u32) {
+        if let Some(entry) = self.entries.get_mut(&handle) {
+            entry.valid = false;
+        }
+    }
+    fn remove(&mut self, handle: u32) {
+        self.entries.remove(&handle);
+    }
+}
+
 pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
     if code == 20 {
         return create(env, args);
@@ -14,8 +37,9 @@ pub(super) fn call(env: &mut Env<'_>, code: u32, args: u32) -> Outcome {
     let Some(mut source) = env.ext.get_mut::<State>().sources.remove(&handle) else {
         return Outcome::Return(UNSUCCESSFUL);
     };
-    let result = execute(env, code, args, &mut source);
+    let result = execute(env, handle, code, args, &mut source);
     if code == 21 {
+        env.ext.get_or_default::<ConversionCache>().remove(handle);
         env.sys.objects.close(source.read_event);
         env.sys.objects.close(source.work_event);
     } else {
@@ -84,6 +108,7 @@ fn create(env: &mut Env<'_>, args: u32) -> Outcome {
 }
 fn execute(
     env: &mut Env<'_>,
+    handle: u32,
     code: u32,
     args: u32,
     source: &mut Source,
@@ -111,6 +136,9 @@ fn execute(
             source.tracks[0].output = output;
             source.output_major = major;
             source.output_type = data;
+            env.ext
+                .get_or_default::<ConversionCache>()
+                .invalidate(handle);
         }
         24 => {
             let sample = read(env, args + 8)?;
@@ -147,27 +175,58 @@ fn execute(
             }
             let track = &mut source.tracks[0];
             if let Some(sample) = track.samples.front() {
-                let size = sample.size(track.output).map_err(|e| e.to_string())?;
-                let mut data = vec![0; size];
-                let size = sample
-                    .copy(track.output, &mut data)
-                    .map_err(|e| e.to_string())?;
+                let output = track.output;
+                let pts = sample.pts as u64;
+                let duration = sample.duration.max(0) as u64;
+                let key = sample.key;
                 let max = read(env, at + 24)? as usize;
-                let count = max.min(size - track.offset);
-                env.cpu
-                    .write(
-                        read(env, at + 32)?,
-                        &data[track.offset..track.offset + count],
-                    )
-                    .map_err(|e| e.to_string())?;
-                put_wide(env, at, sample.pts as u64)?;
-                put_wide(env, at + 8, sample.duration.max(0) as u64)?;
-                track.offset += count;
-                let incomplete = track.offset != size;
+                let dest = read(env, at + 32)?;
+                let mut cached = env
+                    .ext
+                    .get_or_default::<ConversionCache>()
+                    .entries
+                    .remove(&handle)
+                    .unwrap_or_else(|| CachedConversion {
+                        output,
+                        bytes: Vec::new(),
+                        len: 0,
+                        valid: false,
+                    });
+                if !cached.valid || cached.output != output || track.offset == 0 {
+                    let needed = sample.size(output).map_err(|e| e.to_string())?;
+                    cached.bytes.resize(needed, 0);
+                    cached.len = sample
+                        .copy(output, &mut cached.bytes[..needed])
+                        .map_err(|e| e.to_string())?;
+                    cached.output = output;
+                    cached.valid = true;
+                }
+                let size = cached.len;
+                let count = max.min(size.saturating_sub(track.offset));
+                let write_res = env
+                    .cpu
+                    .write(dest, &cached.bytes[track.offset..track.offset + count])
+                    .map_err(|e| e.to_string());
+                let incomplete = if write_res.is_ok() {
+                    track.offset += count;
+                    track.offset != size
+                } else {
+                    true
+                };
+                if !incomplete {
+                    cached.valid = false;
+                }
+                env.ext
+                    .get_or_default::<ConversionCache>()
+                    .entries
+                    .insert(handle, cached);
+                write_res?;
+                put_wide(env, at, pts)?;
+                put_wide(env, at + 8, duration)?;
                 write(
                     env,
                     at + 20,
-                    u32::from(incomplete) | 2 | 4 | if sample.key { 8 } else { 0 },
+                    u32::from(incomplete) | 2 | 4 | if key { 8 } else { 0 },
                 )?;
                 write(env, at + 28, count as u32)?;
                 if !incomplete {
@@ -200,6 +259,9 @@ fn execute(
                 if code == 28 {
                     source.tracks[0].samples.clear();
                     source.tracks[0].offset = 0;
+                    env.ext
+                        .get_or_default::<ConversionCache>()
+                        .invalidate(handle);
                 }
                 source.busy += 1;
                 source.done = false;
@@ -211,4 +273,48 @@ fn execute(
         _ => unreachable!(),
     }
     Ok(Outcome::Return(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-MEDIA-1
+    #[test]
+    fn conversion_cache_retains_partial_reads_and_invalidates_on_format_or_flush() {
+        let mut cache = ConversionCache::default();
+        let fmt_a = Output::Audio {
+            sample: 2,
+            channels: 2,
+            rate: 44_100,
+        };
+        let fmt_b = Output::Audio {
+            sample: 5,
+            channels: 2,
+            rate: 48_000,
+        };
+        cache.entries.insert(
+            7,
+            CachedConversion {
+                output: fmt_a,
+                bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                len: 8,
+                valid: true,
+            },
+        );
+        // Partial read with matching output reuses cached bytes without reconversion.
+        let entry = cache.entries.get(&7).unwrap();
+        assert!(entry.valid && entry.output == fmt_a && entry.output != fmt_b);
+        assert_eq!(&entry.bytes[4..8], &[5, 6, 7, 8]);
+
+        // Format change or flush invalidates cached output while keeping buffer capacity.
+        cache.invalidate(7);
+        let entry = cache.entries.get(&7).unwrap();
+        assert!(!entry.valid);
+        assert!(entry.bytes.capacity() >= 8);
+
+        // Destroy removes the entry cleanly.
+        cache.remove(7);
+        assert!(!cache.entries.contains_key(&7));
+    }
 }

@@ -161,10 +161,14 @@ impl Backing {
         Ok(Self::Image(image))
     }
 
-    pub fn view(&self, gpu: &Gpu, view: &View) -> Result<ImageView, Error> {
+    pub fn view_staged(
+        &self,
+        gpu: &Gpu,
+        view: &View,
+    ) -> Result<(ImageView, Vec<blocks::StagedUpload>), Error> {
         let image = match self {
             Self::Image(image) => image,
-            Self::Blocks(blocks) => return blocks.view(gpu, view),
+            Self::Blocks(blocks) => return blocks.view_staged(gpu, view),
             Self::Buffer(_) | Self::Constant(_) => return Err(Error::InvalidArgument),
         };
         let format = if view.format() == 65 && view.kind() != ViewKind::ShaderResource {
@@ -179,7 +183,7 @@ impl Backing {
         } else {
             backing_format(gpu.device().caps(), view.format()).ok_or(Error::InvalidArgument)?
         };
-        image_view(image, view, format)
+        Ok((image_view(image, view, format)?, Vec::new()))
     }
 
     pub fn upload_texture(
@@ -647,14 +651,18 @@ pub fn upload(gpu: &Gpu, bytes: &[u8], usage: BufferUsage, size: u64) -> Result<
         label: "D3D11 captured data",
     })?;
     let mapping = buffer.mapped().unwrap();
+    let dst = mapping.cast::<u8>().as_ptr();
+    let copy_len = bytes.len().min(size as usize);
+    let tail = (size as usize).saturating_sub(copy_len);
     // SAFETY: This is a newly allocated upload buffer. Its mapping is at least
     // size bytes, and no GPU command or other thread has received it yet.
     unsafe {
-        mapping.cast::<u8>().as_ptr().write_bytes(0, size as usize);
-        mapping
-            .cast::<u8>()
-            .as_ptr()
-            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        if copy_len != 0 {
+            dst.copy_from_nonoverlapping(bytes.as_ptr(), copy_len);
+        }
+        if tail != 0 {
+            dst.add(copy_len).write_bytes(0, tail);
+        }
     }
     #[cfg(feature = "d3d9-counters")]
     gpu.count_upload(size + bytes.len() as u64);

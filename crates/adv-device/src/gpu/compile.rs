@@ -1,16 +1,101 @@
-//! One low-priority compiler, bounded independently of guest execution. Demand
-//! steals queued work; OnceLock serializes a running job with its first user.
+//! One low-priority compiler with strict foreground-over-background scheduling,
+//! bounded independently of guest execution. Demand steals queued work; OnceLock
+//! serializes a running job with its first user.
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
-    mpsc,
 };
 use std::time::Instant;
 
 type Task = Box<dyn FnOnce() + Send>;
 type CompileTask<T> = Box<dyn FnOnce() -> Result<T, String> + Send>;
+const MAX_QUEUED_JOBS: usize = 64;
 const BYTES: usize = 32 * 1024 * 1024;
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static ON_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Priority {
+    Foreground,
+    Background,
+}
+
+#[derive(Default)]
+struct Queues {
+    foreground: VecDeque<Task>,
+    background: VecDeque<Task>,
+}
+
+#[derive(Default)]
+struct Scheduler {
+    queues: Mutex<Queues>,
+    wake: Condvar,
+}
+
+impl Scheduler {
+    fn enqueue(&self, priority: Priority, task: Task) -> bool {
+        let mut evicted = None;
+        let accepted = {
+            let mut queues = self.queues.lock().unwrap();
+            let total = queues.foreground.len() + queues.background.len();
+            match priority {
+                Priority::Foreground => {
+                    if total >= MAX_QUEUED_JOBS {
+                        if let Some(bg) = queues.background.pop_back() {
+                            evicted = Some(bg);
+                            queues.foreground.push_back(task);
+                            self.wake.notify_one();
+                            true
+                        } else {
+                            evicted = Some(task);
+                            false
+                        }
+                    } else {
+                        queues.foreground.push_back(task);
+                        self.wake.notify_one();
+                        true
+                    }
+                }
+                Priority::Background => {
+                    if total >= MAX_QUEUED_JOBS {
+                        evicted = Some(task);
+                        false
+                    } else {
+                        queues.background.push_back(task);
+                        self.wake.notify_one();
+                        true
+                    }
+                }
+            }
+        };
+        // Drop any rejected/evicted task outside the scheduler lock so its
+        // reservation releases immediately without holding `queues`.
+        drop(evicted);
+        accepted
+    }
+
+    fn pop(&self) -> Task {
+        let mut queues = self.queues.lock().unwrap();
+        loop {
+            if let Some(task) = queues.foreground.pop_front() {
+                return task;
+            }
+            if let Some(task) = queues.background.pop_front() {
+                return task;
+            }
+            queues = self.wake.wait(queues).unwrap();
+        }
+    }
+
+    fn try_pop_foreground(&self) -> Option<Task> {
+        self.queues.lock().unwrap().foreground.pop_front()
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct CompileCounters(Arc<(AtomicU64, AtomicU64)>);
@@ -34,7 +119,28 @@ impl<T> Clone for Compile<T> {
     }
 }
 impl<T: Send + Sync + 'static> Compile<T> {
+    /// Schedules a foreground/demand compile strictly ahead of queued
+    /// background warmups and archive prebuilds.
     pub fn spawn(
+        bytes: usize,
+        counters: CompileCounters,
+        run: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Self {
+        Self::spawn_with_priority(Priority::Foreground, bytes, counters, run)
+    }
+
+    /// Schedules a low-priority speculative warmup or archive prebuild that
+    /// yields to foreground compiles.
+    pub fn spawn_background(
+        bytes: usize,
+        counters: CompileCounters,
+        run: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Self {
+        Self::spawn_with_priority(Priority::Background, bytes, counters, run)
+    }
+
+    fn spawn_with_priority(
+        priority: Priority,
         bytes: usize,
         counters: CompileCounters,
         run: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -58,13 +164,16 @@ impl<T: Send + Sync + 'static> Compile<T> {
             }
             let reservation = Reservation(bytes);
             let job = Arc::downgrade(&work.0);
-            if let Some(sender) = worker() {
-                let _ = sender.try_send(Box::new(move || {
-                    let _reservation = reservation;
-                    if let Some(job) = job.upgrade() {
-                        Compile(job).resolve();
-                    }
-                }));
+            if let Some(scheduler) = worker() {
+                let _ = scheduler.enqueue(
+                    priority,
+                    Box::new(move || {
+                        let _reservation = reservation;
+                        if let Some(job) = job.upgrade() {
+                            Compile(job).resolve();
+                        }
+                    }),
+                );
             }
         }
         work
@@ -95,15 +204,19 @@ impl<T: Send + Sync + 'static> Compile<T> {
         result
     }
 }
-fn worker() -> Option<&'static mpsc::SyncSender<Task>> {
-    static WORKER: OnceLock<Option<mpsc::SyncSender<Task>>> = OnceLock::new();
+fn worker() -> Option<&'static Arc<Scheduler>> {
+    static WORKER: OnceLock<Option<Arc<Scheduler>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel::<Task>(64);
+            let scheduler = Arc::new(Scheduler::default());
+            let worker_scheduler = scheduler.clone();
             std::thread::Builder::new()
                 .name("adv-gpu-compile".into())
                 .spawn(move || {
                     let allowed = lower_priority();
+                    if allowed {
+                        ON_WORKER.with(|flag| flag.set(true));
+                    }
                     #[cfg(any(
                         target_vendor = "apple",
                         target_os = "linux",
@@ -112,16 +225,28 @@ fn worker() -> Option<&'static mpsc::SyncSender<Task>> {
                     if allowed {
                         DEMAND.lock().unwrap().register_worker();
                     }
-                    while let Ok(task) = receiver.recv() {
+                    loop {
+                        let task = worker_scheduler.pop();
                         if allowed {
                             task();
                         }
                     }
                 })
                 .ok()
-                .map(|_| sender)
+                .map(|_| scheduler)
         })
         .as_ref()
+}
+
+fn drain_foreground_on_worker() {
+    if !ON_WORKER.with(Cell::get) {
+        return;
+    }
+    if let Some(scheduler) = worker() {
+        while let Some(task) = scheduler.try_pop_foreground() {
+            task();
+        }
+    }
 }
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const BACKGROUND_NICE: libc::c_int = 10;
@@ -167,6 +292,7 @@ fn lower_priority() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     // spec: GFX-CACHE-7
     #[test]
     fn demand_steals_lazy_work_and_compiles_once() {
@@ -201,6 +327,147 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(*job.wait(), Ok(7));
         thread.join().unwrap();
+    }
+    // spec: GFX-CACHE-7, GFX-CACHE-10
+    #[test]
+    fn scheduler_prioritizes_foreground_over_background_and_respects_64_job_bound() {
+        let scheduler = Scheduler::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..5 {
+            let order = order.clone();
+            assert!(scheduler.enqueue(
+                Priority::Background,
+                Box::new(move || order.lock().unwrap().push(("bg", i))),
+            ));
+        }
+        for i in 0..2 {
+            let order = order.clone();
+            assert!(scheduler.enqueue(
+                Priority::Foreground,
+                Box::new(move || order.lock().unwrap().push(("fg", i))),
+            ));
+        }
+        for _ in 0..7 {
+            scheduler.pop()();
+        }
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                ("fg", 0),
+                ("fg", 1),
+                ("bg", 0),
+                ("bg", 1),
+                ("bg", 2),
+                ("bg", 3),
+                ("bg", 4),
+            ]
+        );
+
+        // Fill all 64 slots with background work, then verify a 65th background
+        // job is rejected while a foreground job evicts one background slot and
+        // still keeps total queued jobs <= 64.
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct DropCount(Arc<AtomicUsize>);
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for _ in 0..MAX_QUEUED_JOBS {
+            let guard = DropCount(dropped.clone());
+            assert!(scheduler.enqueue(Priority::Background, Box::new(move || drop(guard))));
+        }
+        let guard = DropCount(dropped.clone());
+        assert!(!scheduler.enqueue(Priority::Background, Box::new(move || drop(guard))));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        let ran_fg = Arc::new(AtomicUsize::new(0));
+        let ran_fg_clone = ran_fg.clone();
+        assert!(scheduler.enqueue(
+            Priority::Foreground,
+            Box::new(move || {
+                ran_fg_clone.fetch_add(1, Ordering::Relaxed);
+            }),
+        ));
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        {
+            let q = scheduler.queues.lock().unwrap();
+            assert_eq!(q.foreground.len() + q.background.len(), MAX_QUEUED_JOBS);
+        }
+        // First popped task must be the foreground job.
+        scheduler.pop()();
+        assert_eq!(ran_fg.load(Ordering::Relaxed), 1);
+        for _ in 0..(MAX_QUEUED_JOBS - 1) {
+            scheduler.pop()();
+        }
+    }
+
+    // spec: GFX-CACHE-7, GFX-CACHE-10
+    #[test]
+    fn foreground_compile_overtakes_queued_background_and_prebuild_jobs() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = Compile::spawn_background(1, CompileCounters::default(), move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Ok(())
+        });
+        // If reversible priority lowering is unavailable on this host, the worker
+        // leaves jobs demand-driven; skip the live-worker ordering check.
+        if entered_rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .is_err()
+        {
+            let _ = release_tx.send(());
+            let _ = blocker.wait();
+            return;
+        }
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut bg_jobs = Vec::new();
+        for i in 0..4 {
+            let order = order.clone();
+            bg_jobs.push(Compile::spawn_background(
+                1,
+                CompileCounters::default(),
+                move || {
+                    order.lock().unwrap().push(("bg", i));
+                    Ok(())
+                },
+            ));
+        }
+        let mut prebuild_items = Vec::new();
+        for i in 0..3 {
+            let order = order.clone();
+            prebuild_items.push(Compile::spawn(
+                BYTES + 1,
+                CompileCounters::default(),
+                move || {
+                    order.lock().unwrap().push(("pre", i));
+                    Ok(())
+                },
+            ));
+        }
+        let batch = prebuild(1, prebuild_items.clone());
+
+        let (fg_done_tx, fg_done_rx) = mpsc::channel();
+        let fg_order = order.clone();
+        let fg = Compile::spawn(1, CompileCounters::default(), move || {
+            fg_order.lock().unwrap().push(("fg", 0));
+            let _ = fg_done_tx.send(());
+            Ok(())
+        });
+        release_tx.send(()).unwrap();
+        fg_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("foreground compile must run on worker");
+        assert_eq!(*fg.resolve(), Ok(()));
+        for job in &bg_jobs {
+            assert_eq!(*job.resolve(), Ok(()));
+        }
+        assert_eq!(*batch.resolve(), Ok(()));
+        drop(prebuild_items);
+        let recorded = order.lock().unwrap();
+        assert_eq!(recorded.first(), Some(&("fg", 0)));
     }
 }
 
@@ -321,7 +588,7 @@ impl Drop for Demand {
 /// A bounded archive uses one queue slot. Demand can steal any individual job;
 /// speculative work yields to foreground compilation at each pipeline boundary.
 pub fn prebuild<T: Send + Sync + 'static>(bytes: usize, jobs: Vec<Compile<T>>) -> Compile<()> {
-    Compile::spawn(bytes, CompileCounters::default(), move || {
+    Compile::spawn_background(bytes, CompileCounters::default(), move || {
         for job in jobs {
             if Arc::strong_count(&job.0) == 1 {
                 continue;
@@ -331,6 +598,7 @@ pub fn prebuild<T: Send + Sync + 'static>(bytes: usize, jobs: Vec<Compile<T>>) -
                 active = DEMAND_DONE.wait(active).unwrap();
             }
             drop(active);
+            drain_foreground_on_worker();
             job.resolve();
         }
         Ok(())

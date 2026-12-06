@@ -71,12 +71,47 @@ impl Surface {
                 .collect(),
         ))
     }
+    pub fn read_pixels_into(
+        &self,
+        memory: &dyn SurfaceMemory,
+        x: u32,
+        y: u32,
+        width: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if x.checked_add(width).is_none_or(|end| end > self.width) || y >= self.height {
+            return Err("pixel range outside surface".into());
+        }
+        let raw = memory.read(self.row(x, y), self.span(x, width) as usize)?;
+        out.clear();
+        if !self.format.packed() {
+            out.extend_from_slice(&raw);
+            return Ok(());
+        }
+        let offset = x % (8 / self.format.bits());
+        out.reserve(width as usize);
+        for i in 0..width {
+            out.push(self.format.index(&raw, offset + i));
+        }
+        Ok(())
+    }
     pub fn write_pixels(
         &self,
         memory: &mut dyn SurfaceMemory,
         x: u32,
         y: u32,
         pixels: &[u8],
+    ) -> Result<(), String> {
+        let mut scratch = Vec::new();
+        self.write_pixels_with_scratch(memory, x, y, pixels, &mut scratch)
+    }
+    pub fn write_pixels_with_scratch(
+        &self,
+        memory: &mut dyn SurfaceMemory,
+        x: u32,
+        y: u32,
+        pixels: &[u8],
+        scratch: &mut Vec<u8>,
     ) -> Result<(), String> {
         let width = u32::try_from(pixels.len() / self.format.bytes() as usize)
             .map_err(|_| "pixel range overflow")?;
@@ -92,12 +127,15 @@ impl Surface {
         let address = self.row(x, y);
         let len = self.span(x, width) as usize;
         memory.writable(address, len)?;
-        let mut raw = memory.read(address, len)?.into_owned();
+        let raw = memory.read(address, len)?;
+        scratch.clear();
+        scratch.extend_from_slice(&raw);
+        drop(raw);
         let offset = x % (8 / self.format.bits());
         for (i, &value) in pixels.iter().enumerate() {
-            self.format.put_index(&mut raw, offset + i as u32, value);
+            self.format.put_index(scratch, offset + i as u32, value);
         }
-        memory.write(address, &raw)
+        memory.write(address, scratch)
     }
 }
 

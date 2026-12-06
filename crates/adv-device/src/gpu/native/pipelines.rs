@@ -36,14 +36,15 @@ use gpu::compile::{self, Compile, CompileCounters};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const MAX_PIPELINES: usize = 512;
+const MAX_PIPELINES: usize = 2048;
+const MAX_ARCHIVE_RECIPES: usize = 512;
 const ARCHIVE_LIMIT: usize = 8 << 20;
 const ARCHIVE_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const MAGIC: &[u8; 8] = b"ADVNAT01";
@@ -145,7 +146,7 @@ struct Key {
     textures: arrayvec::ArrayVec<(bool, u8), 20>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ModernKey {
     state: [u64; 4],
     topology: p::Topology,
@@ -155,17 +156,7 @@ struct ModernKey {
     color_slots: Option<u8>,
     depth: Option<Format>,
     samples: u32,
-}
-
-struct JobDigest(Sha256);
-impl Hasher for JobDigest {
-    fn finish(&self) -> u64 {
-        u64::from_le_bytes(self.0.clone().finalize()[..8].try_into().unwrap())
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
+    sample_mask: u32,
 }
 
 struct LruCache<K, V> {
@@ -239,7 +230,7 @@ impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
 struct SaveRequest {
     path: PathBuf,
     identity: String,
-    recipes: VecDeque<Recipe>,
+    recipes: VecDeque<Arc<Recipe>>,
     cache: Arc<p::PipelineCache>,
     persisted: Arc<AtomicU64>,
 }
@@ -346,7 +337,7 @@ fn wait_archive_save(path: &Path) {
 pub(super) struct Pipelines {
     /// Looked up on every draw, so it uses a fast hasher inside `LruCache`.
     entries: LruCache<Key, (RenderPipeline, [u8; 32], bool)>,
-    modern_lru: LruCache<[u8; 32], ()>,
+    modern_entries: LruCache<ModernKey, RenderPipeline>,
     jobs: Arc<Mutex<HashMap<[u8; 32], PipelineJob>>>,
     anticipated: u64,
     cache_hits: u64,
@@ -362,7 +353,8 @@ pub(super) struct Pipelines {
     persisted: Arc<AtomicU64>,
 }
 
-// Task, unclaimed speculative recipe bytes, and creation-time origin.
+pub(super) type PipelineJobs = Arc<Mutex<HashMap<[u8; 32], PipelineJob>>>;
+pub(super) type OpenedCache = (PipelineJobs, Option<Arc<p::PipelineCache>>);
 pub(super) type PipelineJob = (Compile<Result<Built, Error>>, Option<usize>, bool);
 
 /// Creation-time pipeline state and the same job table used by draws.
@@ -424,9 +416,9 @@ impl Compiler {
             }
             // Speculation does not write the persistent driver cache. Only
             // recipes actually demanded by a draw reach the archive.
-            let task = job(
+            let task = speculative_job(
                 &self.device,
-                recipe,
+                Arc::new(recipe),
                 None,
                 self.counters.clone(),
                 encoded.len(),
@@ -442,7 +434,7 @@ impl Pipelines {
     fn with_capacity(capacity: usize) -> Self {
         let mut pipelines = Self::default();
         pipelines.entries = LruCache::new(capacity);
-        pipelines.modern_lru = LruCache::new(capacity);
+        pipelines.modern_entries = LruCache::new(capacity);
         pipelines
     }
     pub fn modern(
@@ -463,99 +455,81 @@ impl Pipelines {
             color_slots: draw.color_slots,
             depth: draw.depth.as_ref().map(|d| d.view.format()),
             samples: draw.samples,
+            sample_mask: draw.sample_mask,
         };
-        let mut digest = JobDigest(Sha256::new_with_prefix(b"modern pipeline"));
-        key.hash(&mut digest);
-        if draw.sample_mask != u32::MAX {
-            draw.sample_mask.hash(&mut digest);
+        if let Some(pipeline) = self.modern_entries.get(&key) {
+            self.cache_hits += 1;
+            return Ok(pipeline.clone());
         }
-        let hash = digest.0.finalize().into();
-        let (task, per_sample_uav_shader) = {
-            let mut jobs = self.jobs.lock().unwrap();
-            if let Some((task, _, _)) = jobs.get(&hash) {
-                self.modern_lru.get(&hash);
-                self.cache_hits += 1;
-                (task.clone(), None)
-            } else {
-                if draw.inexact_sample_mask {
-                    self.inexact_sample_mask_pipelines += 1;
-                    log::warn!(
-                        "Metal output-merger mask {:#010x} at {} samples can change pixel input coverage, UAV effects or early depth/stencil writes",
-                        draw.sample_mask,
-                        draw.samples,
-                    );
-                }
-                let vertex = draw.vertex.clone();
-                let per_sample_uav_shader = draw
-                    .fragment
-                    .as_ref()
-                    .filter(|shader| shader.has_per_sample_uav_effects())
-                    .map(|shader| shader.identity());
-                let fragment = draw.fragment.clone();
-                let device = device.clone();
-                let cache = self.cache.clone();
-                let primitive = draw.primitive;
-                let colors = draw
-                    .colors
-                    .iter()
-                    .map(|c| p::ColorTarget {
-                        format: c.view.format(),
-                        blend: c.blend,
-                        write_mask: c.write_mask,
-                    })
-                    .collect();
-                let depth_stencil = draw.depth.as_ref().map(|d| p::DepthStencil {
-                    format: d.view.format(),
-                    ..d.state
-                });
-                let samples = draw.samples;
-                let sample_mask = draw.sample_mask;
-                let alpha_to_coverage = draw.alpha_to_coverage;
-                let color_slots = draw.color_slots;
-                let task = Compile::spawn(0, self.counters.clone(), move || {
-                    let built = device.guard_guest_pipeline(|| {
-                        let desc = p::RenderPipelineDesc {
-                            vertex: vertex.entry(&device)?,
-                            fragment: fragment.as_ref().map(|f| f.entry(&device)).transpose()?,
-                            bindings: vertex
-                                .layout()
-                                .chain(fragment.iter().flat_map(|f| f.layout()))
-                                .collect(),
-                            primitive,
-                            colors,
-                            depth_stencil,
-                            samples,
-                            sample_mask,
-                            alpha_to_coverage,
-                            label: "modern render pipeline",
-                        };
-                        let (identity, pipeline) = match color_slots {
-                            Some(slots) => (
-                                device.pipeline_identity_slots(&desc, slots),
-                                device.create_render_pipeline_slots(
-                                    &desc,
-                                    slots,
-                                    cache.as_deref(),
-                                )?,
-                            ),
-                            None => (
-                                device.pipeline_identity(&desc),
-                                device.create_render_pipeline(&desc, cache.as_deref())?,
-                            ),
-                        };
-                        Ok(Built { identity, pipeline })
-                    });
-                    Ok(built.map_err(gpu_error))
-                });
-                if let Some((evicted, ())) = self.modern_lru.insert(hash, ()) {
-                    jobs.remove(&evicted);
-                }
-                jobs.insert(hash, (task.clone(), None, false));
-                self.misses += 1;
-                (task, per_sample_uav_shader)
-            }
-        };
+        if draw.inexact_sample_mask {
+            self.inexact_sample_mask_pipelines += 1;
+            log::warn!(
+                "Metal output-merger mask {:#010x} at {} samples can change pixel input coverage, UAV effects or early depth/stencil writes",
+                draw.sample_mask,
+                draw.samples,
+            );
+        }
+        let vertex = draw.vertex.clone();
+        let per_sample_uav_shader = draw
+            .fragment
+            .as_ref()
+            .filter(|shader| shader.has_per_sample_uav_effects())
+            .map(|shader| shader.identity());
+        let fragment = draw.fragment.clone();
+        let device = device.clone();
+        let cache = self.cache.clone();
+        let primitive = draw.primitive;
+        let colors = draw
+            .colors
+            .iter()
+            .map(|c| p::ColorTarget {
+                format: c.view.format(),
+                blend: c.blend,
+                write_mask: c.write_mask,
+            })
+            .collect();
+        let depth_stencil = draw.depth.as_ref().map(|d| p::DepthStencil {
+            format: d.view.format(),
+            ..d.state
+        });
+        let samples = draw.samples;
+        let sample_mask = draw.sample_mask;
+        let alpha_to_coverage = draw.alpha_to_coverage;
+        let color_slots = draw.color_slots;
+        let task = Compile::spawn(0, self.counters.clone(), move || {
+            let built = device.guard_guest_pipeline(|| {
+                let desc = p::RenderPipelineDesc {
+                    vertex: vertex.entry(&device)?,
+                    fragment: fragment.as_ref().map(|f| f.entry(&device)).transpose()?,
+                    bindings: vertex
+                        .layout()
+                        .chain(fragment.iter().flat_map(|f| f.layout()))
+                        .collect(),
+                    primitive,
+                    colors,
+                    depth_stencil,
+                    samples,
+                    sample_mask,
+                    alpha_to_coverage,
+                    label: "modern render pipeline",
+                };
+                let (identity, pipeline) = match color_slots {
+                    Some(slots) => (
+                        device.pipeline_identity_slots(&desc, slots),
+                        device.create_render_pipeline_slots(&desc, slots, cache.as_deref())?,
+                    ),
+                    None => (
+                        device.pipeline_identity(&desc),
+                        device.create_render_pipeline(&desc, cache.as_deref())?,
+                    ),
+                };
+                Ok(Built { identity, pipeline })
+            });
+            Ok(built.map_err(gpu_error))
+        });
+        self.misses += 1;
         let pipeline = task.wait().clone().map_err(Error::Device)??.pipeline;
+        self.modern_entries.insert(key, pipeline.clone());
         if let Some(hash) = per_sample_uav_shader {
             self.per_sample_uav_pipelines += 1;
             log::warn!(
@@ -695,7 +669,8 @@ impl Pipelines {
         key: Key,
         recipe: Recipe,
     ) -> Result<RenderPipeline, Error> {
-        let encoded = serde_json::to_vec(&recipe).unwrap();
+        let recipe = Arc::new(recipe);
+        let encoded = serde_json::to_vec(&*recipe).unwrap();
         let recipe_key: [u8; 32] = Sha256::digest(&encoded).into();
         let (task, anticipated) = {
             let mut jobs = self.jobs.lock().unwrap();
@@ -753,7 +728,7 @@ impl Pipelines {
         // The archive is a best-effort cache; a failed write only costs compiles.
         let _ = self.flush();
         self.jobs = Default::default();
-        self.modern_lru.clear();
+        self.modern_entries.clear();
         self.batch = None;
         self.cache = None;
         self.store = None;
@@ -847,13 +822,9 @@ impl Pipelines {
     pub(super) fn counters(&self) -> CompileCounters {
         self.counters.clone()
     }
-    pub(super) fn open_cache(
-        &mut self,
-        device: &Device,
-        directory: Option<&Path>,
-    ) -> Arc<Mutex<HashMap<[u8; 32], PipelineJob>>> {
+    pub(super) fn open_cache(&mut self, device: &Device, directory: Option<&Path>) -> OpenedCache {
         self.open(device, directory);
-        self.jobs.clone()
+        (self.jobs.clone(), self.cache.clone())
     }
     pub(super) fn flush_cache(&mut self) -> std::io::Result<()> {
         self.flush()
@@ -888,13 +859,25 @@ pub(super) struct Built {
 }
 fn job(
     device: &Device,
-    recipe: Recipe,
+    recipe: Arc<Recipe>,
     cache: Option<Arc<p::PipelineCache>>,
     counters: CompileCounters,
     bytes: usize,
 ) -> Compile<Result<Built, Error>> {
     let device = device.clone();
     Compile::spawn(bytes, counters, move || {
+        Ok(build(&device, &recipe, cache.as_deref()))
+    })
+}
+fn speculative_job(
+    device: &Device,
+    recipe: Arc<Recipe>,
+    cache: Option<Arc<p::PipelineCache>>,
+    counters: CompileCounters,
+    bytes: usize,
+) -> Compile<Result<Built, Error>> {
+    let device = device.clone();
+    Compile::spawn_background(bytes, counters, move || {
         Ok(build(&device, &recipe, cache.as_deref()))
     })
 }
@@ -965,10 +948,13 @@ impl Gpu {
         }
     }
     pub fn set_pipeline_cache_directory(&mut self, directory: Option<&Path>) {
-        self.pipeline_jobs = self
+        let (jobs, cache) = self
             .execution
             .worker
             .set_pipeline_cache_directory(self.facade_id, directory.map(Path::to_path_buf));
+        self.pipeline_jobs = jobs;
+        self.pipeline_cache = cache;
+        self.compute_cache.borrow_mut().clear_pipelines();
     }
     pub fn flush_pipeline_cache(&mut self) -> std::io::Result<()> {
         self.execution.worker.flush_pipeline_cache(self.facade_id)
@@ -978,14 +964,14 @@ impl Gpu {
 struct Archive {
     path: PathBuf,
     identity: String,
-    recipes: VecDeque<Recipe>,
+    recipes: VecDeque<Arc<Recipe>>,
     identities: HashMap<[u8; 32], Option<u64>>,
     order: VecDeque<[u8; 32]>,
     sizes: VecDeque<usize>,
     bytes: usize,
 }
 impl Archive {
-    fn remember(&mut self, recipe: Recipe, key: [u8; 32], size: usize, identity: u64) -> bool {
+    fn remember(&mut self, recipe: Arc<Recipe>, key: [u8; 32], size: usize, identity: u64) -> bool {
         if let Some(stored) = self.identities.get_mut(&key) {
             *stored = Some(identity);
             return false;
@@ -998,7 +984,7 @@ impl Archive {
         {
             return false;
         }
-        while self.recipes.len() == MAX_PIPELINES || self.bytes + size > ARCHIVE_LIMIT / 2 {
+        while self.recipes.len() == MAX_ARCHIVE_RECIPES || self.bytes + size > ARCHIVE_LIMIT / 2 {
             self.recipes.pop_front().unwrap();
             self.identities.remove(&self.order.pop_front().unwrap());
             self.bytes -= self.sizes.pop_front().unwrap();
@@ -1015,11 +1001,17 @@ impl Archive {
 struct Disk {
     version: u32,
     identity: String,
-    recipes: VecDeque<Recipe>,
+    recipes: VecDeque<Arc<Recipe>>,
+}
+#[derive(Serialize)]
+struct DiskRef<'a> {
+    version: u32,
+    identity: &'a str,
+    recipes: &'a VecDeque<Arc<Recipe>>,
 }
 const ARCHIVE_VERSION: u32 = 3;
 const ARCHIVE_HEADER: usize = 8 + 32 + 4;
-fn load_archive(path: &Path, identity: &str) -> Option<(VecDeque<Recipe>, Vec<u8>)> {
+fn load_archive(path: &Path, identity: &str) -> Option<(VecDeque<Arc<Recipe>>, Vec<u8>)> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -1044,7 +1036,7 @@ fn load_archive(path: &Path, identity: &str) -> Option<(VecDeque<Recipe>, Vec<u8
     let disk: Disk = serde_json::from_slice(&bytes[ARCHIVE_HEADER..meta_end]).ok()?;
     if disk.version != ARCHIVE_VERSION
         || disk.identity != identity
-        || disk.recipes.len() > MAX_PIPELINES
+        || disk.recipes.len() > MAX_ARCHIVE_RECIPES
         || disk.recipes.iter().any(|r| !valid_recipe(r))
     {
         return None;
@@ -1097,15 +1089,15 @@ fn valid_recipe(recipe: &Recipe) -> bool {
 fn save_archive(
     path: &Path,
     identity: &str,
-    recipes: &VecDeque<Recipe>,
+    recipes: &VecDeque<Arc<Recipe>>,
     cache: &p::PipelineCache,
     sync: bool,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    let meta = serde_json::to_vec(&Disk {
+    let meta = serde_json::to_vec(&DiskRef {
         version: ARCHIVE_VERSION,
-        identity: identity.to_owned(),
-        recipes: recipes.clone(),
+        identity,
+        recipes,
     })?;
     let driver = cache.serialize().map_err(std::io::Error::other)?;
     let meta_len = u32::try_from(meta.len()).map_err(|_| std::io::ErrorKind::InvalidData)?;
@@ -2386,7 +2378,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
             .iter_mut()
             .find(|r| matches!(r.kind, Kind::Program { .. }))
             .unwrap();
-        let mut bordered = program.clone();
+        let mut bordered = (**program).clone();
         if let Kind::Program { modes, .. } = &mut bordered.kind {
             modes.fill(3 | BORDER_SAMPLING);
         }
@@ -2394,7 +2386,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
             valid_recipe(&bordered),
             "border sampling survives the archive"
         );
-        let Kind::Program { source, .. } = &mut program.kind else {
+        let Kind::Program { source, .. } = &mut Arc::make_mut(program).kind else {
             unreachable!()
         };
         *source = "invalid WGSL".into();
@@ -2546,7 +2538,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
             SaveRequest {
                 path: path.clone(),
                 identity: "id".into(),
-                recipes: VecDeque::from([recipe(1)]),
+                recipes: VecDeque::from([Arc::new(recipe(1))]),
                 cache: cache.clone(),
                 persisted: Arc::new(AtomicU64::new(0)),
             },
@@ -2559,7 +2551,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
             SaveRequest {
                 path: path.clone(),
                 identity: "id".into(),
-                recipes: VecDeque::from([recipe(1), recipe(2)]),
+                recipes: VecDeque::from([Arc::new(recipe(1)), Arc::new(recipe(2))]),
                 cache,
                 persisted: Arc::new(AtomicU64::new(0)),
             },

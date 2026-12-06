@@ -9,7 +9,10 @@ use adv_gpu::pipeline::{self as p, BindingKind, Stages};
 use adv_gpu::shader::{ShaderDesc, Source, Stage};
 use adv_gpu::{Buffer, ImageView, Rect, Sampler};
 use arrayvec::ArrayVec;
+use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
+use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -106,12 +109,137 @@ impl<T, const N: usize, const M: usize> From<[T; M]> for Slots<T, N> {
 
 pub struct ModernShader {
     identity: u64,
+    shader_identity: u64,
+    content_hash: [u8; 32],
     module: naga::Module,
-    name: String,
+    name: Arc<str>,
     stage: Stage,
     bindings: Vec<(u32, p::Binding)>,
+    layout_bindings: Arc<[p::Binding]>,
     writes: Vec<u32>,
     per_sample_uav_effects: bool,
+}
+
+const MAX_COMPUTE_PIPELINES: usize = 512;
+const MAX_COMPUTE_SHADERS: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ComputePipelineKey {
+    identity: u64,
+    content_hash: [u8; 32],
+    entry: Arc<str>,
+    bindings: Arc<[p::Binding]>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ComputeShaderKey {
+    identity: u64,
+    content_hash: [u8; 32],
+    stage: Stage,
+}
+
+struct BoundedLru<K, V> {
+    entries: FxHashMap<K, (V, u64)>,
+    clock: u64,
+    capacity: usize,
+}
+
+impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            clock: 0,
+            capacity,
+        }
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let stamp = self.next_stamp();
+        let (value, last_used) = self.entries.get_mut(key)?;
+        *last_used = stamp;
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let stamp = self.next_stamp();
+        if let Some((slot, last_used)) = self.entries.get_mut(&key) {
+            *slot = value;
+            *last_used = stamp;
+            return;
+        }
+        if self.entries.len() == self.capacity
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (value, stamp));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+}
+
+pub(super) struct ComputeCache {
+    pipelines: BoundedLru<ComputePipelineKey, adv_gpu::ComputePipeline>,
+    shaders: BoundedLru<ComputeShaderKey, adv_gpu::Shader>,
+    #[cfg(test)]
+    pipeline_hits: u64,
+    #[cfg(test)]
+    pipeline_misses: u64,
+    #[cfg(test)]
+    shader_hits: u64,
+    #[cfg(test)]
+    shader_misses: u64,
+}
+
+impl Default for ComputeCache {
+    fn default() -> Self {
+        Self {
+            pipelines: BoundedLru::new(MAX_COMPUTE_PIPELINES),
+            shaders: BoundedLru::new(MAX_COMPUTE_SHADERS),
+            #[cfg(test)]
+            pipeline_hits: 0,
+            #[cfg(test)]
+            pipeline_misses: 0,
+            #[cfg(test)]
+            shader_hits: 0,
+            #[cfg(test)]
+            shader_misses: 0,
+        }
+    }
+}
+
+impl ComputeCache {
+    pub(super) fn clear_pipelines(&mut self) {
+        self.pipelines.clear();
+    }
+}
+
+fn shader_content_hash(stage: Stage, name: &str, source: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update([stage as u8]);
+    hash.update((name.len() as u64).to_le_bytes());
+    hash.update(name.as_bytes());
+    hash.update(source.as_bytes());
+    hash.finalize().into()
+}
+
+fn mix_shader_identity(identity: u64, content_hash: &[u8; 32]) -> u64 {
+    let mut hash = Sha256::new();
+    hash.update(identity.to_le_bytes());
+    hash.update(content_hash);
+    u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap())
 }
 
 impl ModernShader {
@@ -119,9 +247,19 @@ impl ModernShader {
     /// any shader variant and identifies the selected entry point.
     pub fn new(
         identity: u64,
+        module: naga::Module,
+        name: &str,
+        stage: Stage,
+    ) -> Result<Self, Error> {
+        Self::build(identity, module, name, stage, None)
+    }
+
+    fn build(
+        identity: u64,
         mut module: naga::Module,
         name: &str,
         stage: Stage,
+        content_hash: Option<[u8; 32]>,
     ) -> Result<Self, Error> {
         let naga_stage = match stage {
             Stage::Vertex => naga::ShaderStage::Vertex,
@@ -183,12 +321,30 @@ impl ModernShader {
             bindings.push((register.binding, p::Binding { slot, kind, stages }));
             register.binding = slot;
         }
+        let layout_bindings: Arc<[p::Binding]> = bindings.iter().map(|&(_, b)| b).collect();
+        let content_hash = content_hash.unwrap_or_else(|| {
+            let mut hash = Sha256::new();
+            hash.update(identity.to_le_bytes());
+            hash.update([stage as u8]);
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update((layout_bindings.len() as u64).to_le_bytes());
+            for b in layout_bindings.iter() {
+                hash.update(b.slot.to_le_bytes());
+                hash.update([b.stages.bits()]);
+            }
+            hash.finalize().into()
+        });
+        let shader_identity = mix_shader_identity(identity, &content_hash);
         Ok(Self {
             identity,
+            shader_identity,
+            content_hash,
             module,
-            name: name.to_owned(),
+            name: Arc::from(name),
             stage,
             bindings,
+            layout_bindings,
             writes,
             per_sample_uav_effects: false,
         })
@@ -197,7 +353,13 @@ impl ModernShader {
     pub fn wgsl(identity: u64, source: &str, name: &str, stage: Stage) -> Result<Self, Error> {
         let module = naga::front::wgsl::parse_str(source)
             .map_err(|e| Error::Invalid(e.emit_to_string(source)))?;
-        Self::new(identity, module, name, stage)
+        Self::build(
+            identity,
+            module,
+            name,
+            stage,
+            Some(shader_content_hash(stage, name, source)),
+        )
     }
 
     pub fn with_per_sample_uav_effects(mut self, effects: bool) -> Self {
@@ -217,13 +379,15 @@ impl ModernShader {
         &self,
         device: &adv_gpu::Device,
     ) -> adv_gpu::Result<adv_gpu::shader::Entry> {
-        device
-            .create_shader(ShaderDesc {
-                source: Source::CompactIr(Box::new(self.module.clone())),
-                identity: self.identity,
-                label: "modern shader",
-            })?
-            .entry(&self.name, self.stage)
+        self.create_shader(device)?.entry(&self.name, self.stage)
+    }
+
+    fn create_shader(&self, device: &adv_gpu::Device) -> adv_gpu::Result<adv_gpu::Shader> {
+        device.create_shader(ShaderDesc {
+            source: Source::CompactIr(Box::new(self.module.clone())),
+            identity: self.shader_identity,
+            label: "modern shader",
+        })
     }
 
     /// Storage register numbers written by this shader's entry point.
@@ -564,17 +728,67 @@ impl Gpu {
     }
 
     pub fn prepare_dispatch(&self, shader: Arc<ModernShader>) -> Result<Dispatch, Error> {
+        let key = ComputePipelineKey {
+            identity: shader.identity,
+            content_hash: shader.content_hash,
+            entry: shader.name.clone(),
+            bindings: shader.layout_bindings.clone(),
+        };
+        {
+            let mut cache = self.compute_cache.borrow_mut();
+            if let Some(pipeline) = cache.pipelines.get(&key).cloned() {
+                #[cfg(test)]
+                {
+                    cache.pipeline_hits += 1;
+                }
+                return Ok(Dispatch { pipeline, shader });
+            }
+        }
+        let shader_key = ComputeShaderKey {
+            identity: shader.identity,
+            content_hash: shader.content_hash,
+            stage: shader.stage,
+        };
+        let compiled = {
+            let mut cache = self.compute_cache.borrow_mut();
+            if let Some(existing) = cache.shaders.get(&shader_key).cloned() {
+                #[cfg(test)]
+                {
+                    cache.shader_hits += 1;
+                }
+                existing
+            } else {
+                drop(cache);
+                let created = shader.create_shader(&self.device).map_err(gpu_error)?;
+                let mut cache = self.compute_cache.borrow_mut();
+                #[cfg(test)]
+                {
+                    cache.shader_misses += 1;
+                }
+                cache.shaders.insert(shader_key, created.clone());
+                created
+            }
+        };
+        let entry = compiled
+            .entry(&shader.name, shader.stage)
+            .map_err(gpu_error)?;
         let pipeline = self
             .device
             .create_compute_pipeline(
                 &p::ComputePipelineDesc {
-                    entry: shader.entry(&self.device).map_err(gpu_error)?,
-                    bindings: shader.layout().collect(),
+                    entry,
+                    bindings: shader.layout_bindings.to_vec(),
                     label: "modern dispatch",
                 },
-                None,
+                self.pipeline_cache.as_deref(),
             )
             .map_err(gpu_error)?;
+        let mut cache = self.compute_cache.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.pipeline_misses += 1;
+        }
+        cache.pipelines.insert(key, pipeline.clone());
         Ok(Dispatch { pipeline, shader })
     }
 

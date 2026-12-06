@@ -43,6 +43,26 @@ pub(crate) struct Summary {
     pub carried: Option<Carried>,
 }
 
+/// Reusable scratch for building [`Summary`] records off the execution thread
+/// without exposing `iced_x86` outside `translate::front` (A64A-DEP-1).
+pub(crate) struct SummaryFactory {
+    pub(super) inner: InstructionInfoFactory,
+}
+
+impl Default for SummaryFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SummaryFactory {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: InstructionInfoFactory::new(),
+        }
+    }
+}
+
 impl Summary {
     pub(super) fn new(instruction: &Instruction, factory: &mut InstructionInfoFactory) -> Self {
         let info = factory.info(instruction);

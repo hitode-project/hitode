@@ -119,6 +119,8 @@ struct Entry {
     namespaces: BTreeMap<u32, usize>,
     /// Stable identity for the legacy default-namespace interface.
     kernel_identity: Option<Handle>,
+    /// Context currently indexed for thread-exit or mutex-abandonment wakeups.
+    indexed_context: Option<crate::CtxId>,
 }
 
 impl Entry {
@@ -139,6 +141,10 @@ pub struct Objects {
     kernel_identities: HashMap<Handle, u64>,
     /// Armed timer entries, indexed by deadline and stable payload identity.
     timer_deadlines: BTreeSet<(u64, u64)>,
+    /// Thread objects and owned mutexes indexed by context for O(1) thread-exit wakeups.
+    context_objects: HashMap<crate::CtxId, Vec<u64>>,
+    /// Payloads handed out through public `get_mut`, reconciled lazily on `context_finished`.
+    dirty_context_index: Vec<u64>,
     /// Kernel alias metadata. Each duplicate begins with independent flags;
     /// payload identities and nonkernel namespaces have no handle properties.
     handle_flags: BTreeMap<Handle, u32>,
@@ -203,11 +209,65 @@ impl Objects {
         waiters
     }
 
-    pub(crate) fn context_finished(&self, context: crate::CtxId) {
-        for (&id, entry) in &self.entries {
-            if matches!(entry.value, Object::Thread { ctx } if ctx == context)
-                || matches!(entry.value, Object::Mutex { owner: Some(owner), .. } if owner == context)
-            {
+    fn object_context(value: &Object) -> Option<crate::CtxId> {
+        match value {
+            Object::Thread { ctx } => Some(*ctx),
+            Object::Mutex {
+                owner: Some(owner), ..
+            } => Some(*owner),
+            _ => None,
+        }
+    }
+
+    fn index_context_object(&mut self, ctx: crate::CtxId, id: u64) {
+        self.context_objects.entry(ctx).or_default().push(id);
+    }
+
+    fn unindex_context_object(&mut self, ctx: crate::CtxId, id: u64) {
+        if let Some(ids) = self.context_objects.get_mut(&ctx) {
+            if let Some(pos) = ids.iter().position(|&existing| existing == id) {
+                ids.swap_remove(pos);
+            }
+            if ids.is_empty() {
+                self.context_objects.remove(&ctx);
+            }
+        }
+    }
+
+    fn sync_context_index(&mut self, id: u64) {
+        let Some((old, new)) = self
+            .entries
+            .get(&id)
+            .map(|entry| (entry.indexed_context, Self::object_context(&entry.value)))
+        else {
+            return;
+        };
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            self.unindex_context_object(old, id);
+        }
+        if let Some(new) = new {
+            self.index_context_object(new, id);
+        }
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.indexed_context = new;
+        }
+    }
+
+    pub(crate) fn sync_handle_context_index(&mut self, handle: Handle) {
+        if let Some(&id) = self.targets.get(&(0, handle)) {
+            self.sync_context_index(id);
+        }
+    }
+
+    pub(crate) fn context_finished(&mut self, context: crate::CtxId) {
+        while let Some(id) = self.dirty_context_index.pop() {
+            self.sync_context_index(id);
+        }
+        if let Some(ids) = self.context_objects.get(&context) {
+            for &id in ids {
                 let _ = self.changed.send((id, crate::WakePriority::Normal));
             }
         }
@@ -234,6 +294,8 @@ impl Objects {
             targets: HashMap::default(),
             kernel_identities: HashMap::default(),
             timer_deadlines: BTreeSet::new(),
+            context_objects: HashMap::default(),
+            dirty_context_index: Vec::new(),
             handle_flags: BTreeMap::new(),
             namespaces: [(0, NamespaceState::default())].into_iter().collect(),
             next_object: 0,
@@ -316,6 +378,7 @@ impl Objects {
         if let Some(completion) = value.completion() {
             completion.subscribe(self.table, id, self.changed.clone());
         }
+        let indexed_context = Self::object_context(&value);
         self.entries.insert(
             id,
             Entry {
@@ -325,8 +388,12 @@ impl Objects {
                 aliases: 1,
                 namespaces: BTreeMap::from([(ns, 1)]),
                 kernel_identity,
+                indexed_context,
             },
         );
+        if let Some(ctx) = indexed_context {
+            self.index_context_object(ctx, id);
+        }
         self.targets.insert((ns, alias), id);
         let state = self.namespaces.get_mut(&ns).unwrap();
         state.aliases += 1;
@@ -363,6 +430,9 @@ impl Objects {
             return None;
         }
         let entry = self.entries.remove(&id).unwrap();
+        if let Some(ctx) = entry.indexed_context {
+            self.unindex_context_object(ctx, id);
+        }
         if let Some(completion) = entry.value.completion() {
             completion.unsubscribe(self.table, id);
         }
@@ -461,6 +531,7 @@ impl Objects {
                 aliases: 0,
                 namespaces: BTreeMap::new(),
                 kernel_identity: None,
+                indexed_context: None,
             },
         );
         Some(self.token(id))
@@ -692,9 +763,16 @@ impl Objects {
         Some(&self.entries.get(self.targets.get(&(0, handle))?)?.value)
     }
 
-    pub fn get_mut(&mut self, handle: Handle) -> Option<&mut Object> {
+    pub(crate) fn get_mut_preserving_context(&mut self, handle: Handle) -> Option<&mut Object> {
         let id = self.targets.get(&(0, handle))?;
         Some(&mut self.entries.get_mut(id)?.value)
+    }
+
+    pub fn get_mut(&mut self, handle: Handle) -> Option<&mut Object> {
+        let id = *self.targets.get(&(0, handle))?;
+        let entry = self.entries.get_mut(&id)?;
+        self.dirty_context_index.push(id);
+        Some(&mut entry.value)
     }
 
     pub fn host<T: Any>(&self, handle: Handle) -> Option<&T> {
@@ -705,7 +783,7 @@ impl Objects {
     }
 
     pub fn host_mut<T: Any>(&mut self, handle: Handle) -> Option<&mut T> {
-        match self.get_mut(handle)? {
+        match self.get_mut_preserving_context(handle)? {
             Object::Host(value) => value.downcast_mut(),
             _ => None,
         }
@@ -927,5 +1005,59 @@ mod tests {
         assert!(objects.release(wrong).is_none());
         assert!(!objects.bind_alias(Namespace::DEFAULT, 0x104, wrong));
         assert_eq!(objects.strong_count(id), Some(1));
+    }
+
+    #[test]
+    fn context_finished_uses_context_index_and_reconciles_public_mutations() {
+        let mut objects = Objects::default();
+        for i in 0..4000u32 {
+            assert_ne!(objects.insert_host(i), 0);
+        }
+        let thread7 = objects.insert(Object::Thread { ctx: 7 });
+        let mutex7 = objects.insert(Object::Mutex {
+            owner: Some(7),
+            recursion: 1,
+        });
+        let mutex8 = objects.insert(Object::Mutex {
+            owner: Some(8),
+            recursion: 1,
+        });
+        let mutated = objects.insert(Object::Event {
+            manual_reset: true,
+            signaled: false,
+        });
+        objects.register_waiter(thread7, 100).unwrap();
+        objects.register_waiter(mutex7, 101).unwrap();
+        objects.register_waiter(mutex8, 102).unwrap();
+        objects.register_waiter(mutated, 103).unwrap();
+
+        assert_eq!(objects.context_objects.len(), 2);
+        assert_eq!(objects.context_objects[&7].len(), 2);
+        assert_eq!(objects.context_objects[&8].len(), 1);
+
+        objects.context_finished(7);
+        let mut woken: Vec<_> = objects
+            .changed_waiters()
+            .into_iter()
+            .map(|(ctx, _)| ctx)
+            .collect();
+        woken.sort_unstable();
+        assert_eq!(woken, [100, 101]);
+
+        // Public get_mut replacing an event with a Thread object is reconciled lazily.
+        *objects.get_mut(mutated).unwrap() = Object::Thread { ctx: 9 };
+        objects.context_finished(9);
+        let woken: Vec<_> = objects
+            .changed_waiters()
+            .into_iter()
+            .map(|(ctx, _)| ctx)
+            .collect();
+        assert_eq!(woken, [103]);
+
+        objects.close(thread7);
+        objects.close(mutex7);
+        objects.close(mutex8);
+        objects.close(mutated);
+        assert!(objects.context_objects.is_empty());
     }
 }

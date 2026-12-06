@@ -6,12 +6,16 @@ use skrifa::{
     FontRef, GlyphId, MetadataProvider,
     instance::{Location, LocationRef, Size},
     outline::{DrawSettings, HintingInstance, OutlinePen, Target},
-    raw::TableProvider,
+    raw::{
+        TableProvider,
+        tables::gsub::{SingleSubst, SubstitutionSubtables},
+    },
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{Mutex, OnceLock},
+    time::UNIX_EPOCH,
 };
 use zeno::{Command, Vector};
 
@@ -28,14 +32,78 @@ mod synthesis;
 
 // System TTCs such as PingFang exceed the guest font-resource budget.
 const MAX_SYSTEM_FONT_BYTES: usize = 128 * 1024 * 1024;
+const FACE_CACHE_CAPACITY: usize = 128;
+const RESOLVED_CACHE_CAPACITY: usize = 4096;
+const MISSING_CODES_CAPACITY: usize = 4096;
+const FILE_COVERAGE_CAPACITY: usize = 1024;
 
 type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// Compact Unicode coverage summary for one face's cmap, allowing fallback
+/// candidate filtering without reading full font files from disk.
+struct FaceCoverage {
+    is_symbol: bool,
+    /// Sorted, non-overlapping inclusive ranges `(start, end)` of Unicode scalars
+    /// mapped to a non-zero GlyphId.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl FaceCoverage {
+    fn empty() -> Self {
+        Self {
+            is_symbol: false,
+            ranges: Vec::new(),
+        }
+    }
+
+    fn from_font(font: &FontRef<'_>) -> Self {
+        let charmap = font.charmap();
+        let is_symbol = charmap.is_symbol();
+        let mut codes: Vec<u32> = charmap
+            .mappings()
+            .filter_map(|(code, glyph)| (glyph.to_u32() != 0).then_some(code))
+            .collect();
+        codes.sort_unstable();
+        codes.dedup();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for code in codes {
+            if let Some((_, end)) = ranges.last_mut()
+                && *end + 1 == code
+            {
+                *end = code;
+            } else {
+                ranges.push((code, code));
+            }
+        }
+        Self { is_symbol, ranges }
+    }
+
+    fn contains(&self, code: u32) -> bool {
+        let idx = self.ranges.partition_point(|&(_, end)| end < code);
+        self.ranges
+            .get(idx)
+            .is_some_and(|&(start, _)| start <= code)
+    }
+}
+
+type FileCoverageKey = (PathBuf, u64, u128);
+type FileCoverageCache = LruCache<FileCoverageKey, Arc<[Arc<FaceCoverage>]>>;
+
+static FILE_COVERAGE: OnceLock<Mutex<FileCoverageCache>> = OnceLock::new();
+
+fn file_coverage_cache() -> &'static Mutex<FileCoverageCache> {
+    FILE_COVERAGE.get_or_init(|| Mutex::new(LruCache::default()))
+}
+
 #[derive(Default)]
 struct FaceStore {
-    faces: BTreeMap<ID, Arc<Face>>,
+    faces: LruCache<ID, Arc<Face>>,
     files: BTreeMap<PathBuf, FontBytes>,
     file_order: VecDeque<PathBuf>,
     file_bytes: usize,
+    coverage: HashMap<ID, Arc<FaceCoverage>>,
+    file_coverages: HashMap<PathBuf, Arc<[Arc<FaceCoverage>]>>,
+    missing_codes: LruCache<u32, ()>,
     legacy_families: BTreeMap<ID, Vec<String>>,
     enumeration_spans: BTreeMap<ID, (u16, u16)>,
     #[cfg(target_vendor = "apple")]
@@ -47,6 +115,10 @@ struct Resource {
     bytes: usize,
     enumerable: bool,
 }
+struct DirectResource {
+    faces: Vec<Arc<Face>>,
+    bytes: usize,
+}
 #[derive(Default)]
 pub(super) struct Backend {
     database: OnceLock<Result<Discovery, String>>,
@@ -57,6 +129,7 @@ pub(super) struct Backend {
     /// They fill only families the host lacks; a profile ignores them.
     windows: Option<PathBuf>,
     resources: BTreeMap<FontResourceId, Resource>,
+    direct_resources: BTreeMap<FontResourceId, DirectResource>,
     /// BCP 47 tag of the guest UI language, which names enumerated families.
     pub(super) language: Option<&'static str>,
     /// The charset of the guest's ANSI code page, which DEFAULT_CHARSET
@@ -305,28 +378,16 @@ impl Backend {
             .map_err(|error| TextError::Font(error.clone()))
     }
     pub(super) fn resource_stats(&self) -> (usize, usize) {
-        (self.resources.len(), self.resource_bytes)
+        (
+            self.resources.len() + self.direct_resources.len(),
+            self.resource_bytes,
+        )
     }
-    pub(super) fn add_resource(
-        &mut self,
-        bytes: &[u8],
-        enumerable: bool,
-    ) -> Result<(FontResourceId, u32), TextError> {
-        if bytes.is_empty()
-            || self.resources.len() >= MAX_FONT_RESOURCES
-            || bytes.len() > MAX_FONT_RESOURCE_BYTES.saturating_sub(self.resource_bytes)
-        {
-            return Err(TextError::Font("font resource budget exceeded".into()));
-        }
-        let next = self
-            .next_resource
-            .checked_add(1)
-            .ok_or_else(|| TextError::Font("font resource identity exhausted".into()))?;
-        // Parse before changing the live database. fontdb owns the input and
-        // enumerates TTC faces; skrifa validates every accepted face's tables.
-        let source = Source::Binary(Arc::new(bytes.to_vec()));
+    fn parse_resource_probe(bytes: &[u8]) -> Result<(FontBytes, Database), TextError> {
+        let data: FontBytes = Arc::new(bytes.to_vec());
+        let source = Source::Binary(Arc::clone(&data));
         let mut probe = Database::new();
-        let probed = probe.load_font_source(source.clone());
+        let probed = probe.load_font_source(source);
         if probed.is_empty()
             || probed.iter().any(|&id| {
                 probe.with_face_data(id, |data, index| {
@@ -340,6 +401,138 @@ impl Backend {
         {
             return Err(TextError::Font("invalid OpenType font resource".into()));
         }
+        Ok((data, probe))
+    }
+    pub(super) fn add_direct_resource(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(FontResourceId, u32), TextError> {
+        if bytes.is_empty()
+            || self.resources.len() + self.direct_resources.len() >= MAX_FONT_RESOURCES
+            || bytes.len() > MAX_FONT_RESOURCE_BYTES.saturating_sub(self.resource_bytes)
+        {
+            return Err(TextError::Font("font resource budget exceeded".into()));
+        }
+        let next = self
+            .next_resource
+            .checked_add(1)
+            .ok_or_else(|| TextError::Font("font resource identity exhausted".into()))?;
+        let (data, probe) = Self::parse_resource_probe(bytes)?;
+        let faces: Vec<Arc<Face>> = probe
+            .faces()
+            .cloned()
+            .map(|info| {
+                Arc::new(Face {
+                    data: Arc::clone(&data),
+                    index: info.index,
+                    info,
+                    source: "guest resource".to_owned(),
+                    sha256: OnceLock::new(),
+                    unicode_span: OnceLock::new(),
+                    vertical_subst: OnceLock::new(),
+                })
+            })
+            .collect();
+        let count = faces.len() as u32;
+        let id = FontResourceId(next);
+        self.direct_resources.insert(
+            id,
+            DirectResource {
+                faces,
+                bytes: bytes.len(),
+            },
+        );
+        self.next_resource = next;
+        self.resource_bytes += bytes.len();
+        Ok((id, count))
+    }
+    pub(super) fn remove_direct_resource(&mut self, id: FontResourceId) -> bool {
+        let Some(resource) = self.direct_resources.remove(&id) else {
+            return false;
+        };
+        self.resource_bytes -= resource.bytes;
+        true
+    }
+    pub(super) fn probe_outline_metrics(
+        &self,
+        bytes: &[u8],
+        index: u32,
+        height: i32,
+    ) -> Result<OutlineMetrics, TextError> {
+        if bytes.is_empty() || bytes.len() > MAX_FONT_RESOURCE_BYTES {
+            return Err(TextError::Font("font resource budget exceeded".into()));
+        }
+        let (data, probe) = Self::parse_resource_probe(bytes)?;
+        let info = probe
+            .faces()
+            .find(|face| face.index == index)
+            .cloned()
+            .ok_or_else(|| TextError::Font("invalid collection index".into()))?;
+        let face_id = info.id;
+        let face = Arc::new(Face {
+            data,
+            index: info.index,
+            info,
+            source: "guest resource".to_owned(),
+            sha256: OnceLock::new(),
+            unicode_span: OnceLock::new(),
+            vertical_subst: OnceLock::new(),
+        });
+        let request = FontRequest {
+            face: format!("probe-{index}"),
+            height,
+            weight: 400,
+            italic: false,
+            default: None,
+            width: 0,
+            baseline_angle: 0,
+            glyph_angle: 0,
+            underline: false,
+            strikeout: false,
+            encoding: Encoding::Automatic,
+            precision: Precision::Default,
+            clipping: Clipping {
+                precision: ClipPrecision::Default,
+                transform_rotation: false,
+                force_outline: false,
+                disable_association: false,
+                embedded: false,
+            },
+            quality: Quality::Default,
+            pitch: Pitch::Default,
+            family: Family::Default,
+        };
+        let font = Font::new(
+            self,
+            &request,
+            Arc::new(probe),
+            vec![face_id],
+            face,
+            None,
+            None,
+            false,
+            false,
+        )?;
+        font.outline_metrics()
+    }
+    pub(super) fn add_resource(
+        &mut self,
+        bytes: &[u8],
+        enumerable: bool,
+    ) -> Result<(FontResourceId, u32), TextError> {
+        if bytes.is_empty()
+            || self.resources.len() + self.direct_resources.len() >= MAX_FONT_RESOURCES
+            || bytes.len() > MAX_FONT_RESOURCE_BYTES.saturating_sub(self.resource_bytes)
+        {
+            return Err(TextError::Font("font resource budget exceeded".into()));
+        }
+        let next = self
+            .next_resource
+            .checked_add(1)
+            .ok_or_else(|| TextError::Font("font resource identity exhausted".into()))?;
+        // Parse before changing the live database. fontdb owns the input and
+        // enumerates TTC faces; skrifa validates every accepted face's tables.
+        let (_, probe) = Self::parse_resource_probe(bytes)?;
         self.discovery()?;
         let discovery = self.database.get_mut().unwrap().as_mut().unwrap();
         discovery.families.take();
@@ -430,6 +623,7 @@ impl Backend {
                 Some(profile.clone()),
                 None,
                 false,
+                false,
             );
         }
         let name = normalized_name(&request.face);
@@ -489,7 +683,9 @@ impl Backend {
                                 .unwrap_or(0);
                             replacements::covers_cjk(&font, cp)
                         }))));
-        Font::new(self, request, db, candidates, face, None, cell, duospace)
+        Font::new(
+            self, request, db, candidates, face, None, cell, duospace, true,
+        )
     }
     pub(super) fn resource_font(
         &self,
@@ -497,6 +693,26 @@ impl Backend {
         index: u32,
         request: &FontRequest,
     ) -> Result<Font, TextError> {
+        if let Some(direct) = self.direct_resources.get(&id) {
+            let face = direct
+                .faces
+                .iter()
+                .find(|face| face.index == index)
+                .cloned()
+                .ok_or_else(|| TextError::Font("invalid collection index".into()))?;
+            let face_id = face.info.id;
+            return Font::new(
+                self,
+                request,
+                Arc::new(Database::new()),
+                vec![face_id],
+                face,
+                None,
+                None,
+                false,
+                false,
+            );
+        }
         let discovery = self.discovery()?;
         let resource = self
             .resources
@@ -527,6 +743,7 @@ impl Backend {
             face,
             discovery.profile.clone(),
             None,
+            false,
             false,
         )
     }
@@ -833,6 +1050,258 @@ fn listed(family: &str) -> bool {
     !family.is_empty() && !family.starts_with('.')
 }
 
+/// Cached vertical glyph substitution for `@`-prefixed faces (DEV-FONT-10).
+/// Most OpenType CJK fonts express `vert` via uniform GSUB single substitutions
+/// extracted once per face; AAT `morx` or script-dependent GSUB faces cache
+/// per-codepoint `rustybuzz` results on demand instead of reparsing every glyph.
+enum VerticalSubst {
+    None,
+    Map(HashMap<u32, u32>),
+    /// No GSUB `vert` feature (or no GSUB/morx/mort tables): apply HarfBuzz's
+    /// Unicode vertical presentation form fallback directly via the face cmap.
+    UnicodeFallback,
+    CachedFallback(Mutex<HashMap<u32, GlyphId>>),
+}
+
+/// HarfBuzz / Rustybuzz Unicode vertical presentation form fallback table used
+/// when shaping `Direction::TopToBottom` on a face without a GSUB `vert` feature.
+fn unicode_vertical_fallback(c: char) -> Option<char> {
+    Some(match u32::from(c) >> 8 {
+        0x20 => match c {
+            '\u{2013}' => '\u{fe32}',
+            '\u{2014}' => '\u{fe31}',
+            '\u{2025}' => '\u{fe30}',
+            '\u{2026}' => '\u{fe19}',
+            _ => return None,
+        },
+        0x30 => match c {
+            '\u{3001}' => '\u{fe11}',
+            '\u{3002}' => '\u{fe12}',
+            '\u{3008}' => '\u{fe3f}',
+            '\u{3009}' => '\u{fe40}',
+            '\u{300a}' => '\u{fe3d}',
+            '\u{300b}' => '\u{fe3e}',
+            '\u{300c}' => '\u{fe41}',
+            '\u{300d}' => '\u{fe42}',
+            '\u{300e}' => '\u{fe43}',
+            '\u{300f}' => '\u{fe44}',
+            '\u{3010}' => '\u{fe3b}',
+            '\u{3011}' => '\u{fe3c}',
+            '\u{3014}' => '\u{fe39}',
+            '\u{3015}' => '\u{fe3a}',
+            '\u{3016}' => '\u{fe17}',
+            '\u{3017}' => '\u{fe18}',
+            _ => return None,
+        },
+        0xfe => match c {
+            '\u{fe4f}' => '\u{fe34}',
+            _ => return None,
+        },
+        0xff => match c {
+            '\u{ff01}' => '\u{fe15}',
+            '\u{ff08}' => '\u{fe35}',
+            '\u{ff09}' => '\u{fe36}',
+            '\u{ff0c}' => '\u{fe10}',
+            '\u{ff1a}' => '\u{fe13}',
+            '\u{ff1b}' => '\u{fe14}',
+            '\u{ff1f}' => '\u{fe16}',
+            '\u{ff3b}' => '\u{fe47}',
+            '\u{ff3d}' => '\u{fe48}',
+            '\u{ff3f}' => '\u{fe33}',
+            '\u{ff5b}' => '\u{fe37}',
+            '\u{ff5d}' => '\u{fe38}',
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+fn extract_single_subst(
+    lookup: &skrifa::raw::tables::gsub::SubstitutionLookup<'_>,
+) -> Option<HashMap<u32, u32>> {
+    let SubstitutionSubtables::Single(subtables) = lookup.subtables().ok()? else {
+        return None;
+    };
+    let mut map = HashMap::new();
+    for subtable in subtables.iter() {
+        match subtable.ok()? {
+            SingleSubst::Format1(f1) => {
+                let delta = f1.delta_glyph_id();
+                for gid in f1.coverage().ok()?.iter() {
+                    let src = u32::from(gid.to_u16());
+                    let dst = u32::from(gid.to_u16().wrapping_add_signed(delta));
+                    map.entry(src).or_insert(dst);
+                }
+            }
+            SingleSubst::Format2(f2) => {
+                let subs = f2.substitute_glyph_ids();
+                for (i, gid) in f2.coverage().ok()?.iter().enumerate() {
+                    let dst = u32::from(subs.get(i)?.get().to_u16());
+                    map.entry(u32::from(gid.to_u16())).or_insert(dst);
+                }
+            }
+        }
+    }
+    Some(map)
+}
+
+fn build_vertical_subst(font: &FontRef<'_>) -> VerticalSubst {
+    let Ok(gsub) = font.gsub() else {
+        if font.table_data(skrifa::Tag::new(b"morx")).is_some()
+            || font.table_data(skrifa::Tag::new(b"mort")).is_some()
+        {
+            return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+        }
+        return VerticalSubst::UnicodeFallback;
+    };
+    let Ok(script_list) = gsub.script_list() else {
+        return VerticalSubst::UnicodeFallback;
+    };
+    let Ok(feature_list) = gsub.feature_list() else {
+        return VerticalSubst::UnicodeFallback;
+    };
+    let Ok(lookup_list) = gsub.lookup_list() else {
+        return VerticalSubst::UnicodeFallback;
+    };
+    let feature_records = feature_list.feature_records();
+    let global_vert_feature = feature_records
+        .iter()
+        .enumerate()
+        .find(|(_, rec)| rec.feature_tag() == skrifa::Tag::new(b"vert"))
+        .map(|(i, _)| i as u16);
+
+    let default_tags = [
+        skrifa::Tag::new(b"rvrn"),
+        skrifa::Tag::new(b"ccmp"),
+        skrifa::Tag::new(b"locl"),
+        skrifa::Tag::new(b"rlig"),
+        skrifa::Tag::new(b"vert"),
+        skrifa::Tag::new(b"Harf"),
+        skrifa::Tag::new(b"Buzz"),
+    ];
+
+    let collect_single_lookups =
+        |lang_sys: Option<skrifa::raw::tables::layout::LangSys<'_>>| -> Option<Vec<u16>> {
+            let mut features = BTreeSet::new();
+            let mut has_vert = false;
+            if let Some(lang) = lang_sys {
+                let req = lang.required_feature_index();
+                if req != 0xffff {
+                    features.insert(req);
+                }
+                for idx in lang.feature_indices() {
+                    let idx = idx.get();
+                    if let Some(rec) = feature_records.get(usize::from(idx)) {
+                        let tag = rec.feature_tag();
+                        if tag == skrifa::Tag::new(b"vert") {
+                            has_vert = true;
+                        }
+                        if default_tags.contains(&tag) {
+                            features.insert(idx);
+                        }
+                    }
+                }
+            }
+            if !has_vert && let Some(idx) = global_vert_feature {
+                features.insert(idx);
+            }
+            let mut lookup_indices = BTreeSet::new();
+            for feature_idx in features {
+                let rec = feature_records.get(usize::from(feature_idx))?;
+                let feature = rec.feature(feature_list.offset_data()).ok()?;
+                for lookup_idx in feature.lookup_list_indices() {
+                    lookup_indices.insert(lookup_idx.get());
+                }
+            }
+            let mut single_lookups = Vec::new();
+            for lookup_idx in lookup_indices {
+                let lookup = lookup_list.lookups().get(usize::from(lookup_idx)).ok()?;
+                match lookup.subtables().ok()? {
+                    SubstitutionSubtables::Single(_) => {
+                        if lookup.lookup_flag().to_bits() != 0 {
+                            return None;
+                        }
+                        single_lookups.push(lookup_idx);
+                    }
+                    SubstitutionSubtables::Ligature(subtables) => {
+                        // A 1-glyph buffer can never trigger a multi-glyph ligature.
+                        for subtable in subtables.iter() {
+                            let sub = subtable.ok()?;
+                            for set in sub.ligature_sets().iter() {
+                                for lig in set.ok()?.ligatures().iter() {
+                                    if lig.ok()?.component_glyph_ids().is_empty() {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SubstitutionSubtables::EmptyExtension => {}
+                    _ => return None,
+                }
+            }
+            Some(single_lookups)
+        };
+
+    // Require every script's default LangSys (and the global fallback when a
+    // character's script is absent) to yield the exact same SingleSubst lookup
+    // sequence so one flat map matches rustybuzz for every scalar.
+    let Some(expected) = collect_single_lookups(None) else {
+        return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+    };
+    for record in script_list.script_records() {
+        let Ok(script) = record.script(script_list.offset_data()) else {
+            return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+        };
+        let lang = match script.default_lang_sys() {
+            Some(Ok(lang)) => Some(lang),
+            Some(Err(_)) => return VerticalSubst::CachedFallback(Mutex::new(HashMap::new())),
+            None => None,
+        };
+        let Some(lookups) = collect_single_lookups(lang) else {
+            return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+        };
+        if lookups != expected {
+            return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+        }
+    }
+    if expected.is_empty() {
+        return if global_vert_feature.is_none() {
+            VerticalSubst::UnicodeFallback
+        } else {
+            VerticalSubst::None
+        };
+    }
+    if global_vert_feature.is_none() {
+        // Other default GSUB lookups exist without `vert`, so Rustybuzz applies
+        // Unicode vertical fallback before GSUB; delegate to the cached shaper.
+        return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+    }
+    let mut composed: HashMap<u32, u32> = HashMap::new();
+    for lookup_idx in expected {
+        let Ok(lookup) = lookup_list.lookups().get(usize::from(lookup_idx)) else {
+            return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+        };
+        let Some(step) = extract_single_subst(&lookup) else {
+            return VerticalSubst::CachedFallback(Mutex::new(HashMap::new()));
+        };
+        for target in composed.values_mut() {
+            if let Some(&next) = step.get(target) {
+                *target = next;
+            }
+        }
+        for (src, dst) in step {
+            composed.entry(src).or_insert(dst);
+        }
+    }
+    composed.retain(|src, dst| src != dst);
+    if composed.is_empty() {
+        VerticalSubst::None
+    } else {
+        VerticalSubst::Map(composed)
+    }
+}
+
 struct Face {
     data: FontBytes,
     index: u32,
@@ -844,8 +1313,54 @@ struct Face {
     /// First and last cmap codes below U+FFFF. A CJK cmap maps tens of
     /// thousands of codes, and GetTextMetricsW asks for these on every call.
     unicode_span: std::sync::OnceLock<Option<(u32, u32)>>,
+    /// Cached GSUB `vert` single-substitution mapping (or fallback cache) built once per face.
+    vertical_subst: std::sync::OnceLock<VerticalSubst>,
 }
 impl Face {
+    fn vertical_glyph_id(
+        &self,
+        font: &FontRef<'_>,
+        code: u32,
+        c: char,
+        glyph: GlyphId,
+    ) -> Result<GlyphId, TextError> {
+        let subst = self
+            .vertical_subst
+            .get_or_init(|| build_vertical_subst(font));
+        match subst {
+            VerticalSubst::None => Ok(glyph),
+            VerticalSubst::UnicodeFallback => Ok(unicode_vertical_fallback(c)
+                .and_then(|vert| font.charmap().map(vert))
+                .unwrap_or(glyph)),
+            VerticalSubst::Map(map) => Ok(map
+                .get(&glyph.to_u32())
+                .copied()
+                .map_or(glyph, GlyphId::new)),
+            VerticalSubst::CachedFallback(cache) => {
+                let mut cache = cache
+                    .lock()
+                    .map_err(|_| TextError::Glyph("vertical subst cache lock poisoned".into()))?;
+                if let Some(&mapped) = cache.get(&code) {
+                    return Ok(mapped);
+                }
+                let rb_face = rustybuzz::Face::from_slice(self.data.as_ref().as_ref(), self.index)
+                    .ok_or_else(|| TextError::Font("invalid vertical face".into()))?;
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.add(c, 0);
+                buffer.set_direction(rustybuzz::Direction::TopToBottom);
+                buffer.guess_segment_properties();
+                let shaped = rustybuzz::shape(&rb_face, &[], buffer);
+                let mapped = shaped
+                    .glyph_infos()
+                    .first()
+                    .map_or(glyph, |g| GlyphId::new(g.glyph_id));
+                if cache.len() < 4096 {
+                    cache.insert(code, mapped);
+                }
+                Ok(mapped)
+            }
+        }
+    }
     fn unicode_span(&self) -> Result<Option<(u32, u32)>, TextError> {
         if let Some(span) = self.unicode_span.get() {
             return Ok(*span);
@@ -950,6 +1465,119 @@ fn source_bytes(store: &mut FaceStore, source: &Source) -> Result<FontBytes, Tex
     Ok(bytes)
 }
 
+fn load_file_coverages(path: &std::path::Path) -> Result<Arc<[Arc<FaceCoverage>]>, TextError> {
+    let meta = std::fs::metadata(path).map_err(font_error)?;
+    let len = meta.len();
+    if len > MAX_SYSTEM_FONT_BYTES as u64 {
+        return Err(TextError::Font("system font exceeds data limit".into()));
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let key = (path.to_path_buf(), len, mtime);
+    {
+        let mut cache = file_coverage_cache()
+            .lock()
+            .map_err(|_| TextError::Font("font coverage cache lock poisoned".into()))?;
+        if let Some(coverages) = cache.get(&key) {
+            return Ok(Arc::clone(coverages));
+        }
+    }
+    let cmaps = discovery::file_cmaps(path).map_err(font_error)?;
+    let mut parsed: HashMap<usize, Arc<FaceCoverage>> = HashMap::new();
+    let empty = Arc::new(FaceCoverage::empty());
+    let mut coverages = Vec::with_capacity(cmaps.len());
+    for cmap in cmaps {
+        match cmap {
+            None => coverages.push(Arc::clone(&empty)),
+            Some(bytes) => {
+                let ptr = bytes.as_ptr() as usize;
+                if let Some(existing) = parsed.get(&ptr) {
+                    coverages.push(Arc::clone(existing));
+                } else {
+                    let font = FontRef::new(&bytes).map_err(font_error)?;
+                    let cov = Arc::new(FaceCoverage::from_font(&font));
+                    parsed.insert(ptr, Arc::clone(&cov));
+                    coverages.push(cov);
+                }
+            }
+        }
+    }
+    let coverages: Arc<[Arc<FaceCoverage>]> = Arc::from(coverages);
+    let mut cache = file_coverage_cache()
+        .lock()
+        .map_err(|_| TextError::Font("font coverage cache lock poisoned".into()))?;
+    while cache.len() >= FILE_COVERAGE_CAPACITY {
+        cache.pop_lru();
+    }
+    cache.insert(key, Arc::clone(&coverages));
+    Ok(coverages)
+}
+
+fn face_coverage(
+    db: &Database,
+    store: &Mutex<FaceStore>,
+    id: ID,
+) -> Result<Arc<FaceCoverage>, TextError> {
+    let source_and_index = {
+        let mut guard = store
+            .lock()
+            .map_err(|_| TextError::Font("font cache lock poisoned".into()))?;
+        if let Some(cov) = guard.coverage.get(&id) {
+            return Ok(Arc::clone(cov));
+        }
+        if let Some(face) = guard.faces.peek(&id).cloned() {
+            let cov = Arc::new(FaceCoverage::from_font(&face.font()?));
+            guard.coverage.insert(id, Arc::clone(&cov));
+            return Ok(cov);
+        }
+        let info = db
+            .face(id)
+            .ok_or_else(|| TextError::Font("font face no longer registered".into()))?;
+        match &info.source {
+            Source::Binary(bytes) => {
+                let font =
+                    FontRef::from_index(bytes.as_ref().as_ref(), info.index).map_err(font_error)?;
+                let cov = Arc::new(FaceCoverage::from_font(&font));
+                guard.coverage.insert(id, Arc::clone(&cov));
+                return Ok(cov);
+            }
+            Source::File(path) => {
+                if let Some(file_covs) = guard.file_coverages.get(path) {
+                    let cov = file_covs
+                        .get(info.index as usize)
+                        .cloned()
+                        .ok_or_else(|| TextError::Font("invalid font face index".into()))?;
+                    guard.coverage.insert(id, Arc::clone(&cov));
+                    return Ok(cov);
+                }
+                if let Some(bytes) = guard.files.get(path).cloned() {
+                    let font = FontRef::from_index(bytes.as_ref().as_ref(), info.index)
+                        .map_err(font_error)?;
+                    let cov = Arc::new(FaceCoverage::from_font(&font));
+                    guard.coverage.insert(id, Arc::clone(&cov));
+                    return Ok(cov);
+                }
+                (path.clone(), info.index)
+            }
+        }
+    };
+    let (path, index) = source_and_index;
+    let file_covs = load_file_coverages(&path)?;
+    let cov = file_covs
+        .get(index as usize)
+        .cloned()
+        .ok_or_else(|| TextError::Font("invalid font face index".into()))?;
+    let mut guard = store
+        .lock()
+        .map_err(|_| TextError::Font("font cache lock poisoned".into()))?;
+    guard.file_coverages.insert(path, file_covs);
+    guard.coverage.insert(id, Arc::clone(&cov));
+    Ok(cov)
+}
+
 fn load_face(
     db: &Database,
     store: &Mutex<FaceStore>,
@@ -984,10 +1612,11 @@ fn load_face(
         source,
         sha256: std::sync::OnceLock::new(),
         unicode_span: std::sync::OnceLock::new(),
+        vertical_subst: std::sync::OnceLock::new(),
     });
     face.font()?;
-    if store.faces.len() >= 128 {
-        store.faces.clear();
+    while store.faces.len() >= FACE_CACHE_CAPACITY {
+        store.faces.pop_lru();
     }
     store.faces.insert(id, Arc::clone(&face));
     Ok(face)
@@ -1594,13 +2223,14 @@ pub(super) struct Font {
     candidates: Vec<ID>,
     primary: Arc<Face>,
     profile: Option<Arc<profile::Loaded>>,
-    resolved: Mutex<BTreeMap<u32, (Arc<Face>, GlyphId)>>,
+    resolved: Mutex<LruCache<u32, (Arc<Face>, GlyphId)>>,
     hints: Mutex<BTreeMap<(ID, bool), HintingInstance>>,
     #[cfg(target_vendor = "apple")]
     core_fonts: Mutex<BTreeMap<ID, apple::CoreFont>>,
     em: f32,
     xscale: f32,
     duospace: bool,
+    full_database_candidates: bool,
     metrics: TextMetrics,
 }
 impl Font {
@@ -1617,6 +2247,7 @@ impl Font {
         profile: Option<Arc<profile::Loaded>>,
         cell: Option<f32>,
         duospace: bool,
+        full_database_candidates: bool,
     ) -> Result<Self, TextError> {
         let font = primary.font()?;
         let (em, xscale, mut metrics) = font_metrics(&font, request, cell, duospace)?;
@@ -1651,6 +2282,7 @@ impl Font {
             em,
             xscale,
             duospace,
+            full_database_candidates,
             metrics,
         })
     }
@@ -1890,32 +2522,79 @@ impl Font {
         if code == 0 {
             return self.default_glyph();
         }
-        let mut resolved = self
-            .resolved
-            .lock()
-            .map_err(|_| TextError::Glyph("font resolution lock poisoned".into()))?;
-        if let Some(found) = resolved.get(&code) {
-            return Ok(found.clone());
+        {
+            let mut resolved = self
+                .resolved
+                .lock()
+                .map_err(|_| TextError::Glyph("font resolution lock poisoned".into()))?;
+            if let Some(found) = resolved.get(&code) {
+                return Ok(found.clone());
+            }
         }
         if char::from_u32(code).is_none() {
             return Err(TextError::Glyph("invalid Unicode scalar".into()));
         }
         let mut found = None;
+        let primary_id = self.primary.info.id;
+        // Check whether this codepoint is already known missing across the entire
+        // non-symbol database generation (only valid for non-profile fonts whose
+        // candidate list covers the full database).
+        let can_use_negative_cache =
+            self.full_database_candidates && !self.request.clipping.disable_association;
+        let mut checked_negative = false;
         for &id in &self.candidates {
-            let face = load_face(&self.database, &self.store, id, self.profile.as_deref())?;
-            let charmap = face.font()?.charmap();
-            // A symbol font maps ASCII into its private range; Windows never
-            // links one for another font's text.
-            if id != self.primary.info.id && charmap.is_symbol() {
+            if id == primary_id {
+                let charmap = self.primary.font()?.charmap();
+                if let Some(glyph) = charmap.map(code).filter(|glyph| glyph.to_u32() != 0) {
+                    found = Some((Arc::clone(&self.primary), glyph));
+                    break;
+                }
+                if self.request.clipping.disable_association {
+                    break;
+                }
                 continue;
             }
-            if let Some(glyph) = charmap.map(code).filter(|glyph| glyph.to_u32() != 0) {
-                found = Some((face, glyph));
-                break;
+            if can_use_negative_cache && !checked_negative {
+                checked_negative = true;
+                let mut store = self
+                    .store
+                    .lock()
+                    .map_err(|_| TextError::Font("font cache lock poisoned".into()))?;
+                if store.missing_codes.get(&code).is_some() {
+                    break;
+                }
+            }
+            let cov = face_coverage(&self.database, &self.store, id)?;
+            // A symbol font maps ASCII into its private range; Windows never
+            // links one for another font's text.
+            if cov.is_symbol {
+                continue;
+            }
+            if cov.contains(code) {
+                let face = load_face(&self.database, &self.store, id, self.profile.as_deref())?;
+                if let Some(glyph) = face
+                    .font()?
+                    .charmap()
+                    .map(code)
+                    .filter(|glyph| glyph.to_u32() != 0)
+                {
+                    found = Some((face, glyph));
+                    break;
+                }
             }
             if self.request.clipping.disable_association {
                 break;
             }
+        }
+        if found.is_none() && can_use_negative_cache {
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| TextError::Font("font cache lock poisoned".into()))?;
+            while store.missing_codes.len() >= MISSING_CODES_CAPACITY {
+                store.missing_codes.pop_lru();
+            }
+            store.missing_codes.insert(code, ());
         }
         // Missing coverage is a supported default-glyph result, as in GDI.
         // Unsupported font formats and malformed scalar inputs remain errors.
@@ -1931,7 +2610,12 @@ impl Font {
                 self.default_glyph()?
             }
         };
-        if found.0.info.id != self.primary.info.id
+        let mut resolved = self
+            .resolved
+            .lock()
+            .map_err(|_| TextError::Glyph("font resolution lock poisoned".into()))?;
+        if std::env::var_os("ADV_TEXT_DIAGNOSTICS").is_some()
+            && found.0.info.id != primary_id
             && !resolved
                 .values()
                 .any(|(face, _)| face.info.id == found.0.info.id)
@@ -1945,8 +2629,8 @@ impl Font {
                 self.profile.as_deref(),
             );
         }
-        if resolved.len() >= 4096 {
-            resolved.clear();
+        while resolved.len() >= RESOLVED_CACHE_CAPACITY {
+            resolved.pop_lru();
         }
         resolved.insert(code, found.clone());
         Ok(found)
@@ -2094,11 +2778,14 @@ impl Font {
     }
     pub(super) fn extent(&self, input: TextInput<'_>) -> Result<TextExtent, TextError> {
         let run = self.run(input)?;
+        self.extent_run(&run)
+    }
+    fn extent_run(&self, run: &[u32]) -> Result<TextExtent, TextError> {
         if run.is_empty() {
             return Ok(TextExtent::default());
         }
         let mut width = 0i64;
-        for code in run {
+        for &code in run {
             let (face, glyph) = self.resolve(code)?;
             width += self.advance(&face, glyph, Some(code))? as i64;
         }
@@ -2107,6 +2794,22 @@ impl Font {
                 .map_err(|_| TextError::Font("text extent overflow".into()))?,
             height: self.metrics.height,
         })
+    }
+    pub(super) fn unit_widths(&self, units: &[u16]) -> Result<Vec<i32>, TextError> {
+        let mut widths = Vec::with_capacity(units.len());
+        for scalar in char::decode_utf16(units.iter().copied()) {
+            let scalar = scalar.map_err(|e| TextError::Font(e.to_string()))?;
+            if scalar.len_utf16() == 2 {
+                widths.push(0);
+            }
+            let code = u32::from(scalar);
+            let (face, glyph) = self.resolve(code)?;
+            let advance = self.advance(&face, glyph, Some(code))? as i64;
+            let w = i32::try_from(advance)
+                .map_err(|_| TextError::Font("text extent overflow".into()))?;
+            widths.push(w);
+        }
+        Ok(widths)
     }
     pub(super) fn unicode_ranges(&self) -> Result<FontCoverage, TextError> {
         let font = self.primary.font()?;
@@ -2307,17 +3010,7 @@ impl Font {
             && code > 0x7f
             && let Some(c) = char::from_u32(code)
         {
-            let face = rustybuzz::Face::from_slice(face.data.as_ref().as_ref(), face.index)
-                .ok_or_else(|| TextError::Font("invalid vertical face".into()))?;
-            let mut buffer = rustybuzz::UnicodeBuffer::new();
-            buffer.add(c, 0);
-            buffer.set_direction(rustybuzz::Direction::TopToBottom);
-            buffer.guess_segment_properties();
-            let shaped = rustybuzz::shape(&face, &[], buffer);
-            shaped
-                .glyph_infos()
-                .first()
-                .map_or(glyph, |g| GlyphId::new(g.glyph_id))
+            face.vertical_glyph_id(&font, code, c, glyph)?
         } else {
             glyph
         };
@@ -2746,20 +3439,32 @@ pub(super) fn paint(
     paint: Paint<'_>,
     mut pixels: Pixels<'_>,
 ) -> Result<(), TextError> {
-    let font = text.font(request)?;
-    let run = font.run(paint.input)?;
-    let metrics = font.metrics();
-    let size = font.extent(paint.input)?;
-    let format = if font.request.quality == Quality::Monochrome {
-        GlyphFormat::Monochrome
+    let (run, metrics, format, direct_width) = {
+        let font = text.font(request)?;
+        let run = font.run(paint.input)?;
+        let metrics = font.metrics();
+        let format = if font.request.quality == Quality::Monochrome {
+            GlyphFormat::Monochrome
+        } else {
+            GlyphFormat::Gray8
+        };
+        let direct_width = font.request.baseline_angle == 0 && !font.request.face.starts_with('@');
+        (run, metrics, format, direct_width)
+    };
+    let mut size = if direct_width {
+        TextExtent {
+            width: 0,
+            height: if run.is_empty() { 0 } else { metrics.height },
+        }
     } else {
-        GlyphFormat::Gray8
+        text.font(request)?.extent_run(&run)?
     };
     // Prepare every glyph before touching pixel storage so unsupported fonts or
     // characters cannot turn a failed call into a partially drawn run.
     let mut glyphs = Vec::with_capacity(run.len());
-    let mut unique: BTreeMap<u32, Arc<Glyph>> = BTreeMap::new();
+    let mut unique: HashMap<u32, Arc<Glyph>> = HashMap::new();
     let mut prepared_bytes = 0usize;
+    let mut total_width = 0i64;
     for code in run {
         let glyph = if let Some(glyph) = unique.get(&code) {
             Arc::clone(glyph)
@@ -2782,7 +3487,14 @@ pub(super) fn paint(
             unique.insert(code, Arc::clone(&glyph));
             glyph
         };
+        if direct_width {
+            total_width += i64::from(glyph.metrics.advance_x);
+        }
         glyphs.push(glyph);
+    }
+    if direct_width {
+        size.width = i32::try_from(total_width)
+            .map_err(|_| TextError::Font("text extent overflow".into()))?;
     }
     let x = i64::from(paint.origin.x)
         - match paint.horizontal {
@@ -3124,5 +3836,173 @@ mod tests {
                 );
             }
         }
+    }
+
+    // spec: DEV-FONT-2 DEV-FONT-6
+    #[test]
+    #[cfg_attr(target_os = "android", ignore = "reads host fixture files")]
+    fn cmap_coverage_matches_full_font_and_avoids_disk_thrashing_on_missing_glyphs() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for name in ["font-resource.ttf", "font-resource.ttc"] {
+            let path = fixtures.join(name);
+            let full_bytes = std::fs::read(&path).unwrap();
+            let cmaps = load_file_coverages(&path).unwrap();
+            assert!(!cmaps.is_empty());
+            for (index, cov) in cmaps.iter().enumerate() {
+                let full_font = FontRef::from_index(&full_bytes, index as u32).unwrap();
+                let expected = FaceCoverage::from_font(&full_font);
+                assert_eq!(cov.is_symbol, expected.is_symbol, "{name}[{index}]");
+                assert_eq!(cov.ranges, expected.ranges, "{name}[{index}]");
+            }
+        }
+
+        // Resolving a codepoint absent from every candidate must NOT load other
+        // fixture files into FaceStore::files and must record the negative miss.
+        let mut text = Text::with_font_directories(std::slice::from_ref(&fixtures));
+        let req = font("ADV Resource Fixture");
+        let _ = text.metrics(&req).unwrap();
+        let files_before = text.backend.store.lock().unwrap().files.len();
+        let missing = text.resolved_character(&req, 0x10_fffd).unwrap();
+        assert!(missing.default_glyph);
+        let store = text.backend.store.lock().unwrap();
+        assert_eq!(
+            store.files.len(),
+            files_before,
+            "missing-glyph fallback must not read unrelated font files into FaceStore::files"
+        );
+        assert!(
+            store.missing_codes.contains_key(&0x10_fffd),
+            "missing codepoint must be cached for the database generation"
+        );
+        drop(store);
+
+        // Repeat lookup with another font size hits negative cache with same result.
+        let mut req2 = req.clone();
+        req2.height = -24;
+        let missing2 = text.resolved_character(&req2, 0x10_fffd).unwrap();
+        assert!(missing2.default_glyph);
+        assert_eq!(missing2.family, missing.family);
+    }
+
+    // spec: DEV-FONT-10
+    #[test]
+    fn cached_vertical_substitution_matches_rustybuzz_exactly() {
+        let mut text = Text::with_font_directories(&[]);
+        text.add_file_resource(
+            include_bytes!("../../tests/fixtures/font-resource-japanese.ttf"),
+            true,
+        )
+        .unwrap();
+        text.add_file_resource(
+            include_bytes!("../../tests/fixtures/font-resource-japanese-cff.otf"),
+            true,
+        )
+        .unwrap();
+
+        let check_face = |face: &Face, codes: &[u32]| {
+            let font = face.font().unwrap();
+            let rb_face = rustybuzz::Face::from_slice(face.data.as_ref().as_ref(), face.index)
+                .expect("rustybuzz face");
+            for &code in codes {
+                let Some(c) = char::from_u32(code) else {
+                    continue;
+                };
+                let Some(base) = font.charmap().map(code).filter(|g| g.to_u32() != 0) else {
+                    continue;
+                };
+                let actual = face.vertical_glyph_id(&font, code, c, base).unwrap();
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.add(c, 0);
+                buffer.set_direction(rustybuzz::Direction::TopToBottom);
+                buffer.guess_segment_properties();
+                let shaped = rustybuzz::shape(&rb_face, &[], buffer);
+                let expected = shaped
+                    .glyph_infos()
+                    .first()
+                    .map_or(base, |g| GlyphId::new(g.glyph_id));
+                assert_eq!(
+                    actual, expected,
+                    "vertical substitution mismatch for {} U+{code:04X}",
+                    face.source
+                );
+            }
+        };
+
+        let sample_codes: Vec<u32> = [
+            0x3001, 0x3002, 0x3008, 0x3009, 0x300a, 0x300b, 0x300c, 0x300d, 0x300e, 0x300f, 0x3010,
+            0x3011, 0x3014, 0x3015, 0x301c, 0x3041, 0x3042, 0x3044, 0x3063, 0x30fc, 0x30a2, 0x4e00,
+            0x4e2d, 0x56fd, 0x6c38, 0x2014, 0x2026, 0xff08, 0xff09, 0xff0c, 0xff0e, 0xff1a, 0xff1b,
+            0xff3b, 0xff3d, 0xff5b, 0xff5d, 0xff5e,
+        ]
+        .to_vec();
+
+        for family in ["ADV Japanese Fixture", "ADV Japanese CFF Fixture"] {
+            let mut req = font(family);
+            req.encoding = Encoding::Japanese;
+            let realized = text.font(&req).unwrap();
+            check_face(&realized.primary, &sample_codes);
+        }
+
+        // Verify a font with NO GSUB/morx/mort tables still applies HarfBuzz's
+        // Unicode vertical punctuation fallback (e.g. U+3002 -> U+FE12).
+        let stripped_ttf = {
+            let mut bytes =
+                include_bytes!("../../tests/fixtures/font-resource-japanese.ttf").to_vec();
+            let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            for i in 0..num_tables {
+                let off = 12 + i * 16;
+                if matches!(&bytes[off..off + 4], b"GSUB" | b"morx" | b"mort") {
+                    bytes[off..off + 4].copy_from_slice(b"XXXX");
+                }
+            }
+            bytes
+        };
+        let mut stripped_text = Text::with_font_directories(&[]);
+        stripped_text
+            .add_file_resource(&stripped_ttf, true)
+            .unwrap();
+        let mut req = font("ADV Japanese Fixture");
+        req.encoding = Encoding::Japanese;
+        let stripped = stripped_text.font(&req).unwrap();
+        assert!(stripped.primary.font().unwrap().gsub().is_err());
+        check_face(&stripped.primary, &sample_codes);
+
+        // Also test against an installed macOS GSUB `vert` CJK font when present.
+        #[cfg(target_os = "macos")]
+        {
+            let mut sys = Text::default();
+            for family in ["Hiragino Sans GB", "Hiragino Mincho ProN", "PingFang SC"] {
+                let mut req = font(family);
+                req.encoding = Encoding::Japanese;
+                if let Ok(realized) = sys.font(&req) {
+                    let primary = Arc::clone(&realized.primary);
+                    check_face(&primary, &sample_codes);
+                }
+            }
+        }
+    }
+
+    // spec: DEV-FONT-2
+    #[test]
+    fn resolved_cache_evicts_lru_instead_of_clearing() {
+        let mut text = Text::with_font_directories(&[]);
+        text.add_file_resource(
+            include_bytes!("../../tests/fixtures/font-resource.ttf"),
+            true,
+        )
+        .unwrap();
+        let req = font("ADV Resource Fixture");
+        let realized = text.font(&req).unwrap();
+        let _ = realized.resolve(b'A' as u32).unwrap();
+        for code in 0x100u32..(0x100 + RESOLVED_CACHE_CAPACITY as u32 + 16) {
+            let _ = realized.resolve(code).unwrap();
+            if code.is_multiple_of(512) {
+                let _ = realized.resolve(b'A' as u32).unwrap();
+            }
+        }
+        let resolved = realized.resolved.lock().unwrap();
+        assert_eq!(resolved.len(), RESOLVED_CACHE_CAPACITY);
+        assert!(resolved.contains_key(&(b'A' as u32)));
+        assert!(!resolved.contains_key(&0x100u32));
     }
 }

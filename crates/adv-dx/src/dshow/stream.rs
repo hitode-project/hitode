@@ -18,7 +18,35 @@ use crate::dsound::Sound;
 
 pub(crate) const THREAD_ENTRY: &str = "<DirectShowStreamThread>";
 const POLL_US: u64 = 10_000;
+const MAX_VIDEO_WAIT_US: u64 = 50_000;
 const GUEST_AUDIO_QUEUE: usize = 128;
+
+/// Compute the next presentation deadline from the decoder's next known video
+/// PTS so frames wake at their exact presentation instant instead of polling at
+/// fixed 10 ms intervals.
+fn next_frame_deadline(
+    now: u64,
+    media_us: u64,
+    next_video_us: Option<u64>,
+    paused: bool,
+    free: bool,
+    has_pending_audio: bool,
+) -> u64 {
+    if free {
+        return now;
+    }
+    if paused || has_pending_audio {
+        return now + POLL_US;
+    }
+    match next_video_us {
+        Some(next_pts) => {
+            now + next_pts
+                .saturating_sub(media_us)
+                .clamp(100, MAX_VIDEO_WAIT_US)
+        }
+        None => now + POLL_US,
+    }
+}
 const EC_COMPLETE: u32 = 1;
 /// Below the decoder's one-second seek threshold.
 const FREE_END_STEP_US: u64 = 500_000;
@@ -53,12 +81,16 @@ pub(crate) struct Session {
     audio_paused: bool,
     host: bool,
     deadline: Option<u64>,
+    waiting_worker: bool,
+    next_video_deadline: Option<u64>,
     audio_end: u64,
     updates: VecDeque<Result<adv_device::media::Update, adv_device::media::Error>>,
     decoded_end: bool,
     compressed: Option<VecDeque<(u32, adv_device::media::Packet)>>,
     /// Media time a video-only stream has reached without a reference clock.
     free_us: Option<u64>,
+    /// Reused RGB conversion scratch buffer for guest video delivery.
+    video_scratch: Vec<u8>,
 }
 
 /// The delivery thread of one guest audio input.
@@ -149,11 +181,13 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
     if video.is_none() && !audio_renderer && audio_guest.is_none() {
         return 0;
     }
+    let poll_wake = env.sys.poll_wake.clone();
     if let Some(decoder) = state(env)
         .filters
         .get_mut(&filter)
         .and_then(|f| f.source.as_mut()?.decoder.as_mut())
     {
+        decoder.set_wake(poll_wake);
         let _ = decoder.set_cpu_only(matches!(video, Some(VideoTarget::Guest(_))));
     }
     let audio = audio_renderer
@@ -190,11 +224,14 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
             audio_paused: false,
             host: false,
             deadline: Some(0),
+            waiting_worker: false,
+            next_video_deadline: None,
             audio_end: 0,
             updates: VecDeque::new(),
             decoded_end: false,
             compressed: None,
             free_us: None,
+            video_scratch: Vec::new(),
         },
     );
     // Decoded audio for a guest renderer (not a guest decoder taking the
@@ -521,9 +558,23 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
                 }
             });
         let update = match update {
-            Some(Ok(None)) => return wait(env, id, Some(env.sys.clock.now_us() + 1000)),
-            Some(Ok(Some(update))) => Some(Ok(update)),
-            Some(Err(error)) => Some(Err(error)),
+            Some(Ok(None)) => {
+                session(env, id).waiting_worker = true;
+                let deadline = if env.sys.poll_wake.is_some() {
+                    None
+                } else {
+                    Some(env.sys.clock.now_us() + 1000)
+                };
+                return wait(env, id, deadline);
+            }
+            Some(Ok(Some(update))) => {
+                session(env, id).waiting_worker = false;
+                Some(Ok(update))
+            }
+            Some(Err(error)) => {
+                session(env, id).waiting_worker = false;
+                Some(Err(error))
+            }
             None => None,
         };
         if free && let Some(Ok(update)) = &update {
@@ -606,7 +657,24 @@ fn process_update(
             .stop
             .is_some_and(|stop| position >= stop);
         let ended = update.ended || past_stop;
+        let next_video_us = update.next_video_us;
+        let free = {
+            let s = session(env, id);
+            s.audio.is_none()
+                && s.audio_guest.is_none()
+                && state(env).graphs[&graph].free_running()
+                && !paused
+        };
+        let next_deadline = next_frame_deadline(
+            env.sys.clock.now_us(),
+            media_us,
+            next_video_us,
+            paused,
+            free,
+            !session(env, id).pending_audio.is_empty(),
+        );
         let s = session(env, id);
+        s.next_video_deadline = Some(next_deadline);
         if update.video.is_some() {
             s.video_rendered = true;
         }
@@ -649,9 +717,7 @@ fn process_update(
                         match outcome {
                             Some(outcome) => outcome,
                             None if ended => end_of_stream(env, id),
-                            None if session(env, id).host => {
-                                wait(env, id, Some(env.sys.clock.now_us() + 1000))
-                            }
+                            None if session(env, id).host => wait(env, id, Some(next_deadline)),
                             None => pump(env, id),
                         }
                     }
@@ -659,10 +725,7 @@ fn process_update(
                 }
             }
             _ if ended => end_of_stream(env, id),
-            _ => {
-                let deadline = env.sys.clock.now_us() + POLL_US;
-                wait(env, id, Some(deadline))
-            }
+            _ => wait(env, id, Some(next_deadline)),
         }
     };
     then(env)
@@ -800,6 +863,8 @@ fn begin_segment(env: &mut Env<'_>, id: u32) -> Outcome {
     s.pending_audio.clear();
     s.updates.clear();
     s.decoded_end = false;
+    s.waiting_worker = false;
+    s.next_video_deadline = None;
     s.free_us = None;
     s.audio_end = 0;
     if flush {
@@ -1150,10 +1215,13 @@ fn deliver(
         log::debug!("DirectShow: no free sample; dropping a frame");
         return then(env);
     };
-    let bytes = convert(&frame, &mt);
+    let mut bytes = std::mem::take(&mut session(env, id).video_scratch);
+    convert_into(&frame, &mt, &mut bytes);
     let s = &state(env).samples[&sample];
     let (buffer, length) = (s.buffer, bytes.len().min(mt.sample_size as usize));
-    if env.cpu.write(buffer, &bytes[..length]).is_err() {
+    let write_ok = env.cpu.write(buffer, &bytes[..length]).is_ok();
+    session(env, id).video_scratch = bytes;
+    if !write_ok {
         release(env, sample);
         return then(env);
     }
@@ -1179,8 +1247,9 @@ fn deliver(
     })
 }
 
-/// Top-down BGRA into the negotiated RGB layout (bottom-up for positive heights).
-pub(crate) fn convert(frame: &VideoFrame, mt: &MediaType) -> Vec<u8> {
+/// Top-down BGRA into the negotiated RGB layout (bottom-up for positive heights),
+/// reusing `out`'s existing allocation across frames.
+pub(crate) fn convert_into(frame: &VideoFrame, mt: &MediaType, out: &mut Vec<u8>) {
     if let Some((width, height, bits)) = mt.video_geometry() {
         let rows = height.unsigned_abs();
         if width == frame.width && rows == frame.height {
@@ -1193,33 +1262,46 @@ pub(crate) fn convert(frame: &VideoFrame, mt: &MediaType) -> Vec<u8> {
             };
             if let Some(format) = format {
                 let stride = ((width as usize * format.bytes_per_pixel()) + 3) & !3;
-                let mut out = vec![0u8; stride * rows as usize];
-                if frame.write_rgb(format, height > 0, stride, &mut out) {
-                    return out;
+                let total = stride * rows as usize;
+                out.resize(total, 0);
+                let row_bytes = width as usize * format.bytes_per_pixel();
+                if stride > row_bytes {
+                    for row in out.chunks_mut(stride).take(rows as usize) {
+                        row[row_bytes..].fill(0);
+                    }
+                }
+                if frame.write_rgb(format, height > 0, stride, out) {
+                    return;
                 }
             }
         }
     }
-    convert_bgra(frame.width, frame.height, &frame.bgra(), mt)
+    convert_bgra_into(frame.width, frame.height, &frame.bgra(), mt, out);
 }
 
-pub(crate) fn convert_bgra(
+pub(crate) fn convert_bgra_into(
     frame_width: u32,
     frame_height: u32,
     bgra: &[u8],
     mt: &MediaType,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let Some((width, height, bits)) = mt.video_geometry() else {
-        return Vec::new();
+        out.clear();
+        return;
     };
     let rows = height.unsigned_abs();
     let bytes_per = usize::from(bits / 8);
     let stride = ((width as usize * bytes_per) + 3) & !3;
-    let mut out = vec![0u8; stride * rows as usize];
+    let total = stride * rows as usize;
+    out.resize(total, 0);
     let (w, h) = (
         width.min(frame_width) as usize,
         rows.min(frame_height) as usize,
     );
+    if w < width as usize || h < rows as usize || stride > w * bytes_per {
+        out.fill(0);
+    }
     let rgb565 = mt.sub == MEDIASUBTYPE_RGB565;
     for y in 0..h {
         let src = &bgra[y * frame_width as usize * 4..];
@@ -1242,6 +1324,16 @@ pub(crate) fn convert_bgra(
             }
         }
     }
+}
+
+pub(crate) fn convert_bgra(
+    frame_width: u32,
+    frame_height: u32,
+    bgra: &[u8],
+    mt: &MediaType,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    convert_bgra_into(frame_width, frame_height, bgra, mt, &mut out);
     out
 }
 
@@ -1250,13 +1342,16 @@ pub(crate) fn convert_bgra(
 fn produce(env: &mut Env<'_>, id: u32) {
     let s = session(env, id);
     if s.stopping || s.decoded_end || s.generation != s.seen_generation {
+        s.next_video_deadline = None;
         return;
     }
     let (graph, splitter) = (s.graph, s.splitter);
     let Some(graph_state) = state(env).graphs.get(&graph) else {
+        session(env, id).next_video_deadline = None;
         return;
     };
     if graph_state.state == graph::STOPPED {
+        session(env, id).next_video_deadline = None;
         return;
     }
     let paused = graph_state.members_paused();
@@ -1264,6 +1359,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
         return;
     }
     if paused && session(env, id).prerolled {
+        session(env, id).next_video_deadline = None;
         return;
     }
     if !sync_audio_pause(env, id, paused) {
@@ -1305,9 +1401,29 @@ fn produce(env: &mut Env<'_>, id: u32) {
             }
         });
     let result = match update {
-        Some(Ok(None)) | None => None,
-        Some(Ok(Some(update))) => Some(Ok(update)),
-        Some(Err(error)) => Some(Err(error)),
+        Some(Ok(None)) => {
+            session(env, id).waiting_worker = true;
+            None
+        }
+        None => None,
+        Some(Ok(Some(update))) => {
+            let next_deadline = next_frame_deadline(
+                env.sys.clock.now_us(),
+                position,
+                update.next_video_us,
+                paused,
+                false,
+                !session(env, id).pending_audio.is_empty(),
+            );
+            let s = session(env, id);
+            s.waiting_worker = false;
+            s.next_video_deadline = Some(next_deadline);
+            Some(Ok(update))
+        }
+        Some(Err(error)) => {
+            session(env, id).waiting_worker = false;
+            Some(Err(error))
+        }
     };
     if let Some(mut result) = result {
         let mut host_audio = 0u64;
@@ -1317,6 +1433,9 @@ fn produce(env: &mut Env<'_>, id: u32) {
             match &mut result {
                 Ok(update) => {
                     s.decoded_end = update.ended;
+                    if update.ended {
+                        s.next_video_deadline = None;
+                    }
                     if s.audio.is_some() {
                         host_audio = update.audio.len() as u64;
                         s.pending_audio.extend(std::mem::take(&mut update.audio));
@@ -1333,7 +1452,10 @@ fn produce(env: &mut Env<'_>, id: u32) {
                         s.prerolled = true;
                     }
                 }
-                Err(_) => s.decoded_end = true,
+                Err(_) => {
+                    s.decoded_end = true;
+                    s.next_video_deadline = None;
+                }
             }
         }
         if host_audio != 0 {
@@ -1385,8 +1507,16 @@ pub(super) fn pump_host<B: adv_cpu::backend::Backend>(
             .ext
             .try_get::<State>()
             .into_iter()
-            .flat_map(|s| s.sessions.iter())
-            .filter_map(|(&id, s)| (s.host && s.deadline.is_some_and(|d| d <= now)).then_some(id))
+            .flat_map(|s| {
+                s.sessions.iter().filter_map(|(&id, sess)| {
+                    let ready = sess.waiting_worker
+                        && s.filters
+                            .get(&sess.splitter)
+                            .and_then(|f| f.source.as_ref()?.decoder.as_ref())
+                            .is_some_and(adv_device::media::Decoder::has_reply);
+                    (sess.host && (sess.deadline.is_some_and(|d| d <= now) || ready)).then_some(id)
+                })
+            })
             .collect();
         for id in ids {
             match pump(env, id) {
@@ -1395,14 +1525,34 @@ pub(super) fn pump_host<B: adv_cpu::backend::Backend>(
                 _ => return Err("native video service requested guest execution".into()),
             }
         }
+        let has_wake = env.sys.poll_wake.is_some();
         Ok(env
             .ext
             .try_get::<State>()
             .into_iter()
-            .flat_map(|s| s.sessions.values())
-            .filter(|s| s.host)
-            .filter_map(|s| s.deadline)
-            .chain((!guest.is_empty()).then_some(now + 1000))
+            .flat_map(|s| {
+                s.sessions.values().filter_map(|sess| {
+                    let reply_ready = sess.waiting_worker
+                        && s.filters
+                            .get(&sess.splitter)
+                            .and_then(|f| f.source.as_ref()?.decoder.as_ref())
+                            .is_some_and(adv_device::media::Decoder::has_reply);
+                    if reply_ready {
+                        return Some(now);
+                    }
+                    if sess.host {
+                        sess.deadline
+                    } else if sess.stopping || sess.ended || sess.decoded_end {
+                        None
+                    } else if sess.waiting_worker {
+                        (!has_wake).then_some(now + 1000)
+                    } else {
+                        sess.next_video_deadline
+                            .filter(|&d| d > now)
+                            .or(Some(now + POLL_US))
+                    }
+                })
+            })
             .min())
     })?
 }
@@ -1450,11 +1600,14 @@ mod tests {
                 audio_paused: false,
                 host: false,
                 deadline: Some(0),
+                waiting_worker: false,
+                next_video_deadline: None,
                 audio_end: 0,
                 updates: VecDeque::new(),
                 decoded_end: false,
                 compressed: None,
                 free_us: None,
+                video_scratch: Vec::new(),
             },
         );
         (m, graph, events, wake)
@@ -1635,6 +1788,7 @@ mod tests {
                     samples: vec![value; 24],
                 }],
                 ended: false,
+                next_video_us: None,
             };
             let _ = process_update(&mut env(&mut m), 1, Some(Ok(update)), position, false);
         }
@@ -2000,5 +2154,99 @@ mod tests {
         clock.set_live_limit(6_500_000);
         clock.publish_device(6_500_000, 0);
         assert_eq!(graph::stream_position(&env(&mut m), graph), 16_000_000);
+    }
+
+    // spec: MEDIA-STREAM-4, WINE-MEDIA-2
+    #[test]
+    fn next_frame_deadline_uses_exact_video_pts_delta_without_10ms_quantization() {
+        // 29.97 fps: 33_367 us between frames; at media_us = 10_000, next PTS = 33_367.
+        assert_eq!(
+            next_frame_deadline(1_000_000, 10_000, Some(33_367), false, false, false),
+            1_023_367
+        );
+        // 60 fps: 16_667 us frame period; avoids 10 ms POLL_US judder.
+        assert_eq!(
+            next_frame_deadline(2_000_000, 0, Some(16_667), false, false, false),
+            2_016_667
+        );
+        // Large gap is capped at MAX_VIDEO_WAIT_US (50 ms) so audio lead stays responsive.
+        assert_eq!(
+            next_frame_deadline(3_000_000, 0, Some(500_000), false, false, false),
+            3_050_000
+        );
+        // Free-running unclocked video wakes immediately.
+        assert_eq!(
+            next_frame_deadline(4_000_000, 0, Some(33_367), false, true, false),
+            4_000_000
+        );
+        // Pending host audio or paused state falls back to POLL_US.
+        assert_eq!(
+            next_frame_deadline(5_000_000, 0, Some(33_367), false, false, true),
+            5_000_000 + POLL_US
+        );
+    }
+
+    // spec: MEDIA-STREAM-4, WINE-MEDIA-2
+    #[test]
+    fn pump_host_never_returns_past_deadline_for_guest_session() {
+        let (mut m, graph, _, _) = failure_session();
+        m.ext.insert(Host {
+            allocator: crate::interop::GuestAllocator {
+                allocate: |_, _| unreachable!(),
+                free: |_, _| unreachable!(),
+            },
+            open: |_, _, _| unreachable!(),
+            demux: |_, _, _| unreachable!(),
+            read: |_, _, _| unreachable!(),
+            close: |_, _| unreachable!(),
+            thread: |_, _| unreachable!(),
+            event: |_| unreachable!(),
+            signal: |_, _, _| unreachable!(),
+            post: |_, _| unreachable!(),
+            media_types: |_, _| unreachable!(),
+            sample: |_, _, _, _| unreachable!(),
+            export: |_, _, _| None,
+        });
+        let now = m.sys.clock.now_us();
+        let past = now.saturating_sub(50_000);
+
+        // Guest-rendered session with a stale past deadline and queued updates
+        // must not busy-spin at a past timestamp.
+        {
+            let st = m.ext.get_mut::<State>();
+            st.graphs.get_mut(&graph).unwrap().state = graph::RUNNING;
+            let sess = st.sessions.get_mut(&1).unwrap();
+            sess.host = false;
+            sess.next_video_deadline = Some(past);
+            sess.updates.push_back(Ok(adv_device::media::Update {
+                video: None,
+                audio: Vec::new(),
+                ended: false,
+                next_video_us: None,
+            }));
+        }
+        assert_eq!(pump_host(&mut m).unwrap(), Some(now + POLL_US));
+
+        // Paused + prerolled clears the stale deadline and avoids spinning.
+        {
+            let st = m.ext.get_mut::<State>();
+            st.graphs.get_mut(&graph).unwrap().state = graph::PAUSED;
+            let sess = st.sessions.get_mut(&1).unwrap();
+            sess.updates.clear();
+            sess.prerolled = true;
+            sess.next_video_deadline = Some(past);
+        }
+        assert_eq!(pump_host(&mut m).unwrap(), Some(now + POLL_US));
+        assert_eq!(m.ext.get::<State>().sessions[&1].next_video_deadline, None);
+
+        // Finished (`decoded_end`) clears the deadline and returns None.
+        {
+            let st = m.ext.get_mut::<State>();
+            let sess = st.sessions.get_mut(&1).unwrap();
+            sess.decoded_end = true;
+            sess.next_video_deadline = Some(past);
+        }
+        assert_eq!(pump_host(&mut m).unwrap(), None);
+        assert_eq!(m.ext.get::<State>().sessions[&1].next_video_deadline, None);
     }
 }

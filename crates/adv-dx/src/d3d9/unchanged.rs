@@ -51,12 +51,14 @@ fn rebinds(env: &Env<'_>, name: &str) -> Option<bool> {
         "IDirect3DDevice9::SetTexture" => {
             let slot = programmable::sampler_slot(arg(1)?)?;
             let pointer = arg(2)?;
-            // Binding a managed texture uploads its dirty or cold levels.
-            if resources::resource(env, pointer).is_some_and(|r| {
-                r.kind == resources::Kind::Texture
-                    && r.desc.Pool == 1
-                    && (residency::cold(env, pointer) || r.levels.iter().any(|l| l.dirty.is_some()))
-            }) {
+            // Binding a managed or dynamic texture uploads its dirty or cold levels.
+            if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer)
+                && resources::resource(env, pointer).is_some_and(|r| {
+                    r.kind == resources::Kind::Texture
+                        && ((r.desc.Pool == 1 && residency::cold(env, pointer))
+                            || dirty::needs_flush(env, id, r))
+                })
+            {
                 return Some(false);
             }
             let old = if slot == 0 {

@@ -27,11 +27,12 @@ impl Reverb {
     pub fn process(
         &mut self,
         input: &mut [f32],
+        output: &mut [f32],
         input_channels: usize,
         output_channels: usize,
-    ) -> Vec<f32> {
+    ) {
         let frames = input.len() / input_channels;
-        let mut output = vec![0.0; frames * output_channels];
+        assert_eq!(output.len(), frames * output_channels);
         // SAFETY: input/output cover the DSP's negotiated frames and channels.
         unsafe {
             adv_reverb_process(
@@ -41,7 +42,6 @@ impl Reverb {
                 frames as u32,
             )
         };
-        output
     }
 }
 impl Drop for Reverb {

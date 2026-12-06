@@ -191,15 +191,6 @@ impl OwnedVoice {
             .fetch_sub(Self::duration(block), Ordering::Relaxed);
         self.state.queued_blocks.fetch_sub(1, Ordering::Release);
     }
-    fn sample(queue: &VecDeque<Queued>, pts: f64) -> [f32; 2] {
-        let Some(block) = queue
-            .iter()
-            .find(|block| pts + EPS >= block.pts && pts + EPS < block.end())
-        else {
-            return [0.0; 2];
-        };
-        Self::read_block(block, pts)
-    }
     fn read_block(block: &Queued, pts: f64) -> [f32; 2] {
         let frame = (((pts - block.pts).max(0.0) * f64::from(block.pcm.sample_rate) / 1_000_000.0)
             .round() as usize)
@@ -236,9 +227,13 @@ impl OwnedVoice {
             self.read_pts = pts;
             self.initialized = true;
         }
+        let inv_rate = 1_000_000.0 / f64::from(rate);
+        let inv_freq = 1_000_000.0 / f64::from(self.frequency);
+        let mut cover_idx = 0usize;
+        let mut read_idx = 0usize;
         let mut missing_frames = 0;
         for (index, output) in out.chunks_exact_mut(usize::from(channels)).enumerate() {
-            let time = pts + index as f64 * 1_000_000.0 / f64::from(rate);
+            let time = pts + index as f64 * inv_rate;
             // Sinc input prefetch may pass an entire block before its output
             // interval is presented. Retire only after presentation passes it;
             // otherwise coverage metrics would report legitimate history missing.
@@ -252,11 +247,16 @@ impl OwnedVoice {
                 self.return_credit(&block);
                 let result = retired.push(Retired::Pcm(block));
                 debug_assert!(result.is_ok());
+                cover_idx = cover_idx.saturating_sub(1);
+                read_idx = read_idx.saturating_sub(1);
+            }
+            while cover_idx < self.queue.len() && self.queue[cover_idx].end() <= time + EPS {
+                cover_idx += 1;
             }
             let covered = self
                 .queue
-                .iter()
-                .any(|block| time + EPS >= block.pts && time + EPS < block.end());
+                .get(cover_idx)
+                .is_some_and(|block| time + EPS >= block.pts && time + EPS < block.end());
             if !covered
                 && self.first_pts.is_some_and(|first| time + EPS >= first)
                 && (!self.ended || time + EPS < self.timeline_end)
@@ -265,16 +265,29 @@ impl OwnedVoice {
                 missing[index / 64] |= 1 << (index % 64);
             }
             let sample = self.converter.next(|| {
-                let sample = Self::sample(&self.queue, self.read_pts);
-                self.read_pts += 1_000_000.0 / f64::from(self.frequency);
+                while read_idx < self.queue.len()
+                    && self.queue[read_idx].end() <= self.read_pts + EPS
+                {
+                    read_idx += 1;
+                }
+                let sample = match self.queue.get(read_idx) {
+                    Some(block)
+                        if self.read_pts + EPS >= block.pts
+                            && self.read_pts + EPS < block.end() =>
+                    {
+                        Self::read_block(block, self.read_pts)
+                    }
+                    _ => [0.0; 2],
+                };
+                self.read_pts += inv_freq;
                 sample
             });
-            for (gain, target) in self.gain.iter_mut().zip(self.target) {
-                if self.gain_frames != 0 {
+            if self.gain_frames != 0 {
+                for (gain, target) in self.gain.iter_mut().zip(self.target) {
                     *gain += (target - *gain) / self.gain_frames as f32;
                 }
+                self.gain_frames -= 1;
             }
-            self.gain_frames = self.gain_frames.saturating_sub(1);
             if channels == 1 {
                 output[0] += (sample[0] * self.gain[0] + sample[1] * self.gain[1]) * 0.5;
             } else {
@@ -282,8 +295,7 @@ impl OwnedVoice {
                 output[1] += sample[1] * self.gain[1];
             }
         }
-        self.rendered_until =
-            pts + out.len() as f64 / f64::from(channels) * 1_000_000.0 / f64::from(rate);
+        self.rendered_until = pts + out.len() as f64 / f64::from(channels) * inv_rate;
         missing_frames
     }
     fn render_native(
@@ -353,5 +365,73 @@ impl OwnedVoice {
         self.read_pts = self.rendered_until;
         self.initialized = true;
         missing_frames
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_sync::spsc::channel;
+
+    // spec: DEV-AUDIO-5
+    #[test]
+    fn o1_block_tracking_matches_linear_scan_with_gaps_and_backpressure() {
+        let state = Arc::new(SourceState::default());
+        let block = |idx: u64, pts_us: u64| PcmBlock {
+            stream_id: 1,
+            guest_pts_us: pts_us,
+            sample_rate: 22_050,
+            channels: 2,
+            samples: (0..220 * 2)
+                .map(|i| (((idx as usize * 31 + i) % 100) as f32 - 50.0) / 100.0)
+                .collect(),
+        };
+        let block_us = 220 * 1_000_000 / 22_050; // ~9977 us
+        let mut voice = OwnedVoice::new(state, 48_000, block(0, 0))
+            .ok()
+            .expect("initial voice");
+        // Push 16 blocks with an intentional gap after block 4.
+        let mut cursor_us = block_us;
+        for i in 1..16u64 {
+            if i == 5 {
+                cursor_us += 25_000; // 25 ms gap
+            }
+            assert!(voice.push(block(i, cursor_us)).is_ok());
+            cursor_us += block_us;
+        }
+        // Snapshot the exact block timeline before rendering to compute reference coverage.
+        let spans: Vec<(f64, f64)> = voice.queue.iter().map(|b| (b.pts, b.end())).collect();
+        // Use a tiny retired channel (capacity 4) so backpressure leaves retired blocks
+        // at the front of the queue during render.
+        let (mut retired_tx, mut retired_rx) = channel(4);
+        let mut total_missing = 0u64;
+        let mut expected_missing = 0u64;
+        let mut nonzero = 0usize;
+        for chunk in 0..40u64 {
+            let pts = chunk as f64 * 256.0 * 1_000_000.0 / 48_000.0;
+            let mut out = [0.0f32; 256 * 2];
+            let mut missing = [0u64; 4];
+            let missed = voice.render(&mut out, 48_000, 2, pts, &mut retired_tx, &mut missing);
+            total_missing += missed;
+            nonzero += out.iter().filter(|&&s| s.abs() > 1e-6).count();
+            for frame in 0..256 {
+                let t = pts + frame as f64 * 1_000_000.0 / 48_000.0;
+                let linear_covered = spans
+                    .iter()
+                    .any(|&(start, end)| t + EPS >= start && t + EPS < end);
+                let bit = (missing[frame / 64] >> (frame % 64)) & 1 != 0;
+                assert_eq!(bit, !linear_covered, "chunk {chunk} frame {frame} t={t}");
+                if !linear_covered {
+                    expected_missing += 1;
+                }
+            }
+            // Drain retired channel every 3 chunks to exercise both backpressure and pops.
+            if chunk % 3 == 2 {
+                while retired_rx.pop().is_some() {}
+            }
+        }
+        assert_eq!(total_missing, expected_missing);
+        assert!(total_missing > 0, "gap must register missing frames");
+        assert!(nonzero > 1000, "audio must render cleanly across blocks");
     }
 }

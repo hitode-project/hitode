@@ -625,12 +625,12 @@ pub(super) fn download(
     } = shadow;
     let execution = execution(ext)?;
     execution.barrier(Boundary::Map)?;
-    for &rect in parts {
-        let unit = match resource {
-            Resource::Buffer(_) => 1,
-            Resource::Texture(texture) => u32::from(texture.format().aligned_unit_bytes),
-        };
-        if let Backing::Blocks(blocks) = backing {
+    let unit = match resource {
+        Resource::Buffer(_) => 1,
+        Resource::Texture(texture) => u32::from(texture.format().aligned_unit_bytes),
+    };
+    if let Backing::Blocks(blocks) = backing {
+        for &rect in parts {
             let row = rect.w * unit;
             let packed = blocks.read(
                 subresource,
@@ -643,23 +643,42 @@ pub(super) fn download(
                     + rect.x * unit;
                 cpu.write(dst, bytes).map_err(|_| Error::InvalidArgument)?;
             }
+        }
+        shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
+        return Ok(());
+    }
+    let physical_unit = match (backing, resource) {
+        (Backing::Image(image), Resource::Texture(texture)) => {
+            resource::transfer_unit(texture, image.desc().format)
+        }
+        _ => unit,
+    };
+    let depth_stencil = match (backing, resource) {
+        (Backing::Image(image), Resource::Texture(texture))
+            if image.desc().format.has_stencil() =>
+        {
+            Some((texture.format().parent == 44, image.desc().format))
+        }
+        _ => None,
+    };
+    struct Plan {
+        rect: Rect,
+        row: u32,
+        transfer_row: u32,
+        pitch: u32,
+        stencil_pitch: u32,
+        depth_offset: u64,
+        stencil_offset: u64,
+        bytes: u64,
+    }
+    let mut plans = Vec::with_capacity(parts.len());
+    let mut total_size = 0u64;
+    let mut readback_bytes = 0u64;
+    for &rect in parts {
+        if rect.w == 0 || rect.h == 0 {
             continue;
         }
-        let physical_unit = match (backing, resource) {
-            (Backing::Image(image), Resource::Texture(texture)) => {
-                resource::transfer_unit(texture, image.desc().format)
-            }
-            _ => unit,
-        };
         let row = rect.w * physical_unit;
-        let depth_stencil = match (backing, resource) {
-            (Backing::Image(image), Resource::Texture(texture))
-                if image.desc().format.has_stencil() =>
-            {
-                Some((texture.format().parent == 44, image.desc().format))
-            }
-            _ => None,
-        };
         let transfer_row = if depth_stencil.is_some() {
             rect.w * 4
         } else {
@@ -676,86 +695,143 @@ pub(super) fn download(
         } else {
             0
         };
-        let buffer = execution.gpu.device().create_buffer(&BufferDesc {
-            size: depth_size + u64::from(stencil_pitch) * u64::from(rect.h),
-            usage: BufferUsage::COPY_DST,
-            memory: Memory::Readback,
-            label: "D3D11 Map readback",
-        })?;
-        let destination = |offset, row_pitch| TransferBuffer {
-            buffer: buffer.clone(),
-            offset,
-            row_pitch,
-            rows: rect.h,
+        let stencil_size = u64::from(stencil_pitch) * u64::from(rect.h);
+        let depth_offset = total_size.next_multiple_of(256);
+        let stencil_offset = (depth_offset + depth_size).next_multiple_of(256);
+        let bytes = if depth_stencil.is_some() {
+            (stencil_offset - depth_offset) + stencil_size
+        } else {
+            depth_size
         };
-        let transfer = match (backing, resource) {
-            (Backing::Buffer(source), Resource::Buffer(_)) => ModernTransfer::CopyBuffer {
-                source: BufferRange {
-                    buffer: source.clone(),
-                    range: rect.x as u64..rect.x as u64 + u64::from(rect.w),
+        total_size = depth_offset + bytes;
+        readback_bytes += u64::from(row) * u64::from(rect.h);
+        plans.push(Plan {
+            rect,
+            row,
+            transfer_row,
+            pitch,
+            stencil_pitch,
+            depth_offset,
+            stencil_offset,
+            bytes,
+        });
+    }
+    if !plans.is_empty() {
+        let max_buffer = execution.gpu.device().caps().limits.max_buffer_size;
+        let shared_buffer = if total_size <= max_buffer {
+            Some(execution.gpu.device().create_buffer(&BufferDesc {
+                size: total_size,
+                usage: BufferUsage::COPY_DST,
+                memory: Memory::Readback,
+                label: "D3D11 Map readback",
+            })?)
+        } else {
+            None
+        };
+        let mut buffers = Vec::with_capacity(if shared_buffer.is_some() {
+            0
+        } else {
+            plans.len()
+        });
+        for plan in &mut plans {
+            let (buffer, depth_offset, stencil_offset) = if let Some(buffer) = &shared_buffer {
+                (buffer.clone(), plan.depth_offset, plan.stencil_offset)
+            } else {
+                let stencil_offset = plan.stencil_offset - plan.depth_offset;
+                plan.depth_offset = 0;
+                plan.stencil_offset = stencil_offset;
+                let buffer = execution.gpu.device().create_buffer(&BufferDesc {
+                    size: plan.bytes,
+                    usage: BufferUsage::COPY_DST,
+                    memory: Memory::Readback,
+                    label: "D3D11 Map readback",
+                })?;
+                buffers.push(buffer.clone());
+                (buffer, 0, stencil_offset)
+            };
+            let rect = plan.rect;
+            let destination = |offset, row_pitch| TransferBuffer {
+                buffer: buffer.clone(),
+                offset,
+                row_pitch,
+                rows: rect.h,
+            };
+            let transfer = match (backing, resource) {
+                (Backing::Buffer(source), Resource::Buffer(_)) => ModernTransfer::CopyBuffer {
+                    source: BufferRange {
+                        buffer: source.clone(),
+                        range: rect.x as u64..rect.x as u64 + u64::from(rect.w),
+                    },
+                    destination: buffer.clone(),
+                    offset: depth_offset,
                 },
-                destination: buffer.clone(),
-                offset: 0,
-            },
-            (Backing::Constant(_), Resource::Buffer(_)) => ModernTransfer::CopyBufferWindow {
-                source: backing
-                    .buffer_window(u64::from(rect.x)..u64::from(rect.x) + u64::from(rect.w)),
-                destination: BufferRange {
-                    buffer: buffer.clone(),
-                    range: 0..u64::from(row),
+                (Backing::Constant(_), Resource::Buffer(_)) => ModernTransfer::CopyBufferWindow {
+                    source: backing
+                        .buffer_window(u64::from(rect.x)..u64::from(rect.x) + u64::from(rect.w)),
+                    destination: BufferRange {
+                        buffer: buffer.clone(),
+                        range: depth_offset..depth_offset + u64::from(plan.row),
+                    }
+                    .into(),
+                },
+                (Backing::Image(image), Resource::Texture(texture)) if depth_stencil.is_some() => {
+                    ModernTransfer::DownloadDepthStencil {
+                        source: pixel_region(image, texture, subresource, slice, rect),
+                        depth: destination(depth_offset, plan.pitch),
+                        stencil: destination(stencil_offset, plan.stencil_pitch),
+                    }
                 }
-                .into(),
-            },
-            (Backing::Image(image), Resource::Texture(texture)) if depth_stencil.is_some() => {
-                ModernTransfer::DownloadDepthStencil {
+                (Backing::Image(image), Resource::Texture(texture)) => ModernTransfer::Download {
                     source: pixel_region(image, texture, subresource, slice, rect),
-                    depth: destination(0, pitch),
-                    stencil: destination(depth_size, stencil_pitch),
-                }
-            }
-            (Backing::Image(image), Resource::Texture(texture)) => ModernTransfer::Download {
-                source: pixel_region(image, texture, subresource, slice, rect),
-                destination: destination(0, pitch),
-            },
-            _ => unreachable!(),
-        };
-        execution.gpu.transfer(transfer)?;
+                    destination: destination(depth_offset, plan.pitch),
+                },
+                _ => unreachable!(),
+            };
+            execution.gpu.transfer(transfer)?;
+        }
         execution
             .gpu
             .completion()?
             .recv()
             .map_err(|_| Error::Device)?;
-        let readback = buffer.mapped().unwrap();
         #[cfg(feature = "d3d9-counters")]
-        execution
-            .gpu
-            .count_readback(u64::from(row) * u64::from(rect.h));
-        // SAFETY: the transfer has finished and the readback allocation lives
-        // through all copies into the guest shadow.
-        let bytes = unsafe { readback.as_ref() };
+        execution.gpu.count_readback(readback_bytes);
+        let _ = readback_bytes;
         let mut packed = Vec::new();
-        for line in 0..rect.h {
-            let src = (line * pitch) as usize;
-            let dst =
-                layout.slice(base, slice) + (rect.y + line) * layout.row_pitch() + rect.x * unit;
-            let mut row = &bytes[src..src + transfer_row as usize];
-            if let Some((d24, format)) = depth_stencil {
-                let stencil = (depth_size + u64::from(line) * u64::from(stencil_pitch)) as usize;
-                depth_stencil::pack_row(
-                    row,
-                    &bytes[stencil..stencil + rect.w as usize],
-                    d24,
-                    format,
-                    &mut packed,
-                );
-                row = &packed;
-            } else if let (Backing::Image(image), Resource::Texture(texture)) = (backing, resource)
-                && (physical_unit != unit || image.desc().format == adv_gpu::Format::Abgr4Unorm)
-            {
-                resource::readback_row(texture, image.desc().format, row, &mut packed);
-                row = &packed;
+        for (index, plan) in plans.iter().enumerate() {
+            let buffer = shared_buffer.as_ref().unwrap_or_else(|| &buffers[index]);
+            let readback = buffer.mapped().unwrap();
+            // SAFETY: the batched transfers have finished and the readback
+            // allocation lives through all copies into the guest shadow.
+            let bytes = unsafe { readback.as_ref() };
+            let rect = plan.rect;
+            for line in 0..rect.h {
+                let src = (plan.depth_offset + u64::from(line) * u64::from(plan.pitch)) as usize;
+                let dst = layout.slice(base, slice)
+                    + (rect.y + line) * layout.row_pitch()
+                    + rect.x * unit;
+                let mut row = &bytes[src..src + plan.transfer_row as usize];
+                if let Some((d24, format)) = depth_stencil {
+                    let stencil = (plan.stencil_offset
+                        + u64::from(line) * u64::from(plan.stencil_pitch))
+                        as usize;
+                    depth_stencil::pack_row(
+                        row,
+                        &bytes[stencil..stencil + rect.w as usize],
+                        d24,
+                        format,
+                        &mut packed,
+                    );
+                    row = &packed;
+                } else if let (Backing::Image(image), Resource::Texture(texture)) =
+                    (backing, resource)
+                    && (physical_unit != unit || image.desc().format == adv_gpu::Format::Abgr4Unorm)
+                {
+                    resource::readback_row(texture, image.desc().format, row, &mut packed);
+                    row = &packed;
+                }
+                cpu.write(dst, row).map_err(|_| Error::InvalidArgument)?;
             }
-            cpu.write(dst, row).map_err(|_| Error::InvalidArgument)?;
         }
     }
     shadow.noted(ext, resource, subresource, parts, MoveKind::Readback);
@@ -1434,14 +1510,21 @@ fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
             let row = size[0].div_ceil(u32::from(format.alignment[0]))
                 * u32::from(format.aligned_unit_bytes);
             let rows = size[1].div_ceil(u32::from(format.alignment[1]));
-            let mut packed = Vec::new();
+            let row_len = row as usize;
+            let total = (size[2] as usize)
+                .checked_mul(rows as usize)
+                .and_then(|n| n.checked_mul(row_len))
+                .ok_or(Error::InvalidArgument)?;
+            let mut packed = vec![0u8; total];
+            let mut dst = 0usize;
             for z in 0..size[2] {
                 for y in 0..rows {
                     let offset =
                         u64::from(z) * u64::from(slice_pitch) + u64::from(y) * u64::from(row_pitch);
                     let addr = u32::try_from(u64::from(data) + offset)
                         .map_err(|_| Error::InvalidArgument)?;
-                    packed.extend(array::<u8>(env, addr, row)?);
+                    read_bytes_into(env, addr, &mut packed[dst..dst + row_len])?;
+                    dst += row_len;
                 }
             }
             backing.upload_texture(
@@ -1474,6 +1557,21 @@ fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
     }
 }
 
+pub(super) fn stage_backing_view(
+    env: &mut Env<'_>,
+    resource: u32,
+    backing: &Backing,
+    view: &View,
+) -> Result<ImageView, Error> {
+    let (resolved, uploads) = backing.view_staged(&execution(env.ext)?.gpu, view)?;
+    for upload in uploads {
+        let write = key(env, resource, upload.subresource);
+        let extent = extent_rect([upload.extent[0], upload.extent[1], 1]);
+        execution(env.ext)?.append(Command::Transfer(upload.transfer), extent, None, write)?;
+    }
+    Ok(resolved)
+}
+
 fn image_view(
     env: &mut Env<'_>,
     pointer: u32,
@@ -1503,7 +1601,7 @@ fn image_view(
         };
         staging_access(env, resource, desc, subresource, &backing, access)?;
     }
-    Ok((backing.view(&execution(env.ext)?.gpu, &view)?, key))
+    Ok((stage_backing_view(env, resource, &backing, &view)?, key))
 }
 
 fn view_rect(view: &ImageView) -> Rect {

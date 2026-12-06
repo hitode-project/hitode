@@ -277,6 +277,8 @@ pub(crate) fn detach(env: &mut Env<'_>, graph: u32) {
 pub fn pump_video<B: adv_cpu::backend::Backend>(
     machine: &mut adv_machine::Machine<B>,
 ) -> Result<Option<u64>, String> {
+    crate::wmvcore::pump(machine);
+    super::dmo::pump(machine);
     let deadline = super::stream::pump_host(machine)?;
     let Some(state) = machine.ext.try_get::<State>() else {
         return Ok(deadline);

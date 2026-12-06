@@ -5,9 +5,9 @@
 //! parameter words and mapping generation the proof reads. The service reuses
 //! evaluation scratch and checks active leases again before each submission.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use adv_cpu_core::backend::{Completion, Computation, Pace};
@@ -37,6 +37,7 @@ pub(super) struct Offload {
     pub(super) worker_retired: u64,
     pub(super) whole_worker_jobs: u64,
     wake: WakeEstimate,
+    scratch: ExecuteScratch,
 }
 
 #[derive(Default)]
@@ -130,6 +131,10 @@ struct ExecuteScratch {
     pub params: Vec<u128>,
     pub saved: Vec<u128>,
     pub capture: FaultCapture,
+    /// Last `CodeCache::sync_generation` synchronized with `isb` on this thread (A64-CTL-3).
+    pub synced_code_generation: u64,
+    #[cfg(test)]
+    pub isb_count: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -139,6 +144,7 @@ pub(super) struct Entry {
     pub window: u64,
     pub alias: u64,
     pub fault: usize,
+    pub code_generation: u64,
 }
 
 struct Task {
@@ -411,8 +417,16 @@ fn execute(
     // SAFETY: the caller retains this code and mapping through the call.
     // The proved form touches only its admitted ranges and this thread's state.
     let (returned, sample) = unsafe {
-        // The publisher's ISB does not synchronize the worker's instruction stream.
-        std::arch::asm!("isb", options(nostack, preserves_flags));
+        // The publisher's ISB does not synchronize the worker's instruction stream;
+        // run `isb` once per published code generation on this thread (A64-CTL-3).
+        if entry.code_generation == 0 || scratch.synced_code_generation != entry.code_generation {
+            std::arch::asm!("isb", options(nostack, preserves_flags));
+            scratch.synced_code_generation = entry.code_generation;
+            #[cfg(test)]
+            {
+                scratch.isb_count += 1;
+            }
+        }
         let target_enter = if optimized.is_some() {
             entry.opt_enter
         } else {
@@ -508,6 +522,8 @@ pub(crate) struct SplitCounts {
 enum Job {
     Whole(Box<Task>),
     Blocks(Arc<Blocks>, SyncSender<Drained>),
+    #[cfg(test)]
+    Probe(Box<dyn FnOnce() + Send>),
 }
 
 /// An admitted head loop split into blocks of consecutive iterations
@@ -976,9 +992,15 @@ fn worker_limit(parallelism: usize, performance: Option<usize>) -> usize {
         .min(adv_cpu_core::PROCESSORS as usize - 1)
 }
 
-struct Pool {
+struct WorkerSlot {
     send: SyncSender<Job>,
+    busy: Arc<AtomicBool>,
+}
+
+struct Pool {
+    workers: Vec<WorkerSlot>,
     active: Arc<AtomicUsize>,
+    next: AtomicUsize,
     limit: usize,
 }
 
@@ -991,15 +1013,19 @@ impl Pool {
     fn new() -> Option<Self> {
         let parallelism = std::thread::available_parallelism().ok()?.get();
         let limit = worker_limit(parallelism, performance_cores());
+        Self::with_limit(limit)
+    }
+
+    fn with_limit(limit: usize) -> Option<Self> {
         if limit == 0 {
             return None;
         }
-        let (send, recv) = sync_channel::<Job>(limit);
-        let recv = Arc::new(Mutex::new(recv));
         let active = Arc::new(AtomicUsize::new(0));
-        let mut started = 0;
+        let mut workers = Vec::with_capacity(limit);
         for _ in 0..limit {
-            let recv = recv.clone();
+            let (send, recv) = sync_channel::<Job>(1);
+            let busy = Arc::new(AtomicBool::new(false));
+            let worker_busy = busy.clone();
             let active = active.clone();
             if std::thread::Builder::new()
                 .name("guest computation".into())
@@ -1016,17 +1042,23 @@ impl Pool {
                     store::prepare_execution_thread();
                     let mut runtime = Runtime::new(std::ptr::null_mut(), 0);
                     let mut scratch = ExecuteScratch::default();
-                    loop {
-                        let job = recv.lock().unwrap().recv();
+                    while let Ok(job) = recv.recv() {
                         let task = match job {
-                            Ok(Job::Whole(task)) => *task,
-                            Ok(Job::Blocks(blocks, done)) => {
+                            Job::Whole(task) => *task,
+                            Job::Blocks(blocks, done) => {
                                 let drained = blocks.drain(&mut runtime, &mut scratch);
+                                worker_busy.store(false, Ordering::Release);
                                 active.fetch_sub(1, Ordering::Release);
                                 let _ = done.send(drained);
                                 continue;
                             }
-                            Err(_) => break,
+                            #[cfg(test)]
+                            Job::Probe(f) => {
+                                f();
+                                worker_busy.store(false, Ordering::Release);
+                                active.fetch_sub(1, Ordering::Release);
+                                continue;
+                            }
                         };
                         let result = if let Some(batch) = task.scoped {
                             run_scoped(
@@ -1054,6 +1086,7 @@ impl Pool {
                                 .recall
                                 .fetch_or(OWNER_NEEDED, Ordering::Release);
                         }
+                        worker_busy.store(false, Ordering::Release);
                         active.fetch_sub(1, Ordering::Release);
                         let _ = task.done.send(result);
                         if let Some(wake) = task.wake {
@@ -1063,12 +1096,14 @@ impl Pool {
                 })
                 .is_ok()
             {
-                started += 1;
+                workers.push(WorkerSlot { send, busy });
             }
         }
+        let started = workers.len();
         (started != 0).then_some(Self {
-            send,
+            workers,
             active,
+            next: AtomicUsize::new(0),
             limit: started,
         })
     }
@@ -1087,7 +1122,22 @@ impl Pool {
         {
             return false;
         }
-        if self.send.try_send(task).is_err() {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.limit;
+        let idx = loop {
+            if let Some(idx) = (0..self.limit).find_map(|offset| {
+                let idx = (start + offset) % self.limit;
+                self.workers[idx]
+                    .busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                    .then_some(idx)
+            }) {
+                break idx;
+            }
+            std::hint::spin_loop();
+        };
+        if self.workers[idx].send.try_send(task).is_err() {
+            self.workers[idx].busy.store(false, Ordering::Release);
             self.active.fetch_sub(1, Ordering::Release);
             return false;
         }
@@ -1375,6 +1425,7 @@ pub(super) struct Session<'a, U, R> {
     fp: &'a mut super::FpDiagnostics,
     region_speculation: &'a mut std::collections::BTreeMap<u32, super::RegionSpeculation>,
     wake_estimate: &'a mut WakeEstimate,
+    scratch: &'a mut ExecuteScratch,
     scope_updates: Vec<u32>,
 }
 
@@ -1426,6 +1477,7 @@ impl<'a, U, R> Session<'a, U, R> {
             fp,
             region_speculation,
             wake_estimate: &mut offload.wake,
+            scratch: &mut offload.scratch,
             scope_updates: Vec::new(),
         })
     }
@@ -1583,7 +1635,7 @@ impl<'a, U, R> Session<'a, U, R> {
         if submitted == 0 {
             return None;
         }
-        let mut total = blocks.drain(&mut self.runtime, &mut ExecuteScratch::default());
+        let mut total = blocks.drain(&mut self.runtime, self.scratch);
         let mut helped = Duration::ZERO;
         self.counts.splits += 1;
         self.counts.scoped += u64::from(scoped);
@@ -1822,7 +1874,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
                         ScopedBatch::new(plan.iterations, policy, self.active.is_empty()),
                     ),
                     &self.signals,
-                    &mut ExecuteScratch::default(),
+                    self.scratch,
                 );
                 self.finish_scope(key, context.cpu(), &mut done);
                 return Some(self.account(key, false, row_work, done));
@@ -1842,7 +1894,6 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
         if policy.scoped {
             return None;
         }
-        let mut scratch = ExecuteScratch::default();
         let mut execution = Duration::ZERO;
         let timing = if plan.is_some() {
             Timing::Sample(&mut execution)
@@ -1856,7 +1907,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
             self.entry,
             (code, u32::from(iteration)),
             (&self.signals, LOCAL),
-            (&mut scratch, timing),
+            (self.scratch, timing),
         );
         if let Some(plan) = plan
             && !done.completion.requires_owner
@@ -1935,7 +1986,7 @@ mod tests {
     /// The pool is process-wide: tests that need its workers take turns,
     /// or a parallel test's blocks can fill it.
     fn exclusive_pool() -> std::sync::MutexGuard<'static, ()> {
-        static POOL: Mutex<()> = Mutex::new(());
+        static POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -2078,6 +2129,7 @@ mod tests {
                 window: native.runtime.window,
                 alias: alias_base(executor.memory()),
                 fault: native.code.stubs.fault,
+                code_generation: native.code.sync_generation(),
             },
             (&native.worker_jobs.get(&head).unwrap().code, 0),
             (
@@ -3052,6 +3104,7 @@ mod tests {
                         window: native.runtime.window,
                         alias: alias_base(memory),
                         fault: native.code.stubs.fault,
+                        code_generation: native.code.sync_generation(),
                     },
                     code: job.code.clone(),
                     signals: Signals {
@@ -3430,6 +3483,7 @@ mod tests {
                 window: native.runtime.window,
                 alias: alias_base(executor.memory()),
                 fault: native.code.stubs.fault,
+                code_generation: native.code.sync_generation(),
             },
             code: native.worker_jobs[&CODE].code.clone(),
             signals: Signals {
@@ -4288,6 +4342,7 @@ mod tests {
                     window: native.runtime.window,
                     alias: alias_base(executor.memory()),
                     fault: native.code.stubs.fault,
+                    code_generation: native.code.sync_generation(),
                 };
                 let signals = Signals {
                     recall: Arc::new(AtomicU32::new(0)),
@@ -4847,6 +4902,7 @@ mod tests {
             // Point this fixture at the protected view to inject a fault.
             alias: native.runtime.window,
             fault: native.code.stubs.fault,
+            code_generation: native.code.sync_generation(),
         };
         let first = state(&mut executor, CODE, OUTPUT, 31).unwrap();
         let mut second = state(&mut executor, CODE, OUTPUT + 4, 57).unwrap();
@@ -5009,6 +5065,7 @@ mod tests {
             window: native.runtime.window,
             alias: alias_base(executor.memory()),
             fault: native.code.stubs.fault,
+            code_generation: native.code.sync_generation(),
         };
         let prepared = native.plans.job(CODE).unwrap();
         let pending = Signals {
@@ -5184,6 +5241,7 @@ mod tests {
             window: native.runtime.window,
             alias: alias_base(executor.memory()),
             fault: native.code.stubs.fault,
+            code_generation: native.code.sync_generation(),
         };
         let code = native
             .worker_jobs
@@ -5249,5 +5307,188 @@ mod tests {
             assert_eq!(context.cpu(), serial.cpu());
             assert_eq!(executor.memory().read(OUTPUT, len).unwrap(), expected);
         }
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn per_worker_pool_wakes_workers_concurrently() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+
+        let pool = Pool::with_limit(4).expect("4-worker pool");
+        assert_eq!(pool.idle(), 4);
+        // 5-party barrier (4 workers + main thread) keeps all 4 workers occupied
+        // until the saturation check finishes, then proves all 4 wake concurrently.
+        let barrier = Arc::new(Barrier::new(5));
+        let (tx, rx) = sync_channel(4);
+        for _ in 0..4 {
+            let barrier = barrier.clone();
+            let tx = tx.clone();
+            assert!(pool.submit(Job::Probe(Box::new(move || {
+                // Only passes if all 4 dedicated channels wake concurrently.
+                barrier.wait();
+                tx.send(std::thread::current().id()).unwrap();
+            }))));
+        }
+        // Pool is guaranteed saturated while workers are held at the barrier.
+        assert!(!pool.submit(Job::Probe(Box::new(|| {}))));
+        barrier.wait();
+        let mut threads = HashSet::new();
+        for _ in 0..4 {
+            threads.insert(
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("parallel wake"),
+            );
+        }
+        assert_eq!(threads.len(), 4, "each job must wake a distinct worker");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.idle() != 4 {
+            assert!(Instant::now() < deadline, "pool idle count did not recover");
+            std::thread::yield_now();
+        }
+    }
+
+    // spec: A64-CTL-8
+    #[test]
+    fn recall_grace_bounds_deferred_worker_checkpoints() {
+        const {
+            assert!(
+                crate::policy::worker::RECALL_GRACE <= 8,
+                "RECALL_GRACE should stay bounded for low-latency recall"
+            );
+        }
+        // Outer loop (ecx) with a long inner loop (edx) so a recall set before
+        // entry exhausts RECALL_GRACE checkpoints before returning to the head.
+        let mut a = CodeAssembler::new(32).unwrap();
+        let mut outer = a.create_label();
+        let mut inner = a.create_label();
+        a.set_label(&mut outer).unwrap();
+        a.mov(edx, 1_000_000).unwrap();
+        a.set_label(&mut inner).unwrap();
+        a.add(eax, 1).unwrap();
+        a.dec(edx).unwrap();
+        a.jne(inner).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(outer).unwrap();
+        a.int3().unwrap();
+        let stop = CODE + a.assemble(u64::from(CODE)).unwrap().len() as u32 - 1;
+        let (mut executor, mut native) = fixture(&mut a);
+        executor
+            .memory_mut()
+            .map(OUTPUT, SPACE as usize, READ | WRITE)
+            .unwrap();
+        let start = state(&mut executor, CODE, OUTPUT, 4).unwrap();
+        native.prepare_job(executor.memory_mut(), stop, start.cpu());
+        let entry = Entry {
+            enter: native.code.enter,
+            opt_enter: native.code.opt_enter,
+            window: native.runtime.window,
+            alias: alias_base(executor.memory()),
+            fault: native.code.stubs.fault,
+            code_generation: native.code.sync_generation(),
+        };
+        let code = native.worker_jobs[&CODE].code.clone();
+        native.code.cache.sync();
+        let signals = Signals {
+            recall: Arc::new(AtomicU32::new(RECALL)),
+            pending: (Arc::new(AtomicU32::new(0)), 0),
+        };
+        let done = run(
+            &mut Runtime::new(std::ptr::null_mut(), 0),
+            1,
+            start,
+            entry,
+            (&code, 0),
+            (&signals, RECALL),
+            (&mut ExecuteScratch::default(), Timing::Whole),
+        );
+        assert!(done.completion.requires_owner, "expected recall exit");
+        let max_retired =
+            u64::from(crate::policy::worker::RECALL_GRACE + 1) * u64::from(COMPUTATION_SLICE);
+        assert!(
+            done.completion.retired <= max_retired,
+            "retired {} exceeded bounded grace {}",
+            done.completion.retired,
+            max_retired
+        );
+    }
+
+    /// Verifies generation-gated worker ISB synchronization (A64-CTL-3).
+    #[test]
+    fn worker_isb_is_gated_by_code_sync_generation() {
+        let mut a = CodeAssembler::new(32).unwrap();
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(edi, 4).unwrap();
+        a.add(eax, 1).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(head).unwrap();
+        a.int3().unwrap();
+        let stop = CODE + a.assemble(u64::from(CODE)).unwrap().len() as u32 - 1;
+        let (mut executor, mut native) = fixture(&mut a);
+        executor
+            .memory_mut()
+            .map(OUTPUT, SPACE as usize, READ | WRITE)
+            .unwrap();
+        let start = state(&mut executor, CODE, OUTPUT, 8).unwrap();
+        native.prepare_job(executor.memory_mut(), stop, start.cpu());
+        native.code.sync();
+        let code = native.worker_jobs[&CODE].code.clone();
+        let gen1 = native.code.sync_generation();
+        assert_ne!(gen1, 0);
+        let mut entry = Entry {
+            enter: native.code.enter,
+            opt_enter: native.code.opt_enter,
+            window: native.runtime.window,
+            alias: alias_base(executor.memory()),
+            fault: native.code.stubs.fault,
+            code_generation: gen1,
+        };
+        let signals = Signals {
+            recall: Arc::new(AtomicU32::new(0)),
+            pending: (Arc::new(AtomicU32::new(0)), 0),
+        };
+        let mut runtime = Runtime::new(std::ptr::null_mut(), 0);
+        let mut scratch = ExecuteScratch::default();
+        let _ = run(
+            &mut runtime,
+            1,
+            start.clone(),
+            entry,
+            (&code, 0),
+            (&signals, RECALL),
+            (&mut scratch, Timing::Whole),
+        );
+        assert_eq!(scratch.isb_count, 1);
+        let _ = run(
+            &mut runtime,
+            2,
+            start.clone(),
+            entry,
+            (&code, 0),
+            (&signals, RECALL),
+            (&mut scratch, Timing::Whole),
+        );
+        assert_eq!(
+            scratch.isb_count, 1,
+            "same code_generation must not run redundant isb"
+        );
+        entry.code_generation = gen1 + 1;
+        let _ = run(
+            &mut runtime,
+            3,
+            start,
+            entry,
+            (&code, 0),
+            (&signals, RECALL),
+            (&mut scratch, Timing::Whole),
+        );
+        assert_eq!(
+            scratch.isb_count, 2,
+            "new code_generation must synchronize worker pipeline with isb"
+        );
     }
 }

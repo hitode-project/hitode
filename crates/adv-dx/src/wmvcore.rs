@@ -7,7 +7,8 @@ use adv_device::media::{self, CodecFormat, Demuxed};
 use adv_machine::{Env, Outcome};
 use adv_os::com::{Com, Iid, QueryError};
 use std::collections::BTreeMap;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::dshow::{
     self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, E_UNEXPECTED, MEDIA_TYPE_SIZE,
@@ -179,9 +180,20 @@ impl Face {
 
 const DECODE_AHEAD: usize = 4;
 
+struct DecodedItem {
+    time_100ns: u64,
+    duration_100ns: u64,
+    key: bool,
+    data: Arc<Vec<u8>>,
+    /// `(subtype, biHeight)` that video `data` was converted into on the worker thread.
+    video_layout: Option<([u8; 16], i32)>,
+}
+
 struct DecodedStream {
-    rx: mpsc::Receiver<Result<media::Packet, u32>>,
-    head: Option<Result<media::Packet, u32>>,
+    rx: mpsc::Receiver<Result<DecodedItem, u32>>,
+    recycle: mpsc::SyncSender<Vec<u8>>,
+    output_type: Arc<Mutex<MediaType>>,
+    head: Option<Result<DecodedItem, u32>>,
     eof: bool,
     delivered: u64,
 }
@@ -215,6 +227,9 @@ struct Reader {
     streams: Vec<Stream>,
     /// Eight guest bytes for output pointers of nested guest calls.
     scratch: u32,
+    /// Machine event signaled by `wmvcore::pump` when any decode worker produces output.
+    decode_wake: Option<adv_machine::Handle>,
+    decode_ready: Arc<AtomicBool>,
 }
 
 impl Reader {
@@ -264,6 +279,22 @@ enum Obj {
 struct State {
     com: Com,
     tables: BTreeMap<Face, u32>,
+    pending_waits: BTreeMap<adv_machine::Handle, Arc<AtomicBool>>,
+}
+
+/// Signal machine events for any WMVCore background worker that has published
+/// a result or decoded frame since the last poll.
+pub(crate) fn pump<B: adv_cpu::backend::Backend>(machine: &mut adv_machine::Machine<B>) {
+    let ready: Vec<adv_machine::Handle> = machine
+        .ext
+        .try_get::<State>()
+        .into_iter()
+        .flat_map(|state| state.pending_waits.iter())
+        .filter_map(|(&handle, flag)| flag.load(Ordering::Acquire).then_some(handle))
+        .collect();
+    for handle in ready {
+        machine.sys.set_event(handle);
+    }
 }
 
 fn data(face: Face, slot: u16) -> u64 {
@@ -318,7 +349,11 @@ fn initialize(env: &mut Env<'_>) -> Result<(), String> {
         tables.insert(face, table);
     }
     let com = Com::new(&mut env.sys.objects).ok_or("COM namespace exhausted")?;
-    env.ext.insert(State { com, tables });
+    env.ext.insert(State {
+        com,
+        tables,
+        pending_waits: BTreeMap::new(),
+    });
     Ok(())
 }
 
@@ -393,6 +428,12 @@ fn release(env: &mut Env<'_>, pointer: u32) -> (u32, Vec<u32>) {
 
 /// Free a reader's host state; returns the guest objects it still referenced.
 fn close(env: &mut Env<'_>, reader: Reader) -> Vec<u32> {
+    if let Some(handle) = reader.decode_wake {
+        if let Some(state) = env.ext.try_get_mut::<State>() {
+            state.pending_waits.remove(&handle);
+        }
+        env.sys.objects.close(handle);
+    }
     if let Some(file) = reader.file {
         dshow::host::close(env, file);
     }
@@ -734,7 +775,14 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                         }
                     }
                 }
-                reader(env, this)?.streams[index].output_type = mt;
+                let stream = &mut reader(env, this)?.streams[index];
+                if let Some(decoded) = stream.decoded.as_ref() {
+                    *decoded
+                        .output_type
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()) = mt.clone();
+                }
+                stream.output_type = mt;
                 return r(S_OK);
             }
             if method == "GetOutputFormat" && a2 != 0 {
@@ -1128,44 +1176,197 @@ fn demux(bytes: Vec<u8>) -> Result<Demuxed, media::Error> {
     Ok(media)
 }
 
+struct NotifyOnDrop {
+    ready: Arc<AtomicBool>,
+    wake: Option<adv_sync::WakeEvent>,
+}
+
+impl NotifyOnDrop {
+    fn signal(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
+    }
+}
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
 fn prepare_native(env: &mut Env<'_>, this: u32, bytes: Vec<u8>) -> Outcome {
     let size = bytes.len();
     let (send, receive) = mpsc::channel();
+    let ready = Arc::new(AtomicBool::new(false));
+    let handle = env.sys.objects.insert(adv_machine::Object::Event {
+        manual_reset: true,
+        signaled: false,
+    });
+    if let Some(state) = env.ext.try_get_mut::<State>() {
+        state.pending_waits.insert(handle, Arc::clone(&ready));
+    }
+    let notifier = NotifyOnDrop {
+        ready: Arc::clone(&ready),
+        wake: env.sys.poll_wake.clone(),
+    };
     std::thread::spawn(move || {
+        // Declared first so `_notifier` drops AFTER `send` closes on every exit path.
+        let _notifier = notifier;
+        let send = send;
         let result = demux(bytes).map_err(|error| {
             log::warn!("IWMSyncReader::Open: {size} bytes: {error}");
             NS_E_INVALID_INPUT_FORMAT
         });
         let _ = send.send(result);
     });
-    prepared_native(env, this, receive)
+    prepared_native(env, this, handle, ready, receive)
 }
 
-fn spawn_decoded(media: Arc<Demuxed>, index: usize, start_100ns: u64) -> DecodedStream {
+fn convert_video_into(frame: &media::VideoFrame, mt: &MediaType, out: &mut Vec<u8>) {
+    if let Some((width, height, bits)) = mt.video_geometry() {
+        let rows = height.unsigned_abs();
+        if width == frame.width && rows == frame.height {
+            let format = match bits {
+                32 => Some(media::RgbFormat::Bgrx),
+                24 => Some(media::RgbFormat::Bgr24),
+                16 if mt.sub == dshow::MEDIASUBTYPE_RGB565 => Some(media::RgbFormat::Rgb565),
+                16 => Some(media::RgbFormat::Rgb555),
+                _ => None,
+            };
+            if let Some(format) = format {
+                let stride = ((width as usize * format.bytes_per_pixel()) + 3) & !3;
+                let total = stride * rows as usize;
+                out.resize(total, 0);
+                let row_bytes = width as usize * format.bytes_per_pixel();
+                if stride > row_bytes {
+                    for row in out.chunks_mut(stride).take(rows as usize) {
+                        row[row_bytes..].fill(0);
+                    }
+                }
+                if frame.write_rgb(format, height > 0, stride, out) {
+                    return;
+                }
+            }
+        }
+    }
+    let converted = dshow::convert_bgra(frame.width, frame.height, &frame.bgra(), mt);
+    out.clear();
+    out.extend_from_slice(&converted);
+}
+
+fn reconvert_rgb(
+    width: u32,
+    height: u32,
+    src_sub: [u8; 16],
+    src_height: i32,
+    src: &[u8],
+    dst_mt: &MediaType,
+) -> Vec<u8> {
+    let Some((dst_w, dst_h, dst_bits)) = dst_mt.video_geometry() else {
+        return Vec::new();
+    };
+    let src_bpp = if src_sub == dshow::MEDIASUBTYPE_RGB32 {
+        4usize
+    } else {
+        3usize
+    };
+    let dst_bpp = usize::from(dst_bits / 8);
+    let src_stride = (width as usize * src_bpp + 3) & !3;
+    let dst_stride = (dst_w as usize * dst_bpp + 3) & !3;
+    let rows = dst_h.unsigned_abs().min(height) as usize;
+    let cols = dst_w.min(width) as usize;
+    let flip = (src_height > 0) != (dst_h > 0);
+    let mut out = vec![0u8; dst_stride * dst_h.unsigned_abs() as usize];
+    for y in 0..rows {
+        let sy = if flip { rows - 1 - y } else { y };
+        let Some(srow) = src.get(sy * src_stride..sy * src_stride + cols * src_bpp) else {
+            break;
+        };
+        let drow = &mut out[y * dst_stride..y * dst_stride + cols * dst_bpp];
+        for x in 0..cols {
+            let s = &srow[x * src_bpp..];
+            let d = &mut drow[x * dst_bpp..];
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            if dst_bpp == 4 {
+                d[3] = 0;
+            }
+        }
+    }
+    out
+}
+
+fn spawn_decoded(
+    media: Arc<Demuxed>,
+    index: usize,
+    start_100ns: u64,
+    initial_output_type: MediaType,
+    decode_ready: Arc<AtomicBool>,
+    poll_wake: Option<adv_sync::WakeEvent>,
+) -> DecodedStream {
     let (tx, rx) = mpsc::sync_channel(DECODE_AHEAD);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(DECODE_AHEAD + 2);
+    let output_type = Arc::new(Mutex::new(initial_output_type));
+    let worker_output_type = Arc::clone(&output_type);
+    let notifier = NotifyOnDrop {
+        ready: decode_ready,
+        wake: poll_wake,
+    };
     std::thread::spawn(move || {
+        // Declared first so `notifier` drops AFTER `tx` closes on every exit path,
+        // ensuring the reader sees Disconnected rather than Empty on the final wakeup.
+        let notifier = notifier;
+        let tx = tx;
         let input = &media.streams[index];
         let mut decoder = match media::PacketDecoder::open_cpu(&input.format) {
             Ok(decoder) => decoder,
             Err(error) => {
                 log::warn!("IWMSyncReader::GetNextSample: {error}");
                 let _ = tx.send(Err(NS_E_INVALID_INPUT_FORMAT));
+                notifier.signal();
                 return;
             }
         };
         let start_index = clean_point(&input.packets, start_100ns);
+        let mut spare = Vec::new();
+        let mut send_frame = |frame: media::Decoded| -> bool {
+            let mut buf = if !spare.is_empty() || spare.capacity() > 0 {
+                std::mem::take(&mut spare)
+            } else {
+                recycle_rx.try_recv().unwrap_or_default()
+            };
+            let mt = worker_output_type
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            let item = decoded_item(frame, &input.format, &mt, &mut buf);
+            if item.time_100ns < start_100ns {
+                if let Ok(vec) = Arc::try_unwrap(item.data) {
+                    spare = vec;
+                }
+                return true;
+            }
+            if tx.send(Ok(item)).is_err() {
+                return false;
+            }
+            notifier.signal();
+            true
+        };
         for packet in &input.packets[start_index..] {
             let frames = match decoder.decode(&packet.data, Some(packet.time_100ns)) {
                 Ok(frames) => frames,
                 Err(error) => {
                     log::warn!("IWMSyncReader::GetNextSample: {error}");
                     let _ = tx.send(Err(NS_E_INVALID_INPUT_FORMAT));
+                    notifier.signal();
                     return;
                 }
             };
             for frame in frames {
-                let item = decoded_packet(frame, &input.format);
-                if item.time_100ns >= start_100ns && tx.send(Ok(item)).is_err() {
+                if !send_frame(frame) {
                     return;
                 }
             }
@@ -1173,8 +1374,7 @@ fn spawn_decoded(media: Arc<Demuxed>, index: usize, start_100ns: u64) -> Decoded
         match decoder.drain() {
             Ok(frames) => {
                 for frame in frames {
-                    let item = decoded_packet(frame, &input.format);
-                    if item.time_100ns >= start_100ns && tx.send(Ok(item)).is_err() {
+                    if !send_frame(frame) {
                         return;
                     }
                 }
@@ -1182,48 +1382,77 @@ fn spawn_decoded(media: Arc<Demuxed>, index: usize, start_100ns: u64) -> Decoded
             Err(error) => {
                 log::warn!("IWMSyncReader::GetNextSample: {error}");
                 let _ = tx.send(Err(NS_E_INVALID_INPUT_FORMAT));
+                notifier.signal();
             }
         }
     });
     DecodedStream {
         rx,
+        recycle: recycle_tx,
+        output_type,
         head: None,
         eof: false,
         delivered: 0,
     }
 }
 
-fn decoded_packet(frame: media::Decoded, format: &CodecFormat) -> media::Packet {
+fn decoded_item(
+    frame: media::Decoded,
+    format: &CodecFormat,
+    output_mt: &MediaType,
+    buf: &mut Vec<u8>,
+) -> DecodedItem {
     match frame {
-        media::Decoded::Video(frame) => media::Packet {
-            time_100ns: frame.pts_us * 10,
-            duration_100ns: match format {
-                CodecFormat::Video { frame_100ns, .. } => *frame_100ns,
-                _ => 0,
-            },
-            key: true,
-            data: frame.into_bgra().into(),
-        },
-        media::Decoded::Audio(frame) => media::Packet {
-            time_100ns: frame.pts_us * 10,
-            duration_100ns: frame.samples.len() as u64 * 10_000_000
-                / (u64::from(frame.channels) * u64::from(frame.sample_rate)),
-            key: true,
-            data: frame
-                .samples
-                .into_iter()
-                .flat_map(|sample| {
-                    ((sample * 32768.0).clamp(-32768.0, 32767.0) as i16).to_le_bytes()
-                })
-                .collect(),
-        },
+        media::Decoded::Video(frame) => {
+            convert_video_into(&frame, output_mt, buf);
+            let bi_height = output_mt.video_geometry().map_or(0, |(_, h, _)| h);
+            DecodedItem {
+                time_100ns: frame.pts_us * 10,
+                duration_100ns: match format {
+                    CodecFormat::Video { frame_100ns, .. } => *frame_100ns,
+                    _ => 0,
+                },
+                key: true,
+                data: Arc::new(std::mem::take(buf)),
+                video_layout: Some((output_mt.sub, bi_height)),
+            }
+        }
+        media::Decoded::Audio(frame) => {
+            buf.clear();
+            buf.reserve(frame.samples.len() * 2);
+            for sample in &frame.samples {
+                let pcm = (sample * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                buf.extend_from_slice(&pcm.to_le_bytes());
+            }
+            DecodedItem {
+                time_100ns: frame.pts_us * 10,
+                duration_100ns: frame.samples.len() as u64 * 10_000_000
+                    / (u64::from(frame.channels) * u64::from(frame.sample_rate)),
+                key: true,
+                data: Arc::new(std::mem::take(buf)),
+                video_layout: None,
+            }
+        }
     }
 }
 
 type Prepared = mpsc::Receiver<Result<Demuxed, u32>>;
-fn prepared_native(env: &mut Env<'_>, this: u32, receive: Prepared) -> Outcome {
+fn prepared_native(
+    env: &mut Env<'_>,
+    this: u32,
+    handle: adv_machine::Handle,
+    ready: Arc<AtomicBool>,
+    receive: Prepared,
+) -> Outcome {
+    let cleanup = |env: &mut Env<'_>| {
+        if let Some(state) = env.ext.try_get_mut::<State>() {
+            state.pending_waits.remove(&handle);
+        }
+        env.sys.objects.close(handle);
+    };
     match receive.try_recv() {
         Ok(Ok(demuxed)) => {
+            cleanup(env);
             log::info!(
                 "IWMSyncReader::Open: {} with {} streams, {} ms",
                 demuxed.container,
@@ -1236,12 +1465,28 @@ fn prepared_native(env: &mut Env<'_>, this: u32, receive: Prepared) -> Outcome {
             reader.open(demuxed, true);
             Outcome::Return(S_OK)
         }
-        Ok(Err(hr)) => Outcome::Return(hr),
-        Err(mpsc::TryRecvError::Empty) => Outcome::block(
-            adv_machine::Wait::Until(env.sys.clock.now_us() + 1000),
-            move |env, _| prepared_native(env, this, receive),
-        ),
-        Err(_) => Outcome::Return(E_UNEXPECTED),
+        Ok(Err(hr)) => {
+            cleanup(env);
+            Outcome::Return(hr)
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            if ready.load(Ordering::Acquire) {
+                return prepared_native(env, this, handle, ready, receive);
+            }
+            let deadline = env
+                .sys
+                .poll_wake
+                .is_none()
+                .then(|| env.sys.clock.now_us() + 1000);
+            Outcome::block(
+                adv_machine::Wait::Object { handle, deadline },
+                move |env, _| prepared_native(env, this, handle, ready, receive),
+            )
+        }
+        Err(_) => {
+            cleanup(env);
+            Outcome::Return(E_UNEXPECTED)
+        }
     }
 }
 
@@ -1262,6 +1507,33 @@ fn next_sample(env: &mut Env<'_>, this: u32) -> Outcome {
     poll_next_sample(env, this, number, outputs)
 }
 
+fn ensure_decode_wake(
+    env: &mut Env<'_>,
+    this: u32,
+) -> Option<(adv_machine::Handle, Arc<AtomicBool>)> {
+    if let Some(r) = reader(env, this)
+        && let Some(handle) = r.decode_wake
+    {
+        return Some((handle, Arc::clone(&r.decode_ready)));
+    }
+    let handle = env.sys.objects.insert(adv_machine::Object::Event {
+        manual_reset: true,
+        signaled: false,
+    });
+    let ready = {
+        let Some(r) = reader(env, this) else {
+            env.sys.objects.close(handle);
+            return None;
+        };
+        r.decode_wake = Some(handle);
+        Arc::clone(&r.decode_ready)
+    };
+    if let Some(state) = env.ext.try_get_mut::<State>() {
+        state.pending_waits.insert(handle, Arc::clone(&ready));
+    }
+    Some((handle, ready))
+}
+
 fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]) -> Outcome {
     let [
         sample_out,
@@ -1271,6 +1543,23 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         output_out,
         number_out,
     ] = outputs;
+    let poll_wake = env.sys.poll_wake.clone();
+    let needs_decode_wake = reader(env, this).is_some_and(|r| {
+        r.can_decode
+            && r.streams
+                .iter()
+                .any(|s| s.selected && !s.compressed && (number == 0 || s.number == number))
+    });
+    let decode_wake = if needs_decode_wake {
+        let Some((handle, ready)) = ensure_decode_wake(env, this) else {
+            return Outcome::Return(E_UNEXPECTED);
+        };
+        ready.store(false, Ordering::SeqCst);
+        env.sys.reset_event(handle);
+        Some((handle, ready))
+    } else {
+        None
+    };
     let Some(state) = reader(env, this) else {
         return Outcome::Return(E_UNEXPECTED);
     };
@@ -1279,6 +1568,7 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         can_decode,
         streams,
         scratch,
+        decode_ready,
         ..
     } = state
     else {
@@ -1287,6 +1577,7 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
     let media = Arc::clone(media);
     let can_decode = *can_decode;
     let scratch = *scratch;
+    let decode_ready = Arc::clone(decode_ready);
     let mut any = false;
     let mut waiting = false;
     for (index, stream) in streams.iter_mut().enumerate() {
@@ -1296,7 +1587,14 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         any = true;
         if !stream.compressed && can_decode {
             if stream.decoded.is_none() {
-                stream.decoded = Some(spawn_decoded(Arc::clone(&media), index, stream.start_100ns));
+                stream.decoded = Some(spawn_decoded(
+                    Arc::clone(&media),
+                    index,
+                    stream.start_100ns,
+                    stream.output_type.clone(),
+                    Arc::clone(&decode_ready),
+                    poll_wake.clone(),
+                ));
             }
             let decoded = stream.decoded.as_mut().unwrap();
             if decoded.head.is_none() && !decoded.eof {
@@ -1316,6 +1614,20 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         });
     }
     if waiting {
+        if let Some((handle, ready)) = decode_wake {
+            if ready.load(Ordering::SeqCst) {
+                return poll_next_sample(env, this, number, outputs);
+            }
+            let deadline = env
+                .sys
+                .poll_wake
+                .is_none()
+                .then(|| env.sys.clock.now_us() + 500);
+            return Outcome::block(
+                adv_machine::Wait::Object { handle, deadline },
+                move |env, _| poll_next_sample(env, this, number, outputs),
+            );
+        }
         return Outcome::block(
             adv_machine::Wait::Until(env.sys.clock.now_us() + 500),
             move |env, _| poll_next_sample(env, this, number, outputs),
@@ -1326,23 +1638,26 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         if !stream.selected || (number != 0 && stream.number != number) {
             continue;
         }
-        let packet = if stream.compressed || !can_decode {
-            media.streams[index].packets.get(stream.cursor)
+        let time_100ns = if stream.compressed || !can_decode {
+            media.streams[index]
+                .packets
+                .get(stream.cursor)
+                .map(|p| p.time_100ns)
         } else {
             match stream.decoded.as_ref().unwrap().head.as_ref() {
-                Some(Ok(packet)) => Some(packet),
+                Some(Ok(item)) => Some(item.time_100ns),
                 Some(Err(hr)) => return Outcome::Return(*hr),
                 None => None,
             }
         };
-        let Some(packet) = packet else {
+        let Some(time_100ns) = time_100ns else {
             continue;
         };
-        if packet.time_100ns >= stream.end_100ns {
+        if time_100ns >= stream.end_100ns {
             continue;
         }
-        if chosen.is_none_or(|(_, time)| packet.time_100ns < time) {
-            chosen = Some((index, packet.time_100ns));
+        if chosen.is_none_or(|(_, time)| time_100ns < time) {
+            chosen = Some((index, time_100ns));
         }
     }
     let Some((index, _)) = chosen else {
@@ -1370,10 +1685,37 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         stream.discontinuity,
         stream.number,
     );
-    let packet = if compressed {
-        &media.streams[index].packets[cursor]
+    enum SampleBytes {
+        Compressed(Arc<[u8]>),
+        Decoded(Arc<Vec<u8>>),
+        Converted(Vec<u8>),
+    }
+    impl SampleBytes {
+        fn as_slice(&self) -> &[u8] {
+            match self {
+                Self::Compressed(b) => b,
+                Self::Decoded(b) => b,
+                Self::Converted(b) => b,
+            }
+        }
+    }
+    let (time, duration, key, data) = if compressed {
+        let packet = &media.streams[index].packets[cursor];
+        let duration = if media.container == "asf"
+            && matches!(media.streams[index].format, CodecFormat::Video { .. })
+        {
+            10_000
+        } else {
+            packet.duration_100ns
+        };
+        (
+            packet.time_100ns,
+            duration,
+            packet.key,
+            SampleBytes::Compressed(packet.data.clone()),
+        )
     } else {
-        stream
+        let item = stream
             .decoded
             .as_ref()
             .unwrap()
@@ -1381,26 +1723,28 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
             .as_ref()
             .unwrap()
             .as_ref()
-            .unwrap()
+            .unwrap();
+        let bytes = if let (Some((src_sub, src_h)), CodecFormat::Video { width, height, .. }) =
+            (item.video_layout, &media.streams[index].format)
+        {
+            let dst_h = stream.output_type.video_geometry().map_or(0, |(_, h, _)| h);
+            if src_sub == stream.output_type.sub && src_h == dst_h {
+                SampleBytes::Decoded(Arc::clone(&item.data))
+            } else {
+                SampleBytes::Converted(reconvert_rgb(
+                    *width,
+                    *height,
+                    src_sub,
+                    src_h,
+                    &item.data,
+                    &stream.output_type,
+                ))
+            }
+        } else {
+            SampleBytes::Decoded(Arc::clone(&item.data))
+        };
+        (item.time_100ns, item.duration_100ns, item.key, bytes)
     };
-    let (time, duration, key, data) = (
-        packet.time_100ns,
-        if compressed
-            && media.container == "asf"
-            && matches!(media.streams[index].format, CodecFormat::Video { .. })
-        {
-            10_000
-        } else {
-            packet.duration_100ns
-        },
-        packet.key,
-        if !compressed && let CodecFormat::Video { width, height, .. } = media.streams[index].format
-        {
-            dshow::convert_bgra(width, height, &packet.data, &stream.output_type).into()
-        } else {
-            packet.data.clone()
-        },
-    );
     let flags = if key { WM_SF_CLEANPOINT } else { 0 }
         | if discontinuity {
             WM_SF_DISCONTINUITY
@@ -1421,7 +1765,11 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
             } else if let Some(decoded) = stream.decoded.as_mut()
                 && decoded.delivered == delivered
             {
-                decoded.head = None;
+                if let Some(Ok(item)) = decoded.head.take()
+                    && let Ok(vec) = Arc::try_unwrap(item.data)
+                {
+                    let _ = decoded.recycle.try_send(vec);
+                }
                 decoded.delivered += 1;
                 stream.discontinuity = false;
             }
@@ -1440,15 +1788,16 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         }
         Outcome::Return(S_OK)
     };
-    let length = data.len() as u32;
+    let length = data.as_slice().len() as u32;
     if allocator == 0 {
         let Some(memory) = dshow::alloc(env, length.max(1)) else {
             return Outcome::Return(E_OUTOFMEMORY);
         };
-        if env.cpu.write(memory, &data).is_err() {
+        if env.cpu.write(memory, data.as_slice()).is_err() {
             dshow::free(env, memory);
             return Outcome::Return(E_OUTOFMEMORY);
         }
+        drop(data);
         return match create(
             env,
             &[Face::Buffer],
@@ -1515,10 +1864,11 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
                 }
                 guest_call(env, buffer, 6, vec![scratch], move |env, hr| {
                     let pointer = env.cpu.read_u32(scratch).unwrap_or(0);
-                    if hr & 0x8000_0000 != 0
+                    let write_failed = hr & 0x8000_0000 != 0
                         || pointer == 0
-                        || env.cpu.write(pointer, &data).is_err()
-                    {
+                        || env.cpu.write(pointer, data.as_slice()).is_err();
+                    drop(data);
+                    if write_failed {
                         return guest_call(env, buffer, 2, vec![], move |_, _| {
                             Outcome::Return(E_POINTER)
                         });

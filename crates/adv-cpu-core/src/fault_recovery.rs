@@ -19,10 +19,11 @@ const SIMD_COUNT: u32 = 32;
 type Dispatch = unsafe extern "C" fn(i32, usize, usize, usize, *mut c_void) -> usize;
 unsafe extern "C" {
     fn adv_posix_fault_install(dispatch: Dispatch) -> i32;
-    fn adv_posix_fault_gpr(context: *const c_void, register: u32) -> u64;
-    fn adv_posix_fault_flags(context: *const c_void) -> u64;
-    fn adv_posix_fault_fp(
+    fn adv_posix_fault_capture(
         context: *const c_void,
+        gpr: *mut u64,
+        sp: *mut u64,
+        flags: *mut u64,
         control: *mut u32,
         status: *mut u32,
         vectors: *mut u8,
@@ -260,14 +261,12 @@ unsafe fn capture(context: *const c_void, pc: usize) -> Option<HostContextSnapsh
         architecture: 2,
         ..HostContextSnapshot::default()
     };
-    for index in 0..GPR_COUNT {
-        snapshot.gpr[index as usize] = unsafe { adv_posix_fault_gpr(context, index) };
-    }
-    snapshot.sp = unsafe { adv_posix_fault_gpr(context, 31) };
-    snapshot.flags = unsafe { adv_posix_fault_flags(context) };
     if unsafe {
-        adv_posix_fault_fp(
+        adv_posix_fault_capture(
             context,
+            snapshot.gpr.as_mut_ptr(),
+            &mut snapshot.sp,
+            &mut snapshot.flags,
             &mut snapshot.fpcr,
             &mut snapshot.fpsr,
             snapshot.simd.as_mut_ptr().cast(),

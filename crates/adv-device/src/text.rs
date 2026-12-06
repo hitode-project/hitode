@@ -2,7 +2,9 @@
 //! contain text and rendering attributes, never guest pointers or DC handles.
 //! Windows uses owned GDI fonts; other hosts use system or guest supplied OpenType
 //! fonts through skrifa and zeno, with fontdb providing discovery.
-use std::collections::BTreeMap;
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 mod monochrome;
@@ -12,7 +14,7 @@ mod portable;
 
 /// Legacy text encodings used to select a font's character repertoire. Reserved
 /// selectors are preserved for the native matcher, never guessed as a code page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Encoding {
     Latin,
     Automatic,
@@ -35,7 +37,7 @@ pub enum Encoding {
     Oem,
     Reserved(u8),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Precision {
     Default,
     String,
@@ -50,7 +52,7 @@ pub enum Precision {
     PostScript,
     Reserved(u8),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Quality {
     Default,
     Draft,
@@ -61,14 +63,14 @@ pub enum Quality {
     SubpixelCompatible,
     Reserved(u8),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Pitch {
     Default,
     Fixed,
     Variable,
     Reserved(u8),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Family {
     Default,
     Serif,
@@ -78,14 +80,14 @@ pub enum Family {
     Decorative,
     Reserved(u8),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClipPrecision {
     Default,
     Character,
     Stroke,
     Reserved(u8),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Clipping {
     pub precision: ClipPrecision,
     pub transform_rotation: bool,
@@ -94,7 +96,7 @@ pub struct Clipping {
     pub embedded: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FontRequest {
     /// A platform default is selected directly, rather than guessed by face name.
     pub default: Option<DefaultFont>,
@@ -167,7 +169,7 @@ pub struct FontSignature {
     pub unicode: [u32; 4],
     pub codepages: [u32; 2],
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DefaultFont {
     Console,
     Fixed,
@@ -218,13 +220,13 @@ pub struct Pixels<'a> {
     pub bytes: &'a mut [u8],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Character {
     Unicode(u32),
     Encoded(u32),
     GlyphIndex(u32),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GlyphFormat {
     Metrics,
     Monochrome,
@@ -237,7 +239,7 @@ pub enum GlyphFormat {
 /// Signed 16.16 fixed point in row-major order, applied to glyph coordinates as
 /// row vectors (x' = x*xx + y*yx, y' = x*xy + y*yy). This retains the exact caller
 /// transform without float round trips or backend-specific structure layouts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Transform {
     pub xx: i32,
     pub xy: i32,
@@ -252,7 +254,7 @@ impl Transform {
         yy: 65536,
     };
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlyphRequest {
     pub character: Character,
     pub format: GlyphFormat,
@@ -484,15 +486,284 @@ impl std::fmt::Display for TextError {
     }
 }
 
+/// O(1) amortized LRU map backed by an indexed doubly-linked list and a HashMap.
+pub(crate) struct LruCache<K, V> {
+    index: HashMap<K, usize>,
+    nodes: Vec<LruSlot<K, V>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    free: Option<usize>,
+}
+
+enum LruSlot<K, V> {
+    Occupied {
+        key: K,
+        value: V,
+        prev: Option<usize>,
+        next: Option<usize>,
+    },
+    Vacant {
+        next_free: Option<usize>,
+    },
+}
+
+impl<K, V> Default for LruCache<K, V> {
+    fn default() -> Self {
+        Self {
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            head: None,
+            tail: None,
+            free: None,
+        }
+    }
+}
+
+impl<K, V> LruCache<K, V> {
+    pub(crate) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.head = None;
+        self.tail = None;
+        self.free = None;
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.nodes.iter().filter_map(|slot| match slot {
+            LruSlot::Occupied { value, .. } => Some(value),
+            LruSlot::Vacant { .. } => None,
+        })
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match &mut self.nodes[idx] {
+            LruSlot::Occupied { prev, next, .. } => (prev.take(), next.take()),
+            LruSlot::Vacant { .. } => unreachable!(),
+        };
+        if let Some(p) = prev {
+            match &mut self.nodes[p] {
+                LruSlot::Occupied { next: p_next, .. } => *p_next = next,
+                LruSlot::Vacant { .. } => unreachable!(),
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            match &mut self.nodes[n] {
+                LruSlot::Occupied { prev: n_prev, .. } => *n_prev = prev,
+                LruSlot::Vacant { .. } => unreachable!(),
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        match &mut self.nodes[idx] {
+            LruSlot::Occupied { prev, next, .. } => {
+                *prev = None;
+                *next = old_head;
+            }
+            LruSlot::Vacant { .. } => unreachable!(),
+        }
+        if let Some(h) = old_head {
+            match &mut self.nodes[h] {
+                LruSlot::Occupied { prev, .. } => *prev = Some(idx),
+                LruSlot::Vacant { .. } => unreachable!(),
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+}
+
+impl<K: Eq + Hash, V> LruCache<K, V> {
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.index.contains_key(key)
+    }
+
+    pub(crate) fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let &idx = self.index.get(key)?;
+        match &self.nodes[idx] {
+            LruSlot::Occupied { value, .. } => Some(value),
+            LruSlot::Vacant { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let &idx = self.index.get(key)?;
+        self.move_to_front(idx);
+        match &self.nodes[idx] {
+            LruSlot::Occupied { value, .. } => Some(value),
+            LruSlot::Vacant { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn get_key_value<Q>(&mut self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let &idx = self.index.get(key)?;
+        self.move_to_front(idx);
+        match &self.nodes[idx] {
+            LruSlot::Occupied { key, value, .. } => Some((key, value)),
+            LruSlot::Vacant { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V>
+    where
+        K: Clone,
+    {
+        if let Some(&idx) = self.index.get(&key) {
+            let old = match &mut self.nodes[idx] {
+                LruSlot::Occupied { value: slot, .. } => std::mem::replace(slot, value),
+                LruSlot::Vacant { .. } => unreachable!(),
+            };
+            self.move_to_front(idx);
+            return Some(old);
+        }
+        let idx = if let Some(slot_idx) = self.free {
+            self.free = match self.nodes[slot_idx] {
+                LruSlot::Vacant { next_free } => next_free,
+                LruSlot::Occupied { .. } => unreachable!(),
+            };
+            self.nodes[slot_idx] = LruSlot::Occupied {
+                key: key.clone(),
+                value,
+                prev: None,
+                next: None,
+            };
+            slot_idx
+        } else {
+            let slot_idx = self.nodes.len();
+            self.nodes.push(LruSlot::Occupied {
+                key: key.clone(),
+                value,
+                prev: None,
+                next: None,
+            });
+            slot_idx
+        };
+        self.index.insert(key, idx);
+        self.push_front(idx);
+        None
+    }
+
+    pub(crate) fn pop_lru(&mut self) -> Option<(K, V)> {
+        let idx = self.tail?;
+        self.unlink(idx);
+        let next_free = self.free;
+        let LruSlot::Occupied { key, value, .. } =
+            std::mem::replace(&mut self.nodes[idx], LruSlot::Vacant { next_free })
+        else {
+            unreachable!();
+        };
+        self.free = Some(idx);
+        self.index.remove(&key);
+        Some((key, value))
+    }
+
+    pub(crate) fn retain(&mut self, mut pred: impl FnMut(&K, &V) -> bool) {
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            let (keep, next) = match &self.nodes[idx] {
+                LruSlot::Occupied {
+                    key, value, next, ..
+                } => (pred(key, value), *next),
+                LruSlot::Vacant { .. } => unreachable!(),
+            };
+            if !keep {
+                self.unlink(idx);
+                let next_free = self.free;
+                let LruSlot::Occupied { key, .. } =
+                    std::mem::replace(&mut self.nodes[idx], LruSlot::Vacant { next_free })
+                else {
+                    unreachable!();
+                };
+                self.free = Some(idx);
+                self.index.remove(&key);
+            }
+            cur = next;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GlyphKey(Arc<FontRequest>, GlyphRequest);
+
+trait GlyphLookup {
+    fn glyph_key(&self) -> (&FontRequest, GlyphRequest);
+}
+
+impl PartialEq for dyn GlyphLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.glyph_key() == other.glyph_key()
+    }
+}
+
+impl Eq for dyn GlyphLookup + '_ {}
+
+impl Hash for dyn GlyphLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.glyph_key().hash(state);
+    }
+}
+
+impl GlyphLookup for GlyphKey {
+    fn glyph_key(&self) -> (&FontRequest, GlyphRequest) {
+        (&self.0, self.1)
+    }
+}
+
+impl GlyphLookup for (&FontRequest, GlyphRequest) {
+    fn glyph_key(&self) -> (&FontRequest, GlyphRequest) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> Borrow<dyn GlyphLookup + 'a> for GlyphKey {
+    fn borrow(&self) -> &(dyn GlyphLookup + 'a) {
+        self
+    }
+}
+
 #[derive(Default)]
 pub struct Text {
     overrides: Overrides,
 
-    fonts: BTreeMap<FontRequest, portable::Font>,
+    fonts: LruCache<Arc<FontRequest>, portable::Font>,
 
     backend: portable::Backend,
 
-    glyphs: BTreeMap<(FontRequest, GlyphRequest), Arc<Glyph>>,
+    glyphs: LruCache<GlyphKey, Arc<Glyph>>,
     bytes: usize,
     hits: u64,
     /// Snapshots by requested face, mode and language. Cleared with realized
@@ -526,7 +797,7 @@ impl Overrides {
 }
 
 /// A neutral, process-local font-data resource. Never a native or guest handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FontResourceId(u64);
 pub const MAX_FONT_RESOURCES: usize = 64;
 pub const MAX_FONT_RESOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -611,12 +882,12 @@ impl Text {
             pitch: Pitch::Default,
             family: Family::Default,
         };
-        if !self.fonts.contains_key(&request) {
+        if self.fonts.get(&request).is_none() {
             let font = self.backend.resource_font(id, index, &request)?;
-            if self.fonts.len() >= FONT_CACHE_CAPACITY {
-                self.fonts.clear();
+            while self.fonts.len() >= FONT_CACHE_CAPACITY {
+                self.fonts.pop_lru();
             }
-            self.fonts.insert(request.clone(), font);
+            self.fonts.insert(Arc::new(request.clone()), font);
         }
         Ok(request)
     }
@@ -770,6 +1041,41 @@ impl Text {
         }
         Ok(removed)
     }
+    /// Install private font data addressed only by resource handle (e.g. DirectWrite),
+    /// keeping the GDI font catalog, enumeration snapshots and cached glyphs intact.
+    pub fn add_direct_resource(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(FontResourceId, u32), TextError> {
+        self.backend.add_direct_resource(bytes)
+    }
+    /// Remove a private direct resource and evict only its own cached entries.
+    pub fn remove_direct_resource(&mut self, id: FontResourceId) -> Result<bool, TextError> {
+        let removed = self.backend.remove_direct_resource(id);
+        if removed {
+            let prefix = format!("resource-{}-", id.0);
+            self.fonts.retain(|req, _| !req.face.starts_with(&prefix));
+            let bytes = &mut self.bytes;
+            self.glyphs.retain(|key, glyph| {
+                let keep = !key.0.face.starts_with(&prefix);
+                if !keep {
+                    *bytes -= glyph.data.cache_bytes();
+                }
+                keep
+            });
+        }
+        Ok(removed)
+    }
+    /// Inspect outline metrics of raw OpenType bytes without modifying the font
+    /// catalog or invalidating any caches (used by `NtGdiMakeFontDir`).
+    pub fn probe_outline_metrics(
+        &self,
+        bytes: &[u8],
+        index: u32,
+        height: i32,
+    ) -> Result<OutlineMetrics, TextError> {
+        self.backend.probe_outline_metrics(bytes, index, height)
+    }
     pub fn resource_stats(&self) -> (usize, usize) {
         self.backend.resource_stats()
     }
@@ -875,12 +1181,26 @@ impl Text {
     fn font(&mut self, request: &FontRequest) -> Result<&portable::Font, TextError> {
         if !self.fonts.contains_key(request) {
             let font = self.backend.font(&self.overrides.apply(request))?;
-            if self.fonts.len() >= FONT_CACHE_CAPACITY {
-                self.fonts.clear();
+            while self.fonts.len() >= FONT_CACHE_CAPACITY {
+                self.fonts.pop_lru();
             }
-            self.fonts.insert(request.clone(), font);
+            self.fonts.insert(Arc::new(request.clone()), font);
         }
-        Ok(&self.fonts[request])
+        Ok(self.fonts.get(request).unwrap())
+    }
+    fn font_entry(
+        &mut self,
+        request: &FontRequest,
+    ) -> Result<(Arc<FontRequest>, &portable::Font), TextError> {
+        if !self.fonts.contains_key(request) {
+            let font = self.backend.font(&self.overrides.apply(request))?;
+            while self.fonts.len() >= FONT_CACHE_CAPACITY {
+                self.fonts.pop_lru();
+            }
+            self.fonts.insert(Arc::new(request.clone()), font);
+        }
+        let (key, font) = self.fonts.get_key_value(request).unwrap();
+        Ok((Arc::clone(key), font))
     }
     /// Name enumerated families in the guest UI language (a BCP 47 tag such
     /// as "zh-Hans") when a font provides it, as GDI does. Native GDI already
@@ -966,6 +1286,15 @@ impl Text {
     ) -> Result<TextExtent, TextError> {
         self.font(request)?.extent(input)
     }
+    /// Per-UTF-16-unit horizontal advances for a run, resolving the font once.
+    /// Leading surrogates receive width 0 and trailing surrogates the scalar's width.
+    pub fn unit_widths(
+        &mut self,
+        request: &FontRequest,
+        units: &[u16],
+    ) -> Result<Vec<i32>, TextError> {
+        self.font(request)?.unit_widths(units)
+    }
     /// Query the selected font's complete Unicode kerning-pair count using the
     /// same realized-font owner as metrics, extents and glyph rasterization.
     pub fn kerning_pair_count(&mut self, request: &FontRequest) -> Result<u32, TextError> {
@@ -993,12 +1322,15 @@ impl Text {
         font: &FontRequest,
         request: GlyphRequest,
     ) -> Result<Arc<Glyph>, TextError> {
-        let key = (font.clone(), request);
-        if let Some(glyph) = self.glyphs.get(&key) {
+        let lookup = (font, request);
+        if let Some(glyph) = self.glyphs.get(&lookup as &dyn GlyphLookup) {
             self.hits += 1;
             return Ok(Arc::clone(glyph));
         }
-        let result = self.font(font).and_then(|font| font.glyph(request));
+        let (font_key, result) = match self.font_entry(font) {
+            Ok((key, realized)) => (key, realized.glyph(request)),
+            Err(error) => (Arc::new(font.clone()), Err(error)),
+        };
         let glyph = match result {
             Ok(glyph) => Arc::new(glyph),
             Err(error) => {
@@ -1012,14 +1344,20 @@ impl Text {
         };
         {
             const CACHE_BYTES: usize = 8 * 1024 * 1024;
+            const CACHE_GLYPHS: usize = 4096;
             let bytes = glyph.data.cache_bytes();
             if bytes <= CACHE_BYTES {
-                if self.glyphs.len() >= 4096 || self.bytes + bytes > CACHE_BYTES {
-                    self.glyphs.clear();
-                    self.bytes = 0;
+                while self.glyphs.len() >= CACHE_GLYPHS || self.bytes + bytes > CACHE_BYTES {
+                    let Some((_, evicted)) = self.glyphs.pop_lru() else {
+                        break;
+                    };
+                    self.bytes -= evicted.data.cache_bytes();
+                }
+                let key = GlyphKey(font_key, request);
+                if let Some(old) = self.glyphs.insert(key, Arc::clone(&glyph)) {
+                    self.bytes -= old.data.cache_bytes();
                 }
                 self.bytes += bytes;
-                self.glyphs.insert(key, Arc::clone(&glyph));
             }
             Ok(glyph)
         }
@@ -1096,5 +1434,219 @@ impl Drop for Text {
     fn drop(&mut self) {
         // Restore/delete cached selections before the resource owners retire.
         self.invalidate_fonts();
+    }
+}
+
+#[cfg(test)]
+mod lru_tests {
+    use super::*;
+
+    #[test]
+    fn lru_evicts_oldest_entries_and_reuses_slots() {
+        let mut cache = LruCache::default();
+        cache.insert(1u32, "a");
+        cache.insert(2, "b");
+        cache.insert(3, "c");
+        // Touch 1 so 2 becomes the least-recently-used entry.
+        assert_eq!(cache.get(&1), Some(&"a"));
+        assert_eq!(cache.pop_lru(), Some((2, "b")));
+        assert_eq!(cache.len(), 2);
+        // Re-insert reuses freelist slot and becomes MRU.
+        cache.insert(4, "d");
+        assert_eq!(cache.pop_lru(), Some((3, "c")));
+        assert_eq!(cache.pop_lru(), Some((1, "a")));
+        assert_eq!(cache.pop_lru(), Some((4, "d")));
+        assert_eq!(cache.pop_lru(), None);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn lru_retain_preserves_recency_order() {
+        let mut cache = LruCache::default();
+        for i in 0..8u32 {
+            cache.insert(i, i * 10);
+        }
+        cache.get(&1);
+        cache.retain(|k, _| k % 2 == 1);
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.pop_lru(), Some((3, 30)));
+        assert_eq!(cache.pop_lru(), Some((5, 50)));
+        assert_eq!(cache.pop_lru(), Some((7, 70)));
+        assert_eq!(cache.pop_lru(), Some((1, 10)));
+    }
+
+    // spec: DEV-FONT-2
+    #[test]
+    fn font_and_glyph_caches_evict_lru_instead_of_clearing() {
+        let fixture = include_bytes!("../tests/fixtures/font-resource.ttf");
+        let mut text = Text::with_font_directories(&[]);
+        text.add_file_resource(fixture, true).unwrap();
+
+        let make_font = |height: i32| FontRequest {
+            default: None,
+            face: "ADV Resource Fixture".into(),
+            height,
+            width: 0,
+            baseline_angle: 0,
+            glyph_angle: 0,
+            weight: 400,
+            italic: false,
+            underline: false,
+            strikeout: false,
+            encoding: Encoding::Latin,
+            precision: Precision::Default,
+            clipping: Clipping {
+                precision: ClipPrecision::Default,
+                transform_rotation: false,
+                force_outline: false,
+                disable_association: false,
+                embedded: false,
+            },
+            quality: Quality::Antialiased,
+            pitch: Pitch::Default,
+            family: Family::Default,
+        };
+
+        // Populate FONT_CACHE_CAPACITY + 10 distinct fonts, keeping height=-10 hot.
+        let hot = make_font(-10);
+        text.metrics(&hot).unwrap();
+        for i in 1..=(FONT_CACHE_CAPACITY as i32 + 10) {
+            text.metrics(&make_font(-10 - i)).unwrap();
+            if i % 16 == 0 {
+                text.metrics(&hot).unwrap();
+            }
+        }
+        assert_eq!(
+            text.stats().fonts,
+            FONT_CACHE_CAPACITY,
+            "font cache must evict single LRU entries rather than clearing"
+        );
+        assert!(
+            text.fonts.contains_key(&hot),
+            "recently used font must stay resident across capacity eviction"
+        );
+        assert!(
+            !text.fonts.contains_key(&make_font(-11)),
+            "oldest untouched font must be evicted"
+        );
+
+        // Glyph cache: push past 4096 glyphs by combining multiple heights and characters,
+        // keeping one hot glyph touched, and verify no full-cache wipe occurs.
+        let hot_req = GlyphRequest {
+            character: Character::Unicode(b'A' as u32),
+            format: GlyphFormat::Metrics,
+            hinted: true,
+            transform: Transform::IDENTITY,
+        };
+        text.glyph(&hot, hot_req).unwrap();
+        let mut inserted = 1usize;
+        'outer: for h in 1..=80i32 {
+            let f = make_font(-20 - h);
+            for ch in 32u32..96u32 {
+                text.glyph(
+                    &f,
+                    GlyphRequest {
+                        character: Character::Unicode(ch),
+                        format: GlyphFormat::Metrics,
+                        hinted: true,
+                        transform: Transform::IDENTITY,
+                    },
+                )
+                .unwrap();
+                inserted += 1;
+                if inserted.is_multiple_of(256) {
+                    text.glyph(&hot, hot_req).unwrap();
+                }
+                if inserted >= 4120 {
+                    break 'outer;
+                }
+            }
+        }
+        assert_eq!(
+            text.stats().glyphs,
+            4096,
+            "glyph cache must stay at 4096 via LRU eviction instead of wiping to 1"
+        );
+        let hits_before = text.stats().hits;
+        text.glyph(&hot, hot_req).unwrap();
+        assert_eq!(
+            text.stats().hits,
+            hits_before + 1,
+            "hot glyph must remain cached after LRU eviction"
+        );
+    }
+
+    // spec: DEV-FONT-1 DEV-FONT-2
+    #[test]
+    fn direct_resources_and_probe_do_not_invalidate_cached_fonts_or_glyphs() {
+        let single = include_bytes!("../tests/fixtures/font-resource.ttf");
+        let collection = include_bytes!("../tests/fixtures/font-resource.ttc");
+        let mut text = Text::with_font_directories(&[]);
+        text.add_file_resource(single, true).unwrap();
+
+        let req = FontRequest {
+            default: None,
+            face: "ADV Resource Fixture".into(),
+            height: -24,
+            width: 0,
+            baseline_angle: 0,
+            glyph_angle: 0,
+            weight: 400,
+            italic: false,
+            underline: false,
+            strikeout: false,
+            encoding: Encoding::Latin,
+            precision: Precision::Default,
+            clipping: Clipping {
+                precision: ClipPrecision::Default,
+                transform_rotation: false,
+                force_outline: false,
+                disable_association: false,
+                embedded: false,
+            },
+            quality: Quality::Antialiased,
+            pitch: Pitch::Default,
+            family: Family::Default,
+        };
+        let glyph_req = GlyphRequest {
+            character: Character::Unicode(b'A' as u32),
+            format: GlyphFormat::Gray8,
+            hinted: true,
+            transform: Transform::IDENTITY,
+        };
+        text.glyph(&req, glyph_req).unwrap();
+        let before = text.stats();
+        assert_eq!((before.fonts, before.glyphs), (1, 1));
+
+        // probe_outline_metrics must not touch caches or resource counts.
+        let probed = text.probe_outline_metrics(collection, 0, 100).unwrap();
+        assert!(probed.em_units > 0);
+        assert_eq!(text.stats(), before);
+        assert_eq!(text.resource_stats().0, 1);
+
+        // add_direct_resource / remove_direct_resource must preserve existing GDI caches.
+        let (direct_id, count) = text.add_direct_resource(collection).unwrap();
+        assert!(count >= 1);
+        assert_eq!(text.stats(), before);
+        let dwrite_req = text.resource_font(direct_id, 0, -16, 0).unwrap();
+        text.glyph(
+            &dwrite_req,
+            GlyphRequest {
+                character: Character::GlyphIndex(1),
+                format: GlyphFormat::Gray8,
+                hinted: true,
+                transform: Transform::IDENTITY,
+            },
+        )
+        .unwrap();
+        assert_eq!(text.stats().fonts, 2);
+        assert_eq!(text.stats().glyphs, 2);
+
+        assert!(text.remove_direct_resource(direct_id).unwrap());
+        assert_eq!(text.stats().fonts, 1);
+        assert_eq!(text.stats().glyphs, 1);
+        let hits = text.stats().hits;
+        text.glyph(&req, glyph_req).unwrap();
+        assert_eq!(text.stats().hits, hits + 1);
     }
 }

@@ -3,6 +3,90 @@ use crate::shader::compile::combine_video_sampler;
 use naga::{Expression as E, Handle, Span, Type, TypeInner};
 use std::ffi::CString;
 
+pub(super) const SPIRV_CACHE_CAPACITY: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BlendKey {
+    colors: Vec<ColorTarget>,
+    slots: u8,
+    reads: u8,
+    alpha_to_coverage: bool,
+    set: u32,
+    push_offset: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct SpirvRemapKey {
+    entry_index: u32,
+    heap: bool,
+    layout: Option<binding::PushLayout>,
+    storage_window: Vec<u32>,
+    video_set: Option<u32>,
+    blend: Option<BlendKey>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct SpirvCacheKey {
+    shader_id: u64,
+    remap: SpirvRemapKey,
+}
+
+/// Bounded LRU cache of lowered SPIR-V words keyed by `(shader_id, remap_key)`
+/// so bindless/compact Vulkan pipeline builds avoid re-cloning, re-validating,
+/// and re-emitting Naga IR on repeated variants or warm `VkPipelineCache` hits.
+pub(super) struct SpirvCache {
+    entries: HashMap<SpirvCacheKey, (Arc<[u32]>, u64)>,
+    tick: u64,
+    capacity: usize,
+}
+
+impl Default for SpirvCache {
+    fn default() -> Self {
+        Self::with_capacity(SPIRV_CACHE_CAPACITY)
+    }
+}
+
+impl SpirvCache {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(super) fn get(&mut self, key: &SpirvCacheKey) -> Option<Arc<[u32]>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.1 = self.tick;
+        Some(entry.0.clone())
+    }
+
+    pub(super) fn insert(&mut self, key: SpirvCacheKey, words: Arc<[u32]>) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = words;
+            entry.1 = self.tick;
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict);
+        }
+        self.entries.insert(key, (words, self.tick));
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Shader(Arc<ShaderCore>);
 struct ShaderCore {
@@ -55,74 +139,111 @@ impl Shader {
         blend: Option<crate::shader::blend::AttachmentBlend<'_>>,
     ) -> Result<ShaderStage<'a>> {
         let (module, temporary) = if let Some(shader) = &self.0.pipeline {
-            let mut module = shader.module.clone();
-            if heap {
-                let patches = rewrite_heap(
-                    &mut module,
-                    self.0.context.caps.limits.push_constant_bytes / 4,
-                    self.0.context.caps.limits.max_uniform_buffers,
-                    self.0.context.heap.as_ref().unwrap().counts,
-                )?;
-                for patch in &patches {
-                    let field = layout.field(patch.binding.0, patch.binding.1);
-                    let value = field.map_or(0, |field| match patch.part {
-                        Part::Word => field.word,
-                        Part::Shift => field.shift,
-                        Part::Offset => field.offset.unwrap(),
-                    });
-                    module.global_expressions[patch.init] = E::Literal(naga::Literal::U32(value));
-                }
-            } else {
-                if !storage_window.is_empty() {
-                    rewrite_storage_window(&mut module, storage_window);
-                }
-                rewrite_bindings(&mut module);
-            }
             let has_video = !shader.video.is_empty();
             if has_video && video_set.is_none() {
                 return Err(Error::Compile(
                     "group 4 requires a video pool pipeline".into(),
                 ));
             }
-            for &global in &shader.video {
-                module.global_variables[global]
-                    .binding
-                    .as_mut()
-                    .unwrap()
-                    .group = video_set.unwrap();
-            }
-            if !storage_window.is_empty() {
-                naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
-            }
-            let name = self.0.entries[entry.index as usize].0.to_str().unwrap();
             let blend = blend.filter(|_| entry.stage == Stage::Fragment);
-            if let Some(blend) = blend {
-                let heap_push = heap.then(|| {
-                    module
-                        .global_variables
-                        .iter()
-                        .find_map(|(handle, global)| {
-                            (global.space == naga::AddressSpace::Immediate).then_some(handle)
-                        })
+            let cache_key = SpirvCacheKey {
+                shader_id: self.0.identity,
+                remap: SpirvRemapKey {
+                    entry_index: entry.index,
+                    heap,
+                    layout: heap.then(|| layout.clone()),
+                    storage_window: if heap {
+                        Vec::new()
+                    } else {
+                        storage_window.to_vec()
+                    },
+                    video_set: has_video.then(|| video_set.unwrap()),
+                    blend: blend.map(|b| BlendKey {
+                        colors: b.colors.to_vec(),
+                        slots: b.slots,
+                        reads: b.reads,
+                        alpha_to_coverage: b.alpha_to_coverage,
+                        set: b.set,
+                        push_offset: b.push_offset,
+                    }),
+                },
+            };
+            let words = if let Some(cached) =
+                self.0.context.spirv_cache.lock().unwrap().get(&cache_key)
+            {
+                cached
+            } else {
+                let mut module = shader.module.clone();
+                if heap {
+                    let patches = rewrite_heap(
+                        &mut module,
+                        self.0.context.caps.limits.push_constant_bytes / 4,
+                        self.0.context.caps.limits.max_uniform_buffers,
+                        self.0.context.heap.as_ref().unwrap().counts,
+                    )?;
+                    for patch in &patches {
+                        let field = layout.field(patch.binding.0, patch.binding.1);
+                        let value = field.map_or(0, |field| match patch.part {
+                            Part::Word => field.word,
+                            Part::Shift => field.shift,
+                            Part::Offset => field.offset.unwrap(),
+                        });
+                        module.global_expressions[patch.init] =
+                            E::Literal(naga::Literal::U32(value));
+                    }
+                } else {
+                    if !storage_window.is_empty() {
+                        rewrite_storage_window(&mut module, storage_window);
+                    }
+                    rewrite_bindings(&mut module);
+                }
+                for &global in &shader.video {
+                    module.global_variables[global]
+                        .binding
+                        .as_mut()
                         .unwrap()
-                });
-                crate::shader::blend::specialize(&mut module, name, blend, heap_push);
-            }
-            let mut words = lower(
-                &module,
-                Some(&naga::back::spv::PipelineOptions {
-                    shader_stage: naga_stage(entry.stage),
-                    entry_point: name.into(),
-                }),
-                heap,
-                self.0.context.caps.ieee_f32,
-            )?;
-            if has_video {
-                combine_video_sampler(&mut words, video_set.unwrap());
-            }
-            if let Some(blend) = blend {
-                crate::shader::blend::input_attachments(&mut words, blend.set);
-            }
+                        .group = video_set.unwrap();
+                }
+                if !storage_window.is_empty() {
+                    naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+                }
+                let name = self.0.entries[entry.index as usize].0.to_str().unwrap();
+                if let Some(blend) = blend {
+                    let heap_push = heap.then(|| {
+                        module
+                            .global_variables
+                            .iter()
+                            .find_map(|(handle, global)| {
+                                (global.space == naga::AddressSpace::Immediate).then_some(handle)
+                            })
+                            .unwrap()
+                    });
+                    crate::shader::blend::specialize(&mut module, name, blend, heap_push);
+                }
+                let mut words = lower(
+                    &module,
+                    Some(&naga::back::spv::PipelineOptions {
+                        shader_stage: naga_stage(entry.stage),
+                        entry_point: name.into(),
+                    }),
+                    heap,
+                    self.0.context.caps.ieee_f32,
+                )?;
+                if has_video {
+                    combine_video_sampler(&mut words, video_set.unwrap());
+                }
+                if let Some(blend) = blend {
+                    crate::shader::blend::input_attachments(&mut words, blend.set);
+                }
+                let words: Arc<[u32]> = Arc::from(words);
+                self.0
+                    .context
+                    .spirv_cache
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, words.clone());
+                words
+            };
             (
                 self.0.context.result_in(
                     unsafe {
@@ -1407,5 +1528,35 @@ mod video_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spirv_cache_reuses_entries_and_evicts_least_recently_used() {
+        let mut cache = SpirvCache::with_capacity(2);
+        let key = |id: u64| SpirvCacheKey {
+            shader_id: id,
+            remap: SpirvRemapKey {
+                entry_index: 0,
+                heap: true,
+                layout: Some(binding::PushLayout::default()),
+                storage_window: Vec::new(),
+                video_set: None,
+                blend: None,
+            },
+        };
+        let w1: Arc<[u32]> = Arc::from([1u32, 2, 3]);
+        let w2: Arc<[u32]> = Arc::from([4u32, 5, 6]);
+        let w3: Arc<[u32]> = Arc::from([7u32, 8, 9]);
+        cache.insert(key(1), w1.clone());
+        cache.insert(key(2), w2.clone());
+        assert_eq!(cache.len(), 2);
+        // Touch key 1 so key 2 becomes LRU.
+        let hit = cache.get(&key(1)).expect("key 1 cached");
+        assert!(Arc::ptr_eq(&hit, &w1));
+        cache.insert(key(3), w3.clone());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&key(1)).is_some());
+        assert!(cache.get(&key(2)).is_none());
+        assert!(cache.get(&key(3)).is_some());
     }
 }

@@ -53,6 +53,9 @@ pub struct GameView {
     pub(super) host: RefCell<Option<objc2::rc::Retained<input::HostView>>>,
     /// The display-link or Choreographer vsync grid for guest pacing (PROC-CLOCK-4).
     pub(crate) vsync: Arc<adv_sync::vsync::Vsync>,
+    /// Shared rational 60 Hz cadence origin synchronized with `HostPacer` (HOST-SES-8).
+    #[cfg(target_os = "android")]
+    pub(crate) cadence_origin: crate::frame_pacer::CadenceOrigin,
     client: Cell<(u32, u32)>,
     canvas: Cell<(u32, u32)>,
 
@@ -108,6 +111,8 @@ impl GameView {
             #[cfg(target_os = "ios")]
             host: RefCell::new(None),
             vsync: Arc::default(),
+            #[cfg(target_os = "android")]
+            cadence_origin: crate::frame_pacer::CadenceOrigin::default(),
             client: Cell::new((width, height)),
             canvas: Cell::new((width.max(1), height.max(1))),
 
@@ -607,6 +612,7 @@ impl GameView {
         {
             let window = self.window.get().ok_or("the Android view has no surface")?;
             let view_size = self.client.get();
+            let pipeline_cache_dir = cache_dir.clone();
             crate::display::open_with(software, cache_dir, |device, queue| {
                 let caps = crate::display::platform_caps(Some(&device));
                 let compositor = match unsafe {
@@ -615,18 +621,20 @@ impl GameView {
                     Ok(compositor) => compositor,
                     Err(e) => return Ok(Err(format!("SurfaceControl: {e:?}"))),
                 };
-                crate::display::channel(
+                crate::display::channel_with_cache(
                     device,
                     queue,
                     Box::new(compositor),
                     view_size,
                     wake.clone(),
+                    pipeline_cache_dir.as_deref(),
                 )
                 .map(Ok)
             })
         }
         #[cfg(target_os = "ios")]
         {
+            let pipeline_cache_dir = cache_dir.clone();
             let (device, queue) = crate::display::open(software, cache_dir)?;
             let host = self.host.borrow();
             let host = host.as_ref().ok_or("the iOS view is gone")?;
@@ -637,6 +645,7 @@ impl GameView {
                 host.contentScaleFactor(),
                 self.client.get(),
                 wake,
+                pipeline_cache_dir.as_deref(),
             )
         }
     }
@@ -722,6 +731,11 @@ impl GameView {
             .borrow()
             .as_ref()
             .is_some_and(|host| host.window().is_some())
+    }
+    /// Whether the iOS display link is permitted to run (visible, active, unpaused).
+    #[cfg(target_os = "ios")]
+    pub(crate) fn frame_clock_allowed(&self) -> bool {
+        self.has_surface() && self.active.get() && !self.paused.get()
     }
 }
 #[cfg(target_os = "android")]

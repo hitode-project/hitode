@@ -15,7 +15,8 @@ use adv_gpu::{
     Buffer, ComputePipeline, Device, Image, PresentImage, PresentPool, Queue, RenderPipeline, Ring,
     encode::{Bind, ColorAttachment, ComputePassDesc, Load, RenderPassDesc, Store},
     pipeline::{
-        ColorTarget, ComputePipelineDesc, Cull, Primitive, RenderPipelineDesc, Stages, Topology,
+        ColorTarget, ComputePipelineDesc, Cull, PipelineCache, Primitive, RenderPipelineDesc,
+        Stages, Topology,
     },
     resource::{BufferDesc, BufferUsage, Memory},
     shader::{ShaderDesc, Source as ShaderSource, Stage},
@@ -41,6 +42,7 @@ impl Damage {
         canvas: (u32, u32),
         view: (u32, u32),
         output_unit: u32,
+        cache: Option<&PipelineCache>,
     ) -> adv_gpu::Result<Self> {
         let mut unit = 8;
         for model in upscale::models::REFERENCE
@@ -75,7 +77,7 @@ impl Damage {
                         .collect(),
                     label: "damage history",
                 },
-                None,
+                cache,
             )
         };
         let tint = device.create_render_pipeline(
@@ -117,7 +119,7 @@ impl Damage {
                 alpha_to_coverage: false,
                 label: "damage tints",
             },
-            None,
+            cache,
         )?;
         Ok(Self {
             canvas,
@@ -310,14 +312,14 @@ impl Damage {
 /// Prepare only the host image and host-layer entry at presentation hand-off.
 pub(crate) fn prepare(
     state: &mut Option<Damage>,
-    context: (&Device, &mut Queue),
+    context: (&Device, &mut Queue, Option<&PipelineCache>),
     frame: (&PresentRecord, bool, Option<&upscale::Upscaling>),
     layers: &mut Layers,
     images: &mut Vec<AcquiredImage>,
     screen: &[(u64, AcquiredImage)],
     #[cfg(target_os = "macos")] hud: Option<&DamageHud>,
 ) -> adv_gpu::Result<()> {
-    let (device, queue) = context;
+    let (device, queue, cache) = context;
     let (record, enabled, upscaling) = frame;
     if !enabled {
         *state = None;
@@ -345,7 +347,7 @@ pub(crate) fn prepare(
         .as_ref()
         .is_none_or(|s| (s.canvas, s.view) != (canvas, view))
     {
-        let mut next = Damage::new(device, canvas, view, output_unit)?;
+        let mut next = Damage::new(device, canvas, view, output_unit, cache)?;
         if let Some(previous) = state.take().filter(|s| s.canvas == canvas) {
             next.history = previous.history;
             #[cfg(target_os = "macos")]
@@ -555,6 +557,7 @@ mod tests {
             damage_hints: true,
             presentable_compressed: true,
             tile: (16, 16),
+            warm_buffers: 0,
         };
         let pools = PoolState::default();
         let plan = plan(&frame, &settings, &caps, &pools);
@@ -611,7 +614,7 @@ mod tests {
             ] {
                 for placement in [Placement::Fit, Placement::Integer, Placement::Stretch] {
                     let mut record = record(canvas, view, rotation, placement);
-                    let mut gpu = Damage::new(&device, canvas, view, 8).unwrap();
+                    let mut gpu = Damage::new(&device, canvas, view, 8, None).unwrap();
                     let clean = draw(&mut gpu, &device, &mut queue, &record, None, true);
                     record.frame.damage.add(adv_gpu::Rect {
                         x: 8,
@@ -755,10 +758,10 @@ mod tests {
         )
         .unwrap();
         queue.submit(encoder).unwrap();
-        let mut gpu = Damage::new(&device, canvas, view, u.damage_unit()).unwrap();
+        let mut gpu = Damage::new(&device, canvas, view, u.damage_unit(), None).unwrap();
         let pixels = draw(&mut gpu, &device, &mut queue, &record, Some(&u), true);
         // Compare against S alone: the distant unchanged cell must be identical.
-        let mut s_only = Damage::new(&device, canvas, view, u.damage_unit()).unwrap();
+        let mut s_only = Damage::new(&device, canvas, view, u.damage_unit(), None).unwrap();
         let producer = draw(&mut s_only, &device, &mut queue, &record, None, true);
         for y in 0..16 {
             for x in 160..176 {
@@ -821,7 +824,7 @@ mod tests {
             draw(&mut gpu, &device, &mut queue, &record, Some(&u), false);
         }
         let faded = draw(&mut gpu, &device, &mut queue, &record, Some(&u), false);
-        let mut clean = Damage::new(&device, canvas, view, u.damage_unit()).unwrap();
+        let mut clean = Damage::new(&device, canvas, view, u.damage_unit(), None).unwrap();
         assert_eq!(
             faded,
             draw(&mut clean, &device, &mut queue, &record, None, true)
@@ -854,7 +857,7 @@ mod tests {
         .unwrap();
         queue.submit(encoder).unwrap();
         let target = image(&device, view);
-        let mut gpu = Damage::new(&device, canvas, view, u.damage_unit()).unwrap();
+        let mut gpu = Damage::new(&device, canvas, view, u.damage_unit(), None).unwrap();
         for whole in [true, false] {
             if !whole {
                 record.frame.damage = Region::empty(canvas);

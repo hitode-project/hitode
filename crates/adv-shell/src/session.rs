@@ -137,8 +137,15 @@ fn prepare_android_display(
                 },
                 None => (Box::new(PendingCompositor(caps)), None),
             };
-            let (startup, ui) =
-                crate::display::channel(device, queue, compositor, view_size, wake.clone())?;
+            let cache_dir = options.gpu_health_dir();
+            let (startup, ui) = crate::display::channel_with_cache(
+                device,
+                queue,
+                compositor,
+                view_size,
+                wake.clone(),
+                Some(&cache_dir),
+            )?;
             Ok(Ok((startup, ui, built_window)))
         },
     )
@@ -321,6 +328,10 @@ impl Session {
         #[cfg(mobile)]
         {
             worker.vsync = Some(view.vsync.clone());
+            #[cfg(target_os = "android")]
+            {
+                worker.cadence_origin = Some(view.cadence_origin.clone());
+            }
         }
         let service = background.start().map_err(|e| e.to_string())?;
         let completion_wake = ui.wake();
@@ -951,7 +962,11 @@ impl Driver {
             let result = self.main_loop.borrow().as_ref().map(|main_loop| {
                 #[cfg(target_os = "ios")]
                 {
-                    main_loop.arm(next, self.view.frame_clock.replace(false))
+                    main_loop.arm(
+                        next,
+                        self.view.frame_clock.replace(false),
+                        self.view.frame_clock_allowed(),
+                    )
                 }
                 #[cfg(target_os = "android")]
                 {
