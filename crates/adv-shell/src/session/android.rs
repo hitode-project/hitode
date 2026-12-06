@@ -84,7 +84,9 @@ impl MainLoop {
             pending: Cell::new(false),
             frame_waiting: Cell::new(false),
             probes: Cell::new(0),
-            pacer: RefCell::default(),
+            pacer: RefCell::new(crate::frontend::RefreshPacer::with_origin(
+                driver.view.cadence_origin.clone(),
+            )),
             estimator: RefCell::default(),
             unregister: (!register.is_null() && !unregister.is_null())
                 .then(|| unsafe { std::mem::transmute::<*mut c_void, RateHook>(unregister) }),
@@ -186,14 +188,19 @@ unsafe extern "C" fn frame_callback(frame_ns: i64, data: *mut c_void) {
                 }
                 period
             };
+            let frame_at = instant_from_monotonic(frame_ns);
             if period > 0 {
-                driver.view.vsync.publish(
-                    instant_from_monotonic(frame_ns),
-                    Duration::from_nanos(period as u64),
-                );
+                driver
+                    .view
+                    .vsync
+                    .publish(frame_at, Duration::from_nanos(period as u64));
             }
             let waiting = main_loop.frame_waiting.replace(false);
-            let counted = waiting && main_loop.pacer.borrow_mut().counts(frame_ns, period);
+            let counted = waiting
+                && main_loop
+                    .pacer
+                    .borrow_mut()
+                    .counts_with_instant(frame_ns, period, frame_at);
             if waiting && !counted {
                 // A waiting frame attaches on the next counted refresh.
                 main_loop.frame_waiting.set(true);

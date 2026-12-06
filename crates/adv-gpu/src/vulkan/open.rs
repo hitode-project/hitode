@@ -1317,7 +1317,7 @@ impl Device {
                 queue: OnceLock::new(),
                 retired: Mutex::new(VecDeque::new()),
                 reaping: Mutex::new(()),
-                passes: Mutex::new(HashMap::new()),
+                passes: Mutex::new(encode::LegacyPassCache::default()),
                 samplers: Mutex::new(HashMap::new()),
                 rings: Mutex::new(Vec::new()),
                 api: adapter.api,

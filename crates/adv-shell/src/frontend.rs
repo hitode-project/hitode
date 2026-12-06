@@ -47,6 +47,9 @@ pub struct Worker {
     /// The host frame clock's vsync grid, handed to guest refresh pacing.
     #[cfg(host_view)]
     pub(crate) vsync: Option<Arc<adv_sync::vsync::Vsync>>,
+    /// Shared rational 60 Hz cadence origin synchronized with `RefreshPacer`.
+    #[cfg(host_view)]
+    pub(crate) cadence_origin: Option<crate::frame_pacer::CadenceOrigin>,
     incoming: spsc::Consumer<Delivery>,
     requests: spsc::Producer<Request>,
     #[cfg(not(any(host_view, feature = "gpu")))]
@@ -120,6 +123,8 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
             display: None,
             #[cfg(host_view)]
             vsync: None,
+            #[cfg(host_view)]
+            cadence_origin: None,
             incoming,
             requests: requests_tx,
             #[cfg(not(any(host_view, feature = "gpu")))]
@@ -496,7 +501,6 @@ impl Ui {
                     }
                     crate::display::Feedback::Presented(completed) => completed,
                 };
-                window.frame_presented();
                 self.metric(Delivery::Native(completed.stats));
                 window.native_canvas(completed.canvas)?;
                 window.place(Some(completed.placement));
@@ -597,41 +601,68 @@ pub(crate) struct RefreshPacer {
     last_counted: Option<i64>,
     cadence_origin: i64,
     cadence_step: u64,
+    shared_origin: Option<crate::frame_pacer::CadenceOrigin>,
 }
 #[cfg(any(target_os = "android", test))]
 impl RefreshPacer {
     const SIXTY_NS: i64 = 16_666_667;
     const UNKNOWN_FLOOR_NS: i64 = Self::SIXTY_NS - Self::SIXTY_NS / 10;
 
-    fn anchor(&mut self, frame_ns: i64) -> bool {
+    pub(crate) fn with_origin(origin: crate::frame_pacer::CadenceOrigin) -> Self {
+        Self {
+            shared_origin: Some(origin),
+            ..Self::default()
+        }
+    }
+
+    fn anchor(&mut self, frame_ns: i64, frame_at: Option<Instant>) -> bool {
         self.last_counted = Some(frame_ns);
         self.cadence_origin = frame_ns;
         self.cadence_step = 0;
+        if let (Some(shared), Some(at)) = (&self.shared_origin, frame_at) {
+            shared.set(at);
+        }
         true
     }
 
     /// Whether the vsync at `frame_ns` counts as a presentation refresh.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn counts(&mut self, frame_ns: i64, period_ns: i64) -> bool {
+        self.counts_inner(frame_ns, period_ns, None)
+    }
+
+    /// Whether the vsync at `frame_ns` counts as a presentation refresh,
+    /// publishing any re-anchored cadence origin to the shared `HostPacer`.
+    pub(crate) fn counts_with_instant(
+        &mut self,
+        frame_ns: i64,
+        period_ns: i64,
+        frame_at: Instant,
+    ) -> bool {
+        self.counts_inner(frame_ns, period_ns, Some(frame_at))
+    }
+
+    fn counts_inner(&mut self, frame_ns: i64, period_ns: i64, frame_at: Option<Instant>) -> bool {
         let Some(last) = self.last_counted else {
-            return self.anchor(frame_ns);
+            return self.anchor(frame_ns, frame_at);
         };
         let elapsed = frame_ns.saturating_sub(last);
         if period_ns <= 0 {
             return if elapsed >= Self::UNKNOWN_FLOOR_NS {
-                self.anchor(frame_ns)
+                self.anchor(frame_ns, frame_at)
             } else {
                 false
             };
         }
         let rate = 1e9 / period_ns as f64;
         if rate <= 60.0 * 1.01 {
-            return self.anchor(frame_ns);
+            return self.anchor(frame_ns, frame_at);
         }
         let whole = (rate / 60.0).round();
         if whole >= 2.0 && (rate - whole * 60.0).abs() <= 0.01 * rate {
             let every = whole as i64;
             return if elapsed >= every * period_ns - period_ns / 2 {
-                self.anchor(frame_ns)
+                self.anchor(frame_ns, frame_at)
             } else {
                 false
             };
@@ -641,13 +672,15 @@ impl RefreshPacer {
             i128::from(self.cadence_origin) + (i128::from(next_step) * 1_000_000_000 + 30) / 60;
         let next_ideal =
             i128::from(self.cadence_origin) + (i128::from(next_step + 1) * 1_000_000_000 + 30) / 60;
-        let snap_margin = i128::from(period_ns / 2);
+        // Match `HostPacer`'s round-half-up `(ideal - v0 + p/2).div_euclid(p)`
+        // tie-breaking identically for both even and odd `period_ns`.
+        let snap_margin = i128::from((period_ns - 1) / 2);
         let frame = i128::from(frame_ns);
         if frame < ideal - snap_margin {
             return false;
         }
         if frame >= next_ideal - snap_margin {
-            return self.anchor(frame_ns);
+            return self.anchor(frame_ns, frame_at);
         }
         self.last_counted = Some(frame_ns);
         self.cadence_step = next_step;

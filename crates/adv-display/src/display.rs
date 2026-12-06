@@ -1334,6 +1334,10 @@ impl Display {
                             let mut encoder = queue.encoder("upscale check");
                             check.encode(&mut encoder, &mut self.ring)?;
                             let token = queue.submit(encoder)?;
+                            if let Some(w) = &self.wake {
+                                let w = w.clone();
+                                queue.on_complete(token, Box::new(move || w()));
+                            }
                             self.building.as_mut().unwrap().checking =
                                 Some((upscaled, check, token));
                             return Ok(false);

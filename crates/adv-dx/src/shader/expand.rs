@@ -21,7 +21,7 @@ use adv_device::gpu::{
     ExpansionPrelude, ExpansionRegion, ExpansionWindow, Gpu, ModernDraw, ModernShader, QuerySlot,
     SlotBindings, StorageBinding,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::{cell::OnceCell, fmt::Write};
 
 const WORKGROUP: u32 = 64;
@@ -717,30 +717,30 @@ pub fn draw_auto(
 ) -> Result<(adv_device::gpu::Dispatch, SlotBindings, BufferRange), adv_device::gpu::Error> {
     use adv_gpu::resource::{BufferDesc, BufferUsage, Memory};
     let invalid = |error: adv_gpu::Error| adv_device::gpu::Error::Invalid(error.to_string());
-    let params = gpu
-        .device()
-        .create_buffer(&BufferDesc {
-            size: 16,
-            usage: BufferUsage::UNIFORM,
-            memory: Memory::Upload,
-            label: "stream-output input offset and stride",
-        })
-        .map_err(invalid)?;
-    // This parameter range belongs to the draw being prepared.
-    unsafe { &mut *params.mapped().unwrap().as_ptr() }
-        .copy_from_slice(bytemuck::bytes_of(&[offset, stride, 0, 0]));
-    let shader = Arc::new(ModernShader::wgsl(
-        0x757f_047b_d84e_069c,
-        "@group(0) @binding(0) var<uniform> input: vec4<u32>;
+    let params = gpu.uniform_window(16, |out| {
+        out.copy_from_slice(bytemuck::bytes_of(&[offset, stride, 0, 0]));
+        Ok::<_, adv_device::gpu::Error>(())
+    })?;
+    static SHADER: OnceLock<Arc<ModernShader>> = OnceLock::new();
+    let shader = SHADER
+        .get_or_init(|| {
+            Arc::new(
+                ModernShader::wgsl(
+                    0x757f_047b_d84e_069c,
+                    "@group(0) @binding(0) var<uniform> input: vec4<u32>;
         @group(3) @binding(0) var<storage, read> filled: array<u32>;
         @group(3) @binding(1) var<storage, read_write> args: vec4<u32>;
         @compute @workgroup_size(1) fn main() {
             let count = (max(filled[0], input.x) - input.x) / input.y;
             args = vec4<u32>(count, 1u, 0u, 0u);
         }",
-        "main",
-        adv_device::gpu::ShaderStage::Compute,
-    )?);
+                    "main",
+                    adv_device::gpu::ShaderStage::Compute,
+                )
+                .expect("draw_auto shader"),
+            )
+        })
+        .clone();
     let arguments = BufferRange {
         buffer: gpu
             .device()
@@ -754,12 +754,7 @@ pub fn draw_auto(
         range: 0..16,
     };
     let mut bindings = SlotBindings {
-        uniforms: [BufferRange {
-            buffer: params,
-            range: 0..16,
-        }
-        .into()]
-        .into(),
+        uniforms: [BufferWindow::Uniform(params)].into(),
         ..Default::default()
     };
     bind_storage(&mut bindings, 0, cursor);

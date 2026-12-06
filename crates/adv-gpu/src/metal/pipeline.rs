@@ -292,6 +292,7 @@ impl Device {
                         .addRenderPipelineFunctionsWithDescriptor_error(d)
                         .map_err(|e| shader::compile_error("render archive", e))?;
                     a.added_render.insert(key.clone());
+                    a.dirty = true;
                 }
             }
             let state = match cached_state {
@@ -423,6 +424,7 @@ impl Device {
                         .addComputePipelineFunctionsWithDescriptor_error(d)
                         .map_err(|e| shader::compile_error("compute archive", e))?;
                     a.added_compute.insert(key);
+                    a.dirty = true;
                 }
             }
             let state = match cached {
@@ -571,6 +573,7 @@ struct Archive {
     /// again until a new pipeline is added, and this file then still holds the
     /// current contents. A loaded archive starts from its source file.
     last: Option<Arc<TemporaryFile>>,
+    dirty: bool,
     added_render: HashSet<RenderKey>,
     added_compute: HashSet<EntryKey>,
 }
@@ -618,10 +621,12 @@ impl PipelineCache {
                     None,
                 ),
             };
+            let dirty = backing.is_none();
             Some(Archive {
                 raw,
                 header,
                 last: backing.map(Arc::new),
+                dirty,
                 added_render: HashSet::new(),
                 added_compute: HashSet::new(),
             })
@@ -631,29 +636,68 @@ impl PipelineCache {
         }
     }
     pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        let (last, header) = {
-            let mut archive = self.0.write().unwrap();
-            let Some(archive) = &mut *archive else {
+        // Fast path under a shared read lock when nothing was added since the
+        // last serialization, avoiding writer stalls on foreground compiles.
+        {
+            let guard = self.0.read().unwrap();
+            let Some(archive) = &*guard else {
                 return Ok(Vec::new());
             };
-            let file = TemporaryFile::new()?;
-            match archive.raw.serializeToURL_error(&file.url()) {
-                Ok(()) => archive.last = Some(Arc::new(file)),
-                Err(e) if archive.last.is_none() => {
-                    return Err(shader::compile_error("Metal archive", e));
-                }
-                Err(_) => {}
+            if !archive.dirty
+                && let Some(last) = &archive.last
+            {
+                let last = last.clone();
+                let header = archive.header.clone();
+                drop(guard);
+                return Self::assemble_serialized(&last, header);
             }
+        }
+        // Allocate the temporary file and URL outside the RwLock so filesystem
+        // I/O never stalls foreground `create_render_pipeline` readers.
+        let file = TemporaryFile::new()?;
+        let url = file.url();
+        let (last, header, _retired_files) = {
+            let mut guard = self.0.write().unwrap();
+            let Some(archive) = &mut *guard else {
+                drop(guard);
+                drop(file);
+                return Ok(Vec::new());
+            };
+            let retired = if !archive.dirty && archive.last.is_some() {
+                (Some(file), None)
+            } else {
+                match archive.raw.serializeToURL_error(&url) {
+                    Ok(()) => {
+                        let old = archive.last.replace(Arc::new(file));
+                        archive.dirty = false;
+                        (None, old)
+                    }
+                    Err(e) if archive.last.is_none() => {
+                        drop(guard);
+                        drop(file);
+                        return Err(shader::compile_error("Metal archive", e));
+                    }
+                    Err(_) => {
+                        archive.dirty = false;
+                        (Some(file), None)
+                    }
+                }
+            };
             (
                 archive.last.as_ref().unwrap().clone(),
                 archive.header.clone(),
+                retired,
             )
         };
+        drop(_retired_files);
+        Self::assemble_serialized(&last, header)
+    }
+
+    fn assemble_serialized(last: &TemporaryFile, mut header: Vec<u8>) -> Result<Vec<u8>> {
         let bytes = std::fs::read(&last.0).map_err(io_error)?;
-        let mut data = header;
-        data.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        data.extend_from_slice(&bytes);
-        Ok(data)
+        header.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&bytes);
+        Ok(header)
     }
 }
 pub(super) fn io_error(e: std::io::Error) -> Error {

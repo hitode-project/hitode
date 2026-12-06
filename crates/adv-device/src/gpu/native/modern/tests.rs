@@ -2505,3 +2505,56 @@ fn slot_tables_hold_a_draws_registers_inline_in_register_order() {
     assert!(slots.0.spilled());
     assert_eq!(slots.len(), 5);
 }
+
+// spec: GFX-CACHE-1
+#[test]
+fn prepare_dispatch_caches_compute_pipelines_and_prevents_identity_aliasing() {
+    let Some(gpu) = executor() else {
+        return;
+    };
+    let cs_a = Arc::new(
+        ModernShader::wgsl(
+            1,
+            "@group(3) @binding(0) var<storage, read_write> out: array<u32>;
+             @compute @workgroup_size(1) fn main() { out[0] = 11u; }",
+            "main",
+            Stage::Compute,
+        )
+        .unwrap(),
+    );
+    let cs_b = Arc::new(
+        ModernShader::wgsl(
+            1,
+            "@group(3) @binding(0) var<storage, read_write> out: array<u32>;
+             @compute @workgroup_size(1) fn main() { out[0] = 22u; }",
+            "main",
+            Stage::Compute,
+        )
+        .unwrap(),
+    );
+    let _first = gpu.prepare_dispatch(cs_a.clone()).unwrap();
+    let _second = gpu.prepare_dispatch(cs_a).unwrap();
+    {
+        let cache = gpu.compute_cache.borrow();
+        assert_eq!(cache.pipeline_misses, 1);
+        assert_eq!(cache.pipeline_hits, 1);
+        assert_eq!(cache.shader_misses, 1);
+    }
+    // Distinct WGSL sharing the same caller identity must miss rather than alias.
+    let _distinct = gpu.prepare_dispatch(cs_b).unwrap();
+    {
+        let cache = gpu.compute_cache.borrow();
+        assert_eq!(cache.pipeline_misses, 2);
+        assert_eq!(cache.shader_misses, 2);
+    }
+    // Image filter templates hit both the static WGSL cache and compute pipeline LRU.
+    let _f1 = gpu
+        .prepare_image_filter(Format::Rgba32Float, false, false)
+        .unwrap();
+    let _f2 = gpu
+        .prepare_image_filter(Format::Rgba32Float, false, false)
+        .unwrap();
+    let cache = gpu.compute_cache.borrow();
+    assert_eq!(cache.pipeline_misses, 3);
+    assert_eq!(cache.pipeline_hits, 2);
+}

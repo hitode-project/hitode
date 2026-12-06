@@ -321,6 +321,10 @@ impl Session {
         #[cfg(mobile)]
         {
             worker.vsync = Some(view.vsync.clone());
+            #[cfg(target_os = "android")]
+            {
+                worker.cadence_origin = Some(view.cadence_origin.clone());
+            }
         }
         let service = background.start().map_err(|e| e.to_string())?;
         let completion_wake = ui.wake();

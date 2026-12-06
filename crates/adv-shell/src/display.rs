@@ -62,14 +62,48 @@ impl Shared {
         mailbox.poke();
     }
 
-    fn send(&self, value: Result<Feedback, String>) {
-        let mut q = self.feedback.lock().unwrap();
+    fn push_coalesced(q: &mut VecDeque<Result<Feedback, String>>, value: Result<Feedback, String>) {
+        match &value {
+            Ok(Feedback::Attached) => {
+                if q.iter().any(|item| matches!(item, Ok(Feedback::Attached))) {
+                    return;
+                }
+            }
+            Ok(Feedback::Statistics(_)) => {
+                if matches!(q.back(), Some(Ok(Feedback::Statistics(_)))) {
+                    *q.back_mut().unwrap() = value;
+                    return;
+                }
+            }
+            Ok(Feedback::Presented(_)) => {
+                if matches!(q.back(), Some(Ok(Feedback::Statistics(_)))) {
+                    q.pop_back();
+                }
+            }
+            Err(_) => {}
+        }
         if q.len() == 128 {
             q.pop_front();
         }
         q.push_back(value);
-        drop(q);
-        self.wake.signal();
+    }
+
+    fn send(&self, value: Result<Feedback, String>) {
+        self.send_batch([value]);
+    }
+
+    fn send_batch(&self, values: impl IntoIterator<Item = Result<Feedback, String>>) {
+        let should_wake = {
+            let mut q = self.feedback.lock().unwrap();
+            let was_empty = q.is_empty();
+            for value in values {
+                Self::push_coalesced(&mut q, value);
+            }
+            was_empty && !q.is_empty()
+        };
+        if should_wake {
+            self.wake.signal();
+        }
     }
 }
 pub(crate) struct Presented {
@@ -507,10 +541,13 @@ impl Presenter {
         Ok(())
     }
     fn feedback(&mut self) {
+        let mut batch: [Option<Result<Feedback, String>>; 3] = [None, None, None];
+        let mut count = 0usize;
         let presents = self.display.totals().presents;
         if presents != self.attached {
             self.attached = presents;
-            self.shared.send(Ok(Feedback::Attached));
+            batch[count] = Some(Ok(Feedback::Attached));
+            count += 1;
         }
         let publication = self.display.take_publication();
         if let Some(p) = publication {
@@ -518,7 +555,7 @@ impl Presenter {
             let totals = self.display.totals();
             let stats = statistics(record, totals, self.display.origin());
             self.reported = Some(stamp(record, totals));
-            self.shared.send(Ok(Feedback::Presented(Presented {
+            batch[count] = Some(Ok(Feedback::Presented(Presented {
                 serial: p.serial,
                 canvas: p.canvas,
                 placement: Placement {
@@ -557,19 +594,24 @@ impl Presenter {
                 at: Instant::now(),
                 stats,
             })));
+            count += 1;
         }
-        let Some(record) = self.display.recorder().latest() else {
-            return;
-        };
-        let totals = self.display.totals();
-        let stamp = stamp(record, totals);
-        if self.reported != Some(stamp) {
-            self.reported = Some(stamp);
-            self.shared.send(Ok(Feedback::Statistics(statistics(
-                record,
-                totals,
-                self.display.origin(),
-            ))));
+        if let Some(record) = self.display.recorder().latest() {
+            let totals = self.display.totals();
+            let stamp = stamp(record, totals);
+            if self.reported != Some(stamp) {
+                self.reported = Some(stamp);
+                batch[count] = Some(Ok(Feedback::Statistics(statistics(
+                    record,
+                    totals,
+                    self.display.origin(),
+                ))));
+                count += 1;
+            }
+        }
+        if count != 0 {
+            self.shared
+                .send_batch(batch.into_iter().take(count).flatten());
         }
     }
 }
@@ -1027,5 +1069,64 @@ mod tests {
             "scale"
         );
         drop(gpu);
+    }
+
+    // spec: HOST-SES-2 HOST-SES-10
+    #[test]
+    fn feedback_coalesces_attached_and_statistics_with_one_wakeup() {
+        let shared = shared();
+        let mut ui = ui(shared.clone());
+        let stats1 = crate::performance::NativePresentation {
+            consumed: 1,
+            ..Default::default()
+        };
+        let stats2 = crate::performance::NativePresentation {
+            consumed: 2,
+            ..Default::default()
+        };
+
+        // First batch wakes the UI once.
+        shared.send_batch([Ok(Feedback::Attached), Ok(Feedback::Statistics(stats1))]);
+        assert!(shared.wake.wait(Some(Duration::ZERO)).unwrap());
+        // Second batch while feedback is still queued must coalesce duplicate
+        // Attached and supersede Statistics without issuing an extra wake.
+        shared.send_batch([Ok(Feedback::Attached), Ok(Feedback::Statistics(stats2))]);
+        assert!(!shared.wake.wait(Some(Duration::ZERO)).unwrap());
+
+        assert!(matches!(ui.poll().unwrap(), Some(Feedback::Attached)));
+        match ui.poll().unwrap() {
+            Some(Feedback::Statistics(s)) => assert_eq!(s.consumed, 2),
+            _ => panic!("expected coalesced statistics"),
+        }
+        assert!(ui.poll().unwrap().is_none());
+
+        // Presented supersedes trailing Statistics when queued together.
+        shared.send_batch([Ok(Feedback::Statistics(stats2))]);
+        assert!(shared.wake.wait(Some(Duration::ZERO)).unwrap());
+        let stats3 = crate::performance::NativePresentation {
+            consumed: 3,
+            ..Default::default()
+        };
+        shared.send_batch([Ok(Feedback::Presented(Presented {
+            serial: 3,
+            canvas: (320, 240),
+            placement: Placement {
+                rectangle: [0., 0., 320., 240.],
+                nearest: false,
+            },
+            windows: Arc::from([]),
+            cursor_regions: Arc::from([]),
+            elapsed: Duration::from_micros(10),
+            at: Instant::now(),
+            stats: stats3,
+        }))]);
+        match ui.poll().unwrap() {
+            Some(Feedback::Presented(p)) => {
+                assert_eq!(p.serial, 3);
+                assert_eq!(p.stats.consumed, 3);
+            }
+            _ => panic!("expected Presented superseding trailing Statistics"),
+        }
+        assert!(ui.poll().unwrap().is_none());
     }
 }

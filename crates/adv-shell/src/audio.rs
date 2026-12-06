@@ -6,6 +6,17 @@ pub struct AudioOutput {
     output: Option<adv_device::Output>,
 }
 
+#[cfg(any(host_view, test))]
+fn transition_suspended(current: &mut bool, suspended: bool, on_suspend: impl FnOnce()) {
+    if *current == suspended {
+        return;
+    }
+    *current = suspended;
+    if suspended {
+        on_suspend();
+    }
+}
+
 impl AudioOutput {
     #[cfg(host_view)]
     pub fn from_stream(enabled: bool, headless: bool, stream: adv_device::AudioStream) -> Self {
@@ -18,13 +29,12 @@ impl AudioOutput {
 
     #[cfg(host_view)]
     pub fn set_suspended(&mut self, suspended: bool) {
-        if self.suspended == suspended {
-            return;
-        }
-        self.suspended = suspended;
-        if let Some(output) = self.output.as_mut() {
-            output.suspend();
-        }
+        let output = &mut self.output;
+        transition_suspended(&mut self.suspended, suspended, || {
+            if let Some(output) = output.as_mut() {
+                output.suspend();
+            }
+        });
     }
     #[cfg(host_view)]
     pub fn set_volume(&self, percent: u8) {
@@ -93,5 +103,32 @@ impl AudioOutput {
         }
         #[cfg(not(host_view))]
         "\"device_requested\": false, \"device_running\": false".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: HOST-SES-7
+    #[test]
+    fn resuming_audio_output_does_not_call_suspend() {
+        let mut suspended = false;
+        let mut suspend_calls = 0usize;
+        transition_suspended(&mut suspended, false, || suspend_calls += 1);
+        assert_eq!(suspend_calls, 0);
+        assert!(!suspended);
+
+        transition_suspended(&mut suspended, true, || suspend_calls += 1);
+        assert_eq!(suspend_calls, 1);
+        assert!(suspended);
+
+        transition_suspended(&mut suspended, true, || suspend_calls += 1);
+        assert_eq!(suspend_calls, 1);
+
+        // Resuming (`false`) must clear `suspended` without calling `output.suspend()`.
+        transition_suspended(&mut suspended, false, || suspend_calls += 1);
+        assert_eq!(suspend_calls, 1);
+        assert!(!suspended);
     }
 }

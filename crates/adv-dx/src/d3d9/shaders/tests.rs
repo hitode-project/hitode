@@ -739,8 +739,12 @@ fn translation_cache_evicts_without_changing_retained_programs() {
         );
     }
     assert_eq!(cache.entries.len(), 256);
-    let (recent_tokens, _) = cache.order.back().unwrap();
-    let recent = cache.entries[recent_tokens].as_ref().unwrap().clone();
+    let (recent_tokens, (recent_entry, _, _)) = cache
+        .entries
+        .iter()
+        .max_by_key(|(_, (_, _, ts))| *ts)
+        .unwrap();
+    let recent = recent_entry.as_ref().unwrap().clone();
     let recent_shader = crate::shader::Shader::parse(&recent_tokens.1).unwrap();
     let replacement = cache.translate(&first, None).unwrap();
     assert!(Arc::ptr_eq(
@@ -749,6 +753,40 @@ fn translation_cache_evicts_without_changing_retained_programs() {
     ));
     assert!(!Arc::ptr_eq(&retained, &replacement));
     assert_eq!(retained.source, replacement.source);
+}
+
+// spec: GFX-CACHE-5
+#[test]
+fn translation_cache_lru_keeps_actively_used_entry_across_evictions() {
+    let mut cache = TranslationCache::default();
+    let hot = crate::shader::Shader::parse(PS).unwrap();
+    let hot_arc = cache.translate(&hot, None).unwrap();
+    let mut cold = None;
+    for index in 0..255u32 {
+        let mut tokens = PS[..PS.len() - 1].to_vec();
+        tokens.extend_from_slice(&[0x0001fffe, index, 0xffff]);
+        let parsed = crate::shader::Shader::parse(&tokens).unwrap();
+        let translated = cache.translate(&parsed, None).unwrap();
+        if index == 0 {
+            cold = Some((parsed, translated));
+        }
+    }
+    assert_eq!(cache.entries.len(), 256);
+    // Touch `hot` so it becomes MRU; `cold` (index 0) is now the LRU entry.
+    assert!(Arc::ptr_eq(&hot_arc, &cache.translate(&hot, None).unwrap()));
+    // Insert one more entry to force a single eviction.
+    let mut extra_tokens = PS[..PS.len() - 1].to_vec();
+    extra_tokens.extend_from_slice(&[0x0001fffe, 9999, 0xffff]);
+    let extra = crate::shader::Shader::parse(&extra_tokens).unwrap();
+    let _ = cache.translate(&extra, None).unwrap();
+    assert_eq!(cache.entries.len(), 256);
+    // Hot shader survived; untouched oldest (`cold`) was evicted.
+    assert!(Arc::ptr_eq(&hot_arc, &cache.translate(&hot, None).unwrap()));
+    let (cold_shader, cold_arc) = cold.unwrap();
+    assert!(!Arc::ptr_eq(
+        &cold_arc,
+        &cache.translate(&cold_shader, None).unwrap()
+    ));
 }
 
 // spec: GFX-CACHE-5

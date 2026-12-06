@@ -1707,13 +1707,21 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
         let input_layout = context::owned(env, layout).and_then(Object::input_layout);
         let mut fetches = smallvec::SmallVec::<[VertexFetch; 8]>::new();
         let mut captures: [Option<Range<u32>>; STREAMS] = std::array::from_fn(|_| None);
+        let mut has_instanced_input = false;
         for input in &reflection.signatures.input {
+            if input.system_value == SystemValue::InstanceId {
+                has_instanced_input = true;
+                continue;
+            }
             if input.system_value != SystemValue::None {
                 continue;
             }
             let entry = input_layout
                 .and_then(|layout| layout.element(input.semantic.as_bytes(), input.semantic_index));
             let Some(entry) = entry else { continue };
+            if matches!(entry.rate, InputRate::Instance(_)) {
+                has_instanced_input = true;
+            }
             let bound = snapshot.ia.vertices[entry.slot];
             if bound.buffer == 0 {
                 continue;
@@ -1843,7 +1851,35 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
                             let stride = if *format == IndexFormat::U32 { 4 } else { 2 };
                             index_len / stride
                         });
-                        let Some(limits) = indirect_bounds(env, &snapshot, &fetches, index_extent)?
+                        let instance_invariant = !has_instanced_input
+                            && !statistics_active
+                            && execution.active_queries.is_empty()
+                            && stream_output.is_empty()
+                            && counted_streams == 0
+                            && !alpha_to_coverage
+                            && colors.iter().all(|c| c.blend.is_none())
+                            && depth.as_ref().is_none_or(|d| {
+                                d.state.stencil.is_none()
+                                    && !(d.state.depth_write
+                                        && d.state.depth_compare == p::Compare::NotEqual)
+                            })
+                            && [
+                                Some(vertex_shader),
+                                hull_shader,
+                                domain_shader,
+                                geometry_shader,
+                                pixel_shader,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .all(|shader| !shader.reflection().writes_uav());
+                        let Some(limits) = indirect_bounds(
+                            env,
+                            &snapshot,
+                            &fetches,
+                            index_extent,
+                            instance_invariant,
+                        )?
                         else {
                             drop(cache);
                             let direct = read_indirect_draw(env, arguments, indexed)?;
@@ -2525,11 +2561,23 @@ fn read_indirect_draw(
     DrawRange::direct(words[0], words[2], words[1], first_instance, base_vertex)
 }
 
+fn resolve_indirect_bounds(
+    vertex_extent: Option<u32>,
+    index_extent: Option<u32>,
+    instance_extent: Option<u32>,
+    instance_invariant: bool,
+) -> Option<(u32, u32)> {
+    let vertices = index_extent.or(vertex_extent)?;
+    let instances = instance_extent.or_else(|| instance_invariant.then_some(1))?;
+    Some((vertices, instances))
+}
+
 fn indirect_bounds(
     env: &Env<'_>,
     snapshot: &Snapshot,
     fetches: &[VertexFetch],
     index_extent: Option<u32>,
+    instance_invariant: bool,
 ) -> Result<Option<(u32, u32)>, Error> {
     let mut vertex_extent = None::<u32>;
     let mut instance_extent = None::<u32>;
@@ -2562,7 +2610,12 @@ fn indirect_bounds(
             InputStep::Instance(_) => (),
         }
     }
-    Ok(index_extent.or(vertex_extent).zip(instance_extent))
+    Ok(resolve_indirect_bounds(
+        vertex_extent,
+        index_extent,
+        instance_extent,
+        instance_invariant,
+    ))
 }
 
 fn shader_error(error: crate::shader::ir::Error) -> Error {
@@ -2786,5 +2839,33 @@ mod tests {
             ..fetch
         };
         assert_eq!(vertex_capture(instanced, 1024, &draw, None), 84..148);
+    }
+
+    // spec: GFX-REC-7
+    #[test]
+    fn indirect_bounds_allows_non_instanced_invariant_draws_and_rejects_unbounded_instancing() {
+        // Both vertex and instance resource bounds present: stays on GPU.
+        assert_eq!(
+            resolve_indirect_bounds(Some(12), None, Some(4), false),
+            Some((12, 4))
+        );
+        assert_eq!(
+            resolve_indirect_bounds(Some(12), Some(24), Some(4), false),
+            Some((24, 4))
+        );
+        // Non-instanced invariant draw without instanced vertex stream: stays on GPU with 1 instance.
+        assert_eq!(
+            resolve_indirect_bounds(Some(12), None, None, true),
+            Some((12, 1))
+        );
+        assert_eq!(
+            resolve_indirect_bounds(None, Some(36), None, true),
+            Some((36, 1))
+        );
+        // Unbounded instance dimension when draw can observe InstanceCount > 1 (GFX-REC-7): must read back.
+        assert_eq!(resolve_indirect_bounds(Some(12), None, None, false), None);
+        // Unbounded vertex/index dimension: must always read back.
+        assert_eq!(resolve_indirect_bounds(None, None, Some(4), true), None);
+        assert_eq!(resolve_indirect_bounds(None, None, None, true), None);
     }
 }

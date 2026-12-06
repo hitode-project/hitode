@@ -186,6 +186,7 @@ pub(super) type PipelineJobs = Arc<Mutex<HashMap<[u8; 32], super::pipelines::Pip
 #[cfg(test)]
 type PipelineInspector = Box<dyn FnOnce(&mut Pipelines, &adv_gpu::Device) + Send>;
 type FacadeInitReply = Result<(PipelineJobs, gpu::compile::CompileCounters), Error>;
+type PipelineCacheOpenReply = (PipelineJobs, Option<Arc<adv_gpu::pipeline::PipelineCache>>);
 
 pub(super) enum WorkerItem {
     CreateFacade {
@@ -318,7 +319,7 @@ pub(super) enum WorkerItem {
     SetPipelineCacheDir {
         facade: u64,
         directory: Option<std::path::PathBuf>,
-        reply: mpsc::SyncSender<PipelineJobs>,
+        reply: mpsc::SyncSender<PipelineCacheOpenReply>,
     },
     FlushPipelineCache {
         facade: u64,
@@ -665,7 +666,7 @@ impl WorkerHandle {
         &self,
         facade: u64,
         directory: Option<std::path::PathBuf>,
-    ) -> Arc<Mutex<HashMap<[u8; 32], super::pipelines::PipelineJob>>> {
+    ) -> PipelineCacheOpenReply {
         let (reply, rx) = mpsc::sync_channel(1);
         self.push_boundary(
             WorkerItem::SetPipelineCacheDir {

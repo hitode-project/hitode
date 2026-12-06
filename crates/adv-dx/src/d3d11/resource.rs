@@ -647,14 +647,18 @@ pub fn upload(gpu: &Gpu, bytes: &[u8], usage: BufferUsage, size: u64) -> Result<
         label: "D3D11 captured data",
     })?;
     let mapping = buffer.mapped().unwrap();
+    let dst = mapping.cast::<u8>().as_ptr();
+    let copy_len = bytes.len().min(size as usize);
+    let tail = (size as usize).saturating_sub(copy_len);
     // SAFETY: This is a newly allocated upload buffer. Its mapping is at least
     // size bytes, and no GPU command or other thread has received it yet.
     unsafe {
-        mapping.cast::<u8>().as_ptr().write_bytes(0, size as usize);
-        mapping
-            .cast::<u8>()
-            .as_ptr()
-            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        if copy_len != 0 {
+            dst.copy_from_nonoverlapping(bytes.as_ptr(), copy_len);
+        }
+        if tail != 0 {
+            dst.add(copy_len).write_bytes(0, tail);
+        }
     }
     #[cfg(feature = "d3d9-counters")]
     gpu.count_upload(size + bytes.len() as u64);

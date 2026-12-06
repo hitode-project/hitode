@@ -53,6 +53,9 @@ pub struct GameView {
     pub(super) host: RefCell<Option<objc2::rc::Retained<input::HostView>>>,
     /// The display-link or Choreographer vsync grid for guest pacing (PROC-CLOCK-4).
     pub(crate) vsync: Arc<adv_sync::vsync::Vsync>,
+    /// Shared rational 60 Hz cadence origin synchronized with `HostPacer` (HOST-SES-8).
+    #[cfg(target_os = "android")]
+    pub(crate) cadence_origin: crate::frame_pacer::CadenceOrigin,
     client: Cell<(u32, u32)>,
     canvas: Cell<(u32, u32)>,
 
@@ -108,6 +111,8 @@ impl GameView {
             #[cfg(target_os = "ios")]
             host: RefCell::new(None),
             vsync: Arc::default(),
+            #[cfg(target_os = "android")]
+            cadence_origin: crate::frame_pacer::CadenceOrigin::default(),
             client: Cell::new((width, height)),
             canvas: Cell::new((width.max(1), height.max(1))),
 

@@ -890,6 +890,96 @@ fn indirect_recording_dispatch_counts() {
     check_stats("dispatch", stats);
 }
 
+// spec: GFX-SHADER-7 GFX-CACHE-1
+#[test]
+fn parameterized_indirect_statistics_matches_offset_draw_and_dispatch() {
+    use adv_device::gpu::{BufferWindow, DispatchArguments};
+    let mut gpu = gpu();
+    // Put dummy padding words before offset 2 to test non-zero offset indexing.
+    let arguments = upload(&gpu, &[99, 88, 6, 3, 2, 0]);
+    let shader = Arc::new(
+        ModernShader::wgsl(
+            0xfeed_face_0001,
+            &statistics::Indirect::parameterized_wgsl(),
+            "indirect_statistics",
+            ShaderStage::Compute,
+        )
+        .unwrap(),
+    );
+    let dispatch = gpu.prepare_dispatch(shader).unwrap();
+
+    // 1) Draw List (triangles = 3 vertices per primitive), 6 verts * 3 instances = 18 verts, 6 prims.
+    let counters_draw = buffer(
+        &gpu,
+        &[0; statistics::INDIRECT_WORDS],
+        BufferUsage::STORAGE,
+        Memory::Readback,
+    );
+    let draw_params = statistics::Indirect::Draw {
+        topology: statistics::AssemblyTopology::List(3),
+        gs_instances: 0,
+        hull: false,
+        rasterization: statistics::Rasterization::Enabled,
+    }
+    .params(2);
+    let u_draw = gpu
+        .uniform_window(32, |out| {
+            out.copy_from_slice(bytemuck::bytes_of(&draw_params));
+            Ok::<_, adv_device::gpu::Error>(())
+        })
+        .unwrap();
+    let mut slots = SlotBindings::default();
+    slots.uniforms.set(0, BufferWindow::Uniform(u_draw));
+    bind_storage(&mut slots, wgsl::STATISTICS_SLOT, counters_draw.clone());
+    bind_storage(
+        &mut slots,
+        statistics::INDIRECT_ARGUMENTS_SLOT,
+        arguments.clone(),
+    );
+    gpu.dispatch(&dispatch, &slots, DispatchArguments::Direct([1, 1, 1]))
+        .unwrap();
+
+    // 2) Dispatch with same compiled pipeline at offset 2: 6 * 3 * 2 * 32 = 1152 threads.
+    let counters_cs = buffer(
+        &gpu,
+        &[0; statistics::INDIRECT_WORDS],
+        BufferUsage::STORAGE,
+        Memory::Readback,
+    );
+    let cs_params = statistics::Indirect::Dispatch {
+        threads_per_group: 32,
+    }
+    .params(2);
+    let u_cs = gpu
+        .uniform_window(32, |out| {
+            out.copy_from_slice(bytemuck::bytes_of(&cs_params));
+            Ok::<_, adv_device::gpu::Error>(())
+        })
+        .unwrap();
+    let mut slots_cs = SlotBindings::default();
+    slots_cs.uniforms.set(0, BufferWindow::Uniform(u_cs));
+    bind_storage(&mut slots_cs, wgsl::STATISTICS_SLOT, counters_cs.clone());
+    bind_storage(
+        &mut slots_cs,
+        statistics::INDIRECT_ARGUMENTS_SLOT,
+        arguments,
+    );
+    gpu.dispatch(&dispatch, &slots_cs, DispatchArguments::Direct([1, 1, 1]))
+        .unwrap();
+
+    wait(&mut gpu);
+    let mut draw_stats = statistics::PipelineStatistics::default();
+    draw_stats.record_indirect(words(&counters_draw.buffer).try_into().unwrap());
+    assert_eq!(draw_stats.ia_vertices, 18);
+    assert_eq!(draw_stats.ia_primitives, 6);
+    assert_eq!(draw_stats.vs_invocations, 18);
+    assert_eq!(draw_stats.c_invocations, 6);
+
+    let mut cs_stats = statistics::PipelineStatistics::default();
+    cs_stats.record_indirect(words(&counters_cs.buffer).try_into().unwrap());
+    assert_eq!(cs_stats.cs_invocations, 6 * 3 * 2 * 32);
+}
+
 #[test]
 fn recorded_counts_match_authored_statistics_shapes() {
     use statistics::{Assembly, PipelineStatistics as Stats, Rasterization};

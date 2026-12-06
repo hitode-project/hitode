@@ -248,4 +248,101 @@ fn dx_add_product(counter: u32, a: u32, b: u32) {{
 "
         )
     }
+
+    /// Static WGSL shader that reads dynamic argument offset and draw/dispatch
+    /// shape from uniform slot 0, avoiding per-offset shader recompilation.
+    pub fn parameterized_wgsl() -> String {
+        let counters = STATISTICS_SLOT;
+        format!(
+            "
+struct IndirectStatsParams {{
+    a: vec4<u32>,
+    b: vec4<u32>,
+}}
+@group(0) @binding(0) var<uniform> dx_stats_params: IndirectStatsParams;
+@group(3) @binding({INDIRECT_ARGUMENTS_SLOT}) var<storage, read> dx_argument_words: array<u32>;
+@group(3) @binding({counters}) var<storage, read_write> dx_stats: array<atomic<u32>>;
+fn dx_add_product(counter: u32, a: u32, b: u32) {{
+    let a0 = a & 0xffffu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xffffu;
+    let b1 = b >> 16u;
+    let ll = a0 * b0;
+    let hl = a1 * b0 + (ll >> 16u);
+    let lh = a0 * b1 + (hl & 0xffffu);
+    let low = ((lh & 0xffffu) << 16u) | (ll & 0xffffu);
+    let high = a1 * b1 + (hl >> 16u) + (lh >> 16u);
+    let at = counter * 2u;
+    let prior = atomicAdd(&dx_stats[at], low);
+    atomicAdd(&dx_stats[at + 1u], high + select(0u, 1u, prior + low < prior));
+}}
+@compute @workgroup_size(1) fn indirect_statistics() {{
+    let offset = dx_stats_params.a.x;
+    let kind = dx_stats_params.a.y;
+    let width = dx_stats_params.a.z;
+    let step = dx_stats_params.a.w;
+    let stage_mode = dx_stats_params.b.x;
+    let gs_instances = dx_stats_params.b.y;
+    let dx_arguments = vec3<u32>(
+        dx_argument_words[offset],
+        dx_argument_words[offset + 1u],
+        dx_argument_words[offset + 2u],
+    );
+    if kind == 2u {{
+        dx_add_product(10u, dx_arguments[0] * dx_arguments[1], dx_arguments[2] * width);
+    }} else {{
+        let vertices = dx_arguments[0];
+        let instances = dx_arguments[1];
+        var primitives = 0u;
+        if kind == 1u {{
+            if vertices >= width {{
+                primitives = 1u + (vertices - width) / step;
+            }}
+        }} else {{
+            primitives = vertices / width;
+        }}
+        dx_add_product(0u, vertices, instances);
+        dx_add_product(1u, primitives, instances);
+        dx_add_product(2u, vertices, instances);
+        if stage_mode == 1u {{
+            dx_add_product(8u, primitives, instances);
+        }} else if stage_mode == 2u {{
+            dx_add_product(3u, primitives, instances * gs_instances);
+        }} else if stage_mode == 3u {{
+            dx_add_product(5u, primitives, instances);
+        }}
+    }}
+}}
+"
+        )
+    }
+
+    /// Uniform payload (`IndirectStatsParams`) for [`Self::parameterized_wgsl`].
+    pub fn params(&self, offset: u64) -> [u32; 8] {
+        let offset = offset as u32;
+        match *self {
+            Self::Draw {
+                topology,
+                gs_instances,
+                hull,
+                rasterization,
+            } => {
+                let (kind, width, step) = match topology {
+                    AssemblyTopology::List(width) => (0, width, 1),
+                    AssemblyTopology::Strip(width, step) => (1, width, step),
+                };
+                let stage_mode = if hull {
+                    1
+                } else if gs_instances != 0 {
+                    2
+                } else if rasterization.enabled() {
+                    3
+                } else {
+                    0
+                };
+                [offset, kind, width, step, stage_mode, gs_instances, 0, 0]
+            }
+            Self::Dispatch { threads_per_group } => [offset, 2, threads_per_group, 1, 0, 0, 0, 0],
+        }
+    }
 }

@@ -358,6 +358,7 @@ pub(super) fn run_execution(
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     let pacer = super::frame_pacer::HostPacer {
         vsync: worker.vsync.take(),
+        cadence_origin: worker.cadence_origin.take(),
         keys: keys.clone(),
         origin: Instant::now(),
     };
@@ -881,7 +882,7 @@ fn drive(
     {
         metrics.performance.execution_scheduling = Some(super::configure_execution_thread());
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     if worker.is_some() {
         metrics.performance.execution_scheduling = Some(super::configure_execution_thread());
     }

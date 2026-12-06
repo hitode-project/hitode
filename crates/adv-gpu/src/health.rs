@@ -692,6 +692,7 @@ type ProcessCache = HashMap<([u8; 28], u32), AdapterHealth>;
 struct StoreState {
     active_probe: HashMap<PathBuf, usize>,
     active_guest: HashMap<PathBuf, usize>,
+    archives: HashMap<PathBuf, Vec<ArchiveEntry>>,
 }
 
 static STORE_LOCK: LazyLock<Mutex<StoreState>> =
@@ -973,7 +974,24 @@ fn reap_sentinel_file(dir: &Path, file: &str, entries: &mut Vec<ArchiveEntry>) -
     }
 }
 
-fn reap_sentinel_locked(dir: &Path, state: &StoreState, entries: &mut Vec<ArchiveEntry>) {
+fn read_archive_locked(dir: &Path, state: &mut StoreState) -> Vec<ArchiveEntry> {
+    if let Some(entries) = state.archives.get(dir) {
+        return entries.clone();
+    }
+    let entries = read_archive(dir);
+    state.archives.insert(dir.to_path_buf(), entries.clone());
+    entries
+}
+
+fn write_archive_locked(dir: &Path, state: &mut StoreState, entries: &[ArchiveEntry]) {
+    write_archive(dir, entries);
+    let start = entries.len().saturating_sub(MAX_PARTITIONS);
+    state
+        .archives
+        .insert(dir.to_path_buf(), entries[start..].to_vec());
+}
+
+fn reap_sentinel_locked(dir: &Path, state: &mut StoreState, entries: &mut Vec<ArchiveEntry>) {
     let mut dirty = false;
     if !state.active_probe.contains_key(dir) {
         dirty |= reap_sentinel_file(dir, SENTINEL_FILE, entries);
@@ -982,7 +1000,7 @@ fn reap_sentinel_locked(dir: &Path, state: &StoreState, entries: &mut Vec<Archiv
         dirty |= reap_sentinel_file(dir, GUEST_SENTINEL_FILE, entries);
     }
     if dirty {
-        write_archive(dir, entries);
+        write_archive_locked(dir, state, entries);
     }
 }
 
@@ -1000,9 +1018,9 @@ pub(crate) fn load_health(
             .cloned()
             .unwrap_or_default();
     };
-    let state = STORE_LOCK.lock().unwrap();
-    let mut entries = read_archive(dir);
-    reap_sentinel_locked(dir, &state, &mut entries);
+    let mut state = STORE_LOCK.lock().unwrap();
+    let mut entries = read_archive_locked(dir, &mut state);
+    reap_sentinel_locked(dir, &mut state, &mut entries);
     // Non-empty `caller_disable` is used by diagnostics and tests; honor disk
     // crash masks while forcing fresh verification when caller masks differ.
     let mut health = entries
@@ -1035,14 +1053,14 @@ pub(crate) fn save_verified(
     if !caller_disable.is_empty() {
         return;
     }
-    let state = STORE_LOCK.lock().unwrap();
-    let mut entries = read_archive(dir);
-    reap_sentinel_locked(dir, &state, &mut entries);
+    let mut state = STORE_LOCK.lock().unwrap();
+    let mut entries = read_archive_locked(dir, &mut state);
+    reap_sentinel_locked(dir, &mut state, &mut entries);
     let health = touch_entry(&mut entries, prefix);
     health.degraded = degraded;
     health.verified = true;
     health.crashed |= crashed;
-    write_archive(dir, &entries);
+    write_archive_locked(dir, &mut state, &entries);
 }
 
 /// Clears the cached verification flag if warm startup initialization later
@@ -1063,12 +1081,12 @@ pub(crate) fn invalidate_health(
     if !caller_disable.is_empty() {
         return;
     }
-    let state = STORE_LOCK.lock().unwrap();
-    let mut entries = read_archive(dir);
-    reap_sentinel_locked(dir, &state, &mut entries);
+    let mut state = STORE_LOCK.lock().unwrap();
+    let mut entries = read_archive_locked(dir, &mut state);
+    reap_sentinel_locked(dir, &mut state, &mut entries);
     if let Some(entry) = entries.iter_mut().find(|e| &e.prefix == prefix) {
         entry.health.verified = false;
-        write_archive(dir, &entries);
+        write_archive_locked(dir, &mut state, &entries);
     }
 }
 
@@ -1128,8 +1146,8 @@ pub(crate) fn guard_compile<T>(
         String::from_utf8_lossy(&probe.as_bytes()[..probe.len().min(MAX_PROBE_LEN)]).into_owned();
     {
         let mut state = STORE_LOCK.lock().unwrap();
-        let mut entries = read_archive(dir);
-        reap_sentinel_locked(dir, &state, &mut entries);
+        let mut entries = read_archive_locked(dir, &mut state);
+        reap_sentinel_locked(dir, &mut state, &mut entries);
         if entries
             .iter()
             .any(|e| &e.prefix == prefix && e.health.blocked_compiles.contains(&trimmed))
@@ -1180,13 +1198,13 @@ fn record_runtime_demotion(
     if !caller_disable.is_empty() {
         return;
     }
-    let state = STORE_LOCK.lock().unwrap();
-    let mut entries = read_archive(dir);
-    reap_sentinel_locked(dir, &state, &mut entries);
+    let mut state = STORE_LOCK.lock().unwrap();
+    let mut entries = read_archive_locked(dir, &mut state);
+    reap_sentinel_locked(dir, &mut state, &mut entries);
     let health = touch_entry(&mut entries, prefix);
     health.degraded = health.degraded.union(penalty);
     health.verified = false;
-    write_archive(dir, &entries);
+    write_archive_locked(dir, &mut state, &entries);
 }
 
 /// Guards runtime guest shader and render-pipeline compilation: arms a

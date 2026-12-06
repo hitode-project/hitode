@@ -24,12 +24,53 @@ pub(super) struct State {
     callbacks: Vec<(u64, Callback)>,
     pub(super) pools: Vec<encode::Commands>,
     fences: Vec<vk::Fence>,
-    /// The fence the waiter thread blocks on. Fences are externally
-    /// synchronized, so a retire of it leaves the reset to the waiter.
-    waiting: vk::Fence,
-    retired: bool,
+    /// Fences currently blocked in `vkWaitForFences` (by waiter thread or
+    /// foreground `Queue::wait`), with active waiter count and retired flag.
+    /// Fences are externally synchronized, so retiring a waited fence defers
+    /// its reset and reuse until the final waiter finishes.
+    waiting_fences: Vec<(vk::Fence, usize, bool)>,
     #[cfg(target_os = "android")]
     sync: present::Semaphores,
+}
+impl State {
+    fn begin_fence_wait(&mut self, fence: vk::Fence) {
+        if fence == vk::Fence::null() {
+            return;
+        }
+        if let Some((_, count, _)) = self.waiting_fences.iter_mut().find(|(f, _, _)| *f == fence) {
+            *count += 1;
+        } else {
+            self.waiting_fences.push((fence, 1, false));
+        }
+    }
+
+    fn end_fence_wait(&mut self, fence: vk::Fence) -> bool {
+        if fence == vk::Fence::null() {
+            return false;
+        }
+        let Some(pos) = self.waiting_fences.iter().position(|(f, _, _)| *f == fence) else {
+            return false;
+        };
+        let (_, count, retired) = &mut self.waiting_fences[pos];
+        *count -= 1;
+        if *count == 0 {
+            let should_recycle = *retired;
+            self.waiting_fences.swap_remove(pos);
+            should_recycle
+        } else {
+            false
+        }
+    }
+
+    fn mark_fence_retired(&mut self, fence: vk::Fence) -> bool {
+        if let Some((_, _, retired)) = self.waiting_fences.iter_mut().find(|(f, _, _)| *f == fence)
+        {
+            *retired = true;
+            true
+        } else {
+            false
+        }
+    }
 }
 struct Submission {
     token: u64,
@@ -57,8 +98,7 @@ impl Queue {
                 callbacks: Vec::new(),
                 pools: Vec::new(),
                 fences: Vec::new(),
-                waiting: vk::Fence::null(),
-                retired: false,
+                waiting_fences: Vec::new(),
                 #[cfg(target_os = "android")]
                 sync: present::Semaphores::default(),
             }),
@@ -257,7 +297,7 @@ impl Queue {
     }
     pub(crate) fn wait(&mut self, token: Token, timeout: Duration) -> Result<bool> {
         self.shared.context.check()?;
-        let state = self.shared.state.lock().unwrap();
+        let mut state = self.shared.state.lock().unwrap();
         if token.0 <= state.completed {
             drop(state);
             self.shared.poll()?;
@@ -284,13 +324,24 @@ impl Queue {
                 }
             }
         } else {
-            let fence = state
+            let Some(fence) = state
                 .pending
                 .iter()
                 .find(|s| s.token == token.0)
-                .unwrap()
-                .fence;
+                .map(|s| s.fence)
+            else {
+                drop(state);
+                self.shared.poll()?;
+                return Ok(true);
+            };
+            state.begin_fence_wait(fence);
+            drop(state);
             let result = unsafe { context.device.wait_for_fences(&[fence], true, timeout) };
+            let mut state = self.shared.state.lock().unwrap();
+            if state.end_fence_wait(fence) {
+                let _ = unsafe { context.device.reset_fences(&[fence]) };
+                state.fences.push(fence);
+            }
             drop(state);
             result
         };
@@ -374,7 +425,7 @@ impl Shared {
                 return false;
             };
             let oldest = (oldest.token, oldest.fence);
-            state.waiting = oldest.1;
+            state.begin_fence_wait(oldest.1);
             oldest
         };
         let timeline = self.context.timeline_semaphore;
@@ -398,8 +449,7 @@ impl Shared {
         };
         let _ = self.context.result(result);
         let mut state = self.state.lock().unwrap();
-        state.waiting = vk::Fence::null();
-        if std::mem::take(&mut state.retired) {
+        if state.end_fence_wait(fence) {
             let _ = unsafe { self.context.device.reset_fences(&[fence]) };
             state.fences.push(fence);
         }
@@ -457,9 +507,7 @@ impl Shared {
                     self.descriptors.lock().unwrap().push(arena);
                 }
                 let fence = submission.fence;
-                if fence != vk::Fence::null() && fence == state.waiting {
-                    state.retired = true;
-                } else if fence != vk::Fence::null() {
+                if fence != vk::Fence::null() && !state.mark_fence_retired(fence) {
                     self.context
                         .result(unsafe { self.context.device.reset_fences(&[fence]) })?;
                     state.fences.push(fence);

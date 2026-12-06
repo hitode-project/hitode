@@ -3,7 +3,7 @@ use crate::d3d11::object::query::{Active, Kind, Pending, Query, Sample};
 use crate::shader::expand::statistics;
 use adv_device::gpu::{DispatchArguments, ModernShader, QuerySlot, SlotBindings, StorageBinding};
 use adv_gpu::queue::QueryKind;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 fn query_mut<'a>(env: &'a mut Env<'_>, pointer: u32) -> Result<&'a mut Query, Error> {
     ops::object_mut(env, table(env), pointer)?
@@ -98,28 +98,50 @@ pub(in crate::d3d11::glue) fn end_query(env: &mut Env<'_>) -> Result<(), Error> 
             let result = counter_buffer(&execution.gpu, 8)?;
             let start = stream.map_or(0, u32::from);
             let end = stream.map_or(4, |stream| u32::from(stream) + 1);
-            let code = format!(
-                "@group(3) @binding(0) var<storage, read> counters: array<vec4<u32>>;
-                 @group(3) @binding(1) var<storage, read_write> result: u32;
-                 @compute @workgroup_size(1) fn overflow() {{
-                    for (var stream = {start}u; stream < {end}u; stream++) {{
-                        let c = counters[stream];
-                        if any(c.xy != c.zw) {{ result = 1u; }}
-                    }}
-                 }}"
-            );
-            for (source, _) in active.samples.drain(..) {
-                let (pipeline, bindings) = helper(
-                    &execution.gpu,
-                    &code,
-                    "overflow",
-                    [(0, source), (1, result.clone())],
-                )?;
-                execution.gpu.dispatch(
-                    &pipeline,
-                    &bindings,
-                    DispatchArguments::Direct([1, 1, 1]),
-                )?;
+            if !active.samples.is_empty() {
+                static SHADER: OnceLock<Arc<ModernShader>> = OnceLock::new();
+                let shader = SHADER
+                    .get_or_init(|| {
+                        let code = "@group(0) @binding(0) var<uniform> range: vec4<u32>;
+                         @group(3) @binding(0) var<storage, read> counters: array<vec4<u32>>;
+                         @group(3) @binding(1) var<storage, read_write> result: u32;
+                         @compute @workgroup_size(1) fn overflow() {
+                            for (var stream = range.x; stream < range.y; stream++) {
+                                let c = counters[stream];
+                                if any(c.xy != c.zw) { result = 1u; }
+                            }
+                         }";
+                        Arc::new(
+                            ModernShader::wgsl(
+                                xxhash_rust::xxh3::xxh3_64(code.as_bytes()),
+                                code,
+                                "overflow",
+                                adv_device::gpu::ShaderStage::Compute,
+                            )
+                            .expect("stream overflow query shader"),
+                        )
+                    })
+                    .clone();
+                let pipeline = execution.gpu.prepare_dispatch(shader)?;
+                let params = [start, end, 0, 0];
+                let uniform = execution.gpu.uniform_window(16, |out| {
+                    out.copy_from_slice(bytemuck::bytes_of(&params));
+                    Ok::<_, Error>(())
+                })?;
+                let uniform = BufferWindow::Uniform(uniform);
+                for (source, _) in active.samples.drain(..) {
+                    let mut bindings = SlotBindings::default();
+                    bindings.uniforms.set(0, uniform.clone());
+                    bindings.storage.set(0, StorageBinding::Buffer(source));
+                    bindings
+                        .storage
+                        .set(1, StorageBinding::Buffer(result.clone()));
+                    execution.gpu.dispatch(
+                        &pipeline,
+                        &bindings,
+                        DispatchArguments::Direct([1, 1, 1]),
+                    )?;
+                }
             }
             active.samples.push((result.clone(), Sample::Predicate));
             Some(result)
@@ -138,28 +160,40 @@ pub(in crate::d3d11::glue) fn end_query(env: &mut Env<'_>) -> Result<(), Error> 
                         .gpu
                         .read_query(slot, buffer.clone(), index as u64 * 8)?;
                 }
-                let code = "@group(3) @binding(0) var<storage, read> samples: array<vec2<u32>>;
-                    @group(3) @binding(1) var<storage, read_write> result: u32;
-                    @compute @workgroup_size(1) fn occluded() {
-                        for (var i = 0u; i < arrayLength(&samples); i++) {
-                            if any(samples[i] != vec2<u32>()) { result = 1u; break; }
-                        }
-                    }";
-                let (pipeline, bindings) = helper(
-                    &execution.gpu,
-                    code,
-                    "occluded",
-                    [
-                        (
-                            0,
-                            BufferRange {
-                                buffer,
-                                range: 0..size,
-                            },
-                        ),
-                        (1, result.clone()),
-                    ],
-                )?;
+                static SHADER: OnceLock<Arc<ModernShader>> = OnceLock::new();
+                let shader = SHADER
+                    .get_or_init(|| {
+                        let code =
+                            "@group(3) @binding(0) var<storage, read> samples: array<vec2<u32>>;
+                            @group(3) @binding(1) var<storage, read_write> result: u32;
+                            @compute @workgroup_size(1) fn occluded() {
+                                for (var i = 0u; i < arrayLength(&samples); i++) {
+                                    if any(samples[i] != vec2<u32>()) { result = 1u; break; }
+                                }
+                            }";
+                        Arc::new(
+                            ModernShader::wgsl(
+                                xxhash_rust::xxh3::xxh3_64(code.as_bytes()),
+                                code,
+                                "occluded",
+                                adv_device::gpu::ShaderStage::Compute,
+                            )
+                            .expect("occlusion predicate query shader"),
+                        )
+                    })
+                    .clone();
+                let pipeline = execution.gpu.prepare_dispatch(shader)?;
+                let mut bindings = SlotBindings::default();
+                bindings.storage.set(
+                    0,
+                    StorageBinding::Buffer(BufferRange {
+                        buffer,
+                        range: 0..size,
+                    }),
+                );
+                bindings
+                    .storage
+                    .set(1, StorageBinding::Buffer(result.clone()));
                 execution.gpu.dispatch(
                     &pipeline,
                     &bindings,
@@ -455,50 +489,48 @@ pub(super) fn counter_buffer(gpu: &Gpu, size: u64) -> Result<BufferRange, Error>
     })
 }
 
-pub(super) fn helper<const N: usize>(
-    gpu: &Gpu,
-    code: &str,
-    entry: &str,
-    buffers: [(u32, BufferRange); N],
-) -> Result<(Arc<adv_device::gpu::Dispatch>, SlotBindings), Error> {
-    let shader = Arc::new(ModernShader::wgsl(
-        xxhash_rust::xxh3::xxh3_64(code.as_bytes()),
-        code,
-        entry,
-        adv_device::gpu::ShaderStage::Compute,
-    )?);
-    let mut bindings = SlotBindings::default();
-    for (slot, buffer) in buffers {
-        bindings
-            .storage
-            .set(slot as usize, StorageBinding::Buffer(buffer));
-    }
-    Ok((Arc::new(gpu.prepare_dispatch(shader)?), bindings))
-}
-
 pub(super) fn count_indirect(
     env: &mut Env<'_>,
     arguments: &BufferRange,
     count: statistics::Indirect,
     reads: &[ResourceKey],
 ) -> Result<(), Error> {
+    static SHADER: OnceLock<Arc<ModernShader>> = OnceLock::new();
+    let shader = SHADER
+        .get_or_init(|| {
+            let code = statistics::Indirect::parameterized_wgsl();
+            Arc::new(
+                ModernShader::wgsl(
+                    xxhash_rust::xxh3::xxh3_64(code.as_bytes()),
+                    &code,
+                    "indirect_statistics",
+                    adv_device::gpu::ShaderStage::Compute,
+                )
+                .expect("indirect statistics shader"),
+            )
+        })
+        .clone();
     let exec = execution(env.ext)?;
     let counters = counter_buffer(&exec.gpu, (statistics::INDIRECT_WORDS * 4) as u64)?;
-    let (pipeline, bindings) = helper(
-        &exec.gpu,
-        &count.compute_at(arguments.range.start / 4),
-        "indirect_statistics",
-        [
-            (
-                statistics::INDIRECT_ARGUMENTS_SLOT,
-                BufferRange {
-                    buffer: arguments.buffer.clone(),
-                    range: 0..arguments.buffer.desc().size,
-                },
-            ),
-            (crate::shader::wgsl::STATISTICS_SLOT, counters.clone()),
-        ],
-    )?;
+    let pipeline = Arc::new(exec.gpu.prepare_dispatch(shader)?);
+    let params = count.params(arguments.range.start / 4);
+    let uniform = exec.gpu.uniform_window(32, |out| {
+        out.copy_from_slice(bytemuck::bytes_of(&params));
+        Ok::<_, Error>(())
+    })?;
+    let mut bindings = SlotBindings::default();
+    bindings.uniforms.set(0, BufferWindow::Uniform(uniform));
+    bindings.storage.set(
+        statistics::INDIRECT_ARGUMENTS_SLOT as usize,
+        StorageBinding::Buffer(BufferRange {
+            buffer: arguments.buffer.clone(),
+            range: 0..arguments.buffer.desc().size,
+        }),
+    );
+    bindings.storage.set(
+        crate::shader::wgsl::STATISTICS_SLOT as usize,
+        StorageBinding::Buffer(counters.clone()),
+    );
     let extent = extent_rect([1, 1, 1]);
     exec.recording.append(
         &mut exec.gpu,
@@ -531,6 +563,31 @@ pub(super) fn gate_arguments(
     args: ArgumentWords,
     reads: &[ResourceKey],
 ) -> Result<BufferRange, Error> {
+    static SHADER: OnceLock<Arc<ModernShader>> = OnceLock::new();
+    let shader = SHADER
+        .get_or_init(|| {
+            let code = "@group(0) @binding(0) var<uniform> params: vec4<u32>;
+             @group(3) @binding(0) var<storage, read> source: array<u32>;
+             @group(3) @binding(1) var<storage, read> predicate: u32;
+             @group(3) @binding(2) var<storage, read_write> result: array<u32>;
+             @compute @workgroup_size(1) fn gate() {
+                 let count = params.x;
+                 let offset = params.y;
+                 let match_value = params.z != 0u;
+                 for (var i = 0u; i < count; i++) { result[i] = source[offset + i]; }
+                 if (predicate != 0u) == match_value { result[0] = 0u; }
+             }";
+            Arc::new(
+                ModernShader::wgsl(
+                    xxhash_rust::xxh3::xxh3_64(code.as_bytes()),
+                    code,
+                    "gate",
+                    adv_device::gpu::ShaderStage::Compute,
+                )
+                .expect("predicate gate shader"),
+            )
+        })
+        .clone();
     let exec = execution(ext)?;
     let source = match args {
         ArgumentWords::Direct(words) => {
@@ -548,7 +605,8 @@ pub(super) fn gate_arguments(
         ArgumentWords::Indirect(buffer) => buffer,
     };
     let size = source.range.end - source.range.start;
-    let offset = source.range.start / 4;
+    let offset = (source.range.start / 4) as u32;
+    let words = (size / 4) as u32;
     let buffer = exec.gpu.device().create_buffer(&BufferDesc {
         size,
         usage: BufferUsage::STORAGE | BufferUsage::INDIRECT,
@@ -559,32 +617,27 @@ pub(super) fn gate_arguments(
         buffer,
         range: 0..size,
     };
-    let code = format!(
-        "@group(3) @binding(0) var<storage, read> source: array<u32>;
-         @group(3) @binding(1) var<storage, read> predicate: u32;
-         @group(3) @binding(2) var<storage, read_write> result: array<u32>;
-         @compute @workgroup_size(1) fn gate() {{
-             for (var i = 0u; i < {}u; i++) {{ result[i] = source[{offset}u + i]; }}
-             if (predicate != 0u) == {value} {{ result[0] = 0u; }}
-         }}",
-        size / 4,
+    let pipeline = Arc::new(exec.gpu.prepare_dispatch(shader)?);
+    let params = [words, offset, u32::from(value), 0];
+    let uniform = exec.gpu.uniform_window(16, |out| {
+        out.copy_from_slice(bytemuck::bytes_of(&params));
+        Ok::<_, Error>(())
+    })?;
+    let mut bindings = SlotBindings::default();
+    bindings.uniforms.set(0, BufferWindow::Uniform(uniform));
+    bindings.storage.set(
+        0,
+        StorageBinding::Buffer(BufferRange {
+            range: 0..source.buffer.desc().size,
+            buffer: source.buffer,
+        }),
     );
-    let (pipeline, bindings) = helper(
-        &exec.gpu,
-        &code,
-        "gate",
-        [
-            (
-                0,
-                BufferRange {
-                    range: 0..source.buffer.desc().size,
-                    buffer: source.buffer,
-                },
-            ),
-            (1, predicate.clone()),
-            (2, destination.clone()),
-        ],
-    )?;
+    bindings
+        .storage
+        .set(1, StorageBinding::Buffer(predicate.clone()));
+    bindings
+        .storage
+        .set(2, StorageBinding::Buffer(destination.clone()));
     let extent = extent_rect([1, 1, 1]);
     exec.recording.append(
         &mut exec.gpu,

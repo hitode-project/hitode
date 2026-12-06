@@ -1,28 +1,51 @@
 //! The host frame clock behind guest frame spins (PROC-CLOCK-4).
 use adv_sync::{input::KeyState, vsync::Vsync};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Frames reach the display at most once per 1/60 s (HOST-SES-8).
 const PERIOD: Duration = Duration::from_nanos(16_666_667);
 
+/// Shared rational 60 Hz cadence origin synchronized between `RefreshPacer` and
+/// `HostPacer` so non-integer high-refresh panels (90/144/165 Hz) never beat
+/// between guest wakeups and compositor refresh counting (HOST-SES-8, GFX-PACE-1).
+#[derive(Clone, Default)]
+pub(crate) struct CadenceOrigin(Arc<Mutex<Option<Instant>>>);
+
+impl CadenceOrigin {
+    pub(crate) fn get(&self) -> Option<Instant> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set(&self, origin: Instant) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(origin);
+    }
+}
+
 pub(crate) struct HostPacer {
     /// The display's grid where the host publishes one; else a 60 Hz grid.
     pub vsync: Option<Arc<Vsync>>,
+    /// Optional shared rational cadence origin anchored by `RefreshPacer`.
+    pub cadence_origin: Option<CadenceOrigin>,
     pub keys: Arc<KeyState>,
     pub origin: Instant,
 }
 
 impl HostPacer {
     /// Wait time from `now` until the next 60 Hz presentation vsync (HOST-SES-8).
-    fn until_vsync_at(&self, now: Instant) -> Duration {
+    pub(crate) fn until_vsync_at(&self, now: Instant) -> Duration {
+        let origin = self
+            .cadence_origin
+            .as_ref()
+            .and_then(CadenceOrigin::get)
+            .unwrap_or(self.origin);
         let (since, period) = self
             .vsync
             .as_ref()
             .and_then(|vsync| vsync.phase(now))
             .unwrap_or_else(|| {
-                let since =
-                    now.saturating_duration_since(self.origin).as_nanos() % PERIOD.as_nanos();
+                let since = now.saturating_duration_since(origin).as_nanos() % PERIOD.as_nanos();
                 (Duration::from_nanos(since as u64), PERIOD)
             });
         let period_ns = period.as_nanos().max(1);
@@ -37,14 +60,18 @@ impl HostPacer {
             return (period * whole as u32).saturating_sub(since);
         }
         // Non-integer faster panels snap the rational 60 Hz cadence anchored at
-        // `self.origin` to the nearest host vsync strictly after `now`, without
+        // `origin` to the nearest host vsync strictly after `now`, without
         // repaying missed frames (consistent with GFX-PACE-1 and RefreshPacer).
-        let elapsed = now.saturating_duration_since(self.origin).as_nanos() as i128;
+        let elapsed: i128 = if now >= origin {
+            now.duration_since(origin).as_nanos() as i128
+        } else {
+            -(origin.duration_since(now).as_nanos() as i128)
+        };
         let p = period_ns as i128;
         let v0 = elapsed - since.as_nanos() as i128;
-        let base_slot = elapsed * 60 / 1_000_000_000;
+        let base_slot = (elapsed * 60).div_euclid(1_000_000_000);
         for slot in base_slot..=base_slot + 2 {
-            let ideal = (slot * 1_000_000_000 + 30) / 60;
+            let ideal = (slot * 1_000_000_000 + 30).div_euclid(60);
             // Shift-invariant round-half-up onto the host vsync grid.
             let step = (ideal - v0 + p / 2).div_euclid(p);
             let snapped = v0 + step * p;
@@ -77,6 +104,7 @@ mod tests {
         let vsync = Arc::new(Vsync::default());
         let pacer = HostPacer {
             vsync: Some(vsync.clone()),
+            cadence_origin: None,
             keys: Arc::default(),
             origin: Instant::now(),
         };
@@ -103,6 +131,7 @@ mod tests {
                 vsync.publish(origin + offset, period);
                 let pacer = HostPacer {
                     vsync: Some(vsync),
+                    cadence_origin: None,
                     keys: Arc::default(),
                     origin,
                 };
@@ -156,6 +185,7 @@ mod tests {
             vsync.publish(origin, period);
             let pacer = HostPacer {
                 vsync: Some(vsync),
+                cadence_origin: None,
                 keys: Arc::default(),
                 origin,
             };
@@ -170,6 +200,85 @@ mod tests {
             let resumed = stalled + wait;
             let next_wait = pacer.until_vsync_at(resumed + Duration::from_millis(1));
             assert!(next_wait <= period * 3, "{hz} Hz next_wait={next_wait:?}");
+        }
+    }
+
+    // spec: HOST-SES-8 GFX-PACE-1
+    #[test]
+    fn host_pacer_and_refresh_pacer_stay_aligned_on_noninteger_panels() {
+        let close = |a: Instant, b: Instant| {
+            let diff = if a >= b { a - b } else { b - a };
+            diff <= Duration::from_nanos(1)
+        };
+        let base = Instant::now();
+        for hz in [90u64, 144, 165] {
+            let period_ns = (1_000_000_000 / hz) as i64;
+            let period = Duration::from_nanos(period_ns as u64);
+            for phase_vsyncs in 0..4i64 {
+                let vsync = Arc::new(Vsync::default());
+                let shared_origin = CadenceOrigin::default();
+                let mut refresh = crate::frontend::RefreshPacer::with_origin(shared_origin.clone());
+                // Deliberately offset `HostPacer`'s fallback `origin` from the
+                // first Choreographer refresh to prove synchronization works.
+                let host = HostPacer {
+                    vsync: Some(vsync.clone()),
+                    cadence_origin: Some(shared_origin),
+                    keys: Arc::default(),
+                    origin: base,
+                };
+                let first_frame_ns = (phase_vsyncs + 1) * period_ns + 1_357_911;
+                let first_instant = base + Duration::from_nanos(first_frame_ns as u64);
+                vsync.publish(first_instant, period);
+                assert!(refresh.counts_with_instant(first_frame_ns, period_ns, first_instant));
+
+                // Walk 300 consecutive host vsyncs; every vsync `HostPacer`
+                // targets must be counted by `RefreshPacer`, and vice versa.
+                let mut now = first_instant + Duration::from_micros(500);
+                let mut target_wake = now + host.until_vsync_at(now);
+                let mut frame_ns = first_frame_ns;
+                let mut matched = 0u64;
+                for _ in 0..300 {
+                    frame_ns += period_ns;
+                    let at = base + Duration::from_nanos(frame_ns as u64);
+                    vsync.publish(at, period);
+                    let counted = refresh.counts_with_instant(frame_ns, period_ns, at);
+                    let is_host_target = close(at, target_wake);
+                    assert_eq!(
+                        counted, is_host_target,
+                        "{hz} Hz phase={phase_vsyncs} frame_ns={frame_ns}: RefreshPacer={counted} HostPacer={is_host_target}"
+                    );
+                    if counted {
+                        matched += 1;
+                        now = at + Duration::from_micros(500);
+                        target_wake = now + host.until_vsync_at(now);
+                    }
+                }
+                assert!(matched >= 100, "{hz} Hz matched={matched}");
+
+                // Simulate an idle gap that re-anchors `RefreshPacer` and verify
+                // `HostPacer` adopts the new anchor immediately without beating.
+                frame_ns += period_ns * 12;
+                let reanchor = base + Duration::from_nanos(frame_ns as u64);
+                vsync.publish(reanchor, period);
+                assert!(refresh.counts_with_instant(frame_ns, period_ns, reanchor));
+                let mut now = reanchor + Duration::from_micros(500);
+                let mut target_wake = now + host.until_vsync_at(now);
+                for _ in 0..120 {
+                    frame_ns += period_ns;
+                    let at = base + Duration::from_nanos(frame_ns as u64);
+                    vsync.publish(at, period);
+                    let counted = refresh.counts_with_instant(frame_ns, period_ns, at);
+                    let is_host_target = close(at, target_wake);
+                    assert_eq!(
+                        counted, is_host_target,
+                        "{hz} Hz post-idle phase={phase_vsyncs} frame_ns={frame_ns}"
+                    );
+                    if counted {
+                        now = at + Duration::from_micros(500);
+                        target_wake = now + host.until_vsync_at(now);
+                    }
+                }
+            }
         }
     }
 }

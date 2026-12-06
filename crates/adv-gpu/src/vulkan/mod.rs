@@ -102,7 +102,7 @@ pub(crate) struct Context {
     /// `Token(T)` observes completed `drop(retired_resources)` and `destroy()`
     /// without blocking `submit()` or foreground `retire()`.
     reaping: Mutex<()>,
-    passes: Mutex<HashMap<encode::PassKey, encode::LegacyPass>>,
+    passes: Mutex<encode::LegacyPassCache>,
     samplers: Mutex<HashMap<SamplerDesc, Weak<SamplerCore>>>,
     rings: Mutex<Vec<Weak<ring::RingCore>>>,
     dynamic: ash::khr::dynamic_rendering::Device,
@@ -364,13 +364,7 @@ impl Context {
                             }
                         }
                     }
-                    let removed: Vec<encode::LegacyPass> = {
-                        let mut passes = self.passes.lock().unwrap();
-                        passes
-                            .extract_if(|key, _| key.uses(handle))
-                            .map(|(_, pass)| pass)
-                            .collect()
-                    };
+                    let removed = self.passes.lock().unwrap().remove_view(handle);
                     for pass in removed {
                         self.device.destroy_framebuffer(pass.framebuffer, None);
                         self.device.destroy_render_pass(pass.pass, None);

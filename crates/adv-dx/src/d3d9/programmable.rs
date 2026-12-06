@@ -42,9 +42,9 @@ impl std::hash::Hash for ProgramKey {
 }
 #[derive(Default)]
 pub(super) struct ProgramCache {
-    entries: std::collections::HashMap<ProgramKey, (Program, u128)>,
+    entries: std::collections::HashMap<ProgramKey, (Program, u128, u64)>,
     bytes: usize,
-    order: std::collections::VecDeque<ProgramKey>,
+    clock: u64,
     warming: std::collections::HashMap<ProgramKey, adv_device::gpu::compile::Compile<Program>>,
     warming_bytes: usize,
     warming_order: std::collections::VecDeque<(ProgramKey, usize)>,
@@ -52,6 +52,43 @@ pub(super) struct ProgramCache {
     /// an engine keeps drawing the same way, so creation predicts from it.
     last_draw: Option<(i32, Option<u32>)>,
     pub counters: adv_device::gpu::compile::CompileCounters,
+}
+impl ProgramCache {
+    fn get(&mut self, key: &ProgramKey) -> Option<(Program, u128)> {
+        self.clock += 1;
+        let stamp = self.clock;
+        let (program, program_key, last_used) = self.entries.get_mut(key)?;
+        *last_used = stamp;
+        Some((program.clone(), *program_key))
+    }
+
+    fn insert(&mut self, key: ProgramKey, program: Program, program_key: u128) {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let size = program.source().len();
+        if size > MAX_BYTES {
+            return;
+        }
+        self.clock += 1;
+        let stamp = self.clock;
+        if let Some((old_program, old_key, last_used)) = self.entries.get_mut(&key) {
+            self.bytes = self.bytes - old_program.source().len() + size;
+            *old_program = program;
+            *old_key = program_key;
+            *last_used = stamp;
+            return;
+        }
+        while self.entries.len() == 256 || self.bytes + size > MAX_BYTES {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, ts))| *ts)
+                .map(|(k, _)| k.clone())
+                .unwrap();
+            self.bytes -= self.entries.remove(&oldest).unwrap().0.source().len();
+        }
+        self.bytes += size;
+        self.entries.insert(key, (program, program_key, stamp));
+    }
 }
 pub(super) fn register(registry: &mut Registry) {
     registry.register(set_clip_plane_ABI);
@@ -633,9 +670,9 @@ fn prepare_checked(
     let report = env.ext.get_mut::<State>();
     let cache = &mut report.programs;
     let generated = u64::from(key.fixed_vertex.is_some());
-    let (program, program_key) = if let Some(program) = cache.entries.get(&key) {
+    let (program, program_key) = if let Some(hit) = cache.get(&key) {
         report.frames.fixed_shader_cache_hits += generated;
-        program.clone()
+        hit
     } else {
         let prepared = cache.warming.remove(&key).and_then(|job| {
             let at = cache
@@ -667,16 +704,7 @@ fn prepare_checked(
         };
         let program_key = recording::hash(&key);
         report.frames.draw_key_hashes += 1;
-        const MAX_BYTES: usize = 8 * 1024 * 1024;
-        if program.source().len() <= MAX_BYTES {
-            while cache.entries.len() == 256 || cache.bytes + program.source().len() > MAX_BYTES {
-                let oldest = cache.order.pop_front().unwrap();
-                cache.bytes -= cache.entries.remove(&oldest).unwrap().0.source().len();
-            }
-            cache.order.push_back(key.clone());
-            cache.bytes += program.source().len();
-            cache.entries.insert(key, (program.clone(), program_key));
-        }
+        cache.insert(key, program.clone(), program_key);
         (program, program_key)
     };
     draw.program_key = program_key;
@@ -761,5 +789,40 @@ fn compare(o: adv_device::gpu::Compare) -> u32 {
         NotEqual => 5,
         GreaterEqual => 6,
         Always => 7,
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn key(id: u32) -> ProgramKey {
+        ProgramKey {
+            vertex: None,
+            pixel: None,
+            inputs: Vec::new(),
+            second: false,
+            features: (id, false),
+            fixed: id,
+            fixed_vertex: None,
+        }
+    }
+
+    // spec: GFX-CACHE-1 GFX-CACHE-5
+    #[test]
+    fn program_cache_lru_keeps_hot_entry_and_evicts_least_recently_used() {
+        let mut cache = ProgramCache::default();
+        for i in 0..256u32 {
+            let prog = Program::new(Arc::from(format!("// shader {i}")), Vec::new());
+            cache.insert(key(i), prog, u128::from(i));
+        }
+        assert_eq!(cache.entries.len(), 256);
+        // Refresh key(0); key(1) becomes the least recently used entry.
+        assert_eq!(cache.get(&key(0)).unwrap().1, 0);
+        cache.insert(key(256), Program::new(Arc::from("// new"), Vec::new()), 256);
+        assert_eq!(cache.entries.len(), 256);
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(256)).is_some());
     }
 }

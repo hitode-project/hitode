@@ -2,7 +2,9 @@
 
 use super::*;
 use adv_gpu::Format;
-use std::hash::{Hash, Hasher};
+use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
+use std::sync::{Mutex, OnceLock};
 
 impl Gpu {
     pub fn prepare_image_filter(
@@ -11,6 +13,17 @@ impl Gpu {
         volume: bool,
         resolve: bool,
     ) -> Result<Dispatch, Error> {
+        type FilterShaderCache = FxHashMap<(Format, bool, bool), Arc<ModernShader>>;
+        static CACHE: OnceLock<Mutex<FilterShaderCache>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+        if let Some(shader) = cache
+            .lock()
+            .unwrap()
+            .get(&(format, volume, resolve))
+            .cloned()
+        {
+            return self.prepare_dispatch(shader);
+        }
         let storage = match format {
             Format::R32Float => "r32float",
             Format::Rg32Float => "rg32float",
@@ -78,34 +91,60 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 }}
 "
         );
-        self.prepare_dispatch(image_shader(&source, Stage::Compute)?)
+        let shader = image_shader(&source, Stage::Compute)?;
+        let shader = cache
+            .lock()
+            .unwrap()
+            .entry((format, volume, resolve))
+            .or_insert(shader)
+            .clone();
+        self.prepare_dispatch(shader)
     }
 }
 
 impl ModernDraw {
     pub fn packed_resolve(destination: ImageView, [r, g, b, a]: [u32; 4]) -> Result<Self, Error> {
-        let vertex = image_shader(
-            "@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-                let p = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-                return vec4<f32>(p[i], 0.0, 1.0);
-            }",
-            Stage::Vertex,
-        )?;
-        let fragment = image_shader(
-            &format!(
-                "@group(1) @binding(0) var source: texture_multisampled_2d<f32>;
-                @fragment fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {{
-                    let samples = textureNumSamples(source);
-                    var color = vec4<f32>();
-                    for (var i = 0u; i < samples; i += 1u) {{
-                        color += textureLoad(source, vec2<i32>(position.xy), i);
-                    }}
-                    let maxima = vec4<f32>({r}.0, {g}.0, {b}.0, {a}.0);
-                    return round(clamp(color / f32(samples), vec4<f32>(0.0), vec4<f32>(1.0)) * maxima) / maxima;
-                }}"
-            ),
-            Stage::Fragment,
-        )?;
+        static VERTEX: OnceLock<Arc<ModernShader>> = OnceLock::new();
+        static FRAGMENTS: OnceLock<Mutex<FxHashMap<[u32; 4], Arc<ModernShader>>>> = OnceLock::new();
+        let vertex = VERTEX
+            .get_or_init(|| {
+                image_shader(
+                    "@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                        let p = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+                        return vec4<f32>(p[i], 0.0, 1.0);
+                    }",
+                    Stage::Vertex,
+                )
+                .expect("packed resolve vertex shader")
+            })
+            .clone();
+        let fragments = FRAGMENTS.get_or_init(|| Mutex::new(FxHashMap::default()));
+        let fragment = if let Some(existing) = fragments.lock().unwrap().get(&[r, g, b, a]).cloned()
+        {
+            existing
+        } else {
+            let built = image_shader(
+                &format!(
+                    "@group(1) @binding(0) var source: texture_multisampled_2d<f32>;
+                    @fragment fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {{
+                        let samples = textureNumSamples(source);
+                        var color = vec4<f32>();
+                        for (var i = 0u; i < samples; i += 1u) {{
+                            color += textureLoad(source, vec2<i32>(position.xy), i);
+                        }}
+                        let maxima = vec4<f32>({r}.0, {g}.0, {b}.0, {a}.0);
+                        return round(clamp(color / f32(samples), vec4<f32>(0.0), vec4<f32>(1.0)) * maxima) / maxima;
+                    }}"
+                ),
+                Stage::Fragment,
+            )?;
+            fragments
+                .lock()
+                .unwrap()
+                .entry([r, g, b, a])
+                .or_insert(built)
+                .clone()
+        };
         let size = destination.size();
         let area = Rect {
             x: 0,
@@ -158,12 +197,8 @@ impl ModernDraw {
 }
 
 fn image_shader(source: &str, stage: Stage) -> Result<Arc<ModernShader>, Error> {
-    let mut identity = std::hash::DefaultHasher::new();
-    source.hash(&mut identity);
+    let identity = u64::from_le_bytes(Sha256::digest(source.as_bytes())[..8].try_into().unwrap());
     Ok(Arc::new(ModernShader::wgsl(
-        identity.finish(),
-        source,
-        "main",
-        stage,
+        identity, source, "main", stage,
     )?))
 }
