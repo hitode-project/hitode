@@ -13,7 +13,7 @@ use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_device::{
     AudioControl,
-    midi::{MidiEvent, SAMPLE_RATE, Synth as MidiSynth},
+    midi::{MidiEvent, SAMPLE_RATE, SoftLimiter, Synth as MidiSynth},
     mixer::PcmBlock,
 };
 use adv_machine::{Env, Machine, Outcome, layout::PAGE};
@@ -129,7 +129,11 @@ const DMUS_PORT_USER_MODE_SYNTH: u32 = 2;
 const DMUS_PC_SYSTEMMEMORY: u32 = 0x7fff_ffff;
 const DMUS_EVENT_STRUCTURED: u32 = 1;
 
-const LEAD_US: u64 = 30_000;
+// Fixed output lead on device playback time covers host callback delay, one
+// callback burst, 44.1 -> 48 kHz sinc resampler lookahead, and 10 ms pump /
+// execution-slice jitter without starving the mixer.
+const LEAD_US: u64 = 80_000;
+const BLOCK_FRAMES: usize = 441;
 const LATENCY_100NS: i64 = 500_000;
 const PUMP_INTERVAL_US: u64 = 10_000;
 const MAX_CATCHUP_US: u64 = 200_000;
@@ -290,6 +294,9 @@ struct Synth {
     origin_us: u64,
     frames: u64,
     clock_anchor: Option<(u64, i64)>,
+    limiter: SoftLimiter,
+    pending_pcm: Option<PcmBlock>,
+    pushed_gain: Option<f32>,
 }
 
 struct Sink {
@@ -463,11 +470,12 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
         return Ok(None);
     }
     audio.sync_clock(now);
+    let device_now = audio.device_time_us();
     let mut any_active = false;
     for addr in active_ids {
         let mut rendered = 0u64;
         if let Some(synth) = state.synths.get_mut(&addr) {
-            rendered = render_to_mixer(synth, &audio, pid, now)?;
+            rendered = render_to_mixer(synth, &audio, pid, device_now)?;
             any_active = true;
         }
         state.stats.rendered_frames += rendered;
@@ -491,11 +499,31 @@ fn db_to_gain(db_hundredths: i32) -> f32 {
     }
 }
 
-fn synth_gain(synth: &Synth) -> f32 {
+fn device_now_us(env: &Env<'_>) -> u64 {
+    let guest_now = env.sys.clock.now_us();
+    if let Some(audio) = env.ext.try_get::<AudioControl>() {
+        audio.sync_clock(guest_now);
+        audio.device_time_us()
+    } else {
+        guest_now
+    }
+}
+
+fn synth_gain_parts(synth: &Synth) -> (f32, f32) {
     let total_db = BASE_GAIN_DB
         .saturating_add(synth.volume_db)
         .saturating_add(synth.volume_boost_db);
-    OXI_UNITY_GAIN * db_to_gain(total_db)
+    let linear = db_to_gain(total_db);
+    // Apply OxiSynth unity compensation and any positive boost before the soft
+    // peak limiter so dense chords never hard-clip, while keeping <=0 dB
+    // attenuation on the mixer voice for immediate smoothed fade response.
+    (OXI_UNITY_GAIN * linear.max(1.0), linear.min(1.0))
+}
+
+#[cfg(test)]
+fn synth_gain(synth: &Synth) -> f32 {
+    let (pre, post) = synth_gain_parts(synth);
+    pre * post
 }
 
 fn apply_event(synth: &mut Synth, group: u32, event: MidiEvent) -> Result<(), String> {
@@ -602,7 +630,7 @@ fn apply_group_event(gs: &mut GroupSynth, event: MidiEvent) -> Result<(), String
     }
 }
 
-fn render_mixed_into_scratch(synth: &mut Synth, frames: usize) {
+fn render_mixed_into_scratch(synth: &mut Synth, frames: usize, pre_gain: f32) {
     if synth.primary_engine.is_none() && synth.synths.is_empty() {
         synth.mix_scratch.clear();
         synth.mix_scratch.resize(frames * 2, 0.0);
@@ -620,19 +648,10 @@ fn render_mixed_into_scratch(synth: &mut Synth, frames: usize) {
             *dst += src;
         }
     }
-}
-
-fn render_mixed_frames(synth: &mut Synth, frames: usize) -> Vec<f32> {
-    if synth.primary_engine.is_none() && synth.synths.is_empty() {
-        return vec![0.0; frames * 2];
+    for sample in &mut synth.mix_scratch {
+        *sample *= pre_gain;
     }
-    if synth.synths.is_empty()
-        && let Some(engine) = synth.primary_engine.as_mut()
-    {
-        return engine.render(frames);
-    }
-    render_mixed_into_scratch(synth, frames);
-    synth.mix_scratch.clone()
+    synth.limiter.process_interleaved(&mut synth.mix_scratch);
 }
 
 fn render_to_mixer(
@@ -641,6 +660,13 @@ fn render_to_mixer(
     pid: u32,
     now_us: u64,
 ) -> Result<u64, String> {
+    let stream = source_id(pid, synth.id);
+    if let Some(block) = synth.pending_pcm.take()
+        && let Err(block) = audio.push_device_pcm(block)
+    {
+        synth.pending_pcm = Some(block);
+        return Ok(0);
+    }
     let until = now_us + LEAD_US;
     let frontier = synth.origin_us + synth.frames * 1_000_000 / u64::from(SAMPLE_RATE);
     if frontier + MAX_CATCHUP_US < now_us {
@@ -655,46 +681,66 @@ fn render_to_mixer(
         synth.frames = 0;
     }
     let end = until.saturating_sub(synth.origin_us) * u64::from(SAMPLE_RATE) / 1_000_000;
-    let stream = source_id(pid, synth.id);
+    let (pre_gain, post_gain) = synth_gain_parts(synth);
     let mut total_rendered = 0u64;
     while synth.frames < end {
-        let mut chunk_end = (synth.frames + 441).min(end);
-        while let Some(&ev) = synth.events.peek() {
-            let ev_frame =
-                ev.at_us.saturating_sub(synth.origin_us) * u64::from(SAMPLE_RATE) / 1_000_000;
-            if ev_frame <= synth.frames {
-                let ev = synth.events.pop().unwrap();
-                apply_event(synth, ev.group, ev.event)?;
-            } else {
-                chunk_end = chunk_end.min(ev_frame);
-                break;
+        let block_start = synth.frames;
+        let block_end = (synth.frames + BLOCK_FRAMES as u64).min(end);
+        let mut samples = Vec::with_capacity((block_end - block_start) as usize * 2);
+        while synth.frames < block_end {
+            let mut sub_end = block_end;
+            while let Some(&ev) = synth.events.peek() {
+                let ev_frame = ev
+                    .at_us
+                    .saturating_add(LEAD_US)
+                    .saturating_sub(synth.origin_us)
+                    * u64::from(SAMPLE_RATE)
+                    / 1_000_000;
+                if ev_frame <= synth.frames {
+                    let ev = synth.events.pop().unwrap();
+                    apply_event(synth, ev.group, ev.event)?;
+                } else {
+                    sub_end = sub_end.min(ev_frame);
+                    break;
+                }
             }
+            let sub_frames = (sub_end - synth.frames) as usize;
+            if sub_frames == 0 {
+                continue;
+            }
+            render_mixed_into_scratch(synth, sub_frames, pre_gain);
+            samples.extend_from_slice(&synth.mix_scratch);
+            synth.frames += sub_frames as u64;
+            total_rendered += sub_frames as u64;
         }
-        let frames = (chunk_end - synth.frames) as usize;
-        if frames == 0 {
-            continue;
-        }
-        let samples = render_mixed_frames(synth, frames);
-        let pts = synth.origin_us + synth.frames * 1_000_000 / u64::from(SAMPLE_RATE);
-        if audio
-            .push_pcm(PcmBlock {
-                stream_id: stream,
-                guest_pts_us: pts,
-                sample_rate: SAMPLE_RATE,
-                channels: 2,
-                samples,
-            })
-            .is_err()
-        {
+        if samples.is_empty() {
             break;
         }
-        synth.frames += frames as u64;
-        total_rendered += frames as u64;
+        let pts = synth.origin_us + block_start * 1_000_000 / u64::from(SAMPLE_RATE);
+        if let Err(block) = audio.push_device_pcm(PcmBlock {
+            stream_id: stream,
+            guest_pts_us: pts,
+            sample_rate: SAMPLE_RATE,
+            channels: 2,
+            samples,
+        }) {
+            synth.pending_pcm = Some(block);
+            break;
+        }
+        if synth.pushed_gain != Some(post_gain)
+            && audio.set_stereo_gain(stream, [post_gain, post_gain])
+        {
+            synth.pushed_gain = Some(post_gain);
+        }
     }
     // Drain any events scheduled right at `end`.
     while let Some(&ev) = synth.events.peek() {
-        let ev_frame =
-            ev.at_us.saturating_sub(synth.origin_us) * u64::from(SAMPLE_RATE) / 1_000_000;
+        let ev_frame = ev
+            .at_us
+            .saturating_add(LEAD_US)
+            .saturating_sub(synth.origin_us)
+            * u64::from(SAMPLE_RATE)
+            / 1_000_000;
         if ev_frame <= synth.frames {
             let ev = synth.events.pop().unwrap();
             apply_event(synth, ev.group, ev.event)?;
@@ -702,8 +748,12 @@ fn render_to_mixer(
             break;
         }
     }
-    let gain = synth_gain(synth);
-    audio.set_stereo_gain(stream, [gain, gain]);
+    if synth.pushed_gain.is_some()
+        && synth.pushed_gain != Some(post_gain)
+        && audio.set_stereo_gain(stream, [post_gain, post_gain])
+    {
+        synth.pushed_gain = Some(post_gain);
+    }
     Ok(total_rendered)
 }
 
@@ -894,6 +944,9 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
             origin_us: 0,
             frames: 0,
             clock_anchor: None,
+            limiter: SoftLimiter::new(),
+            pending_pcm: None,
+            pushed_gain: None,
         },
     );
     write_u32(env, out_ptr, base + iface_offset)?;
@@ -1129,6 +1182,9 @@ fn synth_close(env: &mut Env<'_>, base: u32) -> Outcome {
         synth.group_slots.clear();
         synth.synths.clear();
         synth.clock_anchor = None;
+        synth.pending_pcm = None;
+        synth.pushed_gain = None;
+        synth.limiter.reset();
         source_id(env.sys.pid, synth.id)
     };
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
@@ -1271,7 +1327,7 @@ fn enqueue_buffer(
     now_rt: i64,
     bytes: &[u8],
 ) -> Result<u32, String> {
-    let now_us = env.sys.clock.now_us();
+    let now_us = device_now_us(env);
     let state = env.ext.get_mut::<State>();
     let Some(synth) = state.synths.get_mut(&base) else {
         return Ok(S_OK);
@@ -1457,7 +1513,7 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
         return Outcome::Return(S_FALSE);
     }
     if enable {
-        let now = env.sys.clock.now_us();
+        let now = device_now_us(env);
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
         if let Err(error) = ensure_group(synth, 1) {
             return Outcome::Fail(error);
@@ -1465,15 +1521,21 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
         synth.origin_us = now + LEAD_US;
         synth.frames = 0;
         synth.clock_anchor = None;
+        synth.pending_pcm = None;
+        synth.pushed_gain = None;
+        synth.limiter.reset();
         synth.active = true;
     } else {
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
         synth.active = false;
         synth.events.clear();
         synth.clock_anchor = None;
+        synth.pending_pcm = None;
+        synth.pushed_gain = None;
+        synth.limiter.reset();
         if let Some(engine) = synth.primary_engine.as_mut() {
-            for &mut (slot, ref mut running) in synth.group_slots.values_mut() {
-                let _ = engine.event_group(slot, MidiEvent::Silence);
+            let _ = engine.silence_all();
+            for &mut (_, ref mut running) in synth.group_slots.values_mut() {
                 *running = 0;
             }
         }
@@ -1566,7 +1628,7 @@ fn synth_render(
         (pos_hi >> 24) as u8,
     ]);
     finish((|| {
-        let now_us = env.sys.clock.now_us();
+        let now_us = device_now_us(env);
         let state = env.ext.get_mut::<State>();
         let synth = state.synths.get_mut(&base).unwrap();
         if !synth.open {
@@ -1581,12 +1643,12 @@ fn synth_render(
             apply_event(synth, ev.group, ev.event)?;
         }
         let frames = length as usize;
-        render_mixed_into_scratch(synth, frames);
-        let gain = synth_gain(synth);
+        let (pre_gain, post_gain) = synth_gain_parts(synth);
+        render_mixed_into_scratch(synth, frames, pre_gain);
         synth.pcm_scratch.clear();
         synth.pcm_scratch.reserve(synth.mix_scratch.len() * 2);
         for &s in &synth.mix_scratch {
-            let scaled = (s * gain).clamp(-1.0, 1.0);
+            let scaled = (s * post_gain).clamp(-1.0, 1.0);
             let i16_val = (scaled * 32767.0).round() as i16;
             synth.pcm_scratch.extend_from_slice(&i16_val.to_le_bytes());
         }
@@ -1784,17 +1846,24 @@ fn synth_ks_property(
                     return Ok(DMUS_E_UNKNOWN_PROPERTY);
                 }
                 let clamped = (val as i32).clamp(-20_000, 2_000);
-                let (stream, gain) = {
+                let (stream, post_gain) = {
                     let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
                     if id == 1 {
                         synth.volume_boost_db = clamped;
                     } else {
                         synth.volume_db = clamped;
                     }
-                    (source_id(env.sys.pid, synth.id), synth_gain(synth))
+                    (source_id(env.sys.pid, synth.id), synth_gain_parts(synth).1)
                 };
-                if let Some(audio) = env.ext.try_get::<AudioControl>() {
-                    audio.set_stereo_gain(stream, [gain, gain]);
+                if let Some(audio) = env.ext.try_get::<AudioControl>()
+                    && audio.set_stereo_gain(stream, [post_gain, post_gain])
+                {
+                    env.ext
+                        .get_mut::<State>()
+                        .synths
+                        .get_mut(&base)
+                        .unwrap()
+                        .pushed_gain = Some(post_gain);
                 }
             } else if set == PROP_EFFECTS {
                 env.ext
@@ -2635,5 +2704,111 @@ mod tests {
                 "deactivated primary_engine group must not keep ringing"
             );
         }
+    }
+
+    // spec: WINE-AUD-13
+    #[test]
+    fn dense_events_coalesce_blocks_stay_underrun_free_at_48khz_and_soft_limit_peaks() {
+        let mut registry = Registry::default();
+        register(&mut registry);
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, false).unwrap(),
+            registry,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let audio = AudioControl::new(true);
+        let stream = audio.stream();
+        machine.ext.insert(audio);
+        install(&mut machine, test_allocator()).unwrap();
+
+        let mut reader = stream.device_reader(48_000, 2).unwrap();
+        let t0 = machine.sys.clock.now_us();
+        let synth_ptr = {
+            let mut env = Env {
+                context: machine.sys.current,
+                cpu: &mut machine.cpu,
+                sys: &mut machine.sys,
+                ext: &mut machine.ext,
+                thunk: 0,
+            };
+            let out = env.sys.vm.alloc(env.cpu, PAGE, Prot::RW).unwrap();
+            assert_eq!(create_synth(&mut env, IID_SYNTH8, out).unwrap(), S_OK);
+            let synth_ptr = read_u32(&env, out).unwrap();
+            assert_eq!(create_sink(&mut env, IID_SINK, out).unwrap(), S_OK);
+            let sink_ptr = read_u32(&env, out).unwrap();
+
+            let dev_now = device_now_us(&env);
+            let s = env.ext.get_mut::<State>();
+            let synth = s.synths.get_mut(&synth_ptr).unwrap();
+            synth.open = true;
+            synth.sink = sink_ptr;
+            synth.active = true;
+            // Match Wine dmusic.dll's unity volume setup (Id=0 -> -600, Id=1 -> 0).
+            synth.volume_db = -600;
+            synth.volume_boost_db = 0;
+            synth.origin_us = dev_now + LEAD_US;
+            s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
+            s.sinks.get_mut(&sink_ptr).unwrap().active = true;
+
+            // Pack a loud 12-note velocity-127 chord followed by 200 tightly spaced
+            // CC7 messages (0.1 ms apart) that would exceed OwnedVoice's 128-block
+            // queue limit if each event split into its own PcmBlock.
+            let mut buf = Vec::new();
+            let push_ev = |buf: &mut Vec<u8>, rt_delta: i64, msg: u32| {
+                buf.extend_from_slice(&3u32.to_le_bytes());
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&rt_delta.to_le_bytes());
+                buf.extend_from_slice(&DMUS_EVENT_STRUCTURED.to_le_bytes());
+                buf.extend_from_slice(&msg.to_le_bytes());
+            };
+            push_ev(&mut buf, 0, 0x0000_00c0);
+            for key in [36u32, 43, 48, 52, 55, 60, 64, 67, 72, 76, 79, 84] {
+                push_ev(&mut buf, 0, 0x007f_0090 | (key << 8));
+            }
+            for i in 1..=200i64 {
+                let cc7 = 100 + (i as u32 % 28);
+                push_ev(&mut buf, i * 1_000, 0x0000_07b0 | (cc7 << 16));
+            }
+            assert_eq!(
+                enqueue_buffer(&mut env, synth_ptr, 0, 0, &buf).unwrap(),
+                S_OK
+            );
+            synth_ptr
+        };
+
+        let mut peak = 0.0f32;
+        let mut clipped = 0usize;
+        for step in 0..25u64 {
+            machine.sys.clock.advance_to(t0 + step * 10_000);
+            let _ = pump(&mut machine).unwrap();
+            let mut cb = vec![0.0f32; 512 * 2];
+            // Emulate 48 kHz CoreAudio callback with 10.67 ms playback delay.
+            reader.read(&mut cb, 10_667);
+            for &v in &cb {
+                assert!(v.is_finite());
+                peak = peak.max(v.abs());
+                if v.abs() >= 0.999 {
+                    clipped += 1;
+                }
+            }
+        }
+        let metrics = stream.metrics();
+        assert!(
+            machine.ext.get::<State>().synths.contains_key(&synth_ptr),
+            "synth should remain active"
+        );
+        assert_eq!(metrics.missing_stream_frames, 0, "{metrics:?}");
+        assert_eq!(metrics.missing_output_frames, 0, "{metrics:?}");
+        assert!(
+            metrics.queued_blocks < 60,
+            "events should coalesce into ~10 ms blocks, got {} blocks",
+            metrics.queued_blocks
+        );
+        assert!(peak > 0.2, "chord must be audible, peak={peak}");
+        assert_eq!(
+            clipped, 0,
+            "soft limiter must prevent hard clipping (peak={peak})"
+        );
     }
 }

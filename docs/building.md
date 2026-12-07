@@ -73,7 +73,8 @@ bank. `vendor/fluidr3mono/FluidR3Mono_GM.sf3` is unchanged from MuseScore's
 SHA-256 `cfcd66d89e8386823400eca64934b14fbea7bf48ba1f00d21189af1262794ec2`.
 Its notices are in `vendor/fluidr3mono/LICENSE`. The bundled bank needs no
 runtime downloads or host MIDI setup. Synthesis runs on the execution owner;
-the session pump feeds the shared PCM mixer with 30 ms of lead. Native WinMM
+the session pump feeds the shared PCM mixer with 80 ms of lead on device
+playback time. Native WinMM
 consumes wave headers and sequences MIDI streams independently of guest threads,
 and native `dmsynth.dll` serves DirectMusic software synthesis through the same
 bank and mixer. The authored `tests/probe/midi.c` and `tests/probe/dmusic.c` in
