@@ -31,6 +31,10 @@ pub(super) struct Resource {
     /// CPU access requested for a standalone render target.
     pub lockable: bool,
     pub lock: Option<Lock>,
+    /// For `default_offscreen` surfaces: full-surface CPU baseline matching the
+    /// GPU image and `self.storage`, allowing readback-free locks and tile-diff
+    /// partial uploads on unlock.
+    pub offscreen_shadow: Option<Vec<u8>>,
     /// Texture levels borrow the parent's storage and delegate public counts.
     pub container: Option<Id>,
     /// The texture owns all level storage and interface metadata. Borrowed
@@ -102,6 +106,7 @@ impl Resource {
             owns_surface: false,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,
@@ -258,6 +263,7 @@ fn texture_surface(
             owns_surface: false,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: Some(container),
             levels: Vec::new(),
             level,
@@ -495,6 +501,7 @@ pub(super) fn implicit_back_buffer(
             owns_surface,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,
@@ -724,6 +731,7 @@ pub(super) fn create_texture(
             owns_surface: pool < 2,
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels,
             level: 0,
@@ -1820,6 +1828,7 @@ mod tests {
                 owns_surface: false,
                 lockable: false,
                 lock: None,
+                offscreen_shadow: None,
                 container: None,
                 levels: level_layout(
                     D3DSURFACE_DESC {
@@ -1926,6 +1935,7 @@ mod tests {
                 owns_surface: false,
                 lockable: false,
                 lock: None,
+                offscreen_shadow: None,
                 container: None,
                 levels: Vec::new(),
                 level: 0,

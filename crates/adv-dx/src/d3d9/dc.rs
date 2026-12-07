@@ -92,6 +92,7 @@ fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> Outcome 
     };
     // Admission above guarantees there is no other lock. Insert the lease
     // after the internal lock call so its ordinary admission can be reused.
+    readback::invalidate_offscreen_shadow(env, id);
     let outcome = readback::lock_internal(env, this, GuestPtr::new(scratch), GuestPtr::new(0), 0);
     env.ext.get_mut::<State>().dcs.push(Lease {
         context: env.context,
