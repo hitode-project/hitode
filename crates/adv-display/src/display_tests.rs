@@ -964,6 +964,48 @@ fn changing_settings_while_a_frame_is_held_never_aliases_its_read_source() {
     crate::recorder::replay(&crate::recorder::parse(&display.recorder().dump()).unwrap()).unwrap();
 }
 
+// spec: HOST-SES-2, HOST-SES-10
+#[test]
+fn needs_refresh_tracks_deferred_frames_across_occlusion_without_waking_hidden_views() {
+    let (d, mut q) = Device::open(&queue::DeviceOptions::default()).unwrap();
+    let mut display = Display::new(
+        d.clone(),
+        Box::new(HeadlessCompositor::new(caps())),
+        settings(),
+    )
+    .unwrap();
+    let image = private(&d, &mut q);
+
+    // Frame 1 attaches on refresh 1; no pending frame remains once attached.
+    display.refreshed(1);
+    display.present(&mut q, frame(1, &image, all())).unwrap();
+    assert!(!display.needs_refresh());
+
+    // A second frame within the same refresh defers and requests a refresh.
+    display.present(&mut q, frame(2, &image, none())).unwrap();
+    assert!(display.needs_refresh());
+
+    // Hiding the view (zero size) suppresses refresh requests while keeping the deferred frame.
+    let mut hidden = settings();
+    hidden.view = (0, 0);
+    display.settings(&mut q, hidden).unwrap();
+    assert!(!display.needs_refresh());
+    display.present(&mut q, frame(3, &image, none())).unwrap();
+    assert!(!display.needs_refresh());
+
+    // Restoring visibility while refresh has not advanced keeps frame 3 deferred
+    // and immediately reports needs_refresh so the frame clock can wake and drain it.
+    display.settings(&mut q, settings()).unwrap();
+    assert!(display.needs_refresh());
+    assert_eq!(display.totals().presents, 1);
+
+    display.refreshed(2);
+    display.service(&mut q).unwrap();
+    assert_eq!(display.totals().presents, 2);
+    assert_eq!(display.recorder().latest().unwrap().frame.serial, 3);
+    assert!(!display.needs_refresh());
+}
+
 // spec: HOST-VIEW-3, HOST-VIEW-11
 #[test]
 fn held_frames_reuse_intermediate_targets_without_reserving_their_slots() {

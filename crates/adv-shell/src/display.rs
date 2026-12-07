@@ -236,6 +236,8 @@ struct Presenter {
     reported: Option<(u64, u64, bool, bool, bool)>,
     /// Presents the UI has been told of.
     attached: u64,
+    /// The refresh count at which a pending-frame clock request was last sent.
+    pending_refresh: Option<u64>,
     pipeline_cache: Option<(Arc<adv_gpu::pipeline::PipelineCache>, std::path::PathBuf)>,
 }
 impl Drop for Presenter {
@@ -395,6 +397,7 @@ pub(crate) fn channel_with_cache(
                 shared: shared.clone(),
                 reported: None,
                 attached: 0,
+                pending_refresh: None,
                 pipeline_cache: cache_path.map(|path| (cache, path)),
             },
         },
@@ -620,10 +623,16 @@ impl Presenter {
         let mut batch: [Option<Result<Feedback, String>>; 3] = [None, None, None];
         let mut count = 0usize;
         let presents = self.display.totals().presents;
-        if presents != self.attached {
+        let refresh = self.shared.refreshes.load(Ordering::Relaxed);
+        let needs_refresh = self.display.needs_refresh();
+        let notify_pending = needs_refresh && self.pending_refresh != Some(refresh);
+        if presents != self.attached || notify_pending {
             self.attached = presents;
+            self.pending_refresh = needs_refresh.then_some(refresh);
             batch[count] = Some(Ok(Feedback::Attached));
             count += 1;
+        } else if !needs_refresh {
+            self.pending_refresh = None;
         }
         let publication = self.display.take_publication();
         if let Some(p) = publication {
@@ -1204,6 +1213,85 @@ mod tests {
             _ => panic!("expected Presented superseding trailing Statistics"),
         }
         assert!(ui.poll().unwrap().is_none());
+    }
+
+    // spec: HOST-SES-2 HOST-SES-10
+    #[test]
+    fn presenter_requests_frame_clock_when_deferred_frame_resumes_visibility() {
+        let (device, queue) = open(false, None).unwrap();
+        let wake = WakeEvent::new().unwrap();
+        let (mut startup, mut ui) = channel_with_cache(
+            device.clone(),
+            queue,
+            Box::new(adv_display::compositor::HeadlessCompositor::new(
+                platform_caps(Some(&device)),
+            )),
+            (640, 480),
+            wake.clone(),
+            None,
+        )
+        .unwrap();
+        let image = device
+            .create_image(&adv_gpu::resource::ImageDesc {
+                dimension: adv_gpu::resource::Dimension::D2,
+                size: adv_gpu::Extent {
+                    width: 64,
+                    height: 64,
+                    depth_or_layers: 1,
+                },
+                format: adv_gpu::Format::Bgra8Unorm,
+                mips: 1,
+                samples: 1,
+                usage: adv_gpu::resource::Usage::COLOR | adv_gpu::resource::Usage::SAMPLED,
+                view_formats: &[],
+                label: "test swap",
+            })
+            .unwrap();
+        let make_frame = |serial| frame::Frame {
+            serial,
+            base: frame::Base::Gpu {
+                image: SwapImage::Private(image.clone()),
+                damage: adv_device::frame::Region::whole((64, 64)),
+                ready: adv_gpu::Token(0),
+            },
+            video: Arc::from([]),
+            windows: Arc::from([]),
+            published_at: Instant::now(),
+        };
+        let drain_attached = |ui: &mut Ui| {
+            let mut count = 0usize;
+            while let Some(item) = ui.poll().unwrap() {
+                if matches!(item, Feedback::Attached) {
+                    count += 1;
+                }
+            }
+            count
+        };
+
+        ui.refreshed();
+        frame::Presenter::present(&mut startup.presenter, &mut startup.queue, make_frame(1));
+        assert_eq!(drain_attached(&mut ui), 1);
+
+        // Occlude the view while another frame arrives on the same refresh.
+        ui.update((0, 0), 1.0);
+        frame::Presenter::present(&mut startup.presenter, &mut startup.queue, make_frame(2));
+        assert_eq!(drain_attached(&mut ui), 0);
+
+        // Restoring visibility without an intervening refresh must still emit
+        // Feedback::Attached once so the paused display link restarts.
+        ui.update((640, 480), 1.0);
+        frame::Presenter::present(&mut startup.presenter, &mut startup.queue, make_frame(3));
+        assert_eq!(drain_attached(&mut ui), 1);
+
+        // Extra frames on the same refresh do not emit duplicate Attached wakes.
+        frame::Presenter::present(&mut startup.presenter, &mut startup.queue, make_frame(4));
+        assert_eq!(drain_attached(&mut ui), 0);
+
+        // Once the woken display link ticks, the deferred frame attaches.
+        ui.refreshed();
+        frame::Presenter::service(&mut startup.presenter, &mut startup.queue, None);
+        assert_eq!(drain_attached(&mut ui), 1);
+        assert_eq!(startup.presenter.display.totals().presents, 2);
     }
 
     // spec: HOST-VIEW-9

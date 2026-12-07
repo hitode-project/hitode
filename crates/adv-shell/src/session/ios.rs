@@ -73,6 +73,7 @@ pub(super) struct MainLoop {
     timer: CFRetained<CFRunLoopTimer>,
     link: Retained<CADisplayLink>,
     clock: Cell<crate::frontend::DisplayLinkHysteresis>,
+    was_allowed: Cell<bool>,
 }
 
 impl MainLoop {
@@ -143,6 +144,7 @@ impl MainLoop {
             timer,
             link,
             clock: Cell::new(Default::default()),
+            was_allowed: Cell::new(true),
         })
     }
 
@@ -160,9 +162,10 @@ impl MainLoop {
         frame: bool,
         allowed: bool,
     ) -> Result<(), String> {
+        let resumed = !self.was_allowed.replace(allowed) && allowed;
         if !allowed {
             self.pause_display_link();
-        } else if frame {
+        } else if frame || resumed {
             let mut clock = self.clock.get();
             let unpause = clock.request();
             self.clock.set(clock);
