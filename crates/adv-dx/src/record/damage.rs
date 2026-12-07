@@ -257,7 +257,7 @@ impl History {
     /// start compares with the previous frame's first; one from an overwrite
     /// with the first later previous generation that began with the same
     /// write, or with nothing.
-    fn start(&mut self, key: u128, bounds: Rect, fresh: bool) {
+    fn start(&mut self, key: u128, bounds: Rect, fresh: bool, sample_base: Option<u128>) {
         let after = self
             .matched
             .iter()
@@ -267,6 +267,17 @@ impl History {
         let found = if fresh {
             (after..self.previous.len())
                 .find(|&j| self.previous[j].entries.first() == Some(&(key, bounds)))
+                .or_else(|| {
+                    let base = sample_base?;
+                    (after..self.previous.len()).find(|&j| {
+                        self.previous[j].entries.first().map(|e| e.1) == Some(bounds)
+                            && self.previous[j]
+                                .observed
+                                .first()
+                                .and_then(Option::as_ref)
+                                .is_some_and(|o| o.samples.base == base)
+                    })
+                })
         } else {
             (!self.previous.is_empty()).then_some(0)
         };
@@ -706,7 +717,8 @@ impl Analysis {
             let history = self.histories.entry(k).or_default();
             let fresh = overwrite && bounds == full;
             if fresh || history.next.is_empty() {
-                history.start(key, bounds, fresh);
+                let sample_base = (!samples.reads.is_empty()).then_some(samples.base);
+                history.start(key, bounds, fresh, sample_base);
             }
             let s = history.next.last_mut().unwrap();
             s.full = full;

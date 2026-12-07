@@ -252,7 +252,7 @@ pub(super) fn execute(
         (front, target.clone())
     } else {
         let target = gpu
-            .target(copy.width, copy.height, false)?
+            .presentation_target(copy.width, copy.height, false)?
             .with_alpha_mode(source.image.alpha_mode());
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
         if let Some(old) = old_target {

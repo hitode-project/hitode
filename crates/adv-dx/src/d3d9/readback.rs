@@ -694,7 +694,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                     return Outcome::Return(UNAVAILABLE);
                 };
                 let guest = format::plane(format, rect_addr, pitch, (rect.w, rect.h));
-                let Some((pixels, upload_pitch)) = format::snapshot(
+                let Some((pixels, upload_pitch)) = format::snapshot_with_hash(
                     env.cpu,
                     gpu,
                     &mut state.upload_admission,
@@ -702,6 +702,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                     (format, rect_addr, pitch),
                     (rect.w, rect.h),
                     (&target.image, rect),
+                    false,
                 ) else {
                     return Outcome::Return(INVALID);
                 };
