@@ -45,6 +45,8 @@
   let scrollTop = remembered.scrollTop;
   /** The game whose detail page is open. */
   let openId = $state<string | null>(library.takeFocus());
+  /** Play the detail-page entrance only when opened from the grid, not when restored by a back transition. */
+  let animateDetail = $state(false);
   let manageId = $state<string | null>(null);
   /** "已从游戏库移除" with undo, shown for a few seconds after a removal. */
   let undoToast = $state(false);
@@ -94,8 +96,18 @@
     removed();
   }
 
-  function removed(deletedFiles = false) {
+  function openDetail(id: string) {
+    animateDetail = true;
+    openId = id;
+  }
+
+  function closeDetail() {
+    animateDetail = false;
     openId = null;
+  }
+
+  function removed(deletedFiles = false) {
+    closeDetail();
     manageId = null;
     undoToast = !deletedFiles;
   }
@@ -114,7 +126,7 @@
   $effect(() => {
     if (!canDismissLibrary) return;
     return nav.onBack(() => {
-      if (current) openId = null;
+      if (current) closeDetail();
       else toggleSearch();
       return true;
     });
@@ -200,7 +212,7 @@
     {@render categories()}
   {/if}
 
-  <main class="grid-wrap" bind:this={grid} onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+  <main class="grid-wrap" class:occluded={!!current} bind:this={grid} onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
     use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
     {#if items.length === 0}
       <div class="none">{t("没有匹配的游戏")}</div>
@@ -227,7 +239,7 @@
           class="card"
           data-id={game.id}
           class:gone={game.offline !== null || blocked}
-          onclick={() => (openId = game.id)}
+          onclick={() => openDetail(game.id)}
           aria-label={game.offline === "disk"
             ? `${game.title}，${t("磁盘未连接")}`
             : blocked
@@ -259,12 +271,12 @@
 {#if current}
   {@const game = current}
   {@const blocked = permissionBlocked(game)}
-  <div class="page" role="dialog" aria-label={t("游戏详情")}>
+  <div class="page" class:animate={animateDetail} role="dialog" aria-label={t("游戏详情")}>
     <div class="pbd {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} aria-hidden="true"></div>
     <div class="pscrim" aria-hidden="true"></div>
     <div class="page-body">
       <div style="display: flex; margin-left: -12px">
-        <button class="icon-btn" onclick={() => (openId = null)} aria-label={t("返回游戏库")}>
+        <button class="icon-btn" onclick={closeDetail} aria-label={t("返回游戏库")}>
           <Icon name="chevron-left" size={22} stroke={1.6} />
         </button>
       </div>
@@ -489,6 +501,9 @@
     overflow: hidden auto;
     padding: 0 20px calc(var(--safe-bottom) + 24px);
   }
+  .grid-wrap.occluded {
+    visibility: hidden;
+  }
   .grid {
     position: relative;
     display: grid;
@@ -643,7 +658,9 @@
     z-index: 5;
     background: var(--bg);
     overflow: hidden;
-    animation: in 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .page.animate {
+    animation: in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   @keyframes in {
     from {
@@ -655,12 +672,18 @@
       opacity: 1;
     }
   }
+  /* Quarter-scale blur scaled up on the GPU matches the 60px ambient glow at ~1/64 the raster cost. */
   .pbd {
     position: absolute;
-    inset: -15% -30% auto -30%;
-    height: 560px;
-    filter: blur(60px) saturate(1.2);
+    left: 50%;
+    top: -15%;
+    width: 40%;
+    height: 140px;
+    transform: translateX(-50%) scale(4);
+    transform-origin: top center;
+    filter: blur(15px) saturate(1.2);
     opacity: 0.8;
+    pointer-events: none;
   }
   .pscrim {
     position: absolute;
@@ -970,7 +993,7 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .page,
+    .page.animate,
     .toast {
       animation: none;
     }
