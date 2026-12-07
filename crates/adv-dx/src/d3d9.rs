@@ -2041,14 +2041,23 @@ fn present(
         return Outcome::Return(INVALID);
     }
     let surface = d.surface;
+    let visible_surface = if copy.is_some() {
+        d.front.unwrap_or(surface)
+    } else {
+        surface
+    };
     let previous = d.boundary;
     let provider = env.ext.get::<State>().provider;
     let (deadline, next_boundary) = if (provider.guest_frame_wait)(env) {
         (None, None)
     } else {
-        let occluded =
-            (provider.visible)(env.ext, &env.sys.objects, parameters.hDeviceWindow, surface)
-                .is_some_and(|visible| !visible);
+        let occluded = (provider.visible)(
+            env.ext,
+            &env.sys.objects,
+            parameters.hDeviceWindow,
+            visible_surface,
+        )
+        .is_some_and(|visible| !visible);
         if parameters.PresentationInterval == 0x80000000 {
             let cap_immediate = !occluded
                 && env.sys.has_frame_pacer()

@@ -879,3 +879,88 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
     assert!(env.ext.get::<Surfaces>().targets.is_empty());
     assert_eq!(frame_pixels(&mut env, &first_snapshot), original);
 }
+
+// spec: GFX-PACE-1
+#[test]
+fn copy_present_uses_published_front_surface_for_visible_pacing() {
+    #[derive(Default)]
+    struct BaseSource {
+        id: Option<u32>,
+    }
+
+    let mut machine = super::super::tests::machine();
+    machine
+        .spawn("present", adv_machine::layout::PARK_ADDR, &[], 0x10000)
+        .unwrap();
+    let mut env = env(&mut machine);
+    install_surfaces(&mut env);
+    env.ext.insert(BaseSource::default());
+    {
+        let state = env.ext.get_mut::<State>();
+        state.provider.present_copy = |ext, surface, damage, gpu| {
+            let surfaces = ext.get_mut::<Surfaces>();
+            let serial = surfaces.serial + 1;
+            let frame =
+                test_support::present(gpu, &surfaces.targets[&surface].image, damage, serial)?;
+            surfaces.frames.push(frame);
+            surfaces.serial = serial;
+            ext.get_mut::<BaseSource>().id = Some(surface);
+            Ok(serial)
+        };
+        // Hidden device window whose published COPY front supplies the
+        // compositor's base image still paces at the guest refresh rate.
+        state.provider.visible = |ext, _, _, surface| {
+            let base = ext.get::<BaseSource>().id;
+            Some(base == Some(surface))
+        };
+    }
+    let (factory, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+    let mut p = parameters();
+    p.PresentationInterval = 0;
+    let input = packet(&mut env, p);
+    let output = packet(&mut env, 0u32);
+    assert!(matches!(
+        create_device(
+            &mut env,
+            GuestPtr::new(factory),
+            0,
+            1,
+            Handle(0x7788),
+            0x24,
+            input,
+            output
+        ),
+        Outcome::Return(0)
+    ));
+    let pointer = output.read(env.cpu).unwrap();
+    let back = device(&env, pointer).unwrap().surface;
+    // Present 1 creates and publishes the COPY front surface.
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            GuestPtr::new(0),
+            GuestPtr::new(0),
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(0)
+    ));
+    let front = device(&env, pointer).unwrap().front.unwrap();
+    assert_ne!(front, back);
+    assert_eq!(env.ext.get::<BaseSource>().id, Some(front));
+    // Present 2 must check `front` (not `back`), seeing visible=true and pacing
+    // to the next 60 Hz boundary.
+    let outcome = present(
+        &mut env,
+        GuestPtr::new(pointer),
+        GuestPtr::new(0),
+        GuestPtr::new(0),
+        Handle(0),
+        GuestPtr::new(0),
+    );
+    assert!(
+        matches!(outcome, Outcome::Block { wait: Wait::Until(at), .. } if at > env.sys.clock.now_us()),
+        "COPY present with hidden HWND whose front is base_source must pace"
+    );
+}

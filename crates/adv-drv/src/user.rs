@@ -49,6 +49,7 @@ const HWND_BOTTOM: u32 = 1;
 const GWL_STYLE: u32 = -16i32 as u32;
 const SWP_SHOWWINDOW: u32 = 0x40;
 const SWP_HIDEWINDOW: u32 = 0x80;
+const WS_VISIBLE: u32 = 0x1000_0000;
 const DESKTOP_CLASS_ATOM: u32 = 32769;
 /// WS_POPUP, WS_CLIPSIBLINGS and WS_CLIPCHILDREN, as explorer creates them.
 const DESKTOP_STYLE: u32 = 0x8600_0000;
@@ -454,6 +455,9 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
             Outcome::call(long, [hwnd, GWL_STYLE], move |env, style| {
                 if let Some(window) = env.ext.get_mut::<Windows>().0.get_mut(&hwnd) {
                     window.style = style.value();
+                    if flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) == 0 {
+                        window.visible = window.style & WS_VISIBLE != 0;
+                    }
                 }
                 project::close_when_ready(env.ext);
                 if let Err(error) = surface::compose(env, None) {
