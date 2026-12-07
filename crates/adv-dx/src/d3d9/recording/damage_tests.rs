@@ -2594,3 +2594,246 @@ fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
         present(&mut f);
     }
 }
+
+#[test]
+// spec: GFX-REC-4 GFX-REC-5 GFX-REC-13
+fn disjoint_moving_quads_under_shared_damage_coalesce_with_identical_pixels() {
+    let mut f = fixture();
+    let d = f.device;
+    let owner = id(&mut f);
+    let count = 24usize;
+    let quad_addr = f.packet([[0u32; 5]; 4 * 24]);
+    let vertex = |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0, 1f32.to_bits(), color];
+    let mut reference = Vec::new();
+    for separate_draws in [true, false] {
+        *frame(&mut env(&mut f), owner) = Recording {
+            separate_draws,
+            general_draws: separate_draws,
+            ..Default::default()
+        };
+        f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+        for (state, value) in [(7, 0), (22, 1), (27, 1), (19, 5), (20, 6)] {
+            f.okay("IDirect3DDevice9::SetRenderState", &[d, state, value]);
+        }
+        for n in 0..3u32 {
+            let before = f.m.ext.get::<State>().frames;
+            for i in 0..count {
+                let x = 1. + ((i % 6) as f32) * 2. + (n as f32) * 0.25;
+                let y = 1. + ((i / 6) as f32) * 2. + (n as f32) * 0.25;
+                let color = 0x60204080 + (i as u32) * 0x00020101;
+                let quad = [
+                    vertex(x, y, color),
+                    vertex(x + 1.5, y, color),
+                    vertex(x, y + 1.5, color),
+                    vertex(x + 1.5, y + 1.5, color),
+                ];
+                f.m.cpu
+                    .write(quad_addr + (i * 80) as u32, bytemuck::cast_slice(&quad))
+                    .unwrap();
+            }
+            f.okay("IDirect3DDevice9::BeginScene", &[d]);
+            clear(&mut f, 0xff101820);
+            for i in 0..count {
+                f.okay(
+                    "IDirect3DDevice9::DrawPrimitiveUP",
+                    &[d, 5, 2, quad_addr + (i * 80) as u32, 20],
+                );
+            }
+            f.okay("IDirect3DDevice9::EndScene", &[d]);
+            let mut e = env(&mut f);
+            let recorded = frame(&mut e, owner);
+            let keys = recorded.core.command_identities.clone();
+            recorded.core.test_plan = Some(Vec::new());
+            present(&mut f);
+            let plan = frame(&mut env(&mut f), owner).core.test_plan.take();
+            let image = f.image(f.back);
+            let pixels = f.pixels(&image);
+            let after = f.m.ext.get::<State>().frames;
+            let gpu_draws = after.gpu_draws - before.gpu_draws;
+            let uncoalesced = after.uncoalesced_gpu_draws - before.uncoalesced_gpu_draws;
+            if separate_draws {
+                assert_eq!(gpu_draws, uncoalesced);
+                reference.push((keys, plan, pixels, uncoalesced));
+            } else {
+                let (exp_keys, exp_plan, exp_pixels, exp_uncoalesced) = &reference[n as usize];
+                assert_eq!(&keys, exp_keys, "keys frame {n}");
+                assert_eq!(&plan, exp_plan, "plan frame {n}");
+                assert_eq!(&pixels, exp_pixels, "pixels frame {n}");
+                assert_eq!(uncoalesced, *exp_uncoalesced, "uncoalesced frame {n}");
+                assert!(
+                    gpu_draws < uncoalesced / 4,
+                    "disjoint quads under shared damage should coalesce: gpu_draws={gpu_draws}, uncoalesced={uncoalesced}"
+                );
+            }
+        }
+    }
+}
+
+// spec: GFX-REC-4 GFX-REC-5
+#[test]
+fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
+    let mut outputs = Vec::new();
+    for verify in [false, true] {
+        let mut f = fixture();
+        f.m.ext.get_mut::<State>().verify_frames = verify;
+        let rt = f.render_target(32, 24, 21);
+        let snapshot = f.render_target(32, 24, 21);
+        let view = Rect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 12,
+        };
+        let full_rt = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 24,
+        };
+        let mut frames = Vec::new();
+        let specs: &[(u32, [f32; 4])] = &[
+            (0xff102030, [0.8, 0.2, 0.1, 0.5]),
+            (0xff102030, [0.8, 0.2, 0.1, 0.5]),
+            (0xff102030, [0.8, 0.2, 0.1, 0.5]),
+            (0xff102030, [0.1, 0.9, 0.2, 0.5]),
+            (0xff102030, [0.1, 0.9, 0.2, 0.5]),
+            (0xff102030, [0.1, 0.9, 0.2, 0.5]),
+            (0xff304050, [0.1, 0.9, 0.2, 0.5]),
+        ];
+        let mut stats = Vec::new();
+        for &(clear_argb, quad_color) in specs {
+            let before = f.m.ext.get::<State>().frames;
+            let owner = id(&mut f);
+            // #0: snapshot previous frame's full padded RT before any writes.
+            let snap_res = {
+                let e = env(&mut f);
+                [rt, snapshot].map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+            };
+            let copy_snap = Operation::Copy {
+                source: f.image(rt),
+                rectangle: full_rt,
+                destination: f.target(snapshot),
+                region: full_rt,
+                filter: Filter::Nearest,
+                resources: snap_res,
+            };
+            assert!(matches!(
+                record(&mut env(&mut f), owner, copy_snap),
+                Outcome::Return(0)
+            ));
+            // #1: partial clear of logical 16x12 view inside 32x24 padded RT.
+            f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, rt]);
+            let clear_op = Operation::Clear {
+                target: f.target(rt),
+                rectangle: view,
+                color: Some([
+                    f64::from((clear_argb >> 16) & 255) / 255.,
+                    f64::from((clear_argb >> 8) & 255) / 255.,
+                    f64::from(clear_argb & 255) / 255.,
+                    1.,
+                ]),
+                depth: None,
+                stencil: None,
+            };
+            assert!(matches!(
+                record(&mut env(&mut f), owner, clear_op),
+                Outcome::Return(0)
+            ));
+            // #2 & #3: draws inside the cleared 16x12 region on the 32x24 RT.
+            let mut q1 = quad(&mut f, 2., [0.2, 0.4, 0.8, 1.]);
+            q1.target = f.target(rt);
+            q1.state.viewport = adv_device::gpu::Viewport {
+                x: 0.,
+                y: 0.,
+                width: 16.,
+                height: 12.,
+                minimum_depth: 0.,
+                maximum_depth: 1.,
+            };
+            record_draw(&mut f, q1);
+            let mut q2 = quad(&mut f, 10., quad_color);
+            q2.target = f.target(rt);
+            q2.state.viewport = adv_device::gpu::Viewport {
+                x: 0.,
+                y: 0.,
+                width: 16.,
+                height: 12.,
+                minimum_depth: 0.,
+                maximum_depth: 1.,
+            };
+            q2.state.blend = Some(adv_device::gpu::Blend {
+                source: adv_device::gpu::Factor::SourceAlpha,
+                destination: adv_device::gpu::Factor::OneMinusSourceAlpha,
+                operation: adv_device::gpu::BlendOp::Add,
+            });
+            record_draw(&mut f, q2);
+            // #4: copy logical 16x12 region from 32x24 RT into 16x12 backbuffer.
+            f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
+            let back = f.back;
+            let back_res = {
+                let e = env(&mut f);
+                [rt, back].map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
+            };
+            let copy_back = Operation::Copy {
+                source: f.image(rt),
+                rectangle: view,
+                destination: f.target(f.back),
+                region: view,
+                filter: Filter::Nearest,
+                resources: back_res,
+            };
+            assert!(matches!(
+                record(&mut env(&mut f), owner, copy_back),
+                Outcome::Return(0)
+            ));
+            present(&mut f);
+            let after = f.m.ext.get::<State>().frames;
+            let damage = f.m.ext.get::<Presents>().damage.last().cloned().flatten();
+            stats.push((
+                after.gpu_draws - before.gpu_draws,
+                after.submissions - before.submissions,
+                after.submitted_pixels - before.submitted_pixels,
+                damage,
+            ));
+            frames.push(latest(&mut f));
+        }
+        if !verify {
+            // Frame 2 (steady static scene): zero GPU draws, zero submissions, empty damage.
+            assert_eq!(stats[2].0, 0, "frame 2 should skip all draws");
+            assert_eq!(stats[2].1, 0, "frame 2 should skip all submissions");
+            assert!(
+                stats[2].3.as_ref().is_some_and(|d| d.is_empty()),
+                "frame 2 backbuffer damage should be empty"
+            );
+            // Frame 3 (only q2 changed): clipped local redraw, far below full 16x12 + 32x24.
+            assert!(
+                stats[3]
+                    .3
+                    .as_ref()
+                    .is_some_and(|d| !d.is_empty() && !d.is_whole()),
+                "frame 3 backbuffer damage should be locally clipped"
+            );
+            // Frame 4 (steady after q2 change): 0 draws on RT, empty backbuffer damage,
+            // and snapshot copy #0 only copies the changed region (not full 32x24 = 768 px).
+            assert_eq!(stats[4].0, 0, "frame 4 should skip all draws");
+            assert!(
+                stats[4].2 < 768,
+                "frame 4 snapshot copy should be clipped to previous frame's change, got {} px",
+                stats[4].2
+            );
+            assert!(
+                stats[4].3.as_ref().is_some_and(|d| d.is_empty()),
+                "frame 4 backbuffer damage should be empty"
+            );
+            // Frame 5 (second steady frame after change): 0 submissions total.
+            assert_eq!(stats[5].0, 0, "frame 5 should skip all draws");
+            assert_eq!(stats[5].1, 0, "frame 5 should skip even snapshot copy");
+            assert!(
+                stats[5].3.as_ref().is_some_and(|d| d.is_empty()),
+                "frame 5 backbuffer damage should be empty"
+            );
+        }
+        outputs.push(frames);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}

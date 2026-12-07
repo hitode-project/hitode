@@ -96,6 +96,7 @@ enum Action<'a> {
 pub(crate) struct Planned<'a, P> {
     pub payload: &'a P,
     pub scissors: Option<SmallVec<[Rect; 8]>>,
+    pub effective_scissors: Option<SmallVec<[Rect; 8]>>,
     pub clear_mask: u8,
     pub node: Option<usize>,
     pub retains_aspects: bool,
@@ -124,21 +125,33 @@ impl<P> Plan<P> {
         let node = recording.nodes[n];
         let clear_mask = recording.passes.clear_mask(n)
             & selected.map_or(7, |keys| keys.iter().fold(0, |mask, key| mask | 1 << key.2));
-        let scissors = if self.clipped {
-            node.and_then(|node| recording.damage.clip(node))
+        let (scissors, effective_scissors) = if self.clipped {
+            let scissors = node
+                .and_then(|node| recording.damage.clip(node))
                 .map(|clips| {
                     clips
                         .iter()
                         .copied()
                         .filter(|&clip| !recording.passes.outside_damage(n, clip))
                         .collect()
-                })
+                });
+            let effective = node
+                .and_then(|node| recording.damage.effective_clip(node))
+                .map(|clips| {
+                    clips
+                        .iter()
+                        .copied()
+                        .filter(|&clip| !recording.passes.outside_damage(n, clip))
+                        .collect()
+                });
+            (scissors, effective)
         } else {
-            None
+            (None, None)
         };
         Some(Planned {
             payload,
             scissors,
+            effective_scissors,
             clear_mask,
             node,
             retains_aspects: recording.passes.retains_aspects(n, selected),
@@ -246,14 +259,14 @@ impl<P> Recording<P> {
                 })
                 .collect(),
         });
-        let destinations: Option<SmallVec<[_; 3]>> =
+        let destinations: Option<SmallVec<[_; 1]>> =
             op.reuse.filter(|r| r.saved.get().is_none()).map(|_| {
                 p.writes
                     .iter()
                     .map(|(key, _)| self.contents.get(key).copied())
                     .collect()
             });
-        let read_versions: SmallVec<[Option<u128>; 4]> = if shared.is_none() {
+        let read_versions: SmallVec<[Option<u128>; 2]> = if shared.is_none() {
             p.reads
                 .iter()
                 .map(|key| self.contents.get(key).copied())
@@ -285,7 +298,7 @@ impl<P> Recording<P> {
             (core.command, core.attachment, None)
         } else {
             key_hashes += 1;
-            let mut command = xxhash_rust::xxh3::Xxh3::new();
+            let mut command = key::SmallXxh3::new();
             p.key.hash(&mut command);
             p.reads.len().hash(&mut command);
             for (&key, &version) in p.reads.iter().zip(&read_versions) {
@@ -422,7 +435,7 @@ impl<P> Recording<P> {
                 if !verify && !self.partial && self.cursor.ops == 0 {
                     plan.dead_passes = self.passes.plan();
                 }
-                plan.promotions = self.damage.plan(self.last.is_none(), slot);
+                plan.promotions = self.damage.plan(self.last.is_none(), slot, &self.contents);
                 self.output_slot = Some(slot);
                 #[cfg(test)]
                 if let Some(plan) = &mut self.test_plan {

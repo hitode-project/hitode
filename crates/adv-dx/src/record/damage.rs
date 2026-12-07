@@ -74,15 +74,23 @@ fn recycle_region(pool: &mut Vec<Region>, region: Region) {
 fn size(r: Rect) -> (u32, u32) {
     (r.x + r.w, r.y + r.h)
 }
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.empty()
+        || (!outer.empty()
+            && inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.x.saturating_add(inner.w) <= outer.x.saturating_add(outer.w)
+            && inner.y.saturating_add(inner.h) <= outer.y.saturating_add(outer.h))
+}
 #[derive(Clone, Default)]
 struct Samples {
     base: u128,
-    reads: SmallVec<[Sample; 4]>,
+    reads: SmallVec<[Sample; 1]>,
 }
 #[derive(Clone)]
 struct Sample {
     source: Content,
-    mappings: SmallVec<[sampling::Mapping; 2]>,
+    mappings: Vec<sampling::Mapping>,
     version: u128,
 }
 /// The generation and number of writes visible to a read.
@@ -106,7 +114,7 @@ struct Generation {
 
 struct Observed {
     samples: Samples,
-    prefixes: SmallVec<[Option<Prefix>; 4]>,
+    prefixes: SmallVec<[Option<Prefix>; 2]>,
 }
 
 /// One generation of a content: its writes from a proven overwrite (or the
@@ -127,8 +135,45 @@ struct Sequence {
     slot: u128,
     independent: bool,
     initial: u128,
+    /// Bounded set of `(entry_index, rect)` overwrites (clears, copies, uploads)
+    /// recorded in this generation, proving pixels inside `rect` do not depend
+    /// on `initial` after `entry_index`.
+    overwrites: SmallVec<[(usize, Rect); 1]>,
 }
 impl Sequence {
+    fn record_overwrite(&mut self, index: usize, bounds: Rect) {
+        if bounds.empty()
+            || self
+                .overwrites
+                .iter()
+                .any(|&(_, r)| rect_contains(r, bounds))
+        {
+            return;
+        }
+        if self.overwrites.len() < 8 {
+            self.overwrites.push((index, bounds));
+            return;
+        }
+        let area = u64::from(bounds.w) * u64::from(bounds.h);
+        if let Some((slot, &(_, smallest))) = self
+            .overwrites
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, r))| u64::from(r.w) * u64::from(r.h))
+            && area > u64::from(smallest.w) * u64::from(smallest.h)
+        {
+            self.overwrites[slot] = (index, bounds);
+        }
+    }
+
+    pub(super) fn covers_before(&self, len: usize, rect: Rect) -> bool {
+        rect.empty()
+            || self
+                .overwrites
+                .iter()
+                .any(|&(idx, r)| idx < len && rect_contains(r, rect))
+    }
+
     fn index(&mut self) {
         self.index.extend(
             self.entries
@@ -161,6 +206,7 @@ impl Sequence {
         self.slot = 0;
         self.independent = false;
         self.initial = 0;
+        self.overwrites.clear();
     }
 }
 static EMPTY: std::sync::LazyLock<Sequence> = std::sync::LazyLock::new(Sequence::default);
@@ -180,6 +226,12 @@ struct History {
     stale: HashMap<u128, Region>,
     serial: u64,
     seen: u64,
+    /// Proven pixel difference from `settled_from` to `settled_to` at the end
+    /// of the last settled frame, for reads occurring before this content's
+    /// first write in the next frame.
+    settled_from: Option<u128>,
+    settled_to: Option<u128>,
+    settled_changed: Option<Region>,
 }
 impl History {
     fn current(&self) -> Option<&Sequence> {
@@ -226,7 +278,8 @@ impl History {
         key: u128,
         bounds: Rect,
         samples: Samples,
-        prefixes: SmallVec<[Option<Prefix>; 4]>,
+        prefixes: SmallVec<[Option<Prefix>; 2]>,
+        region_overwrite: bool,
     ) {
         let previous = self
             .matched
@@ -271,6 +324,10 @@ impl History {
         } else {
             s.observed.push(None);
         }
+        let entry_index = s.entries.len();
+        if region_overwrite {
+            s.record_overwrite(entry_index, bounds);
+        }
         s.entries.push((key, bounds));
     }
     /// After every generation's change: what the final version changed since
@@ -278,12 +335,13 @@ impl History {
     #[cfg(test)]
     fn settle(&mut self, force: bool, last: Region) -> (Region, Region) {
         let mut pool = Vec::new();
-        self.settle_with_pool(force, last, &mut pool)
+        self.settle_with_pool(force, last, None, &mut pool)
     }
     fn settle_with_pool(
         &mut self,
         force: bool,
         last: Region,
+        version: Option<u128>,
         pool: &mut Vec<Region>,
     ) -> (Region, Region) {
         let next = self.next.last().unwrap();
@@ -297,6 +355,19 @@ impl History {
             recycle_region(pool, last);
             take_region(pool, size, true)
         };
+        let prev_to = self.settled_to;
+        let valid_settled = compared
+            && prev_to.is_some_and(|from| {
+                version.is_some() && (self.next[0].independent || self.next[0].initial == from)
+            });
+        if let Some(old_region) = self.settled_changed.take() {
+            recycle_region(pool, old_region);
+        }
+        self.settled_from = valid_settled.then_some(prev_to).flatten();
+        self.settled_to = version;
+        if valid_settled {
+            self.settled_changed = Some(changed.clone());
+        }
         self.serial += 1;
         for stale in self.stale.values_mut() {
             stale.union(&changed);
@@ -329,22 +400,23 @@ impl History {
 type Write = (Content, u128, Rect, Rect, u128, bool);
 #[derive(Clone)]
 pub(crate) struct Record {
-    writes: SmallVec<[Write; 3]>,
+    writes: SmallVec<[Write; 1]>,
     /// What the write's pixels read from each source: a proven mapping, or
     /// the whole source.
-    demands: SmallVec<[(Content, Option<sampling::Mapping>); 4]>,
+    demands: SmallVec<[(Content, Option<sampling::Mapping>); 1]>,
     bounds: Rect,
     view: Rect,
     upload: bool,
     clear: bool,
+    region_overwrite: bool,
 }
 pub(crate) struct Saved {
     record: Record,
-    samples: SmallVec<[Samples; 3]>,
+    samples: SmallVec<[Samples; 1]>,
 }
 /// Per write, the key and sampled base that depend on the version a draw
 /// retains from its destination.
-pub(crate) type Keys = SmallVec<[(u128, u128); 3]>;
+pub(crate) type Keys = SmallVec<[(u128, u128); 1]>;
 
 /// Scissors per write. A draw spanning several distant changes is submitted
 /// once per scissor it meets; past this many, coarser cells merge them.
@@ -377,6 +449,9 @@ pub(crate) struct Analysis {
     /// What each write executes, as disjoint scissors in its view; `None`
     /// executes it whole (GFX-REC-5).
     clips: schedule::Clips,
+    /// Unclipped group scissors intersecting each write's bounds, for draw
+    /// coalescing without changing rasterized pixels (GFX-REC-13).
+    effective_clips: schedule::Clips,
     /// The cells each slot executes this frame.
     pub execution: HashMap<u128, Region>,
     /// What each slot's color changed.
@@ -450,10 +525,12 @@ impl Analysis {
         (nodes, histories)
     }
 
-    pub fn written(&self, content: &Content) -> bool {
+    /// Whether `content` has an active frame history or a settled previous-frame
+    /// diff that can prove local sampling changes.
+    pub fn tracked_source(&self, content: &Content) -> bool {
         self.histories
             .get(content)
-            .is_some_and(|h| !h.next.is_empty())
+            .is_some_and(|h| !h.next.is_empty() || h.settled_changed.is_some())
     }
     pub fn record(
         &mut self,
@@ -481,6 +558,7 @@ impl Analysis {
             view: p.view,
             upload: p.kind == Kind::Upload,
             clear: p.kind == Kind::Clear,
+            region_overwrite: p.kind != Kind::Draw,
         };
         let mut observations = SmallVec::new();
         let mut keys = Keys::new();
@@ -552,8 +630,11 @@ impl Analysis {
         } else {
             p.attachment.unwrap().0
         };
-        let independent =
-            (overwrite && p.bounds.clipped(full) == full) || current.is_some_and(|s| s.independent);
+        let bounds = p.bounds.clipped(full);
+        let covered = current.is_some_and(|s| s.covers_before(s.entries.len(), bounds));
+        let independent = (overwrite && bounds == full)
+            || current.is_some_and(|s| s.independent)
+            || (p.kind == Kind::Draw && covered);
         let retained =
             (p.kind == Kind::Draw && !independent).then(|| contents.get(&k).copied().unwrap_or(0));
         (
@@ -585,7 +666,7 @@ impl Analysis {
     fn install(
         &mut self,
         record: Record,
-        samples: SmallVec<[Samples; 3]>,
+        samples: SmallVec<[Samples; 1]>,
         slot: u128,
         contents: &Contents,
     ) {
@@ -603,20 +684,21 @@ impl Analysis {
         let mut generations = SmallVec::new();
         // Reads of all aspects precede this command's writes, including a
         // color write that also updates the depth or stencil it tests.
-        let mut prefixes: [SmallVec<[Option<Prefix>; 4]>; 3] =
-            [SmallVec::new(), SmallVec::new(), SmallVec::new()];
-        for (samples, prefixes) in samples.iter().zip(&mut prefixes) {
-            *prefixes = samples
-                .reads
-                .iter()
-                .map(|r| {
-                    let h = self.histories.get(&r.source)?;
-                    Some(Prefix {
-                        forward: h.next.last()?.forward,
-                        len: h.next.last()?.entries.len(),
+        let mut prefixes: SmallVec<[SmallVec<[Option<Prefix>; 2]>; 1]> =
+            SmallVec::with_capacity(samples.len());
+        for s in &samples {
+            prefixes.push(
+                s.reads
+                    .iter()
+                    .map(|r| {
+                        let h = self.histories.get(&r.source)?;
+                        Some(Prefix {
+                            forward: h.next.last()?.forward,
+                            len: h.next.last()?.entries.len(),
+                        })
                     })
-                })
-                .collect();
+                    .collect(),
+            );
         }
         for ((&(k, key, bounds, full, shape, overwrite), prefixes), samples) in
             record.writes.iter().zip(prefixes).zip(samples)
@@ -640,7 +722,7 @@ impl Analysis {
                 }
             }
             let forward = s.forward;
-            history.record(key, bounds, samples, prefixes);
+            history.record(key, bounds, samples, prefixes, record.region_overwrite);
             let generation = history.next.len() - 1;
             generations.push(Generation {
                 index: generation,
@@ -667,7 +749,7 @@ impl Analysis {
     }
     /// Plans the frame; returns whole-chain promotions for intermediate
     /// external reads and late demands, respectively.
-    pub fn plan(&mut self, force: bool, output: u128) -> [u64; 2] {
+    pub fn plan(&mut self, force: bool, output: u128, contents: &Contents) -> [u64; 2] {
         if self.planned {
             return [0; 2];
         }
@@ -704,7 +786,12 @@ impl Analysis {
             let last_change = self.forward_scratch.results[h.next[last].forward]
                 .take()
                 .unwrap();
-            let (changed, redraw) = h.settle_with_pool(force, last_change, &mut self.region_pool);
+            let (changed, redraw) = h.settle_with_pool(
+                force,
+                last_change,
+                contents.get(content).copied(),
+                &mut self.region_pool,
+            );
             h.seen = self.epoch;
             if content.2 == 0 {
                 match self.changed.entry(slot) {
@@ -729,6 +816,7 @@ impl Analysis {
             &self.done,
             &self.stale_scratch,
             &mut self.clips,
+            &mut self.effective_clips,
             &mut self.schedule_scratch,
             &mut self.region_pool,
         );
@@ -736,8 +824,13 @@ impl Analysis {
             recycle_region(&mut self.region_pool, region);
         }
         let diagnose = trace::capturing();
+        let mut whole_slots: SmallVec<[u128; 4]> = SmallVec::new();
+        let mut last_single_clip: Option<(u128, Rect)> = None;
         for (i, node) in self.nodes.iter().enumerate() {
             if node.slot != output && !diagnose {
+                continue;
+            }
+            if whole_slots.contains(&node.slot) {
                 continue;
             }
             let view = node.record.view;
@@ -752,12 +845,26 @@ impl Analysis {
                 .any(|w| self.done.contains(&(i, w.0)));
             match self.clips.get(i).filter(|_| !early) {
                 Some(Some(parts)) => {
-                    for &p in parts {
-                        r.add(p.into());
+                    if let [only] = parts.as_slice() {
+                        if last_single_clip != Some((node.slot, *only)) {
+                            r.add((*only).into());
+                            last_single_clip = Some((node.slot, *only));
+                        }
+                    } else {
+                        for &p in parts {
+                            r.add(p.into());
+                        }
+                        last_single_clip = None;
                     }
                 }
-                _ if node.record.upload => r.add(node.record.bounds.into()),
-                _ => r.reset(r.size(), true),
+                _ if node.record.upload => {
+                    r.add(node.record.bounds.into());
+                    last_single_clip = None;
+                }
+                _ => {
+                    r.reset(r.size(), true);
+                    whole_slots.push(node.slot);
+                }
             }
         }
         self.planned = true;
@@ -770,6 +877,10 @@ impl Analysis {
     /// The scissors write `n` of the frame executes in; `None` runs it whole.
     pub fn clip(&self, n: usize) -> Option<&[Rect]> {
         self.clips.get(n)?.as_deref()
+    }
+    /// The unclipped group scissors intersecting write `n`'s bounds; `None` runs it whole.
+    pub fn effective_clip(&self, n: usize) -> Option<&[Rect]> {
+        self.effective_clips.get(n)?.as_deref()
     }
     /// Counts only successful submissions, including writes before Present.
     pub fn submitted(&mut self, n: usize, rect: Rect, aspects: u8, vertices: u64) -> bool {
@@ -911,6 +1022,11 @@ impl Analysis {
         for h in self.histories.values_mut() {
             if !self.planned && !h.next.is_empty() {
                 h.replace_previous();
+                h.settled_from = None;
+                h.settled_to = None;
+                if let Some(region) = h.settled_changed.take() {
+                    recycle_region(&mut self.region_pool, region);
+                }
             } else {
                 h.recycle_next();
             }
@@ -918,6 +1034,7 @@ impl Analysis {
         }
         self.forward_len = 0;
         self.clips.clear();
+        self.effective_clips.clear();
         for (_, region) in self.changed.drain() {
             recycle_region(&mut self.region_pool, region);
         }

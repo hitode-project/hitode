@@ -143,17 +143,21 @@ pub(super) fn flush_bound(
     device_ptr: u32,
     then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
 ) -> Outcome {
-    let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, device_ptr)
-        .filter(|_| device(env, device_ptr).is_some())
-    else {
+    if env
+        .ext
+        .try_get::<PendingDirty>()
+        .is_none_or(|p| p.0.is_empty())
+    {
+        return then(env);
+    }
+    let Some((owner, d)) = device_with_id(env, device_ptr) else {
         return then(env);
     };
     if !has_pending(env, owner) {
         return then(env);
     }
     let mut to_flush = Vec::new();
-    if let Some(d) = device(env, device_ptr) {
+    {
         let hot = d.hot.borrow();
         let bound = std::iter::once(hot.texture).chain(hot.shaders.textures[1..].iter().copied());
         for tex_id in bound.flatten() {

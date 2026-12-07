@@ -10,9 +10,9 @@ pub(crate) struct Effects {
     barrier: bool,
     clear: bool,
     draw_bounds: Option<adv_device::surface::Rect>,
-    reads: SmallVec<[Content; 4]>,
-    read_versions: smallvec::SmallVec<[Option<u128>; 4]>,
-    writes: SmallVec<[(Content, bool); 3]>,
+    reads: SmallVec<[Content; 2]>,
+    read_versions: smallvec::SmallVec<[Option<u128>; 2]>,
+    writes: SmallVec<[(Content, bool); 1]>,
 }
 #[derive(Default)]
 pub(crate) struct Plan {
@@ -25,9 +25,9 @@ impl Plan {
     pub fn record(
         &mut self,
         kind: Kind,
-        reads: SmallVec<[Content; 4]>,
-        read_versions: smallvec::SmallVec<[Option<u128>; 4]>,
-        writes: SmallVec<[(Content, bool); 3]>,
+        reads: SmallVec<[Content; 2]>,
+        read_versions: smallvec::SmallVec<[Option<u128>; 2]>,
+        writes: SmallVec<[(Content, bool); 1]>,
         bounds: adv_device::surface::Rect,
         retain: bool,
     ) -> Option<Effects> {
@@ -62,7 +62,7 @@ impl Plan {
     }
     #[cfg(feature = "d3d9-counters")]
     pub fn bytes(reads: usize) -> usize {
-        let spill = if reads > 4 {
+        let spill = if reads > 2 {
             reads * (std::mem::size_of::<Content>() + std::mem::size_of::<Option<u128>>())
         } else {
             0

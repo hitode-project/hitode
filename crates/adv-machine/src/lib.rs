@@ -360,6 +360,18 @@ impl Sys {
         self.publish_split();
     }
 
+    /// Whether a host display frame clock is attached (`PROC-CLOCK-4`).
+    pub fn has_frame_pacer(&self) -> bool {
+        self.frame_pacer.is_some()
+    }
+
+    /// Whether the attached host frame clock reports a held key or mouse button.
+    pub fn frame_pacer_input_held(&self) -> bool {
+        self.frame_pacer
+            .as_ref()
+            .is_some_and(|pacer| pacer.input_held())
+    }
+
     /// Install an observer invoked once at every committed frame boundary.
     pub fn set_frame_observer(&mut self, observer: Option<Arc<dyn Fn(FrameWork) + Send + Sync>>) {
         self.frame_observer = observer;

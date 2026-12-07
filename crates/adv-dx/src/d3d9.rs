@@ -1388,6 +1388,12 @@ fn device<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Device> {
         _ => None,
     }
 }
+fn device_with_id<'a>(env: &'a Env<'_>, pointer: u32) -> Option<(Id, &'a Device)> {
+    match com(env).resolve_alias::<Payload>(&env.sys.objects, pointer)? {
+        (id, Payload::Device(d)) => Some((id, d)),
+        _ => None,
+    }
+}
 fn creation_environment(
     cpu: &mut dyn adv_cpu::backend::Guest,
     preserve: bool,
@@ -2035,31 +2041,60 @@ fn present(
         return Outcome::Return(INVALID);
     }
     let surface = d.surface;
+    let visible_surface = if copy.is_some() {
+        d.front.unwrap_or(surface)
+    } else {
+        surface
+    };
     let previous = d.boundary;
     let provider = env.ext.get::<State>().provider;
-    let deadline = if (provider.guest_frame_wait)(env) {
-        None
+    let (deadline, next_boundary) = if (provider.guest_frame_wait)(env) {
+        (None, None)
     } else {
-        let occluded =
-            (provider.visible)(env.ext, &env.sys.objects, parameters.hDeviceWindow, surface)
-                .is_some_and(|visible| !visible);
-        match pacing::deadline(
-            env.sys.clock.now_us(),
-            parameters.PresentationInterval,
-            (provider.display)(env.ext).2,
-            occluded,
-            (provider.vsync)(env.ext),
-            previous,
-        ) {
-            Ok(deadline) => deadline,
-            Err(()) => return Outcome::Return(UNAVAILABLE),
+        let occluded = (provider.visible)(
+            env.ext,
+            &env.sys.objects,
+            parameters.hDeviceWindow,
+            visible_surface,
+        )
+        .is_some_and(|visible| !visible);
+        if parameters.PresentationInterval == 0x80000000 {
+            let cap_immediate = !occluded
+                && env.sys.has_frame_pacer()
+                && !env.sys.frame_pacer_input_held()
+                && !(provider.fast_forward)(env.ext);
+            if cap_immediate {
+                match pacing::immediate_slot(
+                    env.sys.clock.now_us(),
+                    (provider.display)(env.ext).2,
+                    (provider.vsync)(env.ext),
+                    previous,
+                ) {
+                    Ok(pair) => pair,
+                    Err(()) => return Outcome::Return(UNAVAILABLE),
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            match pacing::deadline(
+                env.sys.clock.now_us(),
+                parameters.PresentationInterval,
+                (provider.display)(env.ext).2,
+                occluded,
+                (provider.vsync)(env.ext),
+                previous,
+            ) {
+                Ok(deadline) => (deadline, deadline),
+                Err(()) => return Outcome::Return(UNAVAILABLE),
+            }
         }
     };
     let id = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
-        d.boundary = deadline;
+        d.boundary = next_boundary;
     }
     if device(env, this.addr()).unwrap().gpu_lost {
         return Outcome::Return(DEVICE_LOST);

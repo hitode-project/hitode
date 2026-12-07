@@ -77,14 +77,27 @@ impl Region {
     /// Clears all cells touched by `rect`.
     pub fn remove(&mut self, rect: Rect) {
         if let Some((x0, x1, y0, y1)) = self.span(rect) {
-            for y in y0..y1 {
-                let row = &mut self.bits[y as usize * self.stride..][..self.stride];
-                let mut x = x0 as usize;
-                while x < x1 as usize {
-                    let word = x / 64;
-                    let end = (x1 as usize).min((word + 1) * 64);
-                    row[word] &= !mask(x % 64, end - word * 64);
-                    x = end;
+            let (w0, w1, first, last) = word_span(x0, x1);
+            let stride = self.stride;
+            if w0 == w1 {
+                let clear = !first;
+                let mut idx = y0 as usize * stride + w0;
+                for _ in y0..y1 {
+                    self.bits[idx] &= clear;
+                    idx += stride;
+                }
+            } else {
+                let clear_first = !first;
+                let clear_last = !last;
+                let mut row_start = y0 as usize * stride;
+                for _ in y0..y1 {
+                    let row = &mut self.bits[row_start..row_start + stride];
+                    row[w0] &= clear_first;
+                    if w0 + 1 < w1 {
+                        row[w0 + 1..w1].fill(0);
+                    }
+                    row[w1] &= clear_last;
+                    row_start += stride;
                 }
             }
         }
@@ -98,18 +111,37 @@ impl Region {
     fn add_cells<const TRACK: bool>(&mut self, rect: Rect) -> bool {
         let mut changed = false;
         if let Some((x0, x1, y0, y1)) = self.span(rect) {
-            for y in y0..y1 {
-                let row = &mut self.bits[y as usize * self.stride..][..self.stride];
-                let mut x = x0 as usize;
-                while x < x1 as usize {
-                    let word = x / 64;
-                    let end = (x1 as usize).min(word * 64 + 64);
-                    let bits = mask(x % 64, end - word * 64);
+            let (w0, w1, first, last) = word_span(x0, x1);
+            let stride = self.stride;
+            if w0 == w1 {
+                let mut idx = y0 as usize * stride + w0;
+                for _ in y0..y1 {
+                    let word = &mut self.bits[idx];
                     if TRACK {
-                        changed |= row[word] & bits != bits;
+                        changed |= *word & first != first;
                     }
-                    row[word] |= bits;
-                    x = end;
+                    *word |= first;
+                    idx += stride;
+                }
+            } else {
+                let mut row_start = y0 as usize * stride;
+                for _ in y0..y1 {
+                    let row = &mut self.bits[row_start..row_start + stride];
+                    if TRACK {
+                        changed |= row[w0] & first != first;
+                    }
+                    row[w0] |= first;
+                    for word in &mut row[w0 + 1..w1] {
+                        if TRACK {
+                            changed |= *word != !0;
+                        }
+                        *word = !0;
+                    }
+                    if TRACK {
+                        changed |= row[w1] & last != last;
+                    }
+                    row[w1] |= last;
+                    row_start += stride;
                 }
             }
         }
@@ -136,19 +168,43 @@ impl Region {
         let Some((_, right, _, bottom)) = self.span(rect) else {
             return false;
         };
-        let (x1, y1) = (x1.min(right) as usize, y1.min(bottom));
+        let (x1, y1) = (x1.min(right), y1.min(bottom));
+        if x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        let (w0, w1, first, last) = word_span(x0, x1);
+        let self_stride = self.stride;
+        let other_stride = other.stride;
         let mut changed = false;
-        for y in y0..y1 {
-            let start = y as usize * self.stride;
-            let source = other.row(y);
-            let mut x = x0 as usize;
-            while x < x1 {
-                let word = x / 64;
-                let end = x1.min((word + 1) * 64);
-                let bits = source[word] & mask(x % 64, end - word * 64);
-                changed |= self.bits[start + word] & bits != bits;
-                self.bits[start + word] |= bits;
-                x = end;
+        if w0 == w1 {
+            let mut dst = y0 as usize * self_stride + w0;
+            let mut src = y0 as usize * other_stride + w0;
+            for _ in y0..y1 {
+                let bits = other.bits[src] & first;
+                changed |= self.bits[dst] & bits != bits;
+                self.bits[dst] |= bits;
+                dst += self_stride;
+                src += other_stride;
+            }
+        } else {
+            let mut dst_row = y0 as usize * self_stride;
+            let mut src_row = y0 as usize * other_stride;
+            for _ in y0..y1 {
+                let dst = &mut self.bits[dst_row..dst_row + self_stride];
+                let src = &other.bits[src_row..src_row + other_stride];
+                let bits = src[w0] & first;
+                changed |= dst[w0] & bits != bits;
+                dst[w0] |= bits;
+                for w in w0 + 1..w1 {
+                    let bits = src[w];
+                    changed |= dst[w] & bits != bits;
+                    dst[w] |= bits;
+                }
+                let bits = src[w1] & last;
+                changed |= dst[w1] & bits != bits;
+                dst[w1] |= bits;
+                dst_row += self_stride;
+                src_row += other_stride;
             }
         }
         changed
@@ -159,20 +215,31 @@ impl Region {
         let Some((x0, x1, y0, y1)) = self.span(rect) else {
             return true;
         };
-        (y0..y1).all(|y| {
-            let row = self.row(y);
-            let mut x = x0 as usize;
-            while x < x1 as usize {
-                let word = x / 64;
-                let end = (x1 as usize).min((word + 1) * 64);
-                let bits = mask(x % 64, end - word * 64);
-                if row[word] & bits != bits {
+        let (w0, w1, first, last) = word_span(x0, x1);
+        let stride = self.stride;
+        if w0 == w1 {
+            let mut idx = y0 as usize * stride + w0;
+            for _ in y0..y1 {
+                if self.bits[idx] & first != first {
                     return false;
                 }
-                x = end;
+                idx += stride;
             }
             true
-        })
+        } else {
+            let mut row_start = y0 as usize * stride;
+            for _ in y0..y1 {
+                let row = &self.bits[row_start..row_start + stride];
+                if row[w0] & first != first
+                    || row[w0 + 1..w1].iter().any(|&w| w != !0)
+                    || row[w1] & last != last
+                {
+                    return false;
+                }
+                row_start += stride;
+            }
+            true
+        }
     }
 
     /// Keeps only the cells `other` marks too. A region of another size
@@ -190,19 +257,31 @@ impl Region {
         let Some((x0, x1, y0, y1)) = self.span(rect) else {
             return false;
         };
-        (y0..y1).any(|y| {
-            let row = self.row(y);
-            let mut x = x0 as usize;
-            while x < x1 as usize {
-                let word = x / 64;
-                let end = (x1 as usize).min(word * 64 + 64);
-                if row[word] & mask(x % 64, end - word * 64) != 0 {
+        let (w0, w1, first, last) = word_span(x0, x1);
+        let stride = self.stride;
+        if w0 == w1 {
+            let mut idx = y0 as usize * stride + w0;
+            for _ in y0..y1 {
+                if self.bits[idx] & first != 0 {
                     return true;
                 }
-                x = end;
+                idx += stride;
             }
             false
-        })
+        } else {
+            let mut row_start = y0 as usize * stride;
+            for _ in y0..y1 {
+                let row = &self.bits[row_start..row_start + stride];
+                if row[w0] & first != 0
+                    || row[w0 + 1..w1].iter().any(|&w| w != 0)
+                    || row[w1] & last != 0
+                {
+                    return true;
+                }
+                row_start += stride;
+            }
+            false
+        }
     }
 
     /// The smallest rectangle covering every marked cell, clipped to the image.
@@ -368,6 +447,22 @@ impl Region {
             w: (x1 * CELL).min(self.size.0) - x,
             h: (y1 * CELL).min(self.size.1) - y,
         }
+    }
+}
+
+#[inline]
+fn word_span(x0: u32, x1: u32) -> (usize, usize, u64, u64) {
+    let x0 = x0 as usize;
+    let x1 = x1 as usize;
+    let w0 = x0 / 64;
+    let w1 = (x1 - 1) / 64;
+    if w0 == w1 {
+        let m = mask(x0 % 64, x1 - w0 * 64);
+        (w0, w1, m, m)
+    } else {
+        let first = mask(x0 % 64, 64);
+        let last = mask(0, x1 - w1 * 64);
+        (w0, w1, first, last)
     }
 }
 

@@ -110,13 +110,77 @@ impl Default for NamespaceState {
     }
 }
 
+/// Counts aliases per namespace inline for the common single-namespace case.
+#[derive(Default)]
+struct NamespaceCounts {
+    primary: Option<(u32, usize)>,
+    extra: Vec<(u32, usize)>,
+}
+
+impl NamespaceCounts {
+    fn single(ns: u32) -> Self {
+        Self {
+            primary: Some((ns, 1)),
+            extra: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, ns: u32) -> bool {
+        if let Some((p, _)) = self.primary
+            && p == ns
+        {
+            return true;
+        }
+        self.extra.iter().any(|&(k, _)| k == ns)
+    }
+
+    fn increment(&mut self, ns: u32) {
+        if let Some((p, count)) = &mut self.primary {
+            if *p == ns {
+                *count += 1;
+                return;
+            }
+        } else {
+            self.primary = Some((ns, 1));
+            return;
+        }
+        if let Some((_, count)) = self.extra.iter_mut().find(|(k, _)| *k == ns) {
+            *count += 1;
+        } else {
+            self.extra.push((ns, 1));
+        }
+    }
+
+    fn decrement(&mut self, ns: u32) {
+        if let Some((p, count)) = &mut self.primary
+            && *p == ns
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.primary = self.extra.pop();
+            }
+            return;
+        }
+        let pos = self
+            .extra
+            .iter()
+            .position(|&(k, _)| k == ns)
+            .expect("namespace alias count underflow");
+        self.extra[pos].1 -= 1;
+        if self.extra[pos].1 == 0 {
+            self.extra.swap_remove(pos);
+        }
+    }
+}
+
 struct Entry {
     value: Object,
     waiters: Vec<crate::CtxId>,
     owners: u32,
     aliases: u32,
     /// Counts aliases per namespace, so iteration yields each payload once.
-    namespaces: BTreeMap<u32, usize>,
+    namespaces: NamespaceCounts,
     /// Stable identity for the legacy default-namespace interface.
     kernel_identity: Option<Handle>,
     /// Context currently indexed for thread-exit or mutex-abandonment wakeups.
@@ -386,7 +450,7 @@ impl Objects {
                 waiters: Vec::new(),
                 owners: 0,
                 aliases: 1,
-                namespaces: BTreeMap::from([(ns, 1)]),
+                namespaces: NamespaceCounts::single(ns),
                 kernel_identity,
                 indexed_context,
             },
@@ -415,7 +479,7 @@ impl Objects {
         }
         let entry = self.entries.get_mut(&id).unwrap();
         entry.aliases += 1;
-        *entry.namespaces.entry(ns).or_default() += 1;
+        entry.namespaces.increment(ns);
         if ns == 0 && entry.kernel_identity.is_none() {
             entry.kernel_identity = Some(alias);
             self.kernel_identities.insert(alias, id);
@@ -529,7 +593,7 @@ impl Objects {
                 waiters: Vec::new(),
                 owners: 1,
                 aliases: 0,
-                namespaces: BTreeMap::new(),
+                namespaces: NamespaceCounts::default(),
                 kernel_identity: None,
                 indexed_context: None,
             },
@@ -582,6 +646,38 @@ impl Objects {
         }
     }
 
+    /// Borrow a payload owned by `id` if it has at least one live alias in `ns`.
+    pub fn owned_in<T: Any>(&self, ns: Namespace, id: Identity<T>) -> Option<&T> {
+        let ns = self.namespace_id(ns)?;
+        if id.table != self.table {
+            return None;
+        }
+        let entry = self.entries.get(&id.id)?;
+        if !entry.namespaces.contains(ns) {
+            return None;
+        }
+        match &entry.value {
+            Object::Host(value) => value.downcast_ref(),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrow a payload owned by `id` if it has at least one live alias in `ns`.
+    pub fn owned_in_mut<T: Any>(&mut self, ns: Namespace, id: Identity<T>) -> Option<&mut T> {
+        let ns = self.namespace_id(ns)?;
+        if id.table != self.table {
+            return None;
+        }
+        let entry = self.entries.get_mut(&id.id)?;
+        if !entry.namespaces.contains(ns) {
+            return None;
+        }
+        match &mut entry.value {
+            Object::Host(value) => value.downcast_mut(),
+            _ => None,
+        }
+    }
+
     /// Bind a specified alias, retaining the payload. Existing aliases are never
     /// overwritten. A guest pointer may be an alias in a nondefault namespace.
     pub fn bind_alias<T: Any>(&mut self, ns: Namespace, alias: u32, id: Identity<T>) -> bool {
@@ -628,11 +724,7 @@ impl Objects {
         self.namespaces.get_mut(&ns).unwrap().aliases -= 1;
         let entry = self.entries.get_mut(&id).unwrap();
         entry.aliases -= 1;
-        let count = entry.namespaces.get_mut(&ns).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            entry.namespaces.remove(&ns);
-        }
+        entry.namespaces.decrement(ns);
         Some(self.take_unreferenced(id))
     }
 
@@ -656,7 +748,7 @@ impl Objects {
     pub fn hosts_in<T: Any>(&self, ns: Namespace) -> impl Iterator<Item = (Identity<T>, &T)> {
         let ns = self.namespace_id(ns);
         self.entries.iter().filter_map(move |(&id, entry)| {
-            if !entry.namespaces.contains_key(&ns?) {
+            if !entry.namespaces.contains(ns?) {
                 return None;
             }
             match &entry.value {
@@ -673,7 +765,7 @@ impl Objects {
         let ns = self.namespace_id(ns);
         let table = self.table;
         self.entries.iter_mut().filter_map(move |(&id, entry)| {
-            if !entry.namespaces.contains_key(&ns?) {
+            if !entry.namespaces.contains(ns?) {
                 return None;
             }
             match &mut entry.value {

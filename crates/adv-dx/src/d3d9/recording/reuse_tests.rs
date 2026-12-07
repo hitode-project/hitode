@@ -684,3 +684,83 @@ fn a_changed_destination_keeps_the_preparation_of_later_draws() {
         }
     }
 }
+
+#[test]
+// spec: GFX-REC-11
+fn mixed_target_rests_churning_up_bucket_while_steady_draws_keep_reusing() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let vertex = |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0, 1f32.to_bits(), color];
+    let static_addr = f.packet([
+        vertex(1., 1., 0xff00ff00),
+        vertex(5., 1., 0xff00ff00),
+        vertex(1., 5., 0xff00ff00),
+    ]);
+    let particle_count = 16usize;
+    let particle_addr = f.packet([[0u32; 5]; 3 * 16]);
+    let mut rested_per_frame = Vec::new();
+    let mut reused_per_frame = Vec::new();
+    let mut fast_per_frame = Vec::new();
+    for frame_idx in 0..10u32 {
+        let before = f.m.ext.get::<State>().frames;
+        let moving = frame_idx < 6;
+        for i in 0..particle_count {
+            let phase = if moving { frame_idx } else { 99 };
+            let x = 2. + ((i as u32 + phase) % 10) as f32;
+            let y = 2. + ((i as u32 * 3 + phase) % 7) as f32;
+            let color = 0xff000000 | ((phase + 1) << 16) | (i as u32);
+            let tri = [
+                vertex(x, y, color),
+                vertex(x + 2., y, color),
+                vertex(x, y + 2., color),
+            ];
+            f.m.cpu
+                .write(particle_addr + (i * 60) as u32, bytemuck::cast_slice(&tri))
+                .unwrap();
+        }
+        clear(&mut f, 0xff000000);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+        // 1 steady draw (cull = 1) keeps the target itself out of whole-target rest.
+        f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
+        f.okay(
+            "IDirect3DDevice9::DrawPrimitiveUP",
+            &[d, 4, 1, static_addr, 20],
+        );
+        // 16 churning particle draws share a separate fixed-function bucket (cull = 2).
+        f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 2]);
+        for i in 0..particle_count {
+            f.okay(
+                "IDirect3DDevice9::DrawPrimitiveUP",
+                &[d, 4, 1, particle_addr + (i * 60) as u32, 20],
+            );
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(&mut f);
+        let after = f.m.ext.get::<State>().frames;
+        rested_per_frame.push(after.rested_draws - before.rested_draws);
+        reused_per_frame.push(after.reused_draws - before.reused_draws);
+        fast_per_frame.push(after.fast_path_draws - before.fast_path_draws);
+    }
+    // Frame 1+: the steady draw always reuses while the churning bucket rests.
+    assert!(
+        reused_per_frame[1..].iter().all(|&r| r >= 1),
+        "steady draw should keep reusing: {reused_per_frame:?}"
+    );
+    // Frame 3 rests the 16-draw particle bucket and routes it through fast capture.
+    assert_eq!(
+        rested_per_frame[3], particle_count as u64,
+        "{rested_per_frame:?}"
+    );
+    assert!(
+        fast_per_frame[3] >= particle_count as u64 - 1,
+        "rested particle bucket should hit fast path: {fast_per_frame:?}"
+    );
+    // Once particles become steady (frame 6+), bucket rest ends and all 17 draws reuse.
+    assert_eq!(
+        *reused_per_frame.last().unwrap(),
+        (particle_count + 1) as u64,
+        "steady particles should resume full reuse: {reused_per_frame:?}"
+    );
+    assert_eq!(*rested_per_frame.last().unwrap(), 0);
+}

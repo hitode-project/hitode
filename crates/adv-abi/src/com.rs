@@ -184,6 +184,15 @@ impl Com {
         Some(&object.value)
     }
 
+    pub fn resolve_alias<'a, T: Any>(
+        &self,
+        objects: &'a Objects,
+        pointer: u32,
+    ) -> Option<(ComIdentity<T>, &'a T)> {
+        let (id, object) = objects.resolve_alias::<ComObject<T>>(self.namespace, pointer)?;
+        Some((id, &object.value))
+    }
+
     pub fn get_mut<'a, T: Any>(&self, objects: &'a mut Objects, pointer: u32) -> Option<&'a mut T> {
         let id = self.identity::<T>(objects, pointer)?;
         Some(&mut objects.owned_mut(id)?.value)
@@ -194,7 +203,7 @@ impl Com {
         objects: &'a Objects,
         id: ComIdentity<T>,
     ) -> Option<&'a T> {
-        Some(&self.object(objects, id)?.value)
+        Some(&objects.owned_in(self.namespace, id)?.value)
     }
 
     pub fn get_identity_mut<'a, T: Any>(
@@ -202,8 +211,7 @@ impl Com {
         objects: &'a mut Objects,
         id: ComIdentity<T>,
     ) -> Option<&'a mut T> {
-        self.object(objects, id)?;
-        Some(&mut objects.owned_mut(id)?.value)
+        Some(&mut objects.owned_in_mut(self.namespace, id)?.value)
     }
 
     /// Declare an additional initialized interface, without acquiring a client
