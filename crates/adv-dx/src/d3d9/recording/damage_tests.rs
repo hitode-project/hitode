@@ -2594,3 +2594,77 @@ fn warmed_fixed_draw_runs_allocate_nothing_on_admission() {
         present(&mut f);
     }
 }
+
+#[test]
+// spec: GFX-REC-4 GFX-REC-5 GFX-REC-13
+fn disjoint_moving_quads_under_shared_damage_coalesce_with_identical_pixels() {
+    let mut f = fixture();
+    let d = f.device;
+    let owner = id(&mut f);
+    let count = 24usize;
+    let quad_addr = f.packet([[0u32; 5]; 4 * 24]);
+    let vertex = |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0, 1f32.to_bits(), color];
+    let mut reference = Vec::new();
+    for separate_draws in [true, false] {
+        *frame(&mut env(&mut f), owner) = Recording {
+            separate_draws,
+            general_draws: separate_draws,
+            ..Default::default()
+        };
+        f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+        for (state, value) in [(7, 0), (22, 1), (27, 1), (19, 5), (20, 6)] {
+            f.okay("IDirect3DDevice9::SetRenderState", &[d, state, value]);
+        }
+        for n in 0..3u32 {
+            let before = f.m.ext.get::<State>().frames;
+            for i in 0..count {
+                let x = 1. + ((i % 6) as f32) * 2. + (n as f32) * 0.25;
+                let y = 1. + ((i / 6) as f32) * 2. + (n as f32) * 0.25;
+                let color = 0x60204080 + (i as u32) * 0x00020101;
+                let quad = [
+                    vertex(x, y, color),
+                    vertex(x + 1.5, y, color),
+                    vertex(x, y + 1.5, color),
+                    vertex(x + 1.5, y + 1.5, color),
+                ];
+                f.m.cpu
+                    .write(quad_addr + (i * 80) as u32, bytemuck::cast_slice(&quad))
+                    .unwrap();
+            }
+            f.okay("IDirect3DDevice9::BeginScene", &[d]);
+            clear(&mut f, 0xff101820);
+            for i in 0..count {
+                f.okay(
+                    "IDirect3DDevice9::DrawPrimitiveUP",
+                    &[d, 5, 2, quad_addr + (i * 80) as u32, 20],
+                );
+            }
+            f.okay("IDirect3DDevice9::EndScene", &[d]);
+            let mut e = env(&mut f);
+            let recorded = frame(&mut e, owner);
+            let keys = recorded.core.command_identities.clone();
+            recorded.core.test_plan = Some(Vec::new());
+            present(&mut f);
+            let plan = frame(&mut env(&mut f), owner).core.test_plan.take();
+            let image = f.image(f.back);
+            let pixels = f.pixels(&image);
+            let after = f.m.ext.get::<State>().frames;
+            let gpu_draws = after.gpu_draws - before.gpu_draws;
+            let uncoalesced = after.uncoalesced_gpu_draws - before.uncoalesced_gpu_draws;
+            if separate_draws {
+                assert_eq!(gpu_draws, uncoalesced);
+                reference.push((keys, plan, pixels, uncoalesced));
+            } else {
+                let (exp_keys, exp_plan, exp_pixels, exp_uncoalesced) = &reference[n as usize];
+                assert_eq!(&keys, exp_keys, "keys frame {n}");
+                assert_eq!(&plan, exp_plan, "plan frame {n}");
+                assert_eq!(&pixels, exp_pixels, "pixels frame {n}");
+                assert_eq!(uncoalesced, *exp_uncoalesced, "uncoalesced frame {n}");
+                assert!(
+                    gpu_draws < uncoalesced / 4,
+                    "disjoint quads under shared damage should coalesce: gpu_draws={gpu_draws}, uncoalesced={uncoalesced}"
+                );
+            }
+        }
+    }
+}

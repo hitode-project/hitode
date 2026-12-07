@@ -18,8 +18,13 @@ pub(super) type CapturedSpans = Vec<CapturedSpan>;
 pub(super) struct CapturedSpan {
     pub address: u32,
     pub length: usize,
+    pub raw_key: u64,
     bytes: adv_device::gpu::VertexBytes,
     repack: Option<(usize, usize)>,
+}
+
+pub(super) fn raw_hash(raw: &[u8]) -> u64 {
+    xxhash_rust::xxh3::xxh3_128(raw) as u64
 }
 
 impl CapturedSpan {
@@ -60,21 +65,28 @@ impl CachedFixed {
             env.cpu.read(address, &mut bytes).map_err(|_| INVALID)?;
             Cow::Owned(bytes)
         };
-        let bytes = if let Some((stride, aligned)) = repack {
+        let (bytes, raw_key) = if let Some((stride, aligned)) = repack {
+            let raw_key = raw_hash(&raw);
             let mut bytes = vec![0; raw.len().div_ceil(stride) * aligned];
             for (source, packed) in raw.chunks(stride).zip(bytes.chunks_mut(aligned)) {
                 packed[..source.len()].copy_from_slice(source);
             }
-            bytes
+            (bytes, raw_key)
         } else {
-            raw.into_owned()
+            (raw.into_owned(), 0)
         };
         let key = xxhash_rust::xxh3::xxh3_128(&bytes);
+        let raw_key = if repack.is_some() {
+            raw_key
+        } else {
+            key as u64
+        };
         let bytes = adv_device::gpu::VertexBytes::captured(bytes, key);
         if let Some(captures) = self.captures.borrow_mut().as_mut() {
             captures.push(CapturedSpan {
                 address,
                 length: length as usize,
+                raw_key,
                 bytes: bytes.clone(),
                 repack,
             });

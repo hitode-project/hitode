@@ -22,6 +22,10 @@ pub(super) type DrawStateIdentity = (u128, Option<Id>, Option<Id>, Option<Id>, u
 
 pub(super) fn draw_state_identity(env: &Env<'_>, pointer: u32) -> (u128, bool) {
     let d = device(env, pointer).unwrap();
+    draw_state_identity_of(env, d)
+}
+
+pub(super) fn draw_state_identity_of(env: &Env<'_>, d: &Device) -> (u128, bool) {
     let hot = d.hot.borrow();
     let identity = (
         hot.fixed.key(),
@@ -426,7 +430,188 @@ fn barrier_if_busy(
     }
 }
 fn accept(env: &mut Env<'_>, owner: Id, p: key::Prepared) -> Outcome {
-    append(env, owner, &p, None, None, None)
+    append_owned(env, owner, p, None)
+}
+fn append_owned(
+    env: &mut Env<'_>,
+    owner: Id,
+    p: key::Prepared,
+    vertices: Option<std::ops::Range<usize>>,
+) -> Outcome {
+    if trace::capturing() {
+        return append(env, owner, &p, None, None, vertices);
+    }
+    #[cfg(feature = "d3d9-counters")]
+    let before = lookups();
+    #[cfg(feature = "d3d9-counters")]
+    lookup(1);
+    let upload = match &p.operation {
+        Operation::Upload {
+            resource, level, ..
+        } => Some((*resource, *level)),
+        _ => None,
+    };
+    let (kind, view, attachment, color_shape, slot, bounds, key, ignores_sampled_color, clear_keys) = {
+        let effects = p.damage(None);
+        if crate::text::on(env) {
+            let gpu_lost = match com(env).get_identity(&env.sys.objects, owner) {
+                Some(Payload::Device(d)) => d.gpu_lost,
+                _ => return Outcome::Return(INVALID),
+            };
+            if gpu_lost {
+                if let Some((resource, level)) = upload {
+                    clear_upload_lock(env, resource, level, false);
+                }
+                return Outcome::Return(0);
+            }
+            crate::text::recorded(env, &effects, text_origin(&p.operation));
+        }
+        (
+            effects.kind,
+            effects.view,
+            effects.attachment,
+            effects.color_shape,
+            effects.slot,
+            effects.bounds,
+            effects.key,
+            effects.ignores_sampled_color,
+            effects.clear_keys,
+        )
+    };
+    let is_draw = matches!(&p.operation, Operation::Draw(_));
+    let fixed = matches!(&p.operation, Operation::Draw(d) if d.fixed_vertex.is_some() || d.programmable.is_none());
+    let fresh = matches!(&p.operation, Operation::Upload { pixels, .. } if matches!(pixels.key(), UploadKey::Admission(_)));
+    #[cfg(feature = "d3d9-counters")]
+    let op_bytes = match &p.operation {
+        Operation::Draw(d) => d.programmable.as_ref().map_or(p.bytes, |draw| {
+            p.bytes - draw.streams.iter().map(|s| s.bytes.len()).sum::<usize>()
+                + std::mem::size_of_val(draw.as_ref())
+                + draw.vertex_constants.retained_bytes()
+                + draw.pixel_constants.retained_bytes()
+                + draw
+                    .streams
+                    .iter()
+                    .map(|s| s.bytes.retained_bytes())
+                    .sum::<usize>()
+        }),
+        _ => p.bytes,
+    };
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
+        return Outcome::Return(INVALID);
+    };
+    if d.gpu_lost {
+        if let Some((resource, level)) = upload {
+            clear_upload_lock(env, resource, level, false);
+        }
+        return Outcome::Return(0);
+    }
+    let f = &mut d.frame;
+    let captured = vertices.is_some();
+    let p_bytes = p.bytes;
+    #[cfg(feature = "d3d9-counters")]
+    let p_reads_len = p.reads.len();
+    #[cfg(feature = "d3d9-counters")]
+    let p_lookups = p.lookups;
+    // Move `operation` directly without cloning; `effects` borrows only `reads`/`samples`/`writes`.
+    let key::Prepared {
+        operation,
+        reads,
+        samples,
+        writes,
+        ..
+    } = p;
+    let effects = crate::record::damage::Input {
+        kind,
+        view,
+        attachment,
+        color_shape,
+        slot,
+        bounds,
+        key,
+        reads: &reads,
+        samples: &samples,
+        writes: &writes,
+        ignores_sampled_color,
+        clear_keys,
+    };
+    let admitted = f.core.admit(record::Op {
+        payload: Recorded {
+            operation,
+            vertices,
+        },
+        effects,
+        bytes: p_bytes,
+        fresh,
+        reuse: None,
+        trace: None,
+    });
+    let at_limit = admitted.at_limit();
+    if let Some((resource, level)) = upload {
+        if at_limit {
+            f.held_uploads.push((resource, level));
+        } else {
+            clear_upload_lock(env, resource, level, false);
+        }
+    }
+    #[cfg(feature = "d3d9-counters")]
+    let work = (!admitted.reused() && is_draw).then_some((
+        (record::Recording::<Recorded>::effect_bytes(p_reads_len)
+            + std::mem::size_of::<Operation>()
+            + op_bytes) as u64,
+        p_lookups + lookups() - before,
+    ));
+    #[cfg(feature = "d3d9-counters")]
+    if let Some((bytes, lookups)) = work {
+        let count = &mut env.ext.get_mut::<State>().frames;
+        count.recorded_draws += 1;
+        count.recorded_draw_bytes += bytes;
+        count.recording_lookups += lookups;
+    }
+    let counters = &mut env.ext.get_mut::<State>().frames;
+    counters.recorded_commands += 1;
+    counters.fast_path_draws += u64::from(captured);
+    counters.general_path_draws += u64::from(is_draw && !captured);
+    counters.fixed_draws += u64::from(fixed);
+    if is_draw {
+        counters.draw_key_hashes += admitted.key_hashes + u64::from(captured);
+    }
+    if at_limit {
+        let outcome = barrier(env, owner, Reason::Limit, |_| Outcome::Return(0));
+        if matches!(outcome, Outcome::Return(OUT_OF_MEMORY)) {
+            let f = frame(env, owner);
+            let recorded = f.core.reject(admitted);
+            if let Some(vertices) = recorded.vertices {
+                f.vertices.truncate(vertices.start);
+            }
+            f.readback_targets.clear();
+            let len = f.core.commands.len();
+            if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
+                && d.queries.scanned > len
+            {
+                if let Operation::Draw(draw) = recorded.operation {
+                    let area = u64::from(draw.target.image.width())
+                        * u64::from(draw.target.image.height());
+                    d.queries.pixels = d.queries.pixels.wrapping_sub(area);
+                }
+                d.queries.scanned = len;
+            }
+            let counters = &mut env.ext.get_mut::<State>().frames;
+            counters.recorded_commands -= 1;
+            counters.fast_path_draws -= u64::from(captured);
+            counters.general_path_draws -= u64::from(is_draw && !captured);
+            counters.fixed_draws -= u64::from(fixed);
+            #[cfg(feature = "d3d9-counters")]
+            if let Some((bytes, lookups)) = work {
+                let count = &mut env.ext.get_mut::<State>().frames;
+                count.recorded_draws -= 1;
+                count.recorded_draw_bytes -= bytes;
+                count.recording_lookups -= lookups;
+            }
+        }
+        outcome
+    } else {
+        Outcome::Return(0)
+    }
 }
 fn append(
     env: &mut Env<'_>,
@@ -440,14 +625,28 @@ fn append(
     let before = lookups();
     #[cfg(feature = "d3d9-counters")]
     lookup(1);
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        return Outcome::Return(INVALID);
-    };
     let upload = match &p.operation {
         Operation::Upload {
             resource, level, ..
         } => Some((*resource, *level)),
         _ => None,
+    };
+    let effects = p.damage(target.as_ref());
+    if crate::text::on(env) {
+        let gpu_lost = match com(env).get_identity(&env.sys.objects, owner) {
+            Some(Payload::Device(d)) => d.gpu_lost,
+            _ => return Outcome::Return(INVALID),
+        };
+        if gpu_lost {
+            if let Some((resource, level)) = upload {
+                clear_upload_lock(env, resource, level, false);
+            }
+            return Outcome::Return(0);
+        }
+        crate::text::recorded(env, &effects, text_origin(&p.operation));
+    }
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
+        return Outcome::Return(INVALID);
     };
     if d.gpu_lost {
         if let Some((resource, level)) = upload {
@@ -455,9 +654,7 @@ fn append(
         }
         return Outcome::Return(0);
     }
-    let effects = p.damage(target.as_ref());
-    crate::text::recorded(env, &effects, text_origin(&p.operation));
-    let f = frame(env, owner);
+    let f = &mut d.frame;
     let mut operation = p.operation.clone();
     if let (Some(target), Operation::Draw(draw)) = (target, &mut operation) {
         draw.target = target;
@@ -479,9 +676,10 @@ fn append(
         }),
         trace: trace::capturing().then_some(&detail as &dyn Fn(_, _, &crate::record::Contents)),
     });
+    let at_limit = admitted.at_limit();
     if let Some((resource, level)) = upload {
         // A limit flush keeps the upload reserved while it can suspend.
-        if admitted.at_limit() {
+        if at_limit {
             f.held_uploads.push((resource, level));
         } else {
             clear_upload_lock(env, resource, level, false);

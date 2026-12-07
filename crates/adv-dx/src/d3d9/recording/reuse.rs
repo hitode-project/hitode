@@ -28,6 +28,7 @@ struct Signature {
 pub(super) struct Entry {
     signature: Arc<Signature>,
     index_key: u128,
+    content_key: u64,
     indices: Arc<[u32]>,
     prepared: Arc<key::Prepared>,
     spans: Arc<fixed::CapturedSpans>,
@@ -44,13 +45,19 @@ impl Entry {
 fn signature(
     env: &mut Env<'_>,
     pointer: u32,
+    owner: Id,
     request: (i32, u32, Mode),
 ) -> Result<(Signature, Target), u32> {
-    let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, pointer)
-        .ok_or(INVALID)?;
-    key::bind(env, owner)?;
-    let d = device(env, pointer).ok_or(INVALID)?;
+    let needs_bind = match com(env).get_identity(&env.sys.objects, owner) {
+        Some(Payload::Device(d)) => !key::binding_matches(d),
+        _ => return Err(INVALID),
+    };
+    if needs_bind {
+        key::bind(env, owner)?;
+    }
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        return Err(INVALID);
+    };
     let hot = d.hot.borrow();
     if !hot.scene
         || d.needs_reset
@@ -70,47 +77,61 @@ fn signature(
             }
         }
     }
-    let target = targets::draw_target(env, pointer)?;
+    let target = targets::draw_target_of(env, d)?;
     let target = if hot.fixed.render[&7] != 0 || hot.fixed.render[&52] != 0 {
         depth::attach(env, pointer, target)?
     } else {
         target
     };
     let mut textures = SmallVec::new();
-    for (slot, id) in std::iter::once(hot.texture)
-        .chain(hot.shaders.textures)
-        .enumerate()
-    {
-        if let Some(id) = id {
-            let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-                return Err(INVALID);
-            };
-            if resources::sampling_blocked(env, r) {
-                return Err(INVALID);
-            }
-            let image =
-                (env.ext.get::<State>().provider.target)(env.ext, r.surface.ok_or(INVALID)?)
-                    .ok_or(INVALID)?
-                    .image;
-            textures.push((slot, id, r.lod, image.id(), image.alpha_mode() as u8));
+    let provider_target = env.ext.get::<State>().provider.target;
+    let mut push_texture = |slot: usize, id: Id| -> Result<(), u32> {
+        let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+            return Err(INVALID);
+        };
+        if resources::sampling_blocked(env, r) {
+            return Err(INVALID);
+        }
+        let image = (provider_target)(env.ext, r.surface.ok_or(INVALID)?)
+            .ok_or(INVALID)?
+            .image;
+        textures.push((slot, id, r.lod, image.id(), image.alpha_mode() as u8));
+        Ok(())
+    };
+    if let Some(id) = hot.texture {
+        push_texture(0, id)?;
+    }
+    for (i, id) in hot.shaders.textures.iter().enumerate() {
+        if let Some(id) = *id {
+            push_texture(i + 1, id)?;
         }
     }
     // Local sampling proofs depend on which producers precede this draw.
     let bindings = d.frame.binding_cache.as_ref().unwrap();
-    let reads = bindings.output[1..]
-        .iter()
-        .flatten()
-        .chain(&bindings.samples)
-        .map(|c| {
-            (
-                d.frame.core.contents.get(c).copied(),
-                d.frame.core.damage.written(c),
-            )
-        })
-        .collect();
-    let independent = bindings
-        .output
-        .map(|c| c.is_some_and(|c| d.frame.core.damage.independent(&c)));
+    let mut reads = SmallVec::with_capacity(bindings.samples.len() + 2);
+    if let Some(c) = &bindings.output[1] {
+        reads.push((
+            d.frame.core.contents.get(c).copied(),
+            d.frame.core.damage.written(c),
+        ));
+    }
+    if let Some(c) = &bindings.output[2] {
+        reads.push((
+            d.frame.core.contents.get(c).copied(),
+            d.frame.core.damage.written(c),
+        ));
+    }
+    for c in &bindings.samples {
+        reads.push((
+            d.frame.core.contents.get(c).copied(),
+            d.frame.core.damage.written(c),
+        ));
+    }
+    let independent = [
+        bindings.output[0].is_some_and(|c| d.frame.core.damage.independent(&c)),
+        bindings.output[1].is_some_and(|c| d.frame.core.damage.independent(&c)),
+        bindings.output[2].is_some_and(|c| d.frame.core.damage.independent(&c)),
+    ];
     let mut state = hot.fingerprints;
     state[13] = hot.shaders.vertex.map_or(0, |id| {
         constant_key(env, Some(id), &hot.shaders.vertex_constants)
@@ -137,6 +158,66 @@ fn signature(
     };
     Ok((signature, target))
 }
+fn combine_span_keys(keys: impl Iterator<Item = u64>) -> u64 {
+    let mut iter = keys;
+    let Some(mut acc) = iter.next() else {
+        return 0;
+    };
+    for key in iter {
+        acc = acc.rotate_left(17) ^ key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    acc
+}
+
+fn spans_content_key(spans: &fixed::CapturedSpans) -> u64 {
+    combine_span_keys(spans.iter().map(|span| span.raw_key))
+}
+
+fn probe_content_key(env: &Env<'_>, spans: &fixed::CapturedSpans, up: Option<u32>) -> Option<u64> {
+    if spans.is_empty() {
+        return Some(0);
+    }
+    let mut acc = 0u64;
+    for (n, span) in spans.iter().enumerate() {
+        let address = up.unwrap_or(span.address);
+        if adv_abi::guest::check_range(env.cpu, address, span.length as u32, Prot::READ).is_err() {
+            return None;
+        }
+        let key = if let Some(bytes) = env.cpu.shared_bytes(address, span.length) {
+            fixed::raw_hash(bytes)
+        } else {
+            let mut bytes = vec![0; span.length];
+            env.cpu.read(address, &mut bytes).ok()?;
+            fixed::raw_hash(&bytes)
+        };
+        if n == 0 {
+            acc = key;
+        } else {
+            acc = acc.rotate_left(17) ^ key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    Some(acc)
+}
+
+fn fixed_bucket(d: &Device, request: (i32, u32, Mode)) -> Option<u128> {
+    if matches!(request.2, Mode::Indexed) {
+        return None;
+    }
+    let hot = d.hot.borrow();
+    if hot.shaders.vertex.is_some()
+        || hot.shaders.pixel.is_some()
+        || hot.shaders.textures.iter().any(Option::is_some)
+    {
+        return None;
+    }
+    Some(hash((
+        request,
+        hot.fixed.key(),
+        hot.texture,
+        d.depth_stencil,
+    )))
+}
+
 fn unchanged(env: &Env<'_>, spans: &fixed::CapturedSpans, up: Option<u32>) -> bool {
     spans.iter().all(|span| {
         let address = up.unwrap_or(span.address);
@@ -212,46 +293,50 @@ fn draw(
     up: Option<u32>,
     build: impl FnOnce(&mut Env<'_>) -> Result<fixed::Draw, u32>,
 ) -> Outcome {
-    let rests = device(env, pointer).is_some_and(|d| {
-        d.render_target
-            .or(d.back_buffer)
-            .is_some_and(|target| d.frame.reuse.rests(target))
-    });
+    let (owner, rests, try_fast) = match device_with_id(env, pointer) {
+        Some((owner, d)) => {
+            let rests = d.render_target.or(d.back_buffer).is_some_and(|target| {
+                d.frame.reuse.rests(target)
+                    || (d.frame.reuse.has_resting_buckets(target)
+                        && fixed_bucket(d, request)
+                            .is_some_and(|bucket| d.frame.reuse.rests_bucket(target, bucket)))
+            });
+            let try_fast = rests || d.frame.reuse.disabled || d.frame.core.partial;
+            (Some(owner), rests, try_fast)
+        }
+        None => (None, false, false),
+    };
     if rests {
         env.ext.get_mut::<State>().frames.rested_draws += 1;
     }
-    let owner = com(env).identity::<Payload>(&env.sys.objects, pointer);
     let fast_input = owner
-        .filter(|_| {
-            rests
-                || device(env, pointer)
-                    .is_some_and(|d| d.frame.reuse.disabled || d.frame.core.partial)
-        })
+        .filter(|_| try_fast)
         .and_then(|owner| fast::input(env, pointer, owner, request, up));
     if let (Some(owner), Some(input)) = (owner, &fast_input)
         && let Some((prepared, vertices)) = fast::capture(env, owner, input)
     {
         if up.is_some() {
-            buffers::clear_up_bindings(env, pointer, false);
+            buffers::clear_up_bindings_of(env, owner, false);
         }
-        return append(env, owner, &prepared, None, None, Some(vertices));
+        return append_owned(env, owner, prepared, Some(vertices));
     }
-    let signed = if rests {
-        Err(INVALID)
-    } else {
-        signature(env, pointer, request)
+    let signed = match owner {
+        Some(owner) if !rests => signature(env, pointer, owner, request),
+        _ => Err(INVALID),
     };
     let (signature, target) = match signed {
         Ok(signed) => signed,
         Err(_) => {
             return match build(env) {
                 Ok(draw) => {
+                    let owner = owner.unwrap_or_else(|| {
+                        com(env)
+                            .identity::<Payload>(&env.sys.objects, pointer)
+                            .unwrap()
+                    });
                     if up.is_some() {
-                        buffers::clear_up_bindings(env, pointer, false);
+                        buffers::clear_up_bindings_of(env, owner, false);
                     }
-                    let owner = com(env)
-                        .identity::<Payload>(&env.sys.objects, pointer)
-                        .unwrap();
                     if let Some(input) = fast_input {
                         if env.ext.get::<State>().gpu.is_none() {
                             return Outcome::Return(UNAVAILABLE);
@@ -269,108 +354,128 @@ fn draw(
             };
         }
     };
-    let d = device(env, pointer).unwrap();
+    let owner = owner.unwrap();
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        return Outcome::Return(INVALID);
+    };
     let target_id = d.render_target.or(d.back_buffer).unwrap();
-    let (index_key, expected, mut candidates) = d.frame.reuse.candidates(
+    let bucket = fixed_bucket(d, request);
+    let (index_key, expected, cached) = d.frame.reuse.lookup(
         target_id,
         |e| *e.signature == signature && *e.indices == *indices,
         || hash((&signature, indices)),
         |e| e.index_key,
+        |e| probe_content_key(env, &e.spans, up),
+        |e| unchanged(env, &e.spans, up),
     );
-    let cached = candidates.find(|e| unchanged(env, &e.spans, up)).cloned();
-    drop(candidates);
     let origin = cached.clone();
-    let entry =
-        if let Some(entry) = cached {
-            let same_destination =
-                entry.saved.get().is_none_or(|saved| {
-                    entry.prepared.writes.iter().zip(&saved.destinations).all(
-                        |((content, _), old)| d.frame.core.contents.get(content).copied() == *old,
-                    )
-                });
-            // Keep an occurrence's output versions alongside the shared geometry.
-            // The same command can occur twice with different destination inputs.
-            let mut prepared = entry.prepared.clone();
-            let rebase = matches!(&prepared.operation, Operation::Draw(draw)
+    let entry = if let Some(entry) = cached {
+        let same_destination = entry.saved.get().is_none_or(|saved| {
+            entry
+                .prepared
+                .writes
+                .iter()
+                .zip(&saved.destinations)
+                .all(|((content, _), old)| d.frame.core.contents.get(content).copied() == *old)
+        });
+        // Keep an occurrence's output versions alongside the shared geometry.
+        // The same command can occur twice with different destination inputs.
+        let mut prepared = entry.prepared.clone();
+        let rebase = matches!(&prepared.operation, Operation::Draw(draw)
             if !draw.target.image.shares_storage(&target.image));
-            if rebase && let Operation::Draw(draw) = &mut Arc::make_mut(&mut prepared).operation {
-                draw.target = target.clone();
+        if rebase && let Operation::Draw(draw) = &mut Arc::make_mut(&mut prepared).operation {
+            draw.target = target.clone();
+        }
+        if rebase || !same_destination {
+            let saved = std::sync::OnceLock::new();
+            if same_destination && let Some(old) = entry.saved.get() {
+                let _ = saved.set(old.clone());
             }
-            if rebase || !same_destination {
-                let saved = std::sync::OnceLock::new();
-                if same_destination && let Some(old) = entry.saved.get() {
-                    let _ = saved.set(old.clone());
-                }
-                let core = entry
-                    .saved
-                    .get()
-                    .map(|old| old.core.clone())
-                    .or_else(|| entry.core.clone());
-                Arc::new(Entry {
-                    signature: entry.signature.clone(),
-                    index_key: entry.index_key,
-                    indices: entry.indices.clone(),
-                    prepared,
-                    spans: entry.spans.clone(),
-                    saved,
-                    core,
-                })
-            } else {
-                entry
-            }
-        } else {
-            *d.hot.borrow().fixed.captures.borrow_mut() = Some(Vec::new());
-            let draw = build(env);
-            let spans = device(env, pointer)
-                .unwrap()
-                .hot
-                .borrow()
-                .fixed
-                .captures
-                .borrow_mut()
-                .take()
-                .unwrap();
-            let draw = match draw {
-                Ok(draw) => draw,
-                Err(code) => return Outcome::Return(code),
-            };
-            let owner = com(env)
-                .identity::<Payload>(&env.sys.objects, pointer)
-                .unwrap();
-            let prepared = match key::prepare(env, owner, Operation::Draw(draw)) {
-                Ok(prepared) => prepared,
-                Err(code) => return Outcome::Return(code),
-            };
+            let core = entry
+                .saved
+                .get()
+                .map(|old| old.core.clone())
+                .or_else(|| entry.core.clone());
             Arc::new(Entry {
-                signature: Arc::new(signature),
-                index_key,
-                indices: indices.into(),
-                prepared: Arc::new(prepared),
-                spans: Arc::new(spans),
-                saved: Default::default(),
-                core: None,
+                signature: entry.signature.clone(),
+                index_key: entry.index_key,
+                content_key: entry.content_key,
+                indices: entry.indices.clone(),
+                prepared,
+                spans: entry.spans.clone(),
+                saved,
+                core,
             })
+        } else {
+            entry
+        }
+    } else {
+        *d.hot.borrow().fixed.captures.borrow_mut() = Some(Vec::new());
+        let draw = build(env);
+        let spans = match com(env).get_identity(&env.sys.objects, owner) {
+            Some(Payload::Device(d)) => d.hot.borrow().fixed.captures.borrow_mut().take().unwrap(),
+            _ => unreachable!(),
         };
-    let owner = com(env)
-        .identity::<Payload>(&env.sys.objects, pointer)
-        .unwrap();
+        let draw = match draw {
+            Ok(draw) => draw,
+            Err(code) => return Outcome::Return(code),
+        };
+        let prepared = match key::prepare(env, owner, Operation::Draw(draw)) {
+            Ok(prepared) => prepared,
+            Err(code) => return Outcome::Return(code),
+        };
+        let content_key = spans_content_key(&spans);
+        Arc::new(Entry {
+            signature: Arc::new(signature),
+            index_key,
+            content_key,
+            indices: indices.into(),
+            prepared: Arc::new(prepared),
+            spans: Arc::new(spans),
+            saved: Default::default(),
+            core: None,
+        })
+    };
     let counts = &mut env.ext.get_mut::<State>().frames;
     counts.draw_key_hashes += u64::from(!expected);
     counts.reused_draws += u64::from(origin.is_some());
-    if up.is_some() {
-        buffers::clear_up_bindings(env, pointer, false);
-    }
-    frame(env, owner).reuse.remember(
-        target_id,
-        index_key,
-        expected,
-        origin.as_ref(),
-        entry.clone(),
-    );
+    let (released_up, is_busy) = {
+        let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
+        else {
+            return Outcome::Return(INVALID);
+        };
+        let released = if up.is_some() {
+            buffers::clear_up_hot(&d.hot, false)
+        } else {
+            (None, None)
+        };
+        d.frame.reuse.remember(
+            target_id,
+            index_key,
+            entry.content_key,
+            bucket,
+            expected,
+            origin.as_ref(),
+            entry.clone(),
+        );
+        (released, d.frame.active.is_some())
+    };
+    buffers::release_up_bindings(env, released_up.0, released_up.1);
     if env.ext.get::<State>().gpu.is_none() {
         return Outcome::Return(UNAVAILABLE);
     }
-    barrier_if_busy(env, owner, move |env| {
+    if is_busy {
+        barrier(env, owner, Reason::Wait, move |env| {
+            append(
+                env,
+                owner,
+                &entry.prepared,
+                Some(target),
+                Some(&entry),
+                None,
+            )
+        })
+    } else {
         append(
             env,
             owner,
@@ -379,5 +484,5 @@ fn draw(
             Some(&entry),
             None,
         )
-    })
+    }
 }

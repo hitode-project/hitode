@@ -16,10 +16,10 @@ pub(super) struct Node {
     pub slot: u128,
     pub record: Record,
     /// For each demand, the write that produced the version it reads.
-    pub producers: SmallVec<[Option<usize>; 4]>,
+    pub producers: SmallVec<[Option<usize>; 1]>,
     /// For each write, the write before it to the same content.
-    pub previous: SmallVec<[Option<usize>; 3]>,
-    pub generations: SmallVec<[Generation; 3]>,
+    pub previous: SmallVec<[Option<usize>; 1]>,
+    pub generations: SmallVec<[Generation; 1]>,
     pub submissions: u64,
 }
 
@@ -85,6 +85,7 @@ pub(super) fn schedule(
     done: &HashSet<(usize, Content)>,
     stale: &HashMap<Content, Region>,
     clips: &mut Clips,
+    effective_clips: &mut Clips,
     scratch: &mut Scratch,
     pool: &mut Vec<Region>,
 ) -> [u64; 2] {
@@ -93,7 +94,13 @@ pub(super) fn schedule(
     scratch.graph.pass_whole.extend_from_slice(&graph.whole);
     let mut promotions = 0;
     loop {
-        let result = graph.pass(&scratch.graph.pass_whole, clips, &mut scratch.pass, pool);
+        let result = graph.pass(
+            &scratch.graph.pass_whole,
+            clips,
+            effective_clips,
+            &mut scratch.pass,
+            pool,
+        );
         match result {
             Ok(()) => {
                 let intermediate = graph.intermediate;
@@ -332,6 +339,7 @@ impl<'a> Graph<'a> {
         &self,
         whole: &[bool],
         clips: &mut Clips,
+        effective_clips: &mut Clips,
         scratch: &mut PassScratch,
         pool: &mut Vec<Region>,
     ) -> Result<(), usize> {
@@ -347,6 +355,8 @@ impl<'a> Graph<'a> {
         scratch.dirty.resize(self.initial.len(), false);
         clips.clear();
         clips.resize_with(self.nodes.len(), || None);
+        effective_clips.clear();
+        effective_clips.resize_with(self.nodes.len(), || None);
         let mut p = Pass {
             graph: self,
             scratch,
@@ -405,6 +415,30 @@ impl<'a> Graph<'a> {
             }
             Ok(())
         })();
+        if result.is_ok() {
+            for i in 0..self.nodes.len() {
+                effective_clips[i] = match &p.clips[i] {
+                    None => None,
+                    Some(c) if c.is_empty() => Some(ClipRects::new()),
+                    Some(c) => {
+                        if let Some(g) = self.group[i]
+                            && let Some(parts) = &p.scratch.parts[g]
+                        {
+                            let bounds = self.nodes[i].record.bounds;
+                            Some(
+                                parts
+                                    .iter()
+                                    .copied()
+                                    .filter(|r| !r.clipped(bounds).empty())
+                                    .collect(),
+                            )
+                        } else {
+                            Some(c.clone())
+                        }
+                    }
+                };
+            }
+        }
         p.scratch.clear(p.pool);
         result
     }
@@ -486,6 +520,13 @@ impl Pass<'_, '_, '_> {
                 let Some(p) = node.previous[j].filter(|_| !overwrites(w)) else {
                     continue;
                 };
+                // Writes in the same final-chain group share one group region
+                // and scissor set; their accumulated `need` and executed cells
+                // are already covered by `region[g]`.
+                if self.graph.group[c] == Some(self.graph.of[&w.0]) {
+                    debug_assert_eq!(self.graph.group[p], self.graph.group[c]);
+                    continue;
+                }
                 // Pixels the write leaves keep the earlier version.
                 through.clear();
                 if let Some(need) = self.scratch.need.get(&(c, w.0)) {

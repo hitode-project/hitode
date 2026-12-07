@@ -369,7 +369,11 @@ A Present is guest-timed when its thread armed a one-shot WinMM event since
 the previous Present and its latest message wait in that interval waited for
 either that event or mouse button messages. The compositor still presents on its
 own refresh cycle. A surface supplying the compositor's base image uses visible
-refresh pacing even when its device window is hidden.
+refresh pacing even when its device window is hidden. With a host frame clock
+attached and no input held, `D3DPRESENT_INTERVAL_IMMEDIATE` lets the first
+Present in a 60 Hz display slot return immediately and caps subsequent Presents
+in the same slot at that slot's vsync boundary, throttling uncapped render loops
+without double-pacing self-timed 60 Hz games or headless runs.
 
 ### GFX-SWAP-1 Implicit swap chain
 

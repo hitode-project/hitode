@@ -55,7 +55,9 @@ pub(super) fn input(
     up: Option<u32>,
 ) -> Option<Input> {
     let (kind, count, mode) = request;
-    let d = device(env, pointer)?;
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        return None;
+    };
     #[cfg(test)]
     if d.frame.general_draws {
         return None;
@@ -114,31 +116,49 @@ pub(super) fn input(
     } else {
         None
     };
-    let mut target = targets::draw_target(env, pointer).ok()?;
-    if hot.fixed.render[&7] != 0 || hot.fixed.render[&52] != 0 {
+    let mut target = targets::draw_target_of(env, d).ok()?;
+    let needs_depth = hot.fixed.render[&7] != 0 || hot.fixed.render[&52] != 0;
+    let attachments_head = (d.render_target.or(d.back_buffer), d.depth_stencil);
+    let binding_ok = key::binding_matches(d);
+    let (state, hashed) = {
+        drop(hot);
+        draw_state_identity_of(env, d)
+    };
+    let cached_samples = binding_ok
+        .then(|| d.frame.binding_cache.as_ref().map(|b| &b.samples))
+        .flatten()
+        .map(|s| (s.len() <= 4).then(|| SmallVec::from_slice(s)));
+    if needs_depth {
         target = depth::attach(env, pointer, target).ok()?;
     }
     let attachments = (
-        d.render_target.or(d.back_buffer),
-        d.depth_stencil,
+        attachments_head.0,
+        attachments_head.1,
         target.image.id(),
         key::target_key(&target),
     );
-    drop(hot);
-    let (state, hashed) = draw_state_identity(env, pointer);
-    env.ext.get_mut::<State>().frames.draw_key_hashes += u64::from(hashed);
-    key::bind(env, owner).ok()?;
-    let samples = &frame(env, owner).binding_cache.as_ref()?.samples;
-    if samples.len() > 4 {
-        return None;
+    if hashed {
+        env.ext.get_mut::<State>().frames.draw_key_hashes += 1;
     }
+    let samples = match cached_samples {
+        Some(Some(samples)) => samples,
+        Some(None) => return None,
+        None => {
+            key::bind(env, owner).ok()?;
+            let samples = &frame(env, owner).binding_cache.as_ref()?.samples;
+            if samples.len() > 4 {
+                return None;
+            }
+            SmallVec::from_slice(samples)
+        }
+    };
     Some(Input {
         key: Key {
             request: (kind, count, stride),
             state,
             attachments,
             texture,
-            samples: SmallVec::from_slice(samples),
+            samples,
         },
         target,
         address,
@@ -282,63 +302,63 @@ pub(super) fn capture(
     let mut common_w = None;
     let mut samples_valid = sampling.is_some();
     let from = f.vertices.len();
-    f.vertices.reserve(raw.len());
-    let mut geometry = Xxh3::new();
-    for vertex in raw.chunks(input.key.request.2 as usize) {
-        f.vertices.extend_from_slice(vertex);
-        geometry.update(vertex);
-        if bounds.is_none() && !samples_valid {
-            continue;
-        }
-        let at = cached.position;
-        let position = std::array::from_fn(|c| {
-            if c == 3 && fixed.transforms.is_some() {
-                1.
-            } else {
-                float(vertex, at + c * 4)
+    f.vertices.extend_from_slice(raw);
+    let geometry = xxhash_rust::xxh3::xxh3_128(raw);
+    if bounds.is_some() || samples_valid {
+        for vertex in raw.chunks(input.key.request.2 as usize) {
+            if bounds.is_none() && !samples_valid {
+                break;
             }
-        });
-        let Some((clip, _)) =
-            crate::fixed::tnl::clip(position, fixed.transforms.as_ref(), draw.state.viewport)
-        else {
-            bounds = None;
-            samples_valid = false;
-            continue;
-        };
-        let screen = damage::screen(clip, draw.state.viewport);
-        if let Some(b) = &mut bounds {
-            if clip.into_iter().all(f32::is_finite)
-                && clip[3] > 0.
-                && screen.into_iter().all(f32::is_finite)
-            {
-                b.add(screen);
-            } else {
+            let at = cached.position;
+            let position = std::array::from_fn(|c| {
+                if c == 3 && fixed.transforms.is_some() {
+                    1.
+                } else {
+                    float(vertex, at + c * 4)
+                }
+            });
+            let Some((clip, _)) =
+                crate::fixed::tnl::clip(position, fixed.transforms.as_ref(), draw.state.viewport)
+            else {
                 bounds = None;
+                samples_valid = false;
+                break;
+            };
+            let screen = damage::screen(clip, draw.state.viewport);
+            if let Some(b) = &mut bounds {
+                if clip.into_iter().all(f32::is_finite)
+                    && clip[3] > 0.
+                    && screen.into_iter().all(f32::is_finite)
+                {
+                    b.add(screen);
+                } else {
+                    bounds = None;
+                }
             }
-        }
-        if samples_valid {
-            let w = clip[3];
-            samples_valid = w.is_finite()
-                && w > 0.
-                && common_w.is_none_or(|previous| previous == w)
-                && screen.into_iter().all(f32::is_finite);
-            common_w = Some(w);
             if samples_valid {
-                let uv = cached.uv.map_or([0.; 2], |(offset, width)| {
-                    std::array::from_fn(|c| {
-                        if c < width {
-                            f64::from(float(vertex, offset + c * 4)) + 0.
-                        } else {
-                            0.
-                        }
-                    })
-                });
-                fit.push((screen.map(f64::from), uv));
+                let w = clip[3];
+                samples_valid = w.is_finite()
+                    && w > 0.
+                    && common_w.is_none_or(|previous| previous == w)
+                    && screen.into_iter().all(f32::is_finite);
+                common_w = Some(w);
+                if samples_valid {
+                    let uv = cached.uv.map_or([0.; 2], |(offset, width)| {
+                        std::array::from_fn(|c| {
+                            if c < width {
+                                f64::from(float(vertex, offset + c * 4)) + 0.
+                            } else {
+                                0.
+                            }
+                        })
+                    });
+                    fit.push((screen.map(f64::from), uv));
+                }
             }
         }
     }
     let mut p = cached.prepared.clone();
-    p.key = key::fixed_key(cached.prefix.clone(), geometry.digest128(), &cached.suffix);
+    p.key = key::fixed_key(cached.prefix.clone(), geometry, &cached.suffix);
     #[cfg(feature = "d3d9-counters")]
     {
         p.lookups = 0;

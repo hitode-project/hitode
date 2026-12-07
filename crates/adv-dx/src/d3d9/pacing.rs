@@ -29,6 +29,37 @@ pub(super) fn deadline(
     let boundary = (frame * 1_000_000).div_ceil(u128::from(hz));
     u64::try_from(boundary).map(Some).map_err(|_| ())
 }
+
+/// Same-slot refresh cap for `D3DPRESENT_INTERVAL_IMMEDIATE` when a live host
+/// frame clock is attached (GFX-PACE-1, HOST-SES-8).
+///
+/// The first present in a display slot returns immediately (`wait = None`) so
+/// self-timed 60 Hz games and idle wakes pay zero delay and never double-pace.
+/// A second present arriving before that slot ends (`now < previous`) waits
+/// until `previous` and advances the tracked slot end to the following vsync,
+/// capping uncapped spin-rendering loops at 60 Hz without burning CPU/GPU on
+/// frames the display discards.
+pub(super) fn immediate_slot(
+    now: u64,
+    hz: u32,
+    vsync: Option<(std::time::Duration, std::time::Duration)>,
+    previous: Option<u64>,
+) -> Result<(Option<u64>, Option<u64>), ()> {
+    if let Some(slot_end) = previous
+        && now < slot_end
+    {
+        let shift = std::time::Duration::from_micros(slot_end - now);
+        let shifted_vsync = vsync.map(|(since, period)| {
+            let period_ns = period.as_nanos().max(1);
+            let shifted_ns = (since.as_nanos() + shift.as_nanos()) % period_ns;
+            (std::time::Duration::from_nanos(shifted_ns as u64), period)
+        });
+        let next_end = deadline(slot_end, 1, hz, false, shifted_vsync, Some(slot_end))?;
+        return Ok((Some(slot_end), next_end));
+    }
+    let slot_end = deadline(now, 1, hz, false, vsync, previous)?;
+    Ok((None, slot_end))
+}
 fn locked(
     now: u64,
     hz: u32,
@@ -448,5 +479,72 @@ mod tests {
                 assert_eq!(machine.sys.scheduling.active_time_skips, 0);
             }
         }
+    }
+
+    // spec: GFX-PACE-1, HOST-SES-8
+    #[test]
+    fn immediate_same_slot_cap_throttles_spinners_without_double_pacing_self_timed_games() {
+        // Uncapped spinner presenting every 1 ms locks to 1 frame per 60 Hz slot.
+        let (wait1, mut slot) = immediate_slot(1_000, 60, None, None).unwrap();
+        assert_eq!(wait1, None);
+        assert_eq!(slot, Some(16_667));
+        let (wait2, next_slot) = immediate_slot(2_000, 60, None, slot).unwrap();
+        assert_eq!(wait2, Some(16_667));
+        assert_eq!(next_slot, Some(33_334));
+        // Frame 3 arrives 1 ms after waking at 16_667 -> waits for 33_334 (exact 60 Hz).
+        let (wait3, next_slot) = immediate_slot(17_667, 60, None, next_slot).unwrap();
+        assert_eq!(wait3, Some(33_334));
+        assert_eq!(next_slot, Some(50_000));
+
+        // Self-timed 60 Hz game (Sleep(16) + 1 ms draw = 17..18 ms cadence) pays 0 ms wait.
+        slot = None;
+        let mut t = 1_000u64;
+        for _ in 0..10 {
+            let (wait, next) = immediate_slot(t, 60, None, slot).unwrap();
+            assert_eq!(wait, None, "self-timed frame at t={t} must not wait");
+            slot = next;
+            t += 17_000;
+        }
+
+        // Slightly early Sleep(16) wake waits only the remaining sub-ms to phase-lock.
+        let (wait, next) = immediate_slot(1_000, 60, None, None).unwrap();
+        assert_eq!(wait, None);
+        assert_eq!(next, Some(16_667));
+        let (wait, next) = immediate_slot(16_200, 60, None, next).unwrap();
+        assert_eq!(wait, Some(16_667));
+        assert_eq!(next, Some(33_334));
+        let (wait, _) = immediate_slot(33_500, 60, None, next).unwrap();
+        assert_eq!(wait, None);
+
+        // Slow 25 ms frame never repays missed slots.
+        let (wait, next) = immediate_slot(1_000, 60, None, None).unwrap();
+        assert_eq!(wait, None);
+        let (wait, _) = immediate_slot(26_000, 60, None, next).unwrap();
+        assert_eq!(wait, None);
+
+        // With a 120 Hz host vsync grid, same-slot waits stay locked to 60 Hz vsyncs.
+        let period = std::time::Duration::from_nanos(8_333_333);
+        let (wait, next) = immediate_slot(
+            1_000,
+            60,
+            Some((std::time::Duration::from_micros(1_000), period)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(wait, None);
+        let slot_end = next.unwrap();
+        let (wait2, next2) = immediate_slot(
+            2_000,
+            60,
+            Some((std::time::Duration::from_micros(2_000), period)),
+            Some(slot_end),
+        )
+        .unwrap();
+        assert_eq!(wait2, Some(slot_end));
+        let step = next2.unwrap() - slot_end;
+        assert!(
+            (16_660..=16_675).contains(&step),
+            "120 Hz grid should advance by one 60 Hz step, got {step} us"
+        );
     }
 }

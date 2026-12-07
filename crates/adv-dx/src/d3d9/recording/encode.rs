@@ -11,7 +11,7 @@ fn draw_at(
 ) -> Option<(&fixed::Draw, Option<smallvec::SmallVec<[Rect; 8]>>)> {
     let entry = f.plan.as_ref().unwrap().at(&f.core, n)?;
     match &entry.payload.operation {
-        Operation::Draw(draw) => Some((draw, entry.scissors)),
+        Operation::Draw(draw) => Some((draw, entry.effective_scissors)),
         _ => None,
     }
 }
@@ -248,7 +248,11 @@ pub(super) fn run(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
             let f = frame(env, owner);
             let node = f.core.node(n);
             let command = f.core.commands[n].take().unwrap();
-            submitted(env, owner, node, &command.operation, clip);
+            let reported = clip.map(|c| {
+                node.and_then(|node| f.core.damage.write_bounds(node))
+                    .map_or(c, |bounds| c.clipped(bounds))
+            });
+            submitted(env, owner, node, &command.operation, reported);
             frame(env, owner).core.commands[n] = Some(command);
         }
         cursor.scissors += 1;

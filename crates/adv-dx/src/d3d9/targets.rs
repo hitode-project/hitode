@@ -23,7 +23,12 @@ fn current(env: &Env<'_>, this: u32) -> Result<Id, u32> {
 }
 
 pub(super) fn draw_target(env: &Env<'_>, this: u32) -> Result<Target, u32> {
-    let id = current(env, this)?;
+    let d = device(env, this).ok_or(INVALID)?;
+    draw_target_of(env, d)
+}
+
+pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
+    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return Err(INVALID);
     };

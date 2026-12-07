@@ -77,12 +77,12 @@ fn size(r: Rect) -> (u32, u32) {
 #[derive(Clone, Default)]
 struct Samples {
     base: u128,
-    reads: SmallVec<[Sample; 4]>,
+    reads: SmallVec<[Sample; 1]>,
 }
 #[derive(Clone)]
 struct Sample {
     source: Content,
-    mappings: SmallVec<[sampling::Mapping; 2]>,
+    mappings: Vec<sampling::Mapping>,
     version: u128,
 }
 /// The generation and number of writes visible to a read.
@@ -106,7 +106,7 @@ struct Generation {
 
 struct Observed {
     samples: Samples,
-    prefixes: SmallVec<[Option<Prefix>; 4]>,
+    prefixes: SmallVec<[Option<Prefix>; 2]>,
 }
 
 /// One generation of a content: its writes from a proven overwrite (or the
@@ -226,7 +226,7 @@ impl History {
         key: u128,
         bounds: Rect,
         samples: Samples,
-        prefixes: SmallVec<[Option<Prefix>; 4]>,
+        prefixes: SmallVec<[Option<Prefix>; 2]>,
     ) {
         let previous = self
             .matched
@@ -329,10 +329,10 @@ impl History {
 type Write = (Content, u128, Rect, Rect, u128, bool);
 #[derive(Clone)]
 pub(crate) struct Record {
-    writes: SmallVec<[Write; 3]>,
+    writes: SmallVec<[Write; 1]>,
     /// What the write's pixels read from each source: a proven mapping, or
     /// the whole source.
-    demands: SmallVec<[(Content, Option<sampling::Mapping>); 4]>,
+    demands: SmallVec<[(Content, Option<sampling::Mapping>); 1]>,
     bounds: Rect,
     view: Rect,
     upload: bool,
@@ -340,11 +340,11 @@ pub(crate) struct Record {
 }
 pub(crate) struct Saved {
     record: Record,
-    samples: SmallVec<[Samples; 3]>,
+    samples: SmallVec<[Samples; 1]>,
 }
 /// Per write, the key and sampled base that depend on the version a draw
 /// retains from its destination.
-pub(crate) type Keys = SmallVec<[(u128, u128); 3]>;
+pub(crate) type Keys = SmallVec<[(u128, u128); 1]>;
 
 /// Scissors per write. A draw spanning several distant changes is submitted
 /// once per scissor it meets; past this many, coarser cells merge them.
@@ -377,6 +377,9 @@ pub(crate) struct Analysis {
     /// What each write executes, as disjoint scissors in its view; `None`
     /// executes it whole (GFX-REC-5).
     clips: schedule::Clips,
+    /// Unclipped group scissors intersecting each write's bounds, for draw
+    /// coalescing without changing rasterized pixels (GFX-REC-13).
+    effective_clips: schedule::Clips,
     /// The cells each slot executes this frame.
     pub execution: HashMap<u128, Region>,
     /// What each slot's color changed.
@@ -585,7 +588,7 @@ impl Analysis {
     fn install(
         &mut self,
         record: Record,
-        samples: SmallVec<[Samples; 3]>,
+        samples: SmallVec<[Samples; 1]>,
         slot: u128,
         contents: &Contents,
     ) {
@@ -603,20 +606,21 @@ impl Analysis {
         let mut generations = SmallVec::new();
         // Reads of all aspects precede this command's writes, including a
         // color write that also updates the depth or stencil it tests.
-        let mut prefixes: [SmallVec<[Option<Prefix>; 4]>; 3] =
-            [SmallVec::new(), SmallVec::new(), SmallVec::new()];
-        for (samples, prefixes) in samples.iter().zip(&mut prefixes) {
-            *prefixes = samples
-                .reads
-                .iter()
-                .map(|r| {
-                    let h = self.histories.get(&r.source)?;
-                    Some(Prefix {
-                        forward: h.next.last()?.forward,
-                        len: h.next.last()?.entries.len(),
+        let mut prefixes: SmallVec<[SmallVec<[Option<Prefix>; 2]>; 1]> =
+            SmallVec::with_capacity(samples.len());
+        for s in &samples {
+            prefixes.push(
+                s.reads
+                    .iter()
+                    .map(|r| {
+                        let h = self.histories.get(&r.source)?;
+                        Some(Prefix {
+                            forward: h.next.last()?.forward,
+                            len: h.next.last()?.entries.len(),
+                        })
                     })
-                })
-                .collect();
+                    .collect(),
+            );
         }
         for ((&(k, key, bounds, full, shape, overwrite), prefixes), samples) in
             record.writes.iter().zip(prefixes).zip(samples)
@@ -729,6 +733,7 @@ impl Analysis {
             &self.done,
             &self.stale_scratch,
             &mut self.clips,
+            &mut self.effective_clips,
             &mut self.schedule_scratch,
             &mut self.region_pool,
         );
@@ -736,8 +741,13 @@ impl Analysis {
             recycle_region(&mut self.region_pool, region);
         }
         let diagnose = trace::capturing();
+        let mut whole_slots: SmallVec<[u128; 4]> = SmallVec::new();
+        let mut last_single_clip: Option<(u128, Rect)> = None;
         for (i, node) in self.nodes.iter().enumerate() {
             if node.slot != output && !diagnose {
+                continue;
+            }
+            if whole_slots.contains(&node.slot) {
                 continue;
             }
             let view = node.record.view;
@@ -752,12 +762,26 @@ impl Analysis {
                 .any(|w| self.done.contains(&(i, w.0)));
             match self.clips.get(i).filter(|_| !early) {
                 Some(Some(parts)) => {
-                    for &p in parts {
-                        r.add(p.into());
+                    if let [only] = parts.as_slice() {
+                        if last_single_clip != Some((node.slot, *only)) {
+                            r.add((*only).into());
+                            last_single_clip = Some((node.slot, *only));
+                        }
+                    } else {
+                        for &p in parts {
+                            r.add(p.into());
+                        }
+                        last_single_clip = None;
                     }
                 }
-                _ if node.record.upload => r.add(node.record.bounds.into()),
-                _ => r.reset(r.size(), true),
+                _ if node.record.upload => {
+                    r.add(node.record.bounds.into());
+                    last_single_clip = None;
+                }
+                _ => {
+                    r.reset(r.size(), true);
+                    whole_slots.push(node.slot);
+                }
             }
         }
         self.planned = true;
@@ -770,6 +794,10 @@ impl Analysis {
     /// The scissors write `n` of the frame executes in; `None` runs it whole.
     pub fn clip(&self, n: usize) -> Option<&[Rect]> {
         self.clips.get(n)?.as_deref()
+    }
+    /// The unclipped group scissors intersecting write `n`'s bounds; `None` runs it whole.
+    pub fn effective_clip(&self, n: usize) -> Option<&[Rect]> {
+        self.effective_clips.get(n)?.as_deref()
     }
     /// Counts only successful submissions, including writes before Present.
     pub fn submitted(&mut self, n: usize, rect: Rect, aspects: u8, vertices: u64) -> bool {
@@ -918,6 +946,7 @@ impl Analysis {
         }
         self.forward_len = 0;
         self.clips.clear();
+        self.effective_clips.clear();
         for (_, region) in self.changed.drain() {
             recycle_region(&mut self.region_pool, region);
         }

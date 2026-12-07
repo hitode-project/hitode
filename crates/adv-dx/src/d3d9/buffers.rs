@@ -658,29 +658,62 @@ fn get_indices(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> 
     0
 }
 pub(super) fn clear_up_bindings(env: &mut Env<'_>, this: u32, indexed: bool) {
-    let Some(Payload::Device(d)) = com(env).get_mut::<Payload>(&mut env.sys.objects, this) else {
+    let Some(d) = device(env, this) else {
         return;
     };
-    let (stream, indices) = {
-        let mut hot = d.hot.borrow_mut();
-        let old = std::mem::take(&mut hot.buffers.streams[0]);
-        hot.stream_ptrs[0] = 0;
-        hot.stream_lens[0] = 0;
-        if old.buffer.is_some() || old.offset != 0 || old.stride != 0 {
-            hot.touch(10);
-        }
-        let stream = old.buffer;
-        let indices = if indexed {
-            hot.indices_ptr = 0;
-            hot.buffers.indices.take()
-        } else {
-            None
-        };
-        if indices.is_some() {
-            hot.touch(11);
-        }
-        (stream, indices)
+    let (stream, indices) = clear_up_hot(&d.hot, indexed);
+    release_up_bindings(env, stream, indices);
+}
+
+pub(super) fn clear_up_bindings_of(env: &mut Env<'_>, owner: Id, indexed: bool) {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        return;
     };
+    let (stream, indices) = clear_up_hot(&d.hot, indexed);
+    release_up_bindings(env, stream, indices);
+}
+
+pub(super) fn clear_up_hot(
+    hot: &std::cell::RefCell<HotDevice>,
+    indexed: bool,
+) -> (Option<Id>, Option<Id>) {
+    {
+        let h = hot.borrow();
+        let s = h.buffers.streams[0];
+        let stream_empty = s.buffer.is_none()
+            && s.offset == 0
+            && s.stride == 0
+            && h.stream_ptrs[0] == 0
+            && h.stream_lens[0] == 0;
+        let index_empty = !indexed || (h.indices_ptr == 0 && h.buffers.indices.is_none());
+        if stream_empty && index_empty {
+            return (None, None);
+        }
+    }
+    let mut hot = hot.borrow_mut();
+    let old = std::mem::take(&mut hot.buffers.streams[0]);
+    hot.stream_ptrs[0] = 0;
+    hot.stream_lens[0] = 0;
+    if old.buffer.is_some() || old.offset != 0 || old.stride != 0 {
+        hot.touch(10);
+    }
+    let stream = old.buffer;
+    let indices = if indexed {
+        hot.indices_ptr = 0;
+        hot.buffers.indices.take()
+    } else {
+        None
+    };
+    if indices.is_some() {
+        hot.touch(11);
+    }
+    (stream, indices)
+}
+
+pub(super) fn release_up_bindings(env: &mut Env<'_>, stream: Option<Id>, indices: Option<Id>) {
+    if stream.is_none() && indices.is_none() {
+        return;
+    }
     for id in [stream, indices].into_iter().flatten() {
         if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id) {
             super::destroy(env, dead);
