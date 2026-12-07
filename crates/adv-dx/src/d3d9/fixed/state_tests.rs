@@ -710,6 +710,7 @@ mod fixed_completion {
                 owns_surface: false,
                 lockable: false,
                 lock: None,
+                offscreen_shadow: None,
                 container: None,
                 levels: Vec::new(),
                 level: 0,

@@ -1069,6 +1069,9 @@ fn clear_upload_lock(env: &mut Env<'_>, resource: Id, level: Option<u32>, dirty:
             }
         } else {
             r.lock = None;
+            if dirty {
+                r.offscreen_shadow = None;
+            }
         }
     }
     if dirty {

@@ -34,7 +34,7 @@ fn sequence(slot: u128, key: u128, r: Rect) -> Sequence {
 fn feed(h: &mut History, mut next: Sequence) {
     let entries = std::mem::take(&mut next.entries);
     let (key, bounds) = entries[0];
-    h.start(key, bounds, false);
+    h.start(key, bounds, false, None);
     *h.next.last_mut().unwrap() = next;
     for (key, bounds) in entries {
         h.record(key, bounds, Samples::default(), SmallVec::new(), false);

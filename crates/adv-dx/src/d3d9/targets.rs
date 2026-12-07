@@ -137,6 +137,7 @@ fn create(
             owns_surface: true,
             lockable: lockable != 0,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,

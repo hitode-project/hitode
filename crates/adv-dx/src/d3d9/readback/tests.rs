@@ -762,3 +762,220 @@ fn standalone_lockable_render_target_accepts_nosyslock_and_no_dirty_update_flags
     assert_eq!(locked.Pitch, 16);
     f.okay("IDirect3DSurface9::UnlockRect", &[plain]);
 }
+
+#[test]
+fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
+    let (w, h) = (256u32, 128u32);
+    let bpp = 4usize;
+    let pitch = w as usize * bpp;
+    let full = Rect { x: 0, y: 0, w, h };
+    let shadow = vec![0u8; h as usize * pitch];
+    let mut current = shadow.clone();
+
+    // Identical buffers produce no upload rectangles.
+    assert!(diff_dirty_rects(&current, &shadow, pitch, bpp, full).is_empty());
+
+    // Two disjoint local changes produce two tight tile rectangles.
+    current[4 * pitch + 8 * bpp] = 0xff; // tile (0, 0) -> (0..64, 0..32)
+    current[100 * pitch + 200 * bpp] = 0xaa; // tile (3, 3) -> (192..256, 96..128)
+    let sparse = diff_dirty_rects(&current, &shadow, pitch, bpp, full);
+    assert_eq!(
+        sparse,
+        vec![
+            Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 32,
+            },
+            Rect {
+                x: 192,
+                y: 96,
+                w: 64,
+                h: 32,
+            },
+        ]
+    );
+
+    // Adjacent tiles horizontally and vertically merge into one rectangle.
+    current[4 * pitch + 70 * bpp] = 0xff; // tile (1, 0)
+    current[40 * pitch + 8 * bpp] = 0xff; // tile (0, 1)
+    current[40 * pitch + 70 * bpp] = 0xff; // tile (1, 1)
+    let merged = diff_dirty_rects(&current, &shadow, pitch, bpp, full);
+    assert_eq!(
+        merged,
+        vec![
+            Rect {
+                x: 0,
+                y: 0,
+                w: 128,
+                h: 64,
+            },
+            Rect {
+                x: 192,
+                y: 96,
+                w: 64,
+                h: 32,
+            },
+        ]
+    );
+
+    // Dense (>= 60%) changes coalesce into a single bounding rectangle.
+    current.fill(0x55);
+    assert_eq!(
+        diff_dirty_rects(&current, &shadow, pitch, bpp, full),
+        vec![full]
+    );
+}
+
+#[test]
+fn default_offscreen_skips_readback_and_diffs_tiles_until_gpu_write() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let (w, h) = (128u32, 64u32);
+    let offscreen = f.surface(w, h, 21, 0);
+    let sysmem = f.surface(w, h, 21, 2);
+    let rt_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateRenderTarget",
+        &[f.device, w, h, 21, 0, 0, 0, rt_out, 0],
+    );
+    let rt = f.m.cpu.read_u32(rt_out).unwrap();
+
+    // Initial full lock populates the CPU shadow via one-time readback.
+    let locked = f.lock(offscreen, 0, 0);
+    assert_eq!(locked.Pitch, (w * 4) as i32);
+    for y in 0..h {
+        for x in 0..w {
+            f.m.cpu
+                .write_u32(locked.pBits + (y * w + x) * 4, 0xff102030)
+                .unwrap();
+        }
+    }
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+    let after_initial_readback = f.m.ext.get::<State>().frames.readback_bytes;
+    assert_eq!(after_initial_readback, u64::from(w * h * 4));
+
+    // Subsequent CPU locks must not trigger any GPU readback.
+    let locked = f.lock(offscreen, 0, 0);
+    assert_eq!(
+        f.m.ext.get::<State>().frames.readback_bytes,
+        after_initial_readback
+    );
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff102030);
+    // Modify a single pixel in tile (0, 0) and verify partial upload updates GPU.
+    f.m.cpu
+        .write_u32(locked.pBits + (5 * w + 7) * 4, 0xffaabbcc)
+        .unwrap();
+    let cmds_before_partial = f.m.ext.get::<State>().frames.recorded_commands;
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+    assert_eq!(
+        f.m.ext.get::<State>().frames.recorded_commands,
+        cmds_before_partial + 1
+    );
+    f.okay(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, offscreen, 0, rt, 0, 0],
+    );
+
+    // Verify exact 1:1 rendered surface through GetRenderTargetData.
+    f.okay(
+        "IDirect3DDevice9::GetRenderTargetData",
+        &[f.device, rt, sysmem],
+    );
+    let check = f.lock(sysmem, 0, 0x10);
+    assert_eq!(
+        f.m.cpu.read_u32(check.pBits + (5 * w + 7) * 4).unwrap(),
+        0xffaabbcc
+    );
+    assert_eq!(
+        f.m.cpu.read_u32(check.pBits + (40 * w + 90) * 4).unwrap(),
+        0xff102030
+    );
+    f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);
+
+    // Unchanged LockRect+UnlockRect triggers neither readback nor any upload command.
+    let rb_before_noop = f.m.ext.get::<State>().frames.readback_bytes;
+    let cmds_before_noop = f.m.ext.get::<State>().frames.recorded_commands;
+    let _ = f.lock(offscreen, 0, 0);
+    assert_eq!(f.m.ext.get::<State>().frames.readback_bytes, rb_before_noop);
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+    assert_eq!(
+        f.m.ext.get::<State>().frames.recorded_commands,
+        cmds_before_noop
+    );
+
+    // A GPU write (ColorFill) invalidates the shadow so the next lock reads back.
+    f.okay(
+        "IDirect3DDevice9::ColorFill",
+        &[f.device, offscreen, 0, 0xff445566],
+    );
+    let rb_before_fill = f.m.ext.get::<State>().frames.readback_bytes;
+    let locked = f.lock(offscreen, 0, 0);
+    assert!(f.m.ext.get::<State>().frames.readback_bytes > rb_before_fill);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff445566);
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+}
+
+#[test]
+fn default_offscreen_unlock_failure_does_not_commit_stale_shadow() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let (w, h) = (128u32, 64u32);
+    let offscreen = f.surface(w, h, 21, 0);
+    let sysmem = f.surface(w, h, 21, 2);
+    let rt_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateRenderTarget",
+        &[f.device, w, h, 21, 0, 0, 0, rt_out, 0],
+    );
+    let rt = f.m.cpu.read_u32(rt_out).unwrap();
+
+    // Populate initial shadow.
+    let locked = f.lock(offscreen, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            f.m.cpu
+                .write_u32(locked.pBits + (y * w + x) * 4, 0xff102030)
+                .unwrap();
+        }
+    }
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+
+    // Modify one pixel, then fail UnlockRect while the GPU is unavailable.
+    let locked = f.lock(offscreen, 0, 0);
+    f.m.cpu
+        .write_u32(locked.pBits + (5 * w + 7) * 4, 0xffaabbcc)
+        .unwrap();
+    let gpu = f.m.ext.get_mut::<State>().gpu.take();
+    assert!(matches!(
+        f.call("IDirect3DSurface9::UnlockRect", &[offscreen]),
+        Outcome::Return(UNAVAILABLE)
+    ));
+    f.m.ext.get_mut::<State>().gpu = gpu;
+    {
+        let e = env(&mut f.m);
+        let r = resources::resource(&e, offscreen).unwrap();
+        assert!(r.offscreen_shadow.is_none());
+        assert!(r.lock.is_some_and(|l| l.ready));
+    }
+
+    // Retrying UnlockRect succeeds and uploads the modified pixel to the GPU.
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+    f.okay(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, offscreen, 0, rt, 0, 0],
+    );
+    f.okay(
+        "IDirect3DDevice9::GetRenderTargetData",
+        &[f.device, rt, sysmem],
+    );
+    let check = f.lock(sysmem, 0, 0x10);
+    assert_eq!(
+        f.m.cpu.read_u32(check.pBits + (5 * w + 7) * 4).unwrap(),
+        0xffaabbcc
+    );
+    assert_eq!(
+        f.m.cpu.read_u32(check.pBits + (40 * w + 90) * 4).unwrap(),
+        0xff102030
+    );
+    f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);
+}

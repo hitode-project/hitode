@@ -2164,3 +2164,127 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
     assert_eq!(release(&mut env(&mut f), small), 0);
     assert_eq!(release(&mut env(&mut f), large), 0);
 }
+
+#[test]
+fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_present() {
+    let mut f = fixture();
+    // Resize window + backbuffer to 256x128 so 8x8 damage cells can distinguish partial vs whole.
+    f.m.ext.get_mut::<State>().provider.window = |_, _, _| Some((256, 128));
+    let params = D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 256,
+        BackBufferHeight: 128,
+        BackBufferFormat: 21,
+        BackBufferCount: 1,
+        SwapEffect: 1,
+        Windowed: 1,
+        hDeviceWindow: 0x10020,
+        ..Default::default()
+    };
+    let params_ptr = f.packet(params);
+    f.okay("IDirect3DDevice9::Reset", &[f.device, params_ptr]);
+    let back_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::GetBackBuffer",
+        &[f.device, 0, 0, 0, back_out],
+    );
+    let back = f.m.cpu.read_u32(back_out).unwrap();
+    let src_rect = f.packet(RECT {
+        left: 0,
+        top: 0,
+        right: 256,
+        bottom: 128,
+    });
+    let dst_rect = f.packet(RECT {
+        left: 0,
+        top: 0,
+        right: 256,
+        bottom: 128,
+    });
+    let big = f.surface(256, 128, 21, 0);
+
+    // Frame 1: fill offscreen, StretchRect(LINEAR) -> back, Present(src, dst)
+    let locked = f.lock(big, 0, 0);
+    let fill = [0x10u8, 0x20, 0x30, 0xff].repeat(256 * 128);
+    f.m.cpu.write(locked.pBits, &fill).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[big]);
+    f.okay(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, big, 0, back, 0, 2],
+    );
+    f.okay(
+        "IDirect3DDevice9::Present",
+        &[f.device, src_rect, dst_rect, 0, 0],
+    );
+
+    // Frame 2: edit a single interior tile (tx=2, ty=2 -> x=128..192, y=64..96)
+    let locked = f.lock(big, 0, 0);
+    f.m.cpu
+        .write(
+            locked.pBits + 70 * 256 * 4 + 140 * 4,
+            &[0xff, 0xff, 0xff, 0xff],
+        )
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[big]);
+    f.okay(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, big, 0, back, 0, 2],
+    );
+    f.okay(
+        "IDirect3DDevice9::Present",
+        &[f.device, src_rect, dst_rect, 0, 0],
+    );
+    let damage_b =
+        f.m.ext
+            .get::<Presents>()
+            .damage
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+    assert!(!damage_b.is_whole());
+    assert!(damage_b.area() < 256 * 128 / 4);
+
+    // Frame 3: edit nothing -> eliminated without submitting GPU work or Present.
+    let locked = f.lock(big, 0, 0);
+    let _ = locked;
+    f.okay("IDirect3DSurface9::UnlockRect", &[big]);
+    f.okay(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, big, 0, back, 0, 2],
+    );
+    f.okay(
+        "IDirect3DDevice9::Present",
+        &[f.device, src_rect, dst_rect, 0, 0],
+    );
+    assert_eq!(f.m.ext.get::<State>().frames.eliminated_frames, 1);
+
+    // Frame 4: edit another single interior tile (tx=1, ty=1 -> x=64..128, y=32..64)
+    let locked = f.lock(big, 0, 0);
+    f.m.cpu
+        .write(
+            locked.pBits + 40 * 256 * 4 + 72 * 4,
+            &[0x00, 0xff, 0x00, 0xff],
+        )
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[big]);
+    f.okay(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, big, 0, back, 0, 2],
+    );
+    f.okay(
+        "IDirect3DDevice9::Present",
+        &[f.device, src_rect, dst_rect, 0, 0],
+    );
+    let damage_d =
+        f.m.ext
+            .get::<Presents>()
+            .damage
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+    assert!(!damage_d.is_whole());
+    assert!(damage_d.area() < 256 * 128 / 4);
+}

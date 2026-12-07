@@ -148,6 +148,7 @@ pub(super) fn create_offscreen(
             owns_surface: surface.is_some(),
             lockable: false,
             lock: None,
+            offscreen_shadow: None,
             container: None,
             levels: Vec::new(),
             level: 0,
@@ -196,7 +197,8 @@ pub(super) fn lock_internal(
         return Outcome::Return(INVALID);
     };
     let back_buffer = lockable_back_buffer(env, this.addr(), r);
-    let gpu_lock = back_buffer || r.lockable || default_offscreen(r);
+    let offscreen_synced = default_offscreen(r) && r.storage != 0 && r.offscreen_shadow.is_some();
+    let gpu_lock = back_buffer || r.lockable || (default_offscreen(r) && !offscreen_synced);
     // D3DLOCK_DISCARD is ignored on non-dynamic surfaces, matching Texture::LockRect.
     let flags = if r.desc.Usage & 0x200 == 0 {
         flags & !0x2000
@@ -212,7 +214,7 @@ pub(super) fn lock_internal(
     if r.kind != Kind::Surface || r.lock.is_some() || flags & !allowed_flags != 0 {
         return Outcome::Return(INVALID);
     }
-    if !gpu_lock && (r.desc.Pool < 2 || r.storage == 0) {
+    if !gpu_lock && !offscreen_synced && (r.desc.Pool < 2 || r.storage == 0) {
         return Outcome::Return(INVALID);
     }
     let rectangle = match lock_rectangle(env, r.desc.Width, r.desc.Height, rect) {
@@ -323,6 +325,201 @@ pub(super) fn default_offscreen(r: &Resource) -> bool {
         && r.surface.is_some()
 }
 
+pub(super) fn invalidate_offscreen_shadow(env: &mut Env<'_>, id: Id) {
+    if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
+        r.offscreen_shadow = None;
+    }
+}
+
+const OFFSCREEN_TILE_W: u32 = 64;
+const OFFSCREEN_TILE_H: u32 = 32;
+const MAX_OFFSCREEN_UPLOAD_RECTS: usize = 16;
+
+fn diff_dirty_rects(
+    current: &[u8],
+    shadow: &[u8],
+    pitch: usize,
+    bytes_per_pixel: usize,
+    lock_rect: Rect,
+) -> Vec<Rect> {
+    let rx = lock_rect.x;
+    let ry = lock_rect.y;
+    let rx_end = rx + lock_rect.w;
+    let ry_end = ry + lock_rect.h;
+    let tx0 = rx / OFFSCREEN_TILE_W;
+    let tx1 = rx_end.div_ceil(OFFSCREEN_TILE_W);
+    let ty0 = ry / OFFSCREEN_TILE_H;
+    let ty1 = ry_end.div_ceil(OFFSCREEN_TILE_H);
+    let cols = (tx1 - tx0) as usize;
+    let rows = (ty1 - ty0) as usize;
+    let total_tiles = cols * rows;
+    let mut dirty = vec![false; total_tiles];
+    let mut dirty_count = 0usize;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for ty in ty0..ty1 {
+        let y0 = (ty * OFFSCREEN_TILE_H).max(ry);
+        let y1 = ((ty + 1) * OFFSCREEN_TILE_H).min(ry_end);
+        let row_idx = (ty - ty0) as usize;
+        for tx in tx0..tx1 {
+            let x0 = (tx * OFFSCREEN_TILE_W).max(rx);
+            let x1 = ((tx + 1) * OFFSCREEN_TILE_W).min(rx_end);
+            let byte_x0 = x0 as usize * bytes_per_pixel;
+            let byte_x1 = x1 as usize * bytes_per_pixel;
+            let mut changed = false;
+            for y in y0..y1 {
+                let off = y as usize * pitch;
+                if current[off + byte_x0..off + byte_x1] != shadow[off + byte_x0..off + byte_x1] {
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                dirty[row_idx * cols + (tx - tx0) as usize] = true;
+                dirty_count += 1;
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+            }
+        }
+    }
+
+    if dirty_count == 0 {
+        return Vec::new();
+    }
+    let bbox = Rect {
+        x: min_x,
+        y: min_y,
+        w: max_x - min_x,
+        h: max_y - min_y,
+    };
+    if dirty_count * 5 >= total_tiles * 3 {
+        return vec![bbox];
+    }
+
+    let mut merged: Vec<Rect> = Vec::new();
+    for row_idx in 0..rows {
+        let ty = ty0 + row_idx as u32;
+        let y0 = (ty * OFFSCREEN_TILE_H).max(ry);
+        let y1 = ((ty + 1) * OFFSCREEN_TILE_H).min(ry_end);
+        let mut c = 0;
+        while c < cols {
+            if !dirty[row_idx * cols + c] {
+                c += 1;
+                continue;
+            }
+            let start = c;
+            while c < cols && dirty[row_idx * cols + c] {
+                c += 1;
+            }
+            let x0 = ((tx0 + start as u32) * OFFSCREEN_TILE_W).max(rx);
+            let x1 = ((tx0 + c as u32) * OFFSCREEN_TILE_W).min(rx_end);
+            let w = x1 - x0;
+            if let Some(prev) = merged
+                .iter_mut()
+                .rev()
+                .find(|r| r.y + r.h == y0 && r.x == x0 && r.w == w)
+            {
+                prev.h += y1 - y0;
+            } else {
+                merged.push(Rect {
+                    x: x0,
+                    y: y0,
+                    w,
+                    h: y1 - y0,
+                });
+            }
+        }
+    }
+
+    if merged.len() > MAX_OFFSCREEN_UPLOAD_RECTS {
+        vec![bbox]
+    } else {
+        merged
+    }
+}
+
+fn copy_rect_into_shadow(
+    shadow: &mut [u8],
+    current: &[u8],
+    pitch: usize,
+    bytes_per_pixel: usize,
+    rect: Rect,
+) {
+    let byte_x0 = rect.x as usize * bytes_per_pixel;
+    let byte_x1 = (rect.x + rect.w) as usize * bytes_per_pixel;
+    for y in rect.y..rect.y + rect.h {
+        let off = y as usize * pitch;
+        shadow[off + byte_x0..off + byte_x1]
+            .copy_from_slice(&current[off + byte_x0..off + byte_x1]);
+    }
+}
+
+fn dispatch_uploads(
+    env: &mut Env<'_>,
+    id: Id,
+    lock: Lock,
+    mut operations: Vec<Operation>,
+    mut pending_shadow: Option<Vec<u8>>,
+) -> Outcome {
+    while !operations.is_empty() {
+        let first = operations.remove(0);
+        set_lock(
+            env,
+            id,
+            Some(Lock {
+                ready: false,
+                ..lock
+            }),
+        );
+        match dispatch(env, id, first) {
+            Outcome::Return(0) => {}
+            Outcome::Block {
+                wait,
+                then,
+                allow_time_skip,
+            } => {
+                // Leave the CPU shadow invalidated across a suspend boundary so
+                // cancellation or intervening GPU writes cannot leave stale pixels.
+                let outcome = Outcome::Block {
+                    wait,
+                    then,
+                    allow_time_skip,
+                };
+                if operations.is_empty() {
+                    return outcome;
+                }
+                return recording::follow(env, outcome, move |env| {
+                    dispatch_uploads(env, id, lock, operations, None)
+                });
+            }
+            other => {
+                invalidate_offscreen_shadow(env, id);
+                set_lock(
+                    env,
+                    id,
+                    Some(Lock {
+                        ready: true,
+                        ..lock
+                    }),
+                );
+                return other;
+            }
+        }
+    }
+    if let Some(shadow) = pending_shadow.take()
+        && let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id)
+    {
+        r.offscreen_shadow = Some(shadow);
+    }
+    set_lock(env, id, None);
+    Outcome::Return(0)
+}
+
 pub(super) fn lockable_back_buffer(env: &Env<'_>, pointer: u32, r: &Resource) -> bool {
     if r.desc.Pool != 0 || r.desc.MultiSampleType != 0 || r.desc.MultiSampleQuality != 0 {
         return false;
@@ -410,21 +607,158 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
     if r.desc.Pool >= 2 || lock.flags & 0x10 != 0 {
+        if lock.flags & 0x10 != 0
+            && default_offscreen(r)
+            && r.storage != 0
+            && let Some(shadow) = r.offscreen_shadow.as_ref()
+            && let Some(pitch) = format::pitch(r.desc.Format, r.desc.Width)
+            && let Some(bpp) = format::bytes(r.desc.Format)
+            && shadow.len() == (r.desc.Height * pitch) as usize
+        {
+            let rect = lock.rectangle;
+            let row_bytes = (rect.w * bpp) as usize;
+            let x_off = (rect.x * bpp) as usize;
+            let pitch = pitch as usize;
+            let storage = r.storage;
+            let restore: Vec<(u32, Vec<u8>)> = (rect.y..rect.y + rect.h)
+                .filter_map(|y| {
+                    let off = y as usize * pitch + x_off;
+                    let expected = &shadow[off..off + row_bytes];
+                    let addr = storage + off as u32;
+                    let differs = match env.cpu.shared_bytes(addr, row_bytes) {
+                        Some(actual) => actual != expected,
+                        None => true,
+                    };
+                    differs.then(|| (addr, expected.to_vec()))
+                })
+                .collect();
+            for (addr, bytes) in restore {
+                if env.cpu.write(addr, &bytes).is_err() {
+                    invalidate_offscreen_shadow(env, id);
+                    break;
+                }
+            }
+        }
         set_lock(env, id, None);
         return Outcome::Return(0);
     }
-    if !lockable_back_buffer(env, this.addr(), r) && !r.lockable && !default_offscreen(r) {
+    let is_offscreen = default_offscreen(r);
+    if !lockable_back_buffer(env, this.addr(), r) && !r.lockable && !is_offscreen {
         return Outcome::Return(INVALID);
     }
     let provider = env.ext.get::<State>().provider;
     let surface = r.surface;
-    let pitch = format::pitch(r.desc.Format, r.desc.Width).unwrap();
+    let width = r.desc.Width;
+    let height = r.desc.Height;
+    let storage_base = r.storage;
+    let pitch = format::pitch(r.desc.Format, width).unwrap();
+    let bytes_per_pixel = format::bytes(r.desc.Format).unwrap();
     let row = format::pitch(r.desc.Format, lock.rectangle.w).unwrap();
     let size = (lock.rectangle.h - 1) * pitch + row;
     let address = locked_rect(r, lock.rectangle).pBits;
     let format = r.desc.Format;
     if adv_abi::guest::check_range(env.cpu, address, size, Prot::READ).is_err() {
         return Outcome::Return(INVALID);
+    }
+    let mut pending_shadow = None;
+    if is_offscreen && storage_base != 0 {
+        let full_len = (height * pitch) as usize;
+        let full_rect = Rect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        };
+        let existing_shadow = match com(env).get_identity_mut(&mut env.sys.objects, id) {
+            Some(Payload::Resource(r)) => r.offscreen_shadow.take(),
+            _ => None,
+        };
+        if let Some(mut shadow) = existing_shadow.filter(|s| s.len() == full_len)
+            && adv_abi::guest::check_range(env.cpu, storage_base, full_len as u32, Prot::READ)
+                .is_ok()
+        {
+            let mut owned_current = Vec::new();
+            let current: &[u8] = if let Some(shared) = env.cpu.shared_bytes(storage_base, full_len)
+            {
+                shared
+            } else {
+                owned_current.resize(full_len, 0);
+                if env.cpu.read(storage_base, &mut owned_current).is_err() {
+                    return Outcome::Return(INVALID);
+                }
+                &owned_current
+            };
+            let dirty_rects = diff_dirty_rects(
+                current,
+                &shadow,
+                pitch as usize,
+                bytes_per_pixel as usize,
+                lock.rectangle,
+            );
+            if dirty_rects.is_empty() {
+                if let Some(Payload::Resource(r)) =
+                    com(env).get_identity_mut(&mut env.sys.objects, id)
+                {
+                    r.offscreen_shadow = Some(shadow);
+                }
+                set_lock(env, id, None);
+                return Outcome::Return(0);
+            }
+            for &rect in &dirty_rects {
+                copy_rect_into_shadow(
+                    &mut shadow,
+                    current,
+                    pitch as usize,
+                    bytes_per_pixel as usize,
+                    rect,
+                );
+            }
+            drop(owned_current);
+            let mut operations = Vec::with_capacity(dirty_rects.len());
+            for rect in dirty_rects {
+                let Some(target) = surface
+                    .and_then(|sid| (provider.gpu_access)(env, sid, Some(rect), Access::Write))
+                else {
+                    return Outcome::Return(INVALID);
+                };
+                let rect_addr = storage_base + rect.y * pitch + rect.x * bytes_per_pixel;
+                let state = env.ext.get_mut::<State>();
+                let Some(gpu) = state.gpu.as_mut() else {
+                    return Outcome::Return(UNAVAILABLE);
+                };
+                let guest = format::plane(format, rect_addr, pitch, (rect.w, rect.h));
+                let Some((pixels, upload_pitch)) = format::snapshot_with_hash(
+                    env.cpu,
+                    gpu,
+                    &mut state.upload_admission,
+                    &mut state.upload_scratch,
+                    (format, rect_addr, pitch),
+                    (rect.w, rect.h),
+                    (&target.image, rect),
+                    false,
+                ) else {
+                    return Outcome::Return(INVALID);
+                };
+                operations.push(Operation::Upload {
+                    resource: id,
+                    level: None,
+                    target,
+                    pixels,
+                    pitch: upload_pitch,
+                    rectangle: rect,
+                    guest,
+                });
+            }
+            return dispatch_uploads(env, id, lock, operations, Some(shadow));
+        } else if lock.rectangle == full_rect
+            && adv_abi::guest::check_range(env.cpu, storage_base, full_len as u32, Prot::READ)
+                .is_ok()
+        {
+            let mut shadow = vec![0u8; full_len];
+            if env.cpu.read(storage_base, &mut shadow).is_ok() {
+                pending_shadow = Some(shadow);
+            }
+        }
     }
     let Some(target) =
         surface.and_then(|id| (provider.gpu_access)(env, id, Some(lock.rectangle), Access::Write))
@@ -447,18 +781,11 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
     ) else {
         return Outcome::Return(INVALID);
     };
-    set_lock(
+    dispatch_uploads(
         env,
         id,
-        Some(Lock {
-            ready: false,
-            ..lock
-        }),
-    );
-    dispatch(
-        env,
-        id,
-        Operation::Upload {
+        lock,
+        vec![Operation::Upload {
             resource: id,
             level: None,
             target,
@@ -466,7 +793,8 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
             pitch,
             rectangle: lock.rectangle,
             guest,
-        },
+        }],
+        pending_shadow,
     )
 }
 
@@ -492,8 +820,12 @@ pub(super) fn upload_failed(env: &mut Env<'_>, operation: &Operation, cancelled:
                 }
             } else if cancelled {
                 r.lock = None;
-            } else if let Some(lock) = &mut r.lock {
-                lock.ready = true;
+                r.offscreen_shadow = None;
+            } else {
+                r.offscreen_shadow = None;
+                if let Some(lock) = &mut r.lock {
+                    lock.ready = true;
+                }
             }
         }
         resources::invalidate_hot_texture(env, *resource);
@@ -951,6 +1283,15 @@ fn publish_pixels(env: &mut Env<'_>, transfer: &PendingTransfer, pixels: &[u8]) 
                 }
             }
         }
+    }
+    if transfer.regions.len() == 1
+        && transfer.regions[0] == full(&transfer.image)
+        && pixels.len() == transfer.length as usize
+        && let Some(Payload::Resource(r)) =
+            com(env).get_identity_mut(&mut env.sys.objects, transfer.destination)
+        && default_offscreen(r)
+    {
+        r.offscreen_shadow = Some(pixels.to_vec());
     }
     if let Some((noter, source)) = transfer.text {
         let plane = adv_machine::text_records::Plane {

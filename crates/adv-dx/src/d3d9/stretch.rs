@@ -197,6 +197,7 @@ fn stretch_body(
         resources::binding_owner(env, source_id),
         resources::binding_owner(env, destination_id),
     ];
+    readback::invalidate_offscreen_shadow(env, destination_id);
     dispatch(
         env,
         owner,
@@ -374,6 +375,9 @@ fn update_surface_body(
     })();
     match prepared {
         Ok((owner, resource, level, shadow, operation)) => {
+            if level.is_none() {
+                readback::invalidate_offscreen_shadow(env, resource);
+            }
             let outcome = dispatch(env, owner, operation);
             surface_uploaded(env, resource, level, shadow, outcome)
         }
@@ -513,6 +517,9 @@ fn color_fill(
     }) else {
         return Outcome::Return(INVALID);
     };
+    if level.is_none() {
+        readback::invalidate_offscreen_shadow(env, resource);
+    }
     let admission = env.ext.get_mut::<State>().admit_upload();
     dispatch(
         env,

@@ -384,7 +384,10 @@ fn prepare_checked(
                     .map(|n| n as u32),
                 _ => None,
             };
-            write(content(env, resources[1], level, 0), false);
+            write(
+                content(env, resources[1], level, 0),
+                format::covers(*region, &destination.image),
+            );
             reads.push(content(env, resources[0], None, 0));
             (
                 2u8,
