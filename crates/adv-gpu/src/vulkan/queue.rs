@@ -119,8 +119,13 @@ impl Queue {
             .spawn(move || {
                 // Sleeps on the GPU, never on a timer: blocked on the oldest
                 // pending submission, or on messages when none is pending.
+                // Wait before the first poll so startup never races an idle
+                // queue's budgeted reap count.
                 let mut ready = Vec::new();
                 'waiter: loop {
+                    if !backend.wait_oldest() && !matches!(receiver.recv(), Ok(Message::Wake)) {
+                        break;
+                    }
                     if !backend.dispatch_callbacks(&mut ready) {
                         return;
                     }
@@ -132,9 +137,6 @@ impl Queue {
                             }
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
-                    }
-                    if !backend.wait_oldest() && !matches!(receiver.recv(), Ok(Message::Wake)) {
-                        break;
                     }
                 }
                 if backend
