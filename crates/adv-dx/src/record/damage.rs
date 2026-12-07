@@ -270,7 +270,8 @@ impl History {
                 .or_else(|| {
                     let base = sample_base?;
                     (after..self.previous.len()).find(|&j| {
-                        self.previous[j].entries.first().map(|e| e.1) == Some(bounds)
+                        self.previous[j].independent
+                            && self.previous[j].entries.first().map(|e| e.1) == Some(bounds)
                             && self.previous[j]
                                 .observed
                                 .first()

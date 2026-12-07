@@ -464,27 +464,60 @@ fn dispatch_uploads(
     id: Id,
     lock: Lock,
     mut operations: Vec<Operation>,
+    mut pending_shadow: Option<Vec<u8>>,
 ) -> Outcome {
-    if operations.is_empty() {
-        set_lock(env, id, None);
-        return Outcome::Return(0);
+    while !operations.is_empty() {
+        let first = operations.remove(0);
+        set_lock(
+            env,
+            id,
+            Some(Lock {
+                ready: false,
+                ..lock
+            }),
+        );
+        match dispatch(env, id, first) {
+            Outcome::Return(0) => {}
+            Outcome::Block {
+                wait,
+                then,
+                allow_time_skip,
+            } => {
+                // Leave the CPU shadow invalidated across a suspend boundary so
+                // cancellation or intervening GPU writes cannot leave stale pixels.
+                let outcome = Outcome::Block {
+                    wait,
+                    then,
+                    allow_time_skip,
+                };
+                if operations.is_empty() {
+                    return outcome;
+                }
+                return recording::follow(env, outcome, move |env| {
+                    dispatch_uploads(env, id, lock, operations, None)
+                });
+            }
+            other => {
+                invalidate_offscreen_shadow(env, id);
+                set_lock(
+                    env,
+                    id,
+                    Some(Lock {
+                        ready: true,
+                        ..lock
+                    }),
+                );
+                return other;
+            }
+        }
     }
-    let first = operations.remove(0);
-    set_lock(
-        env,
-        id,
-        Some(Lock {
-            ready: false,
-            ..lock
-        }),
-    );
-    let outcome = dispatch(env, id, first);
-    if operations.is_empty() {
-        return outcome;
+    if let Some(shadow) = pending_shadow.take()
+        && let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id)
+    {
+        r.offscreen_shadow = Some(shadow);
     }
-    recording::follow(env, outcome, move |env| {
-        dispatch_uploads(env, id, lock, operations)
-    })
+    set_lock(env, id, None);
+    Outcome::Return(0)
 }
 
 pub(super) fn lockable_back_buffer(env: &Env<'_>, pointer: u32, r: &Resource) -> bool {
@@ -627,6 +660,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
     if adv_abi::guest::check_range(env.cpu, address, size, Prot::READ).is_err() {
         return Outcome::Return(INVALID);
     }
+    let mut pending_shadow = None;
     if is_offscreen && storage_base != 0 {
         let full_len = (height * pitch) as usize;
         let full_rect = Rect {
@@ -715,21 +749,14 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                     guest,
                 });
             }
-            if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id)
-            {
-                r.offscreen_shadow = Some(shadow);
-            }
-            return dispatch_uploads(env, id, lock, operations);
+            return dispatch_uploads(env, id, lock, operations, Some(shadow));
         } else if lock.rectangle == full_rect
             && adv_abi::guest::check_range(env.cpu, storage_base, full_len as u32, Prot::READ)
                 .is_ok()
         {
             let mut shadow = vec![0u8; full_len];
-            if env.cpu.read(storage_base, &mut shadow).is_ok()
-                && let Some(Payload::Resource(r)) =
-                    com(env).get_identity_mut(&mut env.sys.objects, id)
-            {
-                r.offscreen_shadow = Some(shadow);
+            if env.cpu.read(storage_base, &mut shadow).is_ok() {
+                pending_shadow = Some(shadow);
             }
         }
     }
@@ -754,18 +781,11 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
     ) else {
         return Outcome::Return(INVALID);
     };
-    set_lock(
+    dispatch_uploads(
         env,
         id,
-        Some(Lock {
-            ready: false,
-            ..lock
-        }),
-    );
-    dispatch(
-        env,
-        id,
-        Operation::Upload {
+        lock,
+        vec![Operation::Upload {
             resource: id,
             level: None,
             target,
@@ -773,7 +793,8 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
             pitch,
             rectangle: lock.rectangle,
             guest,
-        },
+        }],
+        pending_shadow,
     )
 }
 

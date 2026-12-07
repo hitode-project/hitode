@@ -2170,14 +2170,16 @@ fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_presen
     let mut f = fixture();
     // Resize window + backbuffer to 256x128 so 8x8 damage cells can distinguish partial vs whole.
     f.m.ext.get_mut::<State>().provider.window = |_, _, _| Some((256, 128));
-    let mut params = D3DPRESENT_PARAMETERS::default();
-    params.BackBufferWidth = 256;
-    params.BackBufferHeight = 128;
-    params.BackBufferFormat = 21;
-    params.BackBufferCount = 1;
-    params.SwapEffect = 1;
-    params.Windowed = 1;
-    params.hDeviceWindow = 0x10020;
+    let params = D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 256,
+        BackBufferHeight: 128,
+        BackBufferFormat: 21,
+        BackBufferCount: 1,
+        SwapEffect: 1,
+        Windowed: 1,
+        hDeviceWindow: 0x10020,
+        ..Default::default()
+    };
     let params_ptr = f.packet(params);
     f.okay("IDirect3DDevice9::Reset", &[f.device, params_ptr]);
     let back_out = f.packet(0u32);

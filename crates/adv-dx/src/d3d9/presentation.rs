@@ -315,8 +315,8 @@ pub(super) fn execute(
             )?;
         }
     }
-    // This callback snapshots, never rotates the front: future partial COPYs
-    // must retain pixels outside their destination rectangle.
+    // COPY presentation preserves pixels outside its destination rectangle via
+    // swap age-repair on the shared front surface.
     (provider.present_copy)(env.ext, front, damage, gpu)
 }
 

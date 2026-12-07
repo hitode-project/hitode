@@ -915,3 +915,67 @@ fn default_offscreen_skips_readback_and_diffs_tiles_until_gpu_write() {
     assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff445566);
     f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
 }
+
+#[test]
+fn default_offscreen_unlock_failure_does_not_commit_stale_shadow() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let (w, h) = (128u32, 64u32);
+    let offscreen = f.surface(w, h, 21, 0);
+    let sysmem = f.surface(w, h, 21, 2);
+    let rt_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateRenderTarget",
+        &[f.device, w, h, 21, 0, 0, 0, rt_out, 0],
+    );
+    let rt = f.m.cpu.read_u32(rt_out).unwrap();
+
+    // Populate initial shadow.
+    let locked = f.lock(offscreen, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            f.m.cpu
+                .write_u32(locked.pBits + (y * w + x) * 4, 0xff102030)
+                .unwrap();
+        }
+    }
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+
+    // Modify one pixel, then fail UnlockRect while the GPU is unavailable.
+    let locked = f.lock(offscreen, 0, 0);
+    f.m.cpu
+        .write_u32(locked.pBits + (5 * w + 7) * 4, 0xffaabbcc)
+        .unwrap();
+    let gpu = f.m.ext.get_mut::<State>().gpu.take();
+    assert!(matches!(
+        f.call("IDirect3DSurface9::UnlockRect", &[offscreen]),
+        Outcome::Return(UNAVAILABLE)
+    ));
+    f.m.ext.get_mut::<State>().gpu = gpu;
+    {
+        let e = env(&mut f.m);
+        let r = resources::resource(&e, offscreen).unwrap();
+        assert!(r.offscreen_shadow.is_none());
+        assert!(r.lock.is_some_and(|l| l.ready));
+    }
+
+    // Retrying UnlockRect succeeds and uploads the modified pixel to the GPU.
+    f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
+    f.okay(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, offscreen, 0, rt, 0, 0],
+    );
+    f.okay(
+        "IDirect3DDevice9::GetRenderTargetData",
+        &[f.device, rt, sysmem],
+    );
+    let check = f.lock(sysmem, 0, 0x10);
+    assert_eq!(
+        f.m.cpu.read_u32(check.pBits + (5 * w + 7) * 4).unwrap(),
+        0xffaabbcc
+    );
+    assert_eq!(
+        f.m.cpu.read_u32(check.pBits + (40 * w + 90) * 4).unwrap(),
+        0xff102030
+    );
+    f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);
+}
