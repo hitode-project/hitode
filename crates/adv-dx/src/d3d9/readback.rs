@@ -197,8 +197,7 @@ pub(super) fn lock_internal(
         return Outcome::Return(INVALID);
     };
     let back_buffer = lockable_back_buffer(env, this.addr(), r);
-    let offscreen_synced =
-        default_offscreen(r) && r.storage != 0 && r.offscreen_shadow.is_some();
+    let offscreen_synced = default_offscreen(r) && r.storage != 0 && r.offscreen_shadow.is_some();
     let gpu_lock = back_buffer || r.lockable || (default_offscreen(r) && !offscreen_synced);
     // D3DLOCK_DISCARD is ignored on non-dynamic surfaces, matching Texture::LockRect.
     let flags = if r.desc.Usage & 0x200 == 0 {
@@ -683,8 +682,8 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
             drop(owned_current);
             let mut operations = Vec::with_capacity(dirty_rects.len());
             for rect in dirty_rects {
-                let Some(target) =
-                    surface.and_then(|sid| (provider.gpu_access)(env, sid, Some(rect), Access::Write))
+                let Some(target) = surface
+                    .and_then(|sid| (provider.gpu_access)(env, sid, Some(rect), Access::Write))
                 else {
                     return Outcome::Return(INVALID);
                 };
@@ -716,8 +715,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                     guest,
                 });
             }
-            if let Some(Payload::Resource(r)) =
-                com(env).get_identity_mut(&mut env.sys.objects, id)
+            if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id)
             {
                 r.offscreen_shadow = Some(shadow);
             }

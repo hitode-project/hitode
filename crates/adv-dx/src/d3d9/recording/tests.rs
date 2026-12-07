@@ -2217,7 +2217,10 @@ fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_presen
     // Frame 2: edit a single interior tile (tx=2, ty=2 -> x=128..192, y=64..96)
     let locked = f.lock(big, 0, 0);
     f.m.cpu
-        .write(locked.pBits + 70 * 256 * 4 + 140 * 4, &[0xff, 0xff, 0xff, 0xff])
+        .write(
+            locked.pBits + 70 * 256 * 4 + 140 * 4,
+            &[0xff, 0xff, 0xff, 0xff],
+        )
         .unwrap();
     f.okay("IDirect3DSurface9::UnlockRect", &[big]);
     f.okay(
@@ -2228,16 +2231,15 @@ fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_presen
         "IDirect3DDevice9::Present",
         &[f.device, src_rect, dst_rect, 0, 0],
     );
-    let damage_b = f
-        .m
-        .ext
-        .get::<Presents>()
-        .damage
-        .last()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let damage_b =
+        f.m.ext
+            .get::<Presents>()
+            .damage
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
     assert!(!damage_b.is_whole());
     assert!(damage_b.area() < 256 * 128 / 4);
 
@@ -2258,7 +2260,10 @@ fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_presen
     // Frame 4: edit another single interior tile (tx=1, ty=1 -> x=64..128, y=32..64)
     let locked = f.lock(big, 0, 0);
     f.m.cpu
-        .write(locked.pBits + 40 * 256 * 4 + 72 * 4, &[0x00, 0xff, 0x00, 0xff])
+        .write(
+            locked.pBits + 40 * 256 * 4 + 72 * 4,
+            &[0x00, 0xff, 0x00, 0xff],
+        )
         .unwrap();
     f.okay("IDirect3DSurface9::UnlockRect", &[big]);
     f.okay(
@@ -2269,16 +2274,15 @@ fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_presen
         "IDirect3DDevice9::Present",
         &[f.device, src_rect, dst_rect, 0, 0],
     );
-    let damage_d = f
-        .m
-        .ext
-        .get::<Presents>()
-        .damage
-        .last()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
+    let damage_d =
+        f.m.ext
+            .get::<Presents>()
+            .damage
+            .last()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
     assert!(!damage_d.is_whole());
     assert!(damage_d.area() < 256 * 128 / 4);
 }

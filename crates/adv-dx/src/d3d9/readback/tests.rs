@@ -822,7 +822,10 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
 
     // Dense (>= 60%) changes coalesce into a single bounding rectangle.
     current.fill(0x55);
-    assert_eq!(diff_dirty_rects(&current, &shadow, pitch, bpp, full), vec![full]);
+    assert_eq!(
+        diff_dirty_rects(&current, &shadow, pitch, bpp, full),
+        vec![full]
+    );
 }
 
 #[test]
