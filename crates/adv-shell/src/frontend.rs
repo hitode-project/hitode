@@ -386,6 +386,10 @@ impl Ui {
         let mut repaint = false;
         let mut had_input = false;
         for event in events {
+            #[cfg(mobile)]
+            let paused = self.paused;
+            #[cfg(not(mobile))]
+            let paused = false;
             match &event {
                 window::Event::Input {
                     message,
@@ -393,11 +397,16 @@ impl Ui {
                     lparam,
                     ..
                 } => {
+                    // Mouse button state is synced on the execution thread when
+                    // the sequencer dispatches the button to Wine so it never
+                    // races ahead of a pending hover settle or pauses frame_spin early.
+                    let mouse_button = matches!(*message, 0x201..=0x208);
                     #[cfg(mobile)]
-                    let update =
-                        !(*wparam == 0x11 && matches!(*message, 0x100 | 0x101 | 0x104 | 0x105));
+                    let update = !paused
+                        && !mouse_button
+                        && !(*wparam == 0x11 && matches!(*message, 0x100 | 0x101 | 0x104 | 0x105));
                     #[cfg(not(mobile))]
-                    let update = true;
+                    let update = !paused && !mouse_button;
                     if update {
                         update_keys(&self.keys, *message, *wparam, *lparam);
                     }
@@ -407,7 +416,11 @@ impl Ui {
                     wparam,
                     lparam,
                     ..
-                } => update_keys(&self.keys, *message, *wparam, *lparam),
+                } => {
+                    if !paused && !matches!(*message, 0x201..=0x208) {
+                        update_keys(&self.keys, *message, *wparam, *lparam);
+                    }
+                }
                 window::Event::FocusLost | window::Event::Close => self.keys.release_all(),
                 window::Event::Repaint => {
                     repaint = true;

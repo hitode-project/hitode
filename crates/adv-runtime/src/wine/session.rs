@@ -272,6 +272,7 @@ struct Trace<'a, 'b> {
     parked: &'b mut BTreeMap<i32, Machine<Cpu>>,
     signals: &'b mut Vec<(i32, i32, i32)>,
     mounts: &'b adv_nt::file::volume::Mounts,
+    touched_other: bool,
 }
 impl adv_wineserver::Tracing for Trace<'_, '_> {
     fn read_file(
@@ -292,6 +293,7 @@ impl adv_wineserver::Tracing for Trace<'_, '_> {
         let cpu = if pid == self.active {
             self.cpu.as_deref_mut()
         } else {
+            self.touched_other = true;
             self.parked
                 .get_mut(&pid)
                 .map(|m| &mut m.cpu as &mut dyn Guest)
@@ -310,6 +312,7 @@ impl adv_wineserver::Tracing for Trace<'_, '_> {
         let cpu = if pid == self.active {
             self.cpu.as_deref_mut()
         } else {
+            self.touched_other = true;
             self.parked
                 .get_mut(&pid)
                 .map(|m| &mut m.cpu as &mut dyn Guest)
@@ -365,16 +368,20 @@ impl Shared {
             ..
         } = &mut *driver;
         clock.0.set(time);
-        let state = server.step_with_tracing(
-            clock,
-            &mut Trace {
-                active: self.id.get(),
-                cpu,
-                parked,
-                signals,
-                mounts,
-            },
-        );
+        let mut trace = Trace {
+            active: self.id.get(),
+            cpu,
+            parked,
+            signals,
+            mounts,
+            touched_other: false,
+        };
+        let state = server.step_with_tracing(clock, &mut trace);
+        if trace.touched_other
+            && let Some(cpu) = trace.cpu
+        {
+            let _ = cpu.attach_memory();
+        }
         *input = server.input_generation();
         *generation += 1;
         *guest_deadline = match state {
@@ -1530,6 +1537,19 @@ impl Session {
         wparam: u32,
         lparam: u32,
     ) -> Result<(), String> {
+        self.input_at_queued(pointer, message, wparam, lparam)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::input_at`], returning `true` when an input event was
+    /// actually queued into `adv_drv` for `ProcessEvents`.
+    pub fn input_at_queued(
+        &mut self,
+        pointer: crate::Pointer,
+        message: u32,
+        wparam: u32,
+        lparam: u32,
+    ) -> Result<bool, String> {
         self.machine.sys.schedule_trace.event(
             "input",
             0,
@@ -1545,13 +1565,33 @@ impl Session {
                 .machine
                 .visit_context(None, |env| adv_dx::dxgi::alt_enter(env, window))?
         {
-            return self.poke();
+            self.poke()?;
+            return Ok(false);
         }
         let restoring = matches!((message, wparam), (5, 0) | (0x201 | 0x204, _));
-        if !(restoring && project::restore(&mut self.machine.ext)) {
-            adv_drv::user::input::post(&mut self.machine.ext, pointer, message, wparam, lparam)?;
-        }
-        self.poke()
+        let queued = if !(restoring && project::restore(&mut self.machine.ext)) {
+            adv_drv::user::input::post_queued(
+                &mut self.machine.ext,
+                pointer,
+                message,
+                wparam,
+                lparam,
+            )?
+        } else {
+            false
+        };
+        self.poke()?;
+        Ok(queued)
+    }
+
+    /// Whether a queued `WM_MOUSEMOVE` has not yet been drained by `ProcessEvents`.
+    pub fn mouse_move_pending(&self) -> bool {
+        adv_drv::user::input::mouse_move_pending(&self.machine.ext)
+    }
+
+    /// Whether a queued mouse-button input has not yet been drained by `ProcessEvents`.
+    pub fn mouse_button_pending(&self) -> bool {
+        adv_drv::user::input::mouse_button_pending(&self.machine.ext)
     }
 
     /// Wake the guest for what the driver queued.
