@@ -348,8 +348,15 @@ pub trait Guest {
     }
     /// Optional stable shared bytes while this guest borrow is alive. Software devices
     /// can consume frames without a second guest-to-host copy; other backends return None.
+    /// Callers MUST NOT hold returned slices across operations that access another
+    /// process sharing a compact window (IOS-MEM-2).
     fn shared_bytes(&self, _addr: u32, _len: usize) -> Option<&[u8]> {
         None
+    }
+    /// Ensure this guest's views are mapped into a shared compact window
+    /// (IOS-MEM-2). No-op on backends without a shared compact window.
+    fn attach_memory(&self) -> Result<(), String> {
+        Ok(())
     }
     /// Mutable ordinary guest bytes while this exclusive borrow is alive.
     /// Shared/file pages, missing WRITE permission and code-watched pages

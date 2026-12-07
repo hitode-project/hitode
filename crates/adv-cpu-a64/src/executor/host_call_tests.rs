@@ -1412,3 +1412,117 @@ fn checked_direct_body_loads_preserve_all_seven_stack_arguments() {
         }
     }
 }
+
+// spec: IOS-MEM-2
+#[cfg(unix)]
+#[test]
+fn host_call_switching_compact_window_to_peer_memory_reattaches_before_resume() {
+    use adv_cpu_core::virtual_memory::{GuestWindow, host_page_size};
+
+    struct CrossProcessTrap {
+        window: Arc<GuestWindow>,
+        peer: Memory,
+        host_size: usize,
+        drop_child: bool,
+        calls: u32,
+    }
+    impl ExecutionTrap for CrossProcessTrap {
+        fn host_thunk(&self, pc: u32, word: u32) -> Option<u32> {
+            (pc == THUNK + 5 && word == WORD).then_some(THUNK_INDEX)
+        }
+        fn host_call(
+            &mut self,
+            state: &mut CpuState,
+            memory: &mut Memory,
+            thunk: u32,
+        ) -> Result<bool, String> {
+            assert_eq!(thunk, THUNK_INDEX);
+            self.calls += 1;
+            // Read the argument from the active process first, then steal the
+            // shared compact window for a peer process (and optionally create
+            // and drop a transient child) without touching `memory` afterward.
+            let word = read_word(memory, state.regs[4])?;
+            state.regs[4] = state.regs[4].wrapping_add(4);
+            self.peer.write(DATA, &word.to_le_bytes())?;
+            if self.drop_child {
+                let mut child =
+                    Memory::window_in(self.window.clone(), 0, 1usize << 31, self.host_size)?;
+                child.map(DATA, self.host_size, READ | WRITE)?;
+                child.write(DATA, &0xdead_beefu32.to_le_bytes())?;
+                drop(child);
+            }
+            state.regs[0] = word;
+            Ok(false)
+        }
+        fn call(
+            &mut self,
+            state: &mut CpuState,
+            memory: &mut Memory,
+            vector: u32,
+        ) -> Result<bool, String> {
+            assert_eq!(vector, 0x2e);
+            self.host_call(state, memory, THUNK_INDEX)
+        }
+    }
+
+    let host_size = host_page_size().unwrap();
+    let span = 1usize << 31;
+    for translate in [true, false] {
+        for drop_child in [false, true] {
+            let window = Arc::new(GuestWindow::with_layout(true).unwrap());
+            let parent_mem = Memory::window_in(window.clone(), 0, span, host_size).unwrap();
+            let mut peer = Memory::window_in(window.clone(), 0, span, host_size).unwrap();
+            peer.map(DATA, host_size, READ | WRITE).unwrap();
+            peer.map(STACK, 0x4000, READ | WRITE).unwrap();
+            // Leave peer's stack all zeros: if the compact window is not
+            // reattached before `ret 4`, returning pops 0x00000000 into EIP.
+
+            let mut executor = Executor::create(parent_mem, translate).unwrap();
+            for addr in [CODE, THUNK, DATA, STACK] {
+                executor.map(addr, 0x4000, READ | WRITE).unwrap();
+            }
+            let mut thunk = Asm::new(THUNK);
+            thunk.push_imm(WORD).trap().ret_n(4);
+            executor.write(THUNK, &thunk.bytes).unwrap();
+            executor.protect(THUNK, 0x4000, READ | EXEC).unwrap();
+            executor.write(DATA, &THUNK.to_le_bytes()).unwrap();
+            let mut code = Asm::new(CODE);
+            code.push_imm(DATA + 32);
+            code.bytes.extend_from_slice(&[0xff, 0x15]);
+            code.bytes.extend_from_slice(&DATA.to_le_bytes());
+            code.mov_mem_eax(DATA + 40);
+            let stop = code.here();
+            executor.write(CODE, &code.bytes).unwrap();
+            executor.protect(CODE, 0x4000, READ | EXEC).unwrap();
+            if let Some(native) = executor.native.as_mut() {
+                native.first_visits = true;
+            }
+
+            let mut trap = CrossProcessTrap {
+                window,
+                peer,
+                host_size,
+                drop_child,
+                calls: 0,
+            };
+            // Run twice so the JIT path exercises both cold and compiled host-call sites.
+            for pass in 0..2 {
+                executor.state.eip = CODE;
+                executor.state.regs = [0; 8];
+                executor.state.regs[4] = STACK + 0x3f00;
+                executor.state.eflags = 0x202;
+                let outcome = executor
+                    .run_with_traps(stop, 200, &mut trap, false)
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    RunOutcome::ReachedStop,
+                    "translate={translate} drop_child={drop_child} pass={pass}"
+                );
+                assert_eq!(read_word(&executor.memory, DATA + 40).unwrap(), WORD);
+                assert_eq!(read_word(&trap.peer, DATA).unwrap(), WORD);
+            }
+            assert_eq!(trap.calls, 2);
+        }
+    }
+}

@@ -203,6 +203,14 @@ fn trap(
     match result {
         Ok(parked) => {
             bridge.parked = parked;
+            // A host call can touch another process in the same compact window
+            // (cross-process memory I/O or child creation/teardown). Restore
+            // this memory's views before translated or interpreted code resumes
+            // (IOS-MEM-2).
+            if !parked && let Err(error) = unsafe { &*bridge.memory }.attach() {
+                bridge.error = Some(error);
+                return 1;
+            }
             if parked
                 || state.eip != pc
                 || state.eflags & (1 << 8) != 0

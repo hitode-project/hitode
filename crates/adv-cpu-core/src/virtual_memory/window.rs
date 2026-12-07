@@ -205,7 +205,7 @@ impl GuestWindow {
         if Self::compact() { HALF } else { SPAN }
     }
 
-    pub(crate) fn with_layout(compact: bool) -> Result<Self, String> {
+    pub fn with_layout(compact: bool) -> Result<Self, String> {
         if compact {
             return Self::search().map_err(missed);
         }
