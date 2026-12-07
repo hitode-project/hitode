@@ -962,11 +962,9 @@ impl Driver {
             let result = self.main_loop.borrow().as_ref().map(|main_loop| {
                 #[cfg(target_os = "ios")]
                 {
-                    main_loop.arm(
-                        next,
-                        self.view.frame_clock.replace(false),
-                        self.view.frame_clock_allowed(),
-                    )
+                    let allowed = self.view.frame_clock_allowed();
+                    let frame = allowed && self.view.frame_clock.replace(false);
+                    main_loop.arm(next, frame, allowed)
                 }
                 #[cfg(target_os = "android")]
                 {

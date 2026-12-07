@@ -45,7 +45,7 @@ The check uses Security's `SecTaskCopyValueForEntitlement` for the current proce
 
 ### IOS-MEM-2 Shared compact window
 
-**Rule**: Memories made on one thread MUST share one compact window that holds one memory's views at a time. A memory MUST map its views back, restoring the window view's protection, before `range` accesses, mapping changes, execution and its drop. Pointers into the window MUST NOT be kept across another process's scheduling turn.
+**Rule**: Memories made on one thread MUST share one compact window that holds one memory's views at a time. A memory MUST map its views back, restoring the window view's protection, before `range` accesses, mapping changes, execution, host-call returns and its drop. Pointers into the window MUST NOT be kept across another process's scheduling turn or cross-process window access.
 **Applies to**: AArch64
 **Verification**: Test
 

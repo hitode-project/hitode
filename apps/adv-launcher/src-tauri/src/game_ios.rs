@@ -485,7 +485,30 @@ pub async fn start_game(
                 (bounds.width * scale) as u32,
                 (bounds.height * scale) as u32,
             )?;
-            view.set_listener(crate::mobile_view::listener(host_window.clone(), |_| {}));
+            let mobile = crate::mobile_view::listener(host_window.clone(), |_| {});
+            let wake_app = host_window.app_handle().clone();
+            view.set_listener(Box::new(move |event| {
+                let wake = match &event {
+                    adv_shell::window::ViewEvent::Keyboard => true,
+                    adv_shell::window::ViewEvent::Dialogs(set) => {
+                        set.dialogs.iter().any(|dialog| dialog.visible)
+                    }
+                    adv_shell::window::ViewEvent::Menu(bar) => bar.popup.is_some(),
+                    _ => false,
+                };
+                if wake {
+                    HOST.with(|cell| {
+                        if let Ok(mut host) = cell.try_borrow_mut() {
+                            let host = &mut *host;
+                            if let Some(container) = &host.container {
+                                host.overlay_change = wake_app.state::<OverlayState>().changes();
+                                container.set_overlay_visible(true);
+                            }
+                        }
+                    });
+                }
+                mobile(event);
+            }));
             view.set_touch_mode(host.touch_mode);
             container.set_game(Some(&view));
             host.view = Some(view.clone());

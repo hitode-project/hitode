@@ -290,6 +290,9 @@ impl Guest for View<'_> {
     fn shared_bytes(&self, addr: u32, len: usize) -> Option<&[u8]> {
         self.memory.read(addr, len).ok()
     }
+    fn attach_memory(&self) -> Result<(), String> {
+        self.memory.attach()
+    }
     fn writable_bytes(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
         self.memory.writable_bytes(addr, len)
     }
@@ -488,6 +491,9 @@ impl Guest for Cpu {
     }
     fn shared_bytes(&self, addr: u32, len: usize) -> Option<&[u8]> {
         self.inner.memory.read(addr, len).ok()
+    }
+    fn attach_memory(&self) -> Result<(), String> {
+        self.inner.memory.attach()
     }
     fn writable_bytes(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
         self.inner.memory.writable_bytes(addr, len)

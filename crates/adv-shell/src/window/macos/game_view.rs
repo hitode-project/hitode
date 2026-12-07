@@ -302,21 +302,7 @@ impl GameView {
     /// Keeps the display link active for this frame and its burst tail; false
     /// when the timer fallback is in use.
     pub(crate) fn request_frame(&self) -> bool {
-        let hub = self.hub();
-        let Some(link) = hub.link.borrow().clone() else {
-            return false;
-        };
-        if hub.occluded.get() || hub.sleeping.get() {
-            hub.pause_frame_clock();
-            return true;
-        }
-        let mut clock = hub.frame_clock.get();
-        let unpause = clock.request();
-        hub.frame_clock.set(clock);
-        if unpause {
-            link.setPaused(false);
-        }
-        true
+        self.hub().request_frame()
     }
     fn frame(&self, link: &CADisplayLink) {
         let hub = self.hub();

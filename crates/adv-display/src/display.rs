@@ -852,6 +852,11 @@ impl Display {
     fn showing(&self) -> bool {
         self.compositor.is_some() && self.settings.view.0 != 0 && self.settings.view.1 != 0
     }
+    /// Whether a deferred or held frame is waiting on a visible display for a
+    /// refresh or compositor latch (HOST-SES-2, HOST-SES-10).
+    pub fn needs_refresh(&self) -> bool {
+        self.showing() && (self.deferred.is_some() || self.held.is_some())
+    }
     fn max_unlatched(&self) -> usize {
         if self.caps.warm_buffers >= 3 { 2 } else { 1 }
     }

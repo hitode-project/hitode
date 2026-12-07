@@ -145,6 +145,24 @@ impl Hub {
             link.setPaused(true);
         }
     }
+    /// Keeps the display link active for this frame and its burst tail; false
+    /// when the timer fallback is in use.
+    pub(crate) fn request_frame(&self) -> bool {
+        let Some(link) = self.link.borrow().clone() else {
+            return false;
+        };
+        if self.occluded.get() || self.sleeping.get() {
+            self.pause_frame_clock();
+            return true;
+        }
+        let mut clock = self.frame_clock.get();
+        let unpause = clock.request();
+        self.frame_clock.set(clock);
+        if unpause {
+            link.setPaused(false);
+        }
+        true
+    }
     pub(crate) fn push(&self, event: Event) {
         self.events.borrow_mut().push_back(event);
         if let Some(wake) = self.wake.borrow().as_ref() {
@@ -175,6 +193,8 @@ impl Hub {
         self.occluded.set(minimized);
         if minimized {
             self.pause_frame_clock();
+        } else {
+            self.request_frame();
         }
         self.push(Event::Repaint);
     }
@@ -190,6 +210,8 @@ impl Hub {
         self.occluded.set(occluded);
         if occluded {
             self.pause_frame_clock();
+        } else {
+            self.request_frame();
         }
         self.push(Event::Repaint);
     }
@@ -197,6 +219,8 @@ impl Hub {
         self.sleeping.set(sleeping);
         if sleeping {
             self.pause_frame_clock();
+        } else {
+            self.request_frame();
         }
         self.push(Event::AudioSuspended(sleeping));
         self.push(Event::Repaint);
@@ -204,6 +228,8 @@ impl Hub {
     pub(crate) fn pause(&self, paused: bool) {
         if paused {
             self.pause_frame_clock();
+        } else {
+            self.request_frame();
         }
         self.push(Event::Paused(paused));
     }

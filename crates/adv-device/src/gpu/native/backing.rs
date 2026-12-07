@@ -163,7 +163,9 @@ impl SwapBacking {
                         height: swap.size.1,
                         format: swap_format(),
                         color: None,
-                        count: 3,
+                        // Up to two unlatched commits plus one deferred frame
+                        // can stay leased while the next frame draws or reads back.
+                        count: 4,
                         storage: false,
                         label: "executor swap",
                     },

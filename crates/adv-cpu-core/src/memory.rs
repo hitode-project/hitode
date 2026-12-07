@@ -701,7 +701,7 @@ impl Memory {
     }
 
     #[cfg(unix)]
-    fn window_in(
+    pub fn window_in(
         window: Arc<crate::virtual_memory::GuestWindow>,
         base: u32,
         len: usize,
@@ -744,9 +744,21 @@ impl Memory {
         Ok(memory)
     }
 
+    /// Whether this memory's views are currently mapped into its guest window.
+    /// Always true when no compact window is shared.
+    #[inline]
+    pub fn is_attached(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(window) = &self.window {
+            return window.holds(self.tenant);
+        }
+        true
+    }
+
     /// Maps this memory's views into a compact window that another memory
-    /// holds (IOS-MEM-2). Rust accesses through `range` and native or
-    /// interpreted execution call it first; others run only inside those.
+    /// holds (IOS-MEM-2). Rust accesses through `range`, host-call exits and
+    /// native or interpreted execution call it first; direct fast paths fall
+    /// back when detached.
     #[inline]
     pub fn attach(&self) -> Result<(), String> {
         #[cfg(unix)]
@@ -1372,6 +1384,9 @@ impl Memory {
     /// Like `direct` for a read, but owned private copies are read too.
     #[inline]
     pub fn direct_read(&self, addr: u32, len: usize) -> Option<*const u8> {
+        if !self.is_attached() {
+            return None;
+        }
         if let Some(p) = self.direct(addr, len, false) {
             return Some(p);
         }
@@ -1394,6 +1409,9 @@ impl Memory {
     /// Use the pointer before any mapping, protection or code observation changes.
     #[inline]
     pub fn direct(&self, addr: u32, len: usize, write: bool) -> Option<*mut u8> {
+        if !self.is_attached() {
+            return None;
+        }
         let offset = addr.wrapping_sub(self.base) as usize;
         let last = offset.checked_add(len.checked_sub(1)?)?;
         if last >= self.len || offset / PAGE_SIZE != last / PAGE_SIZE {
@@ -3037,6 +3055,45 @@ mod window_tests {
                 .direct_fault_view()
                 .is_some()
         );
+    }
+
+    // spec: IOS-MEM-2
+    #[test]
+    fn detached_compact_window_rejects_direct_fast_paths_until_reattached() {
+        let window = Arc::new(crate::virtual_memory::GuestWindow::with_layout(true).unwrap());
+        let host = crate::virtual_memory::host_page_size().unwrap();
+        let mut first = Memory::window_in(window.clone(), 0, 1 << 20, host).unwrap();
+        let mut second = Memory::window_in(window, 0, 1 << 20, host).unwrap();
+        first.map(0x10000, host, READ | WRITE).unwrap();
+        first.write(0x10000, b"first").unwrap();
+        second.map(0x10000, host, READ | WRITE).unwrap();
+        second.write(0x10000, b"other").unwrap();
+
+        // `second` currently owns the compact window, so `first` must refuse
+        // direct fast-path pointers rather than exposing `second`'s bytes.
+        assert!(!first.is_attached());
+        assert!(first.direct(0x10000, 4, false).is_none());
+        assert!(first.direct(0x10000, 4, true).is_none());
+        assert!(first.direct_read(0x10000, 4).is_none());
+
+        // Slow-path access reattaches `first`, re-enabling direct fast paths.
+        assert_eq!(first.read(0x10000, 5).unwrap(), b"first");
+        assert!(first.is_attached());
+        let ptr = first.direct_read(0x10000, 4).unwrap();
+        // SAFETY: `first` is attached and owns this mapped readable span.
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr, 4) }, b"firs");
+
+        // Dropping `second` vacates the compact window; `first` must refuse
+        // direct fast paths until `attach()` restores its views.
+        drop(second);
+        assert!(!first.is_attached());
+        assert!(first.direct(0x10000, 4, false).is_none());
+        assert!(first.direct_read(0x10000, 4).is_none());
+        first.attach().unwrap();
+        assert!(first.is_attached());
+        let ptr = first.direct_read(0x10000, 4).unwrap();
+        // SAFETY: `first` is attached again and owns this mapped readable span.
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr, 4) }, b"firs");
     }
 
     // spec: A64-MEM-2, A64-MEM-4

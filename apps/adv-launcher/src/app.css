@@ -138,19 +138,25 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 ::view-transition-new(page) {
   animation: 0.24s cubic-bezier(0.2, 0.8, 0.2, 1) both vt-rise;
 }
-/* iOS: a push slides the new screen over a dimmed, parallaxed old one. */
+/* iOS: a push slides the new screen over a dimmed, parallaxed old one.
+   Dim with compositor-only opacity over a black transition backdrop instead of
+   `filter: brightness(...)`, which forces per-frame offscreen filtering of the
+   live `::view-transition-new(root)` tree in WKWebView. */
+:root[data-platform="ios"]:is([data-motion="forward"], [data-motion="back"])::view-transition-group(root) {
+  background: #000;
+}
 :root[data-platform="ios"][data-motion="forward"]::view-transition-new(root) {
-  animation: 0.4s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-push-in;
+  animation: 0.36s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-push-in;
 }
 :root[data-platform="ios"][data-motion="forward"]::view-transition-old(root) {
-  animation: 0.4s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-push-out;
+  animation: 0.36s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-push-out;
 }
 :root[data-platform="ios"][data-motion="back"]::view-transition-new(root) {
-  animation: 0.36s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-pop-in;
+  animation: 0.34s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-pop-in;
 }
 :root[data-platform="ios"][data-motion="back"]::view-transition-old(root) {
   z-index: 1;
-  animation: 0.36s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-pop-out;
+  animation: 0.34s cubic-bezier(0.2, 0.9, 0.25, 1) both vt-pop-out;
 }
 /* Android: Material's shared X axis. */
 :root[data-platform="android"][data-motion="forward"]::view-transition-new(root) {
@@ -172,8 +178,8 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 @keyframes vt-out { to { opacity: 0; } }
 @keyframes vt-rise { from { opacity: 0; transform: translateY(8px); } }
 @keyframes vt-push-in { from { transform: translateX(100%); } }
-@keyframes vt-push-out { to { transform: translateX(-30%); filter: brightness(0.82); } }
-@keyframes vt-pop-in { from { transform: translateX(-30%); filter: brightness(0.82); } }
+@keyframes vt-push-out { to { transform: translateX(-30%); opacity: 0.82; } }
+@keyframes vt-pop-in { from { transform: translateX(-30%); opacity: 0.82; } }
 @keyframes vt-pop-out { to { transform: translateX(100%); } }
 @keyframes vt-axis-in { from { opacity: 0; transform: translateX(30px); } 40% { opacity: 0; } }
 @keyframes vt-axis-out { to { opacity: 0; transform: translateX(-30px); } 40% { opacity: 0; } }

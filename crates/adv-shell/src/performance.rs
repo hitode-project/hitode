@@ -153,7 +153,7 @@ pub struct Performance {
     pub(crate) run_frames: u64,
     #[cfg(any(
         target_os = "android",
-        all(target_os = "macos", target_arch = "aarch64")
+        all(target_vendor = "apple", target_arch = "aarch64")
     ))]
     pub(crate) execution_scheduling: Option<String>,
     measurement_start: Option<Instant>,
@@ -203,7 +203,7 @@ impl Performance {
             run_frames: self.run_frames,
             #[cfg(any(
                 target_os = "android",
-                all(target_os = "macos", target_arch = "aarch64")
+                all(target_vendor = "apple", target_arch = "aarch64")
             ))]
             execution_scheduling: self.execution_scheduling.take(),
             measurement_start: Some(Instant::now()),
@@ -297,7 +297,7 @@ impl Performance {
     pub fn json(&self) -> String {
         #[cfg(any(
             target_os = "android",
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_vendor = "apple", target_arch = "aarch64")
         ))]
         let platform = format!(
             "\"execution_scheduling\": {}, ",
@@ -305,7 +305,7 @@ impl Performance {
         );
         #[cfg(not(any(
             target_os = "android",
-            all(target_os = "macos", target_arch = "aarch64")
+            all(target_vendor = "apple", target_arch = "aarch64")
         )))]
         let platform = "";
         format!(

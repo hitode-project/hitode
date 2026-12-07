@@ -670,6 +670,12 @@ fn host(
     } else if native.pending_work() || native.past() {
         HostOutcome::Preempted
     } else {
+        if !memory.is_attached()
+            && let Err(error) = memory.attach()
+        {
+            bridge.error = Some(error);
+            return HostOutcome::Exit;
+        }
         HostOutcome::Continue
     }
 }
