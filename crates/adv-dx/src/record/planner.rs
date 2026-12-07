@@ -435,7 +435,7 @@ impl<P> Recording<P> {
                 if !verify && !self.partial && self.cursor.ops == 0 {
                     plan.dead_passes = self.passes.plan();
                 }
-                plan.promotions = self.damage.plan(self.last.is_none(), slot);
+                plan.promotions = self.damage.plan(self.last.is_none(), slot, &self.contents);
                 self.output_slot = Some(slot);
                 #[cfg(test)]
                 if let Some(plan) = &mut self.test_plan {

@@ -295,7 +295,7 @@ pub(super) fn capture(
                 .prepared
                 .reads
                 .iter()
-                .any(|k| f.core.damage.written(k))
+                .any(|k| f.core.damage.tracked_source(k))
     });
     let mut fit = SmallVec::<[([f64; 2], [f64; 2]); 64]>::new();
     let mut bounds = (clip_count <= 64).then(damage::Bounds::default);

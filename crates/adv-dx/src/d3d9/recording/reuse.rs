@@ -112,19 +112,19 @@ fn signature(
     if let Some(c) = &bindings.output[1] {
         reads.push((
             d.frame.core.contents.get(c).copied(),
-            d.frame.core.damage.written(c),
+            d.frame.core.damage.tracked_source(c),
         ));
     }
     if let Some(c) = &bindings.output[2] {
         reads.push((
             d.frame.core.contents.get(c).copied(),
-            d.frame.core.damage.written(c),
+            d.frame.core.damage.tracked_source(c),
         ));
     }
     for c in &bindings.samples {
         reads.push((
             d.frame.core.contents.get(c).copied(),
-            d.frame.core.damage.written(c),
+            d.frame.core.damage.tracked_source(c),
         ));
     }
     let independent = [

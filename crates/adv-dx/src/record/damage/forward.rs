@@ -103,6 +103,7 @@ impl<'a> Progress<'a> {
 }
 
 fn project_inputs(
+    histories: &HashMap<Content, History>,
     changes: &Changes<'_>,
     next: &Sequence,
     entry: usize,
@@ -125,26 +126,62 @@ fn project_inputs(
         if read.version == before.version {
             continue;
         }
-        let prefix = observed.prefixes[i]?;
-        let change = changes[prefix.forward].as_ref()?;
-        debug_assert_eq!(prefix.len, change.len);
         let mut old_writes = &[][..];
-        let region = if let Some(written) = &change.written
-            && change.next.initial == before.version
-        {
-            written
-        } else {
-            let old_prefix = previous.prefixes[i]?;
-            let old_source = change.old?;
-            if !change.same_start || old_source.forward != old_prefix.forward {
-                return None;
+        let region = match (observed.prefixes[i], previous.prefixes[i]) {
+            (None, None) => {
+                let source = histories.get(&read.source)?;
+                if source.settled_from == Some(before.version)
+                    && source.settled_to == Some(read.version)
+                {
+                    source.settled_changed.as_ref()?
+                } else {
+                    return None;
+                }
             }
-            // If the aligned cursor is on either side of the observed old
-            // prefix, all writes between the two are possible differences.
-            let a = change.cursor.min(old_prefix.len);
-            let b = change.cursor.max(old_prefix.len);
-            old_writes = &old_source.entries[a..b];
-            &change.region
+            (Some(prefix), prev_prefix) => {
+                let change = changes[prefix.forward].as_ref()?;
+                debug_assert_eq!(prefix.len, change.len);
+                let compared = prev_prefix
+                    .zip(change.old)
+                    .filter(|(old_prefix, old_source)| {
+                        if old_source.forward != old_prefix.forward {
+                            return false;
+                        }
+                        if change.same_start {
+                            return true;
+                        }
+                        let covered_in_both = |src: Rect| {
+                            change.next.covers_before(change.len, src)
+                                && old_source.covers_before(old_prefix.len, src)
+                        };
+                        if read.source.2 != 0 {
+                            covered_in_both(bounds)
+                        } else {
+                            let mappings = if read.mappings.is_empty() {
+                                &before.mappings
+                            } else {
+                                &read.mappings
+                            };
+                            !mappings.is_empty()
+                                && mappings.iter().all(|m| covered_in_both(m.unmap(bounds)))
+                        }
+                    });
+                if let Some((old_prefix, old_source)) = compared {
+                    // If the aligned cursor is on either side of the observed old
+                    // prefix, all writes between the two are possible differences.
+                    let a = change.cursor.min(old_prefix.len);
+                    let b = change.cursor.max(old_prefix.len);
+                    old_writes = &old_source.entries[a..b];
+                    &change.region
+                } else if let Some(written) = &change.written
+                    && change.next.initial == before.version
+                {
+                    written
+                } else {
+                    return None;
+                }
+            }
+            (None, Some(_)) => return None,
         };
         if read.source.2 != 0 {
             out.union_clipped(region, bounds.into());
@@ -223,9 +260,16 @@ pub(super) fn changes(
                 && let Some(entry) = change.next.matches[change.len].filter(|entry| entry.inputs)
             {
                 region.reset(change.region.size(), false);
-                *proven =
-                    project_inputs(&changes, change.next, change.len, old, entry.index, region)
-                        .is_some();
+                *proven = project_inputs(
+                    histories,
+                    &changes,
+                    change.next,
+                    change.len,
+                    old,
+                    entry.index,
+                    region,
+                )
+                .is_some();
             }
         }
         for ((w, g), (proven, region)) in writes.zip(proven.into_iter().zip(&scratch.inputs)) {

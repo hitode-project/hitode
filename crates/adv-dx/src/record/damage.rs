@@ -74,6 +74,14 @@ fn recycle_region(pool: &mut Vec<Region>, region: Region) {
 fn size(r: Rect) -> (u32, u32) {
     (r.x + r.w, r.y + r.h)
 }
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.empty()
+        || (!outer.empty()
+            && inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.x.saturating_add(inner.w) <= outer.x.saturating_add(outer.w)
+            && inner.y.saturating_add(inner.h) <= outer.y.saturating_add(outer.h))
+}
 #[derive(Clone, Default)]
 struct Samples {
     base: u128,
@@ -127,8 +135,45 @@ struct Sequence {
     slot: u128,
     independent: bool,
     initial: u128,
+    /// Bounded set of `(entry_index, rect)` overwrites (clears, copies, uploads)
+    /// recorded in this generation, proving pixels inside `rect` do not depend
+    /// on `initial` after `entry_index`.
+    overwrites: SmallVec<[(usize, Rect); 1]>,
 }
 impl Sequence {
+    fn record_overwrite(&mut self, index: usize, bounds: Rect) {
+        if bounds.empty()
+            || self
+                .overwrites
+                .iter()
+                .any(|&(_, r)| rect_contains(r, bounds))
+        {
+            return;
+        }
+        if self.overwrites.len() < 8 {
+            self.overwrites.push((index, bounds));
+            return;
+        }
+        let area = u64::from(bounds.w) * u64::from(bounds.h);
+        if let Some((slot, &(_, smallest))) = self
+            .overwrites
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, r))| u64::from(r.w) * u64::from(r.h))
+            && area > u64::from(smallest.w) * u64::from(smallest.h)
+        {
+            self.overwrites[slot] = (index, bounds);
+        }
+    }
+
+    pub(super) fn covers_before(&self, len: usize, rect: Rect) -> bool {
+        rect.empty()
+            || self
+                .overwrites
+                .iter()
+                .any(|&(idx, r)| idx < len && rect_contains(r, rect))
+    }
+
     fn index(&mut self) {
         self.index.extend(
             self.entries
@@ -161,6 +206,7 @@ impl Sequence {
         self.slot = 0;
         self.independent = false;
         self.initial = 0;
+        self.overwrites.clear();
     }
 }
 static EMPTY: std::sync::LazyLock<Sequence> = std::sync::LazyLock::new(Sequence::default);
@@ -180,6 +226,12 @@ struct History {
     stale: HashMap<u128, Region>,
     serial: u64,
     seen: u64,
+    /// Proven pixel difference from `settled_from` to `settled_to` at the end
+    /// of the last settled frame, for reads occurring before this content's
+    /// first write in the next frame.
+    settled_from: Option<u128>,
+    settled_to: Option<u128>,
+    settled_changed: Option<Region>,
 }
 impl History {
     fn current(&self) -> Option<&Sequence> {
@@ -227,6 +279,7 @@ impl History {
         bounds: Rect,
         samples: Samples,
         prefixes: SmallVec<[Option<Prefix>; 2]>,
+        region_overwrite: bool,
     ) {
         let previous = self
             .matched
@@ -271,6 +324,10 @@ impl History {
         } else {
             s.observed.push(None);
         }
+        let entry_index = s.entries.len();
+        if region_overwrite {
+            s.record_overwrite(entry_index, bounds);
+        }
         s.entries.push((key, bounds));
     }
     /// After every generation's change: what the final version changed since
@@ -278,12 +335,13 @@ impl History {
     #[cfg(test)]
     fn settle(&mut self, force: bool, last: Region) -> (Region, Region) {
         let mut pool = Vec::new();
-        self.settle_with_pool(force, last, &mut pool)
+        self.settle_with_pool(force, last, None, &mut pool)
     }
     fn settle_with_pool(
         &mut self,
         force: bool,
         last: Region,
+        version: Option<u128>,
         pool: &mut Vec<Region>,
     ) -> (Region, Region) {
         let next = self.next.last().unwrap();
@@ -297,6 +355,19 @@ impl History {
             recycle_region(pool, last);
             take_region(pool, size, true)
         };
+        let prev_to = self.settled_to;
+        let valid_settled = compared
+            && prev_to.is_some_and(|from| {
+                version.is_some() && (self.next[0].independent || self.next[0].initial == from)
+            });
+        if let Some(old_region) = self.settled_changed.take() {
+            recycle_region(pool, old_region);
+        }
+        self.settled_from = valid_settled.then_some(prev_to).flatten();
+        self.settled_to = version;
+        if valid_settled {
+            self.settled_changed = Some(changed.clone());
+        }
         self.serial += 1;
         for stale in self.stale.values_mut() {
             stale.union(&changed);
@@ -337,6 +408,7 @@ pub(crate) struct Record {
     view: Rect,
     upload: bool,
     clear: bool,
+    region_overwrite: bool,
 }
 pub(crate) struct Saved {
     record: Record,
@@ -453,10 +525,12 @@ impl Analysis {
         (nodes, histories)
     }
 
-    pub fn written(&self, content: &Content) -> bool {
+    /// Whether `content` has an active frame history or a settled previous-frame
+    /// diff that can prove local sampling changes.
+    pub fn tracked_source(&self, content: &Content) -> bool {
         self.histories
             .get(content)
-            .is_some_and(|h| !h.next.is_empty())
+            .is_some_and(|h| !h.next.is_empty() || h.settled_changed.is_some())
     }
     pub fn record(
         &mut self,
@@ -484,6 +558,7 @@ impl Analysis {
             view: p.view,
             upload: p.kind == Kind::Upload,
             clear: p.kind == Kind::Clear,
+            region_overwrite: p.kind != Kind::Draw,
         };
         let mut observations = SmallVec::new();
         let mut keys = Keys::new();
@@ -555,8 +630,11 @@ impl Analysis {
         } else {
             p.attachment.unwrap().0
         };
-        let independent =
-            (overwrite && p.bounds.clipped(full) == full) || current.is_some_and(|s| s.independent);
+        let bounds = p.bounds.clipped(full);
+        let covered = current.is_some_and(|s| s.covers_before(s.entries.len(), bounds));
+        let independent = (overwrite && bounds == full)
+            || current.is_some_and(|s| s.independent)
+            || (p.kind == Kind::Draw && covered);
         let retained =
             (p.kind == Kind::Draw && !independent).then(|| contents.get(&k).copied().unwrap_or(0));
         (
@@ -644,7 +722,7 @@ impl Analysis {
                 }
             }
             let forward = s.forward;
-            history.record(key, bounds, samples, prefixes);
+            history.record(key, bounds, samples, prefixes, record.region_overwrite);
             let generation = history.next.len() - 1;
             generations.push(Generation {
                 index: generation,
@@ -671,7 +749,7 @@ impl Analysis {
     }
     /// Plans the frame; returns whole-chain promotions for intermediate
     /// external reads and late demands, respectively.
-    pub fn plan(&mut self, force: bool, output: u128) -> [u64; 2] {
+    pub fn plan(&mut self, force: bool, output: u128, contents: &Contents) -> [u64; 2] {
         if self.planned {
             return [0; 2];
         }
@@ -708,7 +786,12 @@ impl Analysis {
             let last_change = self.forward_scratch.results[h.next[last].forward]
                 .take()
                 .unwrap();
-            let (changed, redraw) = h.settle_with_pool(force, last_change, &mut self.region_pool);
+            let (changed, redraw) = h.settle_with_pool(
+                force,
+                last_change,
+                contents.get(content).copied(),
+                &mut self.region_pool,
+            );
             h.seen = self.epoch;
             if content.2 == 0 {
                 match self.changed.entry(slot) {
@@ -939,6 +1022,11 @@ impl Analysis {
         for h in self.histories.values_mut() {
             if !self.planned && !h.next.is_empty() {
                 h.replace_previous();
+                h.settled_from = None;
+                h.settled_to = None;
+                if let Some(region) = h.settled_changed.take() {
+                    recycle_region(&mut self.region_pool, region);
+                }
             } else {
                 h.recycle_next();
             }

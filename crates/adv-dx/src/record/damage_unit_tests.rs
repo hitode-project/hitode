@@ -37,7 +37,7 @@ fn feed(h: &mut History, mut next: Sequence) {
     h.start(key, bounds, false);
     *h.next.last_mut().unwrap() = next;
     for (key, bounds) in entries {
-        h.record(key, bounds, Samples::default(), SmallVec::new());
+        h.record(key, bounds, Samples::default(), SmallVec::new(), false);
     }
 }
 /// One generation's change, settled as the final version.
