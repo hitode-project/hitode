@@ -117,11 +117,23 @@ fn readiness_wakes_and_remains_reported_until_drained() {
         assert_eq!(hitode_server_ready(), 0);
         std::io::Write::write_all(&mut writer, b"x").unwrap();
         receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(50)).is_err(),
+            "undrained readiness must not flood notifications"
+        );
         assert_ne!(hitode_server_ready(), 0);
         assert_eq!(query(), 1);
         assert_ne!(hitode_server_ready(), 0);
         assert_eq!(query(), 1, "level readiness was lost after the first step");
         let mut byte = [0];
+        std::io::Read::read_exact(&mut reader, &mut byte).unwrap();
+        assert_eq!(query(), 0);
+        assert_eq!(hitode_server_ready(), 0);
+        while receiver.try_recv().is_ok() {}
+        std::io::Write::write_all(&mut writer, b"y").unwrap();
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(hitode_server_ready(), 0);
+        assert_eq!(query(), 1);
         std::io::Read::read_exact(&mut reader, &mut byte).unwrap();
         assert_eq!(query(), 0);
         hitode_event_unwatch(watch);
