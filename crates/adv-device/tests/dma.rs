@@ -1554,3 +1554,122 @@ fn mid_block_seek_and_restart_clear_cached_samples_without_disturbing_peers() {
     };
     assert_eq!(render_with_seek(false), render_with_seek(true));
 }
+
+// spec: DEV-AUDIO-5
+#[test]
+fn owned_pcm_fractional_phase_block_boundaries_do_not_repeat_or_drop_samples() {
+    // 15 us is ~0.66 of a 44.1 kHz frame, exercising the [0.5, 1.0) fractional
+    // phase regime where rounding frame indices duplicates the last sample of
+    // every block and skips the first sample of the next.
+    let offset_us = 15u64;
+    let total_frames = 4410usize;
+    let samples: Vec<f32> = (0..total_frames)
+        .flat_map(|i| {
+            let phase = i as f64 * std::f64::consts::TAU * 997.0 / 44_100.0;
+            [phase.sin() as f32 * 0.4, (phase + 0.7).sin() as f32 * 0.4]
+        })
+        .collect();
+
+    let render_with_sizes = |rate: u32, sizes: &[usize]| -> Vec<f32> {
+        let control = AudioControl::new(false);
+        let mut cursor = 0usize;
+        let mut idx = 0usize;
+        while cursor < total_frames {
+            let frames = sizes[idx % sizes.len()].min(total_frames - cursor);
+            idx += 1;
+            let pts = offset_us + cursor as u64 * 1_000_000 / 44_100;
+            control
+                .push_pcm(adv_device::mixer::PcmBlock {
+                    stream_id: 1,
+                    guest_pts_us: pts,
+                    sample_rate: 44_100,
+                    channels: 2,
+                    samples: samples[cursor * 2..(cursor + frames) * 2].to_vec(),
+                })
+                .unwrap_or_else(|_| panic!("PCM rejected"));
+            cursor += frames;
+        }
+        control.end_pcm(1);
+        let mut reader = control.stream().device_reader(rate, 2).unwrap();
+        let out_frames = (total_frames as u64 * u64::from(rate) / 44_100) as usize + 512;
+        let mut out = vec![0.0f32; out_frames * 2];
+        for chunk in out.chunks_mut(512 * 2) {
+            no_alloc(|| {
+                reader.read(chunk, 0);
+            });
+        }
+        assert_eq!(control.stream().metrics().missing_output_frames, 0);
+        out
+    };
+
+    for rate in [44_100u32, 48_000] {
+        let single = render_with_sizes(rate, &[total_frames]);
+        let fragmented = render_with_sizes(rate, &[441, 7, 1, 63, 441, 29]);
+        let max_delta = single
+            .iter()
+            .zip(&fragmented)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta < 1e-5,
+            "block-boundary discontinuity at {rate} Hz: max_delta={max_delta}"
+        );
+    }
+}
+
+// spec: DEV-AUDIO-5
+#[test]
+fn device_pcm_stays_continuous_across_guest_clock_clamp_and_skip() {
+    let control = AudioControl::new(true);
+    let mut reader = control.stream().device_reader(48_000, 2).unwrap();
+    control.sync_clock(1_000_000);
+    let origin = control.device_time_us() + 80_000;
+    let mut frames_pushed = 0u64;
+    let mut guest_us = 1_000_000u64;
+
+    let mut out = Vec::new();
+    for step in 0..20u64 {
+        // Simulate a 25 ms guest clock clamp at step 5 and a 40 ms Ctrl skip at step 12.
+        guest_us += match step {
+            5 => 0,
+            12 => 50_000,
+            _ => 10_000,
+        };
+        control.sync_clock(guest_us);
+        let dev_now = control.device_time_us();
+        let target_frames = (dev_now + 80_000).saturating_sub(origin) * 44_100 / 1_000_000;
+        while frames_pushed < target_frames {
+            let count = (target_frames - frames_pushed).min(441) as usize;
+            let block: Vec<f32> = (0..count)
+                .flat_map(|i| {
+                    let s = ((frames_pushed + i as u64) as f64 * std::f64::consts::TAU * 440.0
+                        / 44_100.0)
+                        .sin() as f32
+                        * 0.3;
+                    [s, s]
+                })
+                .collect();
+            let pts = origin + frames_pushed * 1_000_000 / 44_100;
+            control
+                .push_device_pcm(adv_device::mixer::PcmBlock {
+                    stream_id: 1,
+                    guest_pts_us: pts,
+                    sample_rate: 44_100,
+                    channels: 2,
+                    samples: block,
+                })
+                .unwrap_or_else(|_| panic!("device PCM rejected"));
+            frames_pushed += count as u64;
+        }
+        // Emulate a 512-frame @ 48 kHz CoreAudio callback (~10.67 ms) with 10.67 ms output delay.
+        let mut cb = vec![0.0f32; 512 * 2];
+        no_alloc(|| {
+            reader.read(&mut cb, 10_667);
+        });
+        out.extend_from_slice(&cb);
+    }
+    let metrics = control.stream().metrics();
+    assert_eq!(metrics.missing_stream_frames, 0, "{metrics:?}");
+    assert_eq!(metrics.missing_output_frames, 0, "{metrics:?}");
+    assert!(out.iter().any(|v| v.abs() > 0.1));
+}

@@ -192,8 +192,11 @@ impl OwnedVoice {
         self.state.queued_blocks.fetch_sub(1, Ordering::Release);
     }
     fn read_block(block: &Queued, pts: f64) -> [f32; 2] {
-        let frame = (((pts - block.pts).max(0.0) * f64::from(block.pcm.sample_rate) / 1_000_000.0)
-            .round() as usize)
+        // Match the half-open `[block.pts, block.end())` selection at `pts + EPS`
+        // with floor indexing so fractional phase offsets never duplicate the
+        // tail frame of one block and skip the head frame of the next.
+        let frame = (((pts + EPS - block.pts).max(0.0) * f64::from(block.pcm.sample_rate)
+            / 1_000_000.0) as usize)
             .min(block.frames() - 1)
             + block.first_frame;
         let channels = usize::from(block.pcm.channels);

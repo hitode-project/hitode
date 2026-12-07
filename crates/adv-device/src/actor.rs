@@ -672,6 +672,10 @@ impl AudioControl {
             reader.engine.service(&reader.shared);
         }
     }
+    /// Device playback timestamp sampled by the latest `sync_clock`.
+    pub fn device_time_us(&self) -> u64 {
+        self.local.borrow().device_us
+    }
     pub fn active(&self) -> bool {
         self.stream.active()
     }
@@ -899,7 +903,15 @@ impl AudioControl {
         self.local.borrow_mut().rings.insert(source, (0, 0));
         true
     }
-    pub fn push_pcm(&self, mut block: PcmBlock) -> Result<(), PcmBlock> {
+    pub fn push_pcm(&self, block: PcmBlock) -> Result<(), PcmBlock> {
+        self.push_pcm_inner(block, false)
+    }
+    /// Push PCM whose `guest_pts_us` is already anchored to `device_time_us()`,
+    /// keeping continuous host synthesizers immune to guest clock clamps/skips.
+    pub fn push_device_pcm(&self, block: PcmBlock) -> Result<(), PcmBlock> {
+        self.push_pcm_inner(block, true)
+    }
+    fn push_pcm_inner(&self, mut block: PcmBlock, device_pts: bool) -> Result<(), PcmBlock> {
         if self
             .local
             .borrow()
@@ -926,7 +938,7 @@ impl AudioControl {
         }
         let guest_now = self.local.borrow().guest_us;
         let refill_us = self.stream.shared.clock.now_us(guest_now);
-        if self.stream.shared.clock.uses_device_time() {
+        if !device_pts && self.stream.shared.clock.uses_device_time() {
             // Both sides of the clock translation were sampled by sync_clock.
             // Sampling only device time here would add producer work to each PTS.
             block.guest_pts_us = (i128::from(self.local.borrow().device_us)
