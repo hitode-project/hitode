@@ -627,6 +627,23 @@ static uint64_t kernel_waits, kernel_events, kernel_poll_fds;
 static uint64_t server_input;
 static int server_running, server_queue = -1, kernel_returned;
 static atomic_int kernel_ready = 1;
+#ifndef __APPLE__
+static int watch_queue = -1, watch_target = -1;
+
+/* Pre-5.5 Linux kernels (including 4.19) re-queue a non-empty nested epoll fd
+ * even under EPOLLET, spinning the watcher until the inner queue drains.
+ * EPOLLONESHOT disarms on delivery; channel_epoll re-arms with EPOLL_CTL_MOD
+ * once epoll_wait returns empty, which checks current level readiness so wakes
+ * arriving in the gap are never lost. */
+static void rearm_event_watch( int queue )
+{
+    if (watch_queue >= 0 && queue == watch_target)
+    {
+        struct epoll_event event = { .events = EPOLLIN | EPOLLONESHOT, .data.fd = queue };
+        epoll_ctl( watch_queue, EPOLL_CTL_MOD, queue, &event );
+    }
+}
+#endif
 
 void hitode_server_running( int running ) { server_running = running; }
 uint64_t hitode_server_input( void ) { return server_input; }
@@ -692,7 +709,7 @@ void *hitode_event_watch( int queue, void (*notify)(void *), void *owner )
     EV_SET( &events[1], watch->stop[0], EVFILT_READ, EV_ADD, 0, 0, NULL );
     if (kevent( watch->queue, events, 2, NULL, 0, NULL ) == -1) goto fail_pipe;
 #else
-    struct epoll_event event = { .events = EPOLLIN | EPOLLET, .data.fd = queue };
+    struct epoll_event event = { .events = EPOLLIN | EPOLLONESHOT, .data.fd = queue };
     if (epoll_ctl( watch->queue, EPOLL_CTL_ADD, queue, &event )) goto fail_pipe;
     event = (struct epoll_event){ .events = EPOLLIN, .data.fd = watch->stop[0] };
     if (epoll_ctl( watch->queue, EPOLL_CTL_ADD, watch->stop[0], &event )) goto fail_pipe;
@@ -705,6 +722,10 @@ void *hitode_event_watch( int queue, void (*notify)(void *), void *owner )
         errno = error;
         goto fail_pipe;
     }
+#ifndef __APPLE__
+    watch_queue = watch->queue;
+    watch_target = queue;
+#endif
     return watch;
 fail_pipe:
     error = errno;
@@ -723,6 +744,13 @@ fail:
 void hitode_event_unwatch( void *arg )
 {
     struct event_watch *watch = arg;
+#ifndef __APPLE__
+    if (watch_queue == watch->queue)
+    {
+        watch_queue = -1;
+        watch_target = -1;
+    }
+#endif
     write( watch->stop[1], "x", 1 );
     pthread_join( watch->thread, NULL );
     close( watch->stop[0] );
@@ -1415,6 +1443,14 @@ static int channel_epoll( int queue, struct epoll_event *events, int capacity )
         {
             atomic_store( &kernel_ready, 1 );
             kernel_returned = 1;
+        }
+        else if (ret == 0)
+        {
+            rearm_event_watch( queue );
+        }
+        else
+        {
+            atomic_store( &kernel_ready, 1 );
         }
     }
     if (ret < 0) return ret;

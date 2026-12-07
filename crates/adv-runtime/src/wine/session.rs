@@ -634,6 +634,16 @@ fn run(
         if now >= until || presented(machine) {
             return Stop::Paused;
         }
+        if machine
+            .ext
+            .get::<Shared>()
+            .driver
+            .borrow()
+            .server
+            .kernel_ready()
+        {
+            let _ = machine.visit_context(None, adv_nt::server::run);
+        }
         let step = Instant::now();
         let result = machine.run_slice(Duration::from_millis(10));
         if let Some(metrics) = metrics.as_deref_mut() {
@@ -1033,6 +1043,13 @@ impl Session {
                 && let Err(error) = self.spawn_children()
             {
                 return Stop::Failed(error);
+            }
+            // Kernel readiness wakes the session even while guest threads stay
+            // ready; step the server now so ready descriptors are neither
+            // delayed nor left undrained across slices (SRV-EVENT-2).
+            if self.shared.driver.borrow().server.kernel_ready() {
+                let _ = self.machine.visit_context(None, adv_nt::server::run);
+                check_delivery = true;
             }
             if std::mem::replace(&mut check_delivery, true)
                 && let Err(error) = self.deliver()
