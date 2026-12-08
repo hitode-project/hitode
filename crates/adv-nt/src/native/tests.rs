@@ -1027,3 +1027,163 @@ fn crt_comparison_lengths_match_windows() {
 fn comparisons_cross_pages_without_allocating() {
     nls::check_comparison_memory(&mut machine().cpu);
 }
+
+// spec: NAT-BODY-21, NAT-BODY-1, NAT-BODY-15
+#[test]
+fn create_key_guard_stops_only_identical_self_recursion() {
+    use adv_cpu::backend::Reg;
+    let mut machine = machine();
+    let context = machine
+        .spawn("create-key-guard", PARK_ADDR, &[], 0x10000)
+        .unwrap();
+    let mut cpu = guest();
+    let entry = 0x7bea_5dc0;
+    let end = entry + 0x2c0;
+    machine
+        .ext
+        .get_or_default::<CreateKeyGuard>()
+        .register(0, entry, end);
+    let call_guard = |machine: &mut Machine<adv_cpu::Cpu>,
+                      cpu: &mut TestGuest,
+                      esp: u32,
+                      ebp: u32,
+                      retkey: u32,
+                      hkey: u32,
+                      ret: u32,
+                      len: u16,
+                      buf: u32| {
+        cpu.set_reg(Reg::Esp, esp);
+        cpu.set_reg(Reg::Ebp, ebp);
+        cpu.set_reg(Reg::Eax, retkey);
+        cpu.set_reg(Reg::Edx, hkey);
+        cpu.write_u32(esp, ret).unwrap();
+        cpu.write_u32(esp + 4, u32::from(len)).unwrap();
+        cpu.write_u32(esp + 8, buf).unwrap();
+        let mut env = Env {
+            cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            context,
+            thunk: 0,
+        };
+        ALLOCATIONS.set(0);
+        COUNTING.set(true);
+        let result = create_key_guard(&mut env);
+        COUNTING.set(false);
+        assert_eq!(ALLOCATIONS.get(), 0);
+        result
+    };
+
+    let retkey = 0x5000;
+    let buf = 0x5100;
+    let hkey = 0x0181_0000;
+    cpu.write_u32(retkey, 0xdead_beef).unwrap();
+
+    // 1. Fresh top-level call declines without mutating *retkey.
+    let esp0 = 0x7c00;
+    assert_eq!(
+        call_guard(
+            &mut machine,
+            &mut cpu,
+            esp0,
+            0x7d00,
+            retkey,
+            hkey,
+            0x7be8_1000,
+            14,
+            buf
+        ),
+        None
+    );
+    assert_eq!(cpu.read_u32(retkey).unwrap(), 0xdead_beef);
+
+    // 2. Recursive call with shorter prefix declines.
+    let esp1 = esp0 - 0x5c;
+    assert_eq!(
+        call_guard(
+            &mut machine,
+            &mut cpu,
+            esp1,
+            esp0 - 4,
+            retkey,
+            hkey,
+            entry + 0x20b,
+            8,
+            buf
+        ),
+        None
+    );
+    assert_eq!(cpu.read_u32(retkey).unwrap(), 0xdead_beef);
+
+    // 3. Recursive call with a newly opened parent handle declines.
+    let esp2 = esp1 - 0x5c;
+    assert_eq!(
+        call_guard(
+            &mut machine,
+            &mut cpu,
+            esp2,
+            esp1 - 4,
+            retkey,
+            hkey + 0x10,
+            entry + 0x13b,
+            8,
+            buf
+        ),
+        None
+    );
+    assert_eq!(cpu.read_u32(retkey).unwrap(), 0xdead_beef);
+
+    // 4. Direct self-recursion with identical (hkey, len, buf) from immediate
+    // live caller frame zeroes *retkey and returns STATUS_OBJECT_NAME_NOT_FOUND.
+    let esp3 = esp2 - 0x5c;
+    assert_eq!(
+        call_guard(
+            &mut machine,
+            &mut cpu,
+            esp3,
+            esp2 - 4,
+            retkey,
+            hkey + 0x10,
+            entry + 0x13b,
+            8,
+            buf
+        ),
+        Some(u64::from(crate::status::OBJECT_NAME_NOT_FOUND))
+    );
+    assert_eq!(cpu.read_u32(retkey).unwrap(), 0);
+
+    // 5. A stale frame at a higher esp with a different ebp must not false-match
+    // when a later deeper top-level call splits into the same prefix.
+    cpu.write_u32(retkey, 0xcafe_babe).unwrap();
+    let esp_outer_deep = esp0 - 0x40; // < esp0, so esp0 is still > esp_outer_deep
+    assert_eq!(
+        call_guard(
+            &mut machine,
+            &mut cpu,
+            esp_outer_deep,
+            0x7c80,
+            retkey,
+            hkey,
+            0x7be8_1000,
+            20,
+            buf
+        ),
+        None
+    );
+    let esp_inner_deep = esp_outer_deep - 0x5c;
+    assert_eq!(
+        call_guard(
+            &mut machine,
+            &mut cpu,
+            esp_inner_deep,
+            esp_outer_deep - 4,
+            retkey,
+            hkey,
+            entry + 0x20b,
+            14,
+            buf
+        ),
+        None
+    );
+    assert_eq!(cpu.read_u32(retkey).unwrap(), 0xcafe_babe);
+}

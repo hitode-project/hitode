@@ -2275,7 +2275,9 @@ impl TrapHandler for Dispatch<'_> {
     }
 
     fn redirect(&self, pc: u32) -> Option<(u32, &[u8])> {
-        if self.sys.trace.enabled() || self.sys.call_limit.is_some() {
+        if !self.sys.required_redirects.contains(&pc)
+            && (self.sys.trace.enabled() || self.sys.call_limit.is_some())
+        {
             return None;
         }
         let (target, original) = self.sys.redirects.get(&pc)?;

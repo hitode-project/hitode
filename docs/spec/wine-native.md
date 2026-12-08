@@ -132,6 +132,11 @@ D3DX checks an admitted CRT entry against the exact relocated bytes saved at bin
 **Rule**: Comparison bodies MUST read Wine's loaded sort, locale and code page data in place and return Wine's results and last error. They MUST NOT load, copy or correct NLS data.
 **Verification**: Test
 
+### NAT-BODY-21 Registry create_key recursion guard
+
+**Rule**: When bound to Wine's `kernelbase.dll!create_key`, the guard MUST run as a required redirect across translated, interpreted and traced execution. Direct self-recursion matching the immediate live caller frame's handle and subkey slice MUST zero `*retkey` and return `STATUS_OBJECT_NAME_NOT_FOUND` without heap allocation. Every other call MUST decline to the original function's trampoline without changing guest memory.
+**Verification**: Test
+
 ## Static codec kernels
 
 Static Vorbis, Theora, and Ogg bindings run on the Wine stack.
