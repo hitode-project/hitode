@@ -90,6 +90,8 @@ macro_rules! data_layout {
 }
 
 mod crt;
+mod d3dcompiler;
+mod d3dx_frame;
 mod d3dx_math;
 mod dib;
 mod fonts;
@@ -455,6 +457,14 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
     bodies
 });
 
+/// Wine compatibility hooks that call back into guest code or preprocess
+/// shader sources rather than acting as zero-allocation fast-path bodies.
+static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
+    let mut bodies = d3dx_frame::bodies();
+    bodies.extend(d3dcompiler::bodies());
+    bodies
+});
+
 /// The host functions of the bodies. A linked helper's thunk names its
 /// body and address, as `body@address`.
 pub(crate) fn host_fn(name: &str) -> Option<HostFn> {
@@ -471,18 +481,26 @@ pub(crate) fn host_fn(name: &str) -> Option<HostFn> {
 }
 
 fn bodies() -> impl Iterator<Item = &'static Body> {
-    BODIES.iter().chain(dib::BODIES).chain(fonts::BODIES)
+    BODIES
+        .iter()
+        .chain(dib::BODIES)
+        .chain(fonts::BODIES)
+        .chain(COMPAT_BODIES.iter())
 }
 
 fn body_at(index: usize) -> &'static Body {
     if let Some(body) = BODIES.get(index) {
-        body
-    } else {
-        let index = index - BODIES.len();
-        dib::BODIES
-            .get(index)
-            .unwrap_or_else(|| &fonts::BODIES[index - dib::BODIES.len()])
+        return body;
     }
+    let index = index - BODIES.len();
+    if let Some(body) = dib::BODIES.get(index) {
+        return body;
+    }
+    let index = index - dib::BODIES.len();
+    if let Some(body) = fonts::BODIES.get(index) {
+        return body;
+    }
+    &COMPAT_BODIES[index - fonts::BODIES.len()]
 }
 
 /// The handler of a body's thunk: the body, or the function itself when
@@ -735,11 +753,7 @@ pub(crate) fn bind_relocated(
         return;
     };
     identity::note_read_path(cpu, ext, &module);
-    let bodies = BODIES
-        .iter()
-        .chain(dib::BODIES)
-        .chain(fonts::BODIES)
-        .any(|body| body.name.starts_with(module.name.as_str()));
+    let bodies = bodies().any(|body| body.name.starts_with(module.name.as_str()));
     let own = own_calls::covers(&module.name);
     let text = ext.try_get::<FontFrontend>().is_some();
     if !bodies && !own {
@@ -761,7 +775,7 @@ pub(crate) fn bind_relocated(
     }
     // Text bodies need the runtime's frontend; machines assembled without
     // text services keep Wine's code.
-    let bodies = BODIES.iter().chain(dib::BODIES);
+    let bodies = BODIES.iter().chain(dib::BODIES).chain(COMPAT_BODIES.iter());
     for body in bodies.chain(fonts::BODIES.iter().filter(|_| text)) {
         #[cfg(any(target_vendor = "apple", target_os = "android"))]
         if input_bodies().any(|candidate| candidate.name == body.name)
@@ -801,7 +815,7 @@ fn bind_one(
 ) -> Result<(), String> {
     let mut original = vec![0; size as usize];
     cpu.read(entry, &mut original).map_err(|e| e.to_string())?;
-    if fonts::BODIES.iter().any(|body| body.name == name) {
+    if fonts::BODIES.iter().any(|body| body.name == name) || d3dx_frame::is_stub_override(name) {
         let thunk = sys
             .thunks
             .publish(cpu, MODULE, name)
@@ -908,6 +922,8 @@ fn bind_one(
         sys.required_redirects.insert(entry);
         ext.get_or_default::<CreateKeyGuard>()
             .register(index, entry, entry.saturating_add(size));
+    } else if d3dx_frame::is_required_wrap(name) || d3dcompiler::is_required_wrap(name) {
+        sys.required_redirects.insert(entry);
     }
     Ok(())
 }
@@ -1066,6 +1082,14 @@ fn trampoline(
     cpu.write(at, &code).map_err(|e| e.to_string())?;
     trampolines.used = next - trampolines.page;
     Ok(at)
+}
+
+pub(super) fn trampoline_for(env: &mut Env<'_>) -> Option<u32> {
+    env.ext
+        .get_or_default::<Trampolines>()
+        .by_thunk
+        .get(&env.thunk)
+        .copied()
 }
 
 /// The ordinary handler of a body's thunk, entered when the body declined:
