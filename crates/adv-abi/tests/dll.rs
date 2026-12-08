@@ -1,6 +1,6 @@
 use adv_abi::{
     Conv, Env, Outcome, Registry,
-    dll::{Export, Import, ModuleImage},
+    dll::{Export, Forwarder, Import, ModuleImage},
 };
 use adv_cpu::backend::{Guest, GuestExt, Prot, asm::Asm};
 use adv_machine::{
@@ -172,4 +172,52 @@ fn copied_entry_captures_the_image_iat_and_rereads_it_from_a_continuation() {
     run(&mut machine, code);
     assert_eq!(machine.cpu.read_u32(DATA).unwrap(), 20);
     assert_eq!(machine.cpu.read_u32(slot).unwrap(), second);
+}
+
+// spec: WINE-DLL-1
+#[test]
+fn build_replacing_with_forwarders_emits_host_and_forwarded_exports() {
+    let mut registry = Registry::default();
+    registry.add("fixture.dll", "HostFn", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::Return(42)
+    });
+    let mut machine = machine(registry);
+    let original = ModuleImage::build(
+        &mut machine,
+        "fixture.dll",
+        &[Export {
+            name: "HostFn",
+            ordinal: 1,
+        }],
+        &[],
+    )
+    .unwrap();
+    let image = ModuleImage::build_replacing_with_forwarders(
+        &mut machine,
+        "fixture.dll",
+        &[Export {
+            name: "HostFn",
+            ordinal: 2,
+        }],
+        &[Forwarder {
+            name: "ForwardedFn",
+            ordinal: 1,
+            target: "other.ForwardedFn",
+        }],
+        &[],
+        original.bytes(),
+    )
+    .unwrap();
+    let pe = Pe::parse(image.bytes()).unwrap();
+    let exports = pe.exports().unwrap();
+    assert_eq!(exports.len(), 2);
+    assert_eq!(exports[0].ordinal, 1);
+    assert_eq!(exports[0].name.as_deref(), Some("ForwardedFn"));
+    assert_eq!(
+        exports[0].target,
+        ExportTarget::Forwarder("other.ForwardedFn".into())
+    );
+    assert_eq!(exports[1].ordinal, 2);
+    assert_eq!(exports[1].name.as_deref(), Some("HostFn"));
+    assert!(matches!(exports[1].target, ExportTarget::Rva(_)));
 }

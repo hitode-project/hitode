@@ -23,6 +23,13 @@ pub struct Export<'a> {
     pub ordinal: u16,
 }
 
+/// An export forwarded directly to another module's symbol (`module.symbol`).
+pub struct Forwarder<'a> {
+    pub name: &'a str,
+    pub ordinal: u16,
+    pub target: &'a str,
+}
+
 /// A DLL built for the bindings of one machine. Rebuild for another machine.
 pub struct ModuleImage {
     name: String,
@@ -125,7 +132,7 @@ impl ModuleImage {
         exports: &[Export<'_>],
         imports: &[ImportModule],
     ) -> Result<Self, String> {
-        Self::assemble(machine, module, entry, exports, imports, None)
+        Self::assemble(machine, module, entry, exports, &[], imports, None)
     }
 
     /// [`Self::build`] for an image that takes the place of `original`'s file,
@@ -138,7 +145,36 @@ impl ModuleImage {
         original: &[u8],
     ) -> Result<Self, String> {
         let original = adv_pe::Pe::parse(original).map_err(|e| e.to_string())?;
-        Self::assemble(machine, module, None, exports, imports, Some(&original))
+        Self::assemble(
+            machine,
+            module,
+            None,
+            exports,
+            &[],
+            imports,
+            Some(&original),
+        )
+    }
+
+    /// [`Self::build_replacing`], adding PE export forwarders alongside host exports.
+    pub fn build_replacing_with_forwarders<B: Backend>(
+        machine: &mut Machine<B>,
+        module: &str,
+        exports: &[Export<'_>],
+        forwarders: &[Forwarder<'_>],
+        imports: &[ImportModule],
+        original: &[u8],
+    ) -> Result<Self, String> {
+        let original = adv_pe::Pe::parse(original).map_err(|e| e.to_string())?;
+        Self::assemble(
+            machine,
+            module,
+            None,
+            exports,
+            forwarders,
+            imports,
+            Some(&original),
+        )
     }
 
     fn assemble<B: Backend>(
@@ -146,6 +182,7 @@ impl ModuleImage {
         module: &str,
         entry: Option<&str>,
         exports: &[Export<'_>],
+        forwarders: &[Forwarder<'_>],
         imports: &[ImportModule],
         original: Option<&adv_pe::Pe>,
     ) -> Result<Self, String> {
@@ -165,6 +202,13 @@ impl ModuleImage {
                 name: Some(export.name.into()),
                 ordinal: export.ordinal,
                 target: ExportTarget::Rva(rva),
+            });
+        }
+        for forwarder in forwarders {
+            pe_exports.push(adv_pe::Export {
+                name: Some(forwarder.name.into()),
+                ordinal: forwarder.ordinal,
+                target: ExportTarget::Forwarder(forwarder.target.into()),
             });
         }
         if let Some(entry) = entry {
