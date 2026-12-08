@@ -979,3 +979,41 @@ fn default_offscreen_unlock_failure_does_not_commit_stale_shadow() {
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);
 }
+
+#[test]
+// spec: GFX-COPY-2
+fn new_render_target_textures_and_surfaces_start_zeroed() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let output = f.packet(0u32);
+    // Fresh A8R8G8B8 render-target texture must read back transparent black
+    // rather than uninitialized GPU memory (e.g. Metal compressed #FF00FF).
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[f.device, 8, 8, 1, 1, 21, 0, output, 0],
+    );
+    let rt_tex = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DTexture9::GetSurfaceLevel", &[rt_tex, 0, output]);
+    let rt_level = f.m.cpu.read_u32(output).unwrap();
+    let sysmem_argb = f.surface(8, 8, 21, 2);
+    f.okay(
+        "IDirect3DDevice9::GetRenderTargetData",
+        &[f.device, rt_level, sysmem_argb],
+    );
+    let locked = f.lock(sysmem_argb, 0, 0x10);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0x00000000);
+    f.okay("IDirect3DSurface9::UnlockRect", &[sysmem_argb]);
+
+    // Fresh lockable X8R8G8B8 standalone render target starts opaque black.
+    f.okay(
+        "IDirect3DDevice9::CreateRenderTarget",
+        &[f.device, 8, 8, 22, 0, 0, 1, output, 0],
+    );
+    let rt_xrgb = f.m.cpu.read_u32(output).unwrap();
+    let locked = f.lock(rt_xrgb, 0, 0x10);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff000000);
+    f.okay("IDirect3DSurface9::UnlockRect", &[rt_xrgb]);
+}

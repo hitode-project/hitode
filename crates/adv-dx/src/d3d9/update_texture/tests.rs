@@ -699,3 +699,42 @@ fn successive_sizes_formats_and_mip_chains_keep_original_shadow_and_gpu_pixels()
         assert_eq!(super::super::release(&mut env(&mut f.m), destination), 0);
     }
 }
+
+#[test]
+// spec: DEV-UPDATE-2
+fn create_texture_allows_dynamic_usage_in_systemmem_and_scratch_pools() {
+    let mut f = Fixture::new();
+    let out = f.packet(0u32);
+    // D3DUSAGE_DYNAMIC (0x200) is forbidden in D3DPOOL_MANAGED (1), and
+    // D3DUSAGE_RENDERTARGET (1) is forbidden outside D3DPOOL_DEFAULT (0).
+    for (usage, pool) in [(0x200, 1), (1, 1), (1, 2), (1, 3)] {
+        assert_eq!(
+            f.invoke(
+                "IDirect3DDevice9::CreateTexture",
+                &[f.device, 4, 4, 1, usage, 21, pool, out, 0]
+            ),
+            UNAVAILABLE
+        );
+    }
+    // D3DUSAGE_DYNAMIC (0x200) is valid in SYSTEMMEM (2) and SCRATCH (3).
+    for pool in [2u32, 3] {
+        assert_eq!(
+            f.invoke(
+                "IDirect3DDevice9::CreateTexture",
+                &[f.device, 4, 4, 1, 0x200, 21, pool, out, 0]
+            ),
+            0
+        );
+        let tex = f.m.cpu.read_u32(out).unwrap();
+        assert_ne!(tex, 0);
+        if pool == 2 {
+            let dst = f.texture(4, 4, 1, 0, 21);
+            f.fill(tex, 0, &[10, 20, 30, 255], 0);
+            assert_eq!(f.update(tex, dst), 0);
+            let image = f.image(dst, 0);
+            assert_eq!(f.pixels(&image), [10, 20, 30, 255].repeat(16));
+            assert_eq!(super::super::release(&mut env(&mut f.m), dst), 0);
+        }
+        assert_eq!(super::super::release(&mut env(&mut f.m), tex), 0);
+    }
+}
