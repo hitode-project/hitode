@@ -359,10 +359,10 @@ BOUND out of range raises `STATUS_ARRAY_BOUNDS_EXCEEDED` at the instruction. Use
 
 ### WINE-UNIX-2 Binding
 
-**Rule**: An undefined symbol MUST bind to another loaded library first, then to ntdll.dll's export of that name, then to a host function. Unix libraries call every function as cdecl, so a stdcall export MUST bind through a trampoline.
+**Rule**: An undefined symbol MUST bind to another loaded library first, then to `ntdll.dll`'s export, then to a host function. System call imports from `ntdll.so` MUST bind directly to the host dispatcher instead of `ntdll.dll`. Unix libraries call every function as cdecl, so a stdcall export MUST bind through a trampoline.
 **Verification**: Test
 
-An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero.
+An ntdll.dll export with no known convention stops the load. A weak symbol nothing provides binds to zero. Direct binding keeps user-mode PE hooks on `ntdll.dll` from intercepting Unix libraries, matching Wine's `ntdll.so` and Windows's kernel calls.
 
 ### WINE-UNIX-3 win32k calls and callbacks
 

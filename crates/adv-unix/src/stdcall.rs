@@ -2,15 +2,15 @@
 //!
 //! Wine builds its Unix libraries with `__stdcall` defined away, so they
 //! call every ntdll function as cdecl and pop the arguments themselves.
-//! ntdll.dll's system call stubs and `Rtl` functions pop them too. Such an
+//! ntdll.dll's non-syscall `Rtl` and `Nt` exports pop them too. Such an
 //! import binds to a trampoline that pushes a copy of the arguments, calls
 //! the export and returns to the caller with its own arguments in place.
+//! System calls from `ntdll.so` bind directly to host cdecl thunks instead.
 
 use std::collections::HashMap;
 
 use adv_machine::Env;
 use adv_nt::memory::{self, Memory, PAGE_EXECUTE_READWRITE};
-use adv_nt::syscalls::SYSCALLS;
 
 /// ntdll.dll's stdcall exports that are not system calls, with their
 /// argument counts, after `ntdll.spec`.
@@ -52,16 +52,10 @@ struct Trampolines {
 
 /// What a cdecl call to ntdll.dll's export `name` at `address` binds to.
 pub fn adapt(env: &mut Env<'_>, name: &str, address: u32) -> Result<u32, String> {
-    let count = SYSCALLS
+    let count = STDCALL
         .iter()
-        .find(|&&(syscall, _)| syscall == name)
-        .map(|&(_, bytes)| bytes / 4)
-        .or_else(|| {
-            STDCALL
-                .iter()
-                .find(|&&(stdcall, _)| stdcall == name)
-                .map(|&(_, count)| count.into())
-        });
+        .find(|&&(stdcall, _)| stdcall == name)
+        .map(|&(_, count)| u32::from(count));
     match count {
         Some(0) => Ok(address),
         Some(count) => trampoline(env, address, count),

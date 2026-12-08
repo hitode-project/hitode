@@ -350,19 +350,28 @@ impl Resolver for Platform {
         if module != MODULE {
             return None;
         }
-        let (conv, handler): (_, fn(&mut Env<'_>) -> Outcome) = match name {
+        let (conv, handler, data): (_, fn(&mut Env<'_>) -> Outcome, u64) = match name {
             // The system call stub pops its own arguments.
-            SYSCALL => (Conv::Cdecl { argc: 0 }, syscall),
-            directory::FIND_QUERY => (Conv::Stdcall { argc: 11 }, directory::find_query),
+            SYSCALL => (Conv::Cdecl { argc: 0 }, syscall, 0),
+            directory::FIND_QUERY => (Conv::Stdcall { argc: 11 }, directory::find_query, 0),
             // (handle: u64, code: u32, params: *mut c_void)
-            UNIX_CALL => (Conv::Stdcall { argc: 4 }, unix_call),
-            _ => return None,
+            UNIX_CALL => (Conv::Stdcall { argc: 4 }, unix_call, 0),
+            _ => {
+                let number = SYSCALLS.iter().position(|&(syscall, _)| syscall == name)?;
+                (
+                    Conv::Cdecl {
+                        argc: (SYSCALLS[number].1 / 4) as u8,
+                    },
+                    unix_syscall,
+                    number as u64,
+                )
+            }
         };
         Some(HostFn {
             leaf: None,
             conv,
             handler,
-            data: 0,
+            data,
             trace: false,
             guest: None,
         })
@@ -379,7 +388,18 @@ impl Resolver for Platform {
 fn syscall(env: &mut Env<'_>) -> Outcome {
     let since = (env.sys.diagnostics() != 0).then(Instant::now);
     let number = env.cpu.reg(Reg::Eax) as usize;
-    let outcome = dispatch_syscall(env, number);
+    let outcome = dispatch_syscall(env, number, 1);
+    counters::syscall(env, number as u32, since);
+    outcome
+}
+
+/// Entered directly from a Wine Unix library's cdecl import of an `ntdll.so`
+/// system call, with the system call number stored in the thunk's `data` and
+/// argument `i` at `env.arg(i)`.
+fn unix_syscall(env: &mut Env<'_>) -> Outcome {
+    let since = (env.sys.diagnostics() != 0).then(Instant::now);
+    let number = env.sys.thunks.get(env.thunk).f.data as usize;
+    let outcome = dispatch_syscall(env, number, 0);
     counters::syscall(env, number as u32, since);
     outcome
 }
@@ -424,7 +444,7 @@ fn note_unsupported(
     }
 }
 
-fn dispatch_syscall(env: &mut Env<'_>, number: usize) -> Outcome {
+fn dispatch_syscall(env: &mut Env<'_>, number: usize, arg_offset: u32) -> Outcome {
     if number >= WIN32K_FIRST {
         kuser::refresh(env);
         server::set_time(env);
@@ -466,7 +486,7 @@ fn dispatch_syscall(env: &mut Env<'_>, number: usize) -> Outcome {
     let mut args = [0; MAX_ARGUMENTS];
     let count = bytes as usize / 4;
     for (index, arg) in args[..count].iter_mut().enumerate() {
-        *arg = env.arg(index as u32 + 1);
+        *arg = env.arg(index as u32 + arg_offset);
     }
     let outcome = call(env, &args[..count]);
     let outcome = server::boundary(env, outcome);
@@ -504,4 +524,31 @@ fn unix_call(env: &mut Env<'_>) -> Outcome {
         );
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-UNIX-2
+    #[test]
+    fn ntdll_so_syscalls_bind_directly_as_cdecl_host_functions() {
+        let open_ex = Platform
+            .host_fn(MODULE, "NtOpenKeyEx")
+            .expect("NtOpenKeyEx should bind directly on ntdll.so");
+        let expected_number = SYSCALLS
+            .iter()
+            .position(|&(name, _)| name == "NtOpenKeyEx")
+            .unwrap();
+        assert_eq!(open_ex.conv, Conv::Cdecl { argc: 4 });
+        assert_eq!(open_ex.data, expected_number as u64);
+
+        let enum_key = Platform
+            .host_fn(MODULE, "NtEnumerateKey")
+            .expect("NtEnumerateKey should bind directly on ntdll.so");
+        assert_eq!(enum_key.conv, Conv::Cdecl { argc: 6 });
+
+        assert!(Platform.host_fn(MODULE, "RtlInitUnicodeString").is_none());
+        assert!(Platform.host_fn("other.so", "NtOpenKeyEx").is_none());
+    }
 }

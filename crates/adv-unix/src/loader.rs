@@ -2,12 +2,13 @@
 //!
 //! A library is mapped high in the address space, relocated, bound and
 //! initialized once. Its undefined symbols resolve, in order, to another
-//! loaded library's definition, to ntdll.dll's export of the same name for
-//! a symbol of ntdll.so (the Unix and PE sides of ntdll share most of
-//! their exports) or of the C library functions ntdll.dll also implements,
-//! through a trampoline where the export is stdcall, and to a host
-//! function for the rest. A symbol nothing provides binds to a thunk that stops the
-//! machine when called, or to 0 when it is weak.
+//! loaded library's definition, to the host system call dispatcher directly
+//! for NT system call imports from ntdll.so (so user-mode hooks on ntdll.dll
+//! cannot intercept Unix libraries), to ntdll.dll's export of the same name
+//! for other ntdll.so symbols or C library functions ntdll.dll also
+//! implements (through a trampoline where the export is stdcall), and to a
+//! host function for the rest. A symbol nothing provides binds to a thunk
+//! that stops the machine when called, or to 0 when it is weak.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -242,6 +243,20 @@ fn resolve(env: &mut Env<'_>, symbol: &elf::Symbol) -> Result<u32, String> {
     let ntdll = |env: &Env<'_>, name| env.ext.try_get::<Ntdll>().and_then(|ntdll| ntdll.get(name));
     match library {
         NTDLL => {
+            // Bind NT system calls directly to the host dispatcher rather than
+            // guest PE ntdll.dll stubs so user-mode hooks on ntdll.dll cannot
+            // intercept Wine's Unix libraries (matching Wine's ntdll.so and
+            // Windows's kernel win32k calls).
+            if adv_nt::syscalls::SYSCALLS
+                .iter()
+                .any(|&(syscall, _)| syscall == name)
+            {
+                return env
+                    .sys
+                    .thunks
+                    .resolve(env.cpu, library, name)
+                    .map_err(|e| format!("binding {library}!{name}: {e}"));
+            }
             if let Some(address) = ntdll(env, name) {
                 return stdcall::adapt(env, name, address);
             }
