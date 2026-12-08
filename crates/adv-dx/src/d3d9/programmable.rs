@@ -210,28 +210,55 @@ fn inputs(env: &Env<'_>, pointer: u32, vs: &Shader) -> Result<Vec<Input>, u32> {
         if layout.transformed {
             return Err(INVALID);
         }
-        let mut v = vec![[
-            0,
-            0,
-            layout.position as u8,
-            (layout.position >> 8) as u8,
-            2,
-            0,
-            0,
-            0,
-        ]];
-        if let Some(o) = layout.color {
-            v.push([0, 0, o as u8, (o >> 8) as u8, 4, 0, 10, 0]);
-        }
-        for (n, coordinate) in layout.texcoords.iter().enumerate() {
-            if let Some((_, o, dimensions)) = *coordinate {
-                v.push([0, 0, o as u8, (o >> 8) as u8, dimensions - 1, 0, 5, n as u8]);
-            }
-        }
-        v.push([255, 0, 0, 0, 17, 0, 0, 0]);
-        v
+        fvf_elements(&layout)
     };
     declaration_inputs(&elements, vs)
+}
+fn fvf_elements(layout: &fixed::Layout) -> Vec<[u8; 8]> {
+    let mut v = vec![[
+        0,
+        0,
+        layout.position as u8,
+        (layout.position >> 8) as u8,
+        2,
+        0,
+        0,
+        0,
+    ]];
+    if let Some((stream, o)) = layout.normal {
+        v.push([
+            stream as u8,
+            (stream >> 8) as u8,
+            o as u8,
+            (o >> 8) as u8,
+            2,
+            0,
+            3,
+            0,
+        ]);
+    }
+    if let Some(o) = layout.color {
+        v.push([0, 0, o as u8, (o >> 8) as u8, 4, 0, 10, 0]);
+    }
+    if let Some((stream, o)) = layout.specular {
+        v.push([
+            stream as u8,
+            (stream >> 8) as u8,
+            o as u8,
+            (o >> 8) as u8,
+            4,
+            0,
+            10,
+            1,
+        ]);
+    }
+    for (n, coordinate) in layout.texcoords.iter().enumerate() {
+        if let Some((_, o, dimensions)) = *coordinate {
+            v.push([0, 0, o as u8, (o >> 8) as u8, dimensions - 1, 0, 5, n as u8]);
+        }
+    }
+    v.push([255, 0, 0, 0, 17, 0, 0, 0]);
+    v
 }
 fn declaration_inputs(elements: &[[u8; 8]], vs: &Shader) -> Result<Vec<Input>, u32> {
     let mut result = Vec::new();

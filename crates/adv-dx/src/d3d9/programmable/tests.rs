@@ -716,3 +716,56 @@ fn d3d9_package_d_instancing_fixed_and_fvf_match_pixels() {
         }
     }
 }
+
+#[test]
+fn fvf_declaration_maps_normal_and_specular_inputs() {
+    // D3DFVF_XYZ (0x02) | D3DFVF_NORMAL (0x10) | D3DFVF_DIFFUSE (0x40) | D3DFVF_SPECULAR (0x80) | D3DFVF_TEX1 (0x100)
+    let layout = fixed::Layout::from_fvf(0x1d2).unwrap();
+    let elements = fvf_elements(&layout);
+    // vs_2_0 declaring POSITION0 (v0), NORMAL0 (v1), COLOR0 (v2), COLOR1 (v3), TEXCOORD0 (v4)
+    let vs = Shader::parse(&[
+        0xfffe_0200,
+        0x0200_001f,
+        0x8000_0000,
+        0x900f_0000, // dcl_position v0
+        0x0200_001f,
+        0x8000_0003,
+        0x900f_0001, // dcl_normal v1
+        0x0200_001f,
+        0x8000_000a,
+        0x900f_0002, // dcl_color0 v2
+        0x0200_001f,
+        0x8001_000a,
+        0x900f_0003, // dcl_color1 v3
+        0x0200_001f,
+        0x8000_0005,
+        0x900f_0004, // dcl_texcoord0 v4
+        0x0200_0001,
+        0xc00f_0000,
+        0x90e4_0000, // mov oPos, v0
+        0x0000_ffff,
+    ])
+    .unwrap();
+    let mapped = declaration_inputs(&elements, &vs).unwrap();
+    assert_eq!(mapped.len(), 5);
+    assert_eq!(
+        (mapped[0].register, mapped[0].offset, mapped[0].format),
+        (0, 0, AttributeFormat::Float3)
+    );
+    assert_eq!(
+        (mapped[1].register, mapped[1].offset, mapped[1].format),
+        (1, 12, AttributeFormat::Float3)
+    );
+    assert_eq!(
+        (mapped[2].register, mapped[2].offset, mapped[2].format),
+        (2, 24, AttributeFormat::Bgra8Unorm)
+    );
+    assert_eq!(
+        (mapped[3].register, mapped[3].offset, mapped[3].format),
+        (3, 28, AttributeFormat::Bgra8Unorm)
+    );
+    assert_eq!(
+        (mapped[4].register, mapped[4].offset, mapped[4].format),
+        (4, 32, AttributeFormat::Float2)
+    );
+}
