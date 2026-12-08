@@ -286,6 +286,7 @@ pub struct State {
     programs: programmable::ProgramCache,
     shader_cache: Option<std::path::PathBuf>,
     frames: FrameCounters,
+    raster_poll: pacing::RasterPoll,
     verify_frames: bool,
     shared: Rc<RefCell<SharedD3D9>>,
 }
@@ -588,6 +589,7 @@ pub fn install<B: Backend>(
         programs: programmable::ProgramCache::default(),
         shader_cache: None,
         frames: FrameCounters::default(),
+        raster_poll: pacing::RasterPoll::default(),
         verify_frames: std::env::var("ADV_VERIFY_FRAMES").as_deref() == Ok("1"),
         shared: Rc::new(RefCell::new(SharedD3D9::default())),
     });
@@ -1741,6 +1743,7 @@ fn execute_draw_clips(
 }
 fn completed(env: &mut Env<'_>, result: Completion) -> Outcome {
     if let Completion::Presented(serial, deadline) = result {
+        env.ext.get_mut::<State>().raster_poll.reset();
         let provider = env.ext.get::<State>().provider;
         if let Some(outcome) = (provider.completed)(env, serial) {
             return outcome;
@@ -2147,9 +2150,9 @@ fn raster_status(
     this: GuestPtr<()>,
     swapchain: u32,
     output: GuestPtr<[u32; 2]>,
-) -> u32 {
+) -> Outcome {
     if device(env, this.addr()).is_none() {
-        return INVALID;
+        return Outcome::Return(INVALID);
     }
     if swapchain != 0 {
         adv_abi::warn_unavailable(
@@ -2157,7 +2160,7 @@ fn raster_status(
             "IDirect3DDevice9::GetRasterStatus",
             "only the implicit swap chain is supported",
         );
-        return UNAVAILABLE;
+        return Outcome::Return(UNAVAILABLE);
     }
     pacing::raster_status(env, output)
 }

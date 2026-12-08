@@ -81,6 +81,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         programs: programmable::ProgramCache::default(),
         shader_cache: None,
         frames: FrameCounters::default(),
+        raster_poll: pacing::RasterPoll::default(),
         verify_frames: false,
         shared: Rc::new(RefCell::new(SharedD3D9::default())),
     });

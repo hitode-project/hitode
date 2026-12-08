@@ -167,9 +167,9 @@ fn parameters(
     output.write(env.cpu, value).map_or(INVALID, |()| 0)
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetRasterStatus", level = implement)]
-fn raster(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<[u32; 2]>) -> u32 {
+fn raster(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<[u32; 2]>) -> Outcome {
     if owner(env, this.addr()).is_none() {
-        return INVALID;
+        return Outcome::Return(INVALID);
     }
     pacing::raster_status(env, output)
 }

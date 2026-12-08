@@ -385,8 +385,10 @@ retain the device; `GetDevice` adds a device reference. `GetPresentParameters`
 returns the normalized device parameters, including after Reset. `CreateDevice`
 and `Reset` accept and preserve the advisory `D3DPRESENTFLAG_VIDEO` bit.
 Both `GetRasterStatus` methods use the host display phase, or machine-clock
-refresh phase, with one modeled blanking line after the visible rows. Nonzero
-Present flags are unsupported.
+refresh phase, with one modeled blanking line after the visible rows; sustained
+busy-wait polling yields in bounded timed steps up to the vertical blank
+boundary and delivers `InVBlank` on wakeup so narrow blanking windows are not
+missed. Nonzero Present flags are unsupported.
 Front-buffer capture retains the device method's unsupported failure contract.
 Like Wine, windowed presentation accepts equal-size source and destination
 rectangles independently of swap effect.
