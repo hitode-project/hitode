@@ -1,5 +1,7 @@
 //! File information, after Wine's `unix/file.c`.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -261,22 +263,16 @@ fn query_in(
             || basic_information(std::path::Path::new(""), &metadata, &metadata),
             |entry| entry.basic(),
         );
-        let mut attributes =
-            u32::from_le_bytes(basic[32..36].try_into().unwrap()) | dos_attributes(fd.fd);
-        let mut reparse_tag = 0;
         let needs_reparse_tag = matches!(
             class,
             FILE_ATTRIBUTE_TAG_INFORMATION | FILE_STAT_INFORMATION
         );
-        let reparse_size = get_xattr_size(fd.fd, c"user.WINEREPARSE");
-        if reparse_size >= 4 {
+        let xattrs = cached_xattrs(fd.fd, &metadata, needs_reparse_tag);
+        let mut attributes =
+            u32::from_le_bytes(basic[32..36].try_into().unwrap()) | xattrs.dos_attributes;
+        let mut reparse_tag = xattrs.reparse_tag.unwrap_or(0);
+        if xattrs.has_reparse {
             attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
-            if needs_reparse_tag {
-                let mut reparse = vec![0u8; reparse_size as usize];
-                if get_xattr(fd.fd, c"user.WINEREPARSE", &mut reparse) >= 4 {
-                    reparse_tag = u32::from_le_bytes(reparse[..4].try_into().unwrap());
-                }
-            }
         }
         if fd.options & 0x20_0000 != 0 && metadata.is_dir() {
             // SAFETY: stat is a valid output buffer and fd names a live directory.
@@ -628,6 +624,7 @@ fn set_in(
                 Err(error) => return Err(error),
             };
             set_dos_attributes(fd.fd, attr, hidden_name || metadata.nlink() > 1);
+            invalidate_xattr_cache(metadata.dev(), metadata.ino());
         }
         FILE_RENAME_INFORMATION => {
             let flags = read_u32(env, buffer)? & 0xff;
@@ -694,6 +691,64 @@ fn lookup_rename(env: &mut Env<'_>, name: &[u16]) -> Result<PathBuf, Error> {
 }
 
 const DOS_ATTRIB: &std::ffi::CStr = c"user.DOSATTRIB";
+const XATTR_CACHE_LIMIT: usize = 256;
+
+#[derive(Clone, Copy)]
+struct XattrEntry {
+    ctime: (i64, i64),
+    dos_attributes: u32,
+    has_reparse: bool,
+    reparse_tag: Option<u32>,
+}
+
+thread_local! {
+    static XATTR_CACHE: RefCell<HashMap<(u64, u64), XattrEntry>> = RefCell::new(HashMap::new());
+}
+
+fn invalidate_xattr_cache(dev: u64, ino: u64) {
+    XATTR_CACHE.with_borrow_mut(|cache| {
+        cache.remove(&(dev, ino));
+    });
+}
+
+fn cached_xattrs(fd: i32, metadata: &std::fs::Metadata, needs_reparse_tag: bool) -> XattrEntry {
+    let key = (metadata.dev(), metadata.ino());
+    let ctime = (metadata.ctime(), metadata.ctime_nsec());
+    if let Some(entry) = XATTR_CACHE.with_borrow(|cache| {
+        cache.get(&key).copied().filter(|entry| {
+            entry.ctime == ctime
+                && (!needs_reparse_tag || !entry.has_reparse || entry.reparse_tag.is_some())
+        })
+    }) {
+        return entry;
+    }
+    let dos_attributes = dos_attributes(fd);
+    let reparse_size = get_xattr_size(fd, c"user.WINEREPARSE");
+    let has_reparse = reparse_size >= 4;
+    let reparse_tag = if has_reparse && needs_reparse_tag {
+        let mut reparse = vec![0u8; reparse_size as usize];
+        if get_xattr(fd, c"user.WINEREPARSE", &mut reparse) >= 4 {
+            Some(u32::from_le_bytes(reparse[..4].try_into().unwrap()))
+        } else {
+            Some(0)
+        }
+    } else {
+        None
+    };
+    let entry = XattrEntry {
+        ctime,
+        dos_attributes,
+        has_reparse,
+        reparse_tag,
+    };
+    XATTR_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= XATTR_CACHE_LIMIT && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, entry);
+    });
+    entry
+}
 
 fn get_xattr_size(fd: i32, name: &std::ffi::CStr) -> isize {
     // SAFETY: a live descriptor, a NUL-terminated name, and a NULL buffer queries length only.
@@ -801,5 +856,53 @@ fn set_dos_attributes(fd: i32, attr: u32, force: bool) {
     #[cfg(not(target_vendor = "apple"))]
     unsafe {
         libc::fsetxattr(fd, DOS_ATTRIB.as_ptr(), data.as_ptr().cast(), data.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    // spec: NT-FILE-1
+    #[test]
+    fn xattr_cache_tracks_dos_attribute_updates_and_invalidation() {
+        let path = std::env::temp_dir().join(format!(
+            "adv-nt-xattr-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let fd = file.as_raw_fd();
+        let meta = file.metadata().unwrap();
+        invalidate_xattr_cache(meta.dev(), meta.ino());
+
+        let initial = cached_xattrs(fd, &meta, false);
+        assert_eq!(initial.dos_attributes, 0);
+        assert!(!initial.has_reparse);
+
+        set_dos_attributes(fd, 0x2, false);
+        invalidate_xattr_cache(meta.dev(), meta.ino());
+        let meta2 = file.metadata().unwrap();
+        let updated = cached_xattrs(fd, &meta2, false);
+        assert_eq!(updated.dos_attributes, 0x2);
+
+        set_dos_attributes(fd, 0, false);
+        invalidate_xattr_cache(meta2.dev(), meta2.ino());
+        let meta3 = file.metadata().unwrap();
+        let cleared = cached_xattrs(fd, &meta3, false);
+        assert_eq!(cleared.dos_attributes, 0);
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -511,6 +511,77 @@ static int dir_path( int fd, char *dir )
 }
 #endif
 
+struct realpath_entry
+{
+    uint64_t revision;
+    char *input;
+    char *output;
+    size_t output_len;
+};
+
+#define REALPATH_CACHE_SLOTS 64
+static struct realpath_entry realpath_cache[REALPATH_CACHE_SLOTS];
+
+static uint64_t realpath_hash( const char *path )
+{
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    const unsigned char *p = (const unsigned char *)path;
+    while (*p)
+    {
+        hash ^= *p++;
+        hash *= 0x100000001b3ULL;
+    }
+    return hash;
+}
+
+static char *cached_realpath( const char *path, char *resolved )
+{
+    uint64_t rev = atomic_load_explicit( &names_revision, memory_order_acquire );
+    struct realpath_entry *entry = &realpath_cache[realpath_hash( path ) & (REALPATH_CACHE_SLOTS - 1)];
+    char *ret;
+
+    if (entry->input && entry->revision == rev && !strcmp( entry->input, path ))
+    {
+        if (!resolved)
+        {
+            ret = malloc( entry->output_len + 1 );
+            if (ret) memcpy( ret, entry->output, entry->output_len + 1 );
+            return ret;
+        }
+        if (entry->output_len >= PATH_MAX)
+        {
+            errno = ENAMETOOLONG;
+            return NULL;
+        }
+        memcpy( resolved, entry->output, entry->output_len + 1 );
+        return resolved;
+    }
+
+    ret = realpath( path, resolved );
+    if (ret)
+    {
+        size_t len = strlen( ret );
+        char *in_copy = strdup( path );
+        char *out_copy = malloc( len + 1 );
+        if (in_copy && out_copy)
+        {
+            memcpy( out_copy, ret, len + 1 );
+            free( entry->input );
+            free( entry->output );
+            entry->revision = rev;
+            entry->input = in_copy;
+            entry->output = out_copy;
+            entry->output_len = len;
+        }
+        else
+        {
+            free( in_copy );
+            free( out_copy );
+        }
+    }
+    return ret;
+}
+
 char *hitode_realpath( const char *path, char *resolved )
 {
     char dir[PATH_MAX], *absolute, *ret;
@@ -530,14 +601,15 @@ char *hitode_realpath( const char *path, char *resolved )
         return strcpy( resolved, exe );
     }
 #endif
-    if (path[0] == '/' || current_dir == AT_FDCWD) return realpath( path, resolved );
+    if (path[0] == '/') return cached_realpath( path, resolved );
+    if (current_dir == AT_FDCWD) return realpath( path, resolved );
 #ifdef __APPLE__
     if (fcntl( current_dir, F_GETPATH, dir ) == -1) return NULL;
 #else
     if (dir_path( current_dir, dir ) == -1) return NULL;
 #endif
     if (asprintf( &absolute, "%s/%s", dir, path ) == -1) return NULL;
-    ret = realpath( absolute, resolved );
+    ret = cached_realpath( absolute, resolved );
     free( absolute );
     return ret;
 }
