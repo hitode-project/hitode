@@ -512,14 +512,25 @@ pub fn merge_observation(
                 if is_ignored(profile, entry.anchor, file) {
                     continue;
                 }
-                if let Some(existing) = profile
-                    .locations
-                    .iter_mut()
-                    .find(|loc| loc.anchor == entry.anchor && ci_eq(&loc.path, file))
-                {
+                if let Some(existing) = profile.locations.iter_mut().find(|loc| {
+                    loc.anchor == entry.anchor
+                        && (ci_eq(&loc.path, file)
+                            || (loc.kind == LocationKind::Directory
+                                && ci_is_under(file, &loc.path)))
+                }) {
+                    let grew = if existing.kind == LocationKind::Directory {
+                        merge_observed_files(
+                            &mut existing.observed_files,
+                            std::slice::from_ref(file),
+                        )
+                    } else {
+                        false
+                    };
                     if !is_checkpoint {
                         existing.last_seen_at = now_ms;
                         existing.write_count = existing.write_count.saturating_add(1);
+                    } else if grew {
+                        existing.last_seen_at = now_ms;
                     }
                 } else {
                     profile.locations.push(TrackedLocation {
@@ -821,10 +832,7 @@ fn location_overlaps_peer(loc: &TrackedLocation, peers: &[TrackedLocation]) -> b
             return true;
         }
         if let (LocationKind::File, Some(lp)) = (loc.kind, loc_parent) {
-            return other
-                .path
-                .rsplit_once('/')
-                .is_some_and(|(op, _)| ci_eq(lp, op));
+            return ci_is_under(&other.path, lp);
         }
         false
     })
@@ -944,6 +952,91 @@ fn dir_overlaps_peer(loc: &TrackedLocation, other: &TrackedLocation) -> bool {
     false
 }
 
+/// Narrows an overlapping Auto `Directory` (`cur_dir`) by descending into its
+/// immediate child subdirectories derived from `files`.
+///
+/// - Child subdirectories disjoint from all `others` become clean
+///   `LocationKind::Directory` entries (`shared_split = false`) so overly broad
+///   vendor roots (e.g. `Documents/Vendor`) self-heal into per-game directories
+///   (e.g. `Documents/Vendor/Game1`).
+/// - Child subdirectories that still overlap a peer recurse one level deeper.
+/// - Direct files inside a shared directory (with no separating subdirectory)
+///   fall back to `LocationKind::File` entries with `shared_split = true`.
+fn narrow_overlapping_dir(
+    base: &TrackedLocation,
+    cur_dir: &str,
+    files: &[String],
+    others: &[TrackedLocation],
+    restored_enabled: bool,
+    out: &mut Vec<TrackedLocation>,
+) {
+    let cur_parts: Vec<&str> = cur_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut direct_files: Vec<String> = Vec::new();
+    let mut child_groups: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+
+    for file in files {
+        let file_parts: Vec<&str> = file.split('/').filter(|s| !s.is_empty()).collect();
+        let under_cur = file_parts.len() > cur_parts.len()
+            && file_parts[..cur_parts.len()]
+                .iter()
+                .zip(&cur_parts)
+                .all(|(a, b)| ci_eq(a, b));
+        if !under_cur || file_parts.len() == cur_parts.len() + 1 {
+            direct_files.push(file.clone());
+        } else {
+            let child_dir = file_parts[..=cur_parts.len()].join("/");
+            let key = child_dir.to_ascii_lowercase();
+            let entry = child_groups
+                .entry(key)
+                .or_insert_with(|| (child_dir, Vec::new()));
+            entry.1.push(file.clone());
+        }
+    }
+
+    for file in direct_files {
+        out.push(TrackedLocation {
+            anchor: base.anchor,
+            path: file.clone(),
+            kind: LocationKind::File,
+            source: TrackSource::Auto,
+            enabled: restored_enabled,
+            observed_files: vec![file],
+            last_seen_at: base.last_seen_at,
+            write_count: base.write_count,
+            shared_split: true,
+        });
+    }
+
+    for (_, (child_dir, child_files)) in child_groups {
+        let candidate = TrackedLocation {
+            anchor: base.anchor,
+            path: child_dir.clone(),
+            kind: LocationKind::Directory,
+            source: TrackSource::Auto,
+            enabled: restored_enabled,
+            observed_files: child_files.clone(),
+            last_seen_at: base.last_seen_at,
+            write_count: base.write_count,
+            shared_split: false,
+        };
+        let still_overlaps = others
+            .iter()
+            .any(|other| dir_overlaps_peer(&candidate, other));
+        if still_overlaps {
+            narrow_overlapping_dir(
+                base,
+                &child_dir,
+                &child_files,
+                others,
+                restored_enabled,
+                out,
+            );
+        } else {
+            out.push(candidate);
+        }
+    }
+}
+
 fn split_overlapping_dirs(
     profile: &mut SaveProfile,
     others: &[TrackedLocation],
@@ -962,7 +1055,7 @@ fn split_overlapping_dirs(
         }
         changed = true;
         if loc.observed_files.is_empty() {
-            // No file list to split into; keep as disabled + flagged so it does not cross-contaminate.
+            // No file list to narrow or split into; keep as disabled + flagged so it does not cross-contaminate.
             next_locations.push(TrackedLocation {
                 enabled: false,
                 shared_split: true,
@@ -974,23 +1067,25 @@ fn split_overlapping_dirs(
             } else {
                 loc.enabled
             };
-            for file in &loc.observed_files {
-                next_locations.push(TrackedLocation {
-                    anchor: loc.anchor,
-                    path: file.clone(),
-                    kind: LocationKind::File,
-                    source: TrackSource::Auto,
-                    enabled: restored_enabled,
-                    observed_files: vec![file.clone()],
-                    last_seen_at: loc.last_seen_at,
-                    write_count: loc.write_count,
-                    shared_split: true,
-                });
-            }
+            narrow_overlapping_dir(
+                &loc,
+                &loc.path,
+                &loc.observed_files,
+                others,
+                restored_enabled,
+                &mut next_locations,
+            );
         }
     }
-    // Deduplicate in case a file was already tracked separately.
-    next_locations.sort_by_key(|a| (a.anchor, a.path.to_ascii_lowercase()));
+    // Deduplicate in case a file or narrowed directory was already tracked separately,
+    // preferring Manual entries over Auto ones.
+    next_locations.sort_by_key(|a| {
+        (
+            a.anchor,
+            a.path.to_ascii_lowercase(),
+            a.source == TrackSource::Auto,
+        )
+    });
     next_locations.dedup_by(|a, b| a.anchor == b.anchor && ci_eq(&a.path, &b.path));
     profile.locations = next_locations;
     changed
@@ -1218,6 +1313,16 @@ pub(crate) fn is_known_save_dir_name(name: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+fn is_rollup_save_dir_name_host(anchor: Anchor, rel_dir: &str) -> bool {
+    adv_shell::is_rollup_save_dir_name(anchor.into(), rel_dir)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+fn is_rollup_save_dir_name_host(anchor: Anchor, rel_dir: &str) -> bool {
+    anchor == Anchor::GameDir && is_known_save_dir_name(rel_dir)
+}
+
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 fn is_safe_save_directory_host(
     anchor: Anchor,
     rel_dir: &str,
@@ -1315,7 +1420,7 @@ pub fn consolidate_profile_locations(
                 continue;
             }
             if let Some(orig) = canonical_dir_case.get(&(*anchor, dir_lower.clone()))
-                && (children.len() >= 2 || is_known_save_dir_name(orig))
+                && (children.len() >= 2 || is_rollup_save_dir_name_host(*anchor, orig))
             {
                 seen_cand.insert((*anchor, dir_lower.clone()));
                 let depth = orig.split('/').filter(|s| !s.is_empty()).count();
@@ -2446,6 +2551,37 @@ mod tests {
         assert_eq!(after3.locations[0].kind, LocationKind::Directory);
         assert!(!after3.locations[0].shared_split);
 
+        // Subsequent session of game1 observing `SharedEngine` again must NOT re-promote
+        // it back into a Directory; new direct files stay split.
+        let mut p1_next = after1;
+        merge_observation(
+            &mut p1_next,
+            &Observation {
+                entries: vec![ObservationEntry {
+                    anchor: Anchor::UserProfile,
+                    path: "AppData/Roaming/SharedEngine".into(),
+                    kind: LocationKind::Directory,
+                    observed_files: vec![
+                        "AppData/Roaming/SharedEngine/g1.sav".into(),
+                        "AppData/Roaming/SharedEngine/g1_extra.sav".into(),
+                    ],
+                }],
+                candidates: vec![],
+                deleted_existing: vec![],
+                registry_keys: vec![],
+            },
+            MergeMode::MainGame,
+            40,
+            false,
+        );
+        assert_eq!(p1_next.locations.len(), 2);
+        assert!(
+            p1_next
+                .locations
+                .iter()
+                .all(|l| l.kind == LocationKind::File && l.shared_split)
+        );
+
         let _ = fs::remove_dir_all(data);
     }
 
@@ -2522,14 +2658,15 @@ mod tests {
         let after2 = load_profile(&data, "game2");
         let after3 = load_profile(&data, "game3");
 
-        // Overly broad parent `Brand` splits into its concrete file.
+        // Overly broad parent `Brand` narrows cleanly into disjoint `Brand/Game1` Directory.
         assert_eq!(after1.locations.len(), 1);
-        assert_eq!(after1.locations[0].kind, LocationKind::File);
+        assert_eq!(after1.locations[0].kind, LocationKind::Directory);
+        assert_eq!(after1.locations[0].path, "AppData/Roaming/Brand/Game1");
         assert_eq!(
-            after1.locations[0].path,
-            "AppData/Roaming/Brand/Game1/a.sav"
+            after1.locations[0].observed_files,
+            vec!["AppData/Roaming/Brand/Game1/a.sav"]
         );
-        assert!(after1.locations[0].shared_split);
+        assert!(!after1.locations[0].shared_split);
         // Clean child directories `Brand/Game2` and `Brand/Game3` stay intact!
         assert_eq!(after2.locations[0].kind, LocationKind::Directory);
         assert_eq!(after2.locations[0].path, "AppData/Roaming/Brand/Game2");
@@ -2540,19 +2677,144 @@ mod tests {
         assert!(after1.registry_keys[0].shared_conflict);
         assert!(after2.registry_keys[0].shared_conflict);
 
-        // Subsequent session of game1 observing `Brand` again must NOT re-promote
-        // it back into a Directory; new files stay split.
+        let _ = fs::remove_dir_all(data);
+    }
+
+    // spec: HOST-SAVE-6
+    #[test]
+    fn arbitration_narrows_broad_vendor_roots_recursively_and_preserves_direct_file_splits() {
+        let data = unique_dir("arbitrate-narrow");
+        let g1 = game("game1", data.join("g1"), Some("v1"));
+        let g2 = game("game2", data.join("g2"), Some("v2"));
+
+        // 1. Both games start with overly broad `Documents/Vendor` plus multi-level
+        //    `Documents/Publisher` and mixed direct file `Documents/Mixed/common.cfg`.
+        let mut p1 = SaveProfile::default();
+        merge_observation(
+            &mut p1,
+            &Observation {
+                entries: vec![
+                    ObservationEntry {
+                        anchor: Anchor::UserProfile,
+                        path: "Documents/Vendor".into(),
+                        kind: LocationKind::Directory,
+                        observed_files: vec!["Documents/Vendor/Game1/saves/a.sav".into()],
+                    },
+                    ObservationEntry {
+                        anchor: Anchor::UserProfile,
+                        path: "Documents/Publisher".into(),
+                        kind: LocationKind::Directory,
+                        observed_files: vec!["Documents/Publisher/Brand/Game1/a.sav".into()],
+                    },
+                    ObservationEntry {
+                        anchor: Anchor::UserProfile,
+                        path: "Documents/Mixed".into(),
+                        kind: LocationKind::Directory,
+                        observed_files: vec![
+                            "Documents/Mixed/common.cfg".into(),
+                            "Documents/Mixed/Game1/a.sav".into(),
+                        ],
+                    },
+                ],
+                candidates: vec![],
+                deleted_existing: vec![],
+                registry_keys: vec![],
+            },
+            MergeMode::MainGame,
+            10,
+            false,
+        );
+        save_profile(&data, "game1", &p1).unwrap();
+
+        let mut p2 = SaveProfile::default();
+        merge_observation(
+            &mut p2,
+            &Observation {
+                entries: vec![
+                    ObservationEntry {
+                        anchor: Anchor::UserProfile,
+                        path: "Documents/Vendor".into(),
+                        kind: LocationKind::Directory,
+                        observed_files: vec!["Documents/Vendor/Game2/saves/b.sav".into()],
+                    },
+                    ObservationEntry {
+                        anchor: Anchor::UserProfile,
+                        path: "Documents/Publisher/Brand/Game2".into(),
+                        kind: LocationKind::Directory,
+                        observed_files: vec!["Documents/Publisher/Brand/Game2/b.sav".into()],
+                    },
+                    ObservationEntry {
+                        anchor: Anchor::UserProfile,
+                        path: "Documents/Mixed/Game2".into(),
+                        kind: LocationKind::Directory,
+                        observed_files: vec!["Documents/Mixed/Game2/b.sav".into()],
+                    },
+                ],
+                candidates: vec![],
+                deleted_existing: vec![],
+                registry_keys: vec![],
+            },
+            MergeMode::MainGame,
+            20,
+            false,
+        );
+        save_profile(&data, "game2", &p2).unwrap();
+
+        arbitrate_cross_game(&data, "game1", &[g1.clone(), g2.clone()]);
+        let after1 = load_profile(&data, "game1");
+        let after2 = load_profile(&data, "game2");
+
+        let s1: Vec<(&str, LocationKind, bool)> = after1
+            .locations
+            .iter()
+            .map(|l| (l.path.as_str(), l.kind, l.shared_split))
+            .collect();
+        assert_eq!(
+            s1,
+            vec![
+                ("Documents/Mixed/common.cfg", LocationKind::File, true),
+                ("Documents/Mixed/Game1", LocationKind::Directory, false),
+                (
+                    "Documents/Publisher/Brand/Game1",
+                    LocationKind::Directory,
+                    false
+                ),
+                ("Documents/Vendor/Game1", LocationKind::Directory, false),
+            ]
+        );
+
+        let s2: Vec<(&str, LocationKind, bool)> = after2
+            .locations
+            .iter()
+            .map(|l| (l.path.as_str(), l.kind, l.shared_split))
+            .collect();
+        assert_eq!(
+            s2,
+            vec![
+                ("Documents/Mixed/Game2", LocationKind::Directory, false),
+                (
+                    "Documents/Publisher/Brand/Game2",
+                    LocationKind::Directory,
+                    false
+                ),
+                ("Documents/Vendor/Game2", LocationKind::Directory, false),
+            ]
+        );
+
+        // Subsequent observation of `Documents/Mixed` must keep `common.cfg` split
+        // while folding `Game1/b.sav` into `Directory: Documents/Mixed/Game1` without
+        // spawning a duplicate File entry.
         let mut p1_next = after1;
         merge_observation(
             &mut p1_next,
             &Observation {
                 entries: vec![ObservationEntry {
                     anchor: Anchor::UserProfile,
-                    path: "AppData/Roaming/Brand".into(),
+                    path: "Documents/Mixed".into(),
                     kind: LocationKind::Directory,
                     observed_files: vec![
-                        "AppData/Roaming/Brand/Game1/a.sav".into(),
-                        "AppData/Roaming/Brand/Game1/b.sav".into(),
+                        "Documents/Mixed/common.cfg".into(),
+                        "Documents/Mixed/Game1/b.sav".into(),
                     ],
                 }],
                 candidates: vec![],
@@ -2560,15 +2822,30 @@ mod tests {
                 registry_keys: vec![],
             },
             MergeMode::MainGame,
-            40,
+            30,
             false,
         );
-        assert_eq!(p1_next.locations.len(), 2);
-        assert!(
-            p1_next
-                .locations
-                .iter()
-                .all(|l| l.kind == LocationKind::File && l.shared_split)
+        let mixed_locs: Vec<(&str, LocationKind, bool)> = p1_next
+            .locations
+            .iter()
+            .filter(|l| l.path.starts_with("Documents/Mixed"))
+            .map(|l| (l.path.as_str(), l.kind, l.shared_split))
+            .collect();
+        assert_eq!(
+            mixed_locs,
+            vec![
+                ("Documents/Mixed/common.cfg", LocationKind::File, true),
+                ("Documents/Mixed/Game1", LocationKind::Directory, false),
+            ]
+        );
+        let game1_dir = p1_next
+            .locations
+            .iter()
+            .find(|l| l.path == "Documents/Mixed/Game1")
+            .unwrap();
+        assert_eq!(
+            game1_dir.observed_files,
+            vec!["Documents/Mixed/Game1/a.sav", "Documents/Mixed/Game1/b.sav"]
         );
 
         let _ = fs::remove_dir_all(data);
@@ -2895,6 +3172,11 @@ mod tests {
         fs::create_dir_all(game_dir.join("SharedDir")).unwrap();
         let brand_game = drive_c.join("users/player/AppData/Roaming/StudioX/GameA");
         fs::create_dir_all(&brand_game).unwrap();
+        let doc_savedata_game = drive_c.join("users/player/Documents/SaveData/GameA");
+        fs::create_dir_all(&doc_savedata_game).unwrap();
+        let nested_savedata_slot =
+            drive_c.join("users/player/Documents/Vendor/GameB/savedata/slot01");
+        fs::create_dir_all(&nested_savedata_slot).unwrap();
 
         fs::write(game_dir.join("global.sav"), b"g").unwrap();
         fs::write(game_dir.join("savedatacn/.DS_Store"), b"ds").unwrap();
@@ -2914,6 +3196,8 @@ mod tests {
         fs::write(game_dir.join("SharedDir/a.sav"), b"a").unwrap();
         fs::write(game_dir.join("SharedDir/b.sav"), b"b").unwrap();
         fs::write(brand_game.join("slot01.sav"), b"s").unwrap();
+        fs::write(doc_savedata_game.join("slot01.sav"), b"d").unwrap();
+        fs::write(nested_savedata_slot.join("a.sav"), b"n").unwrap();
 
         let mk_file = |anchor, path: &str, source, enabled, shared_split| TrackedLocation {
             anchor,
@@ -3013,6 +3297,20 @@ mod tests {
                     true,
                     false,
                 ),
+                mk_file(
+                    Anchor::UserProfile,
+                    "Documents/SaveData/GameA/slot01.sav",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
+                mk_file(
+                    Anchor::UserProfile,
+                    "Documents/Vendor/GameB/savedata/slot01/a.sav",
+                    TrackSource::Auto,
+                    true,
+                    false,
+                ),
             ],
             ..SaveProfile::default()
         };
@@ -3046,6 +3344,18 @@ mod tests {
                 (
                     Anchor::UserProfile,
                     "AppData/Roaming/StudioX/GameA",
+                    LocationKind::Directory,
+                ),
+                // Must promote `Documents/SaveData/GameA`, NEVER `Documents/SaveData`!
+                (
+                    Anchor::UserProfile,
+                    "Documents/SaveData/GameA",
+                    LocationKind::Directory,
+                ),
+                // Deeper `savedata` rolls up `slot01`, stopping before `GameB`/`Vendor`.
+                (
+                    Anchor::UserProfile,
+                    "Documents/Vendor/GameB/savedata",
                     LocationKind::Directory,
                 ),
             ]

@@ -1115,6 +1115,25 @@ pub fn is_known_save_dir_name(rel_dir: &str) -> bool {
     lower.starts_with("save") && !lower.starts_with("saver") && !lower.starts_with("saving")
 }
 
+/// Returns `true` when `rel_dir` is a known save folder name that may safely
+/// roll up a single nested child subdirectory (e.g. `savedata/slot01` ->
+/// `savedata`).
+///
+/// On shared prefix anchors (`UserProfile`, `ProgramData`, `ProgramFiles`,
+/// `DriveCRoot`), directories sitting at `min_dir_depth` (such as
+/// `Documents/SaveData`) are potential cross-game buckets and therefore MUST
+/// NOT swallow a single child directory solely by name.
+pub fn is_rollup_save_dir_name(anchor: SaveAnchor, rel_dir: &str) -> bool {
+    if !is_known_save_dir_name(rel_dir) {
+        return false;
+    }
+    if anchor == SaveAnchor::GameDir {
+        return true;
+    }
+    let depth = rel_dir.split('/').filter(|s| !s.is_empty()).count();
+    depth > min_dir_depth(anchor, rel_dir)
+}
+
 fn is_os_junk_filename(lower_name: &str) -> bool {
     matches!(
         lower_name,
@@ -1204,6 +1223,7 @@ fn inspect_directory_safety(
     }
 
     let external_user_anchor = matches!(anchor, SaveAnchor::UserProfile | SaveAnchor::ProgramData);
+    let shared_prefix_anchor = anchor != SaveAnchor::GameDir;
     let known_save_dir = is_known_save_dir_name(rel_dir);
     let active_lower: HashSet<String> = active_rel_files
         .iter()
@@ -1223,16 +1243,19 @@ fn inspect_directory_safety(
             .is_some_and(|rest| rest.contains('/'))
     });
     // Subdirectory isolation:
-    // - Shared prefix roots at `depth == min_depth` (e.g. `AppData/Roaming/Brand`
-    //   or `Documents/SaveData`) NEVER swallow untouched sibling subdirs.
-    // - Deeper external dirs (`depth > min_depth`) allow untouched slot subdirs
-    //   when created at runtime, explicitly save-named, or another child subdir
-    //   was written.
-    // - `GameDir`/`ProgramFiles`/`DriveCRoot` allow untouched slot subdirs only
-    //   when created at runtime, explicitly save-named, or part of a multi-file
-    //   write that already touched a sibling subdir.
-    let allow_untouched_subdirs = if external_user_anchor {
-        depth > min_depth && (dir_created || known_save_dir || any_child_subdir_has_writes)
+    // - Shared prefix roots at `depth == min_depth` (e.g. `AppData/Roaming/Brand`,
+    //   `Documents/SaveData`, `ProgramData/Brand`, `DriveCRoot/Brand`) NEVER
+    //   swallow untouched sibling subdirs.
+    // - Deeper external user dirs (`depth > min_depth`) allow untouched slot
+    //   subdirs when created at runtime, explicitly save-named, or another child
+    //   subdir was written.
+    // - `GameDir` (and deeper `ProgramFiles`/`DriveCRoot`) allow untouched slot
+    //   subdirs only when created at runtime, explicitly save-named, or part of
+    //   a multi-file write that already touched a sibling subdir.
+    let allow_untouched_subdirs = if shared_prefix_anchor && depth == min_depth {
+        false
+    } else if external_user_anchor {
+        dir_created || known_save_dir || any_child_subdir_has_writes
     } else {
         dir_created || known_save_dir || (written_in_dir >= 2 && any_child_subdir_has_writes)
     };
@@ -1444,8 +1467,18 @@ fn rollup_anchor(
         for (up, children) in parent_groups {
             let has_direct_file = by_parent.contains_key(&up);
             let is_created = created_dirs.contains(&up.to_ascii_lowercase());
-            if children.len() < 2 && !has_direct_file && !is_created && !is_known_save_dir_name(&up)
-            {
+            // Single-child upward rollup:
+            // - Always allowed when `up` also received a direct file write.
+            // - Allowed by save-folder name via `is_rollup_save_dir_name` (which
+            //   excludes shared-prefix containers at `min_dir_depth` such as
+            //   `Documents/SaveData`).
+            // - Allowed by `DirCreated` provenance ONLY inside single-game
+            //   `GameDir` so `mkdir -p Vendor/Game/saves` on shared prefix roots
+            //   never climbs into vendor/publisher containers.
+            let allow_single_child = has_direct_file
+                || is_rollup_save_dir_name(anchor, &up)
+                || (anchor == SaveAnchor::GameDir && is_created);
+            if children.len() < 2 && !allow_single_child {
                 continue;
             }
             let Some(host_up) = dir_hosts.get(&up) else {
@@ -2709,6 +2742,183 @@ mod tests {
                     SaveAnchor::DriveCRoot,
                     "StudioX/Title/data/global.dat",
                     SaveEntryKind::File,
+                ),
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // spec: WINE-SES-16
+    #[test]
+    fn cold_start_shared_prefix_mkdir_chain_never_climbs_into_vendor_or_savedata_root() {
+        let root = unique_dir("cold-start-vendor");
+        let game = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(&game).unwrap();
+
+        let docs = drive_c.join("users/player/Documents");
+        let roaming = drive_c.join("users/player/AppData/Roaming");
+        let program_data = drive_c.join("ProgramData");
+
+        // 1. Documents/VendorA/GameA/saves/slot01.sav (cold-start mkdir -p chain).
+        let vendor_a_saves = docs.join("VendorA/GameA/saves");
+        fs::create_dir_all(&vendor_a_saves).unwrap();
+        fs::write(vendor_a_saves.join("slot01.sav"), b"a").unwrap();
+
+        // 2. Documents/VendorB/GameB/{config.ini, saves/slot01.sav} -> merges to GameB, not VendorB.
+        let vendor_b_game = docs.join("VendorB/GameB");
+        fs::create_dir_all(vendor_b_game.join("saves")).unwrap();
+        fs::write(vendor_b_game.join("config.ini"), b"cfg").unwrap();
+        fs::write(vendor_b_game.join("saves/slot01.sav"), b"b").unwrap();
+
+        // 3. Documents/VendorC/GameC/savedata/slot01/a.sav -> rolls up to savedata, not GameC/VendorC.
+        let vendor_c_slot = docs.join("VendorC/GameC/savedata/slot01");
+        fs::create_dir_all(&vendor_c_slot).unwrap();
+        fs::write(vendor_c_slot.join("a.sav"), b"c").unwrap();
+
+        // 4. Documents/SaveData/GameD/slot01.sav (cold start, no sibling game!) -> must stay GameD.
+        let savedata_game = docs.join("SaveData/GameD");
+        fs::create_dir_all(&savedata_game).unwrap();
+        fs::write(savedata_game.join("slot01.sav"), b"d").unwrap();
+
+        // 5. Documents/Publisher/Brand/GameE/saves/slot01.sav (deep mkdir -p chain).
+        let deep_saves = docs.join("Publisher/Brand/GameE/saves");
+        fs::create_dir_all(&deep_saves).unwrap();
+        fs::write(deep_saves.join("slot01.sav"), b"e").unwrap();
+
+        // 6. AppData/Roaming/VendorF/GameF/slot01.sav (cold-start VendorF + GameF).
+        let roaming_game = roaming.join("VendorF/GameF");
+        fs::create_dir_all(&roaming_game).unwrap();
+        fs::write(roaming_game.join("slot01.sav"), b"f").unwrap();
+
+        // 7. Documents/FlatGame/slot01.sav (single-level flat game dir).
+        let flat_game = docs.join("FlatGame");
+        fs::create_dir_all(&flat_game).unwrap();
+        fs::write(flat_game.join("slot01.sav"), b"flat").unwrap();
+
+        // 8. Documents/MultiSlotGame/{slot01,slot02}/a.sav -> multi-subdir evidence merges to MultiSlotGame.
+        let multi_slot = docs.join("MultiSlotGame");
+        fs::create_dir_all(multi_slot.join("slot01")).unwrap();
+        fs::create_dir_all(multi_slot.join("slot02")).unwrap();
+        fs::write(multi_slot.join("slot01/a.sav"), b"m1").unwrap();
+        fs::write(multi_slot.join("slot02/a.sav"), b"m2").unwrap();
+
+        // 9. ProgramData/VendorG/GameG/saves/slot01.sav (cold-start mkdir -p).
+        let pdata_saves = program_data.join("VendorG/GameG/saves");
+        fs::create_dir_all(&pdata_saves).unwrap();
+        fs::write(pdata_saves.join("slot01.sav"), b"g").unwrap();
+
+        // 10. DriveCRoot: C:\VendorH\GameH\saves\slot01.sav (cold-start mkdir -p).
+        let drive_c_saves = drive_c.join("VendorH/GameH/saves");
+        fs::create_dir_all(&drive_c_saves).unwrap();
+        fs::write(drive_c_saves.join("slot01.sav"), b"h").unwrap();
+
+        let mut journal = WriteJournal::default();
+        for dir in [
+            docs.join("VendorA"),
+            docs.join("VendorA/GameA"),
+            vendor_a_saves.clone(),
+            docs.join("VendorB"),
+            vendor_b_game.clone(),
+            vendor_b_game.join("saves"),
+            docs.join("VendorC"),
+            docs.join("VendorC/GameC"),
+            docs.join("VendorC/GameC/savedata"),
+            vendor_c_slot.clone(),
+            docs.join("SaveData"),
+            savedata_game.clone(),
+            docs.join("Publisher"),
+            docs.join("Publisher/Brand"),
+            docs.join("Publisher/Brand/GameE"),
+            deep_saves.clone(),
+            roaming.join("VendorF"),
+            roaming_game.clone(),
+            flat_game.clone(),
+            multi_slot.clone(),
+            multi_slot.join("slot01"),
+            multi_slot.join("slot02"),
+            program_data.join("VendorG"),
+            program_data.join("VendorG/GameG"),
+            pdata_saves.clone(),
+            drive_c.join("VendorH"),
+            drive_c.join("VendorH/GameH"),
+            drive_c_saves.clone(),
+        ] {
+            journal.record_dir_created(dir);
+        }
+        journal.record_write(vendor_a_saves.join("slot01.sav"));
+        journal.record_write(vendor_b_game.join("config.ini"));
+        journal.record_write(vendor_b_game.join("saves/slot01.sav"));
+        journal.record_write(vendor_c_slot.join("a.sav"));
+        journal.record_write(savedata_game.join("slot01.sav"));
+        journal.record_write(deep_saves.join("slot01.sav"));
+        journal.record_write(roaming_game.join("slot01.sav"));
+        journal.record_write(flat_game.join("slot01.sav"));
+        journal.record_write(multi_slot.join("slot01/a.sav"));
+        journal.record_write(multi_slot.join("slot02/a.sav"));
+        journal.record_write(pdata_saves.join("slot01.sav"));
+        journal.record_write(drive_c_saves.join("slot01.sav"));
+
+        let ctx = SaveTrackingContext::new(Some(game), drive_c, None, vec![]);
+        let obs = settle_files_and_raw_registry(&journal, &ctx, None);
+
+        let actual: Vec<(SaveAnchor, &str, SaveEntryKind)> = obs
+            .entries
+            .iter()
+            .map(|e| (e.anchor, e.path.as_str(), e.kind))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (
+                    SaveAnchor::UserProfile,
+                    "AppData/Roaming/VendorF/GameF",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/FlatGame",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/MultiSlotGame",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/Publisher/Brand/GameE/saves",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/SaveData/GameD",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/VendorA/GameA/saves",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/VendorB/GameB",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::UserProfile,
+                    "Documents/VendorC/GameC/savedata",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::ProgramData,
+                    "VendorG/GameG/saves",
+                    SaveEntryKind::Directory,
+                ),
+                (
+                    SaveAnchor::DriveCRoot,
+                    "VendorH/GameH/saves",
+                    SaveEntryKind::Directory,
                 ),
             ]
         );
