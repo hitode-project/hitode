@@ -161,7 +161,7 @@ fn d3dx9_fx20_effect_with_sampler_state_and_pass_shaders_renders() {
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"
     );
-    assert_eq!(output.lines().collect::<Vec<_>>(), ["fx20=ok passes=1"]);
+    assert_eq!(output.lines().collect::<Vec<_>>(), ["fx20=ok passes=2"]);
     let (size, frames, green) = presented.expect("no frame was presented");
     assert!(frames >= 1, "no frame was presented");
     assert_eq!(size, (64, 64));

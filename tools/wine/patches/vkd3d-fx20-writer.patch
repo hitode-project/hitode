@@ -11,6 +11,9 @@ Implement fx_2_0 state assignment serialization (numeric constants, TRUE/FALSE
 state constants, compiled SM1-3 shaders via hlsl_emit_vsir/vsir_program_compile,
 and parameter references), inline fx_2_0 sampler initializer state blocks, and
 the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resource.
+Reset per-shader variable and CTAB type bytecode offsets before compiling each
+fx_2_0 shader so multiple shaders in one effect sharing uniform types emit valid
+CTAB type descriptors.
 
 --- a/libs/vkd3d/libs/vkd3d-shader/vkd3d_shader_private.h
 +++ b/libs/vkd3d/libs/vkd3d-shader/vkd3d_shader_private.h
@@ -98,10 +101,33 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
          write_pass(pass, fx);
          ++count;
      }
-@@ -1793,58 +1806,180 @@
+@@ -1793,58 +1806,206 @@
      return offset;
  }
  
++static void reset_var_for_shader(struct hlsl_ir_var *var)
++{
++    if (!var)
++        return;
++
++    var->first_write = 0;
++    var->last_read = 0;
++    var->is_read = false;
++    var->buffer_offset = 0;
++    memset(var->regs, 0, sizeof(var->regs));
++    memset(var->bind_count, 0, sizeof(var->bind_count));
++    for (unsigned int r = 0; r <= HLSL_REGSET_LAST_OBJECT; ++r)
++    {
++        if (var->objects_usage[r])
++            memset(var->objects_usage[r], 0,
++                    sizeof(*var->objects_usage[r]) * var->data_type->reg_size[r]);
++    }
++    var->indexable = false;
++    var->is_uniform = 0;
++    var->is_tgsm = 0;
++    var->has_explicit_bind_point = 0;
++}
++
 +static void reset_scope_vars_for_shader(struct hlsl_scope *scope)
 +{
 +    struct hlsl_ir_var *var;
@@ -110,23 +136,22 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
 +        return;
 +
 +    LIST_FOR_EACH_ENTRY(var, &scope->vars, struct hlsl_ir_var, scope_entry)
++        reset_var_for_shader(var);
++}
++
++static void reset_types_for_shader(struct hlsl_ctx *ctx)
++{
++    struct hlsl_type *type;
++
++    LIST_FOR_EACH_ENTRY(type, &ctx->types, struct hlsl_type, entry)
 +    {
-+        var->first_write = 0;
-+        var->last_read = 0;
-+        var->is_read = false;
-+        var->buffer_offset = 0;
-+        memset(var->regs, 0, sizeof(var->regs));
-+        memset(var->bind_count, 0, sizeof(var->bind_count));
-+        for (unsigned int r = 0; r <= HLSL_REGSET_LAST_OBJECT; ++r)
++        type->bytecode_offset = 0;
++        type->packed_bytecode_offset = 0;
++        if (type->class == HLSL_CLASS_STRUCT)
 +        {
-+            if (var->objects_usage[r])
-+                memset(var->objects_usage[r], 0,
-+                        sizeof(*var->objects_usage[r]) * var->data_type->reg_size[r]);
++            for (unsigned int i = 0; i < type->e.record.field_count; ++i)
++                type->e.record.fields[i].name_bytecode_offset = 0;
 +        }
-+        var->indexable = false;
-+        var->is_uniform = 0;
-+        var->is_tgsm = 0;
-+        var->has_explicit_bind_point = 0;
 +    }
 +}
 +
@@ -172,6 +197,10 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
 +
 +    reset_scope_vars_for_shader(ctx->globals);
 +    reset_scope_vars_for_shader(ctx->dummy_scope);
++    for (unsigned int i = 0; i < decl->parameters.count; ++i)
++        reset_var_for_shader(decl->parameters.vars[i]);
++    reset_var_for_shader(decl->return_var);
++    reset_types_for_shader(ctx);
 +    ctx->constant_defs.count = 0;
 +    memset(&ctx->d3dsincosconst1, 0, sizeof(ctx->d3dsincosconst1));
 +    memset(&ctx->d3dsincosconst2, 0, sizeof(ctx->d3dsincosconst2));
@@ -313,7 +342,7 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
      }
  
      return offset;
-@@ -1963,8 +2098,10 @@
+@@ -1963,8 +2124,10 @@
          IS_SHARED = 0x1,
      };
  
@@ -325,7 +354,7 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
          if (!is_type_supported_fx_2(ctx, var->data_type, &var->loc))
              continue;
  
-@@ -1998,12 +2135,178 @@
+@@ -1998,12 +2161,178 @@
      put_u32(buffer, value_offset);
  }
  
@@ -505,7 +534,7 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
  }
  
  static const struct fx_write_context_ops fx_2_ops =
-@@ -2039,11 +2342,11 @@
+@@ -2039,11 +2368,11 @@
  
      write_fx_2_parameters(&fx);
      write_techniques(ctx->globals, &fx);
@@ -520,7 +549,7 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
  
      set_u32(structured, parameter_count, fx.parameter_count);
      set_u32(structured, object_count, fx.object_variable_count);
-@@ -2059,6 +2362,7 @@
+@@ -2059,6 +2388,7 @@
      vkd3d_free(fx.unstructured.data);
      vkd3d_free(fx.structured.data);
      vkd3d_free(fx.objects.data);
@@ -528,7 +557,7 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
  
      if (!fx.technique_count)
          hlsl_error(ctx, &ctx->location, VKD3D_SHADER_ERROR_HLSL_MISSING_TECHNIQUE, "No techniques found.");
-@@ -2445,14 +2749,27 @@
+@@ -2445,14 +2775,27 @@
      struct hlsl_ir_node *c;
      unsigned int value;
  
@@ -559,7 +588,7 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
          hlsl_error(ctx, &replace_context->var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_SYNTAX,
                  "Unrecognized state constant %s.", state_constant->name);
          return false;
-@@ -2845,7 +3162,8 @@
+@@ -2845,7 +3188,8 @@
          return;
      }
  
@@ -569,7 +598,7 @@ the trailing fx_2_0 resource section that d3dx9_36 parses via d3dx_parse_resourc
      {
          hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_SYNTAX, "Unrecognized initializer for the state %s.",
                  entry->name);
-@@ -2926,6 +3244,9 @@
+@@ -2926,6 +3270,9 @@
  
                  break;
              }

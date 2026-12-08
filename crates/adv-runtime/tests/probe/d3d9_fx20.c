@@ -47,8 +47,10 @@ typedef HRESULT (WINAPI *PFN_EndPass)(ID3DXEffect *);
 typedef HRESULT (WINAPI *PFN_End)(ID3DXEffect *);
 
 static const char FX_SOURCE[] =
+    "float4x4 World = float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);\n"
     "texture2D Tex0;\n"
     "float4 Tint = float4(1.0, 1.0, 1.0, 1.0);\n"
+    "float Scale = 1.0;\n"
     "sampler2D Samp0 = sampler_state {\n"
     "    Texture = <Tex0>;\n"
     "    MinFilter = POINT;\n"
@@ -58,21 +60,36 @@ static const char FX_SOURCE[] =
     "};\n"
     "struct VSIn { float4 pos : POSITION; float2 uv : TEXCOORD0; };\n"
     "struct VSOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };\n"
-    "VSOut VS(VSIn i) {\n"
+    "VSOut VS0(VSIn i) {\n"
     "    VSOut o;\n"
-    "    o.pos = i.pos;\n"
+    "    o.pos = mul(i.pos, World);\n"
     "    o.uv = i.uv;\n"
     "    return o;\n"
     "}\n"
-    "float4 PS(VSOut i) : COLOR {\n"
-    "    return tex2D(Samp0, i.uv) * Tint;\n"
+    "VSOut VS1(VSIn i) {\n"
+    "    VSOut o;\n"
+    "    o.pos = mul(i.pos, World);\n"
+    "    o.uv = i.uv;\n"
+    "    return o;\n"
+    "}\n"
+    "float4 PS0(VSOut i) : COLOR {\n"
+    "    return tex2D(Samp0, i.uv) * Tint * Scale;\n"
+    "}\n"
+    "float4 PS1(VSOut i) : COLOR {\n"
+    "    return tex2D(Samp0, i.uv) * Tint * Scale;\n"
     "}\n"
     "technique Main {\n"
     "    pass P0 {\n"
     "        AlphaBlendEnable = FALSE;\n"
     "        ZEnable = FALSE;\n"
-    "        VertexShader = compile vs_2_0 VS();\n"
-    "        PixelShader = compile ps_2_0 PS();\n"
+    "        VertexShader = compile vs_2_0 VS0();\n"
+    "        PixelShader = compile ps_2_0 PS0();\n"
+    "    }\n"
+    "    pass P1 {\n"
+    "        AlphaBlendEnable = FALSE;\n"
+    "        ZEnable = FALSE;\n"
+    "        VertexShader = compile vs_2_0 VS1();\n"
+    "        PixelShader = compile ps_2_0 PS1();\n"
     "    }\n"
     "}\n";
 
@@ -151,8 +168,8 @@ int main(void)
 
     UINT passes = 0;
     hr = ((PFN_Begin)vt[63])(effect, &passes, 0);
-    if (FAILED(hr) || passes != 1) { printf("begin=%#lx passes=%u\n", (unsigned long)hr, passes); return 13; }
-    hr = ((PFN_BeginPass)vt[64])(effect, 0);
+    if (FAILED(hr) || passes != 2) { printf("begin=%#lx passes=%u\n", (unsigned long)hr, passes); return 13; }
+    hr = ((PFN_BeginPass)vt[64])(effect, 1);
     if (FAILED(hr)) { printf("begin_pass=%#lx\n", (unsigned long)hr); return 14; }
 
     static const struct Vertex quad[4] = {
