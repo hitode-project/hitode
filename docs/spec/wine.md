@@ -467,6 +467,12 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 **Rule**: Host DLL installation MUST replace the prefix's system32 entry with a PE file carrying Wine's builtin signature. Installation MUST NOT modify the Wine distribution or follow an existing file symlink when writing.
 **Verification**: Test
 
+### WINE-DLL-5 Version handle queries
+
+**Rule**: `version.dll` MUST export `GetFileVersionInfoByHandle` alongside Wine 11's exports and retained resources. `GetFileVersionInfoByHandle` MUST resolve the handle's path and return version data allocated with `LocalAlloc`, or fail cleanly on invalid arguments.
+**Verification**: Test
+**Basis**: Win32 `GetFileVersionInfoByHandle`; Wine 11 `dlls/version/version.spec`.
+
 ## Graphics
 
 ### WINE-GFX-1 DirectDraw memory DCs

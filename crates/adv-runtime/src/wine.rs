@@ -33,6 +33,7 @@ pub mod session;
 pub use adv_drv::codec;
 pub use adv_machine::text_records;
 mod sound;
+mod version;
 mod video;
 pub mod winmm;
 mod xaudio2;
@@ -87,6 +88,7 @@ pub fn register(registry: &mut Registry) {
     class::register(registry);
     dmsynth::register(registry);
     sound::register(registry);
+    version::register(registry);
     video::register(registry);
     winmm::register(registry);
     xaudio2::register(registry);
@@ -160,6 +162,7 @@ pub fn install<B: Backend>(
     machine.ext.insert(Heap(heap));
     sound::install(machine, drive, allocator())?;
     dmsynth::install(machine, drive, allocator())?;
+    version::install(machine, drive)?;
     video::install(machine, drive)?;
     winmm::install(machine, drive)?;
     xaudio2::install(machine, drive)?;
