@@ -451,7 +451,7 @@ Installer state MUST use the active stack's backing directory for the guest C dr
 
 ### HOST-SAVE-6 Tracked save profiles
 
-**Rule**: The launcher MUST persist tracked save locations per game under `<app_data_dir>/games/<id>/save-profile.json` using atomic replacement and move corrupt profiles aside. Automatic merges MUST preserve ignored rules and manual entries, holding auxiliary program writes as candidates. Overlapping auto-tracked directories on shared prefix roots across distinct games MUST split into per-game file entries.
+**Rule**: The launcher MUST persist tracked save locations per game under `<app_data_dir>/games/<id>/save-profile.json` using atomic replacement and move corrupt profiles aside. Automatic merges MUST preserve ignored rules and manual entries, holding auxiliary program writes as candidates. Overlapping auto-tracked directories on shared prefix roots across distinct games MUST narrow into disjoint subdirectories or split into per-game file entries.
 **Verification**: Test
 
 ### HOST-SAVE-7 Save sets, backups and archives
