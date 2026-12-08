@@ -108,6 +108,7 @@ mod nls;
 mod own_calls;
 mod pixels;
 mod png;
+mod profile;
 mod services;
 mod zlib;
 
@@ -182,6 +183,11 @@ fn input_bodies() -> impl Iterator<Item = Body> {
         ("win32u.dll!NtUserGetQueueStatus", 1, input::QUEUE_STATUS),
         ("user32.dll!GetInputState", 0, input::INPUT_STATE),
         ("win32u.dll!NtUserPeekMessage", 5, input::PEEK),
+        (
+            "win32u.dll!NtUserMsgWaitForMultipleObjectsEx",
+            5,
+            input::MSG_WAIT,
+        ),
     ]
     .into_iter()
     .map(|(name, argc, direct)| Body {
@@ -462,6 +468,7 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
 static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
     let mut bodies = d3dx_frame::bodies();
     bodies.extend(d3dcompiler::bodies());
+    bodies.extend(profile::bodies());
     bodies
 });
 

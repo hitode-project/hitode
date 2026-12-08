@@ -8,6 +8,12 @@ fn complete<M: Mem>(mem: &M, value: u32) -> Result<Ret, Stop> {
     Ok(Ret::from(value))
 }
 
+fn complete_clock<M: Mem>(mem: &M, value: u32) -> Result<Ret, Stop> {
+    // SAFETY: body services retain their shared machine allocations.
+    unsafe { adv_machine::service::clock_read(mem.services()) };
+    Ok(Ret::from(value))
+}
+
 adv_cpu::body!(pub(super) NT_COUNTER = nt_counter, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 8);
 adv_cpu::body!(pub(super) COUNTER = counter, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);
 
@@ -56,7 +62,7 @@ fn nt_counter<M: Mem>(mem: &mut M, [at, frequency, ..]: [u32; 7]) -> Result<Ret,
         }
     }
     mem.commit()?;
-    complete(mem, 0u32)
+    complete_clock(mem, 0u32)
 }
 
 // Windows 11's Win32 and Rtl entries return TRUE without changing last error;
@@ -67,7 +73,7 @@ fn counter<M: Mem>(mem: &mut M, [at, ..]: [u32; 7]) -> Result<Ret, Stop> {
     // SAFETY: the complete output was checked.
     unsafe { output.cast::<u64>().write_unaligned(value.to_le()) };
     mem.commit()?;
-    complete(mem, 1u32)
+    complete_clock(mem, 1u32)
 }
 
 adv_cpu::body!(GET_FILE_SIZE = get_file_size, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 8);

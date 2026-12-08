@@ -1,6 +1,8 @@
 /* Native access to Wine's queue keyboard state. */
 #include "../../../vendor/wine/server/queue.c"
 
+extern int hitode_server_event_signaled( struct object *obj );
+
 int hitode_server_key_state( unsigned int tid, unsigned int key )
 {
     unsigned int saved_global_error = global_error, saved_error = get_error();
@@ -142,6 +144,30 @@ int hitode_server_user( unsigned int tid, unsigned int op, unsigned int a,
         if (filter & QS_PAINT) clear |= QS_PAINT;
         complete = 1;
         break;
+    case 5: /* non-blocking MsgWaitForMultipleObjectsEx(0, NULL, 0, mask, flags) */
+    {
+        unsigned int changed_mask = a;
+        unsigned int wake_mask = (b & 4) ? a : 0; /* MWMO_INPUTAVAILABLE */
+        if ((changed_mask & QS_TIMER) && !list_empty( &queue->pending_timers )) goto done;
+        if (!list_empty( &queue->msg_list[SEND_MESSAGE] )) goto done;
+        if (queue->shared->wake_bits & QS_DRIVER) goto done;
+        if ((queue->shared->wake_bits & wake_mask) ||
+            (queue->shared->changed_bits & changed_mask)) goto done;
+        if (!(changed_mask & QS_INTERNAL) && thread->process->idle_event &&
+            !hitode_server_event_signaled( (struct object *)thread->process->idle_event ))
+            goto done;
+        SHARED_WRITE_BEGIN( queue->shared, queue_shm_t )
+        {
+            shared->access_time = monotonic_time;
+            shared->wake_mask = wake_mask;
+            shared->changed_mask = changed_mask;
+        }
+        SHARED_WRITE_END;
+        if (!get_queue_status( queue )) reset_sync( queue->sync );
+        out[0] = STATUS_TIMEOUT;
+        complete = 1;
+        goto done;
+    }
     }
     if (complete && op != 1 && !out[3])
     {

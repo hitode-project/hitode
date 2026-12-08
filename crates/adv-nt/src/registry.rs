@@ -41,6 +41,14 @@ const KEY_VALUE_PARTIAL_ALIGN64: u32 = 3;
 
 thread_local! {
     static REVISION: Cell<u64> = const { Cell::new(0) };
+    static CONTENT_REVISION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Revision bumped only when registry keys or values are mutated (not on handle
+/// closes), shared by caches that depend on registry contents such as INI
+/// `IniFileMapping`.
+pub(crate) fn content_revision() -> u64 {
+    CONTENT_REVISION.get()
 }
 
 /// Typed/raw requests and direct handle closes pass here before the server can
@@ -59,8 +67,12 @@ pub(crate) fn invalidate_request(number: i32) {
             | RenameKeyRequest::NUMBER
             | LoadRegistryRequest::NUMBER
             | UnloadRegistryRequest::NUMBER
-            | CloseHandleRequest::NUMBER
-            | DupHandleRequest::NUMBER
+    ) {
+        CONTENT_REVISION.set(CONTENT_REVISION.get().wrapping_add(1));
+        REVISION.set(REVISION.get().wrapping_add(1));
+    } else if matches!(
+        number,
+        CloseHandleRequest::NUMBER | DupHandleRequest::NUMBER
     ) {
         REVISION.set(REVISION.get().wrapping_add(1));
     }

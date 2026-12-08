@@ -2061,6 +2061,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
     }
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
+    if matches!(name, "GetCurrentPosition" | "GetStatus") {
+        e.sys.poll_observation(adv_machine::Observation::Clock);
+    }
     let s = e.ext.get_mut::<Sound>();
     let buf = com
         .get_mut::<Object>(&mut e.sys.objects, a)

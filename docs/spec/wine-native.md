@@ -74,7 +74,7 @@ After copy_rect, blend_rects or convert_to completes, it also keeps a text recor
 |---|---|
 | Time | `QueryPerformanceCounter`, `timeGetTime` |
 | Input | `GetKeyState`, `GetAsyncKeyState`, `GetKeyboardState`, `GetCursorPos` |
-| Queues | `PeekMessageA` and `PeekMessageW` finding no message, `GetQueueStatus`, `GetInputState` |
+| Queues | `PeekMessageA` and `PeekMessageW` finding no message, `MsgWaitForMultipleObjectsEx` with zero objects and zero timeout finding no message, `GetQueueStatus`, `GetInputState` |
 | Objects | Waits with a zero timeout, `SetEvent`, `ResetEvent`, `ReleaseSemaphore`, `ReleaseMutex` |
 | Files | File position queries and changes, `GetFileSize`, `GetFileSizeEx` |
 

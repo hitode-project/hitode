@@ -2078,7 +2078,13 @@ impl Dispatch<'_> {
         });
         let observed = std::mem::take(&mut self.sys.poll_observed);
         let context = &mut self.sys.contexts[self.sys.current as usize];
-        let observation = observed.or((context.poll_peek_depth != 0).then_some(Observation::Event));
+        let body_new_work = context.services.new_work.replace(false);
+        let body_clock = context.services.clock_read.replace(false);
+        let body_peek = context.services.peeked.replace(false);
+        let observation = observed
+            .or((context.poll_peek_depth != 0).then_some(Observation::Event))
+            .or((!body_new_work && body_clock).then_some(Observation::Clock))
+            .or((!body_new_work && body_peek).then_some(Observation::Event));
         context.progress.call(index, observation);
         if observation.is_none() {
             self.sys.clock.work();
