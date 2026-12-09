@@ -5,6 +5,7 @@ mod reverb;
 
 use adv_sync::spsc::{Consumer, Producer, channel};
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering},
@@ -32,7 +33,7 @@ impl Default for State {
 
 pub struct Buffer {
     pub token: u32,
-    pub samples: Vec<f32>,
+    samples: Samples,
     pub context: u32,
     pub begin: u32,
     pub end: u32,
@@ -52,7 +53,7 @@ impl Buffer {
     ) -> Self {
         Self {
             token: 0,
-            samples,
+            samples: Samples::Owned(samples),
             context,
             begin: play[0],
             end: play[1],
@@ -61,6 +62,86 @@ impl Buffer {
             loops: region[2],
             eos,
             started: false,
+        }
+    }
+
+    pub fn share_looping_pcm(&mut self, format: PcmFormat, channels: usize) -> Arc<LoopingPcm> {
+        let Samples::Owned(samples) =
+            std::mem::replace(&mut self.samples, Samples::Owned(Vec::new()))
+        else {
+            unreachable!("a PCM buffer is shared once, before submission");
+        };
+        let pcm = Arc::new(LoopingPcm {
+            samples: samples
+                .into_iter()
+                .map(|sample| AtomicU32::new(sample.to_bits()))
+                .collect(),
+            cursor: AtomicU32::new(self.begin),
+            end: self.end,
+            loop_region: self.loop_begin..self.loop_end,
+            format,
+            channels,
+        });
+        self.samples = Samples::Looping(pcm.clone());
+        pcm
+    }
+}
+
+enum Samples {
+    Owned(Vec<f32>),
+    Looping(Arc<LoopingPcm>),
+}
+
+impl Samples {
+    fn get(&self, index: usize) -> f32 {
+        match self {
+            Self::Owned(samples) => samples[index],
+            Self::Looping(pcm) => f32::from_bits(pcm.samples[index].load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Device-readable PCM for a submitted guest ring. The execution owner
+/// refreshes the samples ahead of the device cursor, including across wraps.
+pub struct LoopingPcm {
+    samples: Box<[AtomicU32]>,
+    cursor: AtomicU32,
+    end: u32,
+    loop_region: Range<u32>,
+    format: PcmFormat,
+    channels: usize,
+}
+
+impl LoopingPcm {
+    pub fn refresh(&self, rate: u32, ratio: f32, mut read: impl FnMut(u32, &mut [u8]) -> bool) {
+        // The session services audio every 10 ms. Read three periods ahead
+        // plus the adjacent sample needed for interpolation.
+        let lead = (f64::from(rate) * f64::from(ratio) * 0.03).ceil() as u32;
+        let lead = lead.saturating_add(1);
+        let cursor = self.cursor.load(Ordering::Relaxed).min(self.end);
+        self.refresh_range(cursor..cursor.saturating_add(lead).min(self.end), &mut read);
+        let after_wrap = lead.saturating_sub(self.loop_region.end.saturating_sub(cursor));
+        let start = self.loop_region.start;
+        let end = start
+            .saturating_add(after_wrap)
+            .min(self.loop_region.end)
+            .min(self.end);
+        self.refresh_range(start..end, &mut read);
+    }
+
+    fn refresh_range(&self, frames: Range<u32>, read: &mut impl FnMut(u32, &mut [u8]) -> bool) {
+        let width = self.format.width();
+        let mut bytes = [0; 4096];
+        let samples = frames.start as usize * self.channels..frames.end as usize * self.channels;
+        let mut offset = samples.start * width;
+        for chunk in self.samples[samples].chunks(bytes.len() / width) {
+            let input = &mut bytes[..chunk.len() * width];
+            if read(offset as u32, input) {
+                for (sample, source) in chunk.iter().zip(input.chunks_exact(width)) {
+                    sample.store(self.format.decode(source).to_bits(), Ordering::Relaxed);
+                }
+            }
+            offset += input.len();
         }
     }
 }
@@ -1000,8 +1081,8 @@ impl Graph {
                         let next = (position + 1).min(buffer.end as usize - 1);
                         let fraction = (voice.position - position as f64) as f32;
                         for channel in 0..voice.channels {
-                            let a = buffer.samples[position * voice.channels + channel];
-                            let b = buffer.samples[next * voice.channels + channel];
+                            let a = buffer.samples.get(position * voice.channels + channel);
+                            let b = buffer.samples.get(next * voice.channels + channel);
                             bus[frame * voice.channels + channel] = a + (b - a) * fraction;
                         }
                         let step = f64::from(voice.rate) * f64::from(voice.ratio) / f64::from(rate);
@@ -1013,6 +1094,12 @@ impl Graph {
                             .fetch_add(voice.position as u64 - before, Ordering::Release);
                         break;
                     }
+                }
+                let voice = &self.voices[voice_idx];
+                if let Some(buffer) = voice.buffers.front()
+                    && let Samples::Looping(pcm) = &buffer.samples
+                {
+                    pcm.cursor.store(voice.position as u32, Ordering::Relaxed);
                 }
                 self.emit_callback(
                     id,
@@ -1194,11 +1281,36 @@ fn filter_sample(sample: f32, filter: [f32; 3], state: &mut [f32; 2]) -> f32 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PcmFormat {
+    tag: u16,
+    bits: u16,
+}
+
+impl PcmFormat {
+    fn width(self) -> usize {
+        usize::from(self.bits) / 8
+    }
+
+    fn decode(self, sample: &[u8]) -> f32 {
+        match (self.tag, self.bits) {
+            (3, 32) => f32::from_le_bytes(sample.try_into().unwrap()),
+            (_, 8) => (f32::from(sample[0]) - 128.0) / 128.0,
+            (_, 16) => f32::from(i16::from_le_bytes(sample.try_into().unwrap())) / 32768.0,
+            (_, 24) => {
+                (((i32::from(sample[0]) << 8)
+                    | (i32::from(sample[1]) << 16)
+                    | (i32::from(sample[2]) << 24))
+                    >> 8) as f32
+                    / 8388607.0
+            }
+            _ => (i32::from_le_bytes(sample.try_into().unwrap()) >> 8) as f32 / 8388607.0,
+        }
+    }
+}
+
 enum SourceCodec {
-    Pcm {
-        tag: u16,
-        bits: u16,
-    },
+    Pcm(PcmFormat),
     Adpcm {
         decoder: crate::codec::Decoder,
         frames: u16,
@@ -1238,7 +1350,7 @@ impl SourceDecoder {
             if !matches!((tag, bits), (1, 8 | 16 | 24 | 32) | (3, 32)) {
                 return Err("unsupported PCM layout".into());
             }
-            return Ok(SourceCodec::Pcm { tag, bits });
+            return Ok(SourceCodec::Pcm(PcmFormat { tag, bits }));
         }
         if tag == 2 {
             if format.len() < 20 {
@@ -1298,9 +1410,16 @@ impl SourceDecoder {
         self.opens
     }
 
+    pub fn pcm_format(&self) -> Option<PcmFormat> {
+        match self.codec {
+            SourceCodec::Pcm(format) => Some(format),
+            _ => None,
+        }
+    }
+
     pub fn reset(&mut self) {
         match &mut self.codec {
-            SourceCodec::Pcm { .. } => {}
+            SourceCodec::Pcm(_) => {}
             SourceCodec::Adpcm { scratch, .. } => scratch.clear(),
             SourceCodec::Compressed { decoder, .. } => decoder.reset(),
         }
@@ -1323,25 +1442,10 @@ impl SourceDecoder {
 
     pub fn decode_buffer(&mut self, data: &[u8], eos: bool) -> Result<Vec<f32>, String> {
         match &mut self.codec {
-            SourceCodec::Pcm { tag, bits } => {
-                let width = usize::from(*bits) / 8;
-                Ok(data
-                    .chunks_exact(width)
-                    .map(|b| match (*tag, *bits) {
-                        (3, 32) => f32::from_le_bytes(b.try_into().unwrap()),
-                        (_, 8) => (f32::from(b[0]) - 128.0) / 128.0,
-                        (_, 16) => f32::from(i16::from_le_bytes(b.try_into().unwrap())) / 32768.0,
-                        (_, 24) => {
-                            (((i32::from(b[0]) << 8)
-                                | (i32::from(b[1]) << 16)
-                                | (i32::from(b[2]) << 24))
-                                >> 8) as f32
-                                / 8388607.0
-                        }
-                        _ => (i32::from_le_bytes(b.try_into().unwrap()) >> 8) as f32 / 8388607.0,
-                    })
-                    .collect())
-            }
+            SourceCodec::Pcm(format) => Ok(data
+                .chunks_exact(format.width())
+                .map(|sample| format.decode(sample))
+                .collect()),
             SourceCodec::Adpcm {
                 decoder,
                 frames,

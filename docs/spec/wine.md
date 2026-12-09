@@ -930,6 +930,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 ### WINE-XAUDIO-6 Source sequencing
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
+Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances.
 **Verification**: Test
 
 ### WINE-XAUDIO-7 Native reverb

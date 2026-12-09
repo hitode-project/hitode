@@ -109,6 +109,21 @@ fn play(version: u32) {
             pcm.len()
         );
     }
+    let mut loop_frames = pcm.as_chunks::<2>().0.iter();
+    for expected in [0.0625, -0.0625, 0.6875] {
+        let mut run = 0;
+        for frame in loop_frames.by_ref() {
+            if frame.iter().all(|&v| (v - expected).abs() < 0.001) {
+                run += 1;
+                if run == 1024 {
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        assert_eq!(run, 1024, "looping source did not play {expected}");
+    }
     let constants = pcm
         .as_chunks::<2>()
         .0
@@ -131,19 +146,19 @@ fn play(version: u32) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4
+// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4, WINE-XAUDIO-6
 #[test]
 fn xaudio27_com_graph_and_callbacks() {
     play(7);
 }
 
-// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4, WINE-XAUDIO-5
+// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4, WINE-XAUDIO-5, WINE-XAUDIO-6
 #[test]
 fn xaudio29_graph_callbacks_and_effect_fallback() {
     play(9);
 }
 
-// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4
+// spec: WINE-XAUDIO-1, WINE-XAUDIO-2, WINE-XAUDIO-3, WINE-XAUDIO-4, WINE-XAUDIO-6
 #[test]
 fn xaudio28_graph_and_callbacks() {
     play(8);
