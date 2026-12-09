@@ -64,8 +64,12 @@ impl Front for Adapter {
                 let depth = depth.filter(|_| sink.clear_mask & 2 != 0);
                 let stencil = stencil.filter(|_| sink.clear_mask & 4 != 0);
                 if color.is_some() || depth.is_some() || stencil.is_some() {
-                    sink.gpu
-                        .clear_region(target, *rect, color, depth, stencil)?;
+                    for &clip in sink.clips.unwrap_or(std::slice::from_ref(rect)) {
+                        let area = rect.clipped(clip);
+                        if !area.empty() {
+                            sink.gpu.clear_region(target, area, color, depth, stencil)?;
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -298,4 +302,46 @@ pub(super) fn admit<P: Presenter>(
         flush(queue, gpu, store, memory, Boundary::QueueLimit)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: GFX-D3D7-8 GFX-REC-5
+    #[test]
+    fn clear_preserves_pixels_outside_the_planned_scissors() {
+        let mut gpu =
+            Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android"))).unwrap();
+        let target = gpu.target(4, 1, false).unwrap();
+        gpu.clear(&target, Some([0., 1., 0., 1.]), None).unwrap();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 1,
+        };
+        let clips = [Rect { w: 2, ..full }, Rect { x: 3, w: 1, ..full }];
+        let clear = Payload::Clear {
+            surface: 1,
+            target: target.clone(),
+            rect: Rect { x: 1, w: 3, ..full },
+            color: Some([0., 0., 0., 1.]),
+            depth: None,
+            stencil: None,
+        };
+        Adapter::encode(
+            &mut Submission {
+                gpu: &mut gpu,
+                clips: Some(&clips),
+                clear_mask: 1,
+            },
+            &clear,
+        )
+        .unwrap();
+        let mut pending = gpu.readback(&target.image, None).unwrap();
+        pending.take_completion_job().unwrap()();
+        let pixels = pending.poll().unwrap().unwrap();
+        assert_eq!(pixels, [0, 255, 0, 255, 0, 0, 0, 255].repeat(2));
+    }
 }
