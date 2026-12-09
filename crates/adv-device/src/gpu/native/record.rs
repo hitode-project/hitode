@@ -129,7 +129,6 @@ impl Areas {
 impl Clips {
     fn from_slice(clips: Option<&[Rect]>, fallback: Option<Rect>) -> Self {
         match clips {
-            Some([]) => Self::None,
             Some([one]) => Self::One(*one),
             Some(many) if many.len() <= 8 => Self::Inline(many.iter().copied().collect()),
             Some(many) => Self::Heap(many.to_vec()),
@@ -3664,7 +3663,9 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         // Fixed-function multi-clip draw (red)
         let verts = Arc::new(quad([1., 0., 0., 1.]).to_vec());
         let state = DrawState::new(4, 4);
-        gpu.draw_arc_clips(&target, verts, None, state, Some(&clips))
+        gpu.draw_arc_clips(&target, verts.clone(), None, state, Some(&clips))
+            .unwrap();
+        gpu.draw_arc_clips(&target, verts, None, state, Some(&[]))
             .unwrap();
         let pixels = read(&mut gpu, &target.image);
         for y in 0..4u32 {
@@ -3691,7 +3692,10 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
                 [0; 4]
             }
         });
-        gpu.draw_programmable_arc_clips(&target, Arc::new(draw), &state, Some(&clips))
+        let draw = Arc::new(draw);
+        gpu.draw_programmable_arc_clips(&target, draw.clone(), &state, Some(&clips))
+            .unwrap();
+        gpu.draw_programmable_arc_clips(&target, draw, &state, Some(&[]))
             .unwrap();
         let pixels = read(&mut gpu, &target.image);
         for y in 0..4u32 {
