@@ -77,14 +77,35 @@ mod peb {
 mod ldr {
     pub const IN_LOAD_ORDER: u32 = 0x0c;
     pub const DLL_BASE: u32 = 0x18;
+    pub const FULL_DLL_NAME: u32 = 0x24;
     pub const BASE_DLL_NAME: u32 = 0x2c;
 }
 
+fn is_system_module_path(full: &str, name: &str) -> bool {
+    let normalized: String = full
+        .chars()
+        .map(|c| {
+            if c == '/' {
+                '\\'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    let suffix = name.to_ascii_lowercase();
+    let Some(dir) = normalized.strip_suffix(&suffix) else {
+        return false;
+    };
+    dir.ends_with("\\windows\\system32\\") || dir.ends_with("\\windows\\syswow64\\")
+}
+
 /// The base of the loaded module `name` (case-insensitive), from the PEB's
-/// load-order list as Wine's loader keeps it.
+/// load-order list as Wine's loader keeps it. When both a game-local proxy DLL
+/// and the system image share a base name, prefer the system image.
 pub fn module_base(cpu: &dyn Guest, peb: u32, name: &str) -> Option<u32> {
     let head = cpu.read_u32(peb + peb::LDR).ok()? + ldr::IN_LOAD_ORDER;
     let mut entry = cpu.read_u32(head).ok()?;
+    let mut fallback = None;
     // The list is bounded by the address space; a cycle that misses the
     // head ends at the bound.
     for _ in 0..65536 {
@@ -92,11 +113,17 @@ pub fn module_base(cpu: &dyn Guest, peb: u32, name: &str) -> Option<u32> {
             break;
         }
         if read_unicode_string(cpu, entry + ldr::BASE_DLL_NAME)?.eq_ignore_ascii_case(name) {
-            return cpu.read_u32(entry + ldr::DLL_BASE).ok();
+            let base = cpu.read_u32(entry + ldr::DLL_BASE).ok()?;
+            if read_unicode_string(cpu, entry + ldr::FULL_DLL_NAME)
+                .is_some_and(|full| is_system_module_path(&full, name))
+            {
+                return Some(base);
+            }
+            fallback.get_or_insert(base);
         }
         entry = cpu.read_u32(entry).ok()?;
     }
-    None
+    fallback
 }
 
 /// A PE image in Wine's loader-owned load-order list.
@@ -999,5 +1026,69 @@ mod tests {
                 assert_eq!(allocate(stack + 0x1_0000, 0x1_0000, MEM_COMMIT), 0);
             })
             .unwrap();
+    }
+
+    // spec: NT-PROC-2
+    #[test]
+    fn module_base_prefers_system_image_over_proxy_dll() {
+        let mut cpu = Cpu::new(PARK_ADDR, true).unwrap();
+        let page = 0x0010_0000;
+        cpu.map(page, 0x2000, Prot::RW).unwrap();
+        let peb = page;
+        let ldr = page + 0x100;
+        let head = ldr + ldr::IN_LOAD_ORDER;
+        let proxy = page + 0x200;
+        let system = page + 0x300;
+        let custom = page + 0x400;
+        let mut strings = page + 0x1000;
+        let mut write_unicode = |cpu: &mut Cpu, dst: u32, text: &str| {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let bytes = (units.len() * 2) as u16;
+            cpu.write(dst, &bytes.to_le_bytes()).unwrap();
+            cpu.write(dst + 2, &bytes.to_le_bytes()).unwrap();
+            cpu.write_u32(dst + 4, strings).unwrap();
+            for unit in units {
+                cpu.write(strings, &unit.to_le_bytes()).unwrap();
+                strings += 2;
+            }
+        };
+        let mut write_entry =
+            |cpu: &mut Cpu, entry: u32, next: u32, base: u32, full: &str, name: &str| {
+                cpu.write_u32(entry, next).unwrap();
+                cpu.write_u32(entry + ldr::DLL_BASE, base).unwrap();
+                write_unicode(cpu, entry + ldr::FULL_DLL_NAME, full);
+                write_unicode(cpu, entry + ldr::BASE_DLL_NAME, name);
+            };
+
+        cpu.write_u32(peb + peb::LDR, ldr).unwrap();
+        cpu.write_u32(head, proxy).unwrap();
+        write_entry(
+            &mut cpu,
+            proxy,
+            system,
+            0x7a67_0000,
+            r"C:\app\WINMM.dll",
+            "WINMM.dll",
+        );
+        write_entry(
+            &mut cpu,
+            system,
+            custom,
+            0x7a46_0000,
+            r"C:\windows\system32\winmm.dll",
+            "winmm.dll",
+        );
+        write_entry(
+            &mut cpu,
+            custom,
+            head,
+            0x1000_0000,
+            r"C:\app\custom.dll",
+            "custom.dll",
+        );
+
+        assert_eq!(module_base(&cpu, peb, "winmm.dll"), Some(0x7a46_0000));
+        assert_eq!(module_base(&cpu, peb, "custom.dll"), Some(0x1000_0000));
+        assert_eq!(module_base(&cpu, peb, "missing.dll"), None);
     }
 }

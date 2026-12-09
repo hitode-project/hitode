@@ -20,6 +20,12 @@ const HISTORY: usize = 4;
 /// Repeats before a loop counts as polling. Iteration-paced work breaks its
 /// repeats within a few dozen yields; a loop waiting for time or input does not.
 const STREAK: u32 = 64;
+/// Consecutive repeats before a quiet-only interval may wait early (PROC-CLOCK-7).
+/// Requiring a full `HISTORY` window of consecutive repeats prevents active
+/// script loops that occasionally revisit an opcode within the 4-entry history
+/// from triggering false millisecond idles, while still idling genuine quiet
+/// poll loops in fewer than 10 iterations.
+const QUIET_STREAK: u32 = HISTORY as u32;
 /// Guest instructions above which an interval that observed nothing computes.
 /// A memory spin's lap, Sleep(0) through its system call and a flag test,
 /// takes tens; a stepped interpreter's slice takes thousands or more.
@@ -93,12 +99,13 @@ impl PollProgress {
         let interval = std::mem::take(&mut self.current);
         let computing = !std::mem::take(&mut self.sensed) && retired > SPIN_LAP;
         let repeat = !computing && self.history.contains(&interval);
-        self.quiet = !std::mem::take(&mut self.work) && repeat;
+        let work = std::mem::take(&mut self.work);
         self.repeats = if repeat {
             self.repeats.saturating_add(1)
         } else {
             0
         };
+        self.quiet = !work && self.repeats >= QUIET_STREAK;
         self.read_clock = std::mem::take(&mut self.clock);
         self.history[self.next] = interval;
         self.next = (self.next + 1) % HISTORY;
@@ -115,7 +122,7 @@ impl PollProgress {
 
     /// Its last interval read a clock, so the next tick may change it.
     #[cfg(test)]
-    fn reads_clock(&self) -> bool {
+    pub(crate) fn reads_clock(&self) -> bool {
         self.read_clock
     }
 
@@ -213,20 +220,21 @@ mod tests {
         assert!(progress.quiet() && progress.settled() && progress.reads_clock());
         assert!(!progress.timeless());
         // timeGetTime as a host call counts the same.
-        interval(&mut progress, &[(2, Some(Observation::Clock))], 30_000);
-        interval(&mut progress, &[(2, Some(Observation::Clock))], 30_000);
+        for _ in 0..=QUIET_STREAK {
+            interval(&mut progress, &[(2, Some(Observation::Clock))], 30_000);
+        }
         assert!(progress.quiet() && progress.reads_clock());
     }
 
     #[test]
     fn event_polls_and_memory_spins_repeat_without_the_clock() {
         let mut progress = PollProgress::default();
-        for _ in 0..2 {
+        for _ in 0..=QUIET_STREAK {
             interval(&mut progress, &[(3, Some(Observation::Event))], 30_000);
         }
         assert!(progress.timeless());
         let mut spin = PollProgress::default();
-        for _ in 0..2 {
+        for _ in 0..=QUIET_STREAK {
             interval(&mut spin, &[], 40);
         }
         assert!(spin.timeless());
@@ -236,5 +244,23 @@ mod tests {
             interval(&mut unknown, &[(4, None)], 40);
         }
         assert!(unknown.settled() && !unknown.timeless());
+    }
+
+    // spec: PROC-CLOCK-5, PROC-CLOCK-7
+    #[test]
+    fn interleaved_quiet_intervals_do_not_idle_early() {
+        // A script loop that peeks and yields per opcode repeats common opcodes
+        // within the 4-slot history window while still executing varied work.
+        let mut progress = PollProgress::default();
+        for step in 0..200u64 {
+            let retired = if step % 3 == 0 { 1287 } else { 1500 + step };
+            progress.saw_event();
+            progress.read_clock();
+            interval(&mut progress, &[], retired);
+            assert!(
+                !progress.quiet() && !progress.settled(),
+                "false quiet idle at step {step}"
+            );
+        }
     }
 }

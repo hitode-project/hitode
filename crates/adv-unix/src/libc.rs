@@ -59,6 +59,7 @@ pub fn function(name: &str) -> Option<Function> {
         "getenv" => (cdecl(1), getenv),
         "gethostname" => (cdecl(2), gethostname),
         "getaddrinfo" => (cdecl(4), getaddrinfo),
+        "gethostbyname_r" => (cdecl(6), gethostbyname_r),
         "hypot" => (cdecl(4), hypot),
         "roundf" => (cdecl(1), roundf),
         "sincos" => (cdecl(4), sincos),
@@ -592,10 +593,31 @@ fn gethostname(env: &mut Env<'_>) -> Outcome {
 
 /// glibc's `EAI_NONAME`.
 const EAI_NONAME: i32 = -2;
+/// glibc's `HOST_NOT_FOUND`.
+const HOST_NOT_FOUND: i32 = 1;
+/// glibc's `EFAULT`.
+const EFAULT: u32 = 14;
 
 /// A session resolves no names: the guest sees a machine without a network.
 fn getaddrinfo(_: &mut Env<'_>) -> Outcome {
     Outcome::Return(EAI_NONAME as u32)
+}
+
+/// A session resolves no names: report host-not-found without failing the process.
+fn gethostbyname_r(env: &mut Env<'_>) -> Outcome {
+    let (result, h_errnop) = (env.arg(4), env.arg(5));
+    if result != 0 && env.cpu.write(result, &0u32.to_le_bytes()).is_err() {
+        return Outcome::Return(EFAULT);
+    }
+    if h_errnop != 0
+        && env
+            .cpu
+            .write(h_errnop, &HOST_NOT_FOUND.to_le_bytes())
+            .is_err()
+    {
+        return Outcome::Return(EFAULT);
+    }
+    Outcome::Return(0)
 }
 
 // Mathematics.
@@ -776,6 +798,46 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             b"1.25    :37"
+        );
+    }
+
+    // spec: WINE-UNIX-5
+    #[test]
+    fn gethostbyname_r_reports_host_not_found() {
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, false).unwrap(),
+            crate::Platform,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let base = 0x400000;
+        let (name, result_ptr, herrno_ptr, stack) =
+            (base, base + 0x100, base + 0x104, base + 0x400);
+        machine.cpu.map(base, 0x1000, Prot::RW).unwrap();
+        machine.cpu.write(name, b"localhost\0").unwrap();
+        machine.cpu.write_u32(result_ptr, 0xdead_beef).unwrap();
+        machine.cpu.write_u32(herrno_ptr, 0).unwrap();
+        let args = [
+            name,
+            base + 0x200,
+            base + 0x240,
+            0x100,
+            result_ptr,
+            herrno_ptr,
+        ];
+        for (i, &val) in args.iter().enumerate() {
+            machine
+                .cpu
+                .write_u32(stack + 4 + (i as u32) * 4, val)
+                .unwrap();
+        }
+        machine.cpu.set_reg(adv_cpu::backend::Reg::Esp, stack);
+        let outcome = machine.visit_context(None, gethostbyname_r).unwrap();
+        assert!(matches!(outcome, Outcome::Return(0)));
+        assert_eq!(machine.cpu.read_u32(result_ptr).unwrap(), 0);
+        assert_eq!(
+            machine.cpu.read_u32(herrno_ptr).unwrap(),
+            HOST_NOT_FOUND as u32
         );
     }
 }

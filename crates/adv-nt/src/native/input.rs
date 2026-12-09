@@ -123,7 +123,7 @@ mod bodies {
         Ok(unsafe { &*pointer })
     }
 
-    fn events<M: Mem>(mem: &mut M, mask: u32) -> Result<(), Stop> {
+    fn events<M: Mem>(mem: &mut M, mask: u32, check_surfaces: bool) -> Result<(), Stop> {
         let services = mem.services();
         let state = state(mem)? as *const UserState;
         // SAFETY: state belongs to shared storage, not to mem or its owner borrow.
@@ -136,9 +136,9 @@ mod bodies {
         {
             return Err(Stop::Guest);
         }
-        if mask & 0x20 != 0 {
+        if !check_surfaces {
             return Ok(());
-        } // QS_PAINT: check_for_events does not flush.
+        }
         let surfaces = state.surfaces.borrow();
         let (mut page, mut bytes) = (u32::MAX, std::ptr::null());
         let mut read = |at: u32| -> Result<i32, Stop> {
@@ -188,18 +188,24 @@ mod bodies {
     adv_cpu::body!(pub(crate) QUEUE_STATUS = queue_status, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);
     adv_cpu::body!(pub(crate) INPUT_STATE = input_state, inputs: &[], outputs: EAX, pop: 0);
     adv_cpu::body!(pub(crate) PEEK = peek, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2), Input::Stack(3), Input::Stack(4)], outputs: EAX, pop: 20);
+    adv_cpu::body!(pub(crate) MSG_WAIT = msg_wait, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2), Input::Stack(3), Input::Stack(4)], outputs: EAX, pop: 20);
 
     fn async_state<M: Mem>(mem: &mut M, [key, ..]: [u32; 7]) -> Result<Ret, Stop> {
         if key < 256 {
-            events(mem, 0x1cff)?;
+            events(mem, 0x1cff, false)?;
         }
         let out = adv_wineserver::user_service(mem.services().thread, 0, [key, 0, 0, 0])
             .ok_or(Stop::Guest)?;
         if out[3] != 0 {
             return error(mem, out[3]);
         }
-        unsafe { adv_machine::service::work(mem.services()) };
-        Ok(Ret::from(out[0] as u16 as i16 as i32 as u32))
+        let state = out[0] as u16;
+        if state == 0 {
+            unsafe { adv_machine::service::event_read(mem.services()) };
+        } else {
+            unsafe { adv_machine::service::work(mem.services()) };
+        }
+        Ok(Ret::from(state as i16 as i32 as u32))
     }
     fn cursor_pos<M: Mem>(mem: &mut M, [at, ..]: [u32; 7]) -> Result<Ret, Stop> {
         state(mem)?; // The installed driver has one 96-DPI logical/physical desktop.
@@ -218,7 +224,7 @@ mod bodies {
             output.add(4).cast::<u32>().write_unaligned(out[2].to_le());
         }
         mem.commit()?;
-        unsafe { adv_machine::service::work(mem.services()) };
+        unsafe { adv_machine::service::event_read(mem.services()) };
         Ok(Ret::from(1u32))
     }
     fn queue_status<M: Mem>(mem: &mut M, [flags, ..]: [u32; 7]) -> Result<Ret, Stop> {
@@ -227,17 +233,25 @@ mod bodies {
         if flags & !0x1dff != 0 {
             return error(mem, 1004);
         }
-        events(mem, flags)?;
+        events(mem, flags, flags & 0x20 == 0)?;
         let out = adv_wineserver::user_service(mem.services().thread, 2, [flags, 0, 0, 0])
             .ok_or(Stop::Guest)?;
-        unsafe { adv_machine::service::work(mem.services()) };
+        if out[0] == 0 {
+            unsafe { adv_machine::service::event_read(mem.services()) };
+        } else {
+            unsafe { adv_machine::service::work(mem.services()) };
+        }
         Ok(Ret::from(out[0]))
     }
     fn input_state<M: Mem>(mem: &mut M, _: [u32; 7]) -> Result<Ret, Stop> {
-        events(mem, 7)?;
+        events(mem, 7, true)?;
         let out =
             adv_wineserver::user_service(mem.services().thread, 3, [0; 4]).ok_or(Stop::Guest)?;
-        unsafe { adv_machine::service::work(mem.services()) };
+        if out[0] == 0 {
+            unsafe { adv_machine::service::event_read(mem.services()) };
+        } else {
+            unsafe { adv_machine::service::work(mem.services()) };
+        }
         Ok(Ret::from(u32::from(out[0] != 0)))
     }
     fn peek<M: Mem>(
@@ -247,7 +261,7 @@ mod bodies {
         // A/W empty peeks never touch MSG or last error, including null MSG.
         // Windows dispatches sent messages despite filters, and does not call
         // GETMESSAGE/FOREGROUNDIDLE hooks for an empty result.
-        events(mem, 0x1cff & !0x20)?;
+        events(mem, 0x1cff & !0x20, true)?;
         let out =
             adv_wineserver::user_service(mem.services().thread, 4, [window, first, last, flags])
                 .ok_or(Stop::Guest)?;
@@ -258,12 +272,34 @@ mod bodies {
         result.yield_now = unsafe { adv_machine::service::empty_peek(mem.services()) };
         Ok(result)
     }
+    fn msg_wait<M: Mem>(
+        mem: &mut M,
+        [count, _, timeout, mask, flags, ..]: [u32; 7],
+    ) -> Result<Ret, Stop> {
+        // Fast path for non-blocking zero-object message polls (e.g. DirectInput).
+        // MWMO_WAITALL (1) and MWMO_ALERTABLE (2) stay on the full guest path.
+        if count != 0 || timeout != 0 || flags & !0x4 != 0 {
+            return Err(Stop::Guest);
+        }
+        // NtUserMsgWaitForMultipleObjectsEx always flushes dirty window surfaces
+        // before waiting, even when mask includes QS_PAINT (0x20).
+        events(mem, 0x1cff, true)?;
+        let out = adv_wineserver::user_service(mem.services().thread, 5, [mask, flags, 0, 0])
+            .ok_or(Stop::Guest)?;
+        let mut result = Ret::from(out[0]);
+        result.yield_now = unsafe { adv_machine::service::empty_peek(mem.services()) };
+        Ok(result)
+    }
 
     adv_cpu::body!(pub(crate) KEY_STATE = key_state, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);
 
     fn key_state<M: Mem>(mem: &mut M, [key, ..]: [u32; 7]) -> Result<Ret, Stop> {
         let state = adv_wineserver::key_state(mem.services().thread, key).ok_or(Stop::Guest)?;
-        unsafe { adv_machine::service::work(mem.services()) };
+        if state & 0x80 == 0 {
+            unsafe { adv_machine::service::event_read(mem.services()) };
+        } else {
+            unsafe { adv_machine::service::work(mem.services()) };
+        }
         Ok(Ret::from((state & 0x81) as i8 as i32 as u32))
     }
 
@@ -280,8 +316,16 @@ mod bodies {
         if !unsafe { adv_wineserver::keyboard_state(mem.services().thread, output) } {
             return Err(Stop::Guest);
         }
+        // SAFETY: `output` points to 256 readable/writable bytes just populated above.
+        let any_down = unsafe { std::slice::from_raw_parts(output, 256) }
+            .iter()
+            .any(|&b| b & 0x80 != 0);
         mem.commit()?;
-        unsafe { adv_machine::service::work(mem.services()) };
+        if any_down {
+            unsafe { adv_machine::service::work(mem.services()) };
+        } else {
+            unsafe { adv_machine::service::event_read(mem.services()) };
+        }
         Ok(Ret::from(1u32))
     }
 }

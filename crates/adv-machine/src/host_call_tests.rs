@@ -949,3 +949,59 @@ fn memory_body_call_sites_match_the_interpreter_and_full_handlers() {
         }
     }
 }
+
+// spec: PROC-CLOCK-5, PROC-CLOCK-7
+#[test]
+fn direct_body_clock_read_does_not_mask_following_host_call() {
+    struct Unclassified;
+    impl crate::Resolver for Unclassified {
+        fn provides(&self, _: &str) -> bool {
+            true
+        }
+        fn host_fn(&self, _: &str, _: &str) -> Option<crate::HostFn> {
+            Some(crate::HostFn {
+                conv: Conv::Stdcall { argc: 0 },
+                handler: |_| Outcome::Return(0),
+                data: 0,
+                trace: false,
+                guest: None,
+                leaf: None,
+            })
+        }
+    }
+
+    let mut machine = Machine::new(
+        JitCpu::new(PARK_ADDR, false).unwrap(),
+        Unclassified,
+        Clock::virtual_time(),
+    )
+    .unwrap();
+    machine.spawn("obs-sep", CODE, &[], 65536).unwrap();
+    machine.cpu.map(CODE, 0x4000, Prot::RX).unwrap();
+    machine.cpu.map(DATA, 0x4000, Prot::RW).unwrap();
+    let target = machine.resolve_import("fixture.dll", "work").unwrap();
+    let mut code = Asm::new(CODE);
+    code.call(target).jmp(PARK_ADDR);
+    machine.cpu.write(CODE, &code.bytes).unwrap();
+
+    // Simulate a direct-body clock read before an unclassified host call across
+    // multiple repeated yield intervals: the clock read must be preserved, but
+    // the unclassified host call must prevent the loop from going quiet.
+    let current = machine.sys.current as usize;
+    for _ in 0..8 {
+        machine.sys.contexts[current].services.clock_read.set(true);
+        run(&mut machine);
+        machine.sys.contexts[current].progress.yielded(CODE);
+    }
+
+    let ctx = &machine.sys.contexts[current];
+    assert!(
+        ctx.progress.reads_clock(),
+        "prior direct-body clock read must be preserved"
+    );
+    assert!(
+        !ctx.progress.quiet(),
+        "prior direct-body clock read must not mask an unclassified host call"
+    );
+    assert!(!ctx.services.clock_read.get());
+}

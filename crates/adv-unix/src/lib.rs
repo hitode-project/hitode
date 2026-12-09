@@ -3,10 +3,11 @@
 //!
 //! Wine builds the Unix side of a builtin module as an ELF shared object
 //! that links against ntdll.so and the C library. Here the loader maps the
-//! object into the guest like the PE images around it. Most of what it
-//! imports from ntdll.so binds to ntdll.dll's exports of the same name; the
-//! rest of ntdll.so, and the parts of the C library the libraries use, are
-//! host functions. Text services are supplied by the runtime font frontend.
+//! object into the guest like the PE images around it. NT system calls
+//! imported from ntdll.so bind directly to the host dispatcher; other
+//! shared symbols of ntdll.so bind to ntdll.dll's exports of the same name,
+//! and the rest of ntdll.so and the C library are host functions. Text
+//! services are supplied by the runtime font frontend.
 #![cfg(unix)]
 
 pub mod builtin;

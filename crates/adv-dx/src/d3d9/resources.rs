@@ -622,7 +622,8 @@ pub(super) fn create_texture(
         || !format::is_supported_texture(format)
         || !(0..=3).contains(&pool)
         || usage & !(1 | 0x200) != 0
-        || (pool != 0 && usage != 0)
+        || (pool != 0 && usage & 1 != 0)
+        || (pool == 1 && usage & 0x200 != 0)
         || (usage & 1 != 0 && usage & 0x200 != 0)
         || (sampled_only && usage & 1 != 0)
     {
@@ -655,6 +656,7 @@ pub(super) fn create_texture(
     };
     // SYSTEMMEM/SCRATCH are guest storage, never sampleable GPU copies. The
     // default and managed pools retain one texture with shared mip views.
+    let mut initial_targets = Vec::new();
     if pool < 2 {
         let target = match env.ext.get::<State>().gpu.as_ref() {
             Some(g) if usage & 1 != 0 => g.target_levels(width, height, levels.len() as u32),
@@ -687,6 +689,9 @@ pub(super) fn create_texture(
             } else {
                 target.mip_level(index as u32).unwrap()
             };
+            if usage & 1 != 0 {
+                initial_targets.push(view.clone());
+            }
             match (provider.insert)(env.ext, view) {
                 Ok(surface) => levels[index].surface = Some(surface),
                 Err(_) => {
@@ -746,7 +751,7 @@ pub(super) fn create_texture(
         release(env, pointer);
         return Outcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    targets::clear_initial(env, device, initial_targets)
 }
 /// A full 4096-square ARGB mip chain, the largest texture the caps advertise.
 const CHAIN_BYTES: u32 = 89_478_484;

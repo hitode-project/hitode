@@ -23,6 +23,39 @@ pub(crate) fn scanline(
     (line >= height, line)
 }
 
+/// Microsecond timestamp when the current refresh cycle enters vertical blank,
+/// matching `scanline(height, hz, now_us, vsync)`. Returns `None` when already
+/// in vertical blank or when `hz == 0`.
+#[cfg(feature = "gpu")]
+pub(crate) fn next_vblank_us(
+    height: u32,
+    hz: u32,
+    now_us: u64,
+    vsync: Option<(Duration, Duration)>,
+) -> Option<u64> {
+    let rows = u64::from(height) + 1;
+    let blank_phase = height as f64 / rows as f64;
+    let (phase, period_us) = if let Some((since, period)) = vsync
+        && !period.is_zero()
+    {
+        let period_s = period.as_secs_f64();
+        ((since.as_secs_f64() / period_s).fract(), period_s * 1e6)
+    } else if hz > 0 {
+        let phase_micro = (now_us % 1_000_000) * u64::from(hz) % 1_000_000;
+        (
+            phase_micro as f64 / 1_000_000.0,
+            1_000_000.0 / f64::from(hz),
+        )
+    } else {
+        return None;
+    };
+    if phase >= blank_phase {
+        return None;
+    }
+    let remaining_us = ((blank_phase - phase) * period_us).ceil().max(1.0) as u64;
+    Some(now_us.saturating_add(remaining_us))
+}
+
 #[derive(Default)]
 pub(crate) struct PresentQueue {
     deadlines: std::collections::VecDeque<u64>,

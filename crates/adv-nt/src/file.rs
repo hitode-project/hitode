@@ -14,7 +14,7 @@ pub use io::{
     cancel, cancel_ex, cancel_sync, complete_async, create_mailslot, create_named_pipe,
     device_control, flush, flush_ex, lock, notify_change, read, read_scatter, unlock, write_gather,
 };
-pub(crate) use probes::{invalidate_request, invalidate_syscall};
+pub(crate) use probes::{invalidate_request, invalidate_syscall, revision as probe_revision};
 pub use recent::{ReadSource, RecentReads};
 
 use std::os::unix::ffi::OsStrExt;
@@ -397,8 +397,9 @@ impl Open {
             attributes
         };
         let objattr = attributes.wire();
-        if created || self.options & 0x1000 != 0 {
+        if created || self.options & 0x1000 != 0 || matches!(self.disposition, 0 | 2 | 4 | 5) {
             path::invalidate(&host);
+            probes::invalidate_all();
         }
         let host_bytes = host.as_os_str().as_bytes();
         let (reply, _) = server::request(env, &mut request, &[&objattr, host_bytes], &mut [])?;

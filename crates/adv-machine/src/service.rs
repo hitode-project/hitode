@@ -23,6 +23,30 @@ pub unsafe fn empty_peek(services: adv_cpu::body::Services) -> bool {
     count == 100
 }
 
+/// A completed clock-only direct body read the monotonic clock (PROC-CLOCK-7).
+/// # Safety
+/// `services.thread_state` must be a live machine-owned `Thread`, or null.
+pub unsafe fn clock_read(services: adv_cpu::body::Services) {
+    if !services.thread_state.is_null() {
+        // SAFETY: the owner retains the current context's Thread while it runs.
+        unsafe { &*services.thread_state.cast::<Thread>() }
+            .clock_read
+            .set(true);
+    }
+}
+
+/// A completed read-only input or queue observation direct body (PROC-CLOCK-7).
+/// # Safety
+/// `services.thread_state` must be a live machine-owned `Thread`, or null.
+pub unsafe fn event_read(services: adv_cpu::body::Services) {
+    if !services.thread_state.is_null() {
+        // SAFETY: the owner retains the current context's Thread while it runs.
+        unsafe { &*services.thread_state.cast::<Thread>() }
+            .peeked
+            .set(true);
+    }
+}
+
 /// A completed non-poll service invalidates clock/quiet-poll admission.
 /// # Safety
 /// Services pointers must be live machine-owned shared storage, or null.
@@ -48,12 +72,8 @@ fn time<M: adv_cpu::body::Mem>(
     let now =
         unsafe { crate::Clock::body_poll(services.clock, services.epoch_us, services.context) }
             .ok_or(adv_cpu::body::Stop::Guest)?;
-    if !services.thread_state.is_null() {
-        // SAFETY: the owner retains the current context's Thread while it runs.
-        unsafe { &*services.thread_state.cast::<Thread>() }
-            .clock_read
-            .set(true);
-    }
+    // SAFETY: the owner retains the current context's Thread while it runs.
+    unsafe { clock_read(services) };
     Ok(adv_cpu::body::Ret::from((now / 1000) as u32))
 }
 
@@ -94,5 +114,22 @@ mod tests {
                 assert!(unsafe { empty_peek(services) }, "round {round}");
             }
         }
+    }
+
+    // spec: PROC-CLOCK-7
+    #[test]
+    fn clock_read_marks_clock_without_invalidating_quiet_polling() {
+        let thread = Thread::default();
+        let services = adv_cpu::body::Services {
+            thread_state: std::ptr::from_ref(&thread).cast(),
+            ..Default::default()
+        };
+        unsafe { clock_read(services) };
+        assert!(thread.clock_read.get());
+        assert!(!thread.new_work.get());
+
+        unsafe { event_read(services) };
+        assert!(thread.peeked.get());
+        assert!(!thread.new_work.get());
     }
 }

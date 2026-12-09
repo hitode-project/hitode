@@ -93,7 +93,7 @@ pub(super) fn create_offscreen(
     // Its guest storage is a reusable lock mapping in the declared format,
     // converted at lock/unlock.
     // SYSTEMMEM/SCRATCH remain CPU storage without a parallel GPU copy.
-    let surface = if pool == 0 {
+    let (surface, initial_target) = if pool == 0 {
         let target = match env.ext.get::<State>().gpu.as_ref() {
             Some(gpu) => match gpu.target(width, height, false) {
                 Ok(target) => target.with_alpha_mode(targets::alpha_mode(format)),
@@ -109,12 +109,12 @@ pub(super) fn create_offscreen(
             }
         };
         let provider = env.ext.get::<State>().provider;
-        match (provider.insert)(env.ext, target) {
-            Ok(surface) => Some(surface),
+        match (provider.insert)(env.ext, target.clone()) {
+            Ok(surface) => (Some(surface), Some(target)),
             Err(_) => return Outcome::Return(OUT_OF_MEMORY),
         }
     } else {
-        None
+        (None, None)
     };
     let Some(storage) = alloc(env, length) else {
         if let Some(surface) = surface {
@@ -163,7 +163,7 @@ pub(super) fn create_offscreen(
         release(env, pointer);
         return Outcome::Return(INVALID);
     }
-    Outcome::Return(0)
+    targets::clear_initial(env, owner, initial_target.into_iter().collect())
 }
 #[win32(d3d9,name="IDirect3DSurface9::LockRect",level=implement)]
 fn lock(

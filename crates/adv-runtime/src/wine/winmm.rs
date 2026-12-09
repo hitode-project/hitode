@@ -269,7 +269,10 @@ fn imported(env: &Env<'_>, dll: &str, name: &str) -> Result<Import, String> {
         .ok_or_else(|| format!("WinMM import missing: {dll}!{name}"))
 }
 fn forward(env: &mut Env<'_>, name: &str, args: Vec<u32>) -> Outcome {
-    match imported(env, ORIGINAL, name) {
+    let import = Import::bind(env, ORIGINAL, name)
+        .map(Ok)
+        .unwrap_or_else(|| imported(env, ORIGINAL, name));
+    match import {
         Ok(import) => import.call(env, args, |_, result| Outcome::Return(result.value())),
         Err(error) => Outcome::Fail(error),
     }

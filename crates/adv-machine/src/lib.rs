@@ -2068,6 +2068,20 @@ impl Dispatch<'_> {
             )));
         }
         let t0 = self.sys.stats.start();
+        // Flush any observations from earlier direct bodies in this run so they
+        // never mask or leak into the host call about to execute.
+        {
+            let context = &mut self.sys.contexts[self.sys.current as usize];
+            if context.services.new_work.replace(false) {
+                context.progress.new_work();
+            }
+            if context.services.clock_read.replace(false) {
+                context.progress.read_clock();
+            }
+            if context.services.peeked.replace(false) {
+                context.progress.saw_event();
+            }
+        }
         self.sys.poll_observed = None;
         let out = (f.handler)(&mut Env {
             context: self.sys.current,
@@ -2078,7 +2092,13 @@ impl Dispatch<'_> {
         });
         let observed = std::mem::take(&mut self.sys.poll_observed);
         let context = &mut self.sys.contexts[self.sys.current as usize];
-        let observation = observed.or((context.poll_peek_depth != 0).then_some(Observation::Event));
+        let body_new_work = context.services.new_work.replace(false);
+        let body_clock = context.services.clock_read.replace(false);
+        let body_peek = context.services.peeked.replace(false);
+        let observation = observed
+            .or((context.poll_peek_depth != 0).then_some(Observation::Event))
+            .or((!body_new_work && body_clock).then_some(Observation::Clock))
+            .or((!body_new_work && body_peek).then_some(Observation::Event));
         context.progress.call(index, observation);
         if observation.is_none() {
             self.sys.clock.work();
@@ -2275,7 +2295,9 @@ impl TrapHandler for Dispatch<'_> {
     }
 
     fn redirect(&self, pc: u32) -> Option<(u32, &[u8])> {
-        if self.sys.trace.enabled() || self.sys.call_limit.is_some() {
+        if !self.sys.required_redirects.contains(&pc)
+            && (self.sys.trace.enabled() || self.sys.call_limit.is_some())
+        {
             return None;
         }
         let (target, original) = self.sys.redirects.get(&pc)?;

@@ -107,14 +107,110 @@ fn locked(
     };
     u64::try_from(boundary.ceil() as u128).ok()
 }
-pub(super) fn raster_status(env: &mut Env<'_>, output: GuestPtr<[u32; 2]>) -> u32 {
+/// Consecutive non-blank `GetRasterStatus` polls on one context before the
+/// host treats the loop as a vsync spin-wait and yields between checks.
+const RASTER_POLL_STREAK: u32 = 4;
+/// Maximum gap between polls belonging to one spin-wait (covers our own 2 ms
+/// sleep step plus normal scheduler jitter).
+const RASTER_POLL_GAP_US: u64 = 4_000;
+/// Maximum timed sleep per poll step so loops waiting on an intermediate
+/// `ScanLine` still observe progressive scanlines while keeping CPU near zero.
+const RASTER_POLL_STEP_US: u64 = 2_000;
+
+/// Tracks repeated `GetRasterStatus` polling on a context so tight
+/// `while (!rs.InVBlank)` spin-waits sleep until the modeled vertical blank
+/// instead of burning a full CPU core or missing a narrow blanking window.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RasterPoll {
+    context: Option<adv_machine::CtxId>,
+    last_us: u64,
+    streak: u32,
+}
+
+impl RasterPoll {
+    pub(super) fn reset(&mut self) {
+        self.streak = 0;
+    }
+
+    fn record(&mut self, context: adv_machine::CtxId, now_us: u64) -> u32 {
+        if self.context == Some(context)
+            && now_us.saturating_sub(self.last_us) <= RASTER_POLL_GAP_US
+        {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.context = Some(context);
+            self.streak = 1;
+        }
+        self.last_us = now_us;
+        self.streak
+    }
+}
+
+pub(super) fn raster_status(env: &mut Env<'_>, output: GuestPtr<[u32; 2]>) -> Outcome {
     let provider = env.ext.get::<State>().provider;
     let (_, height, hz) = (provider.display)(env.ext);
     let vsync = (provider.vsync)(env.ext);
-    let (blank, line) = crate::pacing::scanline(height, hz, env.sys.clock.now_us(), vsync);
-    output
-        .write(env.cpu, [u32::from(blank), if blank { 0 } else { line }])
-        .map_or(INVALID, |()| 0)
+    let now = env.sys.clock.now_us();
+    let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
+    if blank {
+        env.ext.get_mut::<State>().raster_poll.reset();
+        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+    }
+    if output.write(env.cpu, [0, line]).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let ctx = env.context;
+    let streak = env.ext.get_mut::<State>().raster_poll.record(ctx, now);
+    if streak < RASTER_POLL_STREAK {
+        return Outcome::Return(0);
+    }
+    if (provider.fast_forward)(env.ext) {
+        if streak == RASTER_POLL_STREAK && height > 0 {
+            // Deliver a near-bottom visible scanline once before vblank so both
+            // scanline-threshold loops and vblank loops exit cleanly in fast-forward.
+            return Outcome::Return(
+                output
+                    .write(env.cpu, [0, height - 1])
+                    .map_or(INVALID, |()| 0),
+            );
+        }
+        env.ext.get_mut::<State>().raster_poll.reset();
+        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+    }
+    let Some(vblank_us) = crate::pacing::next_vblank_us(height, hz, now, vsync) else {
+        env.ext.get_mut::<State>().raster_poll.reset();
+        return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+    };
+    // When jumping across the last visible band toward vblank, pause once just
+    // before vblank so scanline-threshold waiters observe a near-bottom line
+    // before the blanking row delivers [1, 0].
+    let pre_vblank_us = vblank_us.saturating_sub(200);
+    let wake_us = if now.saturating_add(RASTER_POLL_STEP_US) >= vblank_us
+        && vblank_us.saturating_sub(now) > 300
+    {
+        pre_vblank_us
+    } else {
+        vblank_us.min(now.saturating_add(RASTER_POLL_STEP_US))
+    };
+    env.sys.keep_exact_deadline();
+    Outcome::block_timed(Wait::Until(wake_us), move |env, _| {
+        let now = env.sys.clock.now_us();
+        if now >= vblank_us {
+            env.ext.get_mut::<State>().raster_poll.reset();
+            return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
+        }
+        let provider = env.ext.get::<State>().provider;
+        let (_, height, hz) = (provider.display)(env.ext);
+        let vsync = (provider.vsync)(env.ext);
+        let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
+        if blank {
+            env.ext.get_mut::<State>().raster_poll.reset();
+            Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0))
+        } else {
+            env.ext.get_mut::<State>().raster_poll.last_us = now;
+            Outcome::Return(output.write(env.cpu, [0, line]).map_or(INVALID, |()| 0))
+        }
+    })
 }
 
 pub(super) fn finish(
@@ -546,5 +642,122 @@ mod tests {
             (16_660..=16_675).contains(&step),
             "120 Hz grid should advance by one 60 Hz step, got {step} us"
         );
+    }
+
+    // spec: GFX-SWAP-1
+    #[test]
+    fn raster_status_spin_waits_for_vblank_and_delivers_even_after_timer_overshoot() {
+        let mut provider = super::super::tests::machine().ext.get::<State>().provider;
+        provider.display = |_| (800, 600, 60);
+        let mut registry = Registry::default();
+        registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
+            let out = GuestPtr::new(env.arg(0));
+            raster_status(env, out)
+        });
+        registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
+            Outcome::ExitProcess(0)
+        });
+        let mut machine = Machine::new(
+            JitCpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
+            registry,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        install(&mut machine, provider).unwrap();
+        let raster_fn = machine.resolve_import("test", "raster").unwrap();
+        let done_fn = machine.resolve_import("test", "done").unwrap();
+        let out_addr = 0x410000u32;
+        machine.cpu.map(out_addr, 4096, Prot::RW).unwrap();
+        // Loop calling GetRasterStatus until InVBlank != 0.
+        let mut code = Asm::new(0x400000);
+        let loop_start = code.here();
+        code.push_imm(out_addr).call(raster_fn);
+        // cmp dword ptr [out_addr], 0; je loop_start
+        code.bytes.extend_from_slice(&[0x83, 0x3d]);
+        code.bytes.extend_from_slice(&out_addr.to_le_bytes());
+        code.bytes.push(0x00);
+        let rel = (loop_start as i32) - (code.here() as i32 + 2);
+        code.bytes.extend_from_slice(&[0x74, rel as u8]);
+        code.call(done_fn);
+        machine.cpu.map(0x400000, 4096, Prot::RX).unwrap();
+        machine.cpu.write(0x400000, &code.bytes).unwrap();
+        machine
+            .spawn("raster-spin", 0x400000, &[], 0x10000)
+            .unwrap();
+
+        let mut wakes = 0u32;
+        loop {
+            match machine.run() {
+                RunResult::Idle {
+                    next_deadline: Some(deadline),
+                } => {
+                    wakes += 1;
+                    // Simulate host timer overshoot of 300 us past the narrow 27 us blanking line.
+                    let overshoot = if wakes >= 8 { 300 } else { 0 };
+                    machine.sys.clock.advance_to(deadline + overshoot);
+                }
+                RunResult::Exited(0) => break,
+                other => panic!("unexpected run result: {other:?}"),
+            }
+        }
+        assert_eq!(
+            GuestPtr::<[u32; 2]>::new(out_addr)
+                .read(&machine.cpu)
+                .unwrap(),
+            [1, 0],
+            "spin loop must observe InVBlank=TRUE even when host wakeup overshoots"
+        );
+        assert!(
+            (4..=12).contains(&wakes),
+            "expected bounded 2 ms wake steps up to vblank, got {wakes}"
+        );
+    }
+
+    // spec: GFX-SWAP-1
+    #[test]
+    fn raster_status_fast_forward_delivers_bottom_scanline_before_vblank() {
+        let mut provider = super::super::tests::machine().ext.get::<State>().provider;
+        provider.display = |_| (800, 600, 60);
+        provider.fast_forward = |_| true;
+        let mut registry = Registry::default();
+        registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
+            let out = GuestPtr::new(env.arg(0));
+            raster_status(env, out)
+        });
+        registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
+            Outcome::ExitProcess(0)
+        });
+        let mut machine = Machine::new(
+            JitCpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
+            registry,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        install(&mut machine, provider).unwrap();
+        let raster_fn = machine.resolve_import("test", "raster").unwrap();
+        let done_fn = machine.resolve_import("test", "done").unwrap();
+        let out_addr = 0x410000u32;
+        machine.cpu.map(out_addr, 4096, Prot::RW).unwrap();
+
+        // Call GetRasterStatus RASTER_POLL_STREAK + 1 times, recording each [InVBlank, ScanLine] pair.
+        let count = RASTER_POLL_STREAK + 1;
+        let mut code = Asm::new(0x400000);
+        for i in 0..count {
+            code.push_imm(out_addr + i * 8).call(raster_fn);
+        }
+        code.call(done_fn);
+        machine.cpu.map(0x400000, 4096, Prot::RX).unwrap();
+        machine.cpu.write(0x400000, &code.bytes).unwrap();
+        machine.spawn("raster-ff", 0x400000, &[], 0x10000).unwrap();
+
+        assert!(matches!(machine.run(), RunResult::Exited(0)));
+        let bottom = GuestPtr::<[u32; 2]>::new(out_addr + (RASTER_POLL_STREAK - 1) * 8)
+            .read(&machine.cpu)
+            .unwrap();
+        let vblank = GuestPtr::<[u32; 2]>::new(out_addr + RASTER_POLL_STREAK * 8)
+            .read(&machine.cpu)
+            .unwrap();
+        assert_eq!(bottom, [0, 599]);
+        assert_eq!(vblank, [1, 0]);
     }
 }

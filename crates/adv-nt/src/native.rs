@@ -90,6 +90,8 @@ macro_rules! data_layout {
 }
 
 mod crt;
+mod d3dcompiler;
+mod d3dx_frame;
 mod d3dx_math;
 mod dib;
 mod fonts;
@@ -106,6 +108,7 @@ mod nls;
 mod own_calls;
 mod pixels;
 mod png;
+mod profile;
 mod services;
 mod zlib;
 
@@ -180,6 +183,11 @@ fn input_bodies() -> impl Iterator<Item = Body> {
         ("win32u.dll!NtUserGetQueueStatus", 1, input::QUEUE_STATUS),
         ("user32.dll!GetInputState", 0, input::INPUT_STATE),
         ("win32u.dll!NtUserPeekMessage", 5, input::PEEK),
+        (
+            "win32u.dll!NtUserMsgWaitForMultipleObjectsEx",
+            5,
+            input::MSG_WAIT,
+        ),
     ]
     .into_iter()
     .map(|(name, argc, direct)| Body {
@@ -410,6 +418,13 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
             handler: resume_original,
             direct: Some(services::COUNTER),
         },
+        Body {
+            name: "kernelbase.dll!create_key".into(),
+            conv: Conv::Cdecl { argc: 0 },
+            body: Some(create_key_guard),
+            handler: resume_original,
+            direct: None,
+        },
         #[cfg(any(target_vendor = "apple", target_os = "android"))]
         Body {
             name: "win32u.dll!NtUserGetKeyState".into(),
@@ -448,6 +463,15 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
     bodies
 });
 
+/// Wine compatibility hooks that call back into guest code or preprocess
+/// shader sources rather than acting as zero-allocation fast-path bodies.
+static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
+    let mut bodies = d3dx_frame::bodies();
+    bodies.extend(d3dcompiler::bodies());
+    bodies.extend(profile::bodies());
+    bodies
+});
+
 /// The host functions of the bodies. A linked helper's thunk names its
 /// body and address, as `body@address`.
 pub(crate) fn host_fn(name: &str) -> Option<HostFn> {
@@ -464,18 +488,26 @@ pub(crate) fn host_fn(name: &str) -> Option<HostFn> {
 }
 
 fn bodies() -> impl Iterator<Item = &'static Body> {
-    BODIES.iter().chain(dib::BODIES).chain(fonts::BODIES)
+    BODIES
+        .iter()
+        .chain(dib::BODIES)
+        .chain(fonts::BODIES)
+        .chain(COMPAT_BODIES.iter())
 }
 
 fn body_at(index: usize) -> &'static Body {
     if let Some(body) = BODIES.get(index) {
-        body
-    } else {
-        let index = index - BODIES.len();
-        dib::BODIES
-            .get(index)
-            .unwrap_or_else(|| &fonts::BODIES[index - dib::BODIES.len()])
+        return body;
     }
+    let index = index - BODIES.len();
+    if let Some(body) = dib::BODIES.get(index) {
+        return body;
+    }
+    let index = index - dib::BODIES.len();
+    if let Some(body) = fonts::BODIES.get(index) {
+        return body;
+    }
+    &COMPAT_BODIES[index - fonts::BODIES.len()]
 }
 
 /// The handler of a body's thunk: the body, or the function itself when
@@ -728,11 +760,7 @@ pub(crate) fn bind_relocated(
         return;
     };
     identity::note_read_path(cpu, ext, &module);
-    let bodies = BODIES
-        .iter()
-        .chain(dib::BODIES)
-        .chain(fonts::BODIES)
-        .any(|body| body.name.starts_with(module.name.as_str()));
+    let bodies = bodies().any(|body| body.name.starts_with(module.name.as_str()));
     let own = own_calls::covers(&module.name);
     let text = ext.try_get::<FontFrontend>().is_some();
     if !bodies && !own {
@@ -754,7 +782,7 @@ pub(crate) fn bind_relocated(
     }
     // Text bodies need the runtime's frontend; machines assembled without
     // text services keep Wine's code.
-    let bodies = BODIES.iter().chain(dib::BODIES);
+    let bodies = BODIES.iter().chain(dib::BODIES).chain(COMPAT_BODIES.iter());
     for body in bodies.chain(fonts::BODIES.iter().filter(|_| text)) {
         #[cfg(any(target_vendor = "apple", target_os = "android"))]
         if input_bodies().any(|candidate| candidate.name == body.name)
@@ -794,7 +822,7 @@ fn bind_one(
 ) -> Result<(), String> {
     let mut original = vec![0; size as usize];
     cpu.read(entry, &mut original).map_err(|e| e.to_string())?;
-    if fonts::BODIES.iter().any(|body| body.name == name) {
+    if fonts::BODIES.iter().any(|body| body.name == name) || d3dx_frame::is_stub_override(name) {
         let thunk = sys
             .thunks
             .publish(cpu, MODULE, name)
@@ -824,11 +852,25 @@ fn bind_one(
     } else {
         entry + length as u32
     };
+    let thunk_name: std::borrow::Cow<'_, str> = if sys
+        .thunks
+        .published_index(MODULE, name)
+        .is_some_and(|existing| {
+            ext.try_get::<Trampolines>()
+                .is_some_and(|trampolines| trampolines.by_thunk.contains_key(&existing))
+        }) {
+        format!("{name}@{entry:08x}").into()
+    } else {
+        name.into()
+    };
     let thunk = sys
         .thunks
-        .publish(cpu, MODULE, name)
+        .publish(cpu, MODULE, &thunk_name)
         .map_err(|e| e.to_string())?;
-    let index = sys.thunks.published_index(MODULE, name).ok_or("no thunk")?;
+    let index = sys
+        .thunks
+        .published_index(MODULE, &thunk_name)
+        .ok_or("no thunk")?;
     let at = trampoline(cpu, sys, ext, moved, resume)?;
     ext.get_or_default::<Trampolines>()
         .by_thunk
@@ -883,7 +925,144 @@ fn bind_one(
         ext.get_or_default::<Entries>().insert(index, entry, direct);
     }
     sys.redirects.insert(entry, (target, original.into()));
+    if name == "kernelbase.dll!create_key" {
+        sys.required_redirects.insert(entry);
+        ext.get_or_default::<CreateKeyGuard>()
+            .register(index, entry, entry.saturating_add(size));
+    } else if d3dx_frame::is_required_wrap(name) || d3dcompiler::is_required_wrap(name) {
+        sys.required_redirects.insert(entry);
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct CreateKeyFrame {
+    ctx: adv_machine::CtxId,
+    stack_hi: u32,
+    ebp: u32,
+    esp: u32,
+    hkey: u32,
+    len: u16,
+    buf: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CreateKeyRange {
+    thunk: u32,
+    entry: u32,
+    end: u32,
+}
+
+struct CreateKeyGuard {
+    ranges: [CreateKeyRange; 8],
+    range_len: usize,
+    frames: [CreateKeyFrame; 64],
+    len: usize,
+}
+
+impl Default for CreateKeyGuard {
+    fn default() -> Self {
+        Self {
+            ranges: [CreateKeyRange::default(); 8],
+            range_len: 0,
+            frames: [CreateKeyFrame::default(); 64],
+            len: 0,
+        }
+    }
+}
+
+impl CreateKeyGuard {
+    fn register(&mut self, thunk: u32, entry: u32, end: u32) {
+        for slot in &mut self.ranges[..self.range_len] {
+            if slot.thunk == thunk {
+                slot.entry = entry;
+                slot.end = end;
+                return;
+            }
+        }
+        if self.range_len == self.ranges.len() {
+            self.ranges.copy_within(1.., 0);
+            self.range_len -= 1;
+        }
+        self.ranges[self.range_len] = CreateKeyRange { thunk, entry, end };
+        self.range_len += 1;
+    }
+
+    fn range_for(&self, thunk: u32) -> Option<(u32, u32)> {
+        self.ranges[..self.range_len]
+            .iter()
+            .find(|slot| slot.thunk == thunk)
+            .map(|slot| (slot.entry, slot.end))
+    }
+}
+
+/// Guards Wine 11's `kernelbase.dll!create_key` against infinite self-recursion
+/// when a hooked `NtCreateKey` returns `STATUS_OBJECT_NAME_NOT_FOUND` for a
+/// single-component subkey (NAT-BODY-21).
+///
+/// Wine's `create_key(eax: retkey, edx: hkey, [esp+4]: name.Length,
+/// [esp+8]: name.Buffer, ...)` starts with `push ebp; mov ebp, esp` (so a
+/// live caller frame has `ebp == caller.esp - 4`) and uses caller cleanup.
+/// When `create_key` calls itself directly with the exact same
+/// `(hkey, name.Length, name.Buffer)` as its immediate live caller frame, it
+/// made no progress and would recurse until stack overflow. Zero `*retkey` and
+/// return `STATUS_OBJECT_NAME_NOT_FOUND`; every other call declines to the
+/// trampoline before mutating guest memory.
+fn create_key_guard(env: &mut Env<'_>) -> Option<u64> {
+    use adv_cpu::backend::{GuestExt, Reg};
+    let esp = env.cpu.reg(Reg::Esp);
+    let ebp = env.cpu.reg(Reg::Ebp);
+    let retkey = env.cpu.reg(Reg::Eax);
+    let hkey = env.cpu.reg(Reg::Edx);
+    let ret = env.cpu.read_u32(esp).ok()?;
+    let name_len = (env.cpu.read_u32(esp.wrapping_add(4)).ok()? & 0xffff) as u16;
+    let name_buf = env.cpu.read_u32(esp.wrapping_add(8)).ok()?;
+    let ctx = env.context;
+    let stack_hi = env.ctx().stack_hi;
+    let thunk = env.thunk;
+    let guard = env.ext.try_get_mut::<CreateKeyGuard>()?;
+    let (entry, end) = guard.range_for(thunk)?;
+    let in_self = (entry..end).contains(&ret);
+    let mut kept = 0;
+    let mut looping = false;
+    for index in 0..guard.len {
+        let frame = guard.frames[index];
+        if frame.ctx == ctx && (frame.stack_hi != stack_hi || frame.esp <= esp) {
+            continue;
+        }
+        if in_self
+            && frame.ctx == ctx
+            && frame.stack_hi == stack_hi
+            && frame.ebp == ebp
+            && frame.hkey == hkey
+            && frame.len == name_len
+            && frame.buf == name_buf
+        {
+            looping = true;
+        }
+        guard.frames[kept] = frame;
+        kept += 1;
+    }
+    guard.len = kept;
+    if looping {
+        env.cpu.write_u32(retkey, 0).ok()?;
+        return Some(u64::from(crate::status::OBJECT_NAME_NOT_FOUND));
+    }
+    if guard.len == guard.frames.len() {
+        guard.frames.copy_within(1.., 0);
+        guard.len -= 1;
+    }
+    guard.frames[guard.len] = CreateKeyFrame {
+        ctx,
+        stack_hi,
+        ebp: esp.wrapping_sub(4),
+        esp,
+        hkey,
+        len: name_len,
+        buf: name_buf,
+    };
+    guard.len += 1;
+    None
 }
 
 /// Places `code` followed by a jump to `resume` in the process's trampoline
@@ -910,6 +1089,14 @@ fn trampoline(
     cpu.write(at, &code).map_err(|e| e.to_string())?;
     trampolines.used = next - trampolines.page;
     Ok(at)
+}
+
+pub(super) fn trampoline_for(env: &mut Env<'_>) -> Option<u32> {
+    env.ext
+        .get_or_default::<Trampolines>()
+        .by_thunk
+        .get(&env.thunk)
+        .copied()
 }
 
 /// The ordinary handler of a body's thunk, entered when the body declined:

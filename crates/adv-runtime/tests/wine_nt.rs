@@ -572,3 +572,80 @@ fn thread_control_with_time_skip() {
         ["ticked=1 suspended=0 frozen=1 resumed=1 ran=1 joined=0 code=3 waited=0 waiter=4"]
     );
 }
+
+fn probe_reg_create_key(test: &str, jit: bool) {
+    if std::env::var_os("ADV_NT_PROBE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("ADV_NT_PROBE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let Some(wine::Wine { dist, probes }) = wine::wine() else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("adv-nt-{test}-{}", std::process::id()));
+    let game = root.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::copy(
+        probes.join("reg_create_key.exe"),
+        game.join("reg_create_key.exe"),
+    )
+    .unwrap();
+    let stdout = std::fs::File::create(root.join("stdout")).unwrap();
+    let config = Config {
+        dist: &dist,
+        prefix: &root.join("session"),
+        drive: None,
+        locale: 0x409,
+        fonts: "",
+        exe: Some(&game.join("reg_create_key.exe")),
+        width: 640,
+        height: 480,
+        jit,
+        debug: "",
+        stdout: Some(std::os::fd::AsRawFd::as_raw_fd(&stdout)),
+    };
+    let wake = adv_sync::WakeEvent::new().unwrap();
+    let mut session = Session::start(&config, wake, |_| Ok(())).unwrap();
+    let stop = session.run(Instant::now() + Duration::from_secs(60));
+    drop(session);
+    drop(stdout);
+    let text = std::fs::read_to_string(root.join("stdout")).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+    assert_checks(
+        &text,
+        "=ok",
+        &[
+            "nested_create",
+            "hook_installed",
+            "single_component",
+            "trailing_slash",
+            "multi_component",
+            "normal_after",
+        ],
+    );
+}
+
+// spec: NAT-BODY-21
+#[test]
+fn reg_create_key_guards_single_component_not_found_jit() {
+    probe_reg_create_key("reg_create_key_guards_single_component_not_found_jit", true);
+}
+
+// spec: NAT-BODY-21
+#[test]
+fn reg_create_key_guards_single_component_not_found_interpreter() {
+    probe_reg_create_key(
+        "reg_create_key_guards_single_component_not_found_interpreter",
+        false,
+    );
+}

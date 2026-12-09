@@ -74,7 +74,7 @@ After copy_rect, blend_rects or convert_to completes, it also keeps a text recor
 |---|---|
 | Time | `QueryPerformanceCounter`, `timeGetTime` |
 | Input | `GetKeyState`, `GetAsyncKeyState`, `GetKeyboardState`, `GetCursorPos` |
-| Queues | `PeekMessageA` and `PeekMessageW` finding no message, `GetQueueStatus`, `GetInputState` |
+| Queues | `PeekMessageA` and `PeekMessageW` finding no message, `MsgWaitForMultipleObjectsEx` with zero objects and zero timeout finding no message, `GetQueueStatus`, `GetInputState` |
 | Objects | Waits with a zero timeout, `SetEvent`, `ResetEvent`, `ReleaseSemaphore`, `ReleaseMutex` |
 | Files | File position queries and changes, `GetFileSize`, `GetFileSizeEx` |
 
@@ -130,6 +130,11 @@ D3DX checks an admitted CRT entry against the exact relocated bytes saved at bin
 ### NAT-BODY-20 Wine string comparison data
 
 **Rule**: Comparison bodies MUST read Wine's loaded sort, locale and code page data in place and return Wine's results and last error. They MUST NOT load, copy or correct NLS data.
+**Verification**: Test
+
+### NAT-BODY-21 Registry create_key recursion guard
+
+**Rule**: When bound to Wine's `kernelbase.dll!create_key`, the guard MUST run as a required redirect across translated, interpreted and traced execution. Direct self-recursion matching the immediate live caller frame's handle and subkey slice MUST zero `*retkey` and return `STATUS_OBJECT_NAME_NOT_FOUND` without heap allocation. Every other call MUST decline to the original function's trampoline without changing guest memory.
 **Verification**: Test
 
 ## Static codec kernels
