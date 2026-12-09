@@ -122,6 +122,10 @@ impl GameView {
     pub(crate) fn fast_forward_toggle(&self) -> bool {
         self.ivars().borrow().toggle_control
     }
+    pub(super) fn pressed_mouse_buttons(&self) -> u32 {
+        let synthetic = self.ivars().borrow().synth_buttons;
+        (NSEvent::pressedMouseButtons() as u32 & 7) | (synthetic & 3) | ((synthetic & 0x10) >> 2)
+    }
     pub(crate) fn set_fast_forward_toggle(&self, toggle: bool) {
         let mut input = self.ivars().borrow_mut();
         if input.toggle_control != toggle {

@@ -404,6 +404,12 @@ fn popup_choice_and_cancel_child() {
                     first = Some(popup.active);
                     let choice = bar.items[0].children[0].command;
                     assert_eq!(choice.id, 42);
+                    session.input(0x204, 2, 16 << 16 | 12).unwrap();
+                    assert!(matches!(
+                        session.run(Instant::now() + Duration::from_millis(20)),
+                        Stop::Paused
+                    ));
+                    session.release_mouse_buttons(bar.key.window, 0).unwrap();
                     assert!(session.menu_event(MenuEvent::Command(choice)));
                 }
                 Some(earlier)
@@ -440,7 +446,7 @@ fn popup_choice_and_cancel_child() {
     assert!(!completed.1.unwrap().load(Ordering::Acquire));
     assert!(text.contains("select=42 flags="), "{text}");
     assert!(
-        text.contains("picked=42 initialized=2 commands=0 syscommands=0"),
+        text.contains("picked=42 initialized=2 commands=0 syscommands=0 right_down=0"),
         "{text}"
     );
     assert!(

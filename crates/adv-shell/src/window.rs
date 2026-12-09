@@ -3,6 +3,11 @@ use std::sync::Arc;
 
 pub enum Event {
     Menu(adv_runtime::MenuEvent),
+    #[cfg(target_os = "macos")]
+    PopupMouseButtons {
+        window: u32,
+        pressed: u32,
+    },
     Dialog(adv_runtime::DialogEvent),
     Input {
         message: u32,

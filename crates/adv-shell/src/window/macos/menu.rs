@@ -389,6 +389,16 @@ impl Projection {
             Some(&self.view),
         );
         timer.invalidate();
+        // AppKit tracks on its own and can consume the release of the button
+        // that opened the popup. Queue the button state before its result.
+        let pressed = self.view.pressed_mouse_buttons();
+        if pressed == 0 {
+            self.hub.pointer.borrow_mut().held = None;
+        }
+        self.hub.push(Event::PopupMouseButtons {
+            window: bar.key.window,
+            pressed,
+        });
         if !popup.active.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -407,13 +417,13 @@ impl Projection {
             },
             MenuEvent::Command,
         );
-        self.hub.menu_event(event);
+        self.hub.push(Event::Menu(event));
         if matches!(event, MenuEvent::Command(_)) {
             // A rejected choice must still retire the guest's tracking.
-            self.hub.menu_event(MenuEvent::Cancel {
+            self.hub.push(Event::Menu(MenuEvent::Cancel {
                 window: bar.key.window,
                 root: bar.key.menu,
-            });
+            }));
         }
         Ok(())
     }

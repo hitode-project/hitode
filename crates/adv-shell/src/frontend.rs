@@ -442,6 +442,8 @@ impl Ui {
                     continue;
                 }
                 window::Event::Menu(_) | window::Event::Dialog(_) => {}
+                #[cfg(target_os = "macos")]
+                window::Event::PopupMouseButtons { .. } => {}
             }
             had_input = true;
             self.deliver(Delivery::Input(event))?;
