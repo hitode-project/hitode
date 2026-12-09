@@ -273,6 +273,38 @@ pub fn release(ext: &mut Ext) -> usize {
         .count()
 }
 
+/// Queue releases consumed by native popup tracking at the current cursor.
+/// `pressed` is a mask of the left, right and middle virtual keys.
+pub fn release_mouse_buttons(ext: &mut Ext, popup: u32, pressed: u32) -> Result<bool, String> {
+    let Some((hwnd, target)) = window(ext, popup)
+        .map(|target| (popup, target))
+        .or_else(|| {
+            let hwnd = presented_window(ext)?;
+            Some((hwnd, window(ext, hwnd)?))
+        })
+    else {
+        return Ok(false);
+    };
+    let mut queued = false;
+    for (key, flag) in [(1, 0x0004), (2, 0x0010), (4, 0x0040)] {
+        if pressed & key != 0 || !ext.get_or_default::<Held>().0.contains(&key) {
+            continue;
+        }
+        push(
+            ext,
+            target.context,
+            Event::Input(Input {
+                hwnd,
+                mask: QS_MOUSEBUTTON,
+                words: [0, 0, 0, 0, flag, 0, 0],
+            }),
+        )?;
+        ext.get_mut::<Held>().0.remove(&key);
+        queued = true;
+    }
+    Ok(queued)
+}
+
 /// Type `text` into the presented window's thread, one UTF-16 unit per
 /// KEYEVENTF_UNICODE press. Returns how many characters were queued.
 pub fn text(ext: &mut Ext, text: &str) -> usize {

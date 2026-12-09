@@ -574,7 +574,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-UI-2 Popup input
 
-**Rule**: Host popup choices MUST click Wine's item rectangles, opening ancestor submenus in order. Cancellation MUST end Wine's menu loop. Wine MUST retain `TPM_RETURNCMD`, `TPM_NONOTIFY`, and menu notification behavior.
+**Rule**: Host popup choices MUST deliver consumed mouse releases before clicking Wine's item rectangles in ancestor order. Cancellation MUST deliver consumed mouse releases and end Wine's menu loop. Wine MUST retain `TPM_RETURNCMD`, `TPM_NONOTIFY`, and menu notification behavior.
 **Verification**: Test
 
 ### WINE-UI-3 Frame control

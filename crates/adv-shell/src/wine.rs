@@ -1367,6 +1367,15 @@ fn drive(
                     window::Event::Menu(event) => {
                         session.menu_event(event);
                     }
+                    #[cfg(target_os = "macos")]
+                    window::Event::PopupMouseButtons { window, pressed } => {
+                        session.release_mouse_buttons(window, pressed)?;
+                        for key in [1, 2, 4] {
+                            if pressed & key == 0 && keys.get(key) != 0 {
+                                keys.set(key, false);
+                            }
+                        }
+                    }
                     window::Event::Dialog(event) => {
                         session.dialog_event(event);
                     }

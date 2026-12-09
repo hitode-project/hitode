@@ -40,8 +40,8 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wp, LPARAM l
         AppendMenuW(menu, MF_STRING, 43, L"Other choice");
         ClientToScreen(window, &point);
         picked = TrackPopupMenuEx(menu, TPM_RETURNCMD, point.x, point.y, window, NULL);
-        printf("picked=%u initialized=%u commands=%u syscommands=%u\n",
-               picked, initialized, commands, syscommands);
+        printf("picked=%u initialized=%u commands=%u syscommands=%u right_down=%u\n",
+               picked, initialized, commands, syscommands, !!(GetAsyncKeyState(VK_RBUTTON) & 0x8000));
         initialized = 0;
         cancelled = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY,
                                      point.x, point.y, window, NULL);

@@ -1635,6 +1635,14 @@ impl Session {
         if self.poke().is_ok() { released } else { 0 }
     }
 
+    /// Deliver releases consumed by the host popup before answering it.
+    pub fn release_mouse_buttons(&mut self, popup: u32, pressed: u32) -> Result<(), String> {
+        if adv_drv::user::input::release_mouse_buttons(&mut self.machine.ext, popup, pressed)? {
+            self.poke()?;
+        }
+        Ok(())
+    }
+
     /// Ask the presented window to close.
     pub fn close(&mut self) -> bool {
         let queued = project::close(&mut self.machine.ext);
