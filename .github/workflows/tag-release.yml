@@ -1,0 +1,58 @@
+# Tags a version-bump merge on master as vX.Y.Z and dispatches the Release
+# workflow on that tag so the release environment's v* tag policy applies.
+name: Tag Release
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - Cargo.toml
+      - apps/adv-launcher/package.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: tag and dispatch release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Tag version and dispatch Release workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cargo_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          pkg_ver=$(python3 -c 'import json; print(json.load(open("apps/adv-launcher/package.json"))["version"])')
+          if [[ "$cargo_ver" != "$pkg_ver" ]]; then
+            echo "Version mismatch: Cargo.toml=$cargo_ver, package.json=$pkg_ver"
+            exit 1
+          fi
+          if [[ ! "$cargo_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected version format: $cargo_ver"
+            exit 1
+          fi
+          tag="v$cargo_ver"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "Tag $tag already exists; skipping."
+            exit 0
+          fi
+          echo "Creating tag $tag at $GITHUB_SHA"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" \
+            -f sha="$GITHUB_SHA"
+          echo "Dispatching release.yml for $tag"
+          gh workflow run release.yml -R "$GITHUB_REPOSITORY" \
+            --ref "$tag" -f tag="$tag" -f platform=all
