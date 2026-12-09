@@ -122,7 +122,7 @@ impl PollProgress {
 
     /// Its last interval read a clock, so the next tick may change it.
     #[cfg(test)]
-    fn reads_clock(&self) -> bool {
+    pub(crate) fn reads_clock(&self) -> bool {
         self.read_clock
     }
 

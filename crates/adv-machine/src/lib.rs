@@ -2068,6 +2068,20 @@ impl Dispatch<'_> {
             )));
         }
         let t0 = self.sys.stats.start();
+        // Flush any observations from earlier direct bodies in this run so they
+        // never mask or leak into the host call about to execute.
+        {
+            let context = &mut self.sys.contexts[self.sys.current as usize];
+            if context.services.new_work.replace(false) {
+                context.progress.new_work();
+            }
+            if context.services.clock_read.replace(false) {
+                context.progress.read_clock();
+            }
+            if context.services.peeked.replace(false) {
+                context.progress.saw_event();
+            }
+        }
         self.sys.poll_observed = None;
         let out = (f.handler)(&mut Env {
             context: self.sys.current,
