@@ -335,39 +335,42 @@ fn finish(env: &mut Env<'_>, state: State) -> Outcome {
 }
 
 fn step_mesh(env: &mut Env<'_>, mut state: State) -> Outcome {
-    while state.index < state.meshes.len() {
+    if state.index < state.meshes.len() {
         let (mesh_ptr, world) = state.meshes[state.index];
         state.index += 1;
         let Ok(vtbl) = env.cpu.read_u32(mesh_ptr) else {
-            continue;
+            return Outcome::Return(D3DERR_INVALIDCALL);
         };
         let Ok(get_num_vertices) = env.cpu.read_u32(vtbl + VTBL_GET_NUM_VERTICES * 4) else {
-            continue;
+            return Outcome::Return(D3DERR_INVALIDCALL);
         };
         if get_num_vertices == 0 {
-            continue;
+            return Outcome::Return(D3DERR_INVALIDCALL);
         }
         return Outcome::call(get_num_vertices, [mesh_ptr], move |env, result| {
             let num_vertices = result.value() as usize;
-            if num_vertices == 0 || num_vertices > MAX_VERTICES_PER_MESH {
+            if num_vertices == 0 {
                 return step_mesh(env, state);
             }
+            if num_vertices > MAX_VERTICES_PER_MESH {
+                return Outcome::Return(D3DERR_INVALIDCALL);
+            }
             let Ok(get_stride) = env.cpu.read_u32(vtbl + VTBL_GET_NUM_BYTES_PER_VERTEX * 4) else {
-                return step_mesh(env, state);
+                return Outcome::Return(D3DERR_INVALIDCALL);
             };
             if get_stride == 0 {
-                return step_mesh(env, state);
+                return Outcome::Return(D3DERR_INVALIDCALL);
             }
             Outcome::call(get_stride, [mesh_ptr], move |env, result| {
                 let stride = result.value() as usize;
                 if stride < 12 {
-                    return step_mesh(env, state);
+                    return Outcome::Return(D3DERR_INVALIDCALL);
                 }
                 let Ok(lock_vb) = env.cpu.read_u32(vtbl + VTBL_LOCK_VERTEX_BUFFER * 4) else {
-                    return step_mesh(env, state);
+                    return Outcome::Return(D3DERR_INVALIDCALL);
                 };
                 if lock_vb == 0 {
-                    return step_mesh(env, state);
+                    return Outcome::Return(D3DERR_INVALIDCALL);
                 }
                 let out_ptr = state.out_radius;
                 Outcome::call(
@@ -377,8 +380,9 @@ fn step_mesh(env: &mut Env<'_>, mut state: State) -> Outcome {
                         let hr = result.value() as i32;
                         if hr < 0 {
                             let _ = env.cpu.write(state.out_radius, &state.saved_radius_word);
-                            return step_mesh(env, state);
+                            return Outcome::Return(hr as u32);
                         }
+                        let mut read_ok = false;
                         if let Ok(vb_ptr) = env.cpu.read_u32(state.out_radius)
                             && vb_ptr != 0
                             && let Some(total_bytes) = num_vertices.checked_mul(stride)
@@ -398,17 +402,24 @@ fn step_mesh(env: &mut Env<'_>, mut state: State) -> Outcome {
                                     );
                                     state.points.push(transform_point([x, y, z], &world));
                                 }
+                                read_ok = true;
                             }
                         }
                         let _ = env.cpu.write(state.out_radius, &state.saved_radius_word);
                         let Ok(unlock_vb) = env.cpu.read_u32(vtbl + VTBL_UNLOCK_VERTEX_BUFFER * 4)
                         else {
-                            return step_mesh(env, state);
+                            return Outcome::Return(D3DERR_INVALIDCALL);
                         };
                         if unlock_vb == 0 {
-                            return step_mesh(env, state);
+                            return Outcome::Return(D3DERR_INVALIDCALL);
                         }
-                        Outcome::call(unlock_vb, [mesh_ptr], move |env, _| step_mesh(env, state))
+                        Outcome::call(unlock_vb, [mesh_ptr], move |env, _| {
+                            if !read_ok {
+                                Outcome::Return(D3DERR_INVALIDCALL)
+                            } else {
+                                step_mesh(env, state)
+                            }
+                        })
                     },
                 )
             })

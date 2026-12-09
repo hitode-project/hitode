@@ -281,8 +281,8 @@ fn is_shader_type(bytes: &[u8]) -> bool {
 /// 2. Lower top-level `(PixelShader|VertexShader) Arr[N] = { compile ..., ... };`
 ///    arrays (unsupported by Wine 11 `vkd3d-shader`) by removing the array
 ///    declaration and inlining its element at each `(Arr[idx])` / `Arr[idx]`
-///    use (selecting `elems[c]` for a constant index `c`, or `elems[0]` for a
-///    dynamic index).
+///    use when `idx` resolves to an in-bounds literal or declared top-level
+///    integer default value (refusing out-of-bounds or unknown expressions).
 /// 3. Specialize `compile <profile> Func(const_arg, ...)` calls whose target
 ///    function takes trailing `uniform` parameters: Wine 11 `vkd3d-shader`'s
 ///    `prepend_uniform_copy` prevents `unroll_loops` from folding those
@@ -319,12 +319,15 @@ pub(super) fn sanitize_fx_source(src: &[u8]) -> Option<Vec<u8>> {
 
 /// Strip `: <SEMANTIC>` annotations from top-level uniform variable
 /// declarations (preserving `: register(...)`, `: packoffset(...)`, struct
-/// fields, function parameters, and function return semantics).
+/// fields, function parameters, function return semantics, global initializers,
+/// and `< ... >` annotations).
 fn strip_fx_global_semantics(src: &[u8]) -> Option<Vec<u8>> {
     let tokens = tokenize_hlsl(src);
     let mut removals: Vec<(usize, usize)> = Vec::new();
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut in_initializer = false;
     for (i, &tok) in tokens.iter().enumerate() {
         match tok.kind {
             TokenKind::LBrace => {
@@ -333,6 +336,10 @@ fn strip_fx_global_semantics(src: &[u8]) -> Option<Vec<u8>> {
             }
             TokenKind::RBrace => {
                 brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    in_initializer = false;
+                    angle_depth = 0;
+                }
                 continue;
             }
             TokenKind::LParen => {
@@ -343,10 +350,31 @@ fn strip_fx_global_semantics(src: &[u8]) -> Option<Vec<u8>> {
                 paren_depth = paren_depth.saturating_sub(1);
                 continue;
             }
+            TokenKind::Semicolon if brace_depth == 0 && paren_depth == 0 && angle_depth == 0 => {
+                in_initializer = false;
+                continue;
+            }
+            TokenKind::Eq if brace_depth == 0 && paren_depth == 0 && angle_depth == 0 => {
+                in_initializer = true;
+                continue;
+            }
+            TokenKind::Other if brace_depth == 0 && paren_depth == 0 && !in_initializer => {
+                let text = &src[tok.start..tok.end];
+                if text == b"<" {
+                    angle_depth += 1;
+                    continue;
+                }
+                if text == b">" {
+                    angle_depth = angle_depth.saturating_sub(1);
+                    continue;
+                }
+            }
             _ => {}
         }
         if brace_depth == 0
             && paren_depth == 0
+            && angle_depth == 0
+            && !in_initializer
             && tok.kind == TokenKind::Other
             && &src[tok.start..tok.end] == b":"
             && i > 0
@@ -652,6 +680,25 @@ fn parse_uniform_param(param: &[u8]) -> Option<UniformParam> {
     })
 }
 
+fn flatten_single_line(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut bi = 0;
+    while bi < bytes.len() {
+        if bytes[bi] == b'/' && bi + 1 < bytes.len() && bytes[bi + 1] == b'/' {
+            bi += 2;
+            while bi < bytes.len() && bytes[bi] != b'\n' {
+                bi += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        let b = bytes[bi];
+        out.push(if b == b'\n' || b == b'\r' { b' ' } else { b });
+        bi += 1;
+    }
+    out
+}
+
 fn specialize_fx_compile_uniform_args(src: &[u8]) -> Option<Vec<u8>> {
     let tokens = tokenize_hlsl(src);
 
@@ -659,6 +706,7 @@ fn specialize_fx_compile_uniform_args(src: &[u8]) -> Option<Vec<u8>> {
         name: Vec<u8>,
         insert_pos: usize,
         ret_type: Vec<u8>,
+        ret_semantic: Vec<u8>,
         params: Vec<Vec<u8>>,
         body: Vec<u8>,
     }
@@ -724,10 +772,14 @@ fn specialize_fx_compile_uniform_args(src: &[u8]) -> Option<Vec<u8>> {
                     if bdepth == 0 {
                         let rbrace = m - 1;
                         let params = split_paren_items(src, &tokens, t + 3, rparen);
+                        let ret_semantic =
+                            flatten_single_line(&src[tokens[rparen].end..tokens[body_tok].start]);
+                        let ret_semantic = ret_semantic.trim_ascii().to_vec();
                         funcs.push(FuncDef {
                             name: src[tokens[t + 1].start..tokens[t + 1].end].to_vec(),
                             insert_pos: tokens[t].start,
                             ret_type: src[tokens[t].start..tokens[t].end].to_vec(),
+                            ret_semantic,
                             params,
                             body: src[tokens[body_tok].start + 1..tokens[rbrace].start].to_vec(),
                         });
@@ -797,7 +849,12 @@ fn specialize_fx_compile_uniform_args(src: &[u8]) -> Option<Vec<u8>> {
                             }
                             def.extend_from_slice(p);
                         }
-                        def.extend_from_slice(b") { ");
+                        def.push(b')');
+                        if !func.ret_semantic.is_empty() {
+                            def.push(b' ');
+                            def.extend_from_slice(&func.ret_semantic);
+                        }
+                        def.extend_from_slice(b" { ");
                         for (u, arg) in uniforms.iter().zip(&args) {
                             def.extend_from_slice(b"const ");
                             def.extend_from_slice(&u.ty);
@@ -810,23 +867,7 @@ fn specialize_fx_compile_uniform_args(src: &[u8]) -> Option<Vec<u8>> {
                         // Flatten body to a single line (stripping `//` line
                         // comments so they do not swallow subsequent code) so
                         // later line numbers remain stable.
-                        let mut bi = 0;
-                        while bi < func.body.len() {
-                            if func.body[bi] == b'/'
-                                && bi + 1 < func.body.len()
-                                && func.body[bi + 1] == b'/'
-                            {
-                                bi += 2;
-                                while bi < func.body.len() && func.body[bi] != b'\n' {
-                                    bi += 1;
-                                }
-                                def.push(b' ');
-                                continue;
-                            }
-                            let b = func.body[bi];
-                            def.push(if b == b'\n' || b == b'\r' { b' ' } else { b });
-                            bi += 1;
-                        }
+                        def.extend_from_slice(&flatten_single_line(&func.body));
                         def.extend_from_slice(b" } ");
                         insertions.push((func.insert_pos, def));
                         edits.push((
@@ -910,8 +951,85 @@ fn split_array_elements(
     elems
 }
 
+fn is_int_scalar_type(bytes: &[u8]) -> bool {
+    bytes.eq_ignore_ascii_case(b"int")
+        || bytes.eq_ignore_ascii_case(b"uint")
+        || bytes.eq_ignore_ascii_case(b"dword")
+}
+
+/// Collect top-level integer variable default values (`[static] [const] int name [= N];`).
+/// Uninitialized HLSL globals default to `0`.
+fn collect_top_level_int_defaults(
+    src: &[u8],
+    tokens: &[Token],
+) -> std::collections::HashMap<Vec<u8>, usize> {
+    let mut defaults = std::collections::HashMap::new();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut t = 0usize;
+    while t < tokens.len() {
+        match tokens[t].kind {
+            TokenKind::LBrace => {
+                brace_depth += 1;
+                t += 1;
+                continue;
+            }
+            TokenKind::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                t += 1;
+                continue;
+            }
+            TokenKind::LParen => {
+                paren_depth += 1;
+                t += 1;
+                continue;
+            }
+            TokenKind::RParen => {
+                paren_depth = paren_depth.saturating_sub(1);
+                t += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if brace_depth == 0
+            && paren_depth == 0
+            && tokens[t].kind == TokenKind::Ident
+            && is_int_scalar_type(&src[tokens[t].start..tokens[t].end])
+            && t + 2 < tokens.len()
+            && tokens[t + 1].kind == TokenKind::Ident
+        {
+            let name = src[tokens[t + 1].start..tokens[t + 1].end].to_vec();
+            match tokens[t + 2].kind {
+                TokenKind::Semicolon => {
+                    defaults.insert(name, 0);
+                    t += 3;
+                    continue;
+                }
+                TokenKind::Eq
+                    if t + 4 < tokens.len() && tokens[t + 4].kind == TokenKind::Semicolon =>
+                {
+                    if let Ok(val) =
+                        std::str::from_utf8(&src[tokens[t + 3].start..tokens[t + 3].end])
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .ok_or(())
+                    {
+                        defaults.insert(name, val);
+                    }
+                    t += 5;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        t += 1;
+    }
+    defaults
+}
+
 fn lower_fx_shader_arrays(src: &[u8]) -> Option<Vec<u8>> {
     let tokens = tokenize_hlsl(src);
+    let int_defaults = collect_top_level_int_defaults(src, &tokens);
     // Collect top-level shader array declarations:
     // (VertexShader|PixelShader) <name> [ <size> ] = { <elems...> } ;
     struct ShaderArray {
@@ -1040,13 +1158,23 @@ fn lower_fx_shader_arrays(src: &[u8]) -> Option<Vec<u8>> {
                 tokens[rbr_tok].end
             };
             let chosen = if rbr_tok == idx + 3 {
-                std::str::from_utf8(&src[tokens[idx + 2].start..tokens[idx + 2].end])
+                let idx_bytes = &src[tokens[idx + 2].start..tokens[idx + 2].end];
+                let resolved_index = std::str::from_utf8(idx_bytes)
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .and_then(|i| arr.elems.get(i))
-                    .unwrap_or(&arr.elems[0])
+                    .or_else(|| {
+                        (tokens[idx + 2].kind == TokenKind::Ident)
+                            .then(|| int_defaults.get(idx_bytes).copied())
+                            .flatten()
+                    });
+                let Some(elem) = resolved_index.and_then(|i| arr.elems.get(i)) else {
+                    all_valid = false;
+                    break;
+                };
+                elem
             } else {
-                &arr.elems[0]
+                all_valid = false;
+                break;
             };
             arr_edits.push((span_start, span_end, chosen.clone()));
         }
@@ -1226,13 +1354,46 @@ technique t0 {
         let sanitized = sanitize_fx_source(src).expect("should lower shader array and specialize");
         let text = std::str::from_utf8(&sanitized).unwrap();
         assert!(!text.contains("vsArray"));
-        assert!(text.contains("const int NumBones = 1;"));
+        assert!(text.contains("const int NumBones = 3;"));
         assert!(text.contains("VertexShader = compile vs_2_0 __hitode_spec_VShade_0();"));
         assert_eq!(
             src.iter().filter(|&&b| b == b'\n').count(),
             sanitized.iter().filter(|&&b| b == b'\n').count(),
             "line count must be preserved"
         );
+    }
+
+    #[test]
+    fn shader_array_refuses_oob_and_unknown_indices() {
+        let oob = b"\
+VertexShader vsArray[2] = { compile vs_2_0 V0(), compile vs_2_0 V1() };
+technique t0 { pass p0 { VertexShader = (vsArray[5]); } }
+";
+        assert!(lower_fx_shader_arrays(oob).is_none());
+
+        let expr = b"\
+VertexShader vsArray[2] = { compile vs_2_0 V0(), compile vs_2_0 V1() };
+technique t0 { pass p0 { VertexShader = (vsArray[a + b]); } }
+";
+        assert!(lower_fx_shader_arrays(expr).is_none());
+    }
+
+    #[test]
+    fn specialize_preserves_entry_return_semantic() {
+        let src = b"\
+float4 PS_Main(float2 uv : TEXCOORD0, uniform int mode) : COLOR0 {
+    return float4(uv, mode, 1);
+}
+technique t0 {
+    pass p0 {
+        PixelShader = compile ps_2_0 PS_Main(2);
+    }
+}
+";
+        let sanitized = sanitize_fx_source(src).expect("should specialize pixel shader");
+        let text = std::str::from_utf8(&sanitized).unwrap();
+        assert!(text.contains("float4 __hitode_spec_PS_Main_0(float2 uv : TEXCOORD0) : COLOR0 {"));
+        assert!(text.contains("const int mode = 2;"));
     }
 
     #[test]
@@ -1275,6 +1436,7 @@ technique Blur {
 float4x4 g_mWorld : WORLD;
 float4x3 mWorldMatrixArray[26] : WORLDMATRIXARRAY;
 float4 MaterialAmbient : MATERIALAMBIENT = {0.1f, 0.1f, 0.1f, 1.0f};
+float4 g_v = FLAG ? A : B;
 sampler s0 : register(s0);
 struct VS_IN { float4 Pos : POSITION; };
 float4 PS(float2 uv : TEXCOORD0) : COLOR { return float4(uv, 0, 1); }
@@ -1284,6 +1446,7 @@ float4 PS(float2 uv : TEXCOORD0) : COLOR { return float4(uv, 0, 1); }
         assert!(!text.contains(": WORLD"));
         assert!(!text.contains(": WORLDMATRIXARRAY"));
         assert!(!text.contains(": MATERIALAMBIENT"));
+        assert!(text.contains("float4 g_v = FLAG ? A : B;"));
         assert!(text.contains("sampler s0 : register(s0);"));
         assert!(text.contains("float4 Pos : POSITION;"));
         assert!(text.contains("float2 uv : TEXCOORD0) : COLOR"));

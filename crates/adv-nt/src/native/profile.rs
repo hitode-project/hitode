@@ -24,7 +24,14 @@ const TEB_LAST_ERROR: u32 = 0x34;
 const PEB_PROCESS_PARAMETERS: u32 = 0x10;
 /// `RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath` (`UNICODE_STRING`) on i386.
 const PARAMS_CURRENT_DIRECTORY: u32 = 0x24;
+const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+/// Distinct non-Win32 sentinels written to `TEB.LastError` across a cache-miss
+/// trampoline call so we can distinguish "Wine preserved LastError" from
+/// "Wine explicitly called SetLastError with the same value".
+const LAST_ERROR_SENTINEL_A: u32 = 0x5E47_19E1;
+const LAST_ERROR_SENTINEL_B: u32 = 0x5E47_19E2;
 
 const MAX_STR_BYTES: usize = 1024;
 const MAX_OUT_CHARS: u32 = 4096;
@@ -328,6 +335,66 @@ fn resolve_cwd_for_filename(env: &Env<'_>, filename: Option<&[u8]>, wide: bool) 
     }
 }
 
+fn pick_sentinel(err_before: u32) -> u32 {
+    if err_before == LAST_ERROR_SENTINEL_A {
+        LAST_ERROR_SENTINEL_B
+    } else {
+        LAST_ERROR_SENTINEL_A
+    }
+}
+
+/// Only cache results whose `LastError` reflects deterministic success or a
+/// missing file/path/key. Transient open failures such as
+/// `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33), or
+/// `ERROR_ACCESS_DENIED` (5) must never be memoized because closing an
+/// exclusive handle does not bump `file::probe_revision()`.
+fn is_cacheable_error(written_error: Option<u32>) -> bool {
+    matches!(
+        written_error,
+        None | Some(ERROR_SUCCESS) | Some(ERROR_FILE_NOT_FOUND) | Some(ERROR_PATH_NOT_FOUND)
+    )
+}
+
+fn prepare_last_error_probe(env: &mut Env<'_>) -> Option<(u32, u32)> {
+    let addr = env.ctx().teb.checked_add(TEB_LAST_ERROR)?;
+    let err_before = env.cpu.read_u32(addr).ok()?;
+    let sentinel = pick_sentinel(err_before);
+    env.cpu.write_u32(addr, sentinel).ok()?;
+    Some((err_before, sentinel))
+}
+
+/// Restores `TEB.LastError` if Wine left our sentinel untouched, and returns
+/// `(cacheable, written_last_error)`.
+fn finish_last_error_probe(env: &mut Env<'_>, probe: Option<(u32, u32)>) -> (bool, Option<u32>) {
+    let Some((err_before, sentinel)) = probe else {
+        return (false, None);
+    };
+    let Some(addr) = env.ctx().teb.checked_add(TEB_LAST_ERROR) else {
+        return (false, None);
+    };
+    let Ok(err_after) = env.cpu.read_u32(addr) else {
+        return (false, None);
+    };
+    if err_after == sentinel {
+        let _ = env.cpu.write_u32(addr, err_before);
+        (true, None)
+    } else {
+        (is_cacheable_error(Some(err_after)), Some(err_after))
+    }
+}
+
+fn restore_last_error_probe(env: &mut Env<'_>, probe: Option<(u32, u32)>) {
+    let Some((err_before, sentinel)) = probe else {
+        return;
+    };
+    let Some(addr) = env.ctx().teb.checked_add(TEB_LAST_ERROR) else {
+        return;
+    };
+    if env.cpu.read_u32(addr).ok() == Some(sentinel) {
+        let _ = env.cpu.write_u32(addr, err_before);
+    }
+}
+
 fn get_private_profile_int(env: &mut Env<'_>, kind: QueryKind) -> Outcome {
     let wide = kind == QueryKind::IntW;
     let section_ptr = env.arg(0);
@@ -380,16 +447,14 @@ fn get_private_profile_int(env: &mut Env<'_>, kind: QueryKind) -> Outcome {
     let Some(trampoline) = super::trampoline_for(env) else {
         return super::resume_original(env);
     };
-    let err_before = env.cpu.read_u32(env.ctx().teb + TEB_LAST_ERROR).ok();
+    let last_error_probe = prepare_last_error_probe(env);
     Outcome::call(
         trampoline,
         [section_ptr, key_ptr, default_int, filename_ptr],
         move |env, resume| match resume {
             Resume::Returned(ret) => {
-                if current_revision() == rev {
-                    let err_after = env.cpu.read_u32(env.ctx().teb + TEB_LAST_ERROR).ok();
-                    let last_error =
-                        err_after.filter(|&a| Some(a) != err_before || a == ERROR_FILE_NOT_FOUND);
+                let (cacheable, last_error) = finish_last_error_probe(env, last_error_probe);
+                if cacheable && current_revision() == rev {
                     env.ext.get_or_default::<ProfileCache>().insert(
                         rev,
                         cache_key,
@@ -402,7 +467,10 @@ fn get_private_profile_int(env: &mut Env<'_>, kind: QueryKind) -> Outcome {
                 }
                 Outcome::Return(ret)
             }
-            _ => Outcome::Return(default_int),
+            _ => {
+                restore_last_error_probe(env, last_error_probe);
+                Outcome::Return(default_int)
+            }
         },
     )
 }
@@ -481,7 +549,7 @@ fn get_private_profile_string(env: &mut Env<'_>, kind: QueryKind) -> Outcome {
     let Some(trampoline) = super::trampoline_for(env) else {
         return super::resume_original(env);
     };
-    let err_before = env.cpu.read_u32(env.ctx().teb + TEB_LAST_ERROR).ok();
+    let last_error_probe = prepare_last_error_probe(env);
     Outcome::call(
         trampoline,
         [
@@ -494,14 +562,12 @@ fn get_private_profile_string(env: &mut Env<'_>, kind: QueryKind) -> Outcome {
         ],
         move |env, resume| match resume {
             Resume::Returned(ret) => {
-                if current_revision() == rev {
+                let (cacheable, last_error) = finish_last_error_probe(env, last_error_probe);
+                if cacheable && current_revision() == rev {
                     let units = (ret as usize).saturating_add(1).min(out_size as usize);
                     let byte_len = units * unit;
                     let mut data = vec![0u8; byte_len];
                     if env.cpu.read(out_buf, &mut data).is_ok() {
-                        let err_after = env.cpu.read_u32(env.ctx().teb + TEB_LAST_ERROR).ok();
-                        let last_error = err_after
-                            .filter(|&a| Some(a) != err_before || a == ERROR_FILE_NOT_FOUND);
                         env.ext.get_or_default::<ProfileCache>().insert(
                             rev,
                             cache_key,
@@ -515,7 +581,10 @@ fn get_private_profile_string(env: &mut Env<'_>, kind: QueryKind) -> Outcome {
                 }
                 Outcome::Return(ret)
             }
-            _ => Outcome::Return(0),
+            _ => {
+                restore_last_error_probe(env, last_error_probe);
+                Outcome::Return(0)
+            }
         },
     )
 }
@@ -650,5 +719,24 @@ mod tests {
         );
         assert_eq!(cache.get(rev, &key_a).map(|e| e.result), Some(42));
         assert!(cache.get(rev, &key_b).is_none());
+    }
+
+    #[test]
+    fn cache_rejects_transient_open_errors_and_uses_distinct_sentinels() {
+        assert!(is_cacheable_error(None));
+        assert!(is_cacheable_error(Some(ERROR_SUCCESS)));
+        assert!(is_cacheable_error(Some(ERROR_FILE_NOT_FOUND)));
+        assert!(is_cacheable_error(Some(ERROR_PATH_NOT_FOUND)));
+
+        // Transient / permission failures must not be cached.
+        assert!(!is_cacheable_error(Some(5))); // ERROR_ACCESS_DENIED
+        assert!(!is_cacheable_error(Some(32))); // ERROR_SHARING_VIOLATION
+        assert!(!is_cacheable_error(Some(33))); // ERROR_LOCK_VIOLATION
+
+        // Sentinel must never collide with the caller's pre-existing LastError.
+        assert_ne!(pick_sentinel(0), 0);
+        assert_ne!(pick_sentinel(ERROR_FILE_NOT_FOUND), ERROR_FILE_NOT_FOUND);
+        assert_ne!(pick_sentinel(LAST_ERROR_SENTINEL_A), LAST_ERROR_SENTINEL_A);
+        assert_ne!(pick_sentinel(LAST_ERROR_SENTINEL_B), LAST_ERROR_SENTINEL_B);
     }
 }
