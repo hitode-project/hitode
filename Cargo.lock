@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "adv-abi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-abi-macros",
  "adv-cpu",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "adv-abi-macros"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "adv-cpu"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-cpu-a64",
  "adv-sync",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "adv-cpu-a64"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-cpu-core",
  "adv-sync",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "adv-cpu-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-sync",
  "cc",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "adv-device"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-device",
  "adv-display",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "adv-display"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-gpu",
  "arrayvec",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "adv-drv"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-abi",
  "adv-cpu",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "adv-dx"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-abi",
  "adv-cpu",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "adv-gpu"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "arrayvec",
  "ash",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "adv-jit-helper"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "idevice",
  "objc2",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "adv-launcher"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-gpu",
  "adv-report",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "adv-machine"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-abi",
  "adv-cpu",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "adv-nt"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-cpu",
  "adv-device",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "adv-os"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-abi",
  "adv-cpu",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "adv-pe"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-samples",
  "serde_json",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "adv-report"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-pe",
  "libc",
@@ -348,14 +348,14 @@ dependencies = [
 
 [[package]]
 name = "adv-samples"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-pe",
 ]
 
 [[package]]
 name = "adv-shell"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-device",
  "adv-display",
@@ -382,14 +382,14 @@ dependencies = [
 
 [[package]]
 name = "adv-sync"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "adv-unicorn"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-cpu",
  "unicorn-engine",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "adv-unix"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "adv-abi",
  "adv-cpu",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "adv-wineserver"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "cc",
  "corosensei",
@@ -5341,7 +5341,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sign-update"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -5981,7 +5981,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-storage"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
