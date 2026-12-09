@@ -492,8 +492,10 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 
 ### WINE-GFX-4 Window surfaces
 
-**Rule**: The driver MUST give each window except the desktop a window surface over pixels it owns, wrapped by `NtGdiDdDDICreateDCFromMemory`. A flush of the base window MUST present its content in those pixels without copying them; other windows follow WINE-GFX-10.
+**Rule**: The driver MUST give each window except the desktop a window surface over pixels it owns, wrapped by `NtGdiDdDDICreateDCFromMemory`. Bound base flushes MUST present without copying, and binding a drawn replacement MUST present the whole base. When redraw is enabled, replacing a bound surface MUST invalidate the window and its children.
 **Verification**: Test
+
+Other windows follow WINE-GFX-10.
 
 ### WINE-GFX-5 In-process desktop
 

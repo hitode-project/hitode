@@ -45,12 +45,16 @@ const CLIENT_RECT: u32 = 16;
 const VISIBLE_RECT: u32 = 32;
 const SWP_NOMOVE: u32 = 0x2;
 const SWP_NOZORDER: u32 = 0x4;
+const SWP_NOREDRAW: u32 = 0x8;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 const HWND_BOTTOM: u32 = 1;
 const GWL_STYLE: u32 = -16i32 as u32;
 const SWP_SHOWWINDOW: u32 = 0x40;
 const SWP_HIDEWINDOW: u32 = 0x80;
+const RDW_INVALIDATE: u32 = 0x0001;
+const RDW_ERASE: u32 = 0x0004;
+const RDW_ALLCHILDREN: u32 = 0x0080;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const DESKTOP_CLASS_ATOM: u32 = 32769;
 /// WS_POPUP, WS_CLIPSIBLINGS and WS_CLIPCHILDREN, as explorer creates them.
@@ -70,6 +74,8 @@ pub struct Window {
     pub origin: (i32, i32),
     /// The window rectangle, in the same coordinates as `client`.
     pub outer: [i32; 4],
+    /// The driver surface bound by win32u, or zero for an unbacked window.
+    surface: u32,
     parent: u32,
     /// A top-level window's style.
     style: u32,
@@ -426,6 +432,7 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
     if is_desktop(env, hwnd) {
         return Outcome::Return(0);
     }
+    let surface = env.arg(5);
     let (outer, client, extent) = match (
         read_rect(env, rects),
         read_rect(env, rects + CLIENT_RECT),
@@ -445,6 +452,11 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
     window.client = client;
     window.extent = extent;
     window.outer = outer;
+    let repaint = window.surface != 0
+        && surface != 0
+        && window.surface != surface
+        && flags & SWP_NOREDRAW == 0;
+    window.surface = surface;
     if flags & SWP_SHOWWINDOW != 0 {
         window.visible = true;
     }
@@ -503,6 +515,19 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
                 project::close_when_ready(env.ext);
                 if let Err(error) = surface::compose(env, None) {
                     return Outcome::Fail(error);
+                }
+                // Win32u preserves overlapping pixels, which can include an
+                // obsolete child window. Ask the guest to repaint the surface.
+                if repaint {
+                    return match win32u(env, "NtUserRedrawWindow") {
+                        Ok(redraw) => Outcome::call_aligned(
+                            env,
+                            redraw,
+                            [hwnd, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN],
+                            move |env, _| shown(env),
+                        ),
+                        Err(error) => Outcome::Fail(error),
+                    };
                 }
                 shown(env)
             })

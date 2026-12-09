@@ -478,13 +478,14 @@ pub(super) fn plane(ext: &Ext, hwnd: u32) -> Option<[i32; 4]> {
         .map(|&(_, rect)| rect)
 }
 
-/// The address of `hwnd`'s surface, if it has been drawn.
+/// The surface win32u bound to `hwnd`, if it has been drawn.
 fn drawn_surface(ext: &Ext, hwnd: u32) -> Option<u32> {
+    let address = window(ext, hwnd)?.surface;
     ext.get::<Surfaces>()
         .0
-        .iter()
-        .find(|(_, surface)| surface.hwnd == hwnd && surface.drawn)
-        .map(|(&address, _)| address)
+        .get(&address)
+        .filter(|surface| surface.hwnd == hwnd && surface.drawn)
+        .map(|_| address)
 }
 
 /// Place every window by one rule (WINE-GFX-10). The base is the largest
@@ -505,9 +506,10 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
     let base = ext
         .get::<Surfaces>()
         .0
-        .values()
-        .filter(|surface| surface.drawn)
-        .map(|surface| surface.hwnd)
+        .iter()
+        .filter_map(|(&address, surface)| {
+            (surface.drawn && window(ext, surface.hwnd)?.surface == address).then_some(surface.hwnd)
+        })
         .chain(current)
         .filter(|&hwnd| shows(ext, hwnd))
         .max_by_key(|&hwnd| {
@@ -519,36 +521,41 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
         env.ext.get_or_default::<Shown>().0.clear();
         return Ok(());
     };
+    let address = drawn_surface(env.ext, base);
     // Only a fresh draw into shared screen content transfers ownership.
     // Plane/geometry recomposition and nonclient dirt keep the current frame.
     if front == Some(base)
         && super::input::front_shares_gdi(env.ext)
-        && drawn.is_some_and(|(address, [left, top, right, bottom])| {
-            let surface = &env.ext.get::<Surfaces>().0[&address];
-            surface.hwnd == base
-                && client_part(surface, &window(env.ext, base).unwrap()).is_some_and(
-                    |(x, y, w, h)| {
-                        i64::from(left).max(i64::from(x)) < i64::from(right).min(i64::from(x + w))
-                            && i64::from(top).max(i64::from(y))
-                                < i64::from(bottom).min(i64::from(y + h))
-                    },
+        && drawn.is_some_and(|(at, [left, top, right, bottom])| {
+            Some(at) == address
+                && client_part(
+                    &env.ext.get::<Surfaces>().0[&at],
+                    &window(env.ext, base).unwrap(),
                 )
+                .is_some_and(|(x, y, w, h)| {
+                    i64::from(left).max(i64::from(x)) < i64::from(right).min(i64::from(x + w))
+                        && i64::from(top).max(i64::from(y))
+                            < i64::from(bottom).min(i64::from(y + h))
+                })
         })
     {
         super::input::front_released(env.ext, source.unwrap());
         front = None;
     }
-    // A new base presents whole; the current one presents what its flush changed.
-    // A front keeps its frame until a shared-content draw takes over.
-    let address = drawn_surface(env.ext, base).filter(|_| Some(base) != front);
-    let dirty = match drawn {
-        _ if Some(base) != current => Some([0, 0, i32::MAX, i32::MAX]),
-        Some((at, dirty)) if Some(at) == address => Some(dirty),
-        _ => None,
-    };
-    let view = match (address, dirty) {
-        (Some(address), Some(dirty)) => attach(env, address, dirty)?,
-        _ => None,
+    let view = if let Some(address) = address.filter(|_| Some(base) != front) {
+        // Wine can flush the replacement before reporting its binding.
+        let surface = &env.ext.get::<Surfaces>().0[&address];
+        match drawn {
+            _ if Some(base) != current
+                || surface.view.is_none_or(|(id, ..)| Some(id) != source) =>
+            {
+                attach(env, address, [0, 0, i32::MAX, i32::MAX])?
+            }
+            Some((at, dirty)) if at == address => attach(env, address, dirty)?,
+            _ => None,
+        }
+    } else {
+        None
     };
     let moves = place_planes(env, base, drawn)?;
     let provider = *env.ext.get::<Provider>();
@@ -810,39 +817,138 @@ fn destroy(env: &mut Env<'_>) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use adv_cpu::backend::{Guest, Prot};
+    use adv_device::surface::{MemoryOperations, MemoryView};
+    use std::borrow::Cow;
+
+    fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
+        MemoryView::new(
+            cpu,
+            MemoryOperations {
+                read: |cpu, at, len| {
+                    let mut bytes = vec![0; len];
+                    cpu.read(at, &mut bytes).map_err(|e| e.to_string())?;
+                    Ok(Cow::Owned(bytes))
+                },
+                write: |cpu, at, bytes| cpu.write(at, bytes).map_err(|e| e.to_string()),
+                writable: |cpu, at, len| {
+                    adv_abi::guest::check_range(cpu, at, len as u32, Prot::WRITE)
+                        .map_err(|e| e.to_string())
+                },
+                copy: |cpu, src, dst, len| {
+                    cpu.copy_memory(src, dst, len).map_err(|e| e.to_string())
+                },
+            },
+        )
+    }
+
+    // spec: WINE-GFX-4
+    #[test]
+    fn surface_binding_presents_an_early_flush_and_ignores_a_retired_flush() {
+        use super::{Surface, Surfaces, compose, flush};
+        use crate::user::{Window, Windows, input::Presentation};
+        use adv_abi::{Outcome, Registry};
+        use adv_cpu::{JitCpu, backend::GuestExt};
+        use adv_device::surface::{PresentedFrames, Snapshot, SurfaceStore};
+        use adv_machine::{Clock, Machine, layout::PARK_ADDR};
+
+        let mut frames = PresentedFrames::new();
+        let mut m = Machine::new(
+            JitCpu::new(PARK_ADDR, false).unwrap(),
+            Registry::default(),
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let (hwnd, old, new) = (7, 0x2000, 0x2200);
+        let (old_pixels, new_pixels, bounds) = (0x410000, 0x410100, 0x410200);
+        m.cpu.map(old_pixels, 4096, Prot::RW).unwrap();
+        m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
+        let before = [0, 0, 255, 255].repeat(2 * 2);
+        let after = [0, 255, 0, 255].repeat(4 * 2);
+        m.cpu.write(old_pixels, &before).unwrap();
+        m.cpu.write(new_pixels, &after).unwrap();
+        // The new surface's early flush covers only part of its pixels.
+        for (i, side) in [0, 0, 2, 2].into_iter().enumerate() {
+            m.cpu.write_u32(bounds + i as u32 * 4, side).unwrap();
+        }
+        m.ext.insert(crate::Provider {
+            memory,
+            completed: |_, _| None,
+        });
+        m.ext
+            .insert(SurfaceStore::new(2, 2, 0x500000, 65536, Snapshot::default()).unwrap());
+        m.ext.get_or_default::<Presentation>();
+        m.ext.get_or_default::<Windows>().0.insert(
+            hwnd,
+            Window {
+                client: [0, 0, 2, 2],
+                extent: [0, 0, 2, 2],
+                visible: true,
+                surface: old,
+                ..Default::default()
+            },
+        );
+        for (address, pixels, width) in [(old, old_pixels, 2), (new, new_pixels, 4)] {
+            m.ext.get_or_default::<Surfaces>().0.insert(
+                address,
+                Surface {
+                    hwnd,
+                    pixels,
+                    width,
+                    height: 2,
+                    view: None,
+                    drawn: false,
+                    layered: false,
+                },
+            );
+        }
+        let old_flush = m
+            .spawn("old flush", PARK_ADDR, &[old, 0, bounds], 4096)
+            .unwrap();
+        let new_flush = m
+            .spawn("new flush", PARK_ADDR, &[new, 0, bounds], 4096)
+            .unwrap();
+        let flush_surface = |m: &mut Machine<JitCpu>, context| {
+            assert!(matches!(
+                m.visit_context(Some(context), flush).unwrap(),
+                Outcome::Return(1)
+            ));
+        };
+        flush_surface(&mut m, old_flush);
+        frames.update(m.ext.get_mut::<SurfaceStore>());
+        assert_eq!(m.ext.get::<SurfaceStore>().presenter.bgra, before);
+
+        flush_surface(&mut m, new_flush);
+        assert_eq!(m.ext.get::<SurfaceStore>().stats.presentations, 1);
+
+        let window = m.ext.get_mut::<Windows>().0.get_mut(&hwnd).unwrap();
+        window.surface = new;
+        window.client = [0, 0, 4, 2];
+        window.extent = window.client;
+        m.visit_context(None, |env| compose(env, None))
+            .unwrap()
+            .unwrap();
+        frames.update(m.ext.get_mut::<SurfaceStore>());
+        let frame = &m.ext.get::<SurfaceStore>().presenter;
+        assert_eq!((frame.width, frame.height), (4, 2));
+        assert_eq!(frame.bgra, after);
+        let presentations = m.ext.get::<SurfaceStore>().stats.presentations;
+
+        m.cpu.write(old_pixels, &[255; 16]).unwrap();
+        flush_surface(&mut m, old_flush);
+        frames.update(m.ext.get_mut::<SurfaceStore>());
+        let store = m.ext.get::<SurfaceStore>();
+        assert_eq!(store.stats.presentations, presentations);
+        assert_eq!(store.presenter.bgra, after);
+    }
+
     // spec: WINE-GFX-4 WINE-GFX-10 WINE-GFX-11
     #[test]
     fn fresh_base_content_resumes_after_front_presentation() {
         use adv_abi::{Env, Registry};
-        use adv_cpu::{
-            JitCpu,
-            backend::{Guest, Prot},
-        };
-        use adv_device::surface::{
-            MemoryOperations, MemoryView, PixelFormat, Snapshot, SurfaceStore,
-        };
+        use adv_cpu::JitCpu;
+        use adv_device::surface::{PixelFormat, Snapshot, SurfaceStore};
         use adv_machine::{Clock, Machine, layout::PARK_ADDR};
-        use std::borrow::Cow;
-        fn memory(cpu: &mut dyn Guest) -> MemoryView<'_, dyn Guest + '_> {
-            MemoryView::new(
-                cpu,
-                MemoryOperations {
-                    read: |cpu, at, len| {
-                        let mut bytes = vec![0; len];
-                        cpu.read(at, &mut bytes).map_err(|e| e.to_string())?;
-                        Ok(Cow::Owned(bytes))
-                    },
-                    write: |cpu, at, bytes| cpu.write(at, bytes).map_err(|e| e.to_string()),
-                    writable: |cpu, at, len| {
-                        adv_abi::guest::check_range(cpu, at, len as u32, Prot::WRITE)
-                            .map_err(|e| e.to_string())
-                    },
-                    copy: |cpu, src, dst, len| {
-                        cpu.copy_memory(src, dst, len).map_err(|e| e.to_string())
-                    },
-                },
-            )
-        }
         let mut m = Machine::new(
             JitCpu::new(PARK_ADDR, false).unwrap(),
             Registry::default(),
@@ -867,7 +973,7 @@ mod tests {
             .unwrap();
         frames.update(&mut store);
         m.ext.insert(store);
-        let hwnd = 7;
+        let (hwnd, address) = (7, 0x2000);
         m.ext.get_or_default::<super::super::Windows>().0.insert(
             hwnd,
             super::super::Window {
@@ -875,10 +981,10 @@ mod tests {
                 client: [0, 1, 4, 3],
                 extent: [0, 0, 4, 3],
                 origin: (0, 1),
+                surface: address,
                 ..Default::default()
             },
         );
-        let address = 0x2000;
         m.ext.get_or_default::<super::Surfaces>().0.insert(
             address,
             super::Surface {
@@ -985,7 +1091,7 @@ mod tests {
         let mut store = SurfaceStore::new(4, 2, 0x500000, 65536, Snapshot::default()).unwrap();
         store.set_exclusive_display_mode(true);
         m.ext.insert(store);
-        let hwnd = 9;
+        let (hwnd, address) = (9, 0x2200);
         m.ext.get_or_default::<super::super::Windows>().0.insert(
             hwnd,
             super::super::Window {
@@ -993,10 +1099,10 @@ mod tests {
                 client: [0, 0, 16, 8],
                 extent: [0, 0, 16, 8],
                 origin: (0, 0),
+                surface: address,
                 ..Default::default()
             },
         );
-        let address = 0x2200;
         m.ext.get_or_default::<super::Surfaces>().0.insert(
             address,
             super::Surface {
@@ -1101,6 +1207,7 @@ mod tests {
                 parent: base,
                 client: [0, 0, 800, 600],
                 extent: [0, 0, 800, 600],
+                surface: 0x2000,
                 ..Default::default()
             },
         );
@@ -1265,6 +1372,7 @@ mod tests {
                 origin: (0, 0),
                 client: [0, 0, 64, 4],
                 extent: [0, 0, 64, 4],
+                surface: address,
                 ..Default::default()
             },
         );
