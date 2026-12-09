@@ -139,8 +139,12 @@ struct Voice {
 struct Submitted {
     token: u32,
     descriptor: [u32; 9],
-    data: Vec<u8>,
+    data: SubmittedData,
     wma: Vec<u8>,
+}
+enum SubmittedData {
+    Owned(Vec<u8>),
+    LoopingPcm(Arc<device::LoopingPcm>),
 }
 #[derive(Clone, Copy)]
 enum Effect {
@@ -161,6 +165,7 @@ struct State {
     callbacks: VecDeque<device::Callback>,
     next_buffer: u32,
     next_generation: u64,
+    next_pcm_refresh: u64,
     pending_callbacks: VecDeque<device::Callback>,
     worker_started: bool,
 }
@@ -1780,13 +1785,24 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
             loop_begin = 0;
             loop_end = end;
         }
-        let buffer = device::Buffer::new(
+        let mut buffer = device::Buffer::new(
             samples,
             descriptor[8],
             [begin, end],
             [loop_begin, loop_end, loops],
             descriptor[0] & 0x40 != 0,
         );
+        let data = if loops != 0
+            && wma.is_empty()
+            && let Some(format) = voice
+                .decoder
+                .as_ref()
+                .and_then(device::SourceDecoder::pcm_format)
+        {
+            SubmittedData::LoopingPcm(buffer.share_looping_pcm(format, voice.channels))
+        } else {
+            SubmittedData::Owned(data)
+        };
         Ok(Some((
             voice.engine,
             buffer,
@@ -1856,13 +1872,20 @@ fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then)
             continue;
         };
         let prepared = (|| {
-            let data = alloc(env, record.data.len() as u32)?;
-            env.cpu
-                .write(data, &record.data)
-                .map_err(|e| e.to_string())?;
-            let desc = alloc(env, 44 + record.wma.len() as u32)?;
             let mut descriptor = record.descriptor;
-            descriptor[2] = data;
+            if let SubmittedData::Owned(bytes) = &record.data {
+                let data = alloc(env, bytes.len() as u32)?;
+                env.cpu.write(data, bytes).map_err(|e| e.to_string())?;
+                descriptor[2] = data;
+                env.ext
+                    .get_mut::<State>()
+                    .voices
+                    .get_mut(&voice)
+                    .unwrap()
+                    .fallback_allocations
+                    .push(data);
+            }
+            let desc = alloc(env, 44 + record.wma.len() as u32)?;
             put(env, desc, &descriptor)?;
             let wma = if record.wma.is_empty() {
                 0
@@ -1879,7 +1902,7 @@ fn replay(env: &mut Env<'_>, engine: u32, mut voices: VecDeque<u32>, then: Then)
                 .get_mut(&voice)
                 .unwrap()
                 .fallback_allocations
-                .extend([data, desc]);
+                .push(desc);
             Ok((desc, wma))
         })();
         let (desc, wma) = match prepared {
@@ -1970,6 +1993,29 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
             }
         }
         deadline = Some(now + 10_000);
+    }
+    let refresh = now >= state.next_pcm_refresh;
+    if refresh {
+        state.next_pcm_refresh = now + 10_000;
+    }
+    for voice in state.voices.values().filter(|voice| voice.playing) {
+        let engine = &state.engines[&voice.engine];
+        if engine.fallback || !engine.running {
+            continue;
+        }
+        if let Some(buffer) = voice.buffers.front()
+            && let SubmittedData::LoopingPcm(pcm) = &buffer.data
+        {
+            if refresh {
+                pcm.refresh(voice.rate, voice.ratio, |offset, bytes| {
+                    machine
+                        .cpu
+                        .read(buffer.descriptor[2] + offset, bytes)
+                        .is_ok()
+                });
+            }
+            deadline = Some(state.next_pcm_refresh);
+        }
     }
     let mut ready = VecDeque::new();
     let mut pending = VecDeque::new();

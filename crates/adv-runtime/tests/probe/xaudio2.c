@@ -109,6 +109,51 @@ static void play(void *engine,IXAudio2SubmixVoice *submix,BOOL floating) {
     check("callback-order",starts==2 && streams==1 && count==5 && sequence[0]==1 && sequence[1]==2 && sequence[2]==1 && sequence[3]==2 && sequence[4]==3 && !errors);
     IXAudio2SourceVoice_DestroyVoice(voice);
 }
+
+static void play_looping_pcm(void *engine) {
+    enum { HALF = 8820 };
+    static short pcm[HALF * 2];
+    WAVEFORMATEX format = {WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0};
+    XAUDIO2_BUFFER buffer = {0};
+    IXAudio2SourceVoice *voice;
+    XAUDIO2_VOICE_STATE current;
+    DWORD start;
+    unsigned i;
+
+    for (i = 0; i < HALF; ++i) {
+        pcm[i] = 2048;
+        pcm[HALF + i] = -2048;
+    }
+    buffer.AudioBytes = sizeof(pcm);
+    buffer.pAudioData = (BYTE *)pcm;
+    buffer.LoopCount = XAUDIO2_LOOP_INFINITE;
+    check("loop-source", source(engine, &voice, &format, NULL, NULL, NULL) == S_OK);
+    check("loop-submit", IXAudio2SourceVoice_SubmitSourceBuffer(voice, &buffer, NULL) == S_OK);
+    check("loop-start", IXAudio2SourceVoice_Start(voice, 0, 0) == S_OK);
+    start = GetTickCount();
+    do {
+        Sleep(5);
+        state(voice, &current);
+    } while (current.SamplesPlayed < HALF && GetTickCount() - start < 5000);
+    check("loop-first-half-played", current.SamplesPlayed >= HALF &&
+          current.SamplesPlayed < HALF * 2 && current.BuffersQueued == 1);
+    for (i = 0; i < HALF; ++i) pcm[i] = 22528;
+
+    do {
+        Sleep(5);
+        state(voice, &current);
+    } while (current.SamplesPlayed < HALF * 3 && GetTickCount() - start < 5000);
+    check("loop-progress-after-wrap", current.SamplesPlayed >= HALF * 3 &&
+          current.BuffersQueued == 1);
+    check("exit-loop", IXAudio2SourceVoice_ExitLoop(voice, 0) == S_OK);
+    do {
+        Sleep(5);
+        state(voice, &current);
+    } while (current.BuffersQueued && GetTickCount() - start < 5000);
+    check("loop-finished", !current.BuffersQueued);
+    IXAudio2SourceVoice_DestroyVoice(voice);
+}
+
 int main(void) {
     HMODULE dll;void *engine=NULL;IXAudio2MasteringVoice *master;IXAudio2SubmixVoice *submix;IClassFactory *factory;
     IUnknown *meter;IXAudio2SourceVoice *voice;
@@ -136,6 +181,7 @@ int main(void) {
     play(engine,submix,FALSE);play(engine,submix,TRUE);
     check("engine-passes",engine_starts>0 && engine_ends<=engine_starts);
     ((void (WINAPI *)(void *,IXAudio2EngineCallback *))entry(engine,slot(4)))(engine,&engine_callback);
+    play_looping_pcm(engine);
     if (VERSION==7) {
         check("meter-factory",((HRESULT (WINAPI *)(const GUID *,const GUID *,void **))GetProcAddress(dll,"DllGetClassObject"))(&meter7,&IID_IClassFactory,(void **)&factory)==S_OK);
         check("meter",IClassFactory_CreateInstance(factory,NULL,&IID_IUnknown,(void **)&meter)==S_OK);IClassFactory_Release(factory);
