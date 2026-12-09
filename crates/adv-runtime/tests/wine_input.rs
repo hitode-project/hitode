@@ -23,6 +23,62 @@ fn read(output: &mut File, text: &mut String) {
     let _ = output.read_to_string(text);
 }
 
+fn expect_frame(session: &mut Session, output: &mut File, text: &mut String, marker: &str) {
+    let frames = session.frame().frames;
+    let start = text.len();
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let stop = session.run(Instant::now() + Duration::from_millis(20));
+        read(output, text);
+        assert!(matches!(stop, Stop::Paused), "{stop:?}: {text}");
+        session.capture().unwrap();
+        if text[start..].contains(marker) && session.frame().frames > frames {
+            return;
+        }
+        assert!(Instant::now() < until, "missing {marker} or frame: {text}");
+    }
+}
+
+fn expect_input(
+    session: &mut Session,
+    output: &mut File,
+    text: &mut String,
+    (message, wparam, lparam, expected): (u32, u32, u32, &str),
+) {
+    // Every event starts with every guest context blocked indefinitely.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let idle = session.machine.run_slice(Duration::from_millis(1));
+        if matches!(
+            idle,
+            SliceResult::Complete(RunResult::Idle {
+                next_deadline: None
+            })
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "guest is not waiting: {idle:?}: {text}"
+        );
+        let stop = session.run(Instant::now() + Duration::from_millis(20));
+        read(output, text);
+        assert!(matches!(stop, Stop::Paused), "{stop:?}: {text}");
+    }
+    let start = text.len();
+    session.input(message, wparam, lparam).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stop = session.run(Instant::now() + Duration::from_millis(50));
+        read(output, text);
+        assert!(matches!(stop, Stop::Paused), "{stop:?}: {text}");
+        if text[start..].lines().any(|line| line == expected) {
+            return;
+        }
+        assert!(Instant::now() < until, "missing {expected}: {text}");
+    }
+}
+
 fn run(probe: &str, gpu: bool) {
     let Some(wine::Wine { dist, probes }) = wine::wine() else {
         return;
@@ -69,21 +125,10 @@ fn run(probe: &str, gpu: bool) {
     .unwrap();
     drop(stdout);
     let mut text = String::new();
-    let until = Instant::now() + Duration::from_secs(60);
-    loop {
-        let stop = session.run(Instant::now() + Duration::from_millis(20));
-        read(&mut output, &mut text);
-        assert!(matches!(stop, Stop::Paused), "{stop:?}: {text}");
-        session.capture().unwrap();
-        if text.contains("ready=") && session.frame().frames > 0 {
-            break;
-        }
-        assert!(Instant::now() < until, "window did not present: {text}");
-    }
+    expect_frame(&mut session, &mut output, &mut text, "ready=");
     // Every presenter's frames carry the client area, so host points are
     // client points.
     let point = 17 << 16 | 13;
-    // Every event starts with every guest context blocked indefinitely.
     let events = [
         (0x200, 0, point, "mouse=200 point=13,17 data=0"),
         (0x201, 1, point, "mouse=201 point=13,17 data=0"),
@@ -102,36 +147,19 @@ fn run(probe: &str, gpu: bool) {
         (0x105, 0x42, 0xe0300001, "key=105 vk=66 scan=48 extended=0"),
         (0x105, 0x12, 0xc0380001, "key=101 vk=18 scan=56 extended=0"),
     ];
-    for (message, wparam, lparam, expected) in events {
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            let idle = session.machine.run_slice(Duration::from_millis(1));
-            if matches!(
-                idle,
-                SliceResult::Complete(RunResult::Idle {
-                    next_deadline: None
-                })
-            ) {
-                break;
+    for event in events {
+        expect_input(&mut session, &mut output, &mut text, event);
+    }
+    if gpu {
+        for mode in ["mode=fullscreen", "mode=windowed"] {
+            session.input(0x100, 0x7a, 0x00570001).unwrap();
+            session.input(0x101, 0x7a, 0xc0570001).unwrap();
+            expect_frame(&mut session, &mut output, &mut text, mode);
+            let start = text.len();
+            for event in events[..3].iter().copied() {
+                expect_input(&mut session, &mut output, &mut text, event);
             }
-            assert!(
-                Instant::now() < until,
-                "guest is not waiting: {idle:?}: {text}"
-            );
-            let stop = session.run(Instant::now() + Duration::from_millis(20));
-            read(&mut output, &mut text);
-            assert!(matches!(stop, Stop::Paused), "{stop:?}: {text}");
-        }
-        session.input(message, wparam, lparam).unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            let stop = session.run(Instant::now() + Duration::from_millis(50));
-            read(&mut output, &mut text);
-            assert!(matches!(stop, Stop::Paused), "{stop:?}: {text}");
-            if text.lines().any(|line| line == expected) {
-                break;
-            }
-            assert!(Instant::now() < until, "missing {expected}: {text}");
+            assert!(text[start..].contains("cursor=13,17"), "{mode}: {text}");
         }
     }
     session.input(0x100, 0x7b, 0x00580001).unwrap();

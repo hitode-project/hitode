@@ -1208,7 +1208,8 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
         // A flip shows the whole back buffer over the whole client area.
         None => {
             let provider = env.ext.get::<State>().provider;
-            let Some((w, h)) = (provider.window)(env.ext, &env.sys.objects, p.hDeviceWindow) else {
+            let Some((w, h)) = (provider.window)(env.ext, &env.sys.objects, p.hDeviceWindow, None)
+            else {
                 return;
             };
             (whole(w, h), whole(p.BackBufferWidth, p.BackBufferHeight))

@@ -58,7 +58,7 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
                 BackBufferCount: count,
                 ..parameters()
             };
-            let output = normalize(&env, input, 0).unwrap();
+            let output = normalize(&env, input, 0, None).unwrap();
             assert_eq!(output.SwapEffect, 3);
             assert_eq!(output.BackBufferCount, 1);
             assert_eq!(output.Flags, 1);
@@ -75,7 +75,7 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
             ..parameters()
         },
     ] {
-        assert_eq!(normalize(&env, input, 0), Err(INVALID));
+        assert_eq!(normalize(&env, input, 0, None), Err(INVALID));
     }
     assert_eq!(
         normalize(
@@ -84,7 +84,8 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
                 SwapEffect: 2,
                 ..parameters()
             },
-            0
+            0,
+            None,
         ),
         Err(UNAVAILABLE)
     );
@@ -98,12 +99,12 @@ fn profile_can_withhold_copy_but_keeps_discard() {
     assert!(machine.ext.get::<State>().copy);
     machine.ext.get_mut::<State>().copy = false;
     let env = env(&mut machine);
-    assert_eq!(normalize(&env, parameters(), 0), Err(UNAVAILABLE));
+    assert_eq!(normalize(&env, parameters(), 0, None), Err(UNAVAILABLE));
     let discard = D3DPRESENT_PARAMETERS {
         SwapEffect: 1,
         ..parameters()
     };
-    assert_eq!(normalize(&env, discard, 0).unwrap().SwapEffect, 1);
+    assert_eq!(normalize(&env, discard, 0, None).unwrap().SwapEffect, 1);
     let reason = presentation_unavailable(parameters(), false).unwrap();
     assert!(reason.contains("SwapEffect=0x3 (3)"), "{reason}");
 }

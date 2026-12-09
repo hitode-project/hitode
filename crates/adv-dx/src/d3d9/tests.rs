@@ -39,7 +39,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         presentation_serial: |_| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,
-        window: |_, _, _| Some((16, 12)),
+        window: |_, _, _, _| Some((16, 12)),
         visible: |_, _, _, _| Some(false),
         window_presented: |_, _| {},
         fast_forward: |_| false,

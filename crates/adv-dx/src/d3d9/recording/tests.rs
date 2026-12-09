@@ -2169,7 +2169,7 @@ fn large_texture_probe_gates_full_hashing_and_preserves_frame_elimination() {
 fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_present() {
     let mut f = fixture();
     // Resize window + backbuffer to 256x128 so 8x8 damage cells can distinguish partial vs whole.
-    f.m.ext.get_mut::<State>().provider.window = |_, _, _| Some((256, 128));
+    f.m.ext.get_mut::<State>().provider.window = |_, _, _, _| Some((256, 128));
     let params = D3DPRESENT_PARAMETERS {
         BackBufferWidth: 256,
         BackBufferHeight: 128,

@@ -70,6 +70,8 @@ const IID_DEVICE: Iid = [
     0x96, 0x3b, 0x22, 0xd0, 0x7a, 0xbf, 0xfd, 0x43, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb,
 ];
 
+type WindowSizeQuery = fn(&Ext, &Objects, u32, Option<u32>) -> Option<(u32, u32)>;
+
 /// Thin assembly operations; no higher-layer payload is owned by this frontend.
 #[derive(Clone, Copy)]
 pub struct SurfaceProvider {
@@ -91,7 +93,8 @@ pub struct SurfaceProvider {
     pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
     /// Shared serial includes other devices, GDI, DirectDraw and video fronts.
     pub presentation_serial: fn(&Ext) -> Option<u64>,
-    pub window: fn(&Ext, &Objects, u32) -> Option<(u32, u32)>,
+    /// Client size, or the size restored by a windowed reset of the named device.
+    pub window: WindowSizeQuery,
     pub visible: fn(&Ext, &Objects, u32, u32) -> Option<bool>,
     pub window_presented: fn(&Ext, u32),
     /// Host input policy: bypass refresh pacing while physical Ctrl is held.
@@ -1120,6 +1123,7 @@ fn normalize(
     env: &Env<'_>,
     mut parameters: D3DPRESENT_PARAMETERS,
     focus: u32,
+    windowed_reset: Option<u32>,
 ) -> Result<D3DPRESENT_PARAMETERS, u32> {
     // COPY has one preserved back buffer and cannot use multisampling. Zero
     // count is the SDK spelling for one, normalized below for both swap effects.
@@ -1135,8 +1139,13 @@ fn normalize(
         parameters.hDeviceWindow = focus;
     }
     let provider = env.ext.get::<State>().provider;
-    let (width, height) =
-        (provider.window)(env.ext, &env.sys.objects, parameters.hDeviceWindow).ok_or(INVALID)?;
+    let (width, height) = (provider.window)(
+        env.ext,
+        &env.sys.objects,
+        parameters.hDeviceWindow,
+        windowed_reset,
+    )
+    .ok_or(INVALID)?;
     if parameters.BackBufferWidth == 0 {
         parameters.BackBufferWidth = width;
     }
@@ -1197,7 +1206,7 @@ fn create_device(
     let Ok(input) = parameters.read(env.cpu) else {
         return Outcome::Return(INVALID);
     };
-    let normalized = match normalize(env, input, focus.0) {
+    let normalized = match normalize(env, input, focus.0, None) {
         Ok(p) => p,
         Err(e) => {
             if e == UNAVAILABLE {
@@ -1487,7 +1496,8 @@ fn reset(
     {
         return Outcome::Return(INVALID);
     }
-    let normalized = match normalize(env, input, focus) {
+    let windowed_reset = (input.Windowed != 0).then_some(this.addr());
+    let normalized = match normalize(env, input, focus, windowed_reset) {
         Ok(p) => p,
         Err(e) => return Outcome::Return(e),
     };

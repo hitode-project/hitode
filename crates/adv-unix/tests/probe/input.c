@@ -1,5 +1,6 @@
 /* Host input probe: a decorated window at a nonzero screen origin waits
  * for mouse and keyboard hardware input, then exits on F12's release.
+ * The D3D9 variant switches modes on F11's release.
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -o input.exe input.c -lgdi32 -luser32
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -DINPUT_DDRAW -o input_ddraw.exe input.c -lgdi32 -luser32 -lddraw -ldxguid
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -DINPUT_D3D9 -o input_d3d9.exe input.c -lgdi32 -luser32 -ld3d9 */
@@ -13,6 +14,10 @@
 #endif
 #include <stdio.h>
 
+#ifdef INPUT_D3D9
+static int toggle_mode(HWND window);
+#endif
+
 static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
     if (message >= WM_MOUSEMOVE && message <= WM_MOUSEWHEEL)
@@ -21,6 +26,10 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPAR
         if (message == WM_MOUSEWHEEL) ScreenToClient(window, &point);
         printf("mouse=%x point=%ld,%ld data=%d\n", message, point.x, point.y,
                message == WM_MOUSEWHEEL ? (short)HIWORD(wparam) : 0);
+#ifdef INPUT_D3D9
+        if (message == WM_MOUSEMOVE && GetCursorPos(&point) && ScreenToClient(window, &point))
+            printf("cursor=%ld,%ld\n", point.x, point.y);
+#endif
         fflush(stdout);
         return 0;
     }
@@ -30,6 +39,9 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPAR
         printf("key=%x vk=%u scan=%u extended=%u\n", message, (unsigned)wparam,
                (unsigned)(lparam >> 16) & 255, (unsigned)(lparam >> 24) & 1);
         fflush(stdout);
+#ifdef INPUT_D3D9
+        if (message == WM_KEYUP && wparam == VK_F11 && !toggle_mode(window)) PostQuitMessage(5);
+#endif
         if (message == WM_KEYUP && wparam == VK_F12) PostQuitMessage(0);
         return 0;
     }
@@ -73,24 +85,78 @@ static int present(HWND window)
 #endif
 
 #ifdef INPUT_D3D9
-static int present(HWND window)
+static IDirect3DDevice9 *device;
+static BOOL windowed = TRUE;
+static RECT windowed_client;
+static POINT windowed_origin;
+static const RECT fullscreen_client = {0, 0, 800, 600};
+
+static D3DPRESENT_PARAMETERS parameters(HWND window, BOOL windowed)
 {
-    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    IDirect3DDevice9 *device;
     D3DPRESENT_PARAMETERS params = {0};
-    HRESULT result;
-    if (!d3d) return 0;
-    params.Windowed = TRUE;
+    params.Windowed = windowed;
     params.SwapEffect = D3DSWAPEFFECT_DISCARD;
     params.BackBufferFormat = D3DFMT_X8R8G8B8;
     params.hDeviceWindow = window;
-    if (FAILED(IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, window,
-                                      D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device))) return 0;
-    IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xffff0000, 1.0f, 0);
-    result = IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
-    IDirect3DDevice9_Release(device);
+    if (!windowed)
+    {
+        params.BackBufferWidth = fullscreen_client.right;
+        params.BackBufferHeight = fullscreen_client.bottom;
+    }
+    return params;
+}
+
+static int present_d3d9_frame(void)
+{
+    DWORD color = windowed ? 0xffff0000 : 0xff00ff00;
+    return SUCCEEDED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, color, 1.0f, 0))
+        && SUCCEEDED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL));
+}
+
+static int present(HWND window)
+{
+    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    D3DPRESENT_PARAMETERS params = parameters(window, windowed);
+    HRESULT result;
+    if (!d3d) return 0;
+    result = IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, window,
+                                     D3DCREATE_SOFTWARE_VERTEXPROCESSING, &params, &device);
     IDirect3D9_Release(d3d);
-    return SUCCEEDED(result);
+    GetClientRect(window, &windowed_client);
+    ClientToScreen(window, &windowed_origin);
+    return SUCCEEDED(result) && present_d3d9_frame();
+}
+
+static int toggle_mode(HWND window)
+{
+    POINT origin = {0};
+    RECT client;
+    const RECT *expected_client = windowed ? &fullscreen_client : &windowed_client;
+    POINT expected_origin = windowed ? (POINT){0} : windowed_origin;
+    D3DPRESENT_PARAMETERS params = parameters(window, !windowed);
+    HRESULT result = IDirect3DDevice9_Reset(device, &params);
+    if (FAILED(result))
+    {
+        printf("reset=%08lx\n", result);
+        fflush(stdout);
+        return 0;
+    }
+    windowed = !windowed;
+    if (!ClipCursor(windowed ? NULL : &fullscreen_client)
+        || !ClientToScreen(window, &origin) || !GetClientRect(window, &client)) return 0;
+    printf("geometry=%ld,%ld %ldx%ld backbuffer=%ux%u\n", origin.x, origin.y, client.right,
+           client.bottom, params.BackBufferWidth, params.BackBufferHeight);
+    if (origin.x != expected_origin.x || origin.y != expected_origin.y
+        || !EqualRect(&client, expected_client)
+        || params.BackBufferWidth != (UINT)client.right || params.BackBufferHeight != (UINT)client.bottom
+        || !present_d3d9_frame())
+    {
+        fflush(stdout);
+        return 0;
+    }
+    printf("mode=%s\n", windowed ? "windowed" : "fullscreen");
+    fflush(stdout);
+    return 1;
 }
 #endif
 
@@ -101,6 +167,10 @@ int main(void)
     RECT rect;
     POINT client = {0, 0};
     MSG message;
+    int left = 70;
+#ifdef INPUT_D3D9
+    left = 920;
+#endif
 
     class.lpfnWndProc = procedure;
     class.hInstance = GetModuleHandleW(NULL);
@@ -108,7 +178,7 @@ int main(void)
     class.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     if (!RegisterClassW(&class)) return 2;
     window = CreateWindowExW(0, class.lpszClassName, L"probe", WS_OVERLAPPEDWINDOW,
-                             70, 90, 240, 180, NULL, NULL, class.hInstance, NULL);
+                             left, 90, 240, 180, NULL, NULL, class.hInstance, NULL);
     if (!window) return 3;
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
@@ -126,6 +196,9 @@ int main(void)
     fflush(stdout);
     while (GetMessageW(&message, NULL, 0, 0) > 0)
         DispatchMessageW(&message);
+#ifdef INPUT_D3D9
+    IDirect3DDevice9_Release(device);
+#endif
     DestroyWindow(window);
-    return 0;
+    return (int)message.wParam;
 }

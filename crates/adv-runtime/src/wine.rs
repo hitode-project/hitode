@@ -470,16 +470,26 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
     adv_dx::d3d9::SurfaceProvider {
         allocator: allocator(),
         dc: memory_dc::<D3D9>(),
-        // Windowed devices only; full-screen modes come with display modes.
-        mode_changed: |_, _, _| Outcome::Return(0),
-        device_released: |_, _| {},
+        mode_changed: d3d9_window_mode,
+        device_released: |env, device| {
+            if let Some(windows) = env.ext.try_get_mut::<D3d9Fullscreen>() {
+                windows.0.remove(&device);
+            }
+        },
         display: |_| {
             let (width, height) = adv_drv::user::DESKTOP;
             (width, height, 60)
         },
         // win32u numbers monitors from 1, and the driver reports one.
         monitor: 1,
-        window: |ext, objects, hwnd| {
+        window: |ext, objects, hwnd, windowed_reset| {
+            if let Some(saved) = windowed_reset
+                .and_then(|owner| ext.try_get::<D3d9Fullscreen>()?.0.get(&owner))
+                .filter(|saved| saved.hwnd == hwnd && saved.needs_restore(ext))
+            {
+                let [left, top, right, bottom] = saved.windowed.client;
+                return Some(((right - left) as u32, (bottom - top) as u32));
+            }
             geometry(ext, objects, hwnd).map(|window| (window.width, window.height))
         },
         visible: |ext, _, hwnd, surface| {
@@ -531,6 +541,70 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
                 .and_then(|vsync| vsync.phase(std::time::Instant::now()))
         },
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct D3d9Fullscreen(HashMap<u32, FullscreenWindow>);
+
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+struct FullscreenWindow {
+    hwnd: u32,
+    windowed: adv_drv::user::Window,
+    fullscreen: [i32; 4],
+}
+
+#[cfg(feature = "gpu")]
+impl FullscreenWindow {
+    fn needs_restore(self, ext: &adv_machine::Ext) -> bool {
+        // Keep any geometry the guest has already set for the window.
+        adv_drv::user::window(ext, self.hwnd).is_some_and(|window| window.outer == self.fullscreen)
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn d3d9_window_mode(
+    env: &mut Env<'_>,
+    device: u32,
+    parameters: adv_abi::types::D3DPRESENT_PARAMETERS,
+) -> Outcome {
+    let hwnd = parameters.hDeviceWindow;
+    let windowed = parameters.Windowed != 0;
+    let previous = env.ext.get_or_default::<D3d9Fullscreen>().0.remove(&device);
+    let enter = move |env: &mut Env<'_>, _| {
+        if windowed {
+            return Outcome::Return(0);
+        }
+        let Some(window) = adv_drv::user::window(env.ext, hwnd) else {
+            return Outcome::Return(0);
+        };
+        let fullscreen = window.outer_for_client([
+            0,
+            0,
+            parameters.BackBufferWidth as i32,
+            parameters.BackBufferHeight as i32,
+        ]);
+        let windowed = previous
+            .filter(|saved| saved.hwnd == hwnd)
+            .map_or(window, |saved| saved.windowed);
+        env.ext.get_mut::<D3d9Fullscreen>().0.insert(
+            device,
+            FullscreenWindow {
+                hwnd,
+                windowed,
+                fullscreen,
+            },
+        );
+        adv_drv::user::set_window_rect(env, hwnd, fullscreen, Box::new(|_, _| Outcome::Return(0)))
+    };
+    if let Some(saved) =
+        previous.filter(|saved| (windowed || saved.hwnd != hwnd) && saved.needs_restore(env.ext))
+    {
+        adv_drv::user::set_window_rect(env, saved.hwnd, saved.windowed.outer, Box::new(enter))
+    } else {
+        enter(env, adv_machine::Resume::Returned(0))
     }
 }
 

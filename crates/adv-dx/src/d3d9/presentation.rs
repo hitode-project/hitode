@@ -154,7 +154,8 @@ pub(super) fn validate(
     } else {
         override_window
     };
-    let (width, height) = (provider.window)(env.ext, &env.sys.objects, window).ok_or(INVALID)?;
+    let (width, height) =
+        (provider.window)(env.ext, &env.sys.objects, window, None).ok_or(INVALID)?;
     for rectangle in [source, destination].into_iter().flatten() {
         if rectangle.right <= rectangle.left || rectangle.bottom <= rectangle.top {
             return Err(INVALID);
