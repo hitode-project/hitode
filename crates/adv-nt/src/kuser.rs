@@ -125,14 +125,18 @@ pub fn refresh(env: &mut Env<'_>) {
     let now_us = env.sys.clock.now_us();
     let interrupt = now_us * 10;
     let tick_count = now_us / 1000;
-    let bias = env.ext.get_or_default::<Bias>();
-    if bias.read_at_us.is_none_or(|at| now_us - at > 1_000_000) {
-        *bias = Bias {
+    let stale = env
+        .ext
+        .try_get::<Bias>()
+        .is_none_or(|bias| bias.read_at_us.is_none_or(|at| now_us - at > 1_000_000));
+    if stale {
+        let seconds = timezone::bias_now(env);
+        env.ext.insert(Bias {
             read_at_us: Some(now_us),
-            seconds: timezone::bias_now(),
-        };
+            seconds,
+        });
     }
-    let bias = (bias.seconds * 10_000_000) as u64;
+    let bias = (env.ext.get::<Bias>().seconds * 10_000_000) as u64;
     for (offset, time) in [
         (SYSTEM_TIME, system),
         (INTERRUPT_TIME, interrupt),
@@ -209,5 +213,39 @@ mod tests {
                 ));
             })
             .unwrap();
+    }
+
+    // spec: WINE-SES-5
+    #[test]
+    fn shared_data_time_zone_bias_follows_regional_locale() {
+        for (lcid, expected_minutes) in [(0x0411, -540i64), (0x0804, -480), (0x0404, -480)] {
+            let mut machine = Machine::new(
+                Cpu::new(PARK_ADDR, true).unwrap(),
+                crate::dispatch::Platform,
+                Clock::virtual_time(),
+            )
+            .unwrap();
+            let main = machine.spawn("main", PARK_ADDR, &[], 0).unwrap();
+            map(&mut machine.cpu, 0, 0x10_0000).unwrap();
+            machine.ext.insert(crate::nls::Locale(lcid));
+
+            machine
+                .visit_context(Some(main), |env| {
+                    refresh(env);
+                })
+                .unwrap();
+
+            let mut raw = [0u8; 12];
+            machine
+                .cpu
+                .read(ADDRESS + TIME_ZONE_BIAS, &mut raw)
+                .unwrap();
+            let low = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let high1 = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            let high2 = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            assert_eq!(high1, high2);
+            let bias_100ns = ((u64::from(high1) << 32) | u64::from(low)) as i64;
+            assert_eq!(bias_100ns, expected_minutes * 60 * 10_000_000);
+        }
     }
 }

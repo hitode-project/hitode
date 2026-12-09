@@ -1,10 +1,10 @@
-//! The host's time zone, as Wine's `get_timezone_info` derives it: the bias
-//! and daylight saving transitions come from the host C library, and the
-//! names from the entry of the registry's time zone database that matches
-//! them.
+//! The guest's time zone, following the session's regional locale when one is
+//! mapped (Tokyo for ja-JP, China for zh-CN, Taipei for zh-TW) and falling
+//! back to the host's time zone as Wine's `get_timezone_info` derives it.
 
 use adv_machine::Env;
 
+use crate::nls::Locale;
 use crate::registry;
 use crate::status::Error;
 
@@ -88,15 +88,88 @@ impl Date {
 pub struct TimeZone {
     bias: i32,
     standard_name: Vec<u16>,
+    plain_standard_name: Vec<u16>,
     standard_date: Date,
     standard_bias: i32,
     daylight_name: Vec<u16>,
+    plain_daylight_name: Vec<u16>,
     daylight_date: Date,
     daylight_bias: i32,
     key_name: Vec<u16>,
 }
 
+#[derive(Clone, Copy)]
+struct RegionalZone {
+    key_name: &'static str,
+    standard_name: &'static str,
+    daylight_name: &'static str,
+    /// UTC - Local in minutes, matching `TIME_ZONE_INFORMATION.Bias`.
+    bias_minutes: i32,
+}
+
+fn regional_zone(locale: u32) -> Option<RegionalZone> {
+    match locale {
+        0x0411 => Some(RegionalZone {
+            key_name: "Tokyo Standard Time",
+            standard_name: "Tokyo Standard Time",
+            daylight_name: "Tokyo Daylight Time",
+            bias_minutes: -540,
+        }),
+        0x0804 => Some(RegionalZone {
+            key_name: "China Standard Time",
+            standard_name: "China Standard Time",
+            daylight_name: "China Daylight Time",
+            bias_minutes: -480,
+        }),
+        0x0404 => Some(RegionalZone {
+            key_name: "Taipei Standard Time",
+            standard_name: "Taipei Standard Time",
+            daylight_name: "Taipei Daylight Time",
+            bias_minutes: -480,
+        }),
+        _ => None,
+    }
+}
+
 impl TimeZone {
+    /// Standard offset from UTC in minutes (`UTC - Local`).
+    pub fn bias(&self) -> i32 {
+        self.bias
+    }
+
+    /// Additional offset during standard time, in minutes.
+    pub fn standard_bias(&self) -> i32 {
+        self.standard_bias
+    }
+
+    /// Additional offset during daylight saving time, in minutes.
+    pub fn daylight_bias(&self) -> i32 {
+        self.daylight_bias
+    }
+
+    /// Registry key name under `Time Zones`.
+    pub fn key_name(&self) -> String {
+        String::from_utf16_lossy(&self.key_name)
+    }
+
+    /// Plain standard name (never an indirect `@dll,-id` MUI reference).
+    pub fn plain_standard_name(&self) -> String {
+        plain_name(
+            &self.plain_standard_name,
+            &self.standard_name,
+            &self.key_name,
+        )
+    }
+
+    /// Plain daylight name (never an indirect `@dll,-id` MUI reference).
+    pub fn plain_daylight_name(&self) -> String {
+        plain_name(
+            &self.plain_daylight_name,
+            &self.daylight_name,
+            &self.key_name,
+        )
+    }
+
     /// RTL_DYNAMIC_TIME_ZONE_INFORMATION.
     pub fn encode(&self) -> [u8; DYNAMIC_SIZE] {
         let mut bytes = [0u8; DYNAMIC_SIZE];
@@ -118,20 +191,57 @@ impl TimeZone {
     }
 }
 
-/// The time zone last derived, valid while the year and bias hold.
+/// The time zone last derived, valid while the locale, year and bias hold.
 struct Cached {
+    locale: Option<u32>,
     year: i32,
     bias: i32,
     zone: TimeZone,
 }
 
-/// The host's current time zone.
+/// The guest's current time zone: regional for East Asian session locales,
+/// otherwise the host's time zone.
 pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
+    let locale = env.ext.try_get::<Locale>().map(|locale| locale.0);
     // SAFETY: time accepts a null pointer.
     let now = unsafe { libc::time(std::ptr::null_mut()) };
+    if let Some(regional) = locale.and_then(regional_zone) {
+        let year = gmtime(now).tm_year;
+        if let Some(cached) = env.ext.try_get::<Cached>()
+            && cached.locale == locale
+            && cached.year == year
+            && cached.bias == regional.bias_minutes
+        {
+            return Ok(cached.zone.clone());
+        }
+        let zone = match read_named_registry_entry(env, regional.key_name, year + 1900)? {
+            Some(entry) => entry,
+            None => TimeZone {
+                bias: regional.bias_minutes,
+                standard_name: regional.standard_name.encode_utf16().collect(),
+                plain_standard_name: regional.standard_name.encode_utf16().collect(),
+                standard_date: Date::default(),
+                standard_bias: 0,
+                daylight_name: regional.daylight_name.encode_utf16().collect(),
+                plain_daylight_name: regional.daylight_name.encode_utf16().collect(),
+                daylight_date: Date::default(),
+                daylight_bias: -60,
+                key_name: regional.key_name.encode_utf16().collect(),
+            },
+        };
+        env.ext.insert(Cached {
+            locale,
+            year,
+            bias: regional.bias_minutes,
+            zone: zone.clone(),
+        });
+        return Ok(zone);
+    }
+
     let bias = ((mktime(&mut gmtime(now)) - now) / 60) as i32;
     let mut tm = localtime(now);
     if let Some(cached) = env.ext.try_get::<Cached>()
+        && cached.locale == locale
         && cached.year == tm.tm_year
         && cached.bias == bias
     {
@@ -176,6 +286,7 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
 
     find_registry_entry(env, &mut zone, &name, year + 1900)?;
     env.ext.insert(Cached {
+        locale,
         year,
         bias,
         zone: zone.clone(),
@@ -183,9 +294,16 @@ pub fn current(env: &mut Env<'_>) -> Result<TimeZone, Error> {
     Ok(zone)
 }
 
-/// The host's current bias from UTC in seconds, daylight saving included,
+/// The guest's current bias from UTC in seconds, daylight saving included,
 /// as the server's `set_user_shared_data_time` computes it.
-pub fn bias_now() -> libc::time_t {
+pub fn bias_now(env: &Env<'_>) -> libc::time_t {
+    if let Some(regional) = env
+        .ext
+        .try_get::<Locale>()
+        .and_then(|locale| regional_zone(locale.0))
+    {
+        return libc::time_t::from(regional.bias_minutes) * 60;
+    }
     // SAFETY: time accepts a null pointer.
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     let mut bias = mktime(&mut gmtime(now)) - now;
@@ -193,6 +311,49 @@ pub fn bias_now() -> libc::time_t {
         bias -= 3600;
     }
     bias
+}
+
+/// Active bias from UTC in minutes (`UTC - Local`), daylight saving included.
+pub fn active_bias_minutes(env: &Env<'_>) -> i32 {
+    (bias_now(env) / 60) as i32
+}
+
+/// Reads the specific `Time Zones\<key_name>` entry when present.
+fn read_named_registry_entry(
+    env: &mut Env<'_>,
+    key_name: &str,
+    year: i32,
+) -> Result<Option<TimeZone>, Error> {
+    let zones = match registry::open_for_reading(env, 0, TIME_ZONES) {
+        Ok(key) => key,
+        Err(Error::Status(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let subkey = match registry::open_for_reading(env, zones, key_name) {
+        Ok(key) => key,
+        Err(Error::Status(_)) => {
+            crate::server::close(env, zones)?;
+            return Ok(None);
+        }
+        Err(error) => {
+            let _ = crate::server::close(env, zones);
+            return Err(error);
+        }
+    };
+    let entry = read_entry(env, subkey, key_name.encode_utf16().collect(), year);
+    crate::server::close(env, subkey)?;
+    crate::server::close(env, zones)?;
+    entry
+}
+
+fn plain_name(explicit: &[u16], primary: &[u16], fallback: &[u16]) -> String {
+    for candidate in [explicit, primary, fallback] {
+        let text = String::from_utf16_lossy(candidate);
+        if !text.is_empty() && !text.starts_with('@') {
+            return text;
+        }
+    }
+    String::new()
 }
 
 /// Names `zone` after the registry entry that matches it, if one does.
@@ -250,26 +411,34 @@ fn read_entry(
     key_name: Vec<u16>,
     year: i32,
 ) -> Result<Option<TimeZone>, Error> {
-    let text = |env: &mut Env<'_>, names: [&str; 2]| -> Result<Option<Vec<u16>>, Error> {
-        for name in names {
-            if let Some((REG_SZ, data)) = registry::value(env, key, name, VALUE_LIMIT)? {
-                let units = data
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&pair| u16::from_le_bytes(pair))
-                    .take_while(|&unit| unit != 0)
-                    .collect();
-                return Ok(Some(units));
-            }
+    let read_str = |env: &mut Env<'_>, name: &str| -> Result<Option<Vec<u16>>, Error> {
+        if let Some((REG_SZ, data)) = registry::value(env, key, name, VALUE_LIMIT)? {
+            let units = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            return Ok(Some(units));
         }
         Ok(None)
     };
-    let Some(standard_name) = text(env, ["MUI_Std", "Std"])? else {
-        return Ok(None);
+    let plain_standard_name = read_str(env, "Std")?;
+    let standard_name = match read_str(env, "MUI_Std")? {
+        Some(mui) => mui,
+        None => match plain_standard_name.clone() {
+            Some(std) => std,
+            None => return Ok(None),
+        },
     };
-    let Some(daylight_name) = text(env, ["MUI_Dlt", "Dlt"])? else {
-        return Ok(None);
+    let plain_daylight_name = read_str(env, "Dlt")?;
+    let daylight_name = match read_str(env, "MUI_Dlt")? {
+        Some(mui) => mui,
+        None => match plain_daylight_name.clone() {
+            Some(dlt) => dlt,
+            None => return Ok(None),
+        },
     };
     // This year's entry under Dynamic DST comes first.
     let mut data = None;
@@ -297,9 +466,11 @@ fn read_entry(
     Ok(Some(TimeZone {
         bias: long(0),
         standard_name,
+        plain_standard_name: plain_standard_name.unwrap_or_default(),
         standard_date: Date::parse(&data[12..28]),
         standard_bias: long(4),
         daylight_name,
+        plain_daylight_name: plain_daylight_name.unwrap_or_default(),
         daylight_date: Date::parse(&data[28..44]),
         daylight_bias: long(8),
         key_name,
@@ -442,4 +613,35 @@ fn gmtime(time: libc::time_t) -> libc::tm {
 fn mktime(tm: &mut libc::tm) -> libc::time_t {
     // SAFETY: a valid tm, which mktime normalizes in place.
     unsafe { libc::mktime(tm) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-SES-5
+    #[test]
+    fn regional_locales_map_to_their_windows_time_zones() {
+        let cases = [
+            (0x0411, "Tokyo Standard Time", -540),
+            (0x0804, "China Standard Time", -480),
+            (0x0404, "Taipei Standard Time", -480),
+        ];
+        for (lcid, key_name, bias) in cases {
+            let zone = regional_zone(lcid).expect("mapped regional zone");
+            assert_eq!(zone.key_name, key_name);
+            assert_eq!(zone.bias_minutes, bias);
+        }
+        assert!(regional_zone(0x0409).is_none());
+    }
+
+    #[test]
+    fn plain_name_prefers_explicit_std_or_dlt_over_mui_and_key_name() {
+        let mui: Vec<u16> = "@tzres.dll,-161".encode_utf16().collect();
+        let dlt: Vec<u16> = "China Daylight Time".encode_utf16().collect();
+        let key: Vec<u16> = "China Standard Time".encode_utf16().collect();
+        assert_eq!(plain_name(&dlt, &mui, &key), "China Daylight Time");
+        assert_eq!(plain_name(&[], &mui, &key), "China Standard Time");
+        assert_eq!(plain_name(&[], &dlt, &key), "China Daylight Time");
+    }
 }
