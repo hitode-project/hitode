@@ -12,6 +12,7 @@ mod files;
 mod fonts;
 mod host;
 mod installed;
+mod locale;
 mod probes;
 mod registry;
 pub mod saves;
@@ -184,6 +185,7 @@ pub struct Session {
     shared: Shared,
     settings: Settings,
     fonts: fonts::Fonts,
+    regional: locale::RegionalState,
     finished: Option<u32>,
     idle: BTreeMap<i32, Option<u64>>,
     foreground: i32,
@@ -196,6 +198,12 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Err(error) = self
+            .regional
+            .restore(&self.shared, &mut self.machine.sys.clock)
+        {
+            eprintln!("{error}");
+        }
         if let Err(error) = self.fonts.restore(&mut self.machine) {
             eprintln!("{error}");
         }
@@ -902,11 +910,14 @@ impl Session {
             Box::new(shared.clone()),
         )
         .map_err(|e| e.to_string())?;
+        let mut regional = locale::RegionalState::new(config.locale);
         let configured = fonts
             .install(&mut machine)
             .and_then(|_| fonts.apply(&mut machine))
+            .and_then(|_| regional.apply(&mut machine))
             .and_then(|_| super::xaudio2::activate(&mut machine, started.main));
         if let Err(error) = configured {
+            let _ = regional.restore(&shared, &mut machine.sys.clock);
             fonts.restore(&mut machine)?;
             return Err(error);
         }
@@ -945,6 +956,7 @@ impl Session {
             audio,
             metrics: ControlMetrics::default(),
             fonts,
+            regional,
             foreground: shared.id.get(),
             schedule_cursor: shared.id.get(),
             next_process: None,
