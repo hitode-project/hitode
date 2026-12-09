@@ -43,12 +43,18 @@ const SURFACE_FUNCS: u32 = 1024;
 /// Rectangles in `struct window_rects`: window, client, visible.
 const CLIENT_RECT: u32 = 16;
 const VISIBLE_RECT: u32 = 32;
+const SWP_NOMOVE: u32 = 0x2;
 const SWP_NOZORDER: u32 = 0x4;
+const SWP_NOREDRAW: u32 = 0x8;
 const SWP_NOACTIVATE: u32 = 0x10;
+const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 const HWND_BOTTOM: u32 = 1;
 const GWL_STYLE: u32 = -16i32 as u32;
 const SWP_SHOWWINDOW: u32 = 0x40;
 const SWP_HIDEWINDOW: u32 = 0x80;
+const RDW_INVALIDATE: u32 = 0x0001;
+const RDW_ERASE: u32 = 0x0004;
+const RDW_ALLCHILDREN: u32 = 0x0080;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const DESKTOP_CLASS_ATOM: u32 = 32769;
 /// WS_POPUP, WS_CLIPSIBLINGS and WS_CLIPCHILDREN, as explorer creates them.
@@ -66,7 +72,10 @@ pub struct Window {
     pub visible: bool,
     /// Client origin on screen for top-level windows.
     pub origin: (i32, i32),
-    outer_size: [i32; 2],
+    /// The window rectangle, in the same coordinates as `client`.
+    pub outer: [i32; 4],
+    /// The driver surface bound by win32u, or zero for an unbacked window.
+    surface: u32,
     parent: u32,
     /// A top-level window's style.
     style: u32,
@@ -261,6 +270,46 @@ impl Window {
     pub fn minimized(self) -> bool {
         self.style & 0x2000_0000 != 0
     }
+
+    /// The outer rectangle that gives this window the specified client area.
+    pub fn outer_for_client(self, client: [i32; 4]) -> [i32; 4] {
+        std::array::from_fn(|i| client[i] + (self.outer[i] - self.client[i]))
+    }
+}
+
+fn set_window_pos(
+    env: &mut Env<'_>,
+    hwnd: u32,
+    rect: [i32; 4],
+    flags: u32,
+    then: adv_machine::Continuation,
+) -> Outcome {
+    let target = module_base(env.cpu, env.sys.peb, "user32.dll")
+        .and_then(|base| module_export(env.cpu, base, "SetWindowPos"));
+    let Some(target) = target else {
+        return then(env, adv_machine::Resume::Returned(0));
+    };
+    let [left, top, right, bottom] = rect;
+    let args = [
+        hwnd,
+        0,
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+        SWP_NOZORDER | SWP_NOACTIVATE | flags,
+    ];
+    Outcome::call(target, args, then)
+}
+
+/// Move and resize a Wine window, preserving its activation and z-order.
+pub fn set_window_rect(
+    env: &mut Env<'_>,
+    hwnd: u32,
+    rect: [i32; 4],
+    then: adv_machine::Continuation,
+) -> Outcome {
+    set_window_pos(env, hwnd, rect, SWP_ASYNCWINDOWPOS, then)
 }
 
 /// Resize a Wine window to a client extent while keeping its position and order.
@@ -270,16 +319,14 @@ pub fn resize_client(
     size: [u32; 2],
     then: adv_machine::Continuation,
 ) -> Outcome {
-    let target = module_base(env.cpu, env.sys.peb, "user32.dll")
-        .and_then(|base| module_export(env.cpu, base, "SetWindowPos"));
-    let (Some(window), Some(target)) = (window(env.ext, hwnd), target) else {
+    let Some(window) = window(env.ext, hwnd) else {
         return then(env, adv_machine::Resume::Returned(0));
     };
     let [left, top, right, bottom] = window.client;
-    let width = size[0] + (window.outer_size[0] - (right - left)).max(0) as u32;
-    let height = size[1] + (window.outer_size[1] - (bottom - top)).max(0) as u32;
-    let flags = 0x2 | SWP_NOZORDER | SWP_NOACTIVATE; // SWP_NOMOVE
-    Outcome::call(target, [hwnd, 0, 0, 0, width, height, flags], then)
+    let [x, y, outer_right, outer_bottom] = window.outer;
+    let width = size[0] as i32 + ((outer_right - x) - (right - left)).max(0);
+    let height = size[1] as i32 + ((outer_bottom - y) - (bottom - top)).max(0);
+    set_window_pos(env, hwnd, [0, 0, width, height], SWP_NOMOVE, then)
 }
 
 /// Every window win32u reported, with the guest thread that owns it.
@@ -385,6 +432,7 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
     if is_desktop(env, hwnd) {
         return Outcome::Return(0);
     }
+    let surface = env.arg(5);
     let (outer, client, extent) = match (
         read_rect(env, rects),
         read_rect(env, rects + CLIENT_RECT),
@@ -403,7 +451,12 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
         .or_default();
     window.client = client;
     window.extent = extent;
-    window.outer_size = [outer[2] - outer[0], outer[3] - outer[1]];
+    window.outer = outer;
+    let repaint = window.surface != 0
+        && surface != 0
+        && window.surface != surface
+        && flags & SWP_NOREDRAW == 0;
+    window.surface = surface;
     if flags & SWP_SHOWWINDOW != 0 {
         window.visible = true;
     }
@@ -462,6 +515,19 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
                 project::close_when_ready(env.ext);
                 if let Err(error) = surface::compose(env, None) {
                     return Outcome::Fail(error);
+                }
+                // Win32u preserves overlapping pixels, which can include an
+                // obsolete child window. Ask the guest to repaint the surface.
+                if repaint {
+                    return match win32u(env, "NtUserRedrawWindow") {
+                        Ok(redraw) => Outcome::call_aligned(
+                            env,
+                            redraw,
+                            [hwnd, 0, 0, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN],
+                            move |env, _| shown(env),
+                        ),
+                        Err(error) => Outcome::Fail(error),
+                    };
                 }
                 shown(env)
             })

@@ -255,6 +255,7 @@ fn actual_windowed_lockable_parameters_preserve_flags_and_use_client_size() {
                 ..parameters
             },
             0,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -274,7 +275,7 @@ fn actual_windowed_lockable_parameters_preserve_flags_and_use_client_size() {
             ..parameters
         },
     ] {
-        assert!(matches!(normalize(&env, bad, 0), Err(UNAVAILABLE)));
+        assert!(matches!(normalize(&env, bad, 0, None), Err(UNAVAILABLE)));
     }
 }
 
