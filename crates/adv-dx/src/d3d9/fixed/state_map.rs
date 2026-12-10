@@ -43,7 +43,9 @@ pub(super) fn render(state: i32, value: u32) -> Result<Setting, u32> {
         190..=192 => value <= 15,
         35 | 140 => value <= 3,
         36..=38 => f32::from_bits(value).is_finite(),
-        154 | 155 | 166 => f32::from_bits(value).is_finite() && f32::from_bits(value) > 0.0,
+        154 | 166 => f32::from_bits(value).is_finite() && f32::from_bits(value) > 0.0,
+        // D3DRS_POINTSIZE_MIN defaults to 0.0 and accepts it, as D3D8 expects.
+        155 => f32::from_bits(value).is_finite() && f32::from_bits(value) >= 0.0,
         167 => match value {
             0 => true,
             1 => return Err(UNAVAILABLE),
@@ -392,4 +394,19 @@ fn valid_fvf(fvf: u32) -> bool {
         && !(fvf & 0x0e == 4 && fvf & 0x10 != 0)
         && count <= 8
         && (count == 8 || sizes >> (count * 2) == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    // spec: GFX-D3D8-2
+    fn point_size_minimum_accepts_zero_while_point_sizes_stay_positive() {
+        // The D3D8 front sets D3DRS_POINTSIZE_MIN to the D3D8 default of 0.0.
+        assert!(render(155, 0f32.to_bits()).is_ok());
+        assert!(render(155, (-0.0f32).to_bits()).is_ok());
+        assert_eq!(render(154, 0f32.to_bits()).err(), Some(INVALID));
+        assert_eq!(render(166, 0f32.to_bits()).err(), Some(INVALID));
+    }
 }

@@ -1377,3 +1377,72 @@ fn direct_unavailable_options_are_reported_once_by_the_full_handler() {
     assert_eq!(diagnostics.warnings.len(), 3);
     assert_eq!(diagnostics.warnings.values().sum::<u64>(), 3);
 }
+
+// spec: GFX-D3D8-2
+#[test]
+fn reset_precheck_reports_outstanding_default_resources_as_a_lost_device() {
+    let mut f = Fixture::new();
+    let this = f.device;
+    let output = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[this, 16, 16, 1, 0, 22, 0, output, 0],
+    );
+    let texture = GuestPtr::new(output).read(&f.m.cpu).unwrap();
+    assert_ne!(texture, 0);
+    {
+        let e = Env {
+            context: f.m.sys.current,
+            cpu: &mut f.m.cpu,
+            sys: &mut f.m.sys,
+            ext: &mut f.m.ext,
+            thunk: 0,
+        };
+        assert!(matches!(
+            reset_precheck(&e, this),
+            Some(Err(ResetRefusal::DeviceLost))
+        ));
+    }
+    f.okay("IDirect3DTexture9::Release", &[texture]);
+    {
+        let mut e = Env {
+            context: f.m.sys.current,
+            cpu: &mut f.m.cpu,
+            sys: &mut f.m.sys,
+            ext: &mut f.m.ext,
+            thunk: 0,
+        };
+        assert!(matches!(reset_precheck(&e, this), Some(Ok(()))));
+        assert!(mark_device_lost(&mut e, this));
+    }
+    // The D3D8 front reports this state through TestCooperativeLevel.
+    let outcome = f.call("IDirect3DDevice9::TestCooperativeLevel", &[this]);
+    assert_eq!(f.finish(outcome), 0x8876_0869);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn point_size_minimum_accepts_the_zero_d3d8_sets_while_point_size_stays_positive() {
+    let mut f = Fixture::new();
+    let this = f.device;
+    // The D3D8 front applies the D3D8 default of 0.0 after CreateDevice and Reset.
+    f.okay(
+        "IDirect3DDevice9::SetRenderState",
+        &[this, 155, 0f32.to_bits()],
+    );
+    f.okay(
+        "IDirect3DDevice9::SetRenderState",
+        &[this, 195, (-0.0f32).to_bits()],
+    );
+    // A zero-size point stays invalid: only the minimum accepts 0.0.
+    let outcome = f.call(
+        "IDirect3DDevice9::SetRenderState",
+        &[this, 154, 0f32.to_bits()],
+    );
+    assert_eq!(f.finish(outcome), 0x8876_086c);
+    let outcome = f.call(
+        "IDirect3DDevice9::SetRenderState",
+        &[this, 166, 0f32.to_bits()],
+    );
+    assert_eq!(f.finish(outcome), 0x8876_086c);
+}

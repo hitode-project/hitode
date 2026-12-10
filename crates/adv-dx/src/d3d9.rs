@@ -1438,16 +1438,24 @@ fn cooperative(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
             |g| if g.check().is_ok() { 0 } else { DEVICE_LOST },
         )
 }
-/// Whether a reset would pass the frontend's own preconditions. State blocks are
-/// excluded because callers may detach them first. `None` means the pointer is
-/// not a host Direct3D 9 device.
-pub(crate) fn reset_allowed(env: &Env<'_>, pointer: u32) -> Option<bool> {
-    // A front without the Direct3D 9 state (such as an adapter test) has no
-    // host device to judge here.
+/// Why a reset would be refused before the backend is touched.
+pub(crate) enum ResetRefusal {
+    /// The device belongs to another context or is inside a scene.
+    InvalidCall,
+    /// DEFAULT-pool resources are still alive. The D3D8 front reports this as
+    /// a lost device instead of `D3DERR_INVALIDCALL`.
+    DeviceLost,
+}
+/// Whether a reset could proceed once state blocks are detached. This is the
+/// single implementation of the reset preconditions: the D3D9 `Reset` method
+/// and the D3D8 front both consult it. State blocks are excluded because a
+/// caller may detach them first. `None` means the pointer is not a host
+/// Direct3D 9 device, as in an adapter test without the Direct3D 9 state.
+pub(crate) fn reset_precheck(env: &Env<'_>, pointer: u32) -> Option<Result<(), ResetRefusal>> {
     env.ext.try_get::<State>()?;
     let d = device(env, pointer)?;
     if d.creator != env.context || d.hot.borrow().scene {
-        return Some(false);
+        return Some(Err(ResetRefusal::InvalidCall));
     }
     let device_id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
     let outstanding_default = d.children.values().any(|&id| {
@@ -1457,7 +1465,26 @@ pub(crate) fn reset_allowed(env: &Env<'_>, pointer: u32) -> Option<bool> {
             && matches!(com(env).get_identity(&env.sys.objects, id),
                 Some(Payload::Resource(r)) if r.desc.Pool == 0)
     });
-    Some(!outstanding_default && !buffers::has_outstanding_default(env, device_id))
+    Some(
+        if outstanding_default || buffers::has_outstanding_default(env, device_id) {
+            Err(ResetRefusal::DeviceLost)
+        } else {
+            Ok(())
+        },
+    )
+}
+/// Enter the lost-device state without calling `Reset`. The D3D8 front uses
+/// this so its reset refusal carries the same `TestCooperativeLevel` protocol
+/// (`D3DERR_DEVICENOTRESET`) as the retail runtime.
+pub(crate) fn mark_device_lost(env: &mut Env<'_>, pointer: u32) -> bool {
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+        return false;
+    };
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+        return false;
+    };
+    d.needs_reset = true;
+    true
 }
 #[win32(d3d9, name = "IDirect3DDevice9::Reset", level = implement)]
 fn reset(
@@ -1489,16 +1516,11 @@ fn reset(
     let device_id = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
+    // State blocks are the one precondition a caller can clear first; every
+    // other refusal is shared with the D3D8 front through reset_precheck.
+    let refused = !matches!(reset_precheck(env, this.addr()), Some(Ok(())));
     let com = com(env);
-    let outstanding_default = d.children.values().any(|&id| {
-        com.references(&env.sys.objects, id).is_some_and(|n| n != 0)
-            && matches!(com.get_identity(&env.sys.objects, id),
-                Some(Payload::Resource(r)) if r.desc.Pool == 0)
-    });
-    if outstanding_default
-        || buffers::has_outstanding_default(env, device_id)
-        || shaders::stateblocks::has_outstanding(env, device_id)
-    {
+    if refused || shaders::stateblocks::has_outstanding(env, device_id) {
         if let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.sys.objects, device_id) {
             d.needs_reset = true;
         }
