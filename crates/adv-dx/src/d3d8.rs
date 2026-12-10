@@ -56,11 +56,14 @@ impl Kind {
         }
     }
 }
+#[derive(Clone, Copy)]
 struct Object {
     kind: Kind,
     inner: u32,
     device: u32,
     parent: u32,
+    /// Mip level this surface was returned for; 0 for everything else.
+    level: u32,
 }
 struct State {
     com: Com,
@@ -205,7 +208,14 @@ fn retain(env: &mut Env<'_>, pointer: u32) -> Option<u32> {
         .add_ref::<Object>(&mut env.sys.objects, pointer)
 }
 /// Consume one backing reference, reusing the live wrapper identity.
-fn wrap(env: &mut Env<'_>, kind: Kind, inner: u32, device: u32, parent: u32) -> Result<u32, u32> {
+fn wrap(
+    env: &mut Env<'_>,
+    kind: Kind,
+    inner: u32,
+    device: u32,
+    parent: u32,
+    level: u32,
+) -> Result<u32, u32> {
     if inner == 0 {
         return Ok(0);
     }
@@ -247,6 +257,7 @@ fn wrap(env: &mut Env<'_>, kind: Kind, inner: u32, device: u32, parent: u32) -> 
                 inner,
                 device,
                 parent,
+                level,
             },
         )
         .is_none()
@@ -269,6 +280,7 @@ fn wrap(env: &mut Env<'_>, kind: Kind, inner: u32, device: u32, parent: u32) -> 
     }
     Ok(pointer)
 }
+#[allow(clippy::too_many_arguments)]
 fn finish_wrap(
     env: &mut Env<'_>,
     kind: Kind,
@@ -276,6 +288,7 @@ fn finish_wrap(
     device: u32,
     parent: u32,
     output: u32,
+    level: u32,
 ) -> Outcome {
     if let Some(pointer) = env.ext.get::<State>().wrappers.get(&(kind, inner)).copied() {
         if retain(env, pointer).is_none() {
@@ -299,7 +312,7 @@ fn finish_wrap(
             Outcome::Return(0)
         });
     }
-    match wrap(env, kind, inner, device, parent) {
+    match wrap(env, kind, inner, device, parent, level) {
         Ok(pointer) => match env.cpu.write_u32(output, pointer) {
             Ok(()) => {
                 if kind == Kind::Device {
@@ -335,6 +348,13 @@ fn returned(
     if output == 0 || env.cpu.write_u32(output, 0).is_err() {
         return Outcome::Return(INVALID);
     }
+    // A surface getter names the mip level it asks for; the wrapper keeps it so
+    // a later copy into a managed texture can address the same level again.
+    let level = match method {
+        "GetSurfaceLevel" | "GetVolumeLevel" => args.first().copied().unwrap_or(0),
+        "GetCubeMapSurface" => args.get(1).copied().unwrap_or(0),
+        _ => 0,
+    };
     let Some(temp) = scratch(env, 4) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
@@ -349,7 +369,7 @@ fn returned(
         if result & 0x80000000 != 0 {
             return Outcome::Return(result);
         }
-        finish_wrap(env, kind, pointer, device, parent, output)
+        finish_wrap(env, kind, pointer, device, parent, output, level)
     })
 }
 fn release(env: &mut Env<'_>, pointer: u32, result: u32) -> Outcome {
@@ -419,7 +439,7 @@ fn create(env: &mut Env<'_>) -> Outcome {
         if inner == 0 {
             return Outcome::Return(0);
         }
-        match wrap(env, Kind::Factory, inner, 0, 0) {
+        match wrap(env, Kind::Factory, inner, 0, 0, 0) {
             Ok(pointer) => Outcome::Return(pointer),
             Err(_) => call(env, inner, "IDirect3D9", "Release", vec![], |_, _| {
                 Outcome::Return(0)

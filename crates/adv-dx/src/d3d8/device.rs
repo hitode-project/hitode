@@ -427,7 +427,15 @@ fn invoke(
                         auto_depth.unwrap_or((false, 0)),
                     )
                 } else {
-                    finish_wrap(env, Kind::SwapChain, returned_pointer, wrapper, 0, output)
+                    finish_wrap(
+                        env,
+                        Kind::SwapChain,
+                        returned_pointer,
+                        wrapper,
+                        0,
+                        output,
+                        0,
+                    )
                 }
             } else {
                 let auto_depth = auto_depth.unwrap_or((false, 0));
@@ -454,7 +462,7 @@ fn finish_device(
     parent: u32,
     auto_depth: (bool, u32),
 ) -> Outcome {
-    match wrap(env, Kind::Device, inner, 0, parent) {
+    match wrap(env, Kind::Device, inner, 0, parent, 0) {
         Ok(pointer) => {
             if let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&pointer) {
                 device.set_auto_depth(auto_depth.0, auto_depth.1);
@@ -529,7 +537,7 @@ fn created(
                         .surface_formats
                         .insert(pointer, format);
                 }
-                finish_wrap(env, kind, pointer, wrapper, 0, output)
+                finish_wrap(env, kind, pointer, wrapper, 0, output, 0)
             }
         },
     )
@@ -920,7 +928,7 @@ fn get_texture(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
                             );
                         }
                     };
-                    finish_wrap(env, kind, pointer, args[0], 0, args[2])
+                    finish_wrap(env, kind, pointer, args[0], 0, args[2], 0)
                 },
             )
         },
@@ -959,7 +967,7 @@ fn get_stream(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
                 }
                 return Outcome::Return(INVALID);
             }
-            finish_wrap(env, Kind::VertexBuffer, buffer, args[0], 0, args[2])
+            finish_wrap(env, Kind::VertexBuffer, buffer, args[0], 0, args[2], 0)
         },
     )
 }
@@ -1000,7 +1008,7 @@ fn get_depth_stencil(
                     .entry(pointer)
                     .or_insert(auto_format);
             }
-            finish_wrap(env, Kind::Surface, pointer, wrapper, 0, output)
+            finish_wrap(env, Kind::Surface, pointer, wrapper, 0, output, 0)
         },
     )
 }
@@ -1176,6 +1184,20 @@ fn legacy_render_state(env: &mut Env<'_>, method: &'static str, args: Vec<u32>) 
     device.handles.set_legacy(index, args[2]);
     Outcome::Return(0)
 }
+/// How one CopyRects rectangle reaches the destination.
+#[derive(Clone, Copy, PartialEq)]
+enum CopyMode {
+    /// SYSTEMMEM image surface into a DEFAULT-pool surface: D3D9 UpdateSurface.
+    Upload,
+    /// DEFAULT-pool surface into another one: D3D9 StretchRect.
+    Stretch,
+    /// SYSTEMMEM into a MANAGED texture level. D3D9 cannot express that upload
+    /// (UpdateSurface demands a DEFAULT destination, UpdateTexture a texture
+    /// source, and the surface lock refuses managed surfaces), and D3D8's
+    /// managed pool lives in system memory, so the front copies through the
+    /// container texture's lock. See GFX-D3D8-2.
+    Cpu,
+}
 #[derive(Clone, Copy)]
 struct Copy {
     device: u32,
@@ -1186,8 +1208,13 @@ struct Copy {
     count: u32,
     source_size: [u32; 2],
     destination_size: [u32; 2],
-    upload: bool,
+    format: u32,
+    mode: CopyMode,
     readback: bool,
+    /// Host texture and mip level for a CPU copy into a managed texture.
+    target: Option<(u32, u32)>,
+    /// Host texture and mip level when the source is a managed texture level.
+    source_target: Option<(u32, u32)>,
 }
 fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
     let Some(source) = inner_resource(env, args[1], args[0], SURFACES) else {
@@ -1237,12 +1264,29 @@ fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
                     if source_desc[0] != destination_desc[0] {
                         return Outcome::Return(INVALID);
                     }
+                    // A managed surface is a texture level, so a CPU copy needs
+                    // the container texture and the level it names on either side.
+                    let level_of = |pointer: u32| -> Option<(u32, u32)> {
+                        let surface = object(env, pointer).copied()?;
+                        let texture = object(env, surface.parent).copied()?;
+                        Some((texture.inner, surface.level))
+                    };
+                    let target = if destination_desc[3] == 1 {
+                        level_of(args[4])
+                    } else {
+                        None
+                    };
+                    let source_target = if source_desc[3] == 1 {
+                        level_of(args[1])
+                    } else {
+                        None
+                    };
                     // D3D8 reads a render target back into a system-memory
                     // image surface through CopyRects; D3D9 spells that
                     // GetRenderTargetData and only for whole equal-size surfaces.
-                    let (upload, readback) = match (source_desc[3], destination_desc[3]) {
-                        (2, 0) => (true, false),
-                        (0, 0) => (false, false),
+                    let (mode, readback) = match (source_desc[3], destination_desc[3]) {
+                        (2, 0) => (CopyMode::Upload, false),
+                        (0, 0) => (CopyMode::Stretch, false),
                         (0, 2) => {
                             if args[2] != 0
                                 || source_desc[6] != destination_desc[6]
@@ -1250,7 +1294,11 @@ fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
                             {
                                 return Outcome::Return(UNAVAILABLE);
                             }
-                            (false, true)
+                            (CopyMode::Stretch, true)
+                        }
+                        (2, 1) if target.is_some() => (CopyMode::Cpu, false),
+                        (1, 1) if target.is_some() && source_target.is_some() => {
+                            (CopyMode::Cpu, false)
                         }
                         _ => return Outcome::Return(UNAVAILABLE),
                     };
@@ -1263,14 +1311,96 @@ fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
                         count: if args[2] == 0 { 1 } else { args[3] },
                         source_size: [source_desc[6], source_desc[7]],
                         destination_size: [destination_desc[6], destination_desc[7]],
-                        upload,
+                        format: source_desc[0],
+                        mode,
                         readback,
+                        target,
+                        source_target,
                     };
                     copy_region(env, copy, 0)
                 },
             )
         },
     )
+}
+/// Source rectangle and destination point of one CopyRects entry.
+fn region(env: &Env<'_>, copy: &Copy, index: u32) -> Option<([u32; 4], [i32; 2])> {
+    if copy.rectangles == 0 {
+        return Some(([0, 0, copy.source_size[0], copy.source_size[1]], [0, 0]));
+    }
+    let offset = index.checked_mul(16)?;
+    let rect_ptr = copy.rectangles.checked_add(offset)?;
+    let rect = words(env, rect_ptr, 4)?;
+    let rect = [
+        rect[0] as i32,
+        rect[1] as i32,
+        rect[2] as i32,
+        rect[3] as i32,
+    ];
+    if rect[0] < 0
+        || rect[1] < 0
+        || rect[2] <= rect[0]
+        || rect[3] <= rect[1]
+        || rect[2] as u32 > copy.source_size[0]
+        || rect[3] as u32 > copy.source_size[1]
+    {
+        return None;
+    }
+    let point = if copy.points == 0 {
+        [rect[0], rect[1]]
+    } else {
+        let offset = index.checked_mul(8)?;
+        let point_ptr = copy.points.checked_add(offset)?;
+        let point = words(env, point_ptr, 2)?;
+        [point[0] as i32, point[1] as i32]
+    };
+    let source_rect = [
+        rect[0] as u32,
+        rect[1] as u32,
+        rect[2] as u32,
+        rect[3] as u32,
+    ];
+    let width = source_rect[2].checked_sub(source_rect[0])?;
+    let height = source_rect[3].checked_sub(source_rect[1])?;
+    if point[0] < 0
+        || point[1] < 0
+        || (point[0] as u32).checked_add(width)? > copy.destination_size[0]
+        || (point[1] as u32).checked_add(height)? > copy.destination_size[1]
+    {
+        return None;
+    }
+    Some((source_rect, point))
+}
+fn rect_bytes(env: &mut Env<'_>, at: u32, rect: [u32; 4]) -> Result<(), ()> {
+    let bytes: Vec<u8> = rect.iter().flat_map(|value| value.to_le_bytes()).collect();
+    env.cpu.write(at, &bytes).map_err(|_| ())
+}
+/// Bytes copied per row for `width` pixels of `format` at the given surface
+/// width and lock pitch.
+fn row_bytes(format: u32, surface_width: u32, pitch: i32, width: u32) -> Option<u32> {
+    if pitch <= 0 || surface_width == 0 {
+        return None;
+    }
+    let pitch = pitch as u32;
+    let blocked = matches!(
+        format,
+        0x3154_5844 | 0x3254_5844 | 0x3354_5844 | 0x3454_5844 | 0x3554_5844
+    );
+    if blocked {
+        if width % 4 != 0 {
+            return None;
+        }
+        let per_row = surface_width.div_ceil(4);
+        if pitch % per_row != 0 {
+            return None;
+        }
+        (pitch / per_row).checked_mul(width / 4)
+    } else {
+        if pitch % surface_width != 0 {
+            return None;
+        }
+        (pitch / surface_width).checked_mul(width)
+    }
 }
 fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
     if index == copy.count {
@@ -1292,73 +1422,24 @@ fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
             },
         );
     }
-    let (source_rect, destination_point) = if copy.rectangles == 0 {
-        ([0, 0, copy.source_size[0], copy.source_size[1]], [0, 0])
-    } else {
-        let Some(offset) = index.checked_mul(16) else {
-            return Outcome::Return(INVALID);
-        };
-        let Some(rect_ptr) = copy.rectangles.checked_add(offset) else {
-            return Outcome::Return(INVALID);
-        };
-        let Some(rect) = words(env, rect_ptr, 4) else {
-            return Outcome::Return(INVALID);
-        };
-        let rect = [
-            rect[0] as i32,
-            rect[1] as i32,
-            rect[2] as i32,
-            rect[3] as i32,
-        ];
-        if rect[0] < 0
-            || rect[1] < 0
-            || rect[2] <= rect[0]
-            || rect[3] <= rect[1]
-            || rect[2] as u32 > copy.source_size[0]
-            || rect[3] as u32 > copy.source_size[1]
-        {
-            return Outcome::Return(INVALID);
-        }
-        let point = if copy.points == 0 {
-            [rect[0], rect[1]]
-        } else {
-            let Some(offset) = index.checked_mul(8) else {
-                return Outcome::Return(INVALID);
-            };
-            let Some(point_ptr) = copy.points.checked_add(offset) else {
-                return Outcome::Return(INVALID);
-            };
-            let Some(point) = words(env, point_ptr, 2) else {
-                return Outcome::Return(INVALID);
-            };
-            [point[0] as i32, point[1] as i32]
-        };
-        (
-            [
-                rect[0] as u32,
-                rect[1] as u32,
-                rect[2] as u32,
-                rect[3] as u32,
-            ],
-            point,
-        )
+    let Some((source_rect, destination_point)) = region(env, &copy, index) else {
+        return Outcome::Return(INVALID);
     };
+    if copy.mode == CopyMode::Cpu {
+        return copy_managed(env, copy, index, source_rect, destination_point);
+    }
     let width = source_rect[2] - source_rect[0];
     let height = source_rect[3] - source_rect[1];
-    if destination_point[0] < 0
-        || destination_point[1] < 0
-        || (destination_point[0] as u32)
-            .checked_add(width)
-            .is_none_or(|v| v > copy.destination_size[0])
-        || (destination_point[1] as u32)
-            .checked_add(height)
-            .is_none_or(|v| v > copy.destination_size[1])
-    {
-        return Outcome::Return(INVALID);
-    }
     // UpdateSurface reads a source rectangle and a destination point; the
     // destination rectangle belongs to StretchRect alone.
-    let Some(temp) = scratch(env, if copy.upload { 24 } else { 32 }) else {
+    let Some(temp) = scratch(
+        env,
+        if copy.mode == CopyMode::Upload {
+            24
+        } else {
+            32
+        },
+    ) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
     let destination_rect = [
@@ -1372,7 +1453,7 @@ fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
     let destination_point_bytes = [destination_point[0] as u32, destination_point[1] as u32]
         .map(|value| value.to_le_bytes())
         .concat();
-    let written = if copy.upload {
+    let written = if copy.mode == CopyMode::Upload {
         env.cpu.write(temp, &source_rect_bytes).is_err()
             || env.cpu.write(temp + 16, &destination_point_bytes).is_err()
     } else {
@@ -1383,15 +1464,16 @@ fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
         free(env, temp);
         return Outcome::Return(INVALID);
     }
-    let args = if copy.upload {
-        vec![copy.source, temp, copy.destination, temp + 16]
+    let (method, args) = if copy.mode == CopyMode::Upload {
+        (
+            "UpdateSurface",
+            vec![copy.source, temp, copy.destination, temp + 16],
+        )
     } else {
-        vec![copy.source, temp, copy.destination, temp + 16, 0]
-    };
-    let method = if copy.upload {
-        "UpdateSurface"
-    } else {
-        "StretchRect"
+        (
+            "StretchRect",
+            vec![copy.source, temp, copy.destination, temp + 16, 0],
+        )
     };
     call(
         env,
@@ -1408,4 +1490,192 @@ fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
             }
         },
     )
+}
+/// One side of a CPU copy: a system-memory image surface, or a managed
+/// texture level reached through its container.
+#[derive(Clone, Copy)]
+enum Side {
+    Surface(u32),
+    Texture { texture: u32, level: u32 },
+}
+fn lock_side<F>(
+    env: &mut Env<'_>,
+    side: Side,
+    lock_at: u32,
+    rect_at: u32,
+    flags: u32,
+    then: F,
+) -> Outcome
+where
+    F: FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+{
+    match side {
+        Side::Surface(surface) => call(
+            env,
+            surface,
+            "IDirect3DSurface9",
+            "LockRect",
+            vec![lock_at, rect_at, flags],
+            then,
+        ),
+        Side::Texture { texture, level } => call(
+            env,
+            texture,
+            "IDirect3DTexture9",
+            "LockRect",
+            vec![level, lock_at, rect_at, flags],
+            then,
+        ),
+    }
+}
+fn unlock_side<F>(env: &mut Env<'_>, side: Side, then: F) -> Outcome
+where
+    F: FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+{
+    match side {
+        Side::Surface(surface) => call(
+            env,
+            surface,
+            "IDirect3DSurface9",
+            "UnlockRect",
+            vec![],
+            then,
+        ),
+        Side::Texture { texture, level } => call(
+            env,
+            texture,
+            "IDirect3DTexture9",
+            "UnlockRect",
+            vec![level],
+            then,
+        ),
+    }
+}
+/// Copy between system memory surfaces: a SYSTEMMEM image surface into a
+/// MANAGED texture level, or between two MANAGED levels. D3D9 has no call for
+/// either (UpdateSurface demands a DEFAULT destination and the surface lock
+/// refuses managed surfaces), and D3D8's managed pool lives in system memory,
+/// so the front copies through the container texture's lock. Both locks are
+/// released on every path.
+fn copy_managed(
+    env: &mut Env<'_>,
+    copy: Copy,
+    index: u32,
+    source_rect: [u32; 4],
+    destination_point: [i32; 2],
+) -> Outcome {
+    let Some((texture, level)) = copy.target else {
+        return Outcome::Return(UNAVAILABLE);
+    };
+    let destination = Side::Texture { texture, level };
+    let source = match copy.source_target {
+        Some((texture, level)) => Side::Texture { texture, level },
+        None => Side::Surface(copy.source),
+    };
+    let width = source_rect[2] - source_rect[0];
+    let height = source_rect[3] - source_rect[1];
+    let destination_rect = [
+        destination_point[0] as u32,
+        destination_point[1] as u32,
+        destination_point[0] as u32 + width,
+        destination_point[1] as u32 + height,
+    ];
+    // 48 bytes: source RECT, destination RECT, two D3DLOCKED_RECT records.
+    let Some(temp) = scratch(env, 48) else {
+        return Outcome::Return(OUT_OF_MEMORY);
+    };
+    let (source_lock_at, destination_lock_at) = (temp + 32, temp + 40);
+    if rect_bytes(env, temp, source_rect).is_err()
+        || rect_bytes(env, temp + 16, destination_rect).is_err()
+    {
+        free(env, temp);
+        return Outcome::Return(INVALID);
+    }
+    lock_side(
+        env,
+        destination,
+        destination_lock_at,
+        temp + 16,
+        0,
+        move |env, result| {
+            if result & 0x80000000 != 0 {
+                free(env, temp);
+                return Outcome::Return(result);
+            }
+            lock_side(
+                env,
+                source,
+                source_lock_at,
+                temp,
+                0x10,
+                move |env, result| {
+                    if result & 0x80000000 != 0 {
+                        return unlock_managed(env, copy, index, destination, source, temp, result);
+                    }
+                    copy_managed_rows(env, copy, index, destination, source, temp, width, height)
+                },
+            )
+        },
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn copy_managed_rows(
+    env: &mut Env<'_>,
+    copy: Copy,
+    index: u32,
+    destination: Side,
+    source: Side,
+    temp: u32,
+    width: u32,
+    height: u32,
+) -> Outcome {
+    let lock = |env: &Env<'_>, at: u32| -> Option<(i32, u32)> {
+        let pitch = env.cpu.read_u32(at).ok()? as i32;
+        let bits = env.cpu.read_u32(at + 4).ok()?;
+        Some((pitch, bits))
+    };
+    let (Some((source_pitch, source_bits)), Some((destination_pitch, destination_bits))) =
+        (lock(env, temp + 32), lock(env, temp + 40))
+    else {
+        return unlock_managed(env, copy, index, destination, source, temp, INVALID);
+    };
+    let Some(row) = row_bytes(copy.format, copy.source_size[0], source_pitch, width) else {
+        return unlock_managed(env, copy, index, destination, source, temp, UNAVAILABLE);
+    };
+    let mut data = vec![0u8; row as usize];
+    for line in 0..height {
+        let from = source_bits + line * source_pitch as u32;
+        let to = destination_bits + line * destination_pitch as u32;
+        if env.cpu.read(from, &mut data).is_err() || env.cpu.write(to, &data).is_err() {
+            return unlock_managed(env, copy, index, destination, source, temp, INVALID);
+        }
+    }
+    unlock_managed(env, copy, index, destination, source, temp, 0)
+}
+/// Release both locks, then continue with the next rectangle. The destination's
+/// unlock publishes the written pixels; the source lock is read-only.
+fn unlock_managed(
+    env: &mut Env<'_>,
+    copy: Copy,
+    index: u32,
+    destination: Side,
+    source: Side,
+    temp: u32,
+    result: u32,
+) -> Outcome {
+    unlock_side(env, destination, move |env, unlocked| {
+        let result = if result & 0x80000000 != 0 {
+            result
+        } else {
+            unlocked
+        };
+        unlock_side(env, source, move |env, _| {
+            free(env, temp);
+            if result & 0x80000000 != 0 {
+                Outcome::Return(result)
+            } else {
+                copy_region(env, copy, index + 1)
+            }
+        })
+    })
 }

@@ -130,7 +130,7 @@ impl Test {
         let inner = test.fake_object("IDirect3DDevice9");
         let device = {
             let mut e = env(&mut test.m);
-            wrap(&mut e, Kind::Device, inner, 0, 0).unwrap()
+            wrap(&mut e, Kind::Device, inner, 0, 0, 0).unwrap()
         };
         test.inner = inner;
         test.device = device;
@@ -424,7 +424,7 @@ fn indices_base_vertex_reaches_indexed_draws() {
     let mut test = Test::new();
     let buffer = {
         let mut e = env(&mut test.m);
-        wrap(&mut e, Kind::IndexBuffer, 0x1234, test.device, 0).unwrap()
+        wrap(&mut e, Kind::IndexBuffer, 0x1234, test.device, 0, 0).unwrap()
     };
 
     assert_eq!(test.call("SetIndices", vec![buffer, 7]), 0);
@@ -564,7 +564,7 @@ fn resource_arguments_must_match_the_expected_interface() {
     let mut test = Test::new();
     let texture = {
         let mut e = env(&mut test.m);
-        wrap(&mut e, Kind::Texture, 0x55, test.device, 0).unwrap()
+        wrap(&mut e, Kind::Texture, 0x55, test.device, 0, 0).unwrap()
     };
     test.calls.clear();
     assert_eq!(test.call("SetIndices", vec![texture, 0]), 0x8876_086c);
@@ -787,7 +787,7 @@ fn create_device_converts_present_parameters_and_seeds_the_depth_format() {
     let backing = test.fake_object("IDirect3D9");
     let factory = {
         let mut e = env(&mut test.m);
-        wrap(&mut e, Kind::Factory, backing, 0, 0).unwrap()
+        wrap(&mut e, Kind::Factory, backing, 0, 0, 0).unwrap()
     };
     // D3D8 present parameters: width, height, format, count, multisample,
     // swap effect, window, windowed, auto depth, depth format and flags.
@@ -868,7 +868,7 @@ fn releasing_a_surface_forgets_its_format() {
     let inner = test.fake_surface(0, 21, 16, 16);
     let surface = {
         let mut e = env(&mut test.m);
-        wrap(&mut e, Kind::Surface, inner, test.device, 0).unwrap()
+        wrap(&mut e, Kind::Surface, inner, test.device, 0, 0).unwrap()
     };
     test.m
         .ext
@@ -962,7 +962,7 @@ fn surface_descriptor_conversion_writes_the_32_byte_layout() {
     let inner = test.fake_surface(2, 21, 16, 8);
     let surface = {
         let mut e = env(&mut test.m);
-        wrap(&mut e, Kind::Surface, inner, test.device, 0).unwrap()
+        wrap(&mut e, Kind::Surface, inner, test.device, 0, 0).unwrap()
     };
     let output = test.allocate(32);
     assert_eq!(
@@ -982,7 +982,7 @@ fn device_created_surfaces_container_is_the_device() {
     let inner = test.fake_surface(0, 21, 16, 16);
     let surface = {
         let mut e = env(&mut test.m);
-        wrap(&mut e, Kind::Surface, inner, test.device, 0).unwrap()
+        wrap(&mut e, Kind::Surface, inner, test.device, 0, 0).unwrap()
     };
     let iid = test.write_iid(Kind::Device);
     let output = test.allocate(4);
@@ -1000,7 +1000,7 @@ fn texture_level_children_keep_their_texture_container() {
     let texture_inner = test.fake_described("IDirect3DTexture9", [21, 3, 0, 0, 0, 0, 16, 16]);
     let texture = {
         let mut e = env(&mut test.m);
-        wrap(&mut e, Kind::Texture, texture_inner, test.device, 0).unwrap()
+        wrap(&mut e, Kind::Texture, texture_inner, test.device, 0, 0).unwrap()
     };
     let output = test.allocate(4);
     assert_eq!(
@@ -1027,8 +1027,8 @@ fn copy_rects_reads_a_render_target_back_through_get_render_target_data() {
     let (source, destination) = {
         let mut e = env(&mut test.m);
         (
-            wrap(&mut e, Kind::Surface, source_inner, test.device, 0).unwrap(),
-            wrap(&mut e, Kind::Surface, destination_inner, test.device, 0).unwrap(),
+            wrap(&mut e, Kind::Surface, source_inner, test.device, 0, 0).unwrap(),
+            wrap(&mut e, Kind::Surface, destination_inner, test.device, 0, 0).unwrap(),
         )
     };
     assert_eq!(
