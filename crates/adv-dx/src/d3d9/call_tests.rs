@@ -1382,6 +1382,10 @@ fn direct_unavailable_options_are_reported_once_by_the_full_handler() {
 #[test]
 fn reset_precheck_reports_outstanding_default_resources_as_a_lost_device() {
     let mut f = Fixture::new();
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
     let this = f.device;
     let output = f.packet(0u32);
     f.okay(
