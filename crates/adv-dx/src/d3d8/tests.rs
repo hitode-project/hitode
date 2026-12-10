@@ -218,6 +218,11 @@ impl Test {
 
     /// Produce backing objects where the translated call returns one.
     fn answer(&mut self, interface: &'static str, method: &'static str, args: &[u32]) {
+        if (interface, method) == ("IDirect3DDevice9", "GetDeviceCaps") {
+            let zeros = [0u8; 304];
+            self.m.cpu.write(args[1], &zeros).unwrap();
+            return;
+        }
         let produced = match (interface, method) {
             ("IDirect3DDevice9", "CreateVertexDeclaration") => {
                 Some(("IDirect3DVertexDeclaration9", *args.last().unwrap()))
@@ -456,4 +461,166 @@ fn deleting_a_recorded_shader_unbinds_it_inside_the_state_block() {
     let current = test.allocate(4);
     assert_eq!(test.call("GetVertexShader", vec![current]), 0);
     assert_eq!(test.read_words(current, 1), [0]);
+}
+
+/// Calls that return a backing shader for the programmable vertex fixture.
+fn create_programmable_vertex(test: &mut Test) -> u32 {
+    let declaration = test.write_words(&[0x2000_0000, 0x4002_0000, u32::MAX]);
+    let function = test.write_words(&[
+        0xfffe_0101,
+        0x1f,
+        0x8000_0000,
+        0x900f_0000,
+        1,
+        0xc00f_0000,
+        0x90e4_0000,
+        0xffff,
+    ]);
+    let output = test.allocate(4);
+    assert_eq!(
+        test.call("CreateVertexShader", vec![declaration, function, output, 0]),
+        0
+    );
+    test.read_words(output, 1)[0]
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn resource_arguments_must_match_the_expected_interface() {
+    let mut test = Test::new();
+    let texture = {
+        let mut e = env(&mut test.m);
+        wrap(&mut e, Kind::Texture, 0x55, test.device, 0).unwrap()
+    };
+    test.calls.clear();
+    assert_eq!(test.call("SetIndices", vec![texture, 0]), 0x8876_086c);
+    assert!(test.calls.methods().is_empty());
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn texture_wrap_maps_to_sampler_address_modes() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderState", vec![128, 3]), 0);
+    let calls = test.calls.args("SetSamplerState");
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0][1..], [0, 1, 1]);
+    assert_eq!(calls[1][1..], [0, 2, 1]);
+    assert_eq!(calls[2][1..], [0, 3, 3]);
+
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetRenderState", vec![128, output]), 0);
+    assert_eq!(test.read_words(output, 1), [3]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn edge_antialiasing_round_trips_without_backing_state() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderState", vec![40, 1]), 0);
+    assert!(test.calls.methods().is_empty());
+
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetRenderState", vec![40, output]), 0);
+    assert_eq!(test.read_words(output, 1), [1]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn caps_advertise_the_zbias_raster_capability() {
+    let mut test = Test::new();
+    let output = test.allocate(212);
+    assert_eq!(test.call("GetDeviceCaps", vec![output]), 0);
+    let caps = test.read_words(output, 53);
+    // RasterCaps is the tenth DWORD of D3DCAPS9 (offset 36).
+    assert_eq!(caps[9] & 0x0000_4000, 0x0000_4000);
+    // The following DWORD is VolumeTextureFilterCaps and keeps its report.
+    assert_eq!(caps[18], 0);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn unsupported_shader_versions_are_rejected() {
+    let mut test = Test::new();
+    let declaration = test.write_words(&[0x2000_0000, 0x4002_0000, u32::MAX]);
+    // ps_2_0 is outside the SM1 contract even though the backing may parse it.
+    let pixel = test.write_words(&[0xfffe_0200, 0xffff]);
+    let output = test.allocate(4);
+    assert_eq!(
+        test.call("CreatePixelShader", vec![pixel, output]),
+        0x8876_086c
+    );
+    assert_eq!(test.read_words(output, 1), [0]);
+
+    let vertex = test.write_words(&[0xfffe_0200, 0xffff]);
+    assert_eq!(
+        test.call("CreateVertexShader", vec![declaration, vertex, output, 0]),
+        0x8876_086c
+    );
+    assert_eq!(test.read_words(output, 1), [0]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn invalid_vertex_shader_usage_is_rejected() {
+    let mut test = Test::new();
+    let declaration = test.write_words(&[0x2000_0000, 0x4002_0000, u32::MAX]);
+    let function = test.write_words(&[0xfffe_0101, 0xffff]);
+    let output = test.allocate(4);
+    assert_eq!(
+        test.call("CreateVertexShader", vec![declaration, function, output, 1]),
+        0x8876_086c
+    );
+    assert_eq!(test.read_words(output, 1), [0]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn applying_a_block_that_captured_a_deleted_shader_returns_no_handle() {
+    let mut test = Test::new();
+    let shader = create_programmable_vertex(&mut test);
+    assert_eq!(test.call("SetVertexShader", vec![shader]), 0);
+    let token = test.allocate(4);
+    assert_eq!(test.call("CreateStateBlock", vec![1, token]), 0);
+    let block = test.read_words(token, 1)[0];
+    assert_eq!(test.call("DeleteVertexShader", vec![shader]), 0);
+
+    assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetVertexShader", vec![output]), 0);
+    assert_eq!(test.read_words(output, 1), [0]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn reset_detaches_state_blocks_and_keeps_their_handles() {
+    let mut test = Test::new();
+    let token = test.allocate(4);
+    assert_eq!(test.call("CreateStateBlock", vec![1, token]), 0);
+    let block = test.read_words(token, 1)[0];
+
+    test.calls.clear();
+    let parameter = test.allocate(52);
+    assert_eq!(test.call("Reset", vec![parameter]), 0);
+    let methods = test.calls.methods();
+    let release = methods.iter().position(|method| *method == "Release");
+    let reset = methods.iter().position(|method| *method == "Reset");
+    assert!(release.is_some() && reset.is_some(), "{methods:?}");
+    assert!(release < reset, "{methods:?}");
+
+    // The block survives with its shadow and no backing object.
+    test.calls.clear();
+    assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+    assert!(
+        test.calls.methods().is_empty(),
+        "{:?}",
+        test.calls.methods()
+    );
+    test.calls.clear();
+    assert_eq!(test.call("DeleteStateBlock", vec![block]), 0);
+    assert!(
+        test.calls.methods().is_empty(),
+        "{:?}",
+        test.calls.methods()
+    );
 }

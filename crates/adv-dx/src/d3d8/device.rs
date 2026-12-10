@@ -5,6 +5,10 @@ use super::*;
 pub(super) struct Device {
     pub handles: shaders::Handles,
     pub base_vertex: u32,
+    /// D3D8 `D3DRS_WRAP0..7`: one bit set per wrapped coordinate axis.
+    pub wrap: [u32; 8],
+    /// D3D8 `D3DRS_EDGEANTIALIAS`, which has no D3D9 counterpart.
+    pub edge_antialias: u32,
 }
 impl Device {
     pub fn backing_objects(self) -> Vec<(u32, &'static str)> {
@@ -63,6 +67,10 @@ fn caps(env: &mut Env<'_>, input: u32, output: u32) -> bool {
     values[49] = values[49].min(0xfffe0101);
     values[50] = values[50].min(96);
     values[51] = values[51].min(0xffff0104);
+    // The front implements D3DRS_ZBIAS through D3DRS_DEPTHBIAS, so advertise
+    // the D3DPRASTERCAPS_ZBIAS bit that D3D9 no longer reports. RasterCaps is
+    // the tenth DWORD of the D3DCAPS9 layout (offset 36).
+    values[9] |= 0x0000_4000;
     write_words(env, output, &values)
 }
 fn identifier(env: &mut Env<'_>, input: u32, output: u32) -> bool {
@@ -161,72 +169,84 @@ fn presentation(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
         converted.push(temp + 56);
     }
     let wrapper = args[0];
-    call(
-        env,
-        inner,
-        interface,
-        method,
-        converted,
-        move |env, result| {
-            let returned_pointer = env.cpu.read_u32(temp + 56).unwrap_or(0);
-            let backing_succeeded = result & 0x80000000 == 0;
-            let mut result = result;
-            if backing_succeeded {
-                if let Some(mut normalized) = words(env, temp, 14) {
-                    normalized.remove(5);
-                    if !write_words(env, parameter, &normalized) {
+    let invoke = move |env: &mut Env<'_>| {
+        call(
+            env,
+            inner,
+            interface,
+            method,
+            converted,
+            move |env, result| {
+                let returned_pointer = env.cpu.read_u32(temp + 56).unwrap_or(0);
+                let backing_succeeded = result & 0x80000000 == 0;
+                let mut result = result;
+                if backing_succeeded {
+                    if let Some(mut normalized) = words(env, temp, 14) {
+                        normalized.remove(5);
+                        if !write_words(env, parameter, &normalized) {
+                            result = INVALID;
+                        }
+                    } else {
                         result = INVALID;
                     }
-                } else {
-                    result = INVALID;
                 }
-            }
-            free(env, temp);
-            if result & 0x80000000 != 0 {
-                if backing_succeeded && output.is_some() && returned_pointer != 0 {
-                    let returned_interface = if creation {
-                        "IDirect3DDevice9"
+                free(env, temp);
+                if result & 0x80000000 != 0 {
+                    if backing_succeeded && output.is_some() && returned_pointer != 0 {
+                        let returned_interface = if creation {
+                            "IDirect3DDevice9"
+                        } else {
+                            "IDirect3DSwapChain9"
+                        };
+                        return call(
+                            env,
+                            returned_pointer,
+                            returned_interface,
+                            "Release",
+                            vec![],
+                            move |_, _| Outcome::Return(result),
+                        );
+                    }
+                    return Outcome::Return(result);
+                }
+                if let Some(output) = output {
+                    let (kind, device, parent) = if creation {
+                        (Kind::Device, 0, wrapper)
                     } else {
-                        "IDirect3DSwapChain9"
+                        (Kind::SwapChain, wrapper, 0)
                     };
-                    return call(
-                        env,
-                        returned_pointer,
-                        returned_interface,
-                        "Release",
-                        vec![],
-                        move |_, _| Outcome::Return(result),
-                    );
-                }
-                return Outcome::Return(result);
-            }
-            if let Some(output) = output {
-                let (kind, device, parent) = if creation {
-                    (Kind::Device, 0, wrapper)
+                    finish_wrap(env, kind, returned_pointer, device, parent, output)
                 } else {
-                    (Kind::SwapChain, wrapper, 0)
-                };
-                finish_wrap(env, kind, returned_pointer, device, parent, output)
-            } else {
-                let device = env
-                    .ext
-                    .get_mut::<State>()
-                    .devices
-                    .get_mut(&wrapper)
-                    .unwrap();
-                device.base_vertex = 0;
-                device.handles.reset_live();
-                Outcome::Return(0)
-            }
-        },
-    )
+                    // A guest hook reached by the backing call may have released
+                    // the device wrapper; a stale reset must not panic.
+                    let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) else {
+                        return Outcome::Return(INVALID);
+                    };
+                    device.base_vertex = 0;
+                    device.handles.reset_live();
+                    Outcome::Return(0)
+                }
+            },
+        )
+    };
+    if method == "Reset" {
+        // D3D8 state blocks survive a reset, but D3D9 refuses to reset while it
+        // owns state blocks. Detach their backings first; their handles keep the
+        // captured shader shadow and drop the fixed-function portion.
+        return shaders::detach_state_blocks(env, inner, wrapper, invoke);
+    }
+    invoke(env)
 }
-fn inner_resource(env: &Env<'_>, pointer: u32, owner: u32) -> Option<u32> {
+const SURFACES: &[Kind] = &[Kind::Surface];
+const TEXTURES: &[Kind] = &[Kind::Texture, Kind::CubeTexture, Kind::VolumeTexture];
+const VERTEX_BUFFERS: &[Kind] = &[Kind::VertexBuffer];
+const INDEX_BUFFERS: &[Kind] = &[Kind::IndexBuffer];
+fn inner_resource(env: &Env<'_>, pointer: u32, owner: u32, accepted: &[Kind]) -> Option<u32> {
     if pointer == 0 {
         return Some(0);
     }
     object(env, pointer)
-        .filter(|o| o.device == owner)
+        .filter(|o| o.device == owner && accepted.contains(&o.kind))
         .map(|o| o.inner)
 }
 fn created(
@@ -421,10 +441,10 @@ pub(super) fn dispatch(
         | "GetFrontBuffer"
         | "ProcessVertices" => resource_call(env, inner, method, args),
         "SetRenderTarget" => {
-            let Some(color) = inner_resource(env, args[1], wrapper) else {
+            let Some(color) = inner_resource(env, args[1], wrapper, SURFACES) else {
                 return Outcome::Return(INVALID);
             };
-            let Some(depth) = inner_resource(env, args[2], wrapper) else {
+            let Some(depth) = inner_resource(env, args[2], wrapper, SURFACES) else {
                 return Outcome::Return(INVALID);
             };
             // A NULL render target resets to the implicit back buffer, so the
@@ -453,7 +473,7 @@ pub(super) fn dispatch(
             )
         }
         "SetStreamSource" => {
-            let Some(buffer) = inner_resource(env, args[2], wrapper) else {
+            let Some(buffer) = inner_resource(env, args[2], wrapper, VERTEX_BUFFERS) else {
                 return Outcome::Return(INVALID);
             };
             forward(
@@ -466,7 +486,7 @@ pub(super) fn dispatch(
         }
         "GetStreamSource" => get_stream(env, inner, args),
         "SetIndices" => {
-            let Some(buffer) = inner_resource(env, args[1], wrapper) else {
+            let Some(buffer) = inner_resource(env, args[1], wrapper, INDEX_BUFFERS) else {
                 return Outcome::Return(INVALID);
             };
             let base = args[2];
@@ -478,12 +498,10 @@ pub(super) fn dispatch(
                 vec![buffer],
                 move |env, result| {
                     if result & 0x80000000 == 0 {
-                        let device = env
-                            .ext
-                            .get_mut::<State>()
-                            .devices
-                            .get_mut(&wrapper)
-                            .unwrap();
+                        let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper)
+                        else {
+                            return Outcome::Return(INVALID);
+                        };
                         if !device.handles.record_base_vertex(base) {
                             device.base_vertex = base;
                         }
@@ -493,7 +511,10 @@ pub(super) fn dispatch(
             )
         }
         "GetIndices" => {
-            let base = env.ext.get::<State>().devices[&wrapper].base_vertex;
+            let Some(device) = env.ext.get::<State>().devices.get(&wrapper) else {
+                return Outcome::Return(INVALID);
+            };
+            let base = device.base_vertex;
             if env.cpu.write_u32(args[2], base).is_err() {
                 return Outcome::Return(INVALID);
             }
@@ -510,8 +531,11 @@ pub(super) fn dispatch(
             )
         }
         "DrawIndexedPrimitive" => {
+            let Some(device) = env.ext.get::<State>().devices.get(&wrapper) else {
+                return Outcome::Return(INVALID);
+            };
             let mut a = args[1..].to_vec();
-            a.insert(1, env.ext.get::<State>().devices[&wrapper].base_vertex);
+            a.insert(1, device.base_vertex);
             forward(env, inner, "IDirect3DDevice9", method, a)
         }
         "SetTextureStageState" | "GetTextureStageState" => {
@@ -540,16 +564,16 @@ pub(super) fn dispatch(
 }
 fn resource_call(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
     let mut a = args[1..].to_vec();
-    let indices: &[usize] = match method {
-        "SetTexture" => &[1],
-        "SetCursorProperties" => &[2],
-        "UpdateTexture" => &[0, 1],
-        "GetFrontBuffer" => &[0],
-        "ProcessVertices" => &[3],
+    let resources: &[(usize, &[Kind])] = match method {
+        "SetTexture" => &[(1, TEXTURES)],
+        "SetCursorProperties" => &[(2, SURFACES)],
+        "UpdateTexture" => &[(0, TEXTURES), (1, TEXTURES)],
+        "GetFrontBuffer" => &[(0, SURFACES)],
+        "ProcessVertices" => &[(3, VERTEX_BUFFERS)],
         _ => &[],
     };
-    for &index in indices {
-        let Some(value) = inner_resource(env, a[index], args[0]) else {
+    for &(index, accepted) in resources {
+        let Some(value) = inner_resource(env, a[index], args[0], accepted) else {
             return Outcome::Return(INVALID);
         };
         a[index] = value;
@@ -655,6 +679,12 @@ fn get_stream(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
     )
 }
 fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
+    if (128..=135).contains(&args[1]) {
+        return wrap_state(env, inner, method, args);
+    }
+    if args[1] == 40 {
+        return edge_antialias(env, method, args);
+    }
     if args[1] == 153 {
         if method == "SetRenderState" {
             return forward(
@@ -707,6 +737,74 @@ fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
     }
     forward(env, inner, "IDirect3DDevice9", method, args[1..].to_vec())
 }
+/// D3D8 texture wrapping maps to the D3D9 sampler address modes of one stage.
+fn wrap_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
+    let stage = args[1] - 128;
+    if method == "GetRenderState" {
+        let Some(device) = env.ext.get::<State>().devices.get(&args[0]) else {
+            return Outcome::Return(INVALID);
+        };
+        let value = device.wrap[stage as usize];
+        return put(env, args[2], value);
+    }
+    let value = args[2];
+    if value & !7 != 0 {
+        return Outcome::Return(INVALID);
+    }
+    let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&args[0]) else {
+        return Outcome::Return(INVALID);
+    };
+    device.wrap[stage as usize] = value;
+    // D3DTADDRESS_WRAP for a set bit, D3DTADDRESS_CLAMP for a clear one.
+    let modes = [1u32, 2, 4].map(|bit| if value & bit != 0 { 1 } else { 3 });
+    set_sampler_modes(env, inner, stage, modes, 0)
+}
+fn set_sampler_modes(
+    env: &mut Env<'_>,
+    inner: u32,
+    stage: u32,
+    modes: [u32; 3],
+    at: usize,
+) -> Outcome {
+    let Some(&mode) = modes.get(at) else {
+        return Outcome::Return(0);
+    };
+    // D3DSAMP_ADDRESSU, ADDRESSV and ADDRESSW.
+    let state = 1 + at as u32;
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "SetSamplerState",
+        vec![stage, state, mode],
+        move |env, result| {
+            if result & 0x80000000 != 0 {
+                Outcome::Return(result)
+            } else {
+                set_sampler_modes(env, inner, stage, modes, at + 1)
+            }
+        },
+    )
+}
+/// D3D9 has no edge-antialiasing state, so the D3D8 value only round-trips.
+fn edge_antialias(env: &mut Env<'_>, method: &'static str, args: Vec<u32>) -> Outcome {
+    if method == "GetRenderState" {
+        let Some(device) = env.ext.get::<State>().devices.get(&args[0]) else {
+            return Outcome::Return(INVALID);
+        };
+        let value = device.edge_antialias;
+        return put(env, args[2], value);
+    }
+    let value = args[2];
+    if value > 1 {
+        return Outcome::Return(INVALID);
+    }
+    let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&args[0]) else {
+        return Outcome::Return(INVALID);
+    };
+    device.edge_antialias = value;
+    Outcome::Return(0)
+}
 #[derive(Clone, Copy)]
 struct Copy {
     device: u32,
@@ -720,10 +818,10 @@ struct Copy {
     upload: bool,
 }
 fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
-    let Some(source) = inner_resource(env, args[1], args[0]) else {
+    let Some(source) = inner_resource(env, args[1], args[0], SURFACES) else {
         return Outcome::Return(INVALID);
     };
-    let Some(destination) = inner_resource(env, args[4], args[0]) else {
+    let Some(destination) = inner_resource(env, args[4], args[0], SURFACES) else {
         return Outcome::Return(INVALID);
     };
     if source == 0 || destination == 0 || args[3] > 65536 || (args[2] == 0 && args[3] > 1) {
@@ -857,7 +955,9 @@ fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
     {
         return Outcome::Return(INVALID);
     }
-    let Some(temp) = scratch(env, if copy.upload { 24 } else { 40 }) else {
+    // UpdateSurface reads a source rectangle and a destination point; the
+    // destination rectangle belongs to StretchRect alone.
+    let Some(temp) = scratch(env, if copy.upload { 24 } else { 32 }) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
     let destination_rect = [
@@ -871,11 +971,14 @@ fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
     let destination_point_bytes = [destination_point[0] as u32, destination_point[1] as u32]
         .map(|value| value.to_le_bytes())
         .concat();
-    if env.cpu.write(temp, &source_rect_bytes).is_err()
-        || env.cpu.write(temp + 16, &destination_rect_bytes).is_err()
-        || (copy.upload && env.cpu.write(temp + 16, &destination_point_bytes).is_err())
-        || (!copy.upload && env.cpu.write(temp + 32, &destination_point_bytes).is_err())
-    {
+    let written = if copy.upload {
+        env.cpu.write(temp, &source_rect_bytes).is_err()
+            || env.cpu.write(temp + 16, &destination_point_bytes).is_err()
+    } else {
+        env.cpu.write(temp, &source_rect_bytes).is_err()
+            || env.cpu.write(temp + 16, &destination_rect_bytes).is_err()
+    };
+    if written {
         free(env, temp);
         return Outcome::Return(INVALID);
     }

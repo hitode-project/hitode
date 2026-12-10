@@ -551,7 +551,7 @@ apply the border color per tap, and cube gathers address across face boundaries.
 
 ### GFX-D3D8-2 Device translation
 
-**Rule**: The D3D8 device front MUST translate FVF and shader handles, declaration-only shaders, indexed base vertices and creation descriptors into the equivalent D3D9 calls. Deleting a bound shader MUST unbind it.
+**Rule**: The D3D8 device front MUST translate FVF and shader handles, declaration-only shaders, indexed base vertices, creation descriptors, texture wrapping and edge antialiasing into D3D9 calls. Deleting a bound shader MUST unbind it. Reset MUST detach state-block backings and keep their handles usable.
 **Verification**: Test
 
 ## Shaders and state
