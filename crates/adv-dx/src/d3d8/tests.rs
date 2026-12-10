@@ -56,6 +56,8 @@ struct Test {
     descriptions: BTreeMap<u32, [u32; 8]>,
     /// Render-state values the fake device stores for GetRenderState.
     states: BTreeMap<u32, u32>,
+    /// Locked-rectangle answer (bits pointer, pitch) per fake resource.
+    locks: BTreeMap<u32, (u32, i32)>,
 }
 
 fn env(m: &mut Machine<JitCpu>) -> Env<'_> {
@@ -126,6 +128,7 @@ impl Test {
             failing: None,
             descriptions: BTreeMap::new(),
             states: BTreeMap::new(),
+            locks: BTreeMap::new(),
         };
         let inner = test.fake_object("IDirect3DDevice9");
         let device = {
@@ -273,6 +276,18 @@ impl Test {
         if (interface, method) == ("IDirect3DDevice9", "GetRenderState") {
             let value = self.states.get(&args[1]).copied().unwrap_or(0);
             self.m.cpu.write_u32(args[2], value).unwrap();
+            return;
+        }
+        if method == "LockRect" {
+            let (object, output) = match interface {
+                "IDirect3DTexture9" => (args[0], args[2]),
+                "IDirect3DSurface9" => (args[0], args[1]),
+                _ => (0, 0),
+            };
+            if let Some((bits, pitch)) = self.locks.get(&object).copied() {
+                self.m.cpu.write_u32(output, pitch as u32).unwrap();
+                self.m.cpu.write_u32(output + 4, bits).unwrap();
+            }
             return;
         }
         if interface == "IDirect3DSurface9" && method == "GetDesc" {
@@ -1045,6 +1060,217 @@ fn copy_rects_reads_a_render_target_back_through_get_render_target_data() {
         test.calls.args("GetRenderTargetData")[0][1..],
         [source_inner, destination_inner]
     );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn copy_rects_uploads_into_a_managed_texture_level_through_its_lock() {
+    let mut test = Test::new();
+    let texture_inner = test.fake_described("IDirect3DTexture9", [21, 1, 0, 1, 0, 0, 16, 16]);
+    let surface_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 1, 0, 0, 16, 16]);
+    let source_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 2, 0, 0, 16, 16]);
+    let (destination, source) = {
+        let mut e = env(&mut test.m);
+        let texture = wrap(&mut e, Kind::Texture, texture_inner, test.device, 0, 0).unwrap();
+        (
+            // A managed surface is a level of its container texture.
+            wrap(
+                &mut e,
+                Kind::Surface,
+                surface_inner,
+                test.device,
+                texture,
+                2,
+            )
+            .unwrap(),
+            wrap(&mut e, Kind::Surface, source_inner, test.device, 0, 0).unwrap(),
+        )
+    };
+    let source_bits = test.allocate(64 * 16);
+    let destination_bits = test.allocate(64 * 16);
+    let pattern: Vec<u8> = (0..64 * 16).map(|index| (index % 251) as u8).collect();
+    test.m.cpu.write(source_bits, &pattern).unwrap();
+    test.locks.insert(source_inner, (source_bits, 64));
+    test.locks.insert(texture_inner, (destination_bits, 64));
+    // The fixture's lock answers report the buffer start, so the source
+    // rectangle starts at column 0; its width still differs from the surface
+    // width, which is what exercises the row arithmetic.
+    let rect = test.write_words(&[0, 1, 8, 5]);
+    let point = test.write_words(&[0, 0]);
+    assert_eq!(
+        test.call("CopyRects", vec![source, rect, 1, destination, point]),
+        0
+    );
+    assert_eq!(
+        test.calls.methods(),
+        [
+            "GetDesc",
+            "GetDesc",
+            "LockRect",
+            "LockRect",
+            "UnlockRect",
+            "UnlockRect"
+        ]
+    );
+    // The destination lock names the level the wrapper came from, and the
+    // source is locked read only.
+    let texture_lock = test.calls.args("LockRect")[0].clone();
+    assert_eq!(texture_lock[0], texture_inner);
+    assert_eq!(texture_lock[1], 2, "level");
+    assert_eq!(texture_lock[4], 0, "destination flags");
+    let surface_lock = test.calls.args("LockRect")[1].clone();
+    assert_eq!(surface_lock[0], source_inner);
+    assert_eq!(surface_lock[3], 0x10, "source flags");
+    // The lock's pBits starts at the rectangle, so rows begin at its base;
+    // eight of the sixteen pixels per row move, one row at a time.
+    let mut destination = vec![0u8; 64 * 16];
+    test.m.cpu.read(destination_bits, &mut destination).unwrap();
+    for row in 0..4usize {
+        assert_eq!(
+            &destination[row * 64..row * 64 + 32],
+            &pattern[row * 64..row * 64 + 32],
+            "row {row}"
+        );
+        assert!(
+            destination[row * 64 + 32..row * 64 + 64]
+                .iter()
+                .all(|&byte| byte == 0),
+            "row {row} past the rectangle"
+        );
+    }
+    // Rows past the rectangle stay untouched.
+    assert!(destination[4 * 64..].iter().all(|&byte| byte == 0));
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn copy_rects_reports_a_failed_managed_lock_and_keeps_no_lock() {
+    let mut test = Test::new();
+    let texture_inner = test.fake_described("IDirect3DTexture9", [21, 1, 0, 1, 0, 0, 16, 16]);
+    let surface_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 1, 0, 0, 16, 16]);
+    let source_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 2, 0, 0, 16, 16]);
+    let (destination, source) = {
+        let mut e = env(&mut test.m);
+        let texture = wrap(&mut e, Kind::Texture, texture_inner, test.device, 0, 0).unwrap();
+        (
+            wrap(
+                &mut e,
+                Kind::Surface,
+                surface_inner,
+                test.device,
+                texture,
+                0,
+            )
+            .unwrap(),
+            wrap(&mut e, Kind::Surface, source_inner, test.device, 0, 0).unwrap(),
+        )
+    };
+    let source_bits = test.allocate(64);
+    let destination_bits = test.allocate(64);
+    test.locks.insert(source_inner, (source_bits, 64));
+    test.locks.insert(texture_inner, (destination_bits, 64));
+    // The destination lock is the first one; nothing follows it.
+    test.failing = Some("LockRect");
+    assert_eq!(
+        test.call("CopyRects", vec![source, 0, 0, destination, 0]),
+        0x8876_086c
+    );
+    assert_eq!(test.calls.methods(), ["GetDesc", "GetDesc", "LockRect"]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn copy_rects_unlocks_both_sides_when_a_row_cannot_be_read() {
+    let mut test = Test::new();
+    let texture_inner = test.fake_described("IDirect3DTexture9", [21, 1, 0, 1, 0, 0, 16, 16]);
+    let surface_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 1, 0, 0, 16, 16]);
+    let source_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 2, 0, 0, 16, 16]);
+    let (destination, source) = {
+        let mut e = env(&mut test.m);
+        let texture = wrap(&mut e, Kind::Texture, texture_inner, test.device, 0, 0).unwrap();
+        (
+            wrap(
+                &mut e,
+                Kind::Surface,
+                surface_inner,
+                test.device,
+                texture,
+                0,
+            )
+            .unwrap(),
+            wrap(&mut e, Kind::Surface, source_inner, test.device, 0, 0).unwrap(),
+        )
+    };
+    // An unmapped read address fails the row copy after both locks are taken.
+    let destination_bits = test.allocate(64);
+    test.locks.insert(source_inner, (0xffff_f000, 64));
+    test.locks.insert(texture_inner, (destination_bits, 64));
+    assert_eq!(
+        test.call("CopyRects", vec![source, 0, 0, destination, 0]),
+        0x8876_086c
+    );
+    assert_eq!(
+        test.calls.methods(),
+        [
+            "GetDesc",
+            "GetDesc",
+            "LockRect",
+            "LockRect",
+            "UnlockRect",
+            "UnlockRect"
+        ]
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn copy_rects_uploads_a_system_memory_surface_into_a_default_one() {
+    let mut test = Test::new();
+    let source_inner = test.fake_surface(2, 21, 16, 16);
+    let destination_inner = test.fake_surface(0, 21, 16, 16);
+    let (source, destination) = {
+        let mut e = env(&mut test.m);
+        (
+            wrap(&mut e, Kind::Surface, source_inner, test.device, 0, 0).unwrap(),
+            wrap(&mut e, Kind::Surface, destination_inner, test.device, 0, 0).unwrap(),
+        )
+    };
+    let rect = test.write_words(&[2, 1, 10, 5]);
+    assert_eq!(
+        test.call("CopyRects", vec![source, rect, 1, destination, 0]),
+        0
+    );
+    assert_eq!(
+        test.calls.methods(),
+        ["GetDesc", "GetDesc", "UpdateSurface"]
+    );
+    let args = test.calls.args("UpdateSurface")[0].clone();
+    assert_eq!((args[1], args[3]), (source_inner, destination_inner));
+    assert_eq!(args.len(), 5, "source rect and destination point");
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn copy_rects_stretches_between_default_surfaces() {
+    let mut test = Test::new();
+    let source_inner = test.fake_surface(0, 21, 16, 16);
+    let destination_inner = test.fake_surface(0, 21, 16, 16);
+    let (source, destination) = {
+        let mut e = env(&mut test.m);
+        (
+            wrap(&mut e, Kind::Surface, source_inner, test.device, 0, 0).unwrap(),
+            wrap(&mut e, Kind::Surface, destination_inner, test.device, 0, 0).unwrap(),
+        )
+    };
+    let rect = test.write_words(&[2, 1, 10, 5]);
+    assert_eq!(
+        test.call("CopyRects", vec![source, rect, 1, destination, 0]),
+        0
+    );
+    assert_eq!(test.calls.methods(), ["GetDesc", "GetDesc", "StretchRect"]);
+    let args = test.calls.args("StretchRect")[0].clone();
+    assert_eq!((args[1], args[3]), (source_inner, destination_inner));
+    assert_eq!(args.len(), 6, "source and destination rectangles");
 }
 
 // spec: GFX-D3D8-2
