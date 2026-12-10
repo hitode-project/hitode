@@ -5,6 +5,8 @@
 
 pub mod d3d11;
 #[cfg(feature = "gpu")]
+pub mod d3d8;
+#[cfg(feature = "gpu")]
 pub mod d3d9;
 pub mod ddraw;
 pub mod dmsynth;

@@ -1,0 +1,459 @@
+//! Device-level translation of the D3D8 front over a fake Direct3D 9 backing.
+//!
+//! The fixture creates real D3D8 wrappers in guest memory and a fake backing
+//! device whose COM vtable entries are host-side traps. Every trap records the
+//! translated D3D9 call, so a test observes exactly what the adapter forwards.
+use super::*;
+use adv_cpu::JitCpu;
+use adv_cpu::backend::Guest;
+use adv_machine::{Clock, Resume};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Fake backing vtable entries; the fixture intercepts them instead of running.
+const TRAP_BASE: u32 = 0x00f0_0000;
+/// First handle the D3D8 shader and state-block tables allocate.
+const HANDLE_BASE: u32 = 0xf000_0000;
+
+#[derive(Clone, Default)]
+struct Calls(Log);
+
+type Log = Rc<RefCell<Vec<(&'static str, &'static str, Vec<u32>)>>>;
+
+impl Calls {
+    fn methods(&self) -> Vec<&'static str> {
+        self.0
+            .borrow()
+            .iter()
+            .map(|(_, method, _)| *method)
+            .collect()
+    }
+    fn args(&self, method: &str) -> Vec<Vec<u32>> {
+        self.0
+            .borrow()
+            .iter()
+            .filter(|(_, name, _)| *name == method)
+            .map(|(_, _, args)| args.clone())
+            .collect()
+    }
+    fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
+struct Test {
+    m: Machine<JitCpu>,
+    /// D3D8 device wrapper.
+    device: u32,
+    /// Fake D3D9 device object the wrapper forwards to.
+    inner: u32,
+    calls: Calls,
+    traps: BTreeMap<u32, (&'static str, &'static str)>,
+    traps_used: u32,
+    /// Backing method that fails with D3DERR_INVALIDCALL instead of succeeding.
+    failing: Option<&'static str>,
+}
+
+fn env(m: &mut Machine<JitCpu>) -> Env<'_> {
+    Env {
+        context: m.sys.current,
+        cpu: &mut m.cpu,
+        sys: &mut m.sys,
+        ext: &mut m.ext,
+        thunk: 0,
+    }
+}
+
+fn allocator() -> crate::interop::GuestAllocator {
+    crate::interop::GuestAllocator {
+        allocate: |env, length| {
+            let heaps = env.ext.get_mut::<adv_os::Heaps>();
+            heaps.alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, length, true)
+        },
+        free: |env, pointer| {
+            let heaps = env.ext.get_mut::<adv_os::Heaps>();
+            heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
+        },
+    }
+}
+
+impl Test {
+    fn new() -> Self {
+        let cpu = JitCpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
+        let mut m = Machine::new(cpu, Registry::default(), Clock::virtual_time()).unwrap();
+        crate::test_support::install(&mut m);
+        let mut tables = BTreeMap::new();
+        for interface in metadata::INTERFACES {
+            let table = m
+                .sys
+                .vm
+                .alloc(&mut m.cpu, interface.methods.len() as u32 * 4, Prot::RW)
+                .unwrap();
+            tables.insert(interface.kind, table);
+        }
+        let mut methods = BTreeMap::new();
+        for signature in adv_abi::signature::com_signatures()
+            .iter()
+            .filter(|s| s.module.starts_with("IDirect3D") && s.module.ends_with('9'))
+        {
+            methods.insert(
+                (signature.module, signature.name),
+                u32::from(signature.com_slot.unwrap()),
+            );
+        }
+        let com = Com::new(&mut m.sys.objects).unwrap();
+        m.ext.insert(State {
+            com,
+            allocator: allocator(),
+            tables,
+            wrappers: BTreeMap::new(),
+            methods,
+            create9: 0,
+            devices: BTreeMap::new(),
+        });
+        let mut test = Self {
+            m,
+            device: 0,
+            inner: 0,
+            calls: Calls::default(),
+            traps: BTreeMap::new(),
+            traps_used: 0,
+            failing: None,
+        };
+        let inner = test.fake_object("IDirect3DDevice9");
+        let device = {
+            let mut e = env(&mut test.m);
+            wrap(&mut e, Kind::Device, inner, 0, 0).unwrap()
+        };
+        test.inner = inner;
+        test.device = device;
+        test
+    }
+
+    /// A guest object whose vtable entries the fixture records instead of running.
+    fn fake_object(&mut self, interface: &'static str) -> u32 {
+        let signatures: Vec<_> = adv_abi::signature::com_signatures()
+            .iter()
+            .filter(|s| s.module == interface)
+            .collect();
+        assert!(!signatures.is_empty(), "no COM metadata for {interface}");
+        let slots = signatures
+            .iter()
+            .map(|s| usize::from(s.com_slot.unwrap()) + 1)
+            .max()
+            .unwrap();
+        let table = self
+            .m
+            .sys
+            .vm
+            .alloc(&mut self.m.cpu, (slots * 4) as u32, Prot::RW)
+            .unwrap();
+        for index in 0..slots {
+            self.m.cpu.write_u32(table + index as u32 * 4, 0).unwrap();
+        }
+        for signature in signatures {
+            let trap = TRAP_BASE + self.traps_used * 4;
+            self.traps_used += 1;
+            self.traps.insert(trap, (interface, signature.name));
+            self.m
+                .cpu
+                .write_u32(table + u32::from(signature.com_slot.unwrap()) * 4, trap)
+                .unwrap();
+        }
+        let object = self.m.sys.vm.alloc(&mut self.m.cpu, 4, Prot::RW).unwrap();
+        self.m.cpu.write_u32(object, table).unwrap();
+        object
+    }
+
+    fn allocate(&mut self, length: u32) -> u32 {
+        let mut e = env(&mut self.m);
+        let allocate = e.ext.get::<State>().allocator.allocate;
+        allocate(&mut e, length).unwrap()
+    }
+
+    fn write_words(&mut self, words: &[u32]) -> u32 {
+        let pointer = self.allocate(words.len() as u32 * 4);
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.m.cpu.write(pointer, &bytes).unwrap();
+        pointer
+    }
+
+    fn read_words(&mut self, pointer: u32, count: usize) -> Vec<u32> {
+        (0..count)
+            .map(|index| self.m.cpu.read_u32(pointer + index as u32 * 4).unwrap())
+            .collect()
+    }
+
+    /// Invoke a D3D8 device method with the wrapper already in the guest slot.
+    fn call(&mut self, method: &'static str, mut args: Vec<u32>) -> u32 {
+        args.insert(0, self.device);
+        let outcome = device::dispatch(&mut env(&mut self.m), self.inner, method, args);
+        self.complete(outcome)
+    }
+
+    /// Complete the adapter's guest thunk chain by running the backing traps.
+    fn complete(&mut self, mut outcome: Outcome) -> u32 {
+        loop {
+            match outcome {
+                Outcome::Return(value) => return value,
+                Outcome::Call {
+                    target, args, then, ..
+                } => {
+                    let (interface, method) = *self.traps.get(&target).expect("unknown trap");
+                    self.calls
+                        .0
+                        .borrow_mut()
+                        .push((interface, method, args.clone()));
+                    let failure = self.failing == Some(method);
+                    if !failure {
+                        self.answer(interface, method, &args);
+                    }
+                    let value = if failure { 0x8876_086c } else { 0 };
+                    outcome = then(&mut env(&mut self.m), Resume::Returned(value));
+                }
+                _ => panic!("unexpected outcome"),
+            }
+        }
+    }
+
+    /// Produce backing objects where the translated call returns one.
+    fn answer(&mut self, interface: &'static str, method: &'static str, args: &[u32]) {
+        let produced = match (interface, method) {
+            ("IDirect3DDevice9", "CreateVertexDeclaration") => {
+                Some(("IDirect3DVertexDeclaration9", *args.last().unwrap()))
+            }
+            ("IDirect3DDevice9", "CreateVertexShader") => {
+                Some(("IDirect3DVertexShader9", *args.last().unwrap()))
+            }
+            ("IDirect3DDevice9", "CreatePixelShader") => {
+                Some(("IDirect3DPixelShader9", *args.last().unwrap()))
+            }
+            ("IDirect3DDevice9", "CreateStateBlock" | "EndStateBlock") => {
+                Some(("IDirect3DStateBlock9", *args.last().unwrap()))
+            }
+            ("IDirect3DDevice9", "CreateTexture") => Some(("IDirect3DTexture9", args[7])),
+            _ => None,
+        };
+        if let Some((interface, pointer)) = produced {
+            let object = self.fake_object(interface);
+            self.m.cpu.write_u32(pointer, object).unwrap();
+        }
+    }
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn fvf_handle_switches_to_fixed_function_before_setting_fvf() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetVertexShader", vec![0x112]), 0);
+    assert_eq!(test.calls.methods(), ["SetVertexShader", "SetFVF"]);
+    assert_eq!(test.calls.args("SetVertexShader")[0][1], 0);
+    assert_eq!(test.calls.args("SetFVF")[0][1], 0x112);
+
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetVertexShader", vec![output]), 0);
+    assert_eq!(test.read_words(output, 1), [0x112]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn declaration_only_vertex_shader_keeps_fixed_function_processing() {
+    let mut test = Test::new();
+    let declaration = test.write_words(&[0x2000_0000, 0x4002_0000, u32::MAX]);
+    let output = test.allocate(4);
+    test.m.cpu.write_u32(output, u32::MAX).unwrap();
+    assert_eq!(
+        test.call("CreateVertexShader", vec![declaration, 0, output, 0]),
+        0
+    );
+
+    let handle = test.read_words(output, 1)[0];
+    assert!(handle >= HANDLE_BASE);
+    assert_eq!(test.calls.methods(), ["CreateVertexDeclaration"]);
+
+    let data = test.allocate(12);
+    let size = test.allocate(4);
+    test.m.cpu.write_u32(size, 12).unwrap();
+    assert_eq!(
+        test.call("GetVertexShaderDeclaration", vec![handle, data, size]),
+        0
+    );
+    assert_eq!(
+        test.read_words(data, 3),
+        [0x2000_0000, 0x4002_0000, u32::MAX]
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn programmable_vertex_shader_binds_its_declaration_and_unbinds_when_deleted() {
+    let mut test = Test::new();
+    let declaration = test.write_words(&[0x2000_0000, 0x4002_0000, u32::MAX]);
+    let function = test.write_words(&[
+        0xfffe_0101,
+        0x1f,
+        0x8000_0000,
+        0x900f_0000,
+        1,
+        0xc00f_0000,
+        0x90e4_0000,
+        0xffff,
+    ]);
+    let output = test.allocate(4);
+    assert_eq!(
+        test.call("CreateVertexShader", vec![declaration, function, output, 0]),
+        0
+    );
+    let handle = test.read_words(output, 1)[0];
+
+    test.calls.clear();
+    assert_eq!(test.call("SetVertexShader", vec![handle]), 0);
+    let bound = test.calls.methods();
+    assert_eq!(bound, ["SetVertexDeclaration", "SetVertexShader"]);
+    let declaration_backing = test.calls.args("SetVertexDeclaration")[0][1];
+    assert_ne!(declaration_backing, 0);
+
+    test.calls.clear();
+    assert_eq!(test.call("DeleteVertexShader", vec![handle]), 0);
+    // Releasing the backing shader and its declaration precedes the unbind.
+    let after_delete = test.calls.methods();
+    assert!(after_delete.contains(&"Release"), "{after_delete:?}");
+    assert!(
+        after_delete.contains(&"SetVertexDeclaration"),
+        "{after_delete:?}"
+    );
+    assert!(
+        after_delete.contains(&"SetVertexShader"),
+        "{after_delete:?}"
+    );
+
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetVertexShader", vec![output]), 0);
+    assert_eq!(test.read_words(output, 1), [0]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn indices_base_vertex_reaches_indexed_draws() {
+    let mut test = Test::new();
+    let buffer = {
+        let mut e = env(&mut test.m);
+        wrap(&mut e, Kind::IndexBuffer, 0x1234, test.device, 0).unwrap()
+    };
+
+    assert_eq!(test.call("SetIndices", vec![buffer, 7]), 0);
+    assert_eq!(test.calls.args("SetIndices")[0][1], 0x1234);
+
+    test.calls.clear();
+    assert_eq!(test.call("DrawIndexedPrimitive", vec![4, 0, 3, 0, 1]), 0);
+    // D3D9 adds the base vertex between the primitive type and `minIndex`.
+    assert_eq!(
+        test.calls.args("DrawIndexedPrimitive")[0][1..],
+        [4, 7, 0, 3, 0, 1]
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn texture_creation_appends_the_d3d9_shared_handle_arguments() {
+    let mut test = Test::new();
+    let output = test.allocate(4);
+    assert_eq!(
+        test.call("CreateTexture", vec![16, 8, 1, 0, 21, 1, output]),
+        0
+    );
+    let calls = test.calls.args("CreateTexture");
+    let call = &calls[0];
+    assert_eq!(call[1..7], [16, 8, 1, 0, 21, 1]);
+    // The translated call returns the backing texture out of band; the shared
+    // handle slot stays null because D3D8 has no shared-handle argument.
+    assert_ne!(test.read_words(call[7], 1)[0], 0);
+    assert_eq!(call[8], 0);
+    assert_ne!(test.read_words(output, 1)[0], 0);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn state_blocks_map_their_kind_and_release_the_backing_object() {
+    let mut test = Test::new();
+    let output = test.allocate(4);
+    assert_eq!(test.call("CreateStateBlock", vec![2, output]), 0);
+    assert_eq!(test.calls.args("CreateStateBlock")[0][1], 2);
+    let token = test.read_words(output, 1)[0];
+    assert!(token >= HANDLE_BASE);
+
+    test.calls.clear();
+    assert_eq!(test.call("DeleteStateBlock", vec![token]), 0);
+    assert_eq!(test.calls.methods(), ["Release"]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn null_render_target_resets_to_the_implicit_back_buffer() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderTarget", vec![0, 0]), 0);
+    assert_eq!(
+        test.calls.methods(),
+        ["SetRenderTarget", "SetDepthStencilSurface"]
+    );
+    assert_eq!(test.calls.args("SetRenderTarget")[0][1..], [0, 0]);
+    assert_eq!(test.calls.args("SetDepthStencilSurface")[0][1], 0);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn a_rejected_depth_target_reports_the_backing_error() {
+    let mut test = Test::new();
+    test.failing = Some("SetDepthStencilSurface");
+    assert_eq!(test.call("SetRenderTarget", vec![0, 0]), 0x8876_086c);
+    // The color binding already changed; a D3D8 caller gets the error only.
+    assert_eq!(
+        test.calls.methods(),
+        ["SetRenderTarget", "SetDepthStencilSurface"]
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn deleting_a_recorded_shader_unbinds_it_inside_the_state_block() {
+    let mut test = Test::new();
+    let declaration = test.write_words(&[0x2000_0000, 0x4002_0000, u32::MAX]);
+    let function = test.write_words(&[
+        0xfffe_0101,
+        0x1f,
+        0x8000_0000,
+        0x900f_0000,
+        1,
+        0xc00f_0000,
+        0x90e4_0000,
+        0xffff,
+    ]);
+    let output = test.allocate(4);
+    assert_eq!(
+        test.call("CreateVertexShader", vec![declaration, function, output, 0]),
+        0
+    );
+    let shader = test.read_words(output, 1)[0];
+    assert_eq!(test.call("BeginStateBlock", vec![]), 0);
+    assert_eq!(test.call("SetVertexShader", vec![shader]), 0);
+
+    test.calls.clear();
+    assert_eq!(test.call("DeleteVertexShader", vec![shader]), 0);
+    let after_delete = test.calls.methods();
+    assert!(after_delete.contains(&"Release"), "{after_delete:?}");
+    assert!(
+        after_delete.contains(&"SetVertexShader"),
+        "{after_delete:?}"
+    );
+
+    let token = test.allocate(4);
+    test.m.cpu.write_u32(token, 0).unwrap();
+    assert_eq!(test.call("EndStateBlock", vec![token]), 0);
+    let block = test.read_words(token, 1)[0];
+    test.calls.clear();
+    assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+    assert_eq!(test.calls.methods(), ["Apply"]);
+    let current = test.allocate(4);
+    assert_eq!(test.call("GetVertexShader", vec![current]), 0);
+    assert_eq!(test.read_words(current, 1), [0]);
+}

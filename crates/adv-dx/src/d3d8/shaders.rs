@@ -1,0 +1,1273 @@
+//! D3D8 shader handles backed by the D3D9 shader interfaces.
+//!
+//! D3D8 selects vertex processing through `SetVertexShader`: a generated handle
+//! selects a programmable shader, a lower value is an FVF, and a shader created
+//! with a null function token array keeps the fixed-function pipeline while
+//! still changing the vertex declaration. `D3DVSD_CONST` rows are applied when
+//! the shader becomes current, as the D3D8 runtime does.
+use super::*;
+use crate::shader::Stage;
+use std::collections::BTreeMap;
+
+const HANDLE_BASE: u32 = 0xf000_0000;
+
+struct Shader {
+    stage: Stage,
+    backing: u32,
+    bytecode: Vec<u32>,
+    declaration: Option<Vec<u32>>,
+    declaration_backing: Option<u32>,
+    /// `D3DVSD_CONST` rows, applied when this shader becomes current.
+    constants: Vec<(u32, [u32; 4])>,
+}
+
+#[derive(Clone, Default)]
+struct Snapshot {
+    vertex: Option<u32>,
+    pixel: Option<u32>,
+    vertex_constants: BTreeMap<u32, [u32; 4]>,
+    pixel_constants: BTreeMap<u32, [u32; 4]>,
+    base_vertex: u32,
+    stages: u8,
+}
+
+#[derive(Clone)]
+struct StateBlock {
+    snapshot: Snapshot,
+    backing: u32,
+    stages: u8,
+    full: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Handles {
+    shaders: BTreeMap<u32, Shader>,
+    blocks: BTreeMap<u32, StateBlock>,
+    live: Snapshot,
+    recording: Option<Snapshot>,
+    next: u32,
+}
+
+impl Handles {
+    fn allocate_handle(&mut self) -> Option<u32> {
+        let candidate = self.next.max(HANDLE_BASE);
+        let next = candidate.checked_add(1)?;
+        if self.shaders.contains_key(&candidate) || self.blocks.contains_key(&candidate) {
+            self.next = next;
+            return self.allocate_handle();
+        }
+        self.next = next;
+        Some(candidate)
+    }
+
+    pub(super) fn backing_objects(self) -> Vec<(u32, &'static str)> {
+        let mut result = Vec::new();
+        for block in self.blocks.into_values() {
+            if block.backing != 0 {
+                result.push((block.backing, "IDirect3DStateBlock9"));
+            }
+        }
+        for shader in self.shaders.into_values() {
+            if shader.backing != 0 {
+                result.push((
+                    shader.backing,
+                    if shader.stage == Stage::Vertex {
+                        "IDirect3DVertexShader9"
+                    } else {
+                        "IDirect3DPixelShader9"
+                    },
+                ));
+            }
+            if let Some(declaration) = shader.declaration_backing {
+                result.push((declaration, "IDirect3DVertexDeclaration9"));
+            }
+        }
+        result
+    }
+
+    pub(super) fn reset_live(&mut self) {
+        self.live = Snapshot::default();
+        self.recording = None;
+    }
+
+    pub(super) fn record_base_vertex(&mut self, value: u32) -> bool {
+        if let Some(snapshot) = &mut self.recording {
+            snapshot.base_vertex = value;
+            snapshot.stages |= 16;
+            true
+        } else {
+            self.live.base_vertex = value;
+            false
+        }
+    }
+}
+
+fn fail() -> Outcome {
+    Outcome::Return(INVALID)
+}
+fn result(code: u32) -> Outcome {
+    Outcome::Return(code)
+}
+
+fn dword_stream(env: &Env<'_>, address: u32) -> Result<Vec<u32>, u32> {
+    crate::shader::read_bytecode(|index| {
+        let offset = (index as u32)
+            .checked_mul(4)
+            .ok_or_else(|| "address overflow".to_string())?;
+        let pointer = address
+            .checked_add(offset)
+            .ok_or_else(|| "address overflow".to_string())?;
+        env.cpu.read_u32(pointer).map_err(|error| error.to_string())
+    })
+    .map_err(|_| INVALID)
+}
+
+fn declaration_stream(env: &Env<'_>, address: u32) -> Result<Vec<u32>, u32> {
+    let mut words = Vec::new();
+    let mut index = 0usize;
+    while index < crate::shader::MAX_SHADER_TOKENS {
+        let offset = u32::try_from(index)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(INVALID)?;
+        let token = env
+            .cpu
+            .read_u32(address.checked_add(offset).ok_or(INVALID)?)
+            .map_err(|_| INVALID)?;
+        words.push(token);
+        index += 1;
+        if token == u32::MAX {
+            return Ok(words);
+        }
+        if token >> 29 == 4 {
+            let count = ((token >> 25) & 15) as usize;
+            let payload_end = index
+                .checked_add(count.checked_mul(4).ok_or(INVALID)?)
+                .filter(|&n| n <= crate::shader::MAX_SHADER_TOKENS)
+                .ok_or(INVALID)?;
+            while index < payload_end {
+                let offset = u32::try_from(index)
+                    .ok()
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(INVALID)?;
+                words.push(
+                    env.cpu
+                        .read_u32(address.checked_add(offset).ok_or(INVALID)?)
+                        .map_err(|_| INVALID)?,
+                );
+                index += 1;
+            }
+        }
+    }
+    Err(INVALID)
+}
+
+fn inject_dcl(code: &[u32], declaration: &declaration::Declaration) -> Vec<u32> {
+    if code.len() < 2 || code[0] >> 16 != 0xfffe {
+        return code.to_vec();
+    }
+    let mut result = Vec::with_capacity(code.len() + declaration.inputs.len() * 3);
+    result.push(code[0]);
+    for &(register, usage, index) in &declaration.inputs {
+        result.extend_from_slice(&[
+            31,
+            0x8000_0000 | u32::from(usage) | (u32::from(index) << 16),
+            0x900f_0000 | (register & 0x7ff),
+        ]);
+    }
+    result.extend_from_slice(&code[1..]);
+    result
+}
+
+fn store_words(env: &mut Env<'_>, words: &[u32]) -> Option<u32> {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let pointer = scratch(env, u32::try_from(bytes.len()).ok()?)?;
+    if env.cpu.write(pointer, &bytes).is_err() {
+        free(env, pointer);
+        return None;
+    }
+    Some(pointer)
+}
+
+pub(super) fn dispatch(
+    env: &mut Env<'_>,
+    inner: u32,
+    method: &'static str,
+    args: Vec<u32>,
+) -> Outcome {
+    let this = args[0];
+    match method {
+        "CreateVertexShader" => create_vertex(env, inner, this, &args),
+        "CreatePixelShader" => create_pixel(env, inner, this, &args),
+        "SetVertexShader" => set_shader(env, inner, this, args[1], Stage::Vertex),
+        "SetPixelShader" => set_shader(env, inner, this, args[1], Stage::Pixel),
+        "GetVertexShader" => get_shader(env, this, args[1], Stage::Vertex),
+        "GetPixelShader" => get_shader(env, this, args[1], Stage::Pixel),
+        "DeleteVertexShader" => delete_shader(env, inner, this, args[1], Stage::Vertex),
+        "DeletePixelShader" => delete_shader(env, inner, this, args[1], Stage::Pixel),
+        "GetVertexShaderFunction" => {
+            get_shader_data(env, this, args[1], args[2], args[3], Stage::Vertex, false)
+        }
+        "GetPixelShaderFunction" => {
+            get_shader_data(env, this, args[1], args[2], args[3], Stage::Pixel, false)
+        }
+        "GetVertexShaderDeclaration" => {
+            get_shader_data(env, this, args[1], args[2], args[3], Stage::Vertex, true)
+        }
+        "SetVertexShaderConstant" => set_constants(env, inner, this, &args, Stage::Vertex),
+        "SetPixelShaderConstant" => set_constants(env, inner, this, &args, Stage::Pixel),
+        "GetVertexShaderConstant" => get_constants(env, inner, &args, Stage::Vertex),
+        "GetPixelShaderConstant" => get_constants(env, inner, &args, Stage::Pixel),
+        "CreateStateBlock" => create_state_block(env, inner, this, args[1], args[2]),
+        "BeginStateBlock" => begin_state_block(env, inner, this),
+        "EndStateBlock" => end_state_block(env, inner, this, args[1]),
+        "CaptureStateBlock" => state_block_call(env, this, args[1], "Capture"),
+        "ApplyStateBlock" => state_block_call(env, this, args[1], "Apply"),
+        "DeleteStateBlock" => delete_state_block(env, this, args[1]),
+        _ => forward(env, inner, "IDirect3DDevice9", method, args[1..].to_vec()),
+    }
+}
+
+fn create_vertex(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32]) -> Outcome {
+    if env.cpu.write_u32(args[3], u32::MAX).is_err() {
+        return fail();
+    }
+    // A null function token array creates the fixed-function pipeline's declaration.
+    let programmable = args[2] != 0;
+    let decl_tokens = match declaration_stream(env, args[1]) {
+        Ok(v) => v,
+        Err(e) => return result(e),
+    };
+    let decl = match declaration::parse(&decl_tokens, programmable) {
+        Ok(d) => d,
+        Err(_) => return fail(),
+    };
+    let original = if programmable {
+        match dword_stream(env, args[2]) {
+            Ok(v) => v,
+            Err(e) => return result(e),
+        }
+    } else {
+        Vec::new()
+    };
+    let lowered = if programmable {
+        inject_dcl(&original, &decl)
+    } else {
+        Vec::new()
+    };
+    let constants = decl.constants.clone();
+    let output = args[3];
+    let Some(elements) = scratch(env, (decl.elements.len() * 8) as u32) else {
+        return result(OUT_OF_MEMORY);
+    };
+    let element_bytes: Vec<u8> = decl
+        .elements
+        .iter()
+        .flat_map(|element| element.iter().copied())
+        .collect();
+    if env.cpu.write(elements, &element_bytes).is_err() {
+        free(env, elements);
+        return fail();
+    }
+    let Some(out_decl) = scratch(env, 4) else {
+        free(env, elements);
+        return result(OUT_OF_MEMORY);
+    };
+    let _ = env.cpu.write_u32(out_decl, 0);
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "CreateVertexDeclaration",
+        vec![elements, out_decl],
+        move |env, hr| {
+            free(env, elements);
+            let declaration_backing = env.cpu.read_u32(out_decl).unwrap_or(0);
+            free(env, out_decl);
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            create_backing(
+                env,
+                inner,
+                this,
+                output,
+                Stage::Vertex,
+                lowered,
+                original,
+                Some(decl_tokens),
+                Some(declaration_backing),
+                constants,
+            )
+        },
+    )
+}
+
+fn create_pixel(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32]) -> Outcome {
+    if env.cpu.write_u32(args[2], u32::MAX).is_err() {
+        return fail();
+    }
+    let code = match dword_stream(env, args[1]) {
+        Ok(v) => v,
+        Err(e) => return result(e),
+    };
+    create_backing(
+        env,
+        inner,
+        this,
+        args[2],
+        Stage::Pixel,
+        code.clone(),
+        code,
+        None,
+        None,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_backing(
+    env: &mut Env<'_>,
+    inner: u32,
+    this: u32,
+    output: u32,
+    stage: Stage,
+    code: Vec<u32>,
+    original: Vec<u32>,
+    declaration: Option<Vec<u32>>,
+    declaration_backing: Option<u32>,
+    constants: Vec<(u32, [u32; 4])>,
+) -> Outcome {
+    // A declaration-only vertex shader keeps the fixed-function pipeline.
+    if code.is_empty() {
+        return store_shader(
+            env,
+            this,
+            output,
+            Shader {
+                stage,
+                backing: 0,
+                bytecode: original,
+                declaration,
+                declaration_backing,
+                constants,
+            },
+        );
+    }
+    let Some(bytecode) = store_words(env, &code) else {
+        return release_shader_backings(env, stage, 0, declaration_backing, OUT_OF_MEMORY);
+    };
+    let Some(shader_out) = scratch(env, 4) else {
+        free(env, bytecode);
+        return release_shader_backings(env, stage, 0, declaration_backing, OUT_OF_MEMORY);
+    };
+    let _ = env.cpu.write_u32(shader_out, 0);
+    let method = if stage == Stage::Vertex {
+        "CreateVertexShader"
+    } else {
+        "CreatePixelShader"
+    };
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        method,
+        vec![bytecode, shader_out],
+        move |env, hr| {
+            free(env, bytecode);
+            let backing = env.cpu.read_u32(shader_out).unwrap_or(0);
+            free(env, shader_out);
+            if hr & 0x8000_0000 != 0 {
+                return release_shader_backings(env, stage, 0, declaration_backing, hr);
+            }
+            store_shader(
+                env,
+                this,
+                output,
+                Shader {
+                    stage,
+                    backing,
+                    bytecode: original,
+                    declaration,
+                    declaration_backing,
+                    constants,
+                },
+            )
+        },
+    )
+}
+
+fn store_shader(env: &mut Env<'_>, this: u32, output: u32, shader: Shader) -> Outcome {
+    let (stage, backing, declaration_backing) =
+        (shader.stage, shader.backing, shader.declaration_backing);
+    let Some(handle) = env
+        .ext
+        .get_mut::<State>()
+        .devices
+        .get_mut(&this)
+        .and_then(|d| d.handles.allocate_handle())
+    else {
+        return release_shader_backings(env, stage, backing, declaration_backing, OUT_OF_MEMORY);
+    };
+    env.ext
+        .get_mut::<State>()
+        .devices
+        .get_mut(&this)
+        .unwrap()
+        .handles
+        .shaders
+        .insert(handle, shader);
+    if env.cpu.write_u32(output, handle).is_err() {
+        env.ext
+            .get_mut::<State>()
+            .devices
+            .get_mut(&this)
+            .unwrap()
+            .handles
+            .shaders
+            .remove(&handle);
+        return release_shader_backings(env, stage, backing, declaration_backing, INVALID);
+    }
+    result(0)
+}
+
+fn release_shader_backings(
+    env: &mut Env<'_>,
+    stage: Stage,
+    backing: u32,
+    declaration: Option<u32>,
+    code: u32,
+) -> Outcome {
+    release_shader_backings_then(env, stage, backing, declaration, move |_| result(code))
+}
+
+fn release_shader_backings_then(
+    env: &mut Env<'_>,
+    stage: Stage,
+    backing: u32,
+    declaration: Option<u32>,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    if backing == 0 {
+        return match declaration {
+            Some(declaration) => call(
+                env,
+                declaration,
+                "IDirect3DVertexDeclaration9",
+                "Release",
+                vec![],
+                move |env, _| then(env),
+            ),
+            None => then(env),
+        };
+    }
+    call(
+        env,
+        backing,
+        if stage == Stage::Vertex {
+            "IDirect3DVertexShader9"
+        } else {
+            "IDirect3DPixelShader9"
+        },
+        "Release",
+        vec![],
+        move |env, _| match declaration {
+            Some(declaration) => call(
+                env,
+                declaration,
+                "IDirect3DVertexDeclaration9",
+                "Release",
+                vec![],
+                move |env, _| then(env),
+            ),
+            None => then(env),
+        },
+    )
+}
+
+fn set_fvf(env: &mut Env<'_>, inner: u32, this: u32, fvf: u32) -> Outcome {
+    // `SetFVF` sets the declaration but leaves a bound vertex shader in place.
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "SetVertexShader",
+        vec![0],
+        move |env, hr| {
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            set_fvf_state(env, inner, this, fvf)
+        },
+    )
+}
+
+fn set_fvf_state(env: &mut Env<'_>, inner: u32, this: u32, fvf: u32) -> Outcome {
+    // D3D9 accepts a zero FVF without changing the binding, so clear the layout.
+    let method = if fvf == 0 {
+        "SetVertexDeclaration"
+    } else {
+        "SetFVF"
+    };
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        method,
+        vec![fvf],
+        move |env, hr| {
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            let handles = &mut env
+                .ext
+                .get_mut::<State>()
+                .devices
+                .get_mut(&this)
+                .unwrap()
+                .handles;
+            if let Some(recording) = &mut handles.recording {
+                recording.vertex = Some(fvf);
+                recording.stages |= 1;
+            } else {
+                handles.live.vertex = Some(fvf);
+            }
+            result(hr)
+        },
+    )
+}
+
+fn is_fvf(handle: u32) -> bool {
+    handle < HANDLE_BASE
+}
+
+fn set_shader(env: &mut Env<'_>, inner: u32, this: u32, handle: u32, stage: Stage) -> Outcome {
+    if stage == Stage::Vertex && is_fvf(handle) {
+        return set_fvf(env, inner, this, handle);
+    }
+    let (backing, declaration, constants) = if handle == 0 {
+        (0, 0, Vec::new())
+    } else {
+        let Some(shader) = env
+            .ext
+            .get::<State>()
+            .devices
+            .get(&this)
+            .and_then(|d| d.handles.shaders.get(&handle))
+            .filter(|s| s.stage == stage)
+        else {
+            return fail();
+        };
+        (
+            shader.backing,
+            shader.declaration_backing.unwrap_or(0),
+            shader.constants.clone(),
+        )
+    };
+    if stage == Stage::Vertex {
+        return call(
+            env,
+            inner,
+            "IDirect3DDevice9",
+            "SetVertexDeclaration",
+            vec![declaration],
+            move |env, hr| {
+                if hr & 0x8000_0000 != 0 {
+                    return result(hr);
+                }
+                set_shader_backing(env, inner, this, handle, stage, backing, constants)
+            },
+        );
+    }
+    set_shader_backing(env, inner, this, handle, stage, backing, constants)
+}
+
+fn set_shader_backing(
+    env: &mut Env<'_>,
+    inner: u32,
+    this: u32,
+    handle: u32,
+    stage: Stage,
+    backing: u32,
+    constants: Vec<(u32, [u32; 4])>,
+) -> Outcome {
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        if stage == Stage::Vertex {
+            "SetVertexShader"
+        } else {
+            "SetPixelShader"
+        },
+        vec![backing],
+        move |env, hr| {
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            {
+                let d = env.ext.get_mut::<State>().devices.get_mut(&this).unwrap();
+                if let Some(recording) = &mut d.handles.recording {
+                    if stage == Stage::Vertex {
+                        recording.vertex = Some(handle);
+                        recording.stages |= 1;
+                    } else {
+                        recording.pixel = Some(handle);
+                        recording.stages |= 2;
+                    }
+                } else if stage == Stage::Vertex {
+                    d.handles.live.vertex = (handle != 0).then_some(handle);
+                } else {
+                    d.handles.live.pixel = (handle != 0).then_some(handle);
+                }
+            }
+            if constants.is_empty() {
+                return result(hr);
+            }
+            apply_declaration_constants(env, inner, this, constants)
+        },
+    )
+}
+
+fn apply_declaration_constants(
+    env: &mut Env<'_>,
+    inner: u32,
+    this: u32,
+    constants: Vec<(u32, [u32; 4])>,
+) -> Outcome {
+    let runs = declaration::constant_runs(&constants);
+    apply_constant_run(env, inner, this, constants, runs, 0)
+}
+
+fn apply_constant_run(
+    env: &mut Env<'_>,
+    inner: u32,
+    this: u32,
+    constants: Vec<(u32, [u32; 4])>,
+    runs: Vec<(u32, usize, usize)>,
+    at: usize,
+) -> Outcome {
+    let Some(&(start, offset, count)) = runs.get(at) else {
+        return result(0);
+    };
+    let rows = &constants[offset..offset + count];
+    let words: Vec<u32> = rows
+        .iter()
+        .flat_map(|(_, row)| row.iter().copied())
+        .collect();
+    let updates = rows.to_vec();
+    let Some(pointer) = store_words(env, &words) else {
+        return result(OUT_OF_MEMORY);
+    };
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "SetVertexShaderConstantF",
+        vec![start, pointer, count as u32],
+        move |env, hr| {
+            free(env, pointer);
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            let handles = &mut env
+                .ext
+                .get_mut::<State>()
+                .devices
+                .get_mut(&this)
+                .unwrap()
+                .handles;
+            if let Some(recording) = &mut handles.recording {
+                recording.vertex_constants.extend(updates);
+                recording.stages |= 4;
+            } else {
+                handles.live.vertex_constants.extend(updates);
+            }
+            apply_constant_run(env, inner, this, constants, runs, at + 1)
+        },
+    )
+}
+
+fn get_shader(env: &mut Env<'_>, this: u32, output: u32, stage: Stage) -> Outcome {
+    let d = &env.ext.get::<State>().devices[&this];
+    let handle = if stage == Stage::Vertex {
+        d.handles.live.vertex
+    } else {
+        d.handles.live.pixel
+    }
+    .unwrap_or(0);
+    result(env.cpu.write_u32(output, handle).map_or(INVALID, |_| 0))
+}
+
+fn delete_shader(env: &mut Env<'_>, inner: u32, this: u32, handle: u32, stage: Stage) -> Outcome {
+    let Some(shader) = env
+        .ext
+        .get::<State>()
+        .devices
+        .get(&this)
+        .and_then(|d| d.handles.shaders.get(&handle))
+    else {
+        return fail();
+    };
+    if shader.stage != stage {
+        return fail();
+    }
+    let shader = env
+        .ext
+        .get_mut::<State>()
+        .devices
+        .get_mut(&this)
+        .unwrap()
+        .handles
+        .shaders
+        .remove(&handle)
+        .unwrap();
+    let (backing, declaration) = (shader.backing, shader.declaration_backing);
+    let bound = {
+        let d = &env.ext.get::<State>().devices[&this];
+        let live = if stage == Stage::Vertex {
+            d.handles.live.vertex
+        } else {
+            d.handles.live.pixel
+        };
+        // A shader set while recording is bound in the backing device too, so
+        // the unbind must be part of the recorded state instead of leaving a
+        // deleted handle behind.
+        let recorded = d.handles.recording.as_ref().is_some_and(|snapshot| {
+            let current = if stage == Stage::Vertex {
+                snapshot.vertex
+            } else {
+                snapshot.pixel
+            };
+            current == Some(handle)
+        });
+        live == Some(handle) || recorded
+    };
+    if bound {
+        // D3D8 unbinds a shader when its handle is deleted.
+        return release_shader_backings_then(env, stage, backing, declaration, move |env| {
+            set_shader(env, inner, this, 0, stage)
+        });
+    }
+    release_shader_backings(env, stage, backing, declaration, 0)
+}
+
+fn get_shader_data(
+    env: &mut Env<'_>,
+    this: u32,
+    handle: u32,
+    output: u32,
+    size_ptr: u32,
+    stage: Stage,
+    declaration: bool,
+) -> Outcome {
+    let Some(shader) = env
+        .ext
+        .get::<State>()
+        .devices
+        .get(&this)
+        .and_then(|d| d.handles.shaders.get(&handle))
+        .filter(|s| s.stage == stage)
+    else {
+        return fail();
+    };
+    let Some(data) = (if declaration {
+        shader.declaration.clone()
+    } else {
+        Some(shader.bytecode.clone())
+    }) else {
+        return fail();
+    };
+    copy_bytes(env, &data, output, size_ptr)
+}
+
+fn copy_bytes(env: &mut Env<'_>, words: &[u32], output: u32, size_ptr: u32) -> Outcome {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let Some(capacity) = env.cpu.read_u32(size_ptr).ok() else {
+        return fail();
+    };
+    if output == 0 {
+        return result(
+            env.cpu
+                .write_u32(size_ptr, bytes.len() as u32)
+                .map_or(INVALID, |_| 0),
+        );
+    }
+    if capacity < bytes.len() as u32 || env.cpu.write(output, &bytes).is_err() {
+        return fail();
+    }
+    result(
+        env.cpu
+            .write_u32(size_ptr, bytes.len() as u32)
+            .map_or(INVALID, |_| 0),
+    )
+}
+
+fn set_constants(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32], stage: Stage) -> Outcome {
+    let (start, data, count) = (args[1], args[2], args[3]);
+    if count > 256 || start.checked_add(count).is_none() {
+        return fail();
+    }
+    let values = match (0..count as usize * 4)
+        .map(|index| {
+            data.checked_add((index as u32).checked_mul(4)?)
+                .and_then(|pointer| env.cpu.read_u32(pointer).ok())
+        })
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(v) => v,
+        None => return fail(),
+    };
+    let mut updates = Vec::new();
+    for index in 0..count as usize {
+        updates.push((
+            start + index as u32,
+            [
+                values[index * 4],
+                values[index * 4 + 1],
+                values[index * 4 + 2],
+                values[index * 4 + 3],
+            ],
+        ));
+    }
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        if stage == Stage::Vertex {
+            "SetVertexShaderConstantF"
+        } else {
+            "SetPixelShaderConstantF"
+        },
+        vec![start, data, count],
+        move |env, hr| {
+            if hr & 0x8000_0000 == 0 {
+                let handles = &mut env
+                    .ext
+                    .get_mut::<State>()
+                    .devices
+                    .get_mut(&this)
+                    .unwrap()
+                    .handles;
+                if let Some(recording) = &mut handles.recording {
+                    if stage == Stage::Vertex {
+                        recording.vertex_constants.extend(updates);
+                        recording.stages |= 4;
+                    } else {
+                        recording.pixel_constants.extend(updates);
+                        recording.stages |= 8;
+                    }
+                } else if stage == Stage::Vertex {
+                    handles.live.vertex_constants.extend(updates);
+                } else {
+                    handles.live.pixel_constants.extend(updates);
+                }
+            }
+            result(hr)
+        },
+    )
+}
+fn get_constants(env: &mut Env<'_>, inner: u32, args: &[u32], stage: Stage) -> Outcome {
+    forward(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        if stage == Stage::Vertex {
+            "GetVertexShaderConstantF"
+        } else {
+            "GetPixelShaderConstantF"
+        },
+        args[1..].to_vec(),
+    )
+}
+
+fn state_block_stages(kind: u32) -> Option<u8> {
+    match kind {
+        1 => Some(31),
+        2 => Some(10),
+        3 => Some(5),
+        _ => None,
+    }
+}
+
+fn create_state_block(env: &mut Env<'_>, inner: u32, this: u32, kind: u32, output: u32) -> Outcome {
+    let Some(stages) = state_block_stages(kind) else {
+        return fail();
+    };
+    if env.cpu.write_u32(output, 0).is_err() {
+        return fail();
+    }
+    let Some(temp) = scratch(env, 4) else {
+        return result(OUT_OF_MEMORY);
+    };
+    let d3d9_kind = match kind {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        _ => 1,
+    };
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "CreateStateBlock",
+        vec![d3d9_kind, temp],
+        move |env, hr| {
+            let backing = env.cpu.read_u32(temp).unwrap_or(0);
+            free(env, temp);
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            let (base_vertex, mut snapshot) = match env.ext.get::<State>().devices.get(&this) {
+                Some(device) => (device.base_vertex, device.handles.live.clone()),
+                None => {
+                    return call(
+                        env,
+                        backing,
+                        "IDirect3DStateBlock9",
+                        "Release",
+                        vec![],
+                        |_, _| result(INVALID),
+                    );
+                }
+            };
+            snapshot.base_vertex = base_vertex;
+            snapshot.stages = stages;
+            if stages & 1 == 0 {
+                snapshot.vertex = None;
+            }
+            if stages & 2 == 0 {
+                snapshot.pixel = None;
+            }
+            if stages & 4 == 0 {
+                snapshot.vertex_constants.clear();
+            }
+            if stages & 8 == 0 {
+                snapshot.pixel_constants.clear();
+            }
+            let Some(handle) = env
+                .ext
+                .get_mut::<State>()
+                .devices
+                .get_mut(&this)
+                .and_then(|device| device.handles.allocate_handle())
+            else {
+                return call(
+                    env,
+                    backing,
+                    "IDirect3DStateBlock9",
+                    "Release",
+                    vec![],
+                    |_, _| result(OUT_OF_MEMORY),
+                );
+            };
+            env.ext
+                .get_mut::<State>()
+                .devices
+                .get_mut(&this)
+                .unwrap()
+                .handles
+                .blocks
+                .insert(
+                    handle,
+                    StateBlock {
+                        snapshot,
+                        backing,
+                        stages,
+                        full: true,
+                    },
+                );
+            if env.cpu.write_u32(output, handle).is_err() {
+                env.ext
+                    .get_mut::<State>()
+                    .devices
+                    .get_mut(&this)
+                    .unwrap()
+                    .handles
+                    .blocks
+                    .remove(&handle);
+                return call(
+                    env,
+                    backing,
+                    "IDirect3DStateBlock9",
+                    "Release",
+                    vec![],
+                    |_, _| result(INVALID),
+                );
+            }
+            result(0)
+        },
+    )
+}
+fn begin_state_block(env: &mut Env<'_>, inner: u32, this: u32) -> Outcome {
+    if env
+        .ext
+        .get::<State>()
+        .devices
+        .get(&this)
+        .is_none_or(|d| d.handles.recording.is_some())
+    {
+        return fail();
+    }
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "BeginStateBlock",
+        vec![],
+        move |env, hr| {
+            if hr & 0x8000_0000 == 0 {
+                let device = env.ext.get_mut::<State>().devices.get_mut(&this).unwrap();
+                let snapshot = Snapshot {
+                    base_vertex: device.base_vertex,
+                    ..Default::default()
+                };
+                device.handles.recording = Some(snapshot);
+            }
+            result(hr)
+        },
+    )
+}
+fn end_state_block(env: &mut Env<'_>, inner: u32, this: u32, output: u32) -> Outcome {
+    if env.cpu.write_u32(output, 0).is_err() {
+        return fail();
+    }
+    if env
+        .ext
+        .get::<State>()
+        .devices
+        .get(&this)
+        .is_none_or(|d| d.handles.recording.is_none())
+    {
+        return fail();
+    }
+    let Some(temp) = scratch(env, 4) else {
+        return result(OUT_OF_MEMORY);
+    };
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "EndStateBlock",
+        vec![temp],
+        move |env, hr| {
+            let backing = env.cpu.read_u32(temp).unwrap_or(0);
+            free(env, temp);
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            let device = env.ext.get_mut::<State>().devices.get_mut(&this).unwrap();
+            let Some(mut snapshot) = device.handles.recording.take() else {
+                return call(
+                    env,
+                    backing,
+                    "IDirect3DStateBlock9",
+                    "Release",
+                    vec![],
+                    |_, _| result(INVALID),
+                );
+            };
+            let stages = snapshot.stages;
+            if stages & 1 == 0 {
+                snapshot.vertex = None;
+            }
+            if stages & 2 == 0 {
+                snapshot.pixel = None;
+            }
+            if stages & 4 == 0 {
+                snapshot.vertex_constants.clear();
+            }
+            if stages & 8 == 0 {
+                snapshot.pixel_constants.clear();
+            }
+            let Some(handle) = device.handles.allocate_handle() else {
+                return call(
+                    env,
+                    backing,
+                    "IDirect3DStateBlock9",
+                    "Release",
+                    vec![],
+                    |_, _| result(OUT_OF_MEMORY),
+                );
+            };
+            device.handles.blocks.insert(
+                handle,
+                StateBlock {
+                    snapshot,
+                    backing,
+                    stages,
+                    full: false,
+                },
+            );
+            if env.cpu.write_u32(output, handle).is_err() {
+                device.handles.blocks.remove(&handle);
+                return call(
+                    env,
+                    backing,
+                    "IDirect3DStateBlock9",
+                    "Release",
+                    vec![],
+                    |_, _| result(INVALID),
+                );
+            }
+            result(0)
+        },
+    )
+}
+fn state_block_call(env: &mut Env<'_>, this: u32, handle: u32, method: &'static str) -> Outcome {
+    let Some(block) = env
+        .ext
+        .get::<State>()
+        .devices
+        .get(&this)
+        .and_then(|d| d.handles.blocks.get(&handle))
+    else {
+        return fail();
+    };
+    let backing = block.backing;
+    call(
+        env,
+        backing,
+        "IDirect3DStateBlock9",
+        method,
+        vec![],
+        move |env, hr| {
+            if hr & 0x8000_0000 != 0 {
+                return result(hr);
+            }
+            let device = env.ext.get_mut::<State>().devices.get_mut(&this).unwrap();
+            let base = device.base_vertex;
+            let snapshot = device.handles.blocks.get(&handle).unwrap().snapshot.clone();
+            let stages = device.handles.blocks.get(&handle).unwrap().stages;
+            let full = device.handles.blocks.get(&handle).unwrap().full;
+            if method == "Capture" {
+                let mut captured = device.handles.blocks.get(&handle).unwrap().snapshot.clone();
+                if stages & 1 != 0 {
+                    captured.vertex = device.handles.live.vertex;
+                }
+                if stages & 2 != 0 {
+                    captured.pixel = device.handles.live.pixel;
+                }
+                if stages & 4 != 0 {
+                    if full {
+                        captured.vertex_constants = device.handles.live.vertex_constants.clone();
+                    } else {
+                        for key in captured
+                            .vertex_constants
+                            .keys()
+                            .copied()
+                            .collect::<Vec<_>>()
+                        {
+                            if let Some(value) = device.handles.live.vertex_constants.get(&key) {
+                                captured.vertex_constants.insert(key, *value);
+                            }
+                        }
+                    }
+                }
+                if stages & 8 != 0 {
+                    if full {
+                        captured.pixel_constants = device.handles.live.pixel_constants.clone();
+                    } else {
+                        for key in captured.pixel_constants.keys().copied().collect::<Vec<_>>() {
+                            if let Some(value) = device.handles.live.pixel_constants.get(&key) {
+                                captured.pixel_constants.insert(key, *value);
+                            }
+                        }
+                    }
+                }
+                if stages & 16 != 0 {
+                    captured.base_vertex = base;
+                }
+                captured.stages = stages;
+                device.handles.blocks.get_mut(&handle).unwrap().snapshot = captured;
+            } else {
+                let live = &mut device.handles.live;
+                if stages & 1 != 0 {
+                    live.vertex = snapshot.vertex;
+                }
+                if stages & 2 != 0 {
+                    live.pixel = snapshot.pixel;
+                }
+                if stages & 4 != 0 {
+                    if full {
+                        live.vertex_constants = snapshot.vertex_constants.clone();
+                    } else {
+                        live.vertex_constants
+                            .extend(snapshot.vertex_constants.clone());
+                    }
+                }
+                if stages & 8 != 0 {
+                    if full {
+                        live.pixel_constants = snapshot.pixel_constants.clone();
+                    } else {
+                        live.pixel_constants
+                            .extend(snapshot.pixel_constants.clone());
+                    }
+                }
+                if stages & 16 != 0 {
+                    device.base_vertex = snapshot.base_vertex;
+                }
+            }
+            result(0)
+        },
+    )
+}
+fn delete_state_block(env: &mut Env<'_>, this: u32, handle: u32) -> Outcome {
+    let Some(block) = env
+        .ext
+        .get_mut::<State>()
+        .devices
+        .get_mut(&this)
+        .unwrap()
+        .handles
+        .blocks
+        .remove(&handle)
+    else {
+        return fail();
+    };
+    call(
+        env,
+        block.backing,
+        "IDirect3DStateBlock9",
+        "Release",
+        vec![],
+        |_, hr| result(hr),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    // spec: GFX-SHADER-1, GFX-SHADER-3
+    fn d3d8_vertex_inputs_become_dcls_after_the_shader_header() {
+        let original = [0xfffe_0101, 1, u32::MAX];
+        let decl = declaration::Declaration {
+            elements: vec![],
+            constants: vec![],
+            inputs: vec![(3, 5, 3)],
+        };
+        let lowered = inject_dcl(&original, &decl);
+        assert_eq!(&lowered[..4], &[0xfffe_0101, 31, 0x8003_0005, 0x900f_0003]);
+        assert_eq!(&lowered[4..], &original[1..]);
+    }
+    #[test]
+    // spec: GFX-SHADER-3
+    fn state_block_kinds_map_to_independent_stage_masks() {
+        assert_eq!(state_block_stages(1), Some(31));
+        assert_eq!(state_block_stages(2), Some(10));
+        assert_eq!(state_block_stages(3), Some(5));
+        assert_eq!(state_block_stages(0), None);
+        assert_eq!(state_block_stages(4), None);
+    }
+
+    #[test]
+    // spec: GFX-SHADER-3
+    fn generated_handles_are_outside_fvf_values() {
+        let mut handles = Handles::default();
+        let handle = handles.allocate_handle().unwrap();
+        assert!(handle >= HANDLE_BASE);
+        assert!(!is_fvf(handle));
+        assert!(is_fvf(0x112));
+    }
+}

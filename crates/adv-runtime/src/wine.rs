@@ -95,6 +95,7 @@ pub fn register(registry: &mut Registry) {
     #[cfg(feature = "gpu")]
     {
         adv_dx::d3d9::register(registry);
+        adv_dx::d3d8::register(registry);
         adv_dx::dxgi::register(registry);
         adv_dx::d3d11::register_children(registry);
     }
@@ -170,6 +171,17 @@ pub fn install<B: Backend>(
     {
         adv_dx::d3d9::install(machine, d3d9_provider())?;
         install_image(machine, drive, D3D9, &D3D9_EXPORTS)?;
+        adv_dx::d3d8::install(machine, allocator())?;
+        let d3d8 = ModuleImage::build(
+            machine,
+            "d3d8.dll",
+            &[Export {
+                name: "Direct3DCreate8",
+                ordinal: 1,
+            }],
+            &[],
+        )?;
+        adv_unix::builtin::install(drive, &d3d8).map_err(|error| error.to_string())?;
         install_modern_graphics(machine, drive)?;
     }
     let provider = adv_drv::Provider {

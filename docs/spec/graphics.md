@@ -2,7 +2,7 @@
 
 ID prefix: GFX
 
-This spec covers shared CPU compositing, the DirectDraw and Direct3D 9 API front ends, and the private Direct3D 11 API front end. It includes capabilities, shaders, vertex input, samplers, buffers, caches and numerical behavior. `adv-dx` and the GPU renderer in `adv-device` implement them.
+This spec covers shared CPU compositing, the DirectDraw and Direct3D 8–9 API front ends, and the private Direct3D 11 API front end. It includes capabilities, shaders, vertex input, samplers, buffers, caches and numerical behavior. `adv-dx` and the GPU renderer in `adv-device` implement them.
 
 ## DirectDraw
 
@@ -541,6 +541,18 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Device queries | One implicit swap chain; ValidateDevice reports one pass or the existing unsupported-stage error. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |
+
+## Direct3D 8 compatibility front
+
+### GFX-D3D8-1 Interface and declaration metadata
+
+**Rule**: The D3D8 compatibility front MUST expose the adapted interface IIDs and method slots defined by its metadata. Vertex declaration parsing MUST reject truncated constants and missing terminators without panicking. Adjacent constant rows MUST form one contiguous run.
+**Verification**: Test
+
+### GFX-D3D8-2 Device translation
+
+**Rule**: The D3D8 device front MUST translate FVF and shader handles, declaration-only shaders, indexed base vertices and creation descriptors into the equivalent D3D9 calls. Deleting a bound shader MUST unbind it.
+**Verification**: Test
 
 ## Shaders and state
 

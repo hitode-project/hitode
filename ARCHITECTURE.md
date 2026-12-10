@@ -8,7 +8,7 @@ Hitode runs the original x86-32 Windows executables and DLLs of classic ADV (vis
 
 The approach is borrowed from console emulators. The game's own code runs unchanged as the *guest*. Hitode provides what that code expects from its "hardware": Wine's Windows userland over an NT platform of its own, graphics, audio and video devices, time and threads. Where a library call or a hot leaf function has a proven-equivalent native implementation, Hitode may run that instead, as long as the guest cannot tell the difference.
 
-The main targets are games that use GDI, DirectDraw, Direct3D 9–11, DirectSound and the classic video paths. x64 guests and OpenGL are out of scope.
+The main targets are games that use GDI, DirectDraw, Direct3D 8–11, DirectSound and the classic video paths. x64 guests and OpenGL are out of scope.
 
 ## Principles
 
@@ -60,11 +60,12 @@ adv-shell → adv-report;  adv-os → adv-pe;  adv-abi → adv-abi-macros / adv-
 adv-run / adv-launcher → adv-shell
 ```
 
-DirectDraw and D3D9 use
+DirectDraw and D3D8–D3D9 use
 `adv-abi` for COM identities, interface aliases and reference counts and
-`adv-device` for surfaces and GPU work. The assembly supplies D3D9's private guest
-allocator and both fronts' memory DC operations (`adv_dx::interop`), window geometry
-and display state. DC operations complete through `Outcome` continuations so an
+`adv-device` for surfaces and GPU work. D3D8 adapts its guest COM interfaces and
+shader handles over the D3D9 device frontend; D3D9 supplies the shared rendering
+backend. The assembly supplies D3D9's private guest allocator and both fronts'
+memory DC operations (`adv_dx::interop`), window geometry and display state. DC operations complete through `Outcome` continuations so an
 assembly can call guest Windows interfaces. DirectDraw keeps its private surface arena. Other DirectX fronts retain a
 transitional dependency on `adv-os` for heaps, activation, Automation, files and
 input state.
@@ -92,7 +93,7 @@ the attached backend and supplies DXGI with window geometry and the shared surfa
 chains use D3D11 resources for back buffers and publish through the same
 presenter as Direct3D 9.
 
-For the Wine stack, `adv-abi::dll` writes host-module PE images through `adv-pe` and calls their imports through the machine. `adv-unix::builtin` installs those images in the prefix before process startup. `adv-runtime::wine` assembles the graphics fronts on that stack: our DirectDraw as such an image, with memory DCs from Wine's GDI. `adv-drv` holds the driver modules win32u loads, such as the user driver whose window reports give the fronts their geometry.
+For the Wine stack, `adv-abi::dll` writes host-module PE images through `adv-pe` and calls their imports through the machine. `adv-unix::builtin` installs those images in the prefix before process startup. `adv-runtime::wine` assembles the graphics fronts on that stack: our DirectDraw as such an image, with memory DCs from Wine's GDI. D3D8 exports `Direct3DCreate8` from a guest `d3d8.dll` image and adapts its COM interfaces over the D3D9 frontend and shared GPU backend. It selects vertex processing through an FVF or a shader handle, keeps declaration-only vertex shaders on the fixed-function pipeline, and applies a declaration's constants when its shader becomes current. `adv-drv` holds the driver modules win32u loads, such as the user driver whose window reports give the fronts their geometry.
 
 ## A frame, from start to screen
 
