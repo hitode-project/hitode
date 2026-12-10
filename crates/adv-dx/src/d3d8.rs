@@ -1,6 +1,10 @@
 //! Direct3D 8 interface adaptation over the shared Direct3D 9 device frontend.
 //! Guest-resident wrappers retain COM identities while calls through the backing
 //! interfaces preserve guest hooks and the existing GPU command ownership.
+//!
+//! Cube textures, volume textures and volumes are adapted for completeness, but
+//! the Direct3D 9 front publishes none of those interfaces yet, so their
+//! wrappers stay unreachable until the host advertises them.
 use std::collections::BTreeMap;
 
 use adv_abi::com::{Com, Iid};
@@ -64,6 +68,8 @@ struct State {
     methods: BTreeMap<(&'static str, &'static str), u32>,
     create9: u32,
     devices: BTreeMap<u32, device::Device>,
+    /// D3D8 format each backing surface was created with, for ZBIAS scaling.
+    surface_formats: BTreeMap<u32, u32>,
 }
 
 pub fn register(registry: &mut Registry) {
@@ -140,6 +146,7 @@ pub fn install<B: Backend>(
         methods,
         create9,
         devices: BTreeMap::new(),
+        surface_formats: BTreeMap::new(),
     });
     Ok(())
 }

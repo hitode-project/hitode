@@ -4,23 +4,25 @@ use super::*;
 pub(super) struct Device {
     pub handles: shaders::Handles,
     pub base_vertex: u32,
-    /// D3D8 `D3DRS_WRAP0..7`: one bit set per wrapped coordinate axis.
-    pub wrap: [u32; 8],
     /// D3D8-only render states with no D3D9 counterpart.
     pub line_pattern: u32,
     pub z_visible: u32,
     pub patch_segments: u32,
+    /// Depth bits of the bound depth surface, used by `D3DRS_ZBIAS`.
+    pub depth_bits: u32,
 }
 impl Default for Device {
     fn default() -> Self {
+        let mut handles = shaders::Handles::default();
+        handles.init_live();
         Self {
-            handles: shaders::Handles::default(),
+            handles,
             base_vertex: 0,
-            wrap: [0; 8],
             line_pattern: 0,
             z_visible: 0,
             // D3D8 reports one patch segment per edge by default.
             patch_segments: 1.0f32.to_bits(),
+            depth_bits: 24,
         }
     }
 }
@@ -28,10 +30,10 @@ impl Device {
     /// Restore the state a fresh D3D8 device starts with.
     pub(super) fn reset_state(&mut self) {
         self.base_vertex = 0;
-        self.wrap = [0; 8];
         self.line_pattern = 0;
         self.z_visible = 0;
         self.patch_segments = 1.0f32.to_bits();
+        self.depth_bits = 24;
     }
 }
 impl Device {
@@ -39,8 +41,24 @@ impl Device {
         self.handles.backing_objects()
     }
 }
+/// Depth bits a D3D8 depth format exposes; anything else keeps the 24-bit
+/// default the runtime uses for ZBIAS scaling.
+fn format_depth_bits(format: u32) -> u32 {
+    match format {
+        70 | 80 | 81 => 16,
+        _ => 24,
+    }
+}
 fn put(env: &mut Env<'_>, output: u32, value: u32) -> Outcome {
     Outcome::Return(env.cpu.write_u32(output, value).map_or(INVALID, |()| 0))
+}
+
+/// D3D8 lets applications lock a DEFAULT-pool texture that D3D9 only accepts
+/// with `D3DUSAGE_DYNAMIC`. Render-target textures already carry their usage.
+fn default_pool_dynamic(arguments: &mut [u32], usage: usize, pool: usize) {
+    if arguments[pool] == 0 && arguments[usage] == 0 {
+        arguments[usage] = 0x200;
+    }
 }
 
 /// Apply the D3D8 defaults that differ from a fresh D3D9 device: point size
@@ -215,6 +233,11 @@ fn presentation(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
     if method != "Reset" {
         return presentation_inner(env, inner, method, args);
     }
+    // Detaching the state-block backings is only worth it when the reset can
+    // actually succeed; a predictable failure must leave them intact.
+    if crate::d3d9::reset_allowed(env, inner) == Some(false) {
+        return Outcome::Return(INVALID);
+    }
     let wrapper = args[0];
     shaders::detach_state_blocks(env, inner, wrapper, move |env| {
         presentation_inner(env, inner, method, args)
@@ -347,6 +370,7 @@ fn created(
     args: Vec<u32>,
     kind: Kind,
     mut converted: Vec<u32>,
+    format: u32,
 ) -> Outcome {
     let output = *args.last().unwrap();
     // The output is cleared before any allocation so a failure leaves no stale
@@ -376,6 +400,12 @@ fn created(
             if result & 0x80000000 != 0 {
                 Outcome::Return(result)
             } else {
+                if format != 0 {
+                    env.ext
+                        .get_mut::<State>()
+                        .surface_formats
+                        .insert(pointer, format);
+                }
                 finish_wrap(env, kind, pointer, wrapper, 0, output)
             }
         },
@@ -459,35 +489,41 @@ pub(super) fn dispatch(
             forward(env, inner, "IDirect3DDevice9", method, a)
         }
         "CreateTexture" => {
-            let a = args[1..7].to_vec();
-            created(env, inner, method, args, Kind::Texture, a)
+            let mut a = args[1..7].to_vec();
+            default_pool_dynamic(&mut a, 3, 5);
+            created(env, inner, method, args, Kind::Texture, a, 0)
         }
         "CreateVolumeTexture" => {
-            let a = args[1..8].to_vec();
-            created(env, inner, method, args, Kind::VolumeTexture, a)
+            let mut a = args[1..8].to_vec();
+            default_pool_dynamic(&mut a, 4, 6);
+            created(env, inner, method, args, Kind::VolumeTexture, a, 0)
         }
         "CreateCubeTexture" => {
-            let a = args[1..6].to_vec();
-            created(env, inner, method, args, Kind::CubeTexture, a)
+            let mut a = args[1..6].to_vec();
+            default_pool_dynamic(&mut a, 2, 4);
+            created(env, inner, method, args, Kind::CubeTexture, a, 0)
         }
         "CreateVertexBuffer" => {
             let a = args[1..5].to_vec();
-            created(env, inner, method, args, Kind::VertexBuffer, a)
+            created(env, inner, method, args, Kind::VertexBuffer, a, 0)
         }
         "CreateIndexBuffer" => {
             let a = args[1..5].to_vec();
-            created(env, inner, method, args, Kind::IndexBuffer, a)
+            created(env, inner, method, args, Kind::IndexBuffer, a, 0)
         }
         "CreateRenderTarget" => {
-            let a = vec![args[1], args[2], args[3], args[4], 0, args[5]];
-            created(env, inner, method, args, Kind::Surface, a)
+            let format = args[3];
+            let a = vec![args[1], args[2], format, args[4], 0, args[5]];
+            created(env, inner, method, args, Kind::Surface, a, format)
         }
         "CreateDepthStencilSurface" => {
-            let a = vec![args[1], args[2], args[3], args[4], 0, 0];
-            created(env, inner, method, args, Kind::Surface, a)
+            let format = args[3];
+            let a = vec![args[1], args[2], format, args[4], 0, 0];
+            created(env, inner, method, args, Kind::Surface, a, format)
         }
         "CreateImageSurface" => {
-            let a = vec![args[1], args[2], args[3], 2];
+            let format = args[3];
+            let a = vec![args[1], args[2], format, 2];
             created(
                 env,
                 inner,
@@ -495,6 +531,7 @@ pub(super) fn dispatch(
                 args,
                 Kind::Surface,
                 a,
+                format,
             )
         }
         "GetBackBuffer" => returned(
@@ -543,6 +580,12 @@ pub(super) fn dispatch(
             let Some(depth) = inner_resource(env, args[2], wrapper, SURFACES) else {
                 return Outcome::Return(INVALID);
             };
+            if depth != 0
+                && let Some(bytes) = env.ext.get::<State>().surface_formats.get(&depth).copied()
+                && let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper)
+            {
+                device.depth_bits = format_depth_bits(bytes);
+            }
             if color == 0 {
                 // A NULL colour target keeps the current one; only the depth
                 // binding changes. The D3D9 front refuses a NULL render target.
@@ -811,8 +854,11 @@ fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
         );
     }
     if args[1] == 47 {
+        // D3D8's integer ZBIAS scales with the depth buffer's precision.
+        let scale = zbias_scale(env, args[0]);
         if method == "SetRenderState" {
-            let bias = (-0.000005 * args[2] as f32).to_bits();
+            let steps = args[2].min(16) as f32;
+            let bias = (-steps / scale).to_bits();
             return forward(
                 env,
                 inner,
@@ -836,12 +882,22 @@ fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
                 if result & 0x80000000 != 0 {
                     Outcome::Return(result)
                 } else {
-                    put(env, args[2], (value / -0.000005).round() as u32)
+                    put(env, args[2], (-value * scale).round() as u32)
                 }
             },
         );
     }
     forward(env, inner, "IDirect3DDevice9", method, args[1..].to_vec())
+}
+/// `D3DRS_DEPTHBIAS` units per ZBIAS step for the bound depth buffer.
+fn zbias_scale(env: &Env<'_>, wrapper: u32) -> f32 {
+    let bits = env
+        .ext
+        .get::<State>()
+        .devices
+        .get(&wrapper)
+        .map_or(24, |device| device.depth_bits.clamp(15, 24));
+    ((1u32 << bits) - 1) as f32
 }
 /// D3D8 texture wrapping maps to the D3D9 sampler address modes of one stage.
 fn wrap_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
@@ -850,17 +906,19 @@ fn wrap_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32
         let Some(device) = env.ext.get::<State>().devices.get(&args[0]) else {
             return Outcome::Return(INVALID);
         };
-        let value = device.wrap[stage as usize];
+        let value = device.handles.wrap_value(stage as usize);
         return put(env, args[2], value);
     }
     let value = args[2];
     if value & !7 != 0 {
         return Outcome::Return(INVALID);
     }
-    let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&args[0]) else {
-        return Outcome::Return(INVALID);
-    };
-    device.wrap[stage as usize] = value;
+    {
+        let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&args[0]) else {
+            return Outcome::Return(INVALID);
+        };
+        device.handles.set_wrap(stage as usize, value);
+    }
     // D3DTADDRESS_WRAP for a set bit, D3DTADDRESS_CLAMP for a clear one.
     let modes = [1u32, 2, 4].map(|bit| if value & bit != 0 { 1 } else { 3 });
     set_sampler_modes(env, inner, stage, modes, 0)
@@ -953,6 +1011,7 @@ struct Copy {
     source_size: [u32; 2],
     destination_size: [u32; 2],
     upload: bool,
+    readback: bool,
 }
 fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
     let Some(source) = inner_resource(env, args[1], args[0], SURFACES) else {
@@ -1002,10 +1061,22 @@ fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
                     if source_desc[0] != destination_desc[0] {
                         return Outcome::Return(INVALID);
                     }
-                    let upload = match (source_desc[3], destination_desc[3]) {
-                        (2, 0) => true,
-                        (0, 0) => false,
-                        _ => return Outcome::Return(INVALID),
+                    // D3D8 reads a render target back into a system-memory
+                    // image surface through CopyRects; D3D9 spells that
+                    // GetRenderTargetData and only for whole equal-size surfaces.
+                    let (upload, readback) = match (source_desc[3], destination_desc[3]) {
+                        (2, 0) => (true, false),
+                        (0, 0) => (false, false),
+                        (0, 2) => {
+                            if args[2] != 0
+                                || source_desc[6] != destination_desc[6]
+                                || source_desc[7] != destination_desc[7]
+                            {
+                                return Outcome::Return(UNAVAILABLE);
+                            }
+                            (false, true)
+                        }
+                        _ => return Outcome::Return(UNAVAILABLE),
                     };
                     let copy = Copy {
                         device: inner,
@@ -1017,6 +1088,7 @@ fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
                         source_size: [source_desc[6], source_desc[7]],
                         destination_size: [destination_desc[6], destination_desc[7]],
                         upload,
+                        readback,
                     };
                     copy_region(env, copy, 0)
                 },
@@ -1027,6 +1099,22 @@ fn copy_rects(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
 fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
     if index == copy.count {
         return Outcome::Return(0);
+    }
+    if copy.readback {
+        return call(
+            env,
+            copy.device,
+            "IDirect3DDevice9",
+            "GetRenderTargetData",
+            vec![copy.source, copy.destination],
+            move |env, result| {
+                if result & 0x80000000 != 0 {
+                    Outcome::Return(result)
+                } else {
+                    copy_region(env, copy, index + 1)
+                }
+            },
+        );
     }
     let (source_rect, destination_point) = if copy.rectangles == 0 {
         ([0, 0, copy.source_size[0], copy.source_size[1]], [0, 0])

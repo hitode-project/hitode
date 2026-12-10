@@ -52,6 +52,10 @@ struct Test {
     traps_used: u32,
     /// Backing method that fails with D3DERR_INVALIDCALL instead of succeeding.
     failing: Option<&'static str>,
+    /// Descriptor each fake surface or texture reports from GetDesc.
+    descriptions: BTreeMap<u32, [u32; 8]>,
+    /// Render-state values the fake device stores for GetRenderState.
+    states: BTreeMap<u32, u32>,
 }
 
 fn env(m: &mut Machine<JitCpu>) -> Env<'_> {
@@ -110,6 +114,7 @@ impl Test {
             methods,
             create9: 0,
             devices: BTreeMap::new(),
+            surface_formats: BTreeMap::new(),
         });
         let mut test = Self {
             m,
@@ -119,6 +124,8 @@ impl Test {
             traps: BTreeMap::new(),
             traps_used: 0,
             failing: None,
+            descriptions: BTreeMap::new(),
+            states: BTreeMap::new(),
         };
         let inner = test.fake_object("IDirect3DDevice9");
         let device = {
@@ -184,11 +191,42 @@ impl Test {
             .collect()
     }
 
+    /// A fake backing object that reports `descriptor` from its desc getter.
+    fn fake_described(&mut self, interface: &'static str, descriptor: [u32; 8]) -> u32 {
+        let object = self.fake_object(interface);
+        self.descriptions.insert(object, descriptor);
+        object
+    }
+
+    fn fake_surface(&mut self, pool: u32, format: u32, width: u32, height: u32) -> u32 {
+        self.fake_described(
+            "IDirect3DSurface9",
+            [format, 1, 0, pool, 0, 0, width, height],
+        )
+    }
+
     /// Invoke a D3D8 device method with the wrapper already in the guest slot.
     fn call(&mut self, method: &'static str, mut args: Vec<u32>) -> u32 {
         args.insert(0, self.device);
         let outcome = device::dispatch(&mut env(&mut self.m), self.inner, method, args);
         self.complete(outcome)
+    }
+
+    /// Invoke a D3D8 resource method on a wrapper.
+    fn resource(&mut self, kind: Kind, method: &'static str, args: Vec<u32>) -> u32 {
+        let outcome = resources::dispatch(&mut env(&mut self.m), kind, method, args);
+        self.complete(outcome)
+    }
+
+    fn write_iid(&mut self, kind: Kind) -> u32 {
+        let iid = metadata::INTERFACES
+            .iter()
+            .find(|interface| interface.kind == kind)
+            .unwrap()
+            .iid;
+        let pointer = self.allocate(16);
+        self.m.cpu.write(pointer, &iid).unwrap();
+        pointer
     }
 
     /// Complete the adapter's guest thunk chain by running the backing traps.
@@ -223,6 +261,39 @@ impl Test {
             self.m.cpu.write(args[1], &zeros).unwrap();
             return;
         }
+        if (interface, method) == ("IDirect3DDevice9", "SetRenderState") {
+            self.states.insert(args[1], args[2]);
+            return;
+        }
+        if (interface, method) == ("IDirect3DDevice9", "GetRenderState") {
+            let value = self.states.get(&args[1]).copied().unwrap_or(0);
+            self.m.cpu.write_u32(args[2], value).unwrap();
+            return;
+        }
+        if interface == "IDirect3DSurface9" && method == "GetDesc" {
+            let descriptor = self.descriptions[&args[0]];
+            let bytes: Vec<u8> = descriptor
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            self.m.cpu.write(args[1], &bytes).unwrap();
+            return;
+        }
+        if interface == "IDirect3DTexture9" && method == "GetLevelDesc" {
+            let descriptor = self.descriptions[&args[0]];
+            let bytes: Vec<u8> = descriptor
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect();
+            self.m.cpu.write(args[2], &bytes).unwrap();
+            return;
+        }
+        if interface == "IDirect3DTexture9" && method == "GetSurfaceLevel" {
+            let descriptor = self.descriptions[&args[0]];
+            let surface = self.fake_described("IDirect3DSurface9", descriptor);
+            self.m.cpu.write_u32(args[2], surface).unwrap();
+            return;
+        }
         let produced = match (interface, method) {
             ("IDirect3DDevice9", "CreateVertexDeclaration") => {
                 Some(("IDirect3DVertexDeclaration9", *args.last().unwrap()))
@@ -237,6 +308,10 @@ impl Test {
                 Some(("IDirect3DStateBlock9", *args.last().unwrap()))
             }
             ("IDirect3DDevice9", "CreateTexture") => Some(("IDirect3DTexture9", args[7])),
+            (
+                "IDirect3DDevice9",
+                "CreateDepthStencilSurface" | "CreateRenderTarget" | "CreateOffscreenPlainSurface",
+            ) => Some(("IDirect3DSurface9", args[args.len() - 2])),
             _ => None,
         };
         if let Some((interface, pointer)) = produced {
@@ -698,4 +773,180 @@ fn shader_constant_ranges_follow_the_caps() {
         0x8876_086c
     );
     assert_eq!(test.call("SetPixelShaderConstant", vec![7, data, 1]), 0);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn surface_descriptor_conversion_writes_the_32_byte_layout() {
+    let mut test = Test::new();
+    let inner = test.fake_surface(2, 21, 16, 8);
+    let surface = {
+        let mut e = env(&mut test.m);
+        wrap(&mut e, Kind::Surface, inner, test.device, 0).unwrap()
+    };
+    let output = test.allocate(32);
+    assert_eq!(
+        test.resource(Kind::Surface, "GetDesc", vec![surface, output]),
+        0
+    );
+    assert_eq!(
+        test.read_words(output, 8),
+        [21, 1, 0, 2, 16 * 8 * 4, 0, 16, 8]
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn device_created_surfaces_container_is_the_device() {
+    let mut test = Test::new();
+    let inner = test.fake_surface(0, 21, 16, 16);
+    let surface = {
+        let mut e = env(&mut test.m);
+        wrap(&mut e, Kind::Surface, inner, test.device, 0).unwrap()
+    };
+    let iid = test.write_iid(Kind::Device);
+    let output = test.allocate(4);
+    assert_eq!(
+        test.resource(Kind::Surface, "GetContainer", vec![surface, iid, output]),
+        0
+    );
+    assert_eq!(test.read_words(output, 1), [test.device]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn texture_level_children_keep_their_texture_container() {
+    let mut test = Test::new();
+    let texture_inner = test.fake_described("IDirect3DTexture9", [21, 3, 0, 0, 0, 0, 16, 16]);
+    let texture = {
+        let mut e = env(&mut test.m);
+        wrap(&mut e, Kind::Texture, texture_inner, test.device, 0).unwrap()
+    };
+    let output = test.allocate(4);
+    assert_eq!(
+        test.resource(Kind::Texture, "GetSurfaceLevel", vec![texture, 0, output]),
+        0
+    );
+    let surface = test.read_words(output, 1)[0];
+    assert_ne!(surface, 0);
+
+    let iid = test.write_iid(Kind::Texture);
+    assert_eq!(
+        test.resource(Kind::Surface, "GetContainer", vec![surface, iid, output]),
+        0
+    );
+    assert_eq!(test.read_words(output, 1), [texture]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn copy_rects_reads_a_render_target_back_through_get_render_target_data() {
+    let mut test = Test::new();
+    let source_inner = test.fake_surface(0, 21, 16, 16);
+    let destination_inner = test.fake_surface(2, 21, 16, 16);
+    let (source, destination) = {
+        let mut e = env(&mut test.m);
+        (
+            wrap(&mut e, Kind::Surface, source_inner, test.device, 0).unwrap(),
+            wrap(&mut e, Kind::Surface, destination_inner, test.device, 0).unwrap(),
+        )
+    };
+    assert_eq!(
+        test.call("CopyRects", vec![source, 0, 0, destination, 0]),
+        0
+    );
+    let methods = test.calls.methods();
+    assert_eq!(
+        methods,
+        ["GetDesc", "GetDesc", "GetRenderTargetData"],
+        "{methods:?}"
+    );
+    assert_eq!(
+        test.calls.args("GetRenderTargetData")[0][1..],
+        [source_inner, destination_inner]
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn shader_function_reports_the_required_size_when_the_buffer_is_small() {
+    let mut test = Test::new();
+    let code = test.write_words(&[0xffff_0101, 0xffff]);
+    let output = test.allocate(4);
+    assert_eq!(test.call("CreatePixelShader", vec![code, output]), 0);
+    let handle = test.read_words(output, 1)[0];
+
+    let data = test.allocate(4);
+    let size = test.allocate(4);
+    test.m.cpu.write_u32(size, 4).unwrap();
+    assert_eq!(
+        test.call("GetPixelShaderFunction", vec![handle, data, size]),
+        0x8876_0867
+    );
+    assert_eq!(test.read_words(size, 1), [8]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn default_pool_textures_gain_the_lockable_dynamic_usage() {
+    let mut test = Test::new();
+    let output = test.allocate(4);
+    assert_eq!(
+        test.call("CreateTexture", vec![16, 8, 1, 0, 21, 0, output]),
+        0
+    );
+    let calls = test.calls.args("CreateTexture");
+    assert_eq!(calls[0][1..7], [16, 8, 1, 0x200, 21, 0]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn state_blocks_restore_texture_wrapping() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderState", vec![128, 1]), 0);
+    let token = test.allocate(4);
+    assert_eq!(test.call("CreateStateBlock", vec![1, token]), 0);
+    let block = test.read_words(token, 1)[0];
+    assert_eq!(test.call("SetRenderState", vec![128, 0]), 0);
+
+    assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetRenderState", vec![128, output]), 0);
+    assert_eq!(test.read_words(output, 1), [1]);
+
+    // Reset clears the wrapping state, including a detached block's shadow.
+    let parameter = test.allocate(52);
+    assert_eq!(test.call("Reset", vec![parameter]), 0);
+    assert_eq!(test.call("GetRenderState", vec![128, output]), 0);
+    assert_eq!(test.read_words(output, 1), [0]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn zbias_scales_with_the_bound_depth_precision() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderState", vec![47, 1]), 0);
+    let calls = test.calls.args("SetRenderState");
+    assert_eq!(
+        calls.last().unwrap()[1..],
+        [195, (-(1.0f32 / 16_777_215.0)).to_bits()]
+    );
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetRenderState", vec![47, output]), 0);
+    assert_eq!(test.read_words(output, 1), [1]);
+
+    let depth = test.allocate(4);
+    assert_eq!(
+        test.call("CreateDepthStencilSurface", vec![16, 16, 80, 0, depth]),
+        0
+    );
+    let depth = test.read_words(depth, 1)[0];
+    assert_eq!(test.call("SetRenderTarget", vec![0, depth]), 0);
+    test.calls.clear();
+    assert_eq!(test.call("SetRenderState", vec![47, 1]), 0);
+    let calls = test.calls.args("SetRenderState");
+    assert_eq!(
+        calls.last().unwrap()[1..],
+        [195, (-(1.0f32 / 65_535.0)).to_bits()]
+    );
 }

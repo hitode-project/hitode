@@ -28,6 +28,9 @@ struct Snapshot {
     vertex_constants: BTreeMap<u32, [u32; 4]>,
     pixel_constants: BTreeMap<u32, [u32; 4]>,
     base_vertex: u32,
+    /// `D3DRS_WRAP0..7`; live state keeps `Some`, other snapshots only when
+    /// the block records the wrapping states.
+    wrap: Option<[u32; 8]>,
     stages: u8,
 }
 
@@ -86,13 +89,48 @@ impl Handles {
     }
 
     pub(super) fn reset_live(&mut self) {
-        self.live = Snapshot::default();
+        self.live = Snapshot {
+            wrap: Some([0; 8]),
+            ..Snapshot::default()
+        };
         self.recording = None;
     }
 
     /// D3D8 devices start, and reset, with `D3DFVF_XYZ` selected.
     pub(super) fn set_default_fvf(&mut self) {
         self.live.vertex = Some(0x112);
+    }
+
+    /// Starting values for a device that has not reset yet.
+    pub(super) fn init_live(&mut self) {
+        if self.live.wrap.is_none() {
+            self.live.wrap = Some([0; 8]);
+        }
+    }
+
+    pub(super) fn wrap_value(&self, stage: usize) -> u32 {
+        self.recording
+            .as_ref()
+            .and_then(|snapshot| snapshot.wrap)
+            .or(self.live.wrap)
+            .map_or(0, |wrap| wrap[stage])
+    }
+
+    pub(super) fn set_wrap(&mut self, stage: usize, value: u32) {
+        if let Some(snapshot) = &mut self.recording {
+            snapshot.wrap.get_or_insert([0; 8])[stage] = value;
+            snapshot.stages |= 32;
+        } else {
+            self.live.wrap.get_or_insert([0; 8])[stage] = value;
+        }
+    }
+
+    pub(super) fn wrap_values(&self) -> [u32; 8] {
+        self.live.wrap.unwrap_or([0; 8])
+    }
+
+    pub(super) fn set_wrap_values(&mut self, values: [u32; 8]) {
+        self.live.wrap = Some(values);
     }
 
     pub(super) fn record_base_vertex(&mut self, value: u32) -> bool {
@@ -237,8 +275,8 @@ pub(super) fn dispatch(
         "CreateStateBlock" => create_state_block(env, inner, this, args[1], args[2]),
         "BeginStateBlock" => begin_state_block(env, inner, this),
         "EndStateBlock" => end_state_block(env, inner, this, args[1]),
-        "CaptureStateBlock" => state_block_call(env, this, args[1], "Capture"),
-        "ApplyStateBlock" => state_block_call(env, this, args[1], "Apply"),
+        "CaptureStateBlock" => state_block_call(env, inner, this, args[1], "Capture"),
+        "ApplyStateBlock" => state_block_call(env, inner, this, args[1], "Apply"),
         "DeleteStateBlock" => delete_state_block(env, this, args[1]),
         _ => forward(env, inner, "IDirect3DDevice9", method, args[1..].to_vec()),
     }
@@ -842,6 +880,7 @@ fn get_shader_data(
 }
 
 fn copy_bytes(env: &mut Env<'_>, words: &[u32], output: u32, size_ptr: u32) -> Outcome {
+    const MOREDATA: u32 = 0x8876_0867;
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let Some(capacity) = env.cpu.read_u32(size_ptr).ok() else {
         return fail();
@@ -853,7 +892,16 @@ fn copy_bytes(env: &mut Env<'_>, words: &[u32], output: u32, size_ptr: u32) -> O
                 .map_or(INVALID, |_| 0),
         );
     }
-    if capacity < bytes.len() as u32 || env.cpu.write(output, &bytes).is_err() {
+    // The retail runtime reports the required size and asks for a retry
+    // instead of failing when the caller's buffer is too small.
+    if capacity < bytes.len() as u32 {
+        return result(
+            env.cpu
+                .write_u32(size_ptr, bytes.len() as u32)
+                .map_or(INVALID, |_| MOREDATA),
+        );
+    }
+    if env.cpu.write(output, &bytes).is_err() {
         return fail();
     }
     result(
@@ -963,8 +1011,10 @@ fn get_constants(env: &mut Env<'_>, inner: u32, args: &[u32], stage: Stage) -> O
 
 fn state_block_stages(kind: u32) -> Option<u8> {
     match kind {
-        1 => Some(31),
-        2 => Some(10),
+        // ALL also captures the texture wrapping states; PIXEL includes them
+        // because they belong to the texture addressing stage.
+        1 => Some(63),
+        2 => Some(42),
         3 => Some(5),
         _ => None,
     }
@@ -1024,6 +1074,9 @@ fn create_state_block(env: &mut Env<'_>, inner: u32, this: u32, kind: u32, outpu
             }
             if stages & 8 == 0 {
                 snapshot.pixel_constants.clear();
+            }
+            if stages & 32 == 0 {
+                snapshot.wrap = None;
             }
             let Some(handle) = env
                 .ext
@@ -1208,7 +1261,13 @@ fn end_state_block(env: &mut Env<'_>, inner: u32, this: u32, output: u32) -> Out
         },
     )
 }
-fn state_block_call(env: &mut Env<'_>, this: u32, handle: u32, method: &'static str) -> Outcome {
+fn state_block_call(
+    env: &mut Env<'_>,
+    inner: u32,
+    this: u32,
+    handle: u32,
+    method: &'static str,
+) -> Outcome {
     let Some(block) = env
         .ext
         .get::<State>()
@@ -1223,6 +1282,17 @@ fn state_block_call(env: &mut Env<'_>, this: u32, handle: u32, method: &'static 
         // A reset detached the backing; the captured shadow still applies.
         return finish_state_block(env, this, handle, method, 0);
     }
+    // A shader deleted after the block captured it is still retained by the
+    // D3D9 block, so its Apply would bind the deleted object again.
+    let (deleted_vertex, deleted_pixel) = {
+        let handles = &env.ext.get::<State>().devices[&this].handles;
+        let block = &handles.blocks[&handle];
+        let deleted = |handle: Option<u32>| matches!(handle, Some(value) if value != 0 && !is_fvf(value) && !handles.shaders.contains_key(&value));
+        (
+            method == "Apply" && block.stages & 1 != 0 && deleted(block.snapshot.vertex),
+            method == "Apply" && block.stages & 2 != 0 && deleted(block.snapshot.pixel),
+        )
+    };
     call(
         env,
         backing,
@@ -1233,9 +1303,75 @@ fn state_block_call(env: &mut Env<'_>, this: u32, handle: u32, method: &'static 
             if hr & 0x8000_0000 != 0 {
                 return result(hr);
             }
-            finish_state_block(env, this, handle, method, hr)
+            unbind_deleted_shaders(
+                env,
+                inner,
+                this,
+                handle,
+                method,
+                deleted_vertex,
+                deleted_pixel,
+                hr,
+            )
         },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unbind_deleted_shaders(
+    env: &mut Env<'_>,
+    inner: u32,
+    this: u32,
+    handle: u32,
+    method: &'static str,
+    deleted_vertex: bool,
+    deleted_pixel: bool,
+    value: u32,
+) -> Outcome {
+    let finish = move |env: &mut Env<'_>| finish_state_block(env, this, handle, method, value);
+    if deleted_vertex {
+        return call(
+            env,
+            inner,
+            "IDirect3DDevice9",
+            "SetVertexShader",
+            vec![0],
+            move |env, _| {
+                call(
+                    env,
+                    inner,
+                    "IDirect3DDevice9",
+                    "SetVertexDeclaration",
+                    vec![0],
+                    move |env, _| {
+                        if deleted_pixel {
+                            call(
+                                env,
+                                inner,
+                                "IDirect3DDevice9",
+                                "SetPixelShader",
+                                vec![0],
+                                move |env, _| finish(env),
+                            )
+                        } else {
+                            finish(env)
+                        }
+                    },
+                )
+            },
+        );
+    }
+    if deleted_pixel {
+        return call(
+            env,
+            inner,
+            "IDirect3DDevice9",
+            "SetPixelShader",
+            vec![0],
+            move |env, _| finish(env),
+        );
+    }
+    finish(env)
 }
 
 /// Apply the D3D8 shadow after the backing call. A guest hook reached by that
@@ -1295,6 +1431,9 @@ fn finish_state_block(
         if stages & 16 != 0 {
             captured.base_vertex = base;
         }
+        if stages & 32 != 0 {
+            captured.wrap = Some(device.handles.wrap_values());
+        }
         captured.stages = stages;
         let Some(block) = device.handles.blocks.get_mut(&handle) else {
             return result(INVALID);
@@ -1328,6 +1467,11 @@ fn finish_state_block(
         }
         if stages & 16 != 0 {
             device.base_vertex = snapshot.base_vertex;
+        }
+        if stages & 32 != 0 {
+            device
+                .handles
+                .set_wrap_values(snapshot.wrap.unwrap_or([0; 8]));
         }
     }
     result(value)
@@ -1446,8 +1590,9 @@ mod tests {
     #[test]
     // spec: GFX-SHADER-3
     fn state_block_kinds_map_to_independent_stage_masks() {
-        assert_eq!(state_block_stages(1), Some(31));
-        assert_eq!(state_block_stages(2), Some(10));
+        // ALL and PIXEL include the wrapping states (bit 32).
+        assert_eq!(state_block_stages(1), Some(63));
+        assert_eq!(state_block_stages(2), Some(42));
         assert_eq!(state_block_stages(3), Some(5));
         assert_eq!(state_block_stages(0), None);
         assert_eq!(state_block_stages(4), None);

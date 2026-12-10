@@ -365,4 +365,42 @@ mod tests {
         assert_eq!(INTERFACES[9].methods[3].name, "Present");
         assert_eq!(INTERFACES[9].methods[4].name, "GetBackBuffer");
     }
+
+    #[test]
+    // spec: GFX-D3D8-1
+    fn device_slots_follow_the_sdk_order() {
+        let device = &INTERFACES[1].methods;
+        // The retail SDK assigns these methods to fixed vtable slots; a shifted
+        // table would call the wrong method on every guest dispatch.
+        for (slot, name) in [
+            (0, "QueryInterface"),
+            (3, "TestCooperativeLevel"),
+            (14, "Reset"),
+            (15, "Present"),
+            (16, "GetBackBuffer"),
+            (20, "CreateTexture"),
+            (21, "CreateVolumeTexture"),
+            (22, "CreateCubeTexture"),
+            (23, "CreateVertexBuffer"),
+            (25, "CreateRenderTarget"),
+            (28, "CopyRects"),
+            (31, "SetRenderTarget"),
+            (36, "Clear"),
+            (50, "SetRenderState"),
+            (60, "GetTexture"),
+            (70, "DrawPrimitive"),
+            (75, "CreateVertexShader"),
+            (77, "GetVertexShader"),
+            (79, "SetVertexShaderConstant"),
+            (81, "GetVertexShaderDeclaration"),
+            (83, "SetStreamSource"),
+            (85, "SetIndices"),
+            (87, "CreatePixelShader"),
+            (96, "DeletePatch"),
+        ] {
+            assert_eq!(device[slot].name, name, "slot {slot}");
+        }
+        assert_eq!(device[75].argc, 5);
+        assert_eq!(device[87].argc, 3);
+    }
 }

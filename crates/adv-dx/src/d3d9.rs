@@ -1438,6 +1438,27 @@ fn cooperative(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
             |g| if g.check().is_ok() { 0 } else { DEVICE_LOST },
         )
 }
+/// Whether a reset would pass the frontend's own preconditions. State blocks are
+/// excluded because callers may detach them first. `None` means the pointer is
+/// not a host Direct3D 9 device.
+pub(crate) fn reset_allowed(env: &Env<'_>, pointer: u32) -> Option<bool> {
+    // A front without the Direct3D 9 state (such as an adapter test) has no
+    // host device to judge here.
+    env.ext.try_get::<State>()?;
+    let d = device(env, pointer)?;
+    if d.creator != env.context || d.hot.borrow().scene {
+        return Some(false);
+    }
+    let device_id = com(env).identity::<Payload>(&env.sys.objects, pointer)?;
+    let outstanding_default = d.children.values().any(|&id| {
+        com(env)
+            .references(&env.sys.objects, id)
+            .is_some_and(|n| n != 0)
+            && matches!(com(env).get_identity(&env.sys.objects, id),
+                Some(Payload::Resource(r)) if r.desc.Pool == 0)
+    });
+    Some(!outstanding_default && !buffers::has_outstanding_default(env, device_id))
+}
 #[win32(d3d9, name = "IDirect3DDevice9::Reset", level = implement)]
 fn reset(
     env: &mut Env<'_>,
