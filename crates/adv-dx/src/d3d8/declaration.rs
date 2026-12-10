@@ -85,7 +85,7 @@ pub(super) fn parse(tokens: &[u32], programmable: bool) -> Result<Declaration, &
                 let (usage, usage_index) = if programmable {
                     (5, register)
                 } else {
-                    fixed_function_usage(register)?
+                    fixed_function_usage(register, d3d_type)?
                 };
                 declaration
                     .elements
@@ -158,8 +158,11 @@ fn element(
     ])
 }
 
-fn fixed_function_usage(register: u8) -> Result<(u8, u8), &'static str> {
+/// Fixed-function registers map to D3D9 declaration usages. A FLOAT4 position
+/// is pre-transformed (`D3DFVF_XYZRHW`), which D3D9 spells POSITIONT.
+fn fixed_function_usage(register: u8, kind: u8) -> Result<(u8, u8), &'static str> {
     Ok(match register {
+        0 if kind == 3 => (9, 0),
         0 => (0, 0),
         1 => (1, 0),
         2 => (2, 0),
@@ -248,6 +251,15 @@ mod tests {
         let adjacent = [(2u32, [1, 2, 3, 4]), (3, [5, 6, 7, 8]), (7, [9, 9, 9, 9])];
         assert_eq!(constant_runs(&adjacent), vec![(2, 0, 2), (7, 2, 1)]);
         assert_eq!(constant_runs(&[]), Vec::new());
+    }
+
+    #[test]
+    // spec: GFX-D3D8-2
+    fn transformed_positions_use_position_t() {
+        let transformed = parse(&[0x2000_0000, 0x4003_0000, u32::MAX], false).unwrap();
+        assert_eq!(transformed.elements[0], [0, 0, 0, 0, 3, 0, 9, 0]);
+        let untransformed = parse(&[0x2000_0000, 0x4002_0000, u32::MAX], false).unwrap();
+        assert_eq!(untransformed.elements[0], [0, 0, 0, 0, 2, 0, 0, 0]);
     }
 
     #[test]

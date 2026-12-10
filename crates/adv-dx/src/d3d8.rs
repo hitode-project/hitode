@@ -275,7 +275,16 @@ fn finish_wrap(
             });
         }
         if env.cpu.write_u32(output, pointer).is_err() {
-            return release(env, pointer, INVALID);
+            // The getter added one backing reference for this call; the wrapper
+            // reference is released on the same path.
+            return call(
+                env,
+                inner,
+                kind.interface9(),
+                "Release",
+                vec![],
+                move |env, _| release(env, pointer, INVALID),
+            );
         }
         return call(env, inner, kind.interface9(), "Release", vec![], |_, _| {
             Outcome::Return(0)
@@ -283,7 +292,13 @@ fn finish_wrap(
     }
     match wrap(env, kind, inner, device, parent) {
         Ok(pointer) => match env.cpu.write_u32(output, pointer) {
-            Ok(()) => Outcome::Return(0),
+            Ok(()) => {
+                if kind == Kind::Device {
+                    // A D3D8 device starts with its own defaults, not D3D9's.
+                    return device::device_defaults(env, inner, pointer, |_| Outcome::Return(0));
+                }
+                Outcome::Return(0)
+            }
             Err(_) => release(env, pointer, INVALID),
         },
         Err(error) => call(
@@ -377,7 +392,8 @@ fn release_backing(
     })
 }
 fn create(env: &mut Env<'_>) -> Outcome {
-    if env.arg(0) != 220 {
+    // DirectX 8.0 programs pass 120; the 8.1 SDK passes 220.
+    if !matches!(env.arg(0), 120 | 220) {
         return Outcome::Return(0);
     }
     let target = env.ext.get::<State>().create9;

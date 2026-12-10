@@ -90,6 +90,11 @@ impl Handles {
         self.recording = None;
     }
 
+    /// D3D8 devices start, and reset, with `D3DFVF_XYZ` selected.
+    pub(super) fn set_default_fvf(&mut self) {
+        self.live.vertex = Some(0x112);
+    }
+
     pub(super) fn record_base_vertex(&mut self, value: u32) -> bool {
         if let Some(snapshot) = &mut self.recording {
             snapshot.base_vertex = value;
@@ -131,19 +136,6 @@ fn fail() -> Outcome {
 }
 fn result(code: u32) -> Outcome {
     Outcome::Return(code)
-}
-
-fn dword_stream(env: &Env<'_>, address: u32) -> Result<Vec<u32>, u32> {
-    crate::shader::read_bytecode(|index| {
-        let offset = (index as u32)
-            .checked_mul(4)
-            .ok_or_else(|| "address overflow".to_string())?;
-        let pointer = address
-            .checked_add(offset)
-            .ok_or_else(|| "address overflow".to_string())?;
-        env.cpu.read_u32(pointer).map_err(|error| error.to_string())
-    })
-    .map_err(|_| INVALID)
 }
 
 fn declaration_stream(env: &Env<'_>, address: u32) -> Result<Vec<u32>, u32> {
@@ -252,18 +244,44 @@ pub(super) fn dispatch(
     }
 }
 
-/// D3D8 accepts only `vs_1_1` and `ps_1_1` to `ps_1_4`.
-fn supported_version(stage: Stage, code: &[u32]) -> bool {
-    let Some(&header) = code.first() else {
-        return false;
+/// Accepted D3D8 shader versions. The version token's high half names the
+/// stage: `0xFFFE` vertex, `0xFFFF` pixel. D3D9 shader objects start at 1.1, so
+/// D3D8's 1.0 programs report the upgraded version to the backing device.
+fn shader_version(stage: Stage, header: u32) -> Option<u32> {
+    let (kind, versions): (u32, &[u32]) = match stage {
+        Stage::Vertex => (0xfffe, &[0x0100, 0x0101]),
+        Stage::Pixel => (0xffff, &[0x0100, 0x0101, 0x0102, 0x0103, 0x0104]),
     };
-    if header >> 16 != 0xfffe {
-        return false;
+    if header >> 16 != kind {
+        return None;
     }
-    match stage {
-        Stage::Vertex => header & 0xffff == 0x0101,
-        Stage::Pixel => (0x0101..=0x0104).contains(&(header & 0xffff)),
-    }
+    let version = header & 0xffff;
+    versions.contains(&version).then(|| version.max(0x0101))
+}
+
+/// Read a shader token stream, returning the original words and the same words
+/// with the version D3D9 accepts.
+fn read_shader(env: &Env<'_>, address: u32, stage: Stage) -> Result<(Vec<u32>, Vec<u32>), u32> {
+    let header = env.cpu.read_u32(address).map_err(|_| INVALID)?;
+    let version = shader_version(stage, header).ok_or(INVALID)?;
+    let upgraded = (header & 0xffff_0000) | version;
+    let mut lowered = crate::shader::read_bytecode(|index| {
+        if index == 0 {
+            return Ok(upgraded);
+        }
+        let offset = (index as u32)
+            .checked_mul(4)
+            .ok_or_else(|| "address overflow".to_string())?;
+        let pointer = address
+            .checked_add(offset)
+            .ok_or_else(|| "address overflow".to_string())?;
+        env.cpu.read_u32(pointer).map_err(|error| error.to_string())
+    })
+    .map_err(|_| INVALID)?;
+    let mut original = lowered.clone();
+    original[0] = header;
+    lowered[0] = upgraded;
+    Ok((original, lowered))
 }
 
 fn create_vertex(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32]) -> Outcome {
@@ -287,19 +305,16 @@ fn create_vertex(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32]) -> Outc
         Ok(d) => d,
         Err(_) => return fail(),
     };
-    let original = if programmable {
-        match dword_stream(env, args[2]) {
+    let (original, code) = if programmable {
+        match read_shader(env, args[2], Stage::Vertex) {
             Ok(v) => v,
             Err(e) => return result(e),
         }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    if programmable && !supported_version(Stage::Vertex, &original) {
-        return fail();
-    }
     let lowered = if programmable {
-        inject_dcl(&original, &decl)
+        inject_dcl(&code, &decl)
     } else {
         Vec::new()
     };
@@ -355,21 +370,18 @@ fn create_pixel(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32]) -> Outco
     if env.cpu.write_u32(args[2], 0).is_err() {
         return fail();
     }
-    let code = match dword_stream(env, args[1]) {
+    let (original, code) = match read_shader(env, args[1], Stage::Pixel) {
         Ok(v) => v,
         Err(e) => return result(e),
     };
-    if !supported_version(Stage::Pixel, &code) {
-        return fail();
-    }
     create_backing(
         env,
         inner,
         this,
         args[2],
         Stage::Pixel,
-        code.clone(),
         code,
+        original,
         None,
         None,
         Vec::new(),
@@ -851,9 +863,20 @@ fn copy_bytes(env: &mut Env<'_>, words: &[u32], output: u32, size_ptr: u32) -> O
     )
 }
 
+/// Constant registers D3D8 exposes per stage.
+fn constant_limit(stage: Stage) -> u32 {
+    match stage {
+        Stage::Vertex => 96,
+        Stage::Pixel => 8,
+    }
+}
+
 fn set_constants(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32], stage: Stage) -> Outcome {
     let (start, data, count) = (args[1], args[2], args[3]);
-    if count > 256 || start.checked_add(count).is_none() {
+    if start
+        .checked_add(count)
+        .is_none_or(|end| end > constant_limit(stage))
+    {
         return fail();
     }
     let values = match (0..count as usize * 4)
@@ -918,6 +941,13 @@ fn set_constants(env: &mut Env<'_>, inner: u32, this: u32, args: &[u32], stage: 
     )
 }
 fn get_constants(env: &mut Env<'_>, inner: u32, args: &[u32], stage: Stage) -> Outcome {
+    let (start, count) = (args[1], args[3]);
+    if start
+        .checked_add(count)
+        .is_none_or(|end| end > constant_limit(stage))
+    {
+        return fail();
+    }
     forward(
         env,
         inner,
@@ -1104,6 +1134,11 @@ fn end_state_block(env: &mut Env<'_>, inner: u32, this: u32, output: u32) -> Out
             let backing = env.cpu.read_u32(temp).unwrap_or(0);
             free(env, temp);
             if hr & 0x8000_0000 != 0 {
+                // The backing frontend cleared its recording before failing;
+                // keep the D3D8 side in step instead of staying in recording.
+                if let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&this) {
+                    device.handles.recording = None;
+                }
                 return result(hr);
             }
             let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&this) else {

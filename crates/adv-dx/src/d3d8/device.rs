@@ -1,14 +1,38 @@
 //! D3D8 factory, device parameters and state translation.
 use super::*;
 
-#[derive(Default)]
 pub(super) struct Device {
     pub handles: shaders::Handles,
     pub base_vertex: u32,
     /// D3D8 `D3DRS_WRAP0..7`: one bit set per wrapped coordinate axis.
     pub wrap: [u32; 8],
-    /// D3D8 `D3DRS_EDGEANTIALIAS`, which has no D3D9 counterpart.
-    pub edge_antialias: u32,
+    /// D3D8-only render states with no D3D9 counterpart.
+    pub line_pattern: u32,
+    pub z_visible: u32,
+    pub patch_segments: u32,
+}
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            handles: shaders::Handles::default(),
+            base_vertex: 0,
+            wrap: [0; 8],
+            line_pattern: 0,
+            z_visible: 0,
+            // D3D8 reports one patch segment per edge by default.
+            patch_segments: 1.0f32.to_bits(),
+        }
+    }
+}
+impl Device {
+    /// Restore the state a fresh D3D8 device starts with.
+    pub(super) fn reset_state(&mut self) {
+        self.base_vertex = 0;
+        self.wrap = [0; 8];
+        self.line_pattern = 0;
+        self.z_visible = 0;
+        self.patch_segments = 1.0f32.to_bits();
+    }
 }
 impl Device {
     pub fn backing_objects(self) -> Vec<(u32, &'static str)> {
@@ -17,6 +41,56 @@ impl Device {
 }
 fn put(env: &mut Env<'_>, output: u32, value: u32) -> Outcome {
     Outcome::Return(env.cpu.write_u32(output, value).map_or(INVALID, |()| 0))
+}
+
+/// Apply the D3D8 defaults that differ from a fresh D3D9 device: point size
+/// minimum 0, depth bias -0.0 and the default `D3DFVF_XYZ` vertex layout.
+pub(super) fn device_defaults(
+    env: &mut Env<'_>,
+    inner: u32,
+    wrapper: u32,
+    then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
+) -> Outcome {
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "SetRenderState",
+        vec![154, 0f32.to_bits()],
+        move |env, hr| {
+            if hr & 0x8000_0000 != 0 {
+                return then(env);
+            }
+            call(
+                env,
+                inner,
+                "IDirect3DDevice9",
+                "SetRenderState",
+                vec![195, (-0.0f32).to_bits()],
+                move |env, hr| {
+                    if hr & 0x8000_0000 != 0 {
+                        return then(env);
+                    }
+                    call(
+                        env,
+                        inner,
+                        "IDirect3DDevice9",
+                        "SetFVF",
+                        vec![0x112],
+                        move |env, hr| {
+                            if hr & 0x8000_0000 == 0
+                                && let Some(device) =
+                                    env.ext.get_mut::<State>().devices.get_mut(&wrapper)
+                            {
+                                device.handles.set_default_fvf();
+                            }
+                            then(env)
+                        },
+                    )
+                },
+            )
+        },
+    )
 }
 fn words(env: &Env<'_>, pointer: u32, count: usize) -> Option<Vec<u32>> {
     (0..count)
@@ -71,6 +145,9 @@ fn caps(env: &mut Env<'_>, input: u32, output: u32) -> bool {
     // the D3DPRASTERCAPS_ZBIAS bit that D3D9 no longer reports. RasterCaps is
     // the tenth DWORD of the D3DCAPS9 layout (offset 36).
     values[9] |= 0x0000_4000;
+    // Windowed rendering and managed resources are supported even though the
+    // D3D9 caps2 only reports dynamic textures. Caps2 is the fourth DWORD.
+    values[3] |= 0x0008_0000 | 0x1000_0000;
     write_words(env, output, &values)
 }
 fn identifier(env: &mut Env<'_>, input: u32, output: u32) -> bool {
@@ -132,7 +209,24 @@ fn parameters9(values: &[u32]) -> Vec<u32> {
     result.insert(5, 0); // MultiSampleQuality is new in D3D9.
     result
 }
+/// State blocks must be detached before a reset attempt, so the preparation
+/// happens before this call allocates its parameter scratch.
 fn presentation(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
+    if method != "Reset" {
+        return presentation_inner(env, inner, method, args);
+    }
+    let wrapper = args[0];
+    shaders::detach_state_blocks(env, inner, wrapper, move |env| {
+        presentation_inner(env, inner, method, args)
+    })
+}
+
+fn presentation_inner(
+    env: &mut Env<'_>,
+    inner: u32,
+    method: &'static str,
+    args: Vec<u32>,
+) -> Outcome {
     let creation = method == "CreateDevice";
     let parameter = if creation { args[5] } else { args[1] };
     let Some(values) = words(env, parameter, 13) else {
@@ -219,22 +313,19 @@ fn presentation(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
                 } else {
                     // A guest hook reached by the backing call may have released
                     // the device wrapper; a stale reset must not panic.
-                    let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) else {
-                        return Outcome::Return(INVALID);
-                    };
-                    device.base_vertex = 0;
-                    device.handles.reset_live();
-                    Outcome::Return(0)
+                    {
+                        let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper)
+                        else {
+                            return Outcome::Return(INVALID);
+                        };
+                        device.reset_state();
+                        device.handles.reset_live();
+                    }
+                    device_defaults(env, inner, wrapper, |_| Outcome::Return(0))
                 }
             },
         )
     };
-    if method == "Reset" {
-        // D3D8 state blocks survive a reset, but D3D9 refuses to reset while it
-        // owns state blocks. Detach their backings first; their handles keep the
-        // captured shader shadow and drop the fixed-function portion.
-        return shaders::detach_state_blocks(env, inner, wrapper, invoke);
-    }
     invoke(env)
 }
 const SURFACES: &[Kind] = &[Kind::Surface];
@@ -258,11 +349,16 @@ fn created(
     mut converted: Vec<u32>,
 ) -> Outcome {
     let output = *args.last().unwrap();
+    // The output is cleared before any allocation so a failure leaves no stale
+    // handle behind.
+    if env.cpu.write_u32(output, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
     // All D3D9 creation methods append a shared-handle pointer after output.
     let Some(temp) = scratch(env, 4) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
-    if env.cpu.write_u32(output, 0).is_err() || env.cpu.write_u32(temp, 0).is_err() {
+    if env.cpu.write_u32(temp, 0).is_err() {
         free(env, temp);
         return Outcome::Return(INVALID);
     }
@@ -447,29 +543,38 @@ pub(super) fn dispatch(
             let Some(depth) = inner_resource(env, args[2], wrapper, SURFACES) else {
                 return Outcome::Return(INVALID);
             };
-            // A NULL render target resets to the implicit back buffer, so the
-            // color binding is always forwarded. D3D9 may also move the
-            // viewport, which the D3D8 call has no way to undo; a rejected
-            // depth target therefore leaves the color change in place.
-            let set_depth = move |env: &mut Env<'_>, result: u32| {
-                if result & 0x80000000 != 0 {
-                    return Outcome::Return(result);
-                }
-                forward(
+            if color == 0 {
+                // A NULL colour target keeps the current one; only the depth
+                // binding changes. The D3D9 front refuses a NULL render target.
+                return forward(
                     env,
                     inner,
                     "IDirect3DDevice9",
                     "SetDepthStencilSurface",
                     vec![depth],
-                )
-            };
+                );
+            }
+            // D3D9 may also move the viewport, which the D3D8 call has no way
+            // to undo; a rejected depth target therefore leaves the colour
+            // change in place.
             call(
                 env,
                 inner,
                 "IDirect3DDevice9",
                 "SetRenderTarget",
                 vec![0, color],
-                set_depth,
+                move |env, result| {
+                    if result & 0x80000000 != 0 {
+                        return Outcome::Return(result);
+                    }
+                    forward(
+                        env,
+                        inner,
+                        "IDirect3DDevice9",
+                        "SetDepthStencilSurface",
+                        vec![depth],
+                    )
+                },
             )
         }
         "SetStreamSource" => {
@@ -590,13 +695,12 @@ fn resource_call(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<
     forward(env, inner, "IDirect3DDevice9", target, a)
 }
 fn get_texture(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
+    if env.cpu.write_u32(args[2], 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
     let Some(temp) = scratch(env, 4) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
-    if env.cpu.write_u32(args[2], 0).is_err() {
-        free(env, temp);
-        return Outcome::Return(INVALID);
-    }
     call(
         env,
         inner,
@@ -641,13 +745,12 @@ fn get_texture(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
     )
 }
 fn get_stream(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
+    if env.cpu.write_u32(args[2], 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
     let Some(temp) = scratch(env, 12) else {
         return Outcome::Return(OUT_OF_MEMORY);
     };
-    if env.cpu.write_u32(args[2], 0).is_err() {
-        free(env, temp);
-        return Outcome::Return(INVALID);
-    }
     call(
         env,
         inner,
@@ -683,7 +786,10 @@ fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
         return wrap_state(env, inner, method, args);
     }
     if args[1] == 40 {
-        return edge_antialias(env, method, args);
+        return edge_antialias(env, inner, method, args);
+    }
+    if matches!(args[1], 10 | 30 | 164) {
+        return legacy_render_state(env, method, args);
     }
     if args[1] == 153 {
         if method == "SetRenderState" {
@@ -786,23 +892,54 @@ fn set_sampler_modes(
         },
     )
 }
-/// D3D9 has no edge-antialiasing state, so the D3D8 value only round-trips.
-fn edge_antialias(env: &mut Env<'_>, method: &'static str, args: Vec<u32>) -> Outcome {
+/// D3D8 edge antialiasing maps to D3D9's anti-aliased line state.
+fn edge_antialias(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
     if method == "GetRenderState" {
-        let Some(device) = env.ext.get::<State>().devices.get(&args[0]) else {
-            return Outcome::Return(INVALID);
-        };
-        let value = device.edge_antialias;
-        return put(env, args[2], value);
+        return forward(
+            env,
+            inner,
+            "IDirect3DDevice9",
+            "GetRenderState",
+            vec![176, args[2]],
+        );
     }
     let value = args[2];
     if value > 1 {
         return Outcome::Return(INVALID);
     }
+    forward(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "SetRenderState",
+        vec![176, value],
+    )
+}
+
+/// D3D8 render states with no D3D9 meaning keep their own values. The retail
+/// D3D8 defaults are line pattern 0, z-visible 0 and one patch segment.
+fn legacy_render_state(env: &mut Env<'_>, method: &'static str, args: Vec<u32>) -> Outcome {
+    let state = args[1];
+    if method == "GetRenderState" {
+        let Some(device) = env.ext.get::<State>().devices.get(&args[0]) else {
+            return Outcome::Return(INVALID);
+        };
+        let value = match state {
+            10 => device.line_pattern,
+            30 => device.z_visible,
+            _ => device.patch_segments,
+        };
+        return put(env, args[2], value);
+    }
+    let value = args[2];
     let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&args[0]) else {
         return Outcome::Return(INVALID);
     };
-    device.edge_antialias = value;
+    match state {
+        10 => device.line_pattern = value,
+        30 => device.z_visible = value,
+        _ => device.patch_segments = value,
+    }
     Outcome::Return(0)
 }
 #[derive(Clone, Copy)]

@@ -394,14 +394,10 @@ fn state_blocks_map_their_kind_and_release_the_backing_object() {
 
 // spec: GFX-D3D8-2
 #[test]
-fn null_render_target_resets_to_the_implicit_back_buffer() {
+fn null_color_target_only_changes_the_depth_surface() {
     let mut test = Test::new();
     assert_eq!(test.call("SetRenderTarget", vec![0, 0]), 0);
-    assert_eq!(
-        test.calls.methods(),
-        ["SetRenderTarget", "SetDepthStencilSurface"]
-    );
-    assert_eq!(test.calls.args("SetRenderTarget")[0][1..], [0, 0]);
+    assert_eq!(test.calls.methods(), ["SetDepthStencilSurface"]);
     assert_eq!(test.calls.args("SetDepthStencilSurface")[0][1], 0);
 }
 
@@ -411,11 +407,8 @@ fn a_rejected_depth_target_reports_the_backing_error() {
     let mut test = Test::new();
     test.failing = Some("SetDepthStencilSurface");
     assert_eq!(test.call("SetRenderTarget", vec![0, 0]), 0x8876_086c);
-    // The color binding already changed; a D3D8 caller gets the error only.
-    assert_eq!(
-        test.calls.methods(),
-        ["SetRenderTarget", "SetDepthStencilSurface"]
-    );
+    // A NULL colour target leaves the current one; only the depth call fails.
+    assert_eq!(test.calls.methods(), ["SetDepthStencilSurface"]);
 }
 
 // spec: GFX-D3D8-2
@@ -515,14 +508,11 @@ fn texture_wrap_maps_to_sampler_address_modes() {
 
 // spec: GFX-D3D8-2
 #[test]
-fn edge_antialiasing_round_trips_without_backing_state() {
+fn edge_antialiasing_maps_to_the_d3d9_line_state() {
     let mut test = Test::new();
     assert_eq!(test.call("SetRenderState", vec![40, 1]), 0);
-    assert!(test.calls.methods().is_empty());
-
-    let output = test.allocate(4);
-    assert_eq!(test.call("GetRenderState", vec![40, output]), 0);
-    assert_eq!(test.read_words(output, 1), [1]);
+    assert_eq!(test.calls.methods(), ["SetRenderState"]);
+    assert_eq!(test.calls.args("SetRenderState")[0][1..], [176, 1]);
 }
 
 // spec: GFX-D3D8-2
@@ -536,6 +526,9 @@ fn caps_advertise_the_zbias_raster_capability() {
     assert_eq!(caps[9] & 0x0000_4000, 0x0000_4000);
     // The following DWORD is VolumeTextureFilterCaps and keeps its report.
     assert_eq!(caps[18], 0);
+    // Caps2 is the fourth DWORD: windowed rendering and managed resources.
+    assert_eq!(caps[3] & 0x0008_0000, 0x0008_0000);
+    assert_eq!(caps[3] & 0x1000_0000, 0x1000_0000);
 }
 
 // spec: GFX-D3D8-2
@@ -543,8 +536,8 @@ fn caps_advertise_the_zbias_raster_capability() {
 fn unsupported_shader_versions_are_rejected() {
     let mut test = Test::new();
     let declaration = test.write_words(&[0x2000_0000, 0x4002_0000, u32::MAX]);
-    // ps_2_0 is outside the SM1 contract even though the backing may parse it.
-    let pixel = test.write_words(&[0xfffe_0200, 0xffff]);
+    // ps_2_0 is outside D3D8's SM1 contract even though the backing may parse it.
+    let pixel = test.write_words(&[0xffff_0200, 0xffff]);
     let output = test.allocate(4);
     assert_eq!(
         test.call("CreatePixelShader", vec![pixel, output]),
@@ -607,6 +600,11 @@ fn reset_detaches_state_blocks_and_keeps_their_handles() {
     let reset = methods.iter().position(|method| *method == "Reset");
     assert!(release.is_some() && reset.is_some(), "{methods:?}");
     assert!(release < reset, "{methods:?}");
+    // The reset restores the D3D8 defaults, including the default FVF.
+    assert!(methods.contains(&"SetFVF"), "{methods:?}");
+    let current = test.allocate(4);
+    assert_eq!(test.call("GetVertexShader", vec![current]), 0);
+    assert_eq!(test.read_words(current, 1), [0x112]);
 
     // The block survives with its shadow and no backing object.
     test.calls.clear();
@@ -623,4 +621,81 @@ fn reset_detaches_state_blocks_and_keeps_their_handles() {
         "{:?}",
         test.calls.methods()
     );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn pixel_shaders_use_the_pixel_version_token() {
+    let mut test = Test::new();
+    let code = test.write_words(&[0xffff_0101, 0xffff]);
+    let output = test.allocate(4);
+    assert_eq!(test.call("CreatePixelShader", vec![code, output]), 0);
+    let handle = test.read_words(output, 1)[0];
+    assert!(handle >= HANDLE_BASE);
+    let calls = test.calls.args("CreatePixelShader");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(test.call("SetPixelShader", vec![handle]), 0);
+
+    let current = test.allocate(4);
+    assert_eq!(test.call("GetPixelShader", vec![current]), 0);
+    assert_eq!(test.read_words(current, 1), [handle]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn pixel_shader_one_zero_is_upgraded_for_the_backing_device() {
+    let mut test = Test::new();
+    let original = test.write_words(&[0xffff_0100, 0xffff]);
+    let output = test.allocate(4);
+    assert_eq!(test.call("CreatePixelShader", vec![original, output]), 0);
+    let handle = test.read_words(output, 1)[0];
+
+    // The backing device receives version 1.1 while GetFunction stays original.
+    let backing = test.calls.args("CreatePixelShader")[0][1];
+    assert_eq!(test.read_words(backing, 1), [0xffff_0101]);
+    let size = test.allocate(4);
+    test.m.cpu.write_u32(size, 0).unwrap();
+    assert_eq!(
+        test.call("GetPixelShaderFunction", vec![handle, 0, size]),
+        0
+    );
+    assert_eq!(test.read_words(size, 1), [8]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn d3d8_only_render_states_round_trip_locally() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderState", vec![10, 0xdead]), 0);
+    assert_eq!(test.call("SetRenderState", vec![30, 1]), 0);
+    assert!(test.calls.methods().is_empty());
+
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetRenderState", vec![10, output]), 0);
+    assert_eq!(test.read_words(output, 1), [0xdead]);
+    assert_eq!(test.call("GetRenderState", vec![30, output]), 0);
+    assert_eq!(test.read_words(output, 1), [1]);
+    assert_eq!(test.call("GetRenderState", vec![164, output]), 0);
+    assert_eq!(test.read_words(output, 1), [1.0f32.to_bits()]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn shader_constant_ranges_follow_the_caps() {
+    let mut test = Test::new();
+    let data = test.write_words(&[0; 8]);
+    assert_eq!(
+        test.call("SetVertexShaderConstant", vec![95, data, 2]),
+        0x8876_086c
+    );
+    assert_eq!(test.call("SetVertexShaderConstant", vec![95, data, 1]), 0);
+    assert_eq!(
+        test.call("SetPixelShaderConstant", vec![7, data, 2]),
+        0x8876_086c
+    );
+    assert_eq!(
+        test.call("SetPixelShaderConstant", vec![8, data, 1]),
+        0x8876_086c
+    );
+    assert_eq!(test.call("SetPixelShaderConstant", vec![7, data, 1]), 0);
 }
