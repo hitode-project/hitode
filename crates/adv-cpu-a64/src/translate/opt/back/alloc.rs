@@ -267,6 +267,11 @@ pub(super) fn allocate(
             ends[v.0 as usize] = ends[v.0 as usize].max(block_end[b]);
         }
     }
+    for i in 0..n {
+        if starts[i] != usize::MAX {
+            ends[i] = ends[i].max(starts[i]);
+        }
+    }
     let mut order: Vec<_> = (0..n).collect();
     order.sort_by_key(|&i| starts[i]);
     // Registers held until an end, and spill cells free from an end on.
@@ -462,4 +467,137 @@ fn loop_depth(func: &Func) -> Vec<u32> {
     (0..count)
         .map(|b| loops.values().filter(|body| body[b]).count() as u32)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::ir::{BlockData, Head, IntOp, Source};
+    use super::super::super::recovery::{IrRecord, Location};
+    use super::*;
+
+    fn empty_record(eip: u32) -> IrRecord {
+        IrRecord {
+            eip,
+            refund: 0,
+            regs: [None; 8],
+            eflags: None,
+            flag_groups: Vec::new(),
+            x87: None,
+            xmm: [None; 8],
+            mmx: [None; 8],
+            mmx_meta: None,
+            frame: Vec::new(),
+        }
+    }
+
+    // spec: A64-OPT-6, A64-OPT-7
+    #[test]
+    fn unused_def_spill_does_not_collide_with_evicted_live_value() {
+        let mut func = Func::default();
+        let entry_rec = func.record(empty_record(0x1000));
+        func.blocks.push(BlockData {
+            params: Vec::new(),
+            insts: Vec::new(),
+            end: End::Unset,
+            head: Some(Head { record: entry_rec }),
+            pcs: Vec::new(),
+        });
+        let b0 = super::super::Block(0);
+        let p0 = func.param(b0, Type::I32);
+        func.entry.push(Source::Reg(0));
+
+        // Fill all 17 resident GP registers with long-lived values (weight 2: def + 1 warm use).
+        let mut live = Vec::new();
+        for _ in 0..17 {
+            let v = func.push(b0, Op::Int(IntOp::Add, p0, p0)).unwrap();
+            live.push(v);
+        }
+
+        // An unused snapshot always spills; an unused ALU result (weight 1) also spills
+        // because every active register holds a weight >= 2 value.
+        let dead_snap = func.push(b0, Op::Snapshot(p0)).unwrap();
+        let dead_alu = func.push(b0, Op::Int(IntOp::Xor, p0, p0)).unwrap();
+
+        // A heavier value (weight 5) forces eviction of one of the earlier-started `live` values.
+        let hot = func.push(b0, Op::Int(IntOp::Add, p0, p0)).unwrap();
+        let mut acc = hot;
+        for _ in 0..4 {
+            acc = func.push(b0, Op::Int(IntOp::Add, acc, hot)).unwrap();
+        }
+        // One warm use per `live` value at the end keeps their live ranges spanning `dead_*`.
+        for &v in &live {
+            acc = func.push(b0, Op::Int(IntOp::Add, acc, v)).unwrap();
+        }
+
+        let mut exit_rec = empty_record(0x1010);
+        exit_rec.regs[0] = Some(Location::At(acc));
+        for (i, &v) in live.iter().enumerate() {
+            exit_rec.frame.push((i as i32 * 4, 4, Location::At(v)));
+        }
+        let exit_id = func.record(exit_rec);
+        func.end(b0, End::Exit(exit_id));
+
+        let alloc = allocate(&func, true, true, &[]);
+        let dead_snap_loc = alloc.locations[dead_snap.0 as usize];
+        let dead_alu_loc = alloc.locations[dead_alu.0 as usize];
+        assert!(matches!(dead_snap_loc, Host::Spill(..)));
+        assert!(matches!(dead_alu_loc, Host::Spill(..)));
+        assert!(
+            live.iter()
+                .any(|v| matches!(alloc.locations[v.0 as usize], Host::Spill(..))),
+            "expected at least one long-lived value to be evicted to a spill cell"
+        );
+        for &v in &live {
+            let loc = alloc.locations[v.0 as usize];
+            assert_ne!(
+                loc, dead_snap_loc,
+                "live value {v:?} must not share a spill cell with unused snapshot {dead_snap:?}"
+            );
+            assert_ne!(
+                loc, dead_alu_loc,
+                "live value {v:?} must not share a spill cell with unused def {dead_alu:?}"
+            );
+        }
+    }
+
+    // spec: A64-OPT-6, A64-OPT-7
+    #[test]
+    fn unused_def_register_does_not_collide_with_constant_register() {
+        let mut func = Func::default();
+        let entry_rec = func.record(empty_record(0x1000));
+        func.blocks.push(BlockData {
+            params: Vec::new(),
+            insts: Vec::new(),
+            end: End::Unset,
+            head: Some(Head { record: entry_rec }),
+            pcs: Vec::new(),
+        });
+        let b0 = super::super::Block(0);
+
+        // A short-lived value frees its register before `c` starts, so the unused
+        // definition below is the only holder of that register during `c`'s range.
+        let k = func.push(b0, Op::Constant(Type::I32, 1)).unwrap();
+        let early = func.push(b0, Op::Int(IntOp::Add, k, k)).unwrap();
+        let _early_use = func.push(b0, Op::Int(IntOp::Add, early, k)).unwrap();
+
+        let c = func.push(b0, Op::Constant(Type::I32, 0x1234_5678)).unwrap();
+        let dead = func.push(b0, Op::Int(IntOp::Xor, k, k)).unwrap();
+
+        // `c` stays live across `dead`, so its register must not be reused there.
+        let last = func.push(b0, Op::Int(IntOp::Add, k, c)).unwrap();
+        let mut exit_rec = empty_record(0x1010);
+        exit_rec.regs[0] = Some(Location::At(last));
+        let exit_id = func.record(exit_rec);
+        func.end(b0, End::Exit(exit_id));
+
+        let alloc = allocate(&func, true, true, &[]);
+        let dead_loc = alloc.locations[dead.0 as usize];
+        let const_loc = alloc.locations[c.0 as usize];
+        assert!(matches!(dead_loc, Host::Register(_)));
+        assert!(matches!(const_loc, Host::Register(_)));
+        assert_ne!(
+            const_loc, dead_loc,
+            "constant {c:?} must not be assigned the register written by unused def {dead:?}"
+        );
+    }
 }
