@@ -261,6 +261,11 @@ impl Test {
             self.m.cpu.write(args[1], &zeros).unwrap();
             return;
         }
+        if (interface, method) == ("IDirect3DDevice9", "GetDepthStencilSurface") {
+            let surface = self.fake_object("IDirect3DSurface9");
+            self.m.cpu.write_u32(args[1], surface).unwrap();
+            return;
+        }
         if (interface, method) == ("IDirect3DDevice9", "SetRenderState") {
             self.states.insert(args[1], args[2]);
             return;
@@ -295,6 +300,7 @@ impl Test {
             return;
         }
         let produced = match (interface, method) {
+            ("IDirect3D9", "CreateDevice") => Some(("IDirect3DDevice9", *args.last().unwrap())),
             ("IDirect3DDevice9", "CreateVertexDeclaration") => {
                 Some(("IDirect3DVertexDeclaration9", *args.last().unwrap()))
             }
@@ -679,7 +685,7 @@ fn reset_detaches_state_blocks_and_keeps_their_handles() {
     assert!(methods.contains(&"SetFVF"), "{methods:?}");
     let current = test.allocate(4);
     assert_eq!(test.call("GetVertexShader", vec![current]), 0);
-    assert_eq!(test.read_words(current, 1), [0x112]);
+    assert_eq!(test.read_words(current, 1), [0x002]);
 
     // The block survives with its shadow and no backing object.
     test.calls.clear();
@@ -752,6 +758,180 @@ fn d3d8_only_render_states_round_trip_locally() {
     assert_eq!(test.read_words(output, 1), [1]);
     assert_eq!(test.call("GetRenderState", vec![164, output]), 0);
     assert_eq!(test.read_words(output, 1), [1.0f32.to_bits()]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn device_defaults_set_the_d3d8_point_size_minimum_and_vertex_layout() {
+    let mut test = Test::new();
+    let outcome = device::device_defaults(&mut env(&mut test.m), test.inner, test.device, |_| {
+        Outcome::Return(0)
+    });
+    assert_eq!(test.complete(outcome), 0);
+    let states = test.calls.args("SetRenderState");
+    // 155 is D3DRS_POINTSIZE_MIN; 154 is D3DRS_POINTSIZE and must stay untouched.
+    assert_eq!(states[0][1..], [155, 0f32.to_bits()]);
+    // -0.0 is not 0.0 for the depth bias.
+    assert_eq!(states[1][1..], [195, (-0.0f32).to_bits()]);
+    assert_eq!(test.calls.args("SetFVF")[0][1..], [0x002]);
+
+    let current = test.allocate(4);
+    assert_eq!(test.call("GetVertexShader", vec![current]), 0);
+    assert_eq!(test.read_words(current, 1), [0x002]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn create_device_converts_present_parameters_and_seeds_the_depth_format() {
+    let mut test = Test::new();
+    let backing = test.fake_object("IDirect3D9");
+    let factory = {
+        let mut e = env(&mut test.m);
+        wrap(&mut e, Kind::Factory, backing, 0, 0).unwrap()
+    };
+    // D3D8 present parameters: width, height, format, count, multisample,
+    // swap effect, window, windowed, auto depth, depth format and flags.
+    let values = [16, 8, 22, 1, 0, 1, 0x7788, 1, 1, 80, 0, 0, 0];
+    let parameters = test.write_words(&values);
+    let output = test.allocate(4);
+    let args = vec![factory, 0, 1, 0x7788, 0x42, parameters, output];
+    let outcome = device::factory(&mut env(&mut test.m), backing, "CreateDevice", args);
+    assert_eq!(test.complete(outcome), 0);
+
+    let calls = test.calls.args("CreateDevice");
+    assert_eq!(calls.len(), 1);
+    // The factory arguments stay, and the converted block plus the returned
+    // device slot follow them.
+    assert_eq!(calls[0][1..5], [0, 1, 0x7788, 0x42]);
+    let temp = calls[0][5];
+    assert_eq!(calls[0][6], temp + 56);
+    // The normalized block goes back to the guest in the D3D8 layout.
+    assert_eq!(test.read_words(parameters, 13), values);
+
+    let device = test.read_words(output, 1)[0];
+    assert_ne!(device, 0);
+    let state = test.m.ext.get::<State>();
+    let device = state.devices.get(&device).unwrap();
+    // AutoDepthStencilFormat D3DFMT_D16, so ZBIAS scales with 16 bits.
+    assert_eq!(device.auto_depth_format, 80);
+    assert_eq!(device.depth_bits, 16);
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn state_blocks_restore_the_d3d8_only_render_states() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderState", vec![10, 0xdead]), 0);
+    let token = test.allocate(4);
+    assert_eq!(test.call("CreateStateBlock", vec![1, token]), 0);
+    let block = test.read_words(token, 1)[0];
+    assert_eq!(test.call("SetRenderState", vec![10, 0]), 0);
+
+    assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetRenderState", vec![10, output]), 0);
+    assert_eq!(test.read_words(output, 1), [0xdead]);
+    // PIXELSTATE does not capture the D3D8-only states.
+    assert_eq!(test.call("SetRenderState", vec![10, 0]), 0);
+    assert_eq!(test.call("CreateStateBlock", vec![2, token]), 0);
+    let pixel = test.read_words(token, 1)[0];
+    assert_eq!(test.call("ApplyStateBlock", vec![pixel]), 0);
+    assert_eq!(test.call("GetRenderState", vec![10, output]), 0);
+    assert_eq!(test.read_words(output, 1), [0]);
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn recorded_state_blocks_leave_untouched_wrap_stages_alone() {
+    let mut test = Test::new();
+    assert_eq!(test.call("SetRenderState", vec![128, 1]), 0);
+    assert_eq!(test.call("BeginStateBlock", vec![]), 0);
+    // Only stage one is recorded while the block is open.
+    assert_eq!(test.call("SetRenderState", vec![129, 2]), 0);
+    let token = test.allocate(4);
+    assert_eq!(test.call("EndStateBlock", vec![token]), 0);
+    let block = test.read_words(token, 1)[0];
+    assert_eq!(test.call("SetRenderState", vec![128, 7]), 0);
+
+    assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetRenderState", vec![128, output]), 0);
+    assert_eq!(test.read_words(output, 1), [7]);
+    assert_eq!(test.call("GetRenderState", vec![129, output]), 0);
+    assert_eq!(test.read_words(output, 1), [2]);
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn releasing_a_surface_forgets_its_format() {
+    let mut test = Test::new();
+    let inner = test.fake_surface(0, 21, 16, 16);
+    let surface = {
+        let mut e = env(&mut test.m);
+        wrap(&mut e, Kind::Surface, inner, test.device, 0).unwrap()
+    };
+    test.m
+        .ext
+        .get_mut::<State>()
+        .surface_formats
+        .insert(inner, 21);
+    let outcome = release(&mut env(&mut test.m), surface, 0);
+    assert_eq!(test.complete(outcome), 0);
+    assert!(
+        !test
+            .m
+            .ext
+            .get::<State>()
+            .surface_formats
+            .contains_key(&inner)
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn get_depth_stencil_surface_records_the_automatic_format() {
+    let mut test = Test::new();
+    if let Some(device) = test.m.ext.get_mut::<State>().devices.get_mut(&test.device) {
+        device.set_auto_depth(true, 80);
+    }
+    let output = test.allocate(4);
+    assert_eq!(test.call("GetDepthStencilSurface", vec![output]), 0);
+    let surface = test.read_words(output, 1)[0];
+    assert_ne!(surface, 0);
+    let inner = {
+        let e = env(&mut test.m);
+        object(&e, surface).unwrap().inner
+    };
+    assert_eq!(
+        test.m
+            .ext
+            .get::<State>()
+            .surface_formats
+            .get(&inner)
+            .copied(),
+        Some(80)
+    );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn refused_reset_keeps_state_block_backings() {
+    let mut test = Test::new();
+    let token = test.allocate(4);
+    assert_eq!(test.call("CreateStateBlock", vec![1, token]), 0);
+    let block = test.read_words(token, 1)[0];
+
+    test.calls.clear();
+    // An unreadable present-parameter pointer is refused before the blocks
+    // detach, so a retried reset still has them.
+    assert_eq!(test.call("Reset", vec![1]), 0x8876_086c);
+    assert!(
+        test.calls.methods().is_empty(),
+        "{:?}",
+        test.calls.methods()
+    );
+    assert_eq!(test.call("DeleteStateBlock", vec![block]), 0);
+    assert_eq!(test.calls.methods(), ["Release"]);
 }
 
 // spec: GFX-D3D8-2
@@ -869,7 +1049,7 @@ fn copy_rects_reads_a_render_target_back_through_get_render_target_data() {
 
 // spec: GFX-D3D8-2
 #[test]
-fn shader_function_reports_the_required_size_when_the_buffer_is_small() {
+fn shader_function_rejects_a_buffer_that_is_too_small() {
     let mut test = Test::new();
     let code = test.write_words(&[0xffff_0101, 0xffff]);
     let output = test.allocate(4);
@@ -879,24 +1059,36 @@ fn shader_function_reports_the_required_size_when_the_buffer_is_small() {
     let data = test.allocate(4);
     let size = test.allocate(4);
     test.m.cpu.write_u32(size, 4).unwrap();
+    // The retail runtime refuses the short buffer and leaves the size alone.
     assert_eq!(
         test.call("GetPixelShaderFunction", vec![handle, data, size]),
-        0x8876_0867
+        0x8876_086c
     );
-    assert_eq!(test.read_words(size, 1), [8]);
+    assert_eq!(test.read_words(size, 1), [4]);
 }
 
 // spec: GFX-D3D8-2
 #[test]
-fn default_pool_textures_gain_the_lockable_dynamic_usage() {
+fn default_pool_textures_gain_render_target_or_dynamic_usage() {
     let mut test = Test::new();
     let output = test.allocate(4);
+    // A render-target format keeps the render-target usage, as the reference
+    // implementation's CheckDeviceFormat probe decides.
     assert_eq!(
         test.call("CreateTexture", vec![16, 8, 1, 0, 21, 0, output]),
         0
     );
     let calls = test.calls.args("CreateTexture");
-    assert_eq!(calls[0][1..7], [16, 8, 1, 0x200, 21, 0]);
+    assert_eq!(calls[0][1..7], [16, 8, 1, 1, 21, 0]);
+
+    // A format that cannot be a render target gains the lockable usage.
+    test.calls.clear();
+    assert_eq!(
+        test.call("CreateTexture", vec![16, 8, 1, 0, 26, 0, output]),
+        0
+    );
+    let calls = test.calls.args("CreateTexture");
+    assert_eq!(calls[0][1..7], [16, 8, 1, 0x200, 26, 0]);
 }
 
 // spec: GFX-D3D8-2

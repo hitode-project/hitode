@@ -551,8 +551,10 @@ apply the border color per tap, and cube gathers address across face boundaries.
 
 ### GFX-D3D8-2 Device translation
 
-**Rule**: The D3D8 device front MUST translate FVF and shader handles, declaration-only shaders, indexed base vertices, creation descriptors, texture wrapping and edge antialiasing into D3D9 calls. Deleting a bound shader MUST unbind it. Reset MUST detach state-block backings and keep their handles usable.
+**Rule**: The D3D8 front MUST translate handles, declarations, creation descriptors, wrapping, edge antialiasing and D3D8-only render states into D3D9 calls. It MUST reject fixed-function declaration elements the D3D9 layout cannot render, and MUST share the D3D9 reset preconditions. Deleting a bound shader MUST unbind it, and Reset MUST detach state-block backings while keeping their handles usable.
 **Verification**: Test
+
+> Note: A reset refused for outstanding DEFAULT-pool resources returns `D3DERR_DEVICELOST` and enters the lost-device protocol; `TestCooperativeLevel` then returns `D3DERR_DEVICENOTRESET`. CreateDevice and Reset restore the D3D8 defaults: default vertex format `D3DFVF_XYZ`, point-size minimum 0 and depth bias -0.0. A state block detached by Reset restores its captured D3D8 state; D3D9 fixed-function state is not replayed. `D3DRS_ZBIAS` scales with the bound depth format, `D3DFMT_D15S1` included, and default-pool textures gain render-target or dynamic usage. A short `GetVertexShaderFunction` or `GetVertexShaderDeclaration` buffer returns `D3DERR_INVALIDCALL` without changing the reported size.
 
 ## Shaders and state
 

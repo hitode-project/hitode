@@ -31,7 +31,17 @@ struct Snapshot {
     /// `D3DRS_WRAP0..7`; live state keeps `Some`, other snapshots only when
     /// the block records the wrapping states.
     wrap: Option<[u32; 8]>,
+    /// Which wrapping stages a recorded block actually touched.
+    wrap_stages: u8,
+    /// D3D8-only render states in state 10/30/164 order: line pattern,
+    /// z-visible and patch segments.
+    legacy: Option<[u32; 3]>,
     stages: u8,
+}
+
+/// The D3D8 defaults of the states with no D3D9 counterpart.
+fn legacy_default() -> [u32; 3] {
+    [0, 0, 1.0f32.to_bits()]
 }
 
 #[derive(Clone)]
@@ -91,6 +101,7 @@ impl Handles {
     pub(super) fn reset_live(&mut self) {
         self.live = Snapshot {
             wrap: Some([0; 8]),
+            legacy: Some(legacy_default()),
             ..Snapshot::default()
         };
         self.recording = None;
@@ -98,13 +109,16 @@ impl Handles {
 
     /// D3D8 devices start, and reset, with `D3DFVF_XYZ` selected.
     pub(super) fn set_default_fvf(&mut self) {
-        self.live.vertex = Some(0x112);
+        self.live.vertex = Some(0x002);
     }
 
     /// Starting values for a device that has not reset yet.
     pub(super) fn init_live(&mut self) {
         if self.live.wrap.is_none() {
             self.live.wrap = Some([0; 8]);
+        }
+        if self.live.legacy.is_none() {
+            self.live.legacy = Some(legacy_default());
         }
     }
 
@@ -119,6 +133,7 @@ impl Handles {
     pub(super) fn set_wrap(&mut self, stage: usize, value: u32) {
         if let Some(snapshot) = &mut self.recording {
             snapshot.wrap.get_or_insert([0; 8])[stage] = value;
+            snapshot.wrap_stages |= 1 << stage;
             snapshot.stages |= 32;
         } else {
             self.live.wrap.get_or_insert([0; 8])[stage] = value;
@@ -131,6 +146,31 @@ impl Handles {
 
     pub(super) fn set_wrap_values(&mut self, values: [u32; 8]) {
         self.live.wrap = Some(values);
+    }
+
+    pub(super) fn legacy_value(&self, index: usize) -> u32 {
+        self.recording
+            .as_ref()
+            .and_then(|snapshot| snapshot.legacy)
+            .or(self.live.legacy)
+            .unwrap_or_else(legacy_default)[index]
+    }
+
+    pub(super) fn set_legacy(&mut self, index: usize, value: u32) {
+        if let Some(snapshot) = &mut self.recording {
+            snapshot.legacy.get_or_insert(legacy_default())[index] = value;
+            snapshot.stages |= 64;
+        } else {
+            self.live.legacy.get_or_insert(legacy_default())[index] = value;
+        }
+    }
+
+    pub(super) fn legacy_values(&self) -> [u32; 3] {
+        self.live.legacy.unwrap_or_else(legacy_default)
+    }
+
+    pub(super) fn set_legacy_values(&mut self, values: [u32; 3]) {
+        self.live.legacy = Some(values);
     }
 
     pub(super) fn record_base_vertex(&mut self, value: u32) -> bool {
@@ -880,35 +920,24 @@ fn get_shader_data(
 }
 
 fn copy_bytes(env: &mut Env<'_>, words: &[u32], output: u32, size_ptr: u32) -> Outcome {
-    const MOREDATA: u32 = 0x8876_0867;
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let required = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     let Some(capacity) = env.cpu.read_u32(size_ptr).ok() else {
         return fail();
     };
+    // A null output only asks for the required size.
     if output == 0 {
-        return result(
-            env.cpu
-                .write_u32(size_ptr, bytes.len() as u32)
-                .map_or(INVALID, |_| 0),
-        );
+        return result(env.cpu.write_u32(size_ptr, required).map_or(INVALID, |_| 0));
     }
-    // The retail runtime reports the required size and asks for a retry
-    // instead of failing when the caller's buffer is too small.
-    if capacity < bytes.len() as u32 {
-        return result(
-            env.cpu
-                .write_u32(size_ptr, bytes.len() as u32)
-                .map_or(INVALID, |_| MOREDATA),
-        );
+    // A buffer that is too small is refused without changing the reported
+    // size, as the retail D3D8 runtime does.
+    if capacity < required {
+        return result(INVALID);
     }
     if env.cpu.write(output, &bytes).is_err() {
         return fail();
     }
-    result(
-        env.cpu
-            .write_u32(size_ptr, bytes.len() as u32)
-            .map_or(INVALID, |_| 0),
-    )
+    result(env.cpu.write_u32(size_ptr, required).map_or(INVALID, |_| 0))
 }
 
 /// Constant registers D3D8 exposes per stage.
@@ -1011,9 +1040,10 @@ fn get_constants(env: &mut Env<'_>, inner: u32, args: &[u32], stage: Stage) -> O
 
 fn state_block_stages(kind: u32) -> Option<u8> {
     match kind {
-        // ALL also captures the texture wrapping states; PIXEL includes them
-        // because they belong to the texture addressing stage.
-        1 => Some(63),
+        // ALL also captures the texture wrapping and the D3D8-only render
+        // states; PIXEL includes the wrapping states because they belong to
+        // the texture addressing stage.
+        1 => Some(127),
         2 => Some(42),
         3 => Some(5),
         _ => None,
@@ -1077,6 +1107,9 @@ fn create_state_block(env: &mut Env<'_>, inner: u32, this: u32, kind: u32, outpu
             }
             if stages & 32 == 0 {
                 snapshot.wrap = None;
+            }
+            if stages & 64 == 0 {
+                snapshot.legacy = None;
             }
             let Some(handle) = env
                 .ext
@@ -1226,6 +1259,9 @@ fn end_state_block(env: &mut Env<'_>, inner: u32, this: u32, output: u32) -> Out
             }
             if stages & 8 == 0 {
                 snapshot.pixel_constants.clear();
+            }
+            if stages & 64 == 0 {
+                snapshot.legacy = None;
             }
             let Some(handle) = device.handles.allocate_handle() else {
                 return call(
@@ -1434,6 +1470,9 @@ fn finish_state_block(
         if stages & 32 != 0 {
             captured.wrap = Some(device.handles.wrap_values());
         }
+        if stages & 64 != 0 {
+            captured.legacy = Some(device.handles.legacy_values());
+        }
         captured.stages = stages;
         let Some(block) = device.handles.blocks.get_mut(&handle) else {
             return result(INVALID);
@@ -1469,9 +1508,24 @@ fn finish_state_block(
             device.base_vertex = snapshot.base_vertex;
         }
         if stages & 32 != 0 {
+            if full {
+                device
+                    .handles
+                    .set_wrap_values(snapshot.wrap.unwrap_or([0; 8]));
+            } else {
+                // A recorded block only restores the stages it touched.
+                let values = snapshot.wrap.unwrap_or([0; 8]);
+                for (stage, value) in values.iter().enumerate() {
+                    if snapshot.wrap_stages & (1u8 << stage) != 0 {
+                        device.handles.set_wrap(stage, *value);
+                    }
+                }
+            }
+        }
+        if stages & 64 != 0 {
             device
                 .handles
-                .set_wrap_values(snapshot.wrap.unwrap_or([0; 8]));
+                .set_legacy_values(snapshot.legacy.unwrap_or_else(legacy_default));
         }
     }
     result(value)
@@ -1590,8 +1644,9 @@ mod tests {
     #[test]
     // spec: GFX-SHADER-3
     fn state_block_kinds_map_to_independent_stage_masks() {
-        // ALL and PIXEL include the wrapping states (bit 32).
-        assert_eq!(state_block_stages(1), Some(63));
+        // ALL includes wrapping (32) and the D3D8-only states (64); PIXEL and
+        // VERTEXSTATE keep their own subsets.
+        assert_eq!(state_block_stages(1), Some(127));
         assert_eq!(state_block_stages(2), Some(42));
         assert_eq!(state_block_stages(3), Some(5));
         assert_eq!(state_block_stages(0), None);

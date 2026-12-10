@@ -158,23 +158,30 @@ fn element(
     ])
 }
 
-/// Fixed-function registers map to D3D9 declaration usages. A FLOAT4 position
-/// is pre-transformed (`D3DFVF_XYZRHW`), which D3D9 spells POSITIONT.
+/// Fixed-function registers map to D3D9 declaration usages, restricted to the
+/// element types the D3D9 fixed-function layout can consume. A FLOAT4 position
+/// is pre-transformed (`D3DFVF_XYZRHW`), which D3D9 spells POSITIONT. The retail
+/// runtime rejects a fixed-function NORMAL that is not FLOAT3 at creation
+/// instead of at draw; the remaining types are held to the same contract so a
+/// declaration the front cannot render never creates a shader.
 fn fixed_function_usage(register: u8, kind: u8) -> Result<(u8, u8), &'static str> {
-    Ok(match register {
-        0 if kind == 3 => (9, 0),
-        0 => (0, 0),
-        1 => (1, 0),
-        2 => (2, 0),
-        3 => (3, 0),
-        4 => (4, 0),
-        5 => (10, 0),
-        6 => (10, 1),
-        7..=14 => (5, register - 7),
-        15 => (0, 1),
-        16 => (3, 1),
-        _ => return Err("invalid fixed-function vertex register"),
-    })
+    match (register, kind) {
+        // D3DFVF_XYZ and D3DFVF_XYZRHW.
+        (0, 2) => Ok((0, 0)),
+        (0, 3) => Ok((9, 0)),
+        // D3DFVF_NORMAL.
+        (3, 2) => Ok((3, 0)),
+        // D3DFVF_DIFFUSE and D3DFVF_SPECULAR.
+        (5, 4) => Ok((10, 0)),
+        (6, 4) => Ok((10, 1)),
+        // D3DFVF_TEX0..TEX7.
+        (7..=14, 0..=3) => Ok((5, register - 7)),
+        (0, _) => Err("fixed-function position must be FLOAT3 or FLOAT4"),
+        (3, _) => Err("fixed-function normal must be FLOAT3"),
+        (5 | 6, _) => Err("fixed-function diffuse and specular must be D3DCOLOR"),
+        (7..=14, _) => Err("fixed-function texture coordinate must be FLOAT1..FLOAT4"),
+        _ => Err("vertex register has no fixed-function layout"),
+    }
 }
 
 /// `(first register, first row index, row count)` runs of contiguous `CONSTMEM` rows.
@@ -205,7 +212,7 @@ mod tests {
         let parsed = parse(
             &[
                 0x2000_0000,
-                0x4001_0000,
+                0x4002_0000,
                 0x5002_0000,
                 0x4002_0003,
                 0x2000_0001,
@@ -215,8 +222,8 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(parsed.elements[0], [0, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(parsed.elements[1], [0, 0, 16, 0, 2, 0, 3, 0]);
+        assert_eq!(parsed.elements[0], [0, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(parsed.elements[1], [0, 0, 20, 0, 2, 0, 3, 0]);
         assert_eq!(parsed.elements[2], [1, 0, 0, 0, 2, 0, 3, 0]);
         assert_eq!(parsed.elements.last().unwrap()[0..2], [0xff, 0]);
     }
@@ -260,6 +267,29 @@ mod tests {
         assert_eq!(transformed.elements[0], [0, 0, 0, 0, 3, 0, 9, 0]);
         let untransformed = parse(&[0x2000_0000, 0x4002_0000, u32::MAX], false).unwrap();
         assert_eq!(untransformed.elements[0], [0, 0, 0, 0, 2, 0, 0, 0]);
+    }
+
+    #[test]
+    // spec: GFX-D3D8-1, GFX-D3D8-2
+    fn rejects_fixed_function_elements_without_a_layout() {
+        // The retail runtime rejects these fixed-function declarations at
+        // creation (Wine's decl_normal_float2/float4/d3dcolor cases).
+        for normal in [0x4001_0003u32, 0x4003_0003, 0x4004_0003] {
+            assert_eq!(
+                parse(&[0x2000_0000, 0x4002_0000, normal, u32::MAX], false),
+                Err("fixed-function normal must be FLOAT3")
+            );
+        }
+        assert_eq!(
+            parse(&[0x2000_0000, 0x4001_0000, u32::MAX], false),
+            Err("fixed-function position must be FLOAT3 or FLOAT4")
+        );
+        assert_eq!(
+            parse(&[0x2000_0000, 0x4000_0001, u32::MAX], false),
+            Err("vertex register has no fixed-function layout")
+        );
+        // The same elements are legal inputs for a programmable shader.
+        assert!(parse(&[0x2000_0000, 0x4001_0001, u32::MAX], true).is_ok());
     }
 
     #[test]

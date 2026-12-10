@@ -368,6 +368,33 @@ mod tests {
 
     #[test]
     // spec: GFX-D3D8-1
+    fn slot_layout_snapshot_matches_the_adapted_abi() {
+        // FNV-1a over every interface name, method name and argument count in
+        // vtable order. A shifted slot, a misspelled method or a wrong argc
+        // changes the snapshot.
+        let hash = {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut feed = |bytes: &[u8]| {
+                for &byte in bytes {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            };
+            for interface in INTERFACES {
+                feed(interface.name.as_bytes());
+                feed(&[0]);
+                for method in interface.methods {
+                    feed(method.name.as_bytes());
+                    feed(&[method.argc, 0]);
+                }
+            }
+            hash
+        };
+        assert_eq!(hash, 0x7ece_ce33_ac31_6db2);
+    }
+
+    #[test]
+    // spec: GFX-D3D8-1
     fn device_slots_follow_the_sdk_order() {
         let device = &INTERFACES[1].methods;
         // The retail SDK assigns these methods to fixed vtable slots; a shifted

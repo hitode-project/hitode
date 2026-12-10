@@ -4,12 +4,11 @@ use super::*;
 pub(super) struct Device {
     pub handles: shaders::Handles,
     pub base_vertex: u32,
-    /// D3D8-only render states with no D3D9 counterpart.
-    pub line_pattern: u32,
-    pub z_visible: u32,
-    pub patch_segments: u32,
     /// Depth bits of the bound depth surface, used by `D3DRS_ZBIAS`.
     pub depth_bits: u32,
+    /// D3D8 format of the implicit depth surface, or zero when the device was
+    /// created without `EnableAutoDepthStencil`.
+    pub auto_depth_format: u32,
 }
 impl Default for Device {
     fn default() -> Self {
@@ -18,11 +17,8 @@ impl Default for Device {
         Self {
             handles,
             base_vertex: 0,
-            line_pattern: 0,
-            z_visible: 0,
-            // D3D8 reports one patch segment per edge by default.
-            patch_segments: 1.0f32.to_bits(),
             depth_bits: 24,
+            auto_depth_format: 0,
         }
     }
 }
@@ -30,10 +26,18 @@ impl Device {
     /// Restore the state a fresh D3D8 device starts with.
     pub(super) fn reset_state(&mut self) {
         self.base_vertex = 0;
-        self.line_pattern = 0;
-        self.z_visible = 0;
-        self.patch_segments = 1.0f32.to_bits();
         self.depth_bits = 24;
+        self.auto_depth_format = 0;
+    }
+    /// Adopt the depth settings of the present parameters a device was created
+    /// or reset with. `D3DRS_ZBIAS` scales with the bound depth buffer.
+    pub(super) fn set_auto_depth(&mut self, enabled: bool, format: u32) {
+        self.auto_depth_format = if enabled { format } else { 0 };
+        self.depth_bits = if enabled {
+            format_depth_bits(format)
+        } else {
+            24
+        };
     }
 }
 impl Device {
@@ -42,10 +46,16 @@ impl Device {
     }
 }
 /// Depth bits a D3D8 depth format exposes; anything else keeps the 24-bit
-/// default the runtime uses for ZBIAS scaling.
+/// default the runtime uses for ZBIAS scaling. D3DFMT_L16 (81) is not a depth
+/// format, and D3DFMT_D15S1 (73) must not fall into the 24-bit default.
 fn format_depth_bits(format: u32) -> u32 {
     match format {
-        70 | 80 | 81 => 16,
+        // D3DFMT_D16_LOCKABLE and D3DFMT_D16.
+        70 | 80 => 16,
+        // D3DFMT_D15S1.
+        73 => 15,
+        // D3DFMT_D32. ZBIAS scaling clamps its shifter to 24 bits.
+        71 => 32,
         _ => 24,
     }
 }
@@ -53,16 +63,35 @@ fn put(env: &mut Env<'_>, output: u32, value: u32) -> Outcome {
     Outcome::Return(env.cpu.write_u32(output, value).map_or(INVALID, |()| 0))
 }
 
-/// D3D8 lets applications lock a DEFAULT-pool texture that D3D9 only accepts
-/// with `D3DUSAGE_DYNAMIC`. Render-target textures already carry their usage.
-fn default_pool_dynamic(arguments: &mut [u32], usage: usize, pool: usize) {
-    if arguments[pool] == 0 && arguments[usage] == 0 {
-        arguments[usage] = 0x200;
+/// Whether the D3D9 front accepts a render-target texture of this format. It
+/// matches `IDirect3D9::CheckDeviceFormat` (formats 21..=23 with
+/// `D3DUSAGE_RENDERTARGET`), which the reference implementation probes.
+fn render_target_format(format: u32) -> bool {
+    matches!(format, 21..=23)
+}
+
+/// D3D8 lets applications lock or render to a DEFAULT-pool texture; D3D9 only
+/// accepts those uses with an explicit usage. A render-target format gains
+/// `D3DUSAGE_RENDERTARGET`, anything else gains `D3DUSAGE_DYNAMIC`, as the
+/// reference implementation does.
+fn default_pool_usage(arguments: &mut [u32], usage: usize, pool: usize, format: usize) {
+    if arguments[pool] != 0 {
+        return;
+    }
+    let target = render_target_format(arguments[format]);
+    let value = &mut arguments[usage];
+    if *value & 0x200 == 0 && target {
+        *value |= 1;
+    } else if *value != 2 {
+        *value |= 0x200;
     }
 }
 
 /// Apply the D3D8 defaults that differ from a fresh D3D9 device: point size
-/// minimum 0, depth bias -0.0 and the default `D3DFVF_XYZ` vertex layout.
+/// minimum 0, depth bias -0.0 and the default `D3DFVF_XYZ` vertex layout. A
+/// refused default is logged and the rest still apply: the device exists by
+/// now, so failing `CreateDevice` or `Reset` over a stored-only state would
+/// misreport the outcome.
 pub(super) fn device_defaults(
     env: &mut Env<'_>,
     inner: u32,
@@ -74,33 +103,40 @@ pub(super) fn device_defaults(
         inner,
         "IDirect3DDevice9",
         "SetRenderState",
-        vec![154, 0f32.to_bits()],
+        // D3D8 default 0.0; D3D9 leaves 1.0. 155 is D3DRS_POINTSIZE_MIN
+        // (154 is D3DRS_POINTSIZE, whose 0.0 is not a valid size).
+        vec![155, 0f32.to_bits()],
         move |env, hr| {
             if hr & 0x8000_0000 != 0 {
-                return then(env);
+                log::warn!("D3D8 default D3DRS_POINTSIZE_MIN was refused ({hr:#x})");
             }
             call(
                 env,
                 inner,
                 "IDirect3DDevice9",
                 "SetRenderState",
+                // -0.0 is not 0.0 for the depth bias.
                 vec![195, (-0.0f32).to_bits()],
                 move |env, hr| {
                     if hr & 0x8000_0000 != 0 {
-                        return then(env);
+                        log::warn!("D3D8 default D3DRS_DEPTHBIAS was refused ({hr:#x})");
                     }
                     call(
                         env,
                         inner,
                         "IDirect3DDevice9",
                         "SetFVF",
-                        vec![0x112],
+                        // D3DFVF_XYZ, the D3D8 default declaration.
+                        vec![0x002],
                         move |env, hr| {
-                            if hr & 0x8000_0000 == 0
-                                && let Some(device) =
+                            if hr & 0x8000_0000 == 0 {
+                                if let Some(device) =
                                     env.ext.get_mut::<State>().devices.get_mut(&wrapper)
-                            {
-                                device.handles.set_default_fvf();
+                                {
+                                    device.handles.set_default_fvf();
+                                }
+                            } else {
+                                log::warn!("D3D8 default D3DFVF_XYZ was refused ({hr:#x})");
                             }
                             then(env)
                         },
@@ -227,129 +263,216 @@ fn parameters9(values: &[u32]) -> Vec<u32> {
     result.insert(5, 0); // MultiSampleQuality is new in D3D9.
     result
 }
-/// State blocks must be detached before a reset attempt, so the preparation
-/// happens before this call allocates its parameter scratch.
-fn presentation(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
-    if method != "Reset" {
-        return presentation_inner(env, inner, method, args);
-    }
-    // Detaching the state-block backings is only worth it when the reset can
-    // actually succeed; a predictable failure must leave them intact.
-    if crate::d3d9::reset_allowed(env, inner) == Some(false) {
-        return Outcome::Return(INVALID);
-    }
-    let wrapper = args[0];
-    shaders::detach_state_blocks(env, inner, wrapper, move |env| {
-        presentation_inner(env, inner, method, args)
-    })
+/// A converted D3D9 presentation-parameter block in scratch memory, plus the
+/// arguments the backing call needs.
+struct Prepared {
+    temp: u32,
+    parameter: u32,
+    converted: Vec<u32>,
+    output: Option<u32>,
 }
 
-fn presentation_inner(
+/// Convert the D3D8 present parameters. This runs before a reset detaches its
+/// state blocks, so a refused conversion leaves the D3D8 side untouched.
+fn prepare(
     env: &mut Env<'_>,
-    inner: u32,
-    method: &'static str,
-    args: Vec<u32>,
-) -> Outcome {
-    let creation = method == "CreateDevice";
-    let parameter = if creation { args[5] } else { args[1] };
+    creation: bool,
+    parameter: u32,
+    output: Option<u32>,
+    prefix: &[u32],
+) -> Result<Prepared, u32> {
     let Some(values) = words(env, parameter, 13) else {
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     };
     let Some(temp) = scratch(env, 60) else {
-        return Outcome::Return(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY);
     };
     if !write_words(env, temp, &parameters9(&values)) {
         free(env, temp);
-        return Outcome::Return(INVALID);
+        return Err(INVALID);
     }
+    let mut converted = if creation {
+        prefix.to_vec()
+    } else {
+        Vec::new()
+    };
+    converted.push(temp);
+    if let Some(output) = output {
+        if env.cpu.write_u32(output, 0).is_err() {
+            free(env, temp);
+            return Err(INVALID);
+        }
+        converted.push(temp + 56);
+    }
+    Ok(Prepared {
+        temp,
+        parameter,
+        converted,
+        output,
+    })
+}
+
+/// Create or reset the backing device. A refused reset keeps the D3D8
+/// lost-device protocol: outstanding DEFAULT resources report
+/// `D3DERR_DEVICELOST`, and only a reset that can proceed detaches the
+/// state-block backings.
+fn presentation(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
+    let creation = method == "CreateDevice";
+    let parameter = if creation { args[5] } else { args[1] };
+    let output = if creation {
+        Some(args[6])
+    } else if method == "Reset" {
+        None
+    } else {
+        Some(args[2])
+    };
+    if method == "Reset" {
+        match crate::d3d9::reset_precheck(env, inner) {
+            Some(Err(crate::d3d9::ResetRefusal::DeviceLost)) => {
+                // The retail runtime reports outstanding DEFAULT resources as
+                // a lost device, and TestCooperativeLevel as DEVICENOTRESET.
+                crate::d3d9::mark_device_lost(env, inner);
+                return Outcome::Return(DEVICE_LOST);
+            }
+            Some(Err(crate::d3d9::ResetRefusal::InvalidCall)) => {
+                return Outcome::Return(INVALID);
+            }
+            _ => {}
+        }
+    }
+    let prefix: &[u32] = if creation { &args[1..5] } else { &[] };
+    let prepared = match prepare(env, creation, parameter, output, prefix) {
+        Ok(prepared) => prepared,
+        Err(code) => return Outcome::Return(code),
+    };
+    let wrapper = args[0];
+    if method == "Reset" {
+        shaders::detach_state_blocks(env, inner, wrapper, move |env| {
+            invoke(env, inner, method, creation, wrapper, prepared)
+        })
+    } else {
+        invoke(env, inner, method, creation, wrapper, prepared)
+    }
+}
+
+fn invoke(
+    env: &mut Env<'_>,
+    inner: u32,
+    method: &'static str,
+    creation: bool,
+    wrapper: u32,
+    prepared: Prepared,
+) -> Outcome {
+    let Prepared {
+        temp,
+        parameter,
+        converted,
+        output,
+    } = prepared;
     let interface = if creation {
         "IDirect3D9"
     } else {
         "IDirect3DDevice9"
     };
-    let mut converted = if creation {
-        args[1..5].to_vec()
-    } else {
-        vec![]
-    };
-    converted.push(temp);
-    let output = if method == "Reset" {
-        None
-    } else {
-        Some(if creation { args[6] } else { args[2] })
-    };
-    if let Some(output) = output {
-        if env.cpu.write_u32(output, 0).is_err() {
-            free(env, temp);
-            return Outcome::Return(INVALID);
-        }
-        converted.push(temp + 56);
-    }
-    let wrapper = args[0];
-    let invoke = move |env: &mut Env<'_>| {
-        call(
-            env,
-            inner,
-            interface,
-            method,
-            converted,
-            move |env, result| {
-                let returned_pointer = env.cpu.read_u32(temp + 56).unwrap_or(0);
-                let backing_succeeded = result & 0x80000000 == 0;
-                let mut result = result;
-                if backing_succeeded {
-                    if let Some(mut normalized) = words(env, temp, 14) {
-                        normalized.remove(5);
-                        if !write_words(env, parameter, &normalized) {
-                            result = INVALID;
-                        }
-                    } else {
+    call(
+        env,
+        inner,
+        interface,
+        method,
+        converted,
+        move |env, result| {
+            let returned_pointer = env.cpu.read_u32(temp + 56).unwrap_or(0);
+            let backing_succeeded = result & 0x80000000 == 0;
+            let mut result = result;
+            let mut auto_depth = None;
+            if backing_succeeded {
+                if let Some(mut normalized) = words(env, temp, 14) {
+                    // EnableAutoDepthStencil and AutoDepthStencilFormat keep
+                    // their D3D8 meaning after the inserted quality word.
+                    auto_depth = Some((normalized[9] != 0, normalized[10]));
+                    normalized.remove(5);
+                    if !write_words(env, parameter, &normalized) {
                         result = INVALID;
                     }
-                }
-                free(env, temp);
-                if result & 0x80000000 != 0 {
-                    if backing_succeeded && output.is_some() && returned_pointer != 0 {
-                        let returned_interface = if creation {
-                            "IDirect3DDevice9"
-                        } else {
-                            "IDirect3DSwapChain9"
-                        };
-                        return call(
-                            env,
-                            returned_pointer,
-                            returned_interface,
-                            "Release",
-                            vec![],
-                            move |_, _| Outcome::Return(result),
-                        );
-                    }
-                    return Outcome::Return(result);
-                }
-                if let Some(output) = output {
-                    let (kind, device, parent) = if creation {
-                        (Kind::Device, 0, wrapper)
-                    } else {
-                        (Kind::SwapChain, wrapper, 0)
-                    };
-                    finish_wrap(env, kind, returned_pointer, device, parent, output)
                 } else {
-                    // A guest hook reached by the backing call may have released
-                    // the device wrapper; a stale reset must not panic.
-                    {
-                        let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper)
-                        else {
-                            return Outcome::Return(INVALID);
-                        };
-                        device.reset_state();
-                        device.handles.reset_live();
-                    }
-                    device_defaults(env, inner, wrapper, |_| Outcome::Return(0))
+                    result = INVALID;
                 }
-            },
-        )
-    };
-    invoke(env)
+            }
+            free(env, temp);
+            if result & 0x80000000 != 0 {
+                if backing_succeeded && output.is_some() && returned_pointer != 0 {
+                    let returned_interface = if creation {
+                        "IDirect3DDevice9"
+                    } else {
+                        "IDirect3DSwapChain9"
+                    };
+                    return call(
+                        env,
+                        returned_pointer,
+                        returned_interface,
+                        "Release",
+                        vec![],
+                        move |_, _| Outcome::Return(result),
+                    );
+                }
+                return Outcome::Return(result);
+            }
+            if let Some(output) = output {
+                if creation {
+                    finish_device(
+                        env,
+                        returned_pointer,
+                        output,
+                        wrapper,
+                        auto_depth.unwrap_or((false, 0)),
+                    )
+                } else {
+                    finish_wrap(env, Kind::SwapChain, returned_pointer, wrapper, 0, output)
+                }
+            } else {
+                let auto_depth = auto_depth.unwrap_or((false, 0));
+                // A guest hook reached by the backing call may have released
+                // the device wrapper; a stale reset must not panic.
+                let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) else {
+                    return Outcome::Return(INVALID);
+                };
+                device.reset_state();
+                device.handles.reset_live();
+                device.set_auto_depth(auto_depth.0, auto_depth.1);
+                device_defaults(env, inner, wrapper, |_| Outcome::Return(0))
+            }
+        },
+    )
+}
+
+/// Finish a successfully created D3D8 device: wrap it, seed its depth state
+/// from the present parameters, then apply the D3D8 defaults.
+fn finish_device(
+    env: &mut Env<'_>,
+    inner: u32,
+    output: u32,
+    parent: u32,
+    auto_depth: (bool, u32),
+) -> Outcome {
+    match wrap(env, Kind::Device, inner, 0, parent) {
+        Ok(pointer) => {
+            if let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&pointer) {
+                device.set_auto_depth(auto_depth.0, auto_depth.1);
+            }
+            if env.cpu.write_u32(output, pointer).is_err() {
+                return release(env, pointer, INVALID);
+            }
+            device_defaults(env, inner, pointer, |_| Outcome::Return(0))
+        }
+        Err(error) => call(
+            env,
+            inner,
+            "IDirect3DDevice9",
+            "Release",
+            vec![],
+            move |_, _| Outcome::Return(error),
+        ),
+    }
 }
 const SURFACES: &[Kind] = &[Kind::Surface];
 const TEXTURES: &[Kind] = &[Kind::Texture, Kind::CubeTexture, Kind::VolumeTexture];
@@ -490,17 +613,17 @@ pub(super) fn dispatch(
         }
         "CreateTexture" => {
             let mut a = args[1..7].to_vec();
-            default_pool_dynamic(&mut a, 3, 5);
+            default_pool_usage(&mut a, 3, 5, 4);
             created(env, inner, method, args, Kind::Texture, a, 0)
         }
         "CreateVolumeTexture" => {
             let mut a = args[1..8].to_vec();
-            default_pool_dynamic(&mut a, 4, 6);
+            default_pool_usage(&mut a, 4, 6, 5);
             created(env, inner, method, args, Kind::VolumeTexture, a, 0)
         }
         "CreateCubeTexture" => {
             let mut a = args[1..6].to_vec();
-            default_pool_dynamic(&mut a, 2, 4);
+            default_pool_usage(&mut a, 2, 4, 3);
             created(env, inner, method, args, Kind::CubeTexture, a, 0)
         }
         "CreateVertexBuffer" => {
@@ -556,17 +679,15 @@ pub(super) fn dispatch(
             wrapper,
             0,
         ),
-        "GetDepthStencilSurface" => returned(
-            env,
-            inner,
-            "IDirect3DDevice9",
-            method,
-            vec![],
-            args[1],
-            Kind::Surface,
-            wrapper,
-            0,
-        ),
+        "GetDepthStencilSurface" => {
+            let auto_format = env
+                .ext
+                .get::<State>()
+                .devices
+                .get(&wrapper)
+                .map_or(0, |device| device.auto_depth_format);
+            get_depth_stencil(env, inner, args, wrapper, auto_format)
+        }
         "GetTexture" => get_texture(env, inner, args),
         "SetTexture"
         | "SetCursorProperties"
@@ -580,11 +701,29 @@ pub(super) fn dispatch(
             let Some(depth) = inner_resource(env, args[2], wrapper, SURFACES) else {
                 return Outcome::Return(INVALID);
             };
-            if depth != 0
-                && let Some(bytes) = env.ext.get::<State>().surface_formats.get(&depth).copied()
-                && let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper)
-            {
-                device.depth_bits = format_depth_bits(bytes);
+            // The bound depth surface's precision scales D3DRS_ZBIAS. A NULL
+            // depth unbinds the surface, so fall back to the automatic depth
+            // format the device was created or reset with.
+            let auto = env
+                .ext
+                .get::<State>()
+                .devices
+                .get(&wrapper)
+                .map_or(0, |device| device.auto_depth_format);
+            let bits = if depth != 0 {
+                env.ext
+                    .get::<State>()
+                    .surface_formats
+                    .get(&depth)
+                    .copied()
+                    .map_or(24, format_depth_bits)
+            } else if auto != 0 {
+                format_depth_bits(auto)
+            } else {
+                24
+            };
+            if let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) {
+                device.depth_bits = bits;
             }
             if color == 0 {
                 // A NULL colour target keeps the current one; only the depth
@@ -824,6 +963,47 @@ fn get_stream(env: &mut Env<'_>, inner: u32, args: Vec<u32>) -> Outcome {
         },
     )
 }
+/// `GetDepthStencilSurface` also hands out the implicit depth surface, which
+/// the present parameters created rather than a device creation method. Its
+/// format is remembered here so `D3DRS_ZBIAS` scales with its precision.
+fn get_depth_stencil(
+    env: &mut Env<'_>,
+    inner: u32,
+    args: Vec<u32>,
+    wrapper: u32,
+    auto_format: u32,
+) -> Outcome {
+    let output = args[1];
+    if output == 0 || env.cpu.write_u32(output, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let Some(temp) = scratch(env, 4) else {
+        return Outcome::Return(OUT_OF_MEMORY);
+    };
+    let _ = env.cpu.write_u32(temp, 0);
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "GetDepthStencilSurface",
+        vec![temp],
+        move |env, result| {
+            let pointer = env.cpu.read_u32(temp).unwrap_or(0);
+            free(env, temp);
+            if result & 0x80000000 != 0 {
+                return Outcome::Return(result);
+            }
+            if pointer != 0 && auto_format != 0 {
+                env.ext
+                    .get_mut::<State>()
+                    .surface_formats
+                    .entry(pointer)
+                    .or_insert(auto_format);
+            }
+            finish_wrap(env, Kind::Surface, pointer, wrapper, 0, output)
+        },
+    )
+}
 fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
     if (128..=135).contains(&args[1]) {
         return wrap_state(env, inner, method, args);
@@ -975,29 +1155,25 @@ fn edge_antialias(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec
 }
 
 /// D3D8 render states with no D3D9 meaning keep their own values. The retail
-/// D3D8 defaults are line pattern 0, z-visible 0 and one patch segment.
+/// D3D8 defaults are line pattern 0, z-visible 0 and one patch segment. The
+/// values live in the shader/state-block store so `D3DSBT_ALL` covers them.
 fn legacy_render_state(env: &mut Env<'_>, method: &'static str, args: Vec<u32>) -> Outcome {
-    let state = args[1];
+    let index = match args[1] {
+        10 => 0,
+        30 => 1,
+        _ => 2,
+    };
     if method == "GetRenderState" {
         let Some(device) = env.ext.get::<State>().devices.get(&args[0]) else {
             return Outcome::Return(INVALID);
         };
-        let value = match state {
-            10 => device.line_pattern,
-            30 => device.z_visible,
-            _ => device.patch_segments,
-        };
+        let value = device.handles.legacy_value(index);
         return put(env, args[2], value);
     }
-    let value = args[2];
     let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&args[0]) else {
         return Outcome::Return(INVALID);
     };
-    match state {
-        10 => device.line_pattern = value,
-        30 => device.z_visible = value,
-        _ => device.patch_segments = value,
-    }
+    device.handles.set_legacy(index, args[2]);
     Outcome::Return(0)
 }
 #[derive(Clone, Copy)]

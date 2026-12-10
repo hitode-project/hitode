@@ -24,6 +24,8 @@ const INVALID: u32 = 0x8876086c;
 const UNAVAILABLE: u32 = 0x8876086a;
 const OUT_OF_MEMORY: u32 = 0x8007000e;
 const NO_INTERFACE: u32 = 0x80004002;
+/// Reported when a reset is refused because DEFAULT resources are still alive.
+const DEVICE_LOST: u32 = 0x88760868;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -363,6 +365,14 @@ fn release(env: &mut Env<'_>, pointer: u32, result: u32) -> Outcome {
         .get_mut::<State>()
         .wrappers
         .remove(&(value.kind, value.inner));
+    // The backing surface is going away; a later one may reuse its pointer
+    // with a different format.
+    if value.kind == Kind::Surface {
+        env.ext
+            .get_mut::<State>()
+            .surface_formats
+            .remove(&value.inner);
+    }
     for allocation in destroyed.interfaces {
         free(env, allocation);
     }
