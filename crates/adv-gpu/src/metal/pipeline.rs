@@ -253,7 +253,17 @@ impl Device {
                 let d = MTLRenderPipelineDescriptor::new();
                 d.setLabel(Some(&NSString::from_str(desc.label)));
                 d.setVertexFunction(Some(&vertex.raw));
-                d.setFragmentFunction(fragment.map(|f| &*f.raw));
+                d.setFragmentFunction(
+                    fragment
+                        .map(|f| {
+                            if key.depth == MTLPixelFormat::Invalid {
+                                f.depthless.as_ref().unwrap_or(&f.raw)
+                            } else {
+                                &f.raw
+                            }
+                        })
+                        .map(|f| &**f),
+                );
                 d.setRasterSampleCount(key.samples as usize);
                 d.setAlphaToCoverageEnabled(key.alpha_to_coverage);
                 d.setDepthAttachmentPixelFormat(key.depth);
