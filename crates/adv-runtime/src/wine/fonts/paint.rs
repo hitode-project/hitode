@@ -1177,6 +1177,21 @@ fn compose(env: &mut Env<'_>, dev: u32, run: &Run) -> Outcome {
             .write(at, &bytes[row * pitch..(row + 1) * pitch])
             .unwrap();
     }
+    let tracked_bounds = env.cpu.read_u32(dev + layout::dibdev::bounds).unwrap();
+    if tracked_bounds != 0 {
+        let previous = rect(env, tracked_bounds);
+        let drawn = [
+            previous[0].min(bounds[0] + origin[0]),
+            previous[1].min(bounds[1] + origin[1]),
+            previous[2].max(bounds[2] + origin[0]),
+            previous[3].max(bounds[3] + origin[1]),
+        ];
+        for (i, value) in drawn.into_iter().enumerate() {
+            env.cpu
+                .write_u32(tracked_bounds + i as u32 * 4, value as u32)
+                .unwrap();
+        }
+    }
     if scratch.capacity() <= MAX_COMPOSE_SCRATCH_BYTES {
         COMPOSE_SCRATCH.set(scratch);
     }
