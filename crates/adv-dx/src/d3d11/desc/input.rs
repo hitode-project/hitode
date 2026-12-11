@@ -2,10 +2,7 @@
 use super::Error;
 use crate::d3d11::caps::{FormatOperation, Report, Requirement};
 use crate::dxgi::formats::{FormatLayout, format_layout};
-use crate::shader::{
-    dxbc,
-    ir::{Stage, SystemValue},
-};
+use crate::shader::{dxbc, ir::SystemValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputRate {
@@ -30,10 +27,7 @@ impl InputLayout {
         signature: &[u8],
         report: &Report,
     ) -> Result<Self, Error> {
-        let module = dxbc::parse(signature).map_err(|_| Error::InvalidArgument)?;
-        if module.stage != Stage::Vertex {
-            return Err(Error::InvalidArgument);
-        }
+        let inputs = dxbc::vertex_input_signature(signature).map_err(|_| Error::InvalidArgument)?;
         let mut elements: Vec<InputElement> = Vec::new();
         let mut streams = [None; 32];
         for (semantic, raw) in entries {
@@ -80,7 +74,7 @@ impl InputLayout {
             });
         }
         let layout = Self(elements);
-        for input in &module.signatures.input {
+        for input in &inputs {
             if input.system_value == SystemValue::None
                 && layout
                     .element(input.semantic.as_bytes(), input.semantic_index)

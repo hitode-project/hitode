@@ -19,6 +19,7 @@ const TOKEN_SESSION_ID: u32 = 12;
 const TOKEN_ELEVATION_TYPE: u32 = 18;
 const TOKEN_LINKED_TOKEN: u32 = 19;
 const TOKEN_ELEVATION: u32 = 20;
+const TOKEN_INTEGRITY_LEVEL: u32 = 25;
 const TOKEN_LOGON_SID: u32 = 28;
 const SE_GROUP_LOGON_ID: u32 = 0xc000_0000;
 /// TOKEN_USER: the SID pointer and its attributes; the SID follows.
@@ -57,6 +58,9 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     }
     if class == TOKEN_LINKED_TOKEN {
         return status::finish(linked_token(env, token, info, length, result_length));
+    }
+    if class == TOKEN_INTEGRITY_LEVEL {
+        return status::finish(integrity_level(env, info, length, result_length));
     }
     if matches!(
         class,
@@ -101,6 +105,28 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         Ok(())
     })())
+}
+
+/// Wine 11 reports the high mandatory label (S-1-16-12288).
+fn integrity_level(
+    env: &mut Env<'_>,
+    info: u32,
+    length: u32,
+    result_length: u32,
+) -> Result<(), Error> {
+    const LABEL_SIZE: u32 = 8;
+    const HIGH_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x30, 0, 0];
+    const INTEGRITY_ATTRIBUTES: u32 = 0x60;
+    let needed = LABEL_SIZE + HIGH_SID.len() as u32;
+    if result_length != 0 {
+        write_u32(env, result_length, needed)?;
+    }
+    if length < needed {
+        return Err(status::BUFFER_TOO_SMALL.into());
+    }
+    write_u32(env, info, info + LABEL_SIZE)?;
+    write_u32(env, info + 4, INTEGRITY_ATTRIBUTES)?;
+    Ok(write_bytes(env, info + LABEL_SIZE, &HIGH_SID)?)
 }
 
 /// TOKEN_GROUPS: the count, each group's SID pointer and attributes, then

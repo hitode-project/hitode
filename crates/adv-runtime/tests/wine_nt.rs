@@ -245,7 +245,7 @@ fn j_file() {
     );
 }
 
-// spec: NT-SEC-1, NT-SEC-2, NT-SEC-3, WINE-SYS-11, WINE-SES-1
+// spec: NT-SEC-1, NT-SEC-2, NT-SEC-3, NT-SEC-4, WINE-SYS-11, WINE-SES-1
 #[test]
 fn k_security() {
     let Some((stop, text)) = probe("k_security", "nt_security.exe", |_, _| {}) else {
@@ -265,6 +265,8 @@ fn k_security() {
         "token_elevation_type",
         "token_session_id",
         "token_elevation_short",
+        "token_integrity_short",
+        "token_integrity",
         "open_thread_empty",
         "set_thread_token",
         "open_thread",

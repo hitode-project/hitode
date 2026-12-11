@@ -93,7 +93,27 @@ impl<'a> Container<'a> {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<ir::Module, ParseError> {
+    parse_program(Container::decode(bytes)?)
+}
+
+pub(crate) fn vertex_input_signature(
+    bytes: &[u8],
+) -> Result<Vec<ir::SignatureElement>, ParseError> {
     let container = Container::decode(bytes)?;
+    if container.chunks.len() == 1
+        && let Some((tag, data)) = container.chunks().next()
+        && matches!(&tag, b"ISGN" | b"ISG1")
+    {
+        return signature(tag, data);
+    }
+    let module = parse_program(container)?;
+    if module.stage != ir::Stage::Vertex {
+        return Err(ParseError::Profile);
+    }
+    Ok(module.signatures.input)
+}
+
+fn parse_program(container: Container<'_>) -> Result<ir::Module, ParseError> {
     let mut tokens = None;
     let mut signatures = ir::Signatures::default();
     let mut feature_flags = 0;

@@ -434,6 +434,19 @@ fn container(chunks: &[([u8; 4], &[u8])]) -> Vec<u8> {
     bytes
 }
 
+#[test]
+// spec: GFX-CAP-4
+fn standalone_vertex_input_signature_matches_shader() {
+    let shader = fixture("vs_5_0");
+    let original = Container::decode(&shader).unwrap();
+    let signature = original.chunks().find(|(tag, _)| tag == b"ISGN").unwrap();
+    let standalone = container(&[signature]);
+    let expected = vertex_input_signature(&shader).unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(vertex_input_signature(&standalone).unwrap(), expected);
+    assert_eq!(parse(&standalone).unwrap_err(), ParseError::MissingProgram);
+}
+
 #[cfg(feature = "gpu")]
 pub(crate) fn geometry_routing_fixture() -> Vec<u8> {
     let bytes = fixture("gs_5_0");

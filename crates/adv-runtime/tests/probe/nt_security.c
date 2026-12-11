@@ -52,6 +52,8 @@ int main(void)
     SECURITY_IMPERSONATION_LEVEL imp_level;
     TOKEN_ELEVATION_TYPE elevation_type;
     TOKEN_ELEVATION elevation;
+    BYTE integrity_buffer[sizeof(TOKEN_MANDATORY_LABEL) + sizeof(SID)];
+    TOKEN_MANDATORY_LABEL *integrity = (TOKEN_MANDATORY_LABEL *)integrity_buffer;
     DWORD session_id;
     DWORD drives, written, serial;
     HANDLE file;
@@ -91,6 +93,14 @@ int main(void)
           && size == sizeof(session_id));
     check("token_elevation_short", !GetTokenInformation(token, TokenElevation, &elevation, 2, &size)
           && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size == sizeof(elevation));
+    check("token_integrity_short", !GetTokenInformation(token, TokenIntegrityLevel, NULL, 0, &size)
+          && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size == sizeof(integrity_buffer));
+    check("token_integrity", GetTokenInformation(token, TokenIntegrityLevel, integrity_buffer, sizeof(integrity_buffer), &size)
+          && size == sizeof(integrity_buffer) && integrity->Label.Sid == (PSID)(integrity + 1)
+          && integrity->Label.Attributes == (SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED)
+          && IsValidSid(integrity->Label.Sid) && *GetSidSubAuthorityCount(integrity->Label.Sid) == 1
+          && GetSidIdentifierAuthority(integrity->Label.Sid)->Value[5] == 16
+          && *GetSidSubAuthority(integrity->Label.Sid, 0) == SECURITY_MANDATORY_HIGH_RID);
     check("open_thread_empty", !OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token) && GetLastError() == ERROR_NO_TOKEN);
     check("set_thread_token", SetThreadToken(NULL, imp));
     check("open_thread", OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token));
