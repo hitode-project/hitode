@@ -762,6 +762,32 @@ impl Executor {
             if !self.interpreter.probes().is_empty() {
                 self.interpreter.probes_mut().left(&mut self.state);
             }
+            let has_hw_bp = self.state.debug_regs[5] & 0xff != 0;
+            if has_hw_bp {
+                #[cfg(native)]
+                if let Some(native) = &mut self.native {
+                    for addr in self.state.exec_breakpoints().into_iter().flatten() {
+                        native.observe_stop(addr);
+                    }
+                }
+                if self.state.eflags & (1 << 16) == 0 {
+                    let hit = self.state.exec_breakpoint_hit(self.state.eip);
+                    if hit != 0 {
+                        self.state.debug_regs[4] = (self.state.debug_regs[4] & !0xf) | hit;
+                        let pc = self.state.eip;
+                        if bridge.handler.is_none() {
+                            return Ok(RunOutcome::Trap { pc, vector: 1 });
+                        }
+                        self.state.fuel = self.state.fuel.saturating_sub(1);
+                        bridge.memory = &mut self.memory;
+                        call_trap(bridge, &mut self.state, 1);
+                        if let Some(error) = bridge.error.take() {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                }
+            }
             // Interpreted runs reach the owner's target too (A64-CTL-14).
             if let Some(handler) = bridge.handler.as_ref()
                 && let Some((target, original)) = handler
@@ -784,6 +810,7 @@ impl Executor {
                 continue;
             }
             let single_step = self.state.eflags & (1 << 8) != 0;
+            let had_rf = self.state.eflags & (1 << 16) != 0;
             // A restored TF or RF needs precise instruction boundaries.
             let precise_flags = self.state.eflags & ((1 << 8) | (1 << 16)) != 0;
             let units = self.state.fuel.min(BLOCK_UNITS) as u32;
@@ -827,6 +854,13 @@ impl Executor {
                         (execution, execution.units)
                     }
                     #[cfg(native)]
+                    Exit::FirstVisit if has_hw_bp => {
+                        let execution =
+                            self.interpreter
+                                .run_chunk(&mut self.state, &mut self.memory, 1);
+                        (execution, execution.units)
+                    }
+                    #[cfg(native)]
                     Exit::FirstVisit => {
                         let fuel = self.state.fuel.min(crate::native::SLICE) as u32;
                         let visit = self.interpreter.run_first_visit(
@@ -845,6 +879,12 @@ impl Executor {
                     Exit::FirstVisit => unreachable!("no native dispatch"),
                     Exit::Untracked if probed => {
                         let execution = self.run_probed(units, &mut repeating);
+                        (execution, execution.units)
+                    }
+                    Exit::Untracked if has_hw_bp => {
+                        let execution =
+                            self.interpreter
+                                .run_chunk(&mut self.state, &mut self.memory, 1);
                         (execution, execution.units)
                     }
                     Exit::Untracked => self.interpreter.run_block(
@@ -977,7 +1017,11 @@ impl Executor {
                 );
             }
             match step {
-                Step::Executed => {}
+                Step::Executed => {
+                    if had_rf && execution.units != 0 {
+                        self.state.eflags &= !(1 << 16);
+                    }
+                }
                 Step::SpinBackedge => return Ok(RunOutcome::Reschedule),
                 Step::ReadTimestamp { .. } => unreachable!("completed by the execution owner"),
                 Step::ReadFault { pc, address } => {
@@ -1369,5 +1413,42 @@ mod speed_tests {
             RunOutcome::ReadFault { .. }
         ));
         assert_eq!(cpu.retired_forms(), Some([2, 0, 0, 0, 0]));
+    }
+
+    // spec: WINE-THR-5
+    #[test]
+    fn hardware_exec_breakpoint_fires_and_respects_rf() {
+        let mut cpu = Executor::address_space().unwrap();
+        cpu.map(0x10000, 0x4000, 7).unwrap();
+        cpu.write(0x10000, &[0x90, 0x90, 0x90, 0x90]).unwrap();
+        cpu.state.eip = 0x10000;
+        // Enable local DR3 at 0x10002 and local DR0 at 0x10003.
+        cpu.state.debug_regs[0] = 0x10003;
+        cpu.state.debug_regs[3] = 0x10002;
+        cpu.state.debug_regs[5] = 0x41;
+        assert_eq!(
+            cpu.run(0x10004, 100).unwrap(),
+            RunOutcome::Trap {
+                pc: 0x10002,
+                vector: 1
+            }
+        );
+        assert_eq!(cpu.state.eip, 0x10002);
+        assert_eq!(cpu.state.debug_regs[4] & 0xf, 1 << 3);
+        // Setting RF allows 0x10002 to execute once, clears RF, and hits DR0 at 0x10003.
+        cpu.state.eflags |= 1 << 16;
+        assert_eq!(
+            cpu.run(0x10004, 100).unwrap(),
+            RunOutcome::Trap {
+                pc: 0x10003,
+                vector: 1
+            }
+        );
+        assert_eq!(cpu.state.eip, 0x10003);
+        assert_eq!(cpu.state.eflags & (1 << 16), 0);
+        assert_eq!(cpu.state.debug_regs[4] & 0xf, 1 << 0);
+        cpu.state.eflags |= 1 << 16;
+        assert_eq!(cpu.run(0x10004, 100).unwrap(), RunOutcome::ReachedStop);
+        assert_eq!(cpu.state.eip, 0x10004);
     }
 }

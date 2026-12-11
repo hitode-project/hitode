@@ -182,21 +182,43 @@ pub struct DebugRegisters(std::collections::HashMap<adv_machine::CtxId, [u8; 24]
 
 pub fn save_debug(env: &mut adv_machine::Env<'_>, target: adv_machine::CtxId, bytes: &[u8]) {
     if get(bytes, 0) & 0x10 != 0 {
+        let raw: [u8; 24] = bytes[4..28].try_into().unwrap();
         env.ext
             .get_or_default::<DebugRegisters>()
             .0
-            .insert(target, bytes[4..28].try_into().unwrap());
+            .insert(target, raw);
+        let mut regs = [0u32; 6];
+        for (i, slot) in regs.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        if target == env.context {
+            env.cpu.set_debug_registers(regs);
+        } else if let Some(ctx) = env.sys.contexts.get_mut(target as usize) {
+            ctx.pending_debug_regs = Some(regs);
+        }
     }
 }
 
 pub fn load_debug(env: &mut adv_machine::Env<'_>, target: adv_machine::CtxId, bytes: &mut [u8]) {
-    let registers = env
-        .ext
-        .get_or_default::<DebugRegisters>()
-        .0
-        .get(&target)
-        .copied()
-        .unwrap_or([0; 24]);
+    let registers = if target == env.context {
+        let regs = env.cpu.debug_registers();
+        let mut raw = [0u8; 24];
+        for (i, &val) in regs.iter().enumerate() {
+            raw[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        env.ext
+            .get_or_default::<DebugRegisters>()
+            .0
+            .insert(target, raw);
+        raw
+    } else {
+        env.ext
+            .get_or_default::<DebugRegisters>()
+            .0
+            .get(&target)
+            .copied()
+            .unwrap_or([0; 24])
+    };
     bytes[4..28].copy_from_slice(&registers);
 }
 

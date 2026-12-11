@@ -439,7 +439,7 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 
 ### WINE-THR-5 Debug register contexts
 
-**Rule**: NT thread contexts MUST retain and return x86 debug registers. These registers MUST NOT trigger hardware breakpoints.
+**Rule**: NT thread contexts MUST retain and return x86 debug registers. Enabled `DR0`–`DR3` execution breakpoints MUST raise `STATUS_SINGLE_STEP` (`0x8000_0004`) with `DR6` updated and `EFLAGS.RF` respected.
 **Verification**: Test
 
 ## Time

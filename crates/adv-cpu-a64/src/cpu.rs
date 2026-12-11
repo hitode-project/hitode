@@ -403,6 +403,12 @@ impl Guest for View<'_> {
             .unmap(addr, size as usize)
             .map_err(|_| fault(addr, size as usize))
     }
+    fn debug_registers(&self) -> [u32; 6] {
+        self.state.debug_regs
+    }
+    fn set_debug_registers(&mut self, regs: [u32; 6]) {
+        self.state.debug_regs = regs;
+    }
 }
 
 /// Forwards each method to the `View` of the CPU.
@@ -519,6 +525,12 @@ impl Guest for Cpu {
     }
     fn set_reg(&mut self, r: Reg, v: u32) {
         set(&mut self.inner.state, r, v)
+    }
+    fn debug_registers(&self) -> [u32; 6] {
+        self.inner.state.debug_regs
+    }
+    fn set_debug_registers(&mut self, regs: [u32; 6]) {
+        self.inner.state.debug_regs = regs;
     }
     fn read(&self, addr: u32, buf: &mut [u8]) -> Result<(), MemFault> {
         self.inner

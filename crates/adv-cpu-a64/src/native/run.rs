@@ -911,7 +911,7 @@ impl Native {
     }
 
     /// Units must not run past any stop; a new one cuts those that could.
-    pub(super) fn observe_stop(&mut self, stop: u32) {
+    pub(crate) fn observe_stop(&mut self, stop: u32) {
         if self.stops.contains(&stop) {
             return;
         }

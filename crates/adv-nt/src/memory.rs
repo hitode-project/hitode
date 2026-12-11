@@ -1168,6 +1168,43 @@ fn apply_write_watch(env: &mut Env<'_>, start: u32, length: u32) -> Result<(), S
     Ok(())
 }
 
+/// Resolve a first touch to a `PAGE_GUARD` page: clear `PAGE_GUARD`, restore its
+/// underlying protection, and return `true` so the caller raises `STATUS_GUARD_PAGE_VIOLATION`.
+pub fn guard_page_fault(env: &mut Env<'_>, address: u32) -> bool {
+    let (index, next, page_base, prot) = {
+        let memory = memory(env);
+        let Some((base, region)) = memory.region_of(address) else {
+            return false;
+        };
+        let index = ((address - base) / PAGE) as usize;
+        let Some(protection) = region.pages[index] else {
+            return false;
+        };
+        if protection & PAGE_GUARD == 0 {
+            return false;
+        }
+        let next = protection & !PAGE_GUARD;
+        let kind = region.kind;
+        let Ok(mut prot) = memory.prot(next) else {
+            return false;
+        };
+        if kind == Kind::Mapped
+            && matches!(next & 0xff, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY)
+        {
+            prot.0 &= !Prot::EXEC.0;
+        }
+        (index, next, address & !(PAGE - 1), prot)
+    };
+    if env.cpu.protect(page_base, PAGE, prot).is_err() {
+        return false;
+    }
+    if let Some((_, region)) = memory(env).region_of(address) {
+        region.pages[index] = Some(next);
+    }
+    let _ = apply_write_watch(env, page_base, PAGE);
+    true
+}
+
 /// Resolve a first write to a watched page, leaving read-only and guard faults intact.
 pub fn write_watch_fault(env: &mut Env<'_>, address: u32) -> bool {
     let memory = memory(env);

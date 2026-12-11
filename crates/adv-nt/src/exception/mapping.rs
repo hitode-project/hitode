@@ -79,7 +79,7 @@ fn map_stop(
         Exception::Fault(fault) => match &fault.kind {
             FaultKind::Read(address) | FaultKind::Write(address) | FaultKind::Fetch(address) => {
                 record.information[0] = match fault.kind {
-                    FaultKind::Read(_) => 0,
+                    FaultKind::Read(_) => u32::from(is_rmw_memory_write(&instruction(cpu, pc))),
                     FaultKind::Write(_) => 1,
                     _ => 8,
                 };
@@ -263,6 +263,45 @@ fn register(state: &ArchitecturalState, register: Register) -> Option<u64> {
     Some(u64::from(value))
 }
 
+fn is_rmw_memory_write(instr: &iced_x86::Instruction) -> bool {
+    if instr.is_invalid() {
+        return false;
+    }
+    if instr.mnemonic() == Mnemonic::Xchg {
+        return instr.op0_kind() == OpKind::Memory || instr.op1_kind() == OpKind::Memory;
+    }
+    instr.op0_kind() == OpKind::Memory
+        && matches!(
+            instr.mnemonic(),
+            Mnemonic::Add
+                | Mnemonic::Or
+                | Mnemonic::Adc
+                | Mnemonic::Sbb
+                | Mnemonic::And
+                | Mnemonic::Sub
+                | Mnemonic::Xor
+                | Mnemonic::Inc
+                | Mnemonic::Dec
+                | Mnemonic::Neg
+                | Mnemonic::Not
+                | Mnemonic::Rol
+                | Mnemonic::Ror
+                | Mnemonic::Rcl
+                | Mnemonic::Rcr
+                | Mnemonic::Shl
+                | Mnemonic::Shr
+                | Mnemonic::Sar
+                | Mnemonic::Shld
+                | Mnemonic::Shrd
+                | Mnemonic::Bts
+                | Mnemonic::Btr
+                | Mnemonic::Btc
+                | Mnemonic::Cmpxchg
+                | Mnemonic::Cmpxchg8b
+                | Mnemonic::Xadd
+        )
+}
+
 fn instruction(cpu: &dyn Guest, pc: u32) -> iced_x86::Instruction {
     // Read only available executable bytes; an instruction may end at a page
     // boundary with the following page unmapped. No 15-byte overread is needed.
@@ -312,5 +351,21 @@ fn divisor(cpu: &dyn Guest, state: &ArchitecturalState) -> Result<u32, String> {
             Ok(u32::from_le_bytes(bytes))
         }
         _ => Err("x86 divide-error operand kind is unsupported".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmw_memory_instructions_classify_as_write_faults() {
+        let decode =
+            |bytes: &[u8]| Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE).decode();
+        assert!(is_rmw_memory_write(&decode(&[0x83, 0x20, 0x01]))); // and dword ptr [eax], 1
+        assert!(is_rmw_memory_write(&decode(&[0xff, 0x00]))); // inc dword ptr [eax]
+        assert!(is_rmw_memory_write(&decode(&[0x87, 0x01]))); // xchg [ecx], eax
+        assert!(!is_rmw_memory_write(&decode(&[0x8b, 0x00]))); // mov eax, [eax]
+        assert!(!is_rmw_memory_write(&decode(&[0x83, 0x38, 0x01]))); // cmp dword ptr [eax], 1
     }
 }

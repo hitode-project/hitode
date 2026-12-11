@@ -112,6 +112,40 @@ pub struct CpuState {
     /// The probed REP instruction this thread is between elements of.
     #[doc(hidden)]
     pub probe: Option<Box<probe::Pending>>,
+    /// x86 debug registers: `[Dr0, Dr1, Dr2, Dr3, Dr6, Dr7]`.
+    pub debug_regs: [u32; 6],
+}
+
+impl CpuState {
+    /// Active execution breakpoint addresses (`DR7` local/global enable with `R/W == 0`).
+    pub fn exec_breakpoints(&self) -> [Option<u32>; 4] {
+        let dr7 = self.debug_regs[5];
+        let mut out = [None; 4];
+        if dr7 & 0xff == 0 {
+            return out;
+        }
+        for (i, slot) in out.iter_mut().enumerate() {
+            if (dr7 & (3 << (2 * i))) != 0 && ((dr7 >> (16 + 4 * i)) & 3) == 0 {
+                *slot = Some(self.debug_regs[i]);
+            }
+        }
+        out
+    }
+
+    /// Bitmask of enabled execution breakpoints matching `pc` (bits 0..3 -> `DR6.B0..B3`).
+    pub fn exec_breakpoint_hit(&self, pc: u32) -> u32 {
+        let dr7 = self.debug_regs[5];
+        if dr7 & 0xff == 0 {
+            return 0;
+        }
+        let mut mask = 0u32;
+        for (i, &addr) in self.debug_regs[..4].iter().enumerate() {
+            if (dr7 & (3 << (2 * i))) != 0 && ((dr7 >> (16 + 4 * i)) & 3) == 0 && addr == pc {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
 }
 
 /// Windows' shared clock fields in KUSER_SHARED_DATA: the tick counts,
@@ -141,6 +175,7 @@ impl Default for CpuState {
             lazy_flags: [0; 4],
             clock_read: 0,
             probe: None,
+            debug_regs: [0; 6],
         }
     }
 }

@@ -264,6 +264,10 @@ pub trait Guest {
     }
     fn reg(&self, r: Reg) -> u32;
     fn set_reg(&mut self, r: Reg, v: u32);
+    fn debug_registers(&self) -> [u32; 6] {
+        [0; 6]
+    }
+    fn set_debug_registers(&mut self, _regs: [u32; 6]) {}
     fn read(&self, addr: u32, buf: &mut [u8]) -> Result<(), MemFault>;
     fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), MemFault>;
     /// Map a dedicated zeroed PCM allocation and return an independently owned

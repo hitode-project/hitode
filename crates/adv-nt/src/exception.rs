@@ -112,17 +112,46 @@ pub fn deliver(env: &mut Env<'_>, event: Exception, mut checkpoint: Checkpoint) 
         checkpoint.state.eip += 1;
         return Outcome::ResumeExecution(checkpoint);
     }
+    // Wine's i386 KiUserExceptionDispatcher places an unreachable `int3`
+    // immediately after `call RtlDispatchException` (offset +13). Native
+    // Windows calls `NtContinue(context, FALSE)` when an inline hook of that
+    // call returns TRUE (`al != 0`).
+    if let Exception::Trap { vector: 3, pc } = event
+        && let Some(&Dispatchers {
+            exception: dispatcher,
+            ..
+        }) = env.ext.try_get::<Dispatchers>()
+        && pc.wrapping_sub(1) == dispatcher.wrapping_add(13)
+        && checkpoint.state.regs[0] & 0xff != 0
+        && let Ok(ctx_ptr) = env.cpu.read_u32(checkpoint.state.regs[4].wrapping_add(4))
+    {
+        return resume(env, &[ctx_ptr, 0]);
+    }
     if let Exception::Fault(ref fault) = event
         && let adv_cpu::backend::FaultKind::Write(address) = fault.kind
         && crate::memory::write_watch_fault(env, address)
     {
         return Outcome::ResumeExecution(checkpoint);
     }
+    let guard_fault = match event {
+        Exception::Fault(ref fault) => match fault.kind {
+            adv_cpu::backend::FaultKind::Read(address)
+            | adv_cpu::backend::FaultKind::Write(address)
+            | adv_cpu::backend::FaultKind::Fetch(address) => {
+                crate::memory::guard_page_fault(env, address)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
     let mut record = match mapping::map(env.cpu, &event, &checkpoint.state) {
         Ok(record) => record,
         Err(reason) => return Outcome::Fail(reason),
     };
-    if record.code == 0xc000_0005
+    if guard_fault {
+        record.code = 0x8000_0001; // STATUS_GUARD_PAGE_VIOLATION
+    }
+    if (record.code == 0xc000_0005 || record.code == 0x8000_0001)
         && record.information[0] == 8
         && env
             .ext
@@ -132,6 +161,9 @@ pub fn deliver(env: &mut Env<'_>, event: Exception, mut checkpoint: Checkpoint) 
         record.information[0] = 0;
     }
     mapping::normalize_context(&record, &mut checkpoint.state);
+    if record.code == 0x8000_0004 && env.cpu.debug_registers()[4] & 0xf != 0 {
+        checkpoint.state.eflags |= 1 << 16;
+    }
     enter_dispatcher(env, checkpoint, &record, &[])
 }
 
