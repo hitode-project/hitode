@@ -363,7 +363,30 @@ fn is_desktop(env: &Env<'_>, hwnd: u32) -> bool {
 /// Explorer's desktop is never this thread's active window, so showing it does
 /// not activate it: the first window the process activates then receives
 /// WM_ACTIVATEAPP, as it would coming from explorer's thread.
+/// The thread that owns the desktop window, which pumps its sent messages while it waits.
+struct DesktopOwner(adv_machine::CtxId);
+
+/// Runs the desktop owner's sent messages (PeekMessageW with PM_NOREMOVE) before `then`.
+pub(super) fn pump(env: &mut Env<'_>, then: Box<dyn FnOnce(&mut Env<'_>) -> Outcome>) -> Outcome {
+    let owner = env.ext.try_get::<DesktopOwner>().map(|owner| owner.0);
+    if owner != Some(env.context) {
+        return then(env);
+    }
+    let (Some(peek), Ok(msg)) = (
+        module_base(env.cpu, env.sys.peb, "user32.dll")
+            .and_then(|base| module_export(env.cpu, base, "PeekMessageW")),
+        crate::slot(env),
+    ) else {
+        return then(env);
+    };
+    Outcome::call(peek, [msg, 0, 0, 0, 0], move |env, _| {
+        crate::free_slot(env, msg);
+        then(env)
+    })
+}
+
 pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
+    env.ext.insert(DesktopOwner(env.context));
     let exports = module_base(env.cpu, env.sys.peb, "user32.dll").and_then(|base| {
         let export = |name| module_export(env.cpu, base, name);
         Some((export("CreateWindowExW")?, export("SetWindowPos")?))

@@ -48,6 +48,7 @@ pub fn install<B: Backend>(
     machine
         .ext
         .insert(adv_nt::process::Desktop(user::start_desktop));
+    machine.ext.insert(adv_nt::sync::Pump(user::pump));
     let image = user::image(machine)?;
     adv_unix::builtin::install(drive, &image).map_err(|e| e.to_string())?;
     audio::install(machine, drive)?;
