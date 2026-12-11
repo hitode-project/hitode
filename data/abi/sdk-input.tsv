@@ -126,3 +126,4 @@ d3dx9_43.dll	D3DXCreateLine	stdcall	i32	HRESULT	pDevice:LPDIRECT3DDEVICE9:ptr:1|
 d3dx9_43.dll	D3DXCreateSphere	stdcall	i32	HRESULT	pDevice:LPDIRECT3DDEVICE9:ptr:1|Radius:FLOAT:f32:1|Slices:UINT:u32:1|Stacks:UINT:u32:1|ppMesh:LPD3DXMESH*:ptr:1|ppAdjacency:LPD3DXBUFFER*:ptr:1
 d3dx9_43.dll	D3DXCreateTextureFromFileInMemory	stdcall	i32	HRESULT	pDevice:LPDIRECT3DDEVICE9:ptr:1|pSrcData:LPCVOID:ptr:1|SrcDataSize:UINT:u32:1|ppTexture:LPDIRECT3DTEXTURE9*:ptr:1
 d3dx9_43.dll	D3DXLoadMeshFromXInMemory	stdcall	i32	HRESULT	Memory:LPCVOID:ptr:1|SizeOfMemory:DWORD:u32:1|Options:DWORD:u32:1|pD3DDevice:LPDIRECT3DDEVICE9:ptr:1|ppAdjacency:LPD3DXBUFFER*:ptr:1|ppMaterials:LPD3DXBUFFER*:ptr:1|ppEffectInstances:LPD3DXBUFFER*:ptr:1|pNumMaterials:DWORD*:ptr:1|ppMesh:LPD3DXMESH*:ptr:1
+d3d8.dll	Direct3DCreate8	stdcall	ptr	IDirect3D8*	SDKVersion:UINT:u32:1

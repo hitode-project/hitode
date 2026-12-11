@@ -497,6 +497,7 @@
     "headers": {
       "d3d8.h": "e93563a03f30a83dae6afe20ad0061558f6a56fe7d101b3d883749b47d1edeef"
     },
+    "declaration": "IDirect3D8 * WINAPI Direct3DCreate8(UINT SDKVersion); one stdcall stack word, in sdk-input.tsv",
     "generator": "tools/abi/generate_d3d8.py"
   },
   "graphics_layout_probe": {
