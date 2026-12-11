@@ -513,6 +513,7 @@ The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
 Device and context interfaces through D3D11.2 share their respective base COM
 identities. Tiled resource queries report Tier 0.
+Input layout creation accepts either a vertex shader or a standalone DXBC input signature.
 
 Modern GPU bindings compact each stage's used registers. Metal binds constant
 buffers at their ring offsets, keeps storage images at index 95 and below,

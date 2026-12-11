@@ -5,6 +5,7 @@ mod disassemble;
 pub use disassemble::disassemble;
 pub mod linkage;
 mod lower;
+pub(crate) use container::vertex_input_signature;
 pub use container::{Container, ParseError, parse};
 pub mod fields;
 pub mod operand;

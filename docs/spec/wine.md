@@ -279,7 +279,9 @@ NT services follow Wine 11.0's argument checks, server requests and status codes
 ### NT-SEC-4 Security stubs
 
 **Rule**: Security calls stubbed by Wine 11.0 MUST preserve its fixed statuses and output writes.
-**Verification**: Review — the call list is compared with Wine's Unix security and server implementations.
+**Verification**: Test
+
+The token integrity query returns Wine's fixed high mandatory label.
 
 ## NT registry, processes and jobs
 
