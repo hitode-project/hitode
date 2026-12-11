@@ -757,6 +757,7 @@ Processor counts and affinity MUST describe eight guest cores in one group, inde
 ### WINE-SES-5 Regional environment and text
 
 **Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each directory once per process.
+DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
 **Verification**: Test
 
 - Time zones and `KUSER_SHARED_DATA` bias follow the session locale (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).

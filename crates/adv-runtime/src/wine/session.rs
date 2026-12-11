@@ -860,7 +860,7 @@ impl Session {
             &audio,
         )?;
 
-        let mut fonts = host.fonts.prepare(&config, &drive, options)?;
+        let mut fonts = host.fonts.prepare(&config, &prefix, options)?;
         let config = process_config;
         let mut machine = new_machine(&config, &drive, clock, &wake, &audio)?;
         machine.ext.insert(prepared.mounts);
