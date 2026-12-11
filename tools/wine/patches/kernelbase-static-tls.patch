@@ -1,0 +1,51 @@
+kernelbase: preserve the Win32 startup TLS template
+
+Windows assigns static TLS slot zero to the main image if it has a TLS
+directory. Otherwise the startup slot belongs to kernelbase. Its x86
+CRT template has an initial epoch of INT32_MIN. Preserve that layout
+and let the loader allocate and copy the template for each thread.
+
+--- a/dlls/kernelbase/main.c
++++ b/dlls/kernelbase/main.c
+@@ -34,6 +34,19 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(kernelbase);
+ 
++#ifdef __i386__
++/* Match the CRT template in 32-bit Windows' kernelbase. An executable without
++ * its own static TLS sees this template in slot zero. */
++static const DWORD tls_template[] = { 0, 0x80000000 };
++static DWORD tls_index;
++
++const IMAGE_TLS_DIRECTORY _tls_used __attribute__((section(".rdata$T"))) =
++{
++    (ULONG_PTR)tls_template,
++    (ULONG_PTR)(tls_template + ARRAY_SIZE(tls_template)),
++    (ULONG_PTR)&tls_index,
++};
++#endif
+ 
+ BOOL is_wow64 = FALSE;
+ 
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1492,7 +1492,7 @@
+     if (!(wm->ldr.Flags & LDR_DONT_RESOLVE_REFS)) return STATUS_SUCCESS;  /* already done */
+     wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
+ 
+-    if (alloc_tls_slot( &wm->ldr )) wm->ldr.TlsIndex = -1;
++    if (!wm->ldr.TlsIndex && alloc_tls_slot( &wm->ldr )) wm->ldr.TlsIndex = -1;
+ 
+     if (!(imports = RtlImageDirectoryEntryToData( wm->ldr.DllBase, TRUE,
+                                                   IMAGE_DIRECTORY_ENTRY_IMPORT, &size )))
+@@ -4464,6 +4464,10 @@
+         load_arm64ec_module();
+         update_load_config( wm->ldr.DllBase );
+ #endif
++#ifdef __i386__
++        /* Windows assigns the main image slot zero if it has static TLS. */
++        if (!(wm->ldr.Flags & LDR_COR_ILONLY) && alloc_tls_slot( &wm->ldr )) wm->ldr.TlsIndex = -1;
++#endif
+ 
+         if ((status = load_dll( NULL, L"kernel32.dll", 0, &kernel32, FALSE )) != STATUS_SUCCESS)
+         {

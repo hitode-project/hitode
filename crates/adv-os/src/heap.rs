@@ -107,7 +107,8 @@ impl Heap {
     }
 
     fn grow(&mut self, cpu: &mut dyn Guest, vm: &mut Vm, need: u32) -> Result<(), MemFault> {
-        let size = need.max(ARENA);
+        // Reserve only the space usable by blocks of the size that triggered growth.
+        let size = (ARENA / need).max(1) * need;
         let a = vm.alloc(cpu, size, self.protection())?;
         self.arenas.push(a);
         self.insert_free(a, vm.region(a).unwrap_or(size));
@@ -508,6 +509,18 @@ mod tests {
         let (mut guest, mut vm, mut heaps) = (MemoryGuest::default(), Vm::new(), Heaps::default());
         heaps.process_heap = heaps.create(&mut guest, &mut vm).unwrap();
         (guest, vm, heaps)
+    }
+
+    #[test]
+    // spec: WIN32-OBJECT-4
+    fn grown_arena_avoids_space_that_cannot_fit_another_block() {
+        let (mut guest, mut vm, mut heaps) = heap();
+        let size = ARENA * 3 / 8;
+        for _ in 0..4 {
+            heaps.alloc(&mut guest, &mut vm, 0, size, false).unwrap();
+        }
+        assert_eq!(guest.map_calls, 2);
+        assert_eq!(vm.region(guest.last_map), Some(2 * size));
     }
 
     #[test]
