@@ -123,6 +123,11 @@ pub(super) fn register(registry: &mut Registry) {
                 if matches!(name, "timeSetEvent" | "timeKillEvent") {
                     return frame_timer::call(env, name, args);
                 }
+                if exports::STUBS.contains(&name) {
+                    // Retail Windows exports these; Wine does not. Answer them
+                    // here so a proxy's GetProcAddress loop completes.
+                    return Outcome::Return(0);
+                }
                 forward(env, name, args)
             },
             index as u64,
@@ -186,6 +191,7 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
             dll: ORIGINAL.into(),
             imports: exports::EXPORTS
                 .iter()
+                .filter(|entry| !exports::STUBS.contains(&entry.0))
                 .map(|&(name, _, _)| pe_import(name))
                 .chain([3, 4].map(|ordinal| adv_pe::Import {
                     name: ImportName::Ordinal(ordinal),

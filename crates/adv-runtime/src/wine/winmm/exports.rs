@@ -186,4 +186,43 @@ pub(super) const EXPORTS: &[(&str, u16, u8)] = &[
     ("waveOutSetVolume", 188, 2),
     ("waveOutUnprepareHeader", 189, 3),
     ("waveOutWrite", 190, 3),
+    // Retail Windows winmm exports these 16-bit-era entry points; Wine does
+    // not. AheadLib-style proxies resolve every name their own export table
+    // carries and abort when one is missing, so the front must expose them even
+    // though games never import them. Bodies are stubs (see `STUBS`).
+    ("NotifyCallbackData", 191, 4),
+    ("WOW32DriverCallback", 192, 4),
+    ("WOW32ResolveMultiMediaHandle", 193, 5),
+    ("WOWAppExit", 194, 1),
+    ("aux32Message", 195, 5),
+    ("joy32Message", 196, 5),
+    ("mci32Message", 197, 5),
+    ("mid32Message", 198, 5),
+    ("mmDrvInstall", 199, 3),
+    ("mod32Message", 200, 5),
+    ("mxd32Message", 201, 5),
+    ("tid32Message", 202, 5),
+    ("wid32Message", 203, 5),
+    ("wod32Message", 204, 5),
+];
+
+/// Exports with no Wine counterpart: the front answers them itself instead of
+/// forwarding, because `winewinmm.dll` does not export them. Their bodies
+/// return zero; no retail caller reaches them (a game imports at most the
+/// `time*` and `wave*` families).
+pub(super) const STUBS: [&str; 14] = [
+    "NotifyCallbackData",
+    "WOW32DriverCallback",
+    "WOW32ResolveMultiMediaHandle",
+    "WOWAppExit",
+    "aux32Message",
+    "joy32Message",
+    "mci32Message",
+    "mid32Message",
+    "mmDrvInstall",
+    "mod32Message",
+    "mxd32Message",
+    "tid32Message",
+    "wid32Message",
+    "wod32Message",
 ];
