@@ -7,10 +7,12 @@ use std::sync::{Arc, atomic::Ordering};
 use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt};
 use adv_device::xaudio2::{self as device, Command};
-use adv_machine::{Env, Machine, Object, Outcome, Wait};
+use adv_machine::{CtxId, Env, Machine, Object, Outcome, Wait};
 
 pub const MODULES: [&str; 3] = ["xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll"];
 const INVALID: u32 = 0x8896_0001;
+const STATE_POLL_READS: u32 = 16;
+const STATE_POLL_TICK_US: u64 = 1000;
 const IUNKNOWN: [u8; 16] = adv_abi::com::IUNKNOWN;
 const ICLASSFACTORY: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 const CLASSES: [[u8; 16]; 4] = [
@@ -168,6 +170,47 @@ struct State {
     next_pcm_refresh: u64,
     pending_callbacks: VecDeque<device::Callback>,
     worker_started: bool,
+    voice_state_poll: Option<VoiceStatePoll>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VoiceStateRead {
+    context: CtxId,
+    caller: u32,
+    voice: u64,
+    output: u32,
+    fields: usize,
+    words: [u32; 4],
+}
+
+struct VoiceStatePoll {
+    read: VoiceStateRead,
+    call: u64,
+    tick: u64,
+    repeats: u32,
+}
+
+// spec: WINE-XAUDIO-6
+fn voice_poll_deadline(
+    last: &mut Option<VoiceStatePoll>,
+    read: VoiceStateRead,
+    call: u64,
+    now: u64,
+) -> Option<u64> {
+    let tick = now / STATE_POLL_TICK_US;
+    let repeats = match last {
+        Some(last) if last.read == read && last.call + 1 == call && last.tick == tick => {
+            last.repeats + 1
+        }
+        _ => 1,
+    };
+    *last = Some(VoiceStatePoll {
+        read,
+        call,
+        tick,
+        repeats,
+    });
+    (repeats >= STATE_POLL_READS).then_some((tick + 1) * STATE_POLL_TICK_US)
 }
 
 pub fn register(registry: &mut Registry) {
@@ -1259,6 +1302,56 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
     )
 }
 
+fn voice_state_words(state: &device::State, fields: usize) -> [u32; 4] {
+    let count = state.queued.load(Ordering::Acquire);
+    let context = state.context.load(Ordering::Acquire);
+    let samples = if fields == 4 {
+        state.samples.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    [context, count, samples as u32, (samples >> 32) as u32]
+}
+
+fn get_voice_state(env: &mut Env<'_>, this: u32, version: usize) -> Outcome {
+    let output = env.arg(1);
+    let fields = if version > 0 && env.arg(2) & 0x100 != 0 {
+        2
+    } else {
+        4
+    };
+    let voice = &env.ext.get::<State>().voices[&this];
+    let words = voice_state_words(&voice.state, fields);
+    if !env.sys.clock.is_virtual() {
+        let read = VoiceStateRead {
+            context: env.context,
+            caller: env.caller(),
+            voice: voice.generation,
+            output,
+            fields,
+            words,
+        };
+        let now = env.sys.clock.now_us();
+        let state = env.ext.get_mut::<State>();
+        if let Some(deadline) =
+            voice_poll_deadline(&mut state.voice_state_poll, read, env.sys.host_calls, now)
+        {
+            // Repeated identical reads have caught up with device time. Park just
+            // this caller and read the live state again when it resumes.
+            let shared = state.voices[&this].state.clone();
+            return Outcome::Block {
+                wait: Wait::Until(deadline),
+                then: Box::new(move |env, _| {
+                    let words = voice_state_words(&shared, fields);
+                    finish(put(env, output, &words[..fields]).map(|()| 0))
+                }),
+                allow_time_skip: false,
+            };
+        }
+    }
+    finish(put(env, output, &words[..fields]).map(|()| 0))
+}
+
 fn voice_method(env: &mut Env<'_>) -> Outcome {
     let (version, index) = data(env);
     let this = env.arg(0);
@@ -1267,6 +1360,9 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
     };
     let (engine, original) = (voice.engine, voice.original);
     let is_fallback = env.ext.get::<State>().engines[&engine].fallback;
+    if !is_fallback && index == 25 {
+        return get_voice_state(env, this, version);
+    }
     let argc = if version == 0 && index == 25 {
         2
     } else {
@@ -1347,24 +1443,6 @@ fn voice_method(env: &mut Env<'_>) -> Outcome {
                 return finish(put(env, args[4], &matrix).map(|()| 0));
             }
             21 => return submit(env, this, &args),
-            25 => {
-                let state = voice.state.clone();
-                let out = args[1];
-                let count = state.queued.load(Ordering::Acquire);
-                let context = state.context.load(Ordering::Acquire);
-                if version > 0 && args[2] & 0x100 != 0 {
-                    return finish(put(env, out, &[context, count]).map(|()| 0));
-                }
-                let samples = state.samples.load(Ordering::Acquire);
-                return finish(
-                    put(
-                        env,
-                        out,
-                        &[context, count, samples as u32, (samples >> 32) as u32],
-                    )
-                    .map(|()| 0),
-                );
-            }
             27 => {
                 let ratio = voice.ratio;
                 return finish(write(env, args[1], ratio.to_bits()).map(|()| 0));
@@ -2214,5 +2292,66 @@ fn apply_cache(env: &mut Env<'_>, change: Command) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: WINE-XAUDIO-6
+    #[test]
+    fn identical_consecutive_state_reads_only_wait_within_the_same_tick() {
+        let read = VoiceStateRead {
+            context: 1,
+            caller: 0x1000,
+            voice: 2,
+            output: 0x2000,
+            fields: 4,
+            words: [0, 1, 320, 0],
+        };
+        let mut last = None;
+        for call in 1..u64::from(STATE_POLL_READS) {
+            assert_eq!(voice_poll_deadline(&mut last, read, call, 1020), None);
+        }
+        let call = u64::from(STATE_POLL_READS);
+        assert_eq!(voice_poll_deadline(&mut last, read, call, 1999), Some(2000));
+        assert_eq!(voice_poll_deadline(&mut last, read, call + 1, 2000), None);
+
+        for different in [
+            VoiceStateRead { context: 3, ..read },
+            VoiceStateRead {
+                caller: 0x1010,
+                ..read
+            },
+            VoiceStateRead { voice: 4, ..read },
+            VoiceStateRead {
+                output: 0x2010,
+                ..read
+            },
+            VoiceStateRead { fields: 2, ..read },
+            VoiceStateRead {
+                words: [0, 1, 321, 0],
+                ..read
+            },
+        ] {
+            last = Some(VoiceStatePoll {
+                read,
+                call,
+                tick: 1,
+                repeats: STATE_POLL_READS,
+            });
+            assert_eq!(
+                voice_poll_deadline(&mut last, different, call + 1, 1100),
+                None
+            );
+        }
+        last = Some(VoiceStatePoll {
+            read,
+            call,
+            tick: 1,
+            repeats: STATE_POLL_READS,
+        });
+        assert_eq!(voice_poll_deadline(&mut last, read, call + 2, 1100), None);
     }
 }
