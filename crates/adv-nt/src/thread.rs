@@ -8,6 +8,7 @@
 //! with signals; here the system call that asks suspends or ends the
 //! thread's context directly.
 
+use adv_cpu::backend::GuestExt;
 use adv_machine::{CtxId, Env, Outcome};
 
 use crate::object::{Attributes, read_u32, write_bytes, write_u32};
@@ -23,6 +24,13 @@ const CURRENT_PROCESS: u32 = 0xffff_ffff;
 const CURRENT_THREAD: u32 = 0xffff_fffe;
 const THREAD_ALL_ACCESS: u32 = 0x1f_ffff;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 1;
+pub const THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH: u32 = 2;
+pub const THREAD_CREATE_FLAGS_SKIP_LOADER_INIT: u32 = 0x20;
+/// `SameTebFlags` (i386), with the `SkipThreadAttach` and `SkipLoaderInit`
+/// bits that ntdll's loader reads.
+const TEB_SAME_TEB_FLAGS: u32 = 0xfca;
+const SKIP_THREAD_ATTACH: u16 = 1 << 3;
+const SKIP_LOADER_INIT: u16 = 1 << 14;
 
 /// PS_ATTRIBUTE_LIST (i386): its length, then 16-byte attributes of an
 /// id, a size, a value or pointer, and a pointer to the returned size.
@@ -60,7 +68,10 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     status::finish((|| {
         crate::information::current_process(env, process)?;
-        if flags & !THREAD_CREATE_FLAGS_CREATE_SUSPENDED != 0 {
+        let supported = THREAD_CREATE_FLAGS_CREATE_SUSPENDED
+            | THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
+            | THREAD_CREATE_FLAGS_SKIP_LOADER_INIT;
+        if flags & !supported != 0 {
             return Err(Error::Unsupported(format!(
                 "thread creation flags {flags:#x}"
             )));
@@ -91,6 +102,7 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             let id = process::create_thread(env, reply.tid, start, param, stack_reserve)?;
             context = Some(id);
             let teb = env.sys.contexts[id as usize].teb;
+            skip_loader(env, teb, flags)?;
             let suspended = server::init_thread(env, new, id, reply.tid, teb, start)?;
             if attribute_list != 0 {
                 update_attribute_list(env, attribute_list, reply.tid, teb)?;
@@ -111,6 +123,26 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         initialized
     })())
+}
+
+/// Marks the loader work the new thread skips, as Wine's `NtCreateThreadEx`.
+fn skip_loader(env: &mut Env<'_>, teb: u32, flags: u32) -> Result<(), Error> {
+    let mut skip = 0;
+    if flags & THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH != 0 {
+        skip |= SKIP_THREAD_ATTACH;
+    }
+    if flags & THREAD_CREATE_FLAGS_SKIP_LOADER_INIT != 0 {
+        skip |= SKIP_LOADER_INIT;
+    }
+    if skip == 0 {
+        return Ok(());
+    }
+    let at = teb + TEB_SAME_TEB_FLAGS;
+    let same = env.cpu.read_u16(at).map_err(|_| status::ACCESS_VIOLATION)?;
+    env.cpu
+        .write(at, &(same | skip).to_le_bytes())
+        .map_err(|_| status::ACCESS_VIOLATION)?;
+    Ok(())
 }
 
 /// Reports the new thread's ids and TEB through the attributes that ask
