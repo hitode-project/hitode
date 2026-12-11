@@ -69,6 +69,10 @@ const DDRAW_EXPORTS: [&str; 7] = [
 ];
 #[cfg(feature = "gpu")]
 const D3D9_EXPORTS: [&str; 1] = ["Direct3DCreate9"];
+/// Direct3D 8 is a dialect of the Direct3D 9 front, which owns its objects
+/// and their device contexts, so its image only exports the factory.
+#[cfg(feature = "gpu")]
+const D3D8_EXPORTS: [&str; 1] = ["Direct3DCreate8"];
 const GDI_IMPORTS: [&str; 4] = [
     "CreateCompatibleDC",
     "D3DKMTCreateDCFromMemory",
@@ -170,6 +174,7 @@ pub fn install<B: Backend>(
     {
         adv_dx::d3d9::install(machine, d3d9_provider())?;
         install_image(machine, drive, D3D9, &D3D9_EXPORTS)?;
+        install_module(machine, drive, "d3d8.dll", &D3D8_EXPORTS, &[])?;
         install_modern_graphics(machine, drive)?;
     }
     let provider = adv_drv::Provider {
@@ -330,12 +335,21 @@ fn install_image<B: Backend>(
     image: usize,
     names: &[&str],
 ) -> Result<(), String> {
+    install_module(machine, drive, IMAGES[image], names, &[gdi_imports()])
+}
+fn install_module<B: Backend>(
+    machine: &mut Machine<B>,
+    drive: &Path,
+    module: &str,
+    names: &[&str],
+    imports: &[ImportModule],
+) -> Result<(), String> {
     let exports: Vec<_> = names
         .iter()
         .zip(1..)
         .map(|(&name, ordinal)| Export { name, ordinal })
         .collect();
-    let built = ModuleImage::build(machine, IMAGES[image], &exports, &[gdi_imports()])?;
+    let built = ModuleImage::build(machine, module, &exports, imports)?;
     adv_unix::builtin::install(drive, &built).map_err(|e| e.to_string())?;
     Ok(())
 }
