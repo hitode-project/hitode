@@ -10,7 +10,7 @@ import { call } from "./bridge";
  *   `{@attach region}`, in CSS pixels from the top-left corner;
  * - `modal`: some element marked with `{@attach modal}` is visible, so every
  *   press belongs to the overlay;
- * - `wantsKeyboard`: a modal layer is open or an editable control has focus;
+ * - `wantsKeyboard`: a modal layer is open, or focus is in an overlay dialog or editable control;
  * - `visible`: the overlay draws something over the game: a region, a modal
  *   layer or an element marked with `{@attach shown}`. While it is false the
  *   host may hide the webview, which also stops its animation frames.
@@ -132,7 +132,7 @@ export function describe(): OverlayInput {
   return {
     regions: rects,
     modal: isModal,
-    wantsKeyboard: isModal || editable(document.activeElement),
+    wantsKeyboard: isModal || editable(document.activeElement) || !!document.activeElement?.closest("[data-overlay-keyboard]"),
     visible: rects.length > 0 || isModal || [...shownElements].some(visible),
   };
 }

@@ -33,7 +33,7 @@
     rectToCustom,
   } from "../lib/custom-frame";
   import { gamepad } from "../lib/gamepad.svelte";
-  import GuestDialogs, { type GuestDialog } from "../components/GuestDialogs.svelte";
+  import GuestDialogs, { type GuestDialogSet } from "../components/GuestDialogs.svelte";
   import GuestMenuSheet, { type GuestMenu } from "../components/GuestMenu.svelte";
   import {
     gameKeyProfile,
@@ -166,7 +166,7 @@
    * Mobile: the game's dialogs and menus, which the overlay draws in place
    * of a native projection. A dialog can come before the first frame.
    */
-  let dialogs = $state<GuestDialog[]>([]);
+  let dialogSet = $state<GuestDialogSet>({ active: 0, blocksGame: false, dialogs: [] });
   let guestMenu = $state<GuestMenu | null>(null);
   /** The menu bar opens from the pause menu; a popup opens by itself. */
   let menuOpen = $state(false);
@@ -466,7 +466,7 @@
       editingKeys ||
       editingFrame ||
       loading ||
-      dialogs.length ||
+      dialogSet.dialogs.length ||
       textBar ||
       stopping
     ) {
@@ -509,7 +509,7 @@
     });
     // A three-finger tap on the game asks for the keyboard.
     const stopKeyboard = onHostEvent("game_keyboard", () => openTextBar());
-    const stopDialogs = onHostEvent<GuestDialog[]>("game_dialogs", (value) => (dialogs = value));
+    const stopDialogs = onHostEvent<GuestDialogSet>("game_dialogs", (value) => (dialogSet = value));
     const stopMenu = onHostEvent<GuestMenu | null>("game_menu", (value) => {
       guestMenu = value;
       if (!value) menuOpen = false;
@@ -1028,7 +1028,7 @@
         </div>
       {/if}
     </div>
-  {:else if loading || dialogs.length}
+  {:else if loading || dialogSet.dialogs.length}
     <!-- The controls wait for the game's first frame and step aside for its dialogs. -->
   {:else if phone && editingFrame && effectiveLayout}
     <FrameEditor
@@ -1089,8 +1089,8 @@
     }} />
   {/if}
 
-  {#if dialogs.length && view === "closed"}
-    <GuestDialogs {dialogs} />
+  {#if dialogSet.dialogs.length && view === "closed"}
+    <GuestDialogs set={dialogSet} />
   {/if}
 
   {#if showQuickDiscBar}

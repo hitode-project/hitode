@@ -30,6 +30,10 @@ pub struct DialogFont {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DialogSet {
+    /// The guest foreground window, which may be outside the projection.
+    pub active: u32,
+    pub blocks_game: bool,
+    /// Top-level dialogs in back-to-front order.
     pub dialogs: Vec<DialogWindow>,
 }
 
@@ -186,6 +190,12 @@ pub enum DialogEvent {
     },
     Focus(DialogTarget),
     Close(DialogTarget),
+    Activate(DialogTarget),
+    Move {
+        target: DialogTarget,
+        x: i32,
+        y: i32,
+    },
     Key {
         target: DialogTarget,
         key: u32,
@@ -196,10 +206,14 @@ pub enum DialogEvent {
 impl DialogEvent {
     pub fn target(&self) -> DialogTarget {
         match self {
-            Self::Click(target) | Self::Focus(target) | Self::Close(target) => *target,
+            Self::Click(target)
+            | Self::Focus(target)
+            | Self::Close(target)
+            | Self::Activate(target) => *target,
             Self::Select { target, .. }
             | Self::Track { target, .. }
             | Self::Text { target, .. }
+            | Self::Move { target, .. }
             | Self::Key { target, .. } => *target,
         }
     }
