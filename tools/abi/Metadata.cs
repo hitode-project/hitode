@@ -933,12 +933,12 @@ public static class AbiMetadata
                     if (legacyGraphics.Add(f[0])) counts.Add(f[0], 0);
                 }
                 if (f.Length != 6 || !counts.ContainsKey(f[0]) || !int.TryParse(f[1], out int slot)
-                    || slot != counts[f[0]] || !new[] { "i32", "u32", "ptr" }.Contains(f[3]))
+                    || slot != counts[f[0]] || !(legacyGraphics.Contains(f[0]) ? new[] { "i32", "u32", "ptr", "void", "handle" } : new[] { "i32", "u32", "ptr" }).Contains(f[3]))
                     throw new InvalidDataException("Invalid scoped SDK COM signature: " + row);
                 foreach (var parameter in f[5].Split('|'))
                 {
                     var p = parameter.Split(':');
-                    if (p.Length != 4 || !(legacyGraphics.Contains(f[0]) ? new[] { "ptr", "u32", "i32", "f32" }.Contains(p[2]) : f[0] == "ID3DXEffect" ? new[] { "ptr", "u32", "i32", "f32", "str8" }.Contains(p[2]) : f[0] == "ID3DXMatrixStack" ? new[] { "ptr", "f32" }.Contains(p[2]) : f[0] == "ID3DXSprite" ? new[] { "ptr", "u32" }.Contains(p[2]) : f[0].StartsWith("IDirectInput", StringComparison.Ordinal) ? new[] { "ptr", "u32", "handle" }.Contains(p[2]) : new[] { "ptr", "u32", "str16" }.Contains(p[2])) || p[3] != "1")
+                    if (p.Length != 4 || !(legacyGraphics.Contains(f[0]) ? new[] { "ptr", "u32", "i32", "f32", "handle" }.Contains(p[2]) : f[0] == "ID3DXEffect" ? new[] { "ptr", "u32", "i32", "f32", "str8" }.Contains(p[2]) : f[0] == "ID3DXMatrixStack" ? new[] { "ptr", "f32" }.Contains(p[2]) : f[0] == "ID3DXSprite" ? new[] { "ptr", "u32" }.Contains(p[2]) : f[0].StartsWith("IDirectInput", StringComparison.Ordinal) ? new[] { "ptr", "u32", "handle" }.Contains(p[2]) : new[] { "ptr", "u32", "str16" }.Contains(p[2])) || p[3] != "1")
                         throw new InvalidDataException("Invalid SDK COM parameter: " + parameter);
                 }
                 if (!seen.Add(f[0] + "\t" + f[1]))

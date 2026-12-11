@@ -492,6 +492,13 @@
     },
     "generator": "tools/abi/generate_d3d7.py"
   },
+  "direct3d8": {
+    "source": "mingw-w64 14.0.0, i686-w64-mingw32/include; the Windows SDK no longer ships d3d8.h",
+    "headers": {
+      "d3d8.h": "e93563a03f30a83dae6afe20ad0061558f6a56fe7d101b3d883749b47d1edeef"
+    },
+    "generator": "tools/abi/generate_d3d8.py"
+  },
   "graphics_layout_probe": {
     "source": "Microsoft Windows SDK 10.0.26100.0",
     "header": "um/d3d11.h",
