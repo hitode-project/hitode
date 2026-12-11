@@ -36,6 +36,8 @@ struct Snapshot {
     /// D3D8-only render states in state 10/30/164 order: line pattern,
     /// z-visible and patch segments.
     legacy: Option<[u32; 3]>,
+    /// Which legacy render states a recorded block actually touched.
+    legacy_stages: u8,
     stages: u8,
 }
 
@@ -123,11 +125,7 @@ impl Handles {
     }
 
     pub(super) fn wrap_value(&self, stage: usize) -> u32 {
-        self.recording
-            .as_ref()
-            .and_then(|snapshot| snapshot.wrap)
-            .or(self.live.wrap)
-            .map_or(0, |wrap| wrap[stage])
+        self.wrap_values()[stage]
     }
 
     pub(super) fn set_wrap(&mut self, stage: usize, value: u32) {
@@ -149,16 +147,13 @@ impl Handles {
     }
 
     pub(super) fn legacy_value(&self, index: usize) -> u32 {
-        self.recording
-            .as_ref()
-            .and_then(|snapshot| snapshot.legacy)
-            .or(self.live.legacy)
-            .unwrap_or_else(legacy_default)[index]
+        self.legacy_values()[index]
     }
 
     pub(super) fn set_legacy(&mut self, index: usize, value: u32) {
         if let Some(snapshot) = &mut self.recording {
             snapshot.legacy.get_or_insert(legacy_default())[index] = value;
+            snapshot.legacy_stages |= 1 << index;
             snapshot.stages |= 64;
         } else {
             self.live.legacy.get_or_insert(legacy_default())[index] = value;
@@ -194,7 +189,7 @@ impl Handles {
         }
     }
 
-    /// Detach every backing state block before a device Reset. The handles keep
+    /// Detach every backing state block after a successful device Reset. The handles keep
     /// their captured shadow so the blocks survive the reset; fixed-function
     /// state cannot be replayed through the D3D9 reset contract.
     pub(super) fn take_block_backings(&mut self) -> Vec<u32> {
@@ -1078,6 +1073,7 @@ fn create_state_block(env: &mut Env<'_>, inner: u32, this: u32, kind: u32, outpu
             if hr & 0x8000_0000 != 0 {
                 return result(hr);
             }
+            crate::d3d9::mark_compatibility_state_block(env, backing);
             let (base_vertex, mut snapshot) = match env.ext.get::<State>().devices.get(&this) {
                 Some(device) => (device.base_vertex, device.handles.live.clone()),
                 None => {
@@ -1227,6 +1223,7 @@ fn end_state_block(env: &mut Env<'_>, inner: u32, this: u32, output: u32) -> Out
                 }
                 return result(hr);
             }
+            crate::d3d9::mark_compatibility_state_block(env, backing);
             let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&this) else {
                 return call(
                     env,
@@ -1471,7 +1468,17 @@ fn finish_state_block(
             captured.wrap = Some(device.handles.wrap_values());
         }
         if stages & 64 != 0 {
-            captured.legacy = Some(device.handles.legacy_values());
+            let values = device.handles.legacy_values();
+            if full {
+                captured.legacy = Some(values);
+                captured.legacy_stages = 0b111;
+            } else if let Some(legacy) = &mut captured.legacy {
+                for (index, value) in legacy.iter_mut().enumerate() {
+                    if captured.legacy_stages & (1 << index) != 0 {
+                        *value = values[index];
+                    }
+                }
+            }
         }
         captured.stages = stages;
         let Some(block) = device.handles.blocks.get_mut(&handle) else {
@@ -1523,9 +1530,16 @@ fn finish_state_block(
             }
         }
         if stages & 64 != 0 {
-            device
-                .handles
-                .set_legacy_values(snapshot.legacy.unwrap_or_else(legacy_default));
+            let values = snapshot.legacy.unwrap_or_else(legacy_default);
+            if full {
+                device.handles.set_legacy_values(values);
+            } else {
+                for (index, value) in values.iter().enumerate() {
+                    if snapshot.legacy_stages & (1 << index) != 0 {
+                        device.handles.set_legacy(index, *value);
+                    }
+                }
+            }
         }
     }
     result(value)
@@ -1571,58 +1585,20 @@ fn release_block_backings(
     )
 }
 
-/// Detach the backing state blocks before a device Reset. D3D8 state blocks
-/// survive a reset, so their handles and captured shadow stay; the D3D9 device
-/// must see no outstanding state blocks while it resets.
+/// A successful backing Reset already ended recording. Drop its private
+/// blocks now, preserving the D3D8 handles and their captured shadow.
 pub(super) fn detach_state_blocks(
     env: &mut Env<'_>,
-    inner: u32,
     wrapper: u32,
     then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
 ) -> Outcome {
-    let recording = env
+    let backings = env
         .ext
-        .get::<State>()
+        .get_mut::<State>()
         .devices
-        .get(&wrapper)
-        .is_some_and(|device| device.handles.recording.is_some());
-    // Allocate the EndStateBlock output before changing any frontend state: a
-    // failed allocation must not leave the D3D9 device recording forever.
-    let temp = if recording {
-        let Some(temp) = scratch(env, 4) else {
-            return Outcome::Return(OUT_OF_MEMORY);
-        };
-        let _ = env.cpu.write_u32(temp, 0);
-        Some(temp)
-    } else {
-        None
-    };
-    let backings = match env.ext.get_mut::<State>().devices.get_mut(&wrapper) {
-        Some(device) => {
-            device.handles.recording = None;
-            device.handles.take_block_backings()
-        }
-        None => Vec::new(),
-    };
-    let Some(temp) = temp else {
-        return release_block_backings(env, backings, then);
-    };
-    call(
-        env,
-        inner,
-        "IDirect3DDevice9",
-        "EndStateBlock",
-        vec![temp],
-        move |env, hr| {
-            let mut backings = backings;
-            let block = env.cpu.read_u32(temp).unwrap_or(0);
-            free(env, temp);
-            if hr & 0x8000_0000 == 0 && block != 0 {
-                backings.push(block);
-            }
-            release_block_backings(env, backings, then)
-        },
-    )
+        .get_mut(&wrapper)
+        .map_or_else(Vec::new, |device| device.handles.take_block_backings());
+    release_block_backings(env, backings, then)
 }
 
 #[cfg(test)]

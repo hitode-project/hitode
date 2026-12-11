@@ -695,7 +695,7 @@ fn reset_detaches_state_blocks_and_keeps_their_handles() {
     let release = methods.iter().position(|method| *method == "Release");
     let reset = methods.iter().position(|method| *method == "Reset");
     assert!(release.is_some() && reset.is_some(), "{methods:?}");
-    assert!(release < reset, "{methods:?}");
+    assert!(reset < release, "{methods:?}");
     // The reset restores the D3D8 defaults, including the default FVF.
     assert!(methods.contains(&"SetFVF"), "{methods:?}");
     let current = test.allocate(4);
@@ -717,6 +717,27 @@ fn reset_detaches_state_blocks_and_keeps_their_handles() {
         "{:?}",
         test.calls.methods()
     );
+}
+
+// spec: GFX-D3D8-2
+#[test]
+fn backing_reset_failure_keeps_state_blocks_and_recording() {
+    let mut test = Test::new();
+    let token = test.allocate(4);
+    assert_eq!(test.call("CreateStateBlock", vec![1, token]), 0);
+    let block = test.read_words(token, 1)[0];
+    assert_eq!(test.call("BeginStateBlock", vec![]), 0);
+    assert_eq!(test.call("SetRenderState", vec![10, 42]), 0);
+    let parameter = test.allocate(52);
+    test.calls.clear();
+    test.failing = Some("Reset");
+    assert_eq!(test.call("Reset", vec![parameter]), INVALID);
+    assert_eq!(test.calls.methods(), ["Reset"]);
+    test.failing = None;
+    assert_eq!(test.call("EndStateBlock", vec![token]), 0);
+    test.calls.clear();
+    assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+    assert_eq!(test.calls.methods(), ["Apply"]);
 }
 
 // spec: GFX-D3D8-2
@@ -874,6 +895,43 @@ fn recorded_state_blocks_leave_untouched_wrap_stages_alone() {
     assert_eq!(test.read_words(output, 1), [7]);
     assert_eq!(test.call("GetRenderState", vec![129, output]), 0);
     assert_eq!(test.read_words(output, 1), [2]);
+}
+
+// spec: GFX-SHADER-4
+#[test]
+fn recorded_legacy_state_capture_and_apply_preserve_unrecorded_values() {
+    let mut test = Test::new();
+    let output = test.allocate(4);
+    assert_eq!(test.call("SetRenderState", vec![10, 7]), 0);
+    assert_eq!(test.call("SetRenderState", vec![128, 3]), 0);
+    assert_eq!(test.call("BeginStateBlock", vec![]), 0);
+    assert_eq!(test.call("SetRenderState", vec![10, 42]), 0);
+    assert_eq!(test.call("SetRenderState", vec![128, 1]), 0);
+    assert_eq!(test.call("GetRenderState", vec![10, output]), 0);
+    assert_eq!(test.read_words(output, 1), [7]);
+    assert_eq!(test.call("GetRenderState", vec![128, output]), 0);
+    assert_eq!(test.read_words(output, 1), [3]);
+    let token = test.allocate(4);
+    assert_eq!(test.call("EndStateBlock", vec![token]), 0);
+    let block = test.read_words(token, 1)[0];
+    for capture in [false, true] {
+        assert_eq!(test.call("SetRenderState", vec![10, 11]), 0);
+        assert_eq!(test.call("SetRenderState", vec![30, 1]), 0);
+        if capture {
+            assert_eq!(test.call("CaptureStateBlock", vec![block]), 0);
+            assert_eq!(test.call("SetRenderState", vec![10, 0]), 0);
+        }
+        assert_eq!(test.call("SetRenderState", vec![164, 2f32.to_bits()]), 0);
+        assert_eq!(test.call("ApplyStateBlock", vec![block]), 0);
+        for (state, value) in [
+            (10, if capture { 11 } else { 42 }),
+            (30, 1),
+            (164, 2f32.to_bits()),
+        ] {
+            assert_eq!(test.call("GetRenderState", vec![state, output]), 0);
+            assert_eq!(test.read_words(output, 1), [value]);
+        }
+    }
 }
 
 // spec: GFX-D3D8-2
@@ -1064,11 +1122,21 @@ fn copy_rects_reads_a_render_target_back_through_get_render_target_data() {
 
 // spec: GFX-D3D8-2
 #[test]
+fn managed_copy_row_bytes_use_format_not_aligned_pitch_division() {
+    assert_eq!(device::row_bytes(21, 17), Some(68));
+    assert_eq!(device::row_bytes(23, 17), Some(34));
+    assert_eq!(device::row_bytes(0x3154_5844, 17), Some(40));
+    assert_eq!(device::row_bytes(0x3554_5844, 17), Some(80));
+    assert_eq!(device::row_bytes(999, 17), None);
+}
+
+// spec: GFX-D3D8-2
+#[test]
 fn copy_rects_uploads_into_a_managed_texture_level_through_its_lock() {
     let mut test = Test::new();
-    let texture_inner = test.fake_described("IDirect3DTexture9", [21, 1, 0, 1, 0, 0, 16, 16]);
-    let surface_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 1, 0, 0, 16, 16]);
-    let source_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 2, 0, 0, 16, 16]);
+    let texture_inner = test.fake_described("IDirect3DTexture9", [21, 1, 0, 1, 0, 0, 17, 16]);
+    let surface_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 1, 0, 0, 17, 16]);
+    let source_inner = test.fake_described("IDirect3DSurface9", [21, 1, 0, 2, 0, 0, 17, 16]);
     let (destination, source) = {
         let mut e = env(&mut test.m);
         let texture = wrap(&mut e, Kind::Texture, texture_inner, test.device, 0, 0).unwrap();
@@ -1086,12 +1154,12 @@ fn copy_rects_uploads_into_a_managed_texture_level_through_its_lock() {
             wrap(&mut e, Kind::Surface, source_inner, test.device, 0, 0).unwrap(),
         )
     };
-    let source_bits = test.allocate(64 * 16);
-    let destination_bits = test.allocate(64 * 16);
-    let pattern: Vec<u8> = (0..64 * 16).map(|index| (index % 251) as u8).collect();
+    let source_bits = test.allocate(256 * 16);
+    let destination_bits = test.allocate(256 * 16);
+    let pattern: Vec<u8> = (0..256 * 16).map(|index| (index % 251) as u8).collect();
     test.m.cpu.write(source_bits, &pattern).unwrap();
-    test.locks.insert(source_inner, (source_bits, 64));
-    test.locks.insert(texture_inner, (destination_bits, 64));
+    test.locks.insert(source_inner, (source_bits, 256));
+    test.locks.insert(texture_inner, (destination_bits, 256));
     // The fixture's lock answers report the buffer start, so the source
     // rectangle starts at column 0; its width still differs from the surface
     // width, which is what exercises the row arithmetic.
@@ -1121,25 +1189,25 @@ fn copy_rects_uploads_into_a_managed_texture_level_through_its_lock() {
     let surface_lock = test.calls.args("LockRect")[1].clone();
     assert_eq!(surface_lock[0], source_inner);
     assert_eq!(surface_lock[3], 0x10, "source flags");
-    // The lock's pBits starts at the rectangle, so rows begin at its base;
-    // eight of the sixteen pixels per row move, one row at a time.
-    let mut destination = vec![0u8; 64 * 16];
+    // The lock's pBits starts at the rectangle; eight pixels (32 bytes) move
+    // from each row while the host pitch remains 256 bytes.
+    let mut destination = vec![0u8; 256 * 16];
     test.m.cpu.read(destination_bits, &mut destination).unwrap();
     for row in 0..4usize {
         assert_eq!(
-            &destination[row * 64..row * 64 + 32],
-            &pattern[row * 64..row * 64 + 32],
+            &destination[row * 256..row * 256 + 32],
+            &pattern[row * 256..row * 256 + 32],
             "row {row}"
         );
         assert!(
-            destination[row * 64 + 32..row * 64 + 64]
+            destination[row * 256 + 32..row * 256 + 256]
                 .iter()
                 .all(|&byte| byte == 0),
             "row {row} past the rectangle"
         );
     }
     // Rows past the rectangle stay untouched.
-    assert!(destination[4 * 64..].iter().all(|&byte| byte == 0));
+    assert!(destination[4 * 256..].iter().all(|&byte| byte == 0));
 }
 
 // spec: GFX-D3D8-2
@@ -1359,12 +1427,26 @@ fn zbias_scales_with_the_bound_depth_precision() {
         0
     );
     let depth = test.read_words(depth, 1)[0];
-    assert_eq!(test.call("SetRenderTarget", vec![0, depth]), 0);
     test.calls.clear();
-    assert_eq!(test.call("SetRenderState", vec![47, 1]), 0);
+    test.failing = Some("SetDepthStencilSurface");
+    assert_eq!(test.call("SetRenderTarget", vec![0, depth]), INVALID);
+    assert_eq!(test.calls.methods(), ["SetDepthStencilSurface"]);
+    assert_eq!(test.call("GetRenderState", vec![47, output]), 0);
+    assert_eq!(test.read_words(output, 1), [1]);
+    test.failing = None;
+    assert_eq!(test.call("SetRenderTarget", vec![0, depth]), 0);
     let calls = test.calls.args("SetRenderState");
     assert_eq!(
         calls.last().unwrap()[1..],
         [195, (-(1.0f32 / 65_535.0)).to_bits()]
     );
+    assert_eq!(test.call("GetRenderState", vec![47, output]), 0);
+    assert_eq!(test.read_words(output, 1), [1]);
+    assert_eq!(test.call("SetRenderTarget", vec![0, 0]), 0);
+    assert_eq!(test.states[&195], (-(1.0f32 / 16_777_215.0)).to_bits());
+    let parameter = test.allocate(52);
+    assert_eq!(test.call("Reset", vec![parameter]), 0);
+    assert_eq!(test.states[&195], (-0.0f32).to_bits());
+    assert_eq!(test.call("GetRenderState", vec![47, output]), 0);
+    assert_eq!(test.read_words(output, 1), [0]);
 }

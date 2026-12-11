@@ -264,6 +264,62 @@ fn successful_reset_applies_mode_and_rejected_reset_keeps_previous_mode() {
     assert_eq!(env.ext.get::<Observed>().released, [pointer]);
 }
 
+// spec: GFX-D3D8-2
+#[test]
+fn reset_preserves_private_state_block_after_rejected_mode() {
+    use super::super::shaders::stateblocks;
+
+    let mut m = super::super::tests::machine_with_limits(false, u32::MAX);
+    let mut env = Env {
+        context: m.sys.current,
+        cpu: &mut m.cpu,
+        sys: &mut m.sys,
+        ext: &mut m.ext,
+        thunk: 0,
+    };
+    let (pointer, id, _, _) = super::super::tests::setup(&mut env);
+    let this = GuestPtr::new(pointer);
+    let state = env.ext.get_mut::<super::super::State>();
+    state.tables.insert("IDirect3DStateBlock9", 0);
+    state.gpu = Some(Gpu::request(!cfg!(any(target_os = "macos", target_os = "android"))).unwrap());
+    state.provider.replace = |_, _, _| Ok(());
+    let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
+    assert_eq!(stateblocks::create(&mut env, this, 1, output), 0);
+    let block = output.read(env.cpu).unwrap();
+    let packet = GuestPtr::new(alloc(&mut env, 56).unwrap());
+    let mut parameters = D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 16,
+        BackBufferHeight: 12,
+        BackBufferFormat: 21,
+        BackBufferCount: 2,
+        SwapEffect: 3,
+        hDeviceWindow: 0x7788,
+        Windowed: 0,
+        ..D3DPRESENT_PARAMETERS::default()
+    };
+    packet.write(env.cpu, parameters).unwrap();
+    assert!(stateblocks::has_outstanding(&env, id));
+    super::super::mark_compatibility_state_block(&mut env, block);
+    assert!(!stateblocks::has_outstanding(&env, id));
+    assert!(matches!(
+        reset(&mut env, this, packet),
+        Outcome::Return(INVALID)
+    ));
+    assert!(
+        com(&env)
+            .identity::<Payload>(&env.sys.objects, block)
+            .is_some()
+    );
+    parameters.SwapEffect = 1;
+    parameters.BackBufferCount = 1;
+    packet.write(env.cpu, parameters).unwrap();
+    match reset(&mut env, this, packet) {
+        Outcome::Return(hr) => assert_eq!(hr, 0, "Reset HRESULT {hr:#x}"),
+        _ => panic!("unexpected suspended Reset"),
+    }
+    assert_eq!(release(&mut env, block), 0);
+}
+
 #[test]
 fn rejected_reset_keeps_mixed_mode_and_does_not_replace_creation_identity() {
     let mut m = super::super::tests::machine();

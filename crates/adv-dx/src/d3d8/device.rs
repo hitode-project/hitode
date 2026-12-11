@@ -284,6 +284,12 @@ fn prepare(
     let Some(values) = words(env, parameter, 13) else {
         return Err(INVALID);
     };
+    if !creation
+        && output.is_none()
+        && adv_abi::guest::check_range(env.cpu, parameter, 52, Prot::WRITE).is_err()
+    {
+        return Err(INVALID);
+    }
     let Some(temp) = scratch(env, 60) else {
         return Err(OUT_OF_MEMORY);
     };
@@ -345,14 +351,7 @@ fn presentation(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
         Ok(prepared) => prepared,
         Err(code) => return Outcome::Return(code),
     };
-    let wrapper = args[0];
-    if method == "Reset" {
-        shaders::detach_state_blocks(env, inner, wrapper, move |env| {
-            invoke(env, inner, method, creation, wrapper, prepared)
-        })
-    } else {
-        invoke(env, inner, method, creation, wrapper, prepared)
-    }
+    invoke(env, inner, method, creation, args[0], prepared)
 }
 
 fn invoke(
@@ -399,6 +398,21 @@ fn invoke(
                 }
             }
             free(env, temp);
+            if method == "Reset" && backing_succeeded {
+                let auto_depth = auto_depth.unwrap_or((false, 0));
+                let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) else {
+                    return Outcome::Return(INVALID);
+                };
+                device.reset_state();
+                device.handles.reset_live();
+                device.set_auto_depth(auto_depth.0, auto_depth.1);
+                return shaders::detach_state_blocks(env, wrapper, move |env| {
+                    device_defaults(env, inner, wrapper, move |_| Outcome::Return(result))
+                });
+            }
+            if method == "Reset" && !backing_succeeded {
+                crate::d3d9::mark_device_lost(env, inner);
+            }
             if result & 0x80000000 != 0 {
                 if backing_succeeded && output.is_some() && returned_pointer != 0 {
                     let returned_interface = if creation {
@@ -438,16 +452,7 @@ fn invoke(
                     )
                 }
             } else {
-                let auto_depth = auto_depth.unwrap_or((false, 0));
-                // A guest hook reached by the backing call may have released
-                // the device wrapper; a stale reset must not panic.
-                let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) else {
-                    return Outcome::Return(INVALID);
-                };
-                device.reset_state();
-                device.handles.reset_live();
-                device.set_auto_depth(auto_depth.0, auto_depth.1);
-                device_defaults(env, inner, wrapper, |_| Outcome::Return(0))
+                Outcome::Return(result)
             }
         },
     )
@@ -730,40 +735,37 @@ pub(super) fn dispatch(
             } else {
                 24
             };
-            if let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) {
-                device.depth_bits = bits;
-            }
-            if color == 0 {
-                // A NULL colour target keeps the current one; only the depth
-                // binding changes. The D3D9 front refuses a NULL render target.
-                return forward(
+            let bind_depth = move |env: &mut Env<'_>| {
+                call(
                     env,
                     inner,
                     "IDirect3DDevice9",
                     "SetDepthStencilSurface",
                     vec![depth],
-                );
+                    move |env, hr| {
+                        if hr & 0x8000_0000 != 0 {
+                            return Outcome::Return(hr);
+                        }
+                        update_depth_precision(env, inner, wrapper, bits, hr)
+                    },
+                )
+            };
+            if color == 0 {
+                // A NULL colour target keeps the current one.
+                return bind_depth(env);
             }
-            // D3D9 may also move the viewport, which the D3D8 call has no way
-            // to undo; a rejected depth target therefore leaves the colour
-            // change in place.
+            // A refused depth binding leaves the colour change in place.
             call(
                 env,
                 inner,
                 "IDirect3DDevice9",
                 "SetRenderTarget",
                 vec![0, color],
-                move |env, result| {
-                    if result & 0x80000000 != 0 {
-                        return Outcome::Return(result);
+                move |env, hr| {
+                    if hr & 0x8000_0000 != 0 {
+                        return Outcome::Return(hr);
                     }
-                    forward(
-                        env,
-                        inner,
-                        "IDirect3DDevice9",
-                        "SetDepthStencilSurface",
-                        vec![depth],
-                    )
+                    bind_depth(env)
                 },
             )
         }
@@ -1012,6 +1014,75 @@ fn get_depth_stencil(
         },
     )
 }
+fn update_depth_precision(
+    env: &mut Env<'_>,
+    inner: u32,
+    wrapper: u32,
+    bits: u32,
+    result: u32,
+) -> Outcome {
+    let Some(device) = env.ext.get_mut::<State>().devices.get_mut(&wrapper) else {
+        return Outcome::Return(INVALID);
+    };
+    let old_bits = std::mem::replace(&mut device.depth_bits, bits);
+    if depth_scale(old_bits) == depth_scale(bits) {
+        return Outcome::Return(result);
+    }
+    // Read the live bias from D3D9, which also owns state-block restores.
+    read_depth_bias(env, inner, move |env, bias| match bias {
+        Ok(bias) if bias != 0.0 => {
+            let steps = (-bias * depth_scale(old_bits)).round() as u32;
+            call(
+                env,
+                inner,
+                "IDirect3DDevice9",
+                "SetRenderState",
+                vec![195, depth_bias(steps, bits)],
+                move |_, hr| Outcome::Return(if hr & 0x8000_0000 != 0 { hr } else { result }),
+            )
+        }
+        Ok(_) => Outcome::Return(result),
+        Err(hr) => Outcome::Return(hr),
+    })
+}
+
+fn read_depth_bias(
+    env: &mut Env<'_>,
+    inner: u32,
+    then: impl FnOnce(&mut Env<'_>, Result<f32, u32>) -> Outcome + 'static,
+) -> Outcome {
+    let Some(temp) = scratch(env, 4) else {
+        return then(env, Err(OUT_OF_MEMORY));
+    };
+    call(
+        env,
+        inner,
+        "IDirect3DDevice9",
+        "GetRenderState",
+        vec![195, temp],
+        move |env, hr| {
+            let result = if hr & 0x8000_0000 != 0 {
+                Err(hr)
+            } else {
+                env.cpu
+                    .read_u32(temp)
+                    .map(f32::from_bits)
+                    .map_err(|_| INVALID)
+            };
+            free(env, temp);
+            then(env, result)
+        },
+    )
+}
+
+fn depth_scale(bits: u32) -> f32 {
+    ((1u32 << bits.clamp(15, 24)) - 1) as f32
+}
+
+fn depth_bias(steps: u32, bits: u32) -> u32 {
+    (-(steps.min(16) as f32) / depth_scale(bits)).to_bits()
+}
+
 fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
     if (128..=135).contains(&args[1]) {
         return wrap_state(env, inner, method, args);
@@ -1043,49 +1114,27 @@ fn render_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u
     }
     if args[1] == 47 {
         // D3D8's integer ZBIAS scales with the depth buffer's precision.
-        let scale = zbias_scale(env, args[0]);
+        let bits = env
+            .ext
+            .get::<State>()
+            .devices
+            .get(&args[0])
+            .map_or(24, |device| device.depth_bits);
         if method == "SetRenderState" {
-            let steps = args[2].min(16) as f32;
-            let bias = (-steps / scale).to_bits();
             return forward(
                 env,
                 inner,
                 "IDirect3DDevice9",
                 "SetRenderState",
-                vec![195, bias],
+                vec![195, depth_bias(args[2], bits)],
             );
         }
-        let Some(temp) = scratch(env, 4) else {
-            return Outcome::Return(OUT_OF_MEMORY);
-        };
-        return call(
-            env,
-            inner,
-            "IDirect3DDevice9",
-            "GetRenderState",
-            vec![195, temp],
-            move |env, result| {
-                let value = f32::from_bits(env.cpu.read_u32(temp).unwrap_or(0));
-                free(env, temp);
-                if result & 0x80000000 != 0 {
-                    Outcome::Return(result)
-                } else {
-                    put(env, args[2], (-value * scale).round() as u32)
-                }
-            },
-        );
+        return read_depth_bias(env, inner, move |env, bias| match bias {
+            Ok(value) => put(env, args[2], (-value * depth_scale(bits)).round() as u32),
+            Err(hr) => Outcome::Return(hr),
+        });
     }
     forward(env, inner, "IDirect3DDevice9", method, args[1..].to_vec())
-}
-/// `D3DRS_DEPTHBIAS` units per ZBIAS step for the bound depth buffer.
-fn zbias_scale(env: &Env<'_>, wrapper: u32) -> f32 {
-    let bits = env
-        .ext
-        .get::<State>()
-        .devices
-        .get(&wrapper)
-        .map_or(24, |device| device.depth_bits.clamp(15, 24));
-    ((1u32 << bits) - 1) as f32
 }
 /// D3D8 texture wrapping maps to the D3D9 sampler address modes of one stage.
 fn wrap_state(env: &mut Env<'_>, inner: u32, method: &'static str, args: Vec<u32>) -> Outcome {
@@ -1375,31 +1424,16 @@ fn rect_bytes(env: &mut Env<'_>, at: u32, rect: [u32; 4]) -> Result<(), ()> {
     let bytes: Vec<u8> = rect.iter().flat_map(|value| value.to_le_bytes()).collect();
     env.cpu.write(at, &bytes).map_err(|_| ())
 }
-/// Bytes copied per row for `width` pixels of `format` at the given surface
-/// width and lock pitch.
-fn row_bytes(format: u32, surface_width: u32, pitch: i32, width: u32) -> Option<u32> {
-    if pitch <= 0 || surface_width == 0 {
-        return None;
-    }
-    let pitch = pitch as u32;
-    let blocked = matches!(
-        format,
-        0x3154_5844 | 0x3254_5844 | 0x3354_5844 | 0x3454_5844 | 0x3554_5844
-    );
-    if blocked {
-        if width % 4 != 0 {
-            return None;
-        }
-        let per_row = surface_width.div_ceil(4);
-        if pitch % per_row != 0 {
-            return None;
-        }
-        (pitch / per_row).checked_mul(width / 4)
-    } else {
-        if pitch % surface_width != 0 {
-            return None;
-        }
-        (pitch / surface_width).checked_mul(width)
+/// Bytes copied per row for `width` pixels of `format`; lock pitches are
+/// validated separately and may include padding.
+pub(super) fn row_bytes(format: u32, width: u32) -> Option<u32> {
+    match format {
+        0x3154_5844 => width.div_ceil(4).checked_mul(8),
+        0x3254_5844 | 0x3354_5844 | 0x3454_5844 | 0x3554_5844 => width.div_ceil(4).checked_mul(16),
+        21 | 22 => width.checked_mul(4),
+        23 | 26 => width.checked_mul(2),
+        28 | 50 => Some(width),
+        _ => None,
     }
 }
 fn copy_region(env: &mut Env<'_>, copy: Copy, index: u32) -> Outcome {
@@ -1639,13 +1673,30 @@ fn copy_managed_rows(
     else {
         return unlock_managed(env, copy, index, destination, source, temp, INVALID);
     };
-    let Some(row) = row_bytes(copy.format, copy.source_size[0], source_pitch, width) else {
+    let Some(row) = row_bytes(copy.format, width) else {
         return unlock_managed(env, copy, index, destination, source, temp, UNAVAILABLE);
     };
+    if source_pitch <= 0
+        || destination_pitch <= 0
+        || row > source_pitch as u32
+        || row > destination_pitch as u32
+    {
+        return unlock_managed(env, copy, index, destination, source, temp, UNAVAILABLE);
+    }
     let mut data = vec![0u8; row as usize];
     for line in 0..height {
-        let from = source_bits + line * source_pitch as u32;
-        let to = destination_bits + line * destination_pitch as u32;
+        let Some(from) = line
+            .checked_mul(source_pitch as u32)
+            .and_then(|offset| source_bits.checked_add(offset))
+        else {
+            return unlock_managed(env, copy, index, destination, source, temp, INVALID);
+        };
+        let Some(to) = line
+            .checked_mul(destination_pitch as u32)
+            .and_then(|offset| destination_bits.checked_add(offset))
+        else {
+            return unlock_managed(env, copy, index, destination, source, temp, INVALID);
+        };
         if env.cpu.read(from, &mut data).is_err() || env.cpu.write(to, &data).is_err() {
             return unlock_managed(env, copy, index, destination, source, temp, INVALID);
         }
@@ -1669,8 +1720,15 @@ fn unlock_managed(
         } else {
             unlocked
         };
-        unlock_side(env, source, move |env, _| {
+        unlock_side(env, source, move |env, source_unlocked| {
             free(env, temp);
+            let result = if result & 0x80000000 != 0 {
+                result
+            } else if source_unlocked & 0x80000000 != 0 {
+                source_unlocked
+            } else {
+                result
+            };
             if result & 0x80000000 != 0 {
                 Outcome::Return(result)
             } else {

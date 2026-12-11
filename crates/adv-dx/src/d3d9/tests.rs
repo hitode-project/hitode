@@ -12,7 +12,7 @@ pub(super) fn machine() -> Machine<JitCpu> {
 pub(super) fn machine_with_native(native: bool) -> Machine<JitCpu> {
     machine_with_limits(native, 3)
 }
-fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
+pub(super) fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
     let cpu = JitCpu::new(adv_machine::layout::PARK_ADDR, native).unwrap();
     let mut m = Machine::new(cpu, Registry::default(), Clock::virtual_time()).unwrap();
     m.sys.objects = Objects::with_limits(ObjectLimits {

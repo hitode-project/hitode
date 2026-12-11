@@ -1473,10 +1473,21 @@ pub(crate) fn reset_precheck(env: &Env<'_>, pointer: u32) -> Option<Result<(), R
         },
     )
 }
+/// D3D8 owns this private backing and releases it after a successful reset.
+/// Keeping it alive until then preserves captured state on Reset failure.
+pub(crate) fn mark_compatibility_state_block(env: &mut Env<'_>, pointer: u32) {
+    if env.ext.try_get::<State>().is_some() {
+        shaders::stateblocks::mark_compatibility_backing(env, pointer);
+    }
+}
+
 /// Enter the lost-device state without calling `Reset`. The D3D8 front uses
 /// this so its reset refusal carries the same `TestCooperativeLevel` protocol
 /// (`D3DERR_DEVICENOTRESET`) as the retail runtime.
 pub(crate) fn mark_device_lost(env: &mut Env<'_>, pointer: u32) -> bool {
+    if env.ext.try_get::<State>().is_none() {
+        return false;
+    }
     let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
         return false;
     };

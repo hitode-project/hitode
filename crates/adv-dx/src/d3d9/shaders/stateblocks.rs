@@ -109,6 +109,7 @@ impl HotStateBlock {
 }
 pub(in crate::d3d9) struct StateBlock {
     pointer: u32,
+    compatibility_backing: bool,
     pub(in crate::d3d9) device: Id,
     snapshot: Option<Rc<Snapshot>>,
     pub(in crate::d3d9) hot: Rc<std::cell::RefCell<HotStateBlock>>,
@@ -340,6 +341,15 @@ pub(in crate::d3d9) fn destroy(env: &mut Env<'_>, block: StateBlock) {
         super::super::destroy(env, dead);
     }
 }
+pub(in crate::d3d9) fn mark_compatibility_backing(env: &mut Env<'_>, pointer: u32) {
+    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer)
+        && let Some(Payload::StateBlock(block)) =
+            com(env).get_identity_mut(&mut env.sys.objects, id)
+    {
+        block.compatibility_backing = true;
+    }
+}
+
 pub(in crate::d3d9) fn has_outstanding(env: &Env<'_>, device: Id) -> bool {
     let com = com(env);
     let Some(Payload::Device(d)) = com.get_identity(&env.sys.objects, device) else {
@@ -348,7 +358,7 @@ pub(in crate::d3d9) fn has_outstanding(env: &Env<'_>, device: Id) -> bool {
     d.children.values().any(|&id| {
         matches!(
             com.get_identity(&env.sys.objects, id),
-            Some(Payload::StateBlock(_))
+            Some(Payload::StateBlock(block)) if !block.compatibility_backing
         )
     })
 }
@@ -515,6 +525,7 @@ fn make(
         IID_BLOCK,
         Payload::StateBlock(Box::new(StateBlock {
             pointer: 0,
+            compatibility_backing: false,
             device,
             snapshot: Some(Rc::new(snapshot)),
             hot: Rc::clone(&hot),

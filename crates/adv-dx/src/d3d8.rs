@@ -314,13 +314,7 @@ fn finish_wrap(
     }
     match wrap(env, kind, inner, device, parent, level) {
         Ok(pointer) => match env.cpu.write_u32(output, pointer) {
-            Ok(()) => {
-                if kind == Kind::Device {
-                    // A D3D8 device starts with its own defaults, not D3D9's.
-                    return device::device_defaults(env, inner, pointer, |_| Outcome::Return(0));
-                }
-                Outcome::Return(0)
-            }
+            Ok(()) => Outcome::Return(0),
             Err(_) => release(env, pointer, INVALID),
         },
         Err(error) => call(
