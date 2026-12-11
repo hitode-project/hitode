@@ -16,6 +16,7 @@ This spec covers the Win32 state the shared crates still own: image rebasing, he
 ### WIN32-OBJECT-4 Large heaps
 
 **Rule**: Heap, RTL, CRT, Global, and Local allocation MUST share storage. Large blocks MUST start zeroed without ZERO_MEMORY, retire their mapping on release, and zero an enlarged moving-realloc tail. Moving realloc MUST preserve prior bytes, and blocks up to 16 KiB MUST NOT expose bytes another size freed.
+A grown arena MUST fit as many whole blocks of the requested size as the normal arena capacity allows, before rounding to the allocation granularity.
 **Verification**: Test
 
 ### WIN32-OBJECT-5 Persistent storage

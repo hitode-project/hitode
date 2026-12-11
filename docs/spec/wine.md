@@ -26,6 +26,7 @@ This spec covers the Wine userland stack. `adv-wineserver` runs Wine's server in
 ### WINE-SRC-4 Userland patches
 
 **Rule**: The Wine distribution MUST build from the pinned release source with only `tools/wine/patches` applied. kernel32's `VirtualProtect`, `VirtualQuery`, `FlushInstructionCache` and exception-filter thunks MUST NOT share a page with its other import thunks.
+At i386 startup, static TLS slot zero MUST hold the main image's template if it declares one. Otherwise it holds kernelbase's CRT template with its initial epoch set to `INT32_MIN`.
 **Verification**: Test
 
 ### WINE-SRC-5 Hot-patch prologue
