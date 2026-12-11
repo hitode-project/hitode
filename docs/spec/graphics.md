@@ -198,7 +198,7 @@ Retained resources MUST keep pending clears valid after callers release their ta
 
 ### GFX-PASS-2 Optional depth and stencil
 
-**Rule**: Draw passes MUST omit unused depth/stencil attachments unless clearing them or retaining an already attached depth/stencil image.
+**Rule**: Draw passes MUST omit unused depth/stencil attachments unless clearing them or retaining an already attached depth/stencil image. When no depth attachment is bound, Metal fragment pipelines MUST omit fragment-depth output while retaining other outputs.
 Fragment-depth outputs MUST retain bound depth attachments.
 A draw requiring depth/stencil MUST reopen a color-only pass without adding a submission. Attached contents MUST retain Store actions across frames.
 The executor MUST report passes, color loads, depth loads, and clears merged into draw passes.
