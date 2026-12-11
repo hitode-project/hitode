@@ -10,15 +10,15 @@ mkdir -p "$2" "$3" "$4"
 build=$(cd "$2" && pwd)
 dist=$(cd "$3" && pwd)
 stripped=$(cd "$4" && pwd)
-# The graphics build updates only the two PE modules in an existing pair.
-modules="winegstreamer kernel32 dwrite ntdll dinput dinput8 d3d10 d3d10_1 wined3d"
+# The d3d10-only build updates just those two PE modules in an existing pair.
+modules="winegstreamer.dll kernel32.dll dwrite.dll ntdll.dll dinput.dll dinput8.dll d3d10.dll d3d10_1.dll wined3d.dll msadp32.acm"
 if [ "${5-}" = d3d10 ]; then
-    modules="d3d10 d3d10_1"
+    modules="d3d10.dll d3d10_1.dll"
 fi
 for patch in "$tools"/patches/*.patch; do
     case "${patch##*/}: $modules " in
-        d3d10-create-device.patch:*" d3d10 "*) ;;
-        *:" d3d10 d3d10_1 ") continue ;;
+        d3d10-create-device.patch:*" d3d10.dll "*) ;;
+        *:" d3d10.dll d3d10_1.dll ") continue ;;
     esac
     patch -d "$source" -p1 -R -s -f --dry-run < "$patch" >/dev/null 2>&1 ||
         patch -d "$source" -p1 -s < "$patch"
@@ -43,18 +43,19 @@ if [ ! -f Makefile ]; then
     make -j"$(nproc)" install-lib DESTDIR="$dist"
 fi
 case " $modules " in
-    *" winegstreamer "*)
+    *" winegstreamer.dll "*)
         PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig \
             enable_winegstreamer=yes ./config.status --recheck
         ./config.status
         ;;
 esac
 # Do not build winegstreamer.so; its interface is supplied by the host.
-for name in $modules; do
-    make -j"$(nproc)" "dlls/$name/i386-windows/$name.dll"
-    module=usr/local/lib/wine/i386-windows/$name.dll
-    mkdir -p "$dist/$(dirname "$module")"
-    cp "dlls/$name/i386-windows/$name.dll" "$dist/$module"
+for module in $modules; do
+    target="dlls/${module%.dll}/i386-windows/$module"
+    make -j"$(nproc)" "$target"
+    installed="usr/local/lib/wine/i386-windows/$module"
+    mkdir -p "$dist/$(dirname "$installed")"
+    cp "$target" "$dist/$installed"
 done
 if [ ! -d "$stripped/lib/wine" ]; then
     cp -a "$dist/usr/local/lib" "$dist/usr/local/share" "$stripped/"
@@ -64,10 +65,10 @@ if [ ! -d "$stripped/lib/wine" ]; then
         -exec i686-w64-mingw32-objcopy --strip-debug --file-alignment=512 {} \;
     find "$stripped/lib/wine/i386-unix" -type f -exec strip --strip-debug {} +
 else
-    for name in $modules; do
-        module=lib/wine/i386-windows/$name.dll
-        cp "$dist/usr/local/$module" "$stripped/$module"
-        i686-w64-mingw32-objcopy --strip-debug --file-alignment=512 "$stripped/$module"
+    for module in $modules; do
+        installed="lib/wine/i386-windows/$module"
+        cp "$dist/usr/local/$installed" "$stripped/$installed"
+        i686-w64-mingw32-objcopy --strip-debug --file-alignment=512 "$stripped/$installed"
     done
 fi
 if [ "${5-}" = d3d10 ]; then

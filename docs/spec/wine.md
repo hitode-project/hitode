@@ -711,6 +711,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 **Rule**: The Wine recipe MUST build winegstreamer's PE module with the distribution's flags, install it, strip debug information, and register its classes. Adding the module MUST NOT change other distribution binaries.
 **Verification**: Review — distribution checksums and prefix regeneration are packaging checks.
 
+The recipe installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
+
 ## Sessions
 
 ### WINE-SES-10 Sequential sessions

@@ -1,0 +1,82 @@
+msadp32: decode mono MS ADPCM to stereo PCM
+
+Same-rate conversion to 16-bit stereo PCM decodes the mono ADPCM block
+and writes each resulting sample to both channels. The stream keeps its
+source block sizing and uses the stereo frame width for output sizing.
+
+--- a/dlls/msadp32.acm/msadp32.c
++++ b/dlls/msadp32.acm/msadp32.c
+@@ -299,7 +299,14 @@
+     }
+ }
+ 
+-static	void cvtMMms16K(const ACMDRVSTREAMINSTANCE *adsi,
++static inline unsigned char *write_mono_pcm16(unsigned char *dst, short sample, WORD channels)
++{
++    W16(dst, sample);
++    if (channels == 2) W16(dst + 2, sample);
++    return dst + 2 * channels;
++}
++
++static	void cvtMms16K(const ACMDRVSTREAMINSTANCE *adsi,
+                         const unsigned char* src, LPDWORD nsrc,
+                         unsigned char* dst, LPDWORD ndst)
+ {
+@@ -307,6 +314,7 @@
+     int                 sample1, sample2;
+     ADPCMCOEFSET        coeff;
+     int                 nsamp;
++    WORD                dst_channels = adsi->pwfxDst->nChannels;
+     int		        nsamp_blk = ((ADPCMWAVEFORMAT*)adsi->pwfxSrc)->wSamplesPerBlock;
+     DWORD	        nblock = min(*nsrc / adsi->pwfxSrc->nBlockAlign,
+                                      *ndst / (nsamp_blk * adsi->pwfxDst->nBlockAlign));
+@@ -346,15 +354,15 @@
+                 *dst = C168(sample1); ++dst;
+             }
+         }else if(adsi->pwfxDst->wBitsPerSample == 16){
+-            W16(dst, sample2);      dst += 2;
+-            W16(dst, sample1);      dst += 2;
++            dst = write_mono_pcm16(dst, sample2, dst_channels);
++            dst = write_mono_pcm16(dst, sample1, dst_channels);
+ 
+             for (nsamp = nsamp_blk; nsamp > 0; nsamp -= 2)
+             {
+                 process_nibble(*src >> 4, &idelta, &sample1, &sample2, &coeff);
+-                W16(dst, sample1); dst += 2;
++                dst = write_mono_pcm16(dst, sample1, dst_channels);
+                 process_nibble(*src++ & 0x0F, &idelta, &sample1, &sample2, &coeff);
+-                W16(dst, sample1); dst += 2;
++                dst = write_mono_pcm16(dst, sample1, dst_channels);
+             }
+         }
+ 
+@@ -599,10 +607,11 @@
+     else if (adsi->pwfxSrc->wFormatTag == WAVE_FORMAT_ADPCM &&
+              adsi->pwfxDst->wFormatTag == WAVE_FORMAT_PCM)
+     {
+-	/* resampling or mono <=> stereo not available */
+-	if (adsi->pwfxSrc->nSamplesPerSec != adsi->pwfxDst->nSamplesPerSec ||
+-	    adsi->pwfxSrc->nChannels != adsi->pwfxDst->nChannels)
+-	    goto theEnd;
++        if (adsi->pwfxSrc->nSamplesPerSec != adsi->pwfxDst->nSamplesPerSec ||
++            (adsi->pwfxSrc->nChannels != adsi->pwfxDst->nChannels &&
++             (adsi->pwfxSrc->nChannels != 1 || adsi->pwfxDst->nChannels != 2 ||
++              adsi->pwfxDst->wBitsPerSample != 16 || adsi->pwfxDst->nBlockAlign != 4)))
++            goto theEnd;
+ 
+ #if 0
+         {
+@@ -620,10 +629,10 @@
+ #endif
+ 
+ 	/* adpcm decoding... */
+-	if (adsi->pwfxDst->nChannels == 2)
++	if (adsi->pwfxSrc->nChannels == 2)
+ 	    aad->convert = cvtSSms16K;
+-	else if (adsi->pwfxDst->nChannels == 1)
+-	    aad->convert = cvtMMms16K;
++	else
++	    aad->convert = cvtMms16K;
+     }
+     else if (adsi->pwfxSrc->wFormatTag == WAVE_FORMAT_PCM &&
+              adsi->pwfxDst->wFormatTag == WAVE_FORMAT_ADPCM)
