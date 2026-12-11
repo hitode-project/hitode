@@ -121,6 +121,7 @@ Descriptors that remain ready MUST remain observable on later steps.
 ### WINE-SYS-3 Section views
 
 **Rule**: A read-only or read-write view of a data section MUST share the file's pages with every other mapping, the server's included. A view MUST start at the requested offset, which MUST be a multiple of 64 KiB.
+A view of an image without dynamic relocation MUST preserve the file's preferred base and unrelocated contents for the loader.
 A further view of an image at its server-assigned dynamic base MUST retain that base in its headers and fixups.
 An image that other memory displaces from that base MUST be relocated to its view's address before its code is bound.
 **Verification**: Test
@@ -384,6 +385,7 @@ The host owns text services under WINE-UNIX-6.
 ### WINE-UNIX-6 Host font frontend
 
 **Rule**: Host font services MUST own font data, text layout, text composition, and DirectWrite glyphs. Wine's font module and FreeType paths MUST remain dormant. Every face MUST appear as TrueType to the guest.
+Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
 **Verification**: Test
 
 Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows.

@@ -75,6 +75,13 @@ int main(void) {
             if(!MoveToEx(dc,12,26,NULL)||!ExtTextOutW(dc,0,0,0,NULL,triple,3,advances)||
                !GetCurrentPositionEx(dc,&pen)||pen.x!=127||pen.y!=79)ExitProcess(16);
             SelectObject(dc,font);DeleteObject(tilted);
+
+            RECT text_bounds;
+            SetTextAlign(dc,TA_LEFT|TA_TOP);
+            SetBoundsRect(dc,NULL,DCB_ENABLE|DCB_RESET);
+            if(!TextOutW(dc,12,8,pair,1)||!GdiFlush()||
+               !(GetBoundsRect(dc,&text_bounds,DCB_RESET)&DCB_SET)||
+               IsRectEmpty(&text_bounds))ExitProcess(17);
         }
         if(pal){SelectPalette(dc,oldpal,FALSE);if(!DeleteObject(pal))ExitProcess(10);}
         SelectObject(dc,oldfont);SelectObject(dc,oldbitmap);if(style!=2&&!DeleteObject(font))ExitProcess(6);if(!DeleteObject(bitmap)||!DeleteDC(dc))ExitProcess(7);

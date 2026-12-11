@@ -236,6 +236,7 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 ### DEV-FONT-4 Missing family fallback
 
 **Rule**: Portable enumeration and logical font queries for a missing named family MUST keep the requested name while reporting the substitute face. Hosts MUST record a diagnostic when this happens. A full enumeration MUST likewise report each standard Windows family the host lacks, named in the guest UI language when Windows localizes it.
+An automatic substitute for SimHei MUST use regular weight for lighter requests.
 **Verification**: Test
 
 ### DEV-FONT-5 Full family enumeration

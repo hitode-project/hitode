@@ -346,6 +346,7 @@ fn m_system() {
         ": ok",
         &[
             "displaced-image-base",
+            "legacy-image-base",
             "restore-unprotected-thunk",
             "nx-processor-feature",
             "hook-five-bytes",

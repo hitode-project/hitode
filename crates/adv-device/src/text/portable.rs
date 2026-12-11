@@ -631,6 +631,21 @@ impl Backend {
             .replacements
             .get(&name)
             .filter(|_| request.default.is_none());
+        let exact = discovery.matching_faces(&self.store, &name);
+        let mut regular;
+        let request = if request.default.is_none()
+            && matches!(name.as_str(), "simhei" | "黑体")
+            && exact.is_empty()
+            && normalized_weight(request) < 400
+        {
+            // SimHei has one regular face. A thin LOGFONT request still
+            // selects that face, so its substitute should do the same.
+            regular = request.clone();
+            regular.weight = 400;
+            &regular
+        } else {
+            request
+        };
         let mut names = families(request);
         if let Some(replacement) = replacement {
             names.insert(1, replacement.clone());
@@ -661,10 +676,7 @@ impl Backend {
             TextError::Font("no OpenType fonts found; install fonts or set ADV_FONT_DIR".into())
         })?;
         let face = load_face(&db, &self.store, primary, None)?;
-        let substitute = request.default.is_none()
-            && !discovery
-                .matching_faces(&self.store, &name)
-                .contains(&primary);
+        let substitute = request.default.is_none() && !exact.contains(&primary);
         let cell = if substitute && !name.is_empty() {
             ideographic_ascent(&face.font()?)
         } else {

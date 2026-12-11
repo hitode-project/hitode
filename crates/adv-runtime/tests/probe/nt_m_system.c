@@ -1,4 +1,4 @@
-/* Build: i686-w64-mingw32-gcc -O2 -Wall -o nt_m_system.exe nt_m_system.c -ladvapi32 -lgdi32 */
+/* Build: i686-w64-mingw32-gcc -O2 -Wall -Wl,--disable-dynamicbase -o nt_m_system.exe nt_m_system.c -ladvapi32 -lgdi32 */
 #define _WIN32_WINNT 0x0a00
 #include <windows.h>
 #include <winternl.h>
@@ -26,11 +26,8 @@ typedef BOOL (WINAPI *unmap2_fn)(HANDLE, void *, ULONG);
 typedef BOOL (WINAPI *prefetch_fn)(HANDLE, ULONG_PTR, void *, ULONG);
 typedef void *(WINAPI *alloc2_fn)(HANDLE, void *, SIZE_T, ULONG, ULONG, void *, ULONG);
 
-static int displaced_image_base(void)
+static int displaced_image_base(const WCHAR *path, HMODULE module)
 {
-    HMODULE module = LoadLibraryW(L"version.dll");
-    WCHAR path[MAX_PATH];
-    if (!module || !GetModuleFileNameW(module, path, MAX_PATH)) return 0;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
     HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
@@ -42,7 +39,18 @@ static int displaced_image_base(void)
     IMAGE_NT_HEADERS *header = (void *)(view + ((IMAGE_DOS_HEADER *)view)->e_lfanew);
     int ok = view != (BYTE *)module && header->OptionalHeader.ImageBase == (DWORD_PTR)module;
     UnmapViewOfFile(view);
-    FreeLibrary(module);
+    return ok;
+}
+
+static int legacy_image_base(void)
+{
+    HMODULE module = GetModuleHandleW(NULL);
+    WCHAR path[MAX_PATH], temp[MAX_PATH], copy[MAX_PATH];
+    if (!GetModuleFileNameW(module, path, MAX_PATH) || !GetTempPathW(MAX_PATH, temp)
+        || !GetTempFileNameW(temp, L"sec", 0, copy)) return 0;
+    /* A separate image file must be displaced by the running executable. */
+    int ok = CopyFileW(path, copy, FALSE) && displaced_image_base(copy, module);
+    DeleteFileW(copy);
     return ok;
 }
 
@@ -135,7 +143,12 @@ int main(void)
     MEMORY_BASIC_INFORMATION mbi;
     void *placeholder;
 
-    check("displaced-image-base", displaced_image_base());
+    HMODULE version = LoadLibraryW(L"version.dll");
+    WCHAR version_path[MAX_PATH];
+    check("displaced-image-base", version && GetModuleFileNameW(version, version_path, MAX_PATH)
+        && displaced_image_base(version_path, version));
+    if (version) FreeLibrary(version);
+    check("legacy-image-base", legacy_image_base());
     check("restore-unprotected-thunk", restore_unprotected_thunk());
     check("nx-processor-feature", IsProcessorFeaturePresent(PF_NX_ENABLED) != 0);
     check("hook-five-bytes", hook_five_bytes());

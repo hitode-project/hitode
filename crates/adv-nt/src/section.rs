@@ -815,17 +815,17 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
     } else {
         memory::find_free(&env.sys.vm, size, false).ok_or(status::NO_MEMORY)?
     };
-    // A further view of an image at its shared base keeps that base in its
-    // headers and fixups. An image displaced by other memory is relocated
-    // where it lands now, since its code is bound below and the loader must
-    // not patch it again.
+    // The loader fixes up legacy images when it loads them. A raw section
+    // view of one still has its original fixups and preferred ImageBase.
+    // For dynamically relocated images, a further view keeps the shared
+    // base, and an image displaced by other memory uses its actual base.
     let further_view = env
         .ext
         .try_get::<crate::identity::Images>()
         .and_then(|images| images.0.get(&preferred))
         .is_some_and(|module| path.is_some() && module.path == path);
     let target = if further_view { preferred } else { base };
-    if target != pe.image_base {
+    if target != pe.image_base && info.image_flags & IMAGE_DYNAMICALLY_RELOCATED != 0 {
         pe.rebase(target)
             .map_err(|_| status::INVALID_IMAGE_FORMAT)?;
     }
