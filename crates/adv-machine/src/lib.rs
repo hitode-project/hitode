@@ -648,6 +648,7 @@ impl Sys {
             stack_hi: hi,
             start: Some((sp, entry)),
             initial_registers: Vec::new(),
+            pending_debug_regs: None,
             storage: Some(ContextStorage {
                 slot,
                 stack: base,
@@ -2805,6 +2806,9 @@ impl<B: Backend> Machine<B> {
             (None, None) => {
                 unreachable!("context {id} has neither start state nor saved registers")
             }
+        }
+        if let Some(regs) = ctx.pending_debug_regs.take() {
+            self.cpu.set_debug_registers(regs);
         }
         self.loaded = Some(id);
         Ok(())

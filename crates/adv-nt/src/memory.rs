@@ -1171,7 +1171,7 @@ fn apply_write_watch(env: &mut Env<'_>, start: u32, length: u32) -> Result<(), S
 /// Resolve a first touch to a `PAGE_GUARD` page: clear `PAGE_GUARD`, restore its
 /// underlying protection, and return `true` so the caller raises `STATUS_GUARD_PAGE_VIOLATION`.
 pub fn guard_page_fault(env: &mut Env<'_>, address: u32) -> bool {
-    let (page_base, prot) = {
+    let (index, next, page_base, prot) = {
         let memory = memory(env);
         let Some((base, region)) = memory.region_of(address) else {
             return false;
@@ -1185,7 +1185,6 @@ pub fn guard_page_fault(env: &mut Env<'_>, address: u32) -> bool {
         }
         let next = protection & !PAGE_GUARD;
         let kind = region.kind;
-        region.pages[index] = Some(next);
         let Ok(mut prot) = memory.prot(next) else {
             return false;
         };
@@ -1194,10 +1193,13 @@ pub fn guard_page_fault(env: &mut Env<'_>, address: u32) -> bool {
         {
             prot.0 &= !Prot::EXEC.0;
         }
-        (address & !(PAGE - 1), prot)
+        (index, next, address & !(PAGE - 1), prot)
     };
     if env.cpu.protect(page_base, PAGE, prot).is_err() {
         return false;
+    }
+    if let Some((_, region)) = memory(env).region_of(address) {
+        region.pages[index] = Some(next);
     }
     let _ = apply_write_watch(env, page_base, PAGE);
     true

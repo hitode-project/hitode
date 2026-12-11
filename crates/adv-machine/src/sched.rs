@@ -292,6 +292,7 @@ pub struct Context {
     /// Initial ESP/EIP, consumed when the register image is first materialized.
     pub(crate) start: Option<(u32, u32)>,
     pub(crate) initial_registers: Vec<(Reg, u32)>,
+    pub pending_debug_regs: Option<[u32; 6]>,
     /// Execution storage is reclaimable independently of the thread identity.
     pub(crate) storage: Option<ContextStorage>,
     /// One-shot process bootstrap, consumed only by an actual scheduler selection.
@@ -719,6 +720,7 @@ mod active_tests {
             stack_hi: 0,
             start: None,
             initial_registers: Vec::new(),
+            pending_debug_regs: None,
             storage: None,
             bootstrap_pending: None,
             frames: Vec::new(),

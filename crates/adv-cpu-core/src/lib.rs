@@ -139,11 +139,8 @@ impl CpuState {
             return 0;
         }
         let mut mask = 0u32;
-        for i in 0..4 {
-            if (dr7 & (3 << (2 * i))) != 0
-                && ((dr7 >> (16 + 4 * i)) & 3) == 0
-                && self.debug_regs[i] == pc
-            {
+        for (i, &addr) in self.debug_regs[..4].iter().enumerate() {
+            if (dr7 & (3 << (2 * i))) != 0 && ((dr7 >> (16 + 4 * i)) & 3) == 0 && addr == pc {
                 mask |= 1 << i;
             }
         }

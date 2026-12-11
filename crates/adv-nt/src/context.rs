@@ -187,12 +187,14 @@ pub fn save_debug(env: &mut adv_machine::Env<'_>, target: adv_machine::CtxId, by
             .get_or_default::<DebugRegisters>()
             .0
             .insert(target, raw);
+        let mut regs = [0u32; 6];
+        for (i, slot) in regs.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
         if target == env.context {
-            let mut regs = [0u32; 6];
-            for (i, slot) in regs.iter_mut().enumerate() {
-                *slot = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
-            }
             env.cpu.set_debug_registers(regs);
+        } else if let Some(ctx) = env.sys.contexts.get_mut(target as usize) {
+            ctx.pending_debug_regs = Some(regs);
         }
     }
 }
