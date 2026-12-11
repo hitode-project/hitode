@@ -460,6 +460,30 @@ fn children() {
     );
 }
 
+// spec: WINE-GFX-5
+#[test]
+fn the_desktop_answers_while_the_process_waits() {
+    let Some((stop, text)) = probe(
+        "the_desktop_answers_while_the_process_waits",
+        "desktop_owner.exe",
+        |_, _| {},
+    ) else {
+        return;
+    };
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+    assert_checks(
+        &text,
+        "=ok",
+        &[
+            "loader_lock_desktop",
+            "desktop_thread",
+            "sleep_wait",
+            "blocking_wait",
+            "sleep_no_dispatch",
+        ],
+    );
+}
+
 // spec: WINE-SYS-13
 #[test]
 fn registry() {

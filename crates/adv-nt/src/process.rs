@@ -846,9 +846,9 @@ fn init_teb(cpu: &mut dyn Guest, teb: u32, tid: u32, syscall: u32) -> Result<(),
 /// What follows once the desktop exists.
 pub type Started = Box<dyn FnOnce(&mut Env<'_>) -> adv_machine::Outcome>;
 
-/// Starts explorer's desktop in this process: it creates and shows the
-/// desktop window on the calling thread, as explorer's desktop thread does.
-/// The crate with a user driver installs it.
+/// Starts explorer's desktop in this process: a thread of its own creates
+/// and shows the desktop window and serves its messages, as explorer's
+/// desktop thread does. The crate with a user driver installs it.
 #[derive(Clone, Copy)]
 pub struct Desktop(pub fn(&mut Env<'_>, Started) -> adv_machine::Outcome);
 
