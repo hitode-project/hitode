@@ -50,11 +50,12 @@ SCALARS = {
 
 
 def argument_type(argument):
-    """The spelled type and x86 kind of one named parameter."""
+    """The name, spelled type and x86 kind of one named parameter."""
     argument = " ".join(argument.split()).removeprefix("struct ")
-    spelled = re.sub(r"\s*\*", "*", re.fullmatch(r"(.*?)\s*\w+", argument).group(1))
+    spelled, name = re.fullmatch(r"(.*?)\s*(\w+)", argument).groups()
+    spelled = re.sub(r"\s*\*", "*", spelled)
     kind = "ptr" if spelled.endswith("*") or spelled in ("REFIID", "REFGUID") else SCALARS[spelled]
-    return spelled.replace("WINBOOL", "BOOL"), kind
+    return name, spelled.replace("WINBOOL", "BOOL"), kind
 
 
 def com_rows(header):
@@ -71,9 +72,8 @@ def com_rows(header):
             ).groups()
             kind, spelled = RETURNS[returned or "HRESULT"]
             parameters = [f"this:{name}*:ptr:1"]
-            for index, argument in enumerate(arguments.split(",") if arguments.strip() else []):
-                spelled_argument, argument_kind = argument_type(argument)
-                parameters.append(f"arg{index}:{spelled_argument}:{argument_kind}:1")
+            for argument in arguments.split(",") if arguments.strip() else []:
+                parameters.append(":".join(argument_type(argument)) + ":1")
             yield "\t".join((name, str(slot), explicit or plain, kind, spelled, "|".join(parameters)))
 
 
