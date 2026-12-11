@@ -471,7 +471,7 @@ fn a_message_box_is_projected_natively_from_its_first_frame() {
     );
 }
 
-// spec: WINE-UI-7
+// spec: WINE-UI-7, HOST-MENU-2
 #[test]
 #[ignore = "subprocess entry for the message box session test"]
 fn message_box_child() {
@@ -499,30 +499,69 @@ fn message_box_child() {
         Session::start(&config, adv_sync::WakeEvent::new().unwrap(), |_| Ok(())).unwrap();
     drop(stdout);
     let until = Instant::now() + Duration::from_secs(60);
-    let mut answered = false;
+    let mut stage = 0;
     let stop = loop {
-        assert!(Instant::now() < until, "the message box was not answered");
+        assert!(
+            Instant::now() < until,
+            "dialog interaction stopped at stage {stage}"
+        );
         session.refresh_ui();
-        if let Some(dialog) = session.dialogs().dialogs.first().cloned() {
-            assert_ne!(
-                session.input_view().top,
-                dialog.target.hwnd,
-                "message box presented as a frame"
-            );
-            let unsupported: Vec<_> = dialog
-                .controls
-                .iter()
-                .filter(|control| !control.supported())
-                .map(|control| (&control.class, control.style))
-                .collect();
-            assert!(unsupported.is_empty(), "{unsupported:?}");
-            if !answered {
-                let ok = dialog
+        let set = session.dialogs();
+        let setup = set.dialogs.iter().find(|dialog| dialog.text == "Setup");
+        let confirmation = set
+            .dialogs
+            .iter()
+            .find(|dialog| dialog.text == "Confirmation");
+        if let Some(setup) = setup {
+            let setup_target = setup.target;
+            let button = |id| {
+                setup
                     .controls
                     .iter()
-                    .find(|control| control.target.id == 1)
-                    .expect("an OK button");
-                answered = session.dialog_event(DialogEvent::Click(ok.target));
+                    .find(|c| c.target.id == id)
+                    .unwrap()
+                    .target
+            };
+            let action = match stage {
+                0 if set.active == setup.owner => Some(DialogEvent::Activate(setup_target)),
+                1 if set.active == setup_target.hwnd => Some(DialogEvent::Click(button(101))),
+                2 if let Some(dialog) = confirmation
+                    && set.active == dialog.target.hwnd =>
+                {
+                    assert_eq!(set.dialogs.last().unwrap().target, dialog.target);
+                    assert_eq!(dialog.owner, setup_target.hwnd);
+                    assert!(dialog.modal && !setup.enabled);
+                    assert!(
+                        !set.blocks_game,
+                        "the main window is not disabled by this modal"
+                    );
+                    assert_ne!(session.input_view().top, dialog.target.hwnd);
+                    assert!(dialog.controls.iter().all(|control| control.supported()));
+                    assert!(!session.dialog_event(DialogEvent::Activate(setup_target)));
+                    Some(DialogEvent::Move {
+                        target: dialog.target,
+                        x: 220,
+                        y: 160,
+                    })
+                }
+                3 if let Some(dialog) = confirmation
+                    && (dialog.rect.left, dialog.rect.top) == (220, 160) =>
+                {
+                    assert_eq!(set.active, dialog.target.hwnd);
+                    let ok = dialog.controls.iter().find(|c| c.target.id == 1).unwrap();
+                    Some(DialogEvent::Click(ok.target))
+                }
+                4 if confirmation.is_none() && setup.enabled && set.active == setup_target.hwnd => {
+                    Some(DialogEvent::Click(button(102)))
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                assert!(
+                    session.dialog_event(action),
+                    "input was rejected at stage {stage}"
+                );
+                stage += 1;
             }
         }
         match session.run(Instant::now() + Duration::from_millis(20)) {
@@ -539,6 +578,7 @@ fn message_box_child() {
     let mut text = String::new();
     let _ = output.read_to_string(&mut text);
     std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(stage, 5);
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
     assert!(text.contains("answer=1"), "{text}");
 }

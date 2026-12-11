@@ -544,6 +544,7 @@ mod mac {
         };
         let set = DialogSet {
             dialogs: vec![dialog],
+            ..DialogSet::default()
         };
         window.set_dialogs(&set).unwrap();
         let panel = find_window(mtm, "Settings");
@@ -661,6 +662,7 @@ mod mac {
         window
             .set_dialogs(&DialogSet {
                 dialogs: vec![message],
+                ..DialogSet::default()
             })
             .unwrap();
         let panel = find_window(mtm, "Exit");
@@ -724,6 +726,7 @@ mod mac {
         window
             .set_dialogs(&DialogSet {
                 dialogs: vec![framed_dialog],
+                ..DialogSet::default()
             })
             .unwrap();
         let panel = find_window(mtm, "Confirm");
@@ -772,6 +775,7 @@ mod mac {
         window
             .set_dialogs(&DialogSet {
                 dialogs: vec![setup],
+                ..DialogSet::default()
             })
             .unwrap();
         let panel = find_window(mtm, "Setup");

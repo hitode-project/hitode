@@ -96,7 +96,14 @@ pub fn listener(
         ViewEvent::Haptic => crate::haptics::tick(window.app_handle()),
         ViewEvent::Cursor(point) => cursor(point),
         ViewEvent::Dialogs(set) => {
-            let _ = window.emit("game_dialogs", &dialogs(&set));
+            let _ = window.emit(
+                "game_dialogs",
+                &Dialogs {
+                    active: set.active,
+                    blocks_game: set.blocks_game,
+                    dialogs: dialogs(&set),
+                },
+            );
         }
         ViewEvent::Menu(bar) => {
             let _ = window.emit("game_menu", &menu(&bar));
@@ -168,14 +175,28 @@ struct Control {
     image: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Dialogs {
+    active: u32,
+    blocks_game: bool,
+    dialogs: Vec<Dialog>,
+}
+
 /// A visible guest dialog for the overlay.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dialog {
     target: Target,
     text: String,
+    x: i32,
+    y: i32,
     width: i32,
     height: i32,
+    enabled: bool,
+    modal: bool,
+    movable: bool,
+    focus: u32,
     /// The dialog font's em size in guest pixels and whether it is bold.
     font_size: f64,
     bold: bool,
@@ -270,8 +291,14 @@ fn dialogs(set: &DialogSet) -> Vec<Dialog> {
             Dialog {
                 target: d.target.into(),
                 text: d.text.clone(),
+                x: d.rect.left,
+                y: d.rect.top,
                 width: d.client_size.0,
                 height: d.client_size.1,
+                enabled: d.enabled,
+                modal: d.modal,
+                movable: d.style & 0x00c0_0000 == 0x00c0_0000,
+                focus: d.focus,
                 // MS Shell Dlg at 8 points is an 11 pixel em at 96 DPI.
                 font_size: d.font.as_ref().and_then(DialogFont::em).unwrap_or(11.0),
                 bold: d.font.as_ref().is_some_and(|f| f.weight >= 600),
@@ -446,17 +473,58 @@ pub fn menu_events(input: MenuInput) -> Vec<MenuEvent> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DialogInput {
-    Click { target: Target },
-    Select { target: Target, index: i32 },
-    Track { target: Target, value: i32 },
-    Text { target: Target, text: String },
-    Close { target: Target },
+    Activate {
+        target: Target,
+    },
+    Move {
+        target: Target,
+        x: i32,
+        y: i32,
+    },
+    Focus {
+        target: Target,
+    },
+    Key {
+        target: Target,
+        key: u32,
+        shift: bool,
+    },
+    Click {
+        target: Target,
+    },
+    Select {
+        target: Target,
+        index: i32,
+    },
+    Track {
+        target: Target,
+        value: i32,
+    },
+    Text {
+        target: Target,
+        text: String,
+    },
+    Close {
+        target: Target,
+    },
 }
 
 /// The guest events for an overlay action; a released trackbar reports
 /// TB_THUMBPOSITION then TB_ENDTRACK, as on macOS.
 pub fn dialog_events(input: DialogInput) -> Vec<DialogEvent> {
     match input {
+        DialogInput::Activate { target } => vec![DialogEvent::Activate(target.into())],
+        DialogInput::Move { target, x, y } => vec![DialogEvent::Move {
+            target: target.into(),
+            x,
+            y,
+        }],
+        DialogInput::Focus { target } => vec![DialogEvent::Focus(target.into())],
+        DialogInput::Key { target, key, shift } => vec![DialogEvent::Key {
+            target: target.into(),
+            key,
+            shift,
+        }],
         DialogInput::Click { target } => vec![DialogEvent::Click(target.into())],
         DialogInput::Select { target, index } => vec![DialogEvent::Select {
             target: target.into(),

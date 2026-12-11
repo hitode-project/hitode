@@ -27,7 +27,11 @@ const WS_CHILD: u32 = 0x4000_0000;
 const WS_MINIMIZE: u32 = 0x2000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_DISABLED: u32 = 0x0800_0000;
+const WS_CAPTION: u32 = 0x00c0_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const SWP_NOSIZE: u32 = 0x1;
+const SWP_NOMOVE: u32 = 0x2;
 const WM_SETTEXT: u32 = 0x0c;
 const WM_GETTEXT: u32 = 0x0d;
 const WM_GETTEXTLENGTH: u32 = 0x0e;
@@ -202,6 +206,7 @@ struct Part {
 #[derive(Default)]
 struct Projection {
     parts: HashMap<CtxId, Part>,
+    foreground: u32,
     close_pending: bool,
     /// The last menu attached to the presented top-level window.
     menu_origin: Option<MenuOrigin>,
@@ -336,12 +341,22 @@ pub fn dialogs(ext: &Ext) -> DialogSet {
         children
     };
     let font = |info: &Info| info.logfont.clone();
-    let mut set = DialogSet::default();
-    for dialog in all
-        .iter()
-        .copied()
-        .filter(|info| is_dialog(info, &by_parent))
-    {
+    let enabled = |info: &Info| {
+        super::window(ext, info.hwnd).map_or_else(|| info.enabled(), |w| w.style & WS_DISABLED == 0)
+    };
+    let mut set = DialogSet {
+        active: ext
+            .try_get::<Projection>()
+            .map_or(0, |state| state.foreground),
+        blocks_game: presented_top(ext)
+            .and_then(|hwnd| super::window(ext, hwnd))
+            .is_some_and(|w| w.style & WS_DISABLED != 0),
+        dialogs: Vec::new(),
+    };
+    for dialog in all.iter().copied().filter(|info| {
+        is_dialog(info, &by_parent)
+            && super::window(ext, info.hwnd).is_none_or(|w| w.visible && !w.minimized())
+    }) {
         // A control shows only while its parents do, as pages of a sheet.
         let mut pending: VecDeque<(&Info, bool)> = by_parent(dialog.hwnd)
             .into_iter()
@@ -381,7 +396,7 @@ pub fn dialogs(ext: &Ext) -> DialogSet {
                 image: control.image.clone(),
             });
         }
-        let owner = all.iter().find(|info| info.hwnd == dialog.owner);
+        let owner = all.iter().copied().find(|info| info.hwnd == dialog.owner);
         let focus = ext
             .try_get::<Projection>()
             .and_then(|projection| {
@@ -394,7 +409,7 @@ pub fn dialogs(ext: &Ext) -> DialogSet {
         set.dialogs.push(DialogWindow {
             target: target(dialog.hwnd, dialog),
             owner: dialog.owner,
-            owner_enabled: owner.is_none_or(|owner| owner.enabled()),
+            owner_enabled: owner.is_none_or(enabled),
             class: dialog.class.clone(),
             style: dialog.style,
             ex_style: dialog.ex_style,
@@ -402,14 +417,18 @@ pub fn dialogs(ext: &Ext) -> DialogSet {
             rect: dialog.rect,
             client_size: dialog.client,
             visible: true,
-            enabled: dialog.enabled(),
-            modal: owner.is_some_and(|owner| !owner.enabled()),
+            enabled: enabled(dialog),
+            modal: owner.is_some_and(|owner| !enabled(owner)),
             focus,
             font: font(dialog),
             controls,
         });
     }
-    set.dialogs.sort_by_key(|dialog| dialog.target.hwnd);
+    if let Some(order) = ext.try_get::<super::Order>() {
+        set.dialogs.sort_by_key(|dialog| {
+            std::cmp::Reverse(order.0.iter().position(|&hwnd| hwnd == dialog.target.hwnd))
+        });
+    }
     set
 }
 
@@ -638,6 +657,12 @@ enum Message {
     /// Selects and focuses a list view's item, which notifies its parent.
     SelectItem(u32, u32),
     Focus(u32),
+    Position {
+        hwnd: u32,
+        x: i32,
+        y: i32,
+        flags: u32,
+    },
 }
 
 /// Deliver `messages` on the thread of `hwnd`. False when it is gone.
@@ -698,6 +723,11 @@ fn send(env: &mut Env<'_>, mut messages: VecDeque<Message>, done: Done) -> Outco
             )
         }
         Message::Focus(hwnd) => ("SetFocus", vec![hwnd], None),
+        Message::Position { hwnd, x, y, flags } => (
+            "SetWindowPos",
+            vec![hwnd, 0, x as u32, y as u32, 0, 0, flags],
+            None,
+        ),
     };
     let target = match user32(env, name) {
         Ok(target) => target,
@@ -731,6 +761,26 @@ pub fn dialog_event(ext: &mut Ext, event: DialogEvent) -> bool {
     let messages = match (&event, control) {
         (DialogEvent::Close(_), _) if target.hwnd == target.dialog => {
             vec![Message::Post(target.dialog, WM_CLOSE, 0, 0)]
+        }
+        (DialogEvent::Activate(_), _)
+            if target == dialog.target && dialog.ex_style & WS_EX_NOACTIVATE == 0 =>
+        {
+            vec![Message::Position {
+                hwnd: target.hwnd,
+                x: 0,
+                y: 0,
+                flags: SWP_NOSIZE | SWP_NOMOVE,
+            }]
+        }
+        (DialogEvent::Move { x, y, .. }, _)
+            if target == dialog.target && dialog.style & WS_CAPTION == WS_CAPTION =>
+        {
+            vec![Message::Position {
+                hwnd: target.hwnd,
+                x: *x,
+                y: *y,
+                flags: SWP_NOSIZE | super::SWP_NOZORDER | super::SWP_NOACTIVATE,
+            }]
         }
         (DialogEvent::Key { key, shift, .. }, _) => key_messages(dialog, *key, *shift),
         (_, None) => Vec::new(),
@@ -1117,6 +1167,7 @@ fn read(env: &mut Env<'_>, context: CtxId, done: Done) -> Outcome {
         ("GetFocus", vec![]),
         ("GetActiveWindow", vec![]),
         ("GetCapture", vec![]),
+        ("GetForegroundWindow", vec![]),
     ];
     for (index, &hwnd) in hwnds.iter().enumerate() {
         let at = buffer + STRIDE * index as u32;
@@ -1135,7 +1186,8 @@ fn read(env: &mut Env<'_>, context: CtxId, done: Done) -> Outcome {
         ]);
     }
     calls(env, list, move |env, results| {
-        let (thread, results) = results.split_at(3);
+        let (thread, results) = results.split_at(4);
+        projection(env.ext).foreground = thread[3];
         let mut part = Part {
             windows: Vec::with_capacity(hwnds.len()),
             focus: thread[0],
@@ -1971,14 +2023,21 @@ mod tests {
             ..Default::default()
         };
         let mut ext = Ext::default();
-        ext.get_or_default::<Projection>().parts.insert(
+        ext.insert(input::Presentation::default());
+        ext.insert(super::super::Order(vec![2, 4]));
+        let state = projection(&mut ext);
+        state.foreground = 2;
+        state.parts.insert(
             1,
             Part {
                 windows: vec![
                     window(1, 0, "GameCanvas", 0),
-                    window(2, 0, "#32770", 0),
+                    Info {
+                        owner: 4,
+                        ..window(2, 0, "#32770", 0)
+                    },
                     window(3, 2, "Button", 0),
-                    window(4, 0, "Prompt", 0),
+                    window(4, 0, "Prompt", WS_DISABLED),
                     window(5, 4, "Static", 0),
                     window(6, 4, "Button", 1),
                     window(7, 0, "Mixed", 0),
@@ -1993,12 +2052,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        let set: Vec<u32> = dialogs(&ext)
-            .dialogs
-            .iter()
-            .map(|d| d.target.hwnd)
-            .collect();
-        assert_eq!(set, [2, 4]);
+        let snapshot = dialogs(&ext);
+        assert_eq!(snapshot.active, 2);
+        assert!(!snapshot.dialogs[0].enabled);
+        assert!(snapshot.dialogs[1].modal);
+        let set: Vec<u32> = snapshot.dialogs.iter().map(|d| d.target.hwnd).collect();
+        assert_eq!(set, [4, 2]);
         for hwnd in 1..=11 {
             assert_eq!(
                 projected(&ext, hwnd),

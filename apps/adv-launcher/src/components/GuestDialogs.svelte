@@ -28,43 +28,151 @@
   export type GuestDialog = {
     target: DialogTarget;
     text: string;
+    x: number;
+    y: number;
     width: number;
     height: number;
+    enabled: boolean;
+    modal: boolean;
+    movable: boolean;
+    focus: number;
     /** The dialog font's em size in guest pixels. */
     fontSize: number;
     bold: boolean;
     controls: DialogControl[];
   };
+  export type GuestDialogSet = { active: number; blocksGame: boolean; dialogs: GuestDialog[] };
 </script>
 
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import { call } from "../lib/bridge";
-  import { modal } from "../lib/overlay";
+  import { modal, region } from "../lib/overlay";
 
   /**
    * The game's own dialogs (MessageBox and resource dialogs) on mobile, which
    * has no native projection. The guest owns every state: a click only
    * reports the press, and the next `game_dialogs` shows the result.
    */
-  let { dialogs }: { dialogs: GuestDialog[] } = $props();
+  let { set }: { set: GuestDialogSet } = $props();
 
   let width = $state(window.innerWidth);
   let height = $state(window.innerHeight);
+  let layer: HTMLDivElement | undefined = $state();
+  type GuestFrame = Pick<GuestDialog, "x" | "y" | "width" | "height">;
+  let anchor: GuestFrame | undefined = $state.raw();
+  $effect.pre(() => {
+    const first = set.dialogs[0];
+    if (!anchor && first) {
+      const { x, y, width, height } = first;
+      anchor = { x, y, width, height };
+    }
+  });
+
+  const active = $derived(set.dialogs.find((d) => d.enabled && d.target.hwnd === set.active));
+  $effect(() => {
+    if (!active) {
+      if (layer?.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
+      return;
+    }
+    const panel = layer?.querySelector<HTMLElement>(`[data-dialog="${active.target.hwnd}"]`);
+    const control = panel?.querySelector<HTMLElement>(`[data-control="${active.focus}"]`);
+    if (control?.contains(document.activeElement)) return;
+    (control ?? panel)?.focus({ preventScroll: true });
+  });
+
+  // Keep the elements mounted in the same order when Wine changes their z-order.
+  const panels = $derived(set.dialogs.map((dialog, z) => ({ dialog, z }))
+    .sort((a, b) => a.dialog.target.hwnd - b.dialog.target.hwnd));
 
   /** Guest pixels are sized for a mouse; enlarge them for fingers when they fit. */
-  function scale(dialog: GuestDialog) {
+  function scale(dialog: GuestFrame) {
     const fit = Math.min((width - 32) / Math.max(1, dialog.width), (height - 96) / Math.max(1, dialog.height));
     return Math.max(0.5, Math.min(1.6, fit));
   }
 
   type Input =
+    | { kind: "activate" | "focus"; target: DialogTarget }
+    | { kind: "move"; target: DialogTarget; x: number; y: number }
+    | { kind: "key"; target: DialogTarget; key: number; shift: boolean }
     | { kind: "click"; target: DialogTarget }
     | { kind: "select"; target: DialogTarget; index: number }
     | { kind: "track"; target: DialogTarget; value: number }
     | { kind: "text"; target: DialogTarget; text: string };
   function send(input: Input) {
     void call("game_dialog", { input }, null).catch((error) => console.error("game_dialog failed", error));
+  }
+
+  function activate(event: PointerEvent, dialog: GuestDialog) {
+    if (!dialog.enabled) event.preventDefault();
+    else if (dialog.target.hwnd !== set.active) send({ kind: "activate", target: dialog.target });
+  }
+
+  function focusControl(event: FocusEvent, dialog: GuestDialog) {
+    const handle = (event.target as HTMLElement).closest<HTMLElement>("[data-control]")?.dataset.control;
+    const control = dialog.controls.find((c) => c.target.hwnd === Number(handle) && c.enabled);
+    if (dialog.enabled && control && control.target.hwnd !== dialog.focus) send({ kind: "focus", target: control.target });
+  }
+
+  function key(event: KeyboardEvent, dialog: GuestDialog) {
+    if (!dialog.enabled || event.isComposing || event.defaultPrevented) return;
+    const keys: Record<string, number> = { Tab: 9, Enter: 13, Escape: 27 };
+    const code = keys[event.key];
+    if (!code || (code !== 9 && event.target instanceof HTMLSelectElement)) return;
+    event.preventDefault();
+    send({ kind: "key", target: dialog.target, key: code, shift: event.shiftKey });
+  }
+
+  function center(dialog: GuestDialog) {
+    const reference = anchor ?? dialog;
+    const s = scale(reference);
+    return {
+      x: width / 2 + (dialog.x + dialog.width / 2 - reference.x - reference.width / 2) * s,
+      y: height / 2 + (dialog.y + dialog.height / 2 - reference.y - reference.height / 2) * s,
+    };
+  }
+
+  function fit(value: number, extent: number, viewport: number) {
+    return Math.min(Math.max(0, value), Math.max(0, viewport - extent));
+  }
+
+  type Drag = {
+    pointer: number; dialog: GuestDialog; startX: number; startY: number;
+    left: number; top: number; width: number; height: number; x: number; y: number;
+  };
+  let drag = $state<Drag>();
+
+  function startDrag(event: PointerEvent, dialog: GuestDialog) {
+    if (!dialog.enabled || !dialog.movable || drag || event.button !== 0) return;
+    const frame = (event.currentTarget as HTMLElement).parentElement!.getBoundingClientRect();
+    layer!.setPointerCapture(event.pointerId);
+    drag = {
+      pointer: event.pointerId, dialog, startX: event.clientX, startY: event.clientY,
+      left: frame.left, top: frame.top, width: frame.width, height: frame.height, x: frame.left, y: frame.top,
+    };
+    event.preventDefault();
+  }
+
+  function moveDrag(event: PointerEvent) {
+    if (drag?.pointer !== event.pointerId) return;
+    drag.x = fit(drag.left + event.clientX - drag.startX, drag.width, width);
+    drag.y = fit(drag.top + event.clientY - drag.startY, drag.height, height);
+  }
+
+  function endDrag(event: PointerEvent) {
+    if (drag?.pointer !== event.pointerId) return;
+    if (event.type === "pointerup") {
+      moveDrag(event);
+      const dialog = set.dialogs.find((d) => d.target.hwnd === drag!.dialog.target.hwnd && d.enabled);
+      if (dialog && (drag.x !== drag.left || drag.y !== drag.top)) {
+        const s = scale(anchor ?? dialog);
+        const at = center(dialog);
+        const x = dialog.x + Math.round((drag.x + drag.width / 2 - at.x) / s);
+        const y = dialog.y + Math.round((drag.y + drag.height / 2 - at.y) / s);
+        send({ kind: "move", target: dialog.target, x, y });
+      }
+    }
+    drag = undefined;
   }
 
   const box = (c: DialogControl, s: number) =>
@@ -89,17 +197,29 @@
 
 <svelte:window bind:innerWidth={width} bind:innerHeight={height} />
 
-<div class="scrim fade" {@attach modal}>
-  {#each dialogs as dialog (dialog.target.hwnd)}
+<div class="layer" role="presentation" bind:this={layer} onpointermove={moveDrag} onpointerup={endDrag} onpointercancel={endDrag} onlostpointercapture={endDrag}>
+  {#if set.blocksGame}<div class="scrim fade" role="presentation" {@attach modal} onpointerdown={(event) => event.preventDefault()}></div>{/if}
+  {#each panels as { dialog, z } (dialog.target.hwnd)}
     {@const s = scale(dialog)}
-    <div class="dialog" role="dialog" aria-modal="true" aria-label={dialog.text} lang="ja" style="--s: {s}; font-size: {dialog.fontSize * s}px" class:bold={dialog.bold}>
-      {#if dialog.text}<div class="caption">{dialog.text}</div>{/if}
-      <div class="client" style="width: {dialog.width * s}px; height: {dialog.height * s}px">
+    {@const at = center(dialog)}
+    {@const caption = dialog.text || dialog.movable}
+    {@const panelWidth = dialog.width * s + 26}
+    {@const panelHeight = dialog.height * s + 22 + (caption ? 30 : 0)}
+    {@const moving = drag?.dialog.target.hwnd === dialog.target.hwnd ? drag : undefined}
+    <div class="dialog" class:bold={dialog.bold} role="dialog" tabindex="-1" aria-modal={dialog.modal}
+      aria-label={dialog.text} lang="ja" data-dialog={dialog.target.hwnd} data-overlay-keyboard
+      style:left="{moving?.x ?? fit(at.x - panelWidth / 2, panelWidth, width)}px"
+      style:top="{moving?.y ?? fit(at.y - panelHeight / 2, panelHeight, height)}px"
+      style:width="{panelWidth}px"
+      style:z-index={z + 1} style:font-size="{dialog.fontSize * s}px" {@attach region}
+      onpointerdown={(event) => activate(event, dialog)} onfocusin={(event) => focusControl(event, dialog)} onkeydown={(event) => key(event, dialog)}>
+      {#if caption}<div class="caption" role="presentation" class:movable={dialog.movable && dialog.enabled} onpointerdown={(event) => startDrag(event, dialog)}>{dialog.text}</div>{/if}
+      <div class="client" inert={!dialog.enabled} style="width: {dialog.width * s}px; height: {dialog.height * s}px">
         {#each framed(dialog) as c (c.target.hwnd)}
           {#if c.kind === "push"}
-            <button class="push" style={box(c, s)} disabled={!c.enabled} onclick={() => send({ kind: "click", target: c.target })}>{c.text}</button>
+            <button class="push" data-control={c.target.hwnd} style={box(c, s)} disabled={!c.enabled} onclick={() => send({ kind: "click", target: c.target })}>{c.text}</button>
           {:else if c.kind === "check" || c.kind === "radio"}
-            <button class="toggle" class:radio={c.kind === "radio"} style={box(c, s)} disabled={!c.enabled}
+            <button class="toggle" data-control={c.target.hwnd} class:radio={c.kind === "radio"} style={box(c, s)} disabled={!c.enabled}
               role={c.kind === "radio" ? "radio" : "checkbox"} aria-checked={c.check === 1}
               onclick={() => send({ kind: "click", target: c.target })}>
               <span class="mark" class:on={c.check === 1} class:mixed={c.check === 2}></span>
@@ -116,16 +236,16 @@
               <div class="label" class:off={!c.enabled} style="{box(c, s)}; text-align: {['left', 'center', 'right'][c.align]}">{c.text}</div>
             {/if}
           {:else if c.kind === "edit"}
-            <input class="edit" style={box(c, s)} disabled={!c.enabled} value={c.text} autocomplete="off" spellcheck="false"
+            <input class="edit" data-control={c.target.hwnd} style={box(c, s)} disabled={!c.enabled} value={c.text} autocomplete="off" spellcheck="false"
               onchange={(e) => send({ kind: "text", target: c.target, text: e.currentTarget.value })} />
           {:else if c.kind === "combo"}
             <!-- A combo box's height includes its closed list. -->
-            <select class="edit" style="{box(c, s)}; height: {Math.min(c.height, 24) * s}px" disabled={!c.enabled} value={c.selection}
+            <select class="edit" data-control={c.target.hwnd} style="{box(c, s)}; height: {Math.min(c.height, 24) * s}px" disabled={!c.enabled} value={c.selection}
               onchange={(e) => send({ kind: "select", target: c.target, index: Number(e.currentTarget.value) })}>
               {#each c.items as item, i (i)}<option value={i}>{item}</option>{/each}
             </select>
           {:else if c.kind === "list"}
-            <div class="list" style={box(c, s)} role="listbox">
+            <div class="list" data-control={c.target.hwnd} tabindex="-1" style={box(c, s)} role="listbox">
               {#each c.items as item, i (i)}
                 <button role="option" aria-selected={i === c.selection} class:on={i === c.selection} disabled={!c.enabled}
                   onclick={() => send({ kind: "select", target: c.target, index: i })}>{item}</button>
@@ -133,7 +253,7 @@
             </div>
           {:else if c.kind === "text"}
             <!-- Rich edits end lines with a lone CR. -->
-            <textarea class="edit text" style={box(c, s)} readonly value={c.text.replace(/\r\n?/g, "\n")}></textarea>
+            <textarea class="edit text" data-control={c.target.hwnd} style={box(c, s)} readonly value={c.text.replace(/\r\n?/g, "\n")}></textarea>
           {:else if c.kind === "progress"}
             <progress class="progress" style={box(c, s)} max={(c.range?.[1] ?? 100) - (c.range?.[0] ?? 0)}
               value={c.value - (c.range?.[0] ?? 0)}></progress>
@@ -142,7 +262,7 @@
           {:else if c.kind === "container"}
             <!-- A page's controls show; the page draws nothing. -->
           {:else if c.kind === "track"}
-            <input class="track" type="range" style={box(c, s)} disabled={!c.enabled}
+            <input class="track" data-control={c.target.hwnd} type="range" style={box(c, s)} disabled={!c.enabled}
               min={c.range?.[0] ?? 0} max={c.range?.[1] ?? 100} value={c.value}
               onchange={(e) => send({ kind: "track", target: c.target, value: Number(e.currentTarget.value) })} />
           {:else}
@@ -155,16 +275,22 @@
 </div>
 
 <style>
+  .layer {
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    pointer-events: none;
+  }
   .scrim {
     position: absolute;
     inset: 0;
-    display: grid;
-    place-items: center;
     background: rgba(0, 0, 0, 0.55);
-    z-index: 20;
+    pointer-events: auto;
   }
   .dialog {
-    grid-area: 1 / 1;
+    position: absolute;
+    box-sizing: border-box;
+    pointer-events: auto;
     border-radius: 14px;
     background: var(--panel);
     border: 1px solid var(--line);
@@ -175,10 +301,20 @@
     font-weight: 600;
   }
   .caption {
-    padding: 12px 16px 0;
+    box-sizing: border-box;
+    height: 30px;
+    padding: 10px 16px 0;
     font-size: 14px;
     font-weight: 600;
     color: var(--fg2);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    user-select: none;
+  }
+  .caption.movable {
+    cursor: move;
+    touch-action: none;
   }
   .client {
     position: relative;

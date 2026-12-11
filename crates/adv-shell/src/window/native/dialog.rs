@@ -821,6 +821,7 @@ mod tests {
                     supported: true,
                 }],
             }],
+            ..DialogSet::default()
         };
         rect = set.dialogs[0].controls[0].rect;
         rect.right = 120;

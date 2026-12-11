@@ -367,6 +367,8 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Rule**: A native dialog MUST project guest state without feeding its own changes back, and MUST keep the guest control identity.
 **Verification**: Test
 
+On Android and iOS, projected dialogs follow the guest's z-order, enabled state and foreground focus. A modal dialog takes precedence over its owner. The overlay captures outside presses while the presented game window is disabled. A press on an enabled dialog requests guest activation. Dragging a movable title bar previews the move and commits the new position to the guest on release.
+
 ### HOST-MENU-3 macOS placement
 
 **Rule**: Guest top-level menus MUST be inserted after the application menu and removed when the session ends. A dialog MUST be a child window of the game view's window. A dialog MUST scale down proportionally when needed to fit the owner's visible screen area.
