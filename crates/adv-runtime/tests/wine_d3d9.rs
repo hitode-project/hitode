@@ -117,6 +117,60 @@ fn wine_gdi_draws_into_d3d9_surfaces_that_reach_the_presenter() {
     assert_eq!((inked, background), (43, 2005));
 }
 
+// spec: GFX-D3D8-1, GFX-D3D8-3, GFX-D3D8-5
+#[test]
+fn wine_d3d8_copies_draws_and_presents_through_the_d3d9_front() {
+    if !in_child_process("wine_d3d8_copies_draws_and_presents_through_the_d3d9_front") {
+        return;
+    }
+    let mut registry = Registry::default();
+    adv_runtime::wine::register(&mut registry);
+    let mut presented = None;
+    let Some((result, output)) = common::run_probe_inspect(
+        "d3d8.exe",
+        false,
+        adv_runtime::wine::GRAPHICS_DRIVER,
+        Platform(registry),
+        |machine, prefix| {
+            let gpu = adv_device::gpu::test_support::request(false).unwrap();
+            machine.ext.insert(gpu.waker());
+            adv_unix::install(machine);
+            adv_runtime::wine::install(machine, &prefix.join("drive_c"), 640, 480).unwrap();
+            let wake = adv_sync::WakeEvent::new().unwrap();
+            machine.cpu.set_waker(wake.clone()).unwrap();
+            adv_runtime::wine::session::Session::attach_gpu(machine, gpu, wake.clone()).unwrap();
+            machine.ext.insert(Wake(wake));
+            machine.ext.insert(common::HostServices(serve));
+        },
+        |machine| {
+            capture(machine);
+            let frame = &machine.ext.get::<SurfaceStore>().presenter;
+            let stride = frame.width as usize;
+            presented = Some((
+                (frame.width, frame.height),
+                frame.frames,
+                [[0, 0xff, 0], [0, 0, 0xff], [0xff, 0, 0]]
+                    .map(|color| count(&frame.bgra, stride, 64, 32, color)),
+            ));
+        },
+    ) else {
+        return;
+    };
+    assert!(
+        matches!(result, RunResult::Exited(0)),
+        "{result:?}: {output}"
+    );
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        ["cleared=0 copied=0 zbias=3 handles=1 drawn=0 presented=0"]
+    );
+    let (size, frames, [green, red, blue]) = presented.unwrap();
+    assert!(frames >= 1, "no frame was presented");
+    assert_eq!(size, (64, 32));
+    // The 16 × 16 upload and the 16 × 16 quad over the cleared target.
+    assert_eq!((green, red, blue), (64 * 32 - 512, 256, 256));
+}
+
 // spec: WINE-SRC-4, WINE-GFX-6
 #[test]
 fn d3dx9_fx20_effect_with_sampler_state_and_pass_shaders_renders() {

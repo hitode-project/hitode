@@ -1100,7 +1100,7 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
         },
         "IDirect3D9",
         IID_FACTORY,
-        Payload::Factory,
+        Payload::Factory(Dialect::D3D9),
     )
     .unwrap();
     let pp_ptr = data;

@@ -28,7 +28,7 @@ fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
     adapter == 0
         && matches!(
             com(env).get::<Payload>(&env.sys.objects, this),
-            Some(Payload::Factory)
+            Some(Payload::Factory(_))
         )
 }
 fn available(env: &Env<'_>) -> bool {
@@ -62,7 +62,7 @@ fn ascii<const N: usize>(bytes: &[u8]) -> [i8; N] {
     result
 }
 #[win32(d3d9,name="IDirect3D9::GetAdapterIdentifier",level=implement)]
-fn identifier(
+pub(super) fn identifier(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -103,11 +103,11 @@ fn display(
     put(env, output, mode_value(env))
 }
 #[win32(d3d9,name="IDirect3D9::GetAdapterModeCount",level=implement)]
-fn mode_count(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32, format: u32) -> u32 {
+pub(super) fn mode_count(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32, format: u32) -> u32 {
     u32::from(factory(env, this.addr(), adapter) && format == 22)
 }
 #[win32(d3d9,name="IDirect3D9::EnumAdapterModes",level=implement)]
-fn mode(
+pub(super) fn mode(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -224,7 +224,7 @@ fn check_format(
     }
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceMultiSampleType",level=implement)]
-fn check_multisample(
+pub(super) fn check_multisample(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -381,7 +381,7 @@ pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
     })
 }
 #[win32(d3d9,name="IDirect3D9::GetDeviceCaps",level=implement)]
-fn factory_caps(
+pub(super) fn factory_caps(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     adapter: u32,
@@ -397,7 +397,11 @@ fn factory_caps(
     }
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetDeviceCaps",level=implement)]
-fn device_caps(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DCAPS9>) -> u32 {
+pub(super) fn device_caps(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    output: GuestPtr<D3DCAPS9>,
+) -> u32 {
     if device(env, this.addr()).is_none() {
         return INVALID;
     }
@@ -433,7 +437,13 @@ mod tests {
             ext: &mut m.ext,
             thunk: 0,
         };
-        let (pointer, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+        let (pointer, _) = object(
+            &mut env,
+            "IDirect3D9",
+            IID_FACTORY,
+            Payload::Factory(Dialect::D3D9),
+        )
+        .unwrap();
         let this = GuestPtr::new(pointer);
         let address = alloc(&mut env, 4096).unwrap();
         let output = GuestPtr::<D3DCAPS9>::new(address);
@@ -468,7 +478,13 @@ mod tests {
             ext: &mut m.ext,
             thunk: 0,
         };
-        let (pointer, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+        let (pointer, _) = object(
+            &mut env,
+            "IDirect3D9",
+            IID_FACTORY,
+            Payload::Factory(Dialect::D3D9),
+        )
+        .unwrap();
         let this = GuestPtr::new(pointer);
         let value = caps(&env).unwrap();
         assert_eq!(

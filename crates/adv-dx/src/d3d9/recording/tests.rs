@@ -630,7 +630,7 @@ fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
 // spec: GFX-REC-2
 #[test]
 fn fingerprints_cover_every_fixed_and_raster_field_including_float_bits() {
-    let fixed = fixed::state_map::defaults(16, 12);
+    let fixed = fixed::state_map::defaults(Dialect::D3D9, 16, 12);
     let original = fixed.fingerprint();
     macro_rules! fixed_change {
         ($body:expr) => {{

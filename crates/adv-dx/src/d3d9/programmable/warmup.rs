@@ -51,7 +51,7 @@ fn schedule(
         inputs: inputs.iter().map(|i| (i.register, i.format)).collect(),
         second: false,
         features: (hot.fixed.render[&152], hot.fixed.render[&28] != 0),
-        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::RULES),
+        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::rules(&hot)),
         fixed_vertex: None,
     };
     let streams_meta = hot.buffers.streams;

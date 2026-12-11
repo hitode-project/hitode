@@ -110,6 +110,8 @@ impl HotStateBlock {
 pub(in crate::d3d9) struct StateBlock {
     pointer: u32,
     pub(in crate::d3d9) device: Id,
+    /// Whether the block holds a device reference; Direct3D 8 tokens do not.
+    holds_device: bool,
     snapshot: Option<Rc<Snapshot>>,
     pub(in crate::d3d9) hot: Rc<std::cell::RefCell<HotStateBlock>>,
 }
@@ -334,10 +336,24 @@ pub(in crate::d3d9) fn destroy(env: &mut Env<'_>, block: StateBlock) {
     for id in block.snapshot.unwrap().identities() {
         release_binding(env, Some(id));
     }
-    if let Some(released) = com(env).release_identity(&mut env.sys.objects, block.device)
+    if block.holds_device
+        && let Some(released) = com(env).release_identity(&mut env.sys.objects, block.device)
         && let Some(dead) = released.destroyed
     {
         super::super::destroy(env, dead);
+    }
+}
+/// Make a block the device owns, as a Direct3D 8 token is: it no longer
+/// keeps the device alive.
+pub(in crate::d3d9) fn detach_device(env: &mut Env<'_>, pointer: u32) {
+    let Some(Payload::StateBlock(block)) =
+        com(env).get_mut::<Payload>(&mut env.sys.objects, pointer)
+    else {
+        return;
+    };
+    if std::mem::take(&mut block.holds_device) {
+        let device = block.device;
+        let _ = com(env).release_identity(&mut env.sys.objects, device);
     }
 }
 pub(in crate::d3d9) fn has_outstanding(env: &Env<'_>, device: Id) -> bool {
@@ -516,6 +532,7 @@ fn make(
         Payload::StateBlock(Box::new(StateBlock {
             pointer: 0,
             device,
+            holds_device: true,
             snapshot: Some(Rc::new(snapshot)),
             hot: Rc::clone(&hot),
         })),
@@ -832,6 +849,7 @@ fn transfer(
     }
     if mask.indices {
         buffers.indices = source_buffers.indices;
+        buffers.base_vertex = source_buffers.base_vertex;
     }
     if mask.texture {
         *texture = source_texture;
@@ -868,6 +886,15 @@ fn slot(snapshot: &Snapshot, slot: Slot) -> (bool, Option<Id>) {
     }
 }
 fn record(env: &mut Env<'_>, device: Id, key: Slot, new: Option<Id>) -> Option<u32> {
+    record_with(env, device, key, new, 0)
+}
+fn record_with(
+    env: &mut Env<'_>,
+    device: Id,
+    key: Slot,
+    new: Option<Id>,
+    base_vertex: u32,
+) -> Option<u32> {
     let Payload::Device(d) = com(env).get_identity(&env.sys.objects, device)? else {
         return None;
     };
@@ -897,6 +924,7 @@ fn record(env: &mut Env<'_>, device: Id, key: Slot, new: Option<Id>) -> Option<u
         Slot::Indices => {
             r.mask.indices = true;
             r.buffers.indices = new;
+            r.buffers.base_vertex = base_vertex;
         }
         Slot::Texture => {
             r.mask.texture = true;
@@ -943,8 +971,9 @@ pub(in crate::d3d9) fn record_indices(
     env: &mut Env<'_>,
     device: Id,
     new: Option<Id>,
+    base_vertex: u32,
 ) -> Option<u32> {
-    record(env, device, Slot::Indices, new)
+    record_with(env, device, Slot::Indices, new, base_vertex)
 }
 pub(in crate::d3d9) fn record_texture(
     env: &mut Env<'_>,

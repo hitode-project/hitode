@@ -669,10 +669,13 @@ public static class AbiMetadata
             bool equalGuid = f.Length == 6 && f[0] == "ole32.dll" && f[1] == "IsEqualGUID"
                 && f[3] == "i32" && f[4] == "Windows.Win32.Foundation.BOOL"
                 && f[5] == "rguid1:System.Guid*:ptr:1|rguid2:System.Guid*:ptr:1";
+            // d3d8.h: IDirect3D8 * WINAPI Direct3DCreate8(UINT SDKVersion).
+            bool direct3d8 = f.Length == 6 && f[0] == "d3d8.dll" && f[1] == "Direct3DCreate8"
+                && f[3] == "ptr" && f[4] == "IDirect3D8*" && f[5] == "SDKVersion:UINT:u32:1";
             bool eudc = f.Length == 6 && f[0] == "gdi32.dll" && f[1] == "EnableEUDC"
                 && f[3] == "i32" && f[4] == "Windows.Win32.Foundation.BOOL"
                 && f[5] == "fEnableEUDC:Windows.Win32.Foundation.BOOL:i32:1";
-            if (!mciWnd && ((!vcm && !drawDibOpen && !drawDib && !amErrorText && !d3dx && !d3dxEffect && !d3dxStack && !d3dxSave && !d3dxTexture && !d3dxTextureCreate && !d3dxGraphics && !ntPath && !ntDirectory && !ntLoaderLock && !ntStrings && !ntProcedure && !ntLibrary && !ntShutdown && !ntHeap && !ntHeapLock && !ntDelay && !internalProcess && !ntRegistryOpen && !ntCache && !ntMemoryWrite && !ntAllocation && !ntThreadContext && !ntThreadOpen && !ntTerminateProcess && !ntCreate && !ntQuery && !ntSet && !ntRead && !ntClose && !ntAllocate && !ntFree && !ntMemoryQuery && !ntContinue && !ntInitializer && !directInput && !eudc && !equalGuid) || f[2] != "stdcall"))
+            if (!mciWnd && ((!vcm && !drawDibOpen && !drawDib && !amErrorText && !d3dx && !d3dxEffect && !d3dxStack && !d3dxSave && !d3dxTexture && !d3dxTextureCreate && !d3dxGraphics && !ntPath && !ntDirectory && !ntLoaderLock && !ntStrings && !ntProcedure && !ntLibrary && !ntShutdown && !ntHeap && !ntHeapLock && !ntDelay && !internalProcess && !ntRegistryOpen && !ntCache && !ntMemoryWrite && !ntAllocation && !ntThreadContext && !ntThreadOpen && !ntTerminateProcess && !ntCreate && !ntQuery && !ntSet && !ntRead && !ntClose && !ntAllocate && !ntFree && !ntMemoryQuery && !ntContinue && !ntInitializer && !directInput && !direct3d8 && !eudc && !equalGuid) || f[2] != "stdcall"))
                 throw new InvalidDataException("Invalid scoped SDK x86 signature: " + row);
             if (d3dx) {
                 int expected = f[1] switch { "D3DXMatrixMultiply" or "D3DXVec4Transform" or "D3DXVec3TransformCoord" or "D3DXVec3Transform" or "D3DXVec2Transform" or "D3DXVec2TransformCoord" or "D3DXVec2TransformNormal" => 3, "D3DXMatrixTranspose" or "D3DXMatrixRotationY" or "D3DXMatrixRotationX" or "D3DXMatrixRotationZ" => 2, "D3DXMatrixScaling" or "D3DXMatrixTranslation" or "D3DXMatrixRotationYawPitchRoll" => 4, "D3DXMatrixPerspectiveFovLH" => 5, "D3DXMatrixLookAtLH" => 4, "D3DXVec3Project" or "D3DXVec3CatmullRom" => 6, "D3DXMatrixTransformation2D" => 7, _ => 0 };
@@ -933,12 +936,12 @@ public static class AbiMetadata
                     if (legacyGraphics.Add(f[0])) counts.Add(f[0], 0);
                 }
                 if (f.Length != 6 || !counts.ContainsKey(f[0]) || !int.TryParse(f[1], out int slot)
-                    || slot != counts[f[0]] || !new[] { "i32", "u32", "ptr" }.Contains(f[3]))
+                    || slot != counts[f[0]] || !(legacyGraphics.Contains(f[0]) ? new[] { "i32", "u32", "ptr", "void", "handle" } : new[] { "i32", "u32", "ptr" }).Contains(f[3]))
                     throw new InvalidDataException("Invalid scoped SDK COM signature: " + row);
                 foreach (var parameter in f[5].Split('|'))
                 {
                     var p = parameter.Split(':');
-                    if (p.Length != 4 || !(legacyGraphics.Contains(f[0]) ? new[] { "ptr", "u32", "i32", "f32" }.Contains(p[2]) : f[0] == "ID3DXEffect" ? new[] { "ptr", "u32", "i32", "f32", "str8" }.Contains(p[2]) : f[0] == "ID3DXMatrixStack" ? new[] { "ptr", "f32" }.Contains(p[2]) : f[0] == "ID3DXSprite" ? new[] { "ptr", "u32" }.Contains(p[2]) : f[0].StartsWith("IDirectInput", StringComparison.Ordinal) ? new[] { "ptr", "u32", "handle" }.Contains(p[2]) : new[] { "ptr", "u32", "str16" }.Contains(p[2])) || p[3] != "1")
+                    if (p.Length != 4 || !(legacyGraphics.Contains(f[0]) ? new[] { "ptr", "u32", "i32", "f32", "handle" }.Contains(p[2]) : f[0] == "ID3DXEffect" ? new[] { "ptr", "u32", "i32", "f32", "str8" }.Contains(p[2]) : f[0] == "ID3DXMatrixStack" ? new[] { "ptr", "f32" }.Contains(p[2]) : f[0] == "ID3DXSprite" ? new[] { "ptr", "u32" }.Contains(p[2]) : f[0].StartsWith("IDirectInput", StringComparison.Ordinal) ? new[] { "ptr", "u32", "handle" }.Contains(p[2]) : new[] { "ptr", "u32", "str16" }.Contains(p[2])) || p[3] != "1")
                         throw new InvalidDataException("Invalid SDK COM parameter: " + parameter);
                 }
                 if (!seen.Add(f[0] + "\t" + f[1]))

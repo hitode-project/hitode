@@ -16,6 +16,21 @@ HEADERS = ("d3d.h", "d3dtypes.h", "d3dcaps.h")
 SDK_COM_MARKER = "# Direct3D 1–7 from the pinned SDK d3d.h."
 
 
+def replace_section(text, marker, rows):
+    """Replace one generator's marked section, keeping every other line.
+
+    A section runs from its marker to the next `# Direct3D` marker or the end.
+    """
+    lines = text.splitlines()
+    if marker in lines:
+        start = lines.index(marker)
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("# Direct3D ")),
+                   len(lines))
+    else:
+        start = end = len(lines)
+    return "\n".join(lines[:start] + [marker, *rows] + lines[end:]) + "\n"
+
+
 def com_rows(header):
     header = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.S)
     for name, body in re.findall(r"DECLARE_INTERFACE_\((\w+),\s*\w+\)\s*\{(.*?)\n\};", header, re.S):
@@ -131,12 +146,13 @@ def main():
         a, b, c, *tail = (int(part, 16) for part in fields.split(","))
         value = UUID(bytes_le=struct.pack("<IHH8B", a, b, c, *tail))
         iids.append(f"{name}\t{value}")
-    com = (DATA / "sdk-com-input.tsv").read_text().split(SDK_COM_MARKER)[0]
+    com = (DATA / "sdk-com-input.tsv").read_text()
+    interface_ids = (DATA / "gfx-iids-input.tsv").read_text()
     with TemporaryDirectory() as path:
         outputs = {
-            "sdk-com-input.tsv": com + SDK_COM_MARKER + "\n" + "\n".join(rows) + "\n",
+            "sdk-com-input.tsv": replace_section(com, SDK_COM_MARKER, rows),
             "gfx-records-input.tsv": "\n".join(supplemental_records(headers)) + "\n",
-            "gfx-iids-input.tsv": "# Interface or device IID\tGUID\n" + "\n".join(sorted(iids)) + "\n",
+            "gfx-iids-input.tsv": replace_section(interface_ids, SDK_COM_MARKER, sorted(iids)),
             "gfx-constants-input.tsv": "# Legacy SDK type\tconstant\thex bits\tkind\n"
             + "\n".join(constants(Path(path), headers, args.cc, args.objcopy)) + "\n",
         }

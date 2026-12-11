@@ -3912,3 +3912,253 @@ IDirect3DVertexBuffer7	5	ProcessVertices	i32	HRESULT	this:IDirect3DVertexBuffer7
 IDirect3DVertexBuffer7	6	GetVertexBufferDesc	i32	HRESULT	this:IDirect3DVertexBuffer7*:ptr:1|arg0:LPD3DVERTEXBUFFERDESC:ptr:1
 IDirect3DVertexBuffer7	7	Optimize	i32	HRESULT	this:IDirect3DVertexBuffer7*:ptr:1|arg0:LPDIRECT3DDEVICE7:ptr:1|arg1:DWORD:u32:1
 IDirect3DVertexBuffer7	8	ProcessVerticesStrided	i32	HRESULT	this:IDirect3DVertexBuffer7*:ptr:1|arg0:DWORD:u32:1|arg1:DWORD:u32:1|arg2:DWORD:u32:1|arg3:LPD3DDRAWPRIMITIVESTRIDEDDATA:ptr:1|arg4:DWORD:u32:1|arg5:LPDIRECT3DDEVICE7:ptr:1|arg6:DWORD:u32:1
+IDirect3D8	0	QueryInterface	i32	HRESULT	this:IDirect3D8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3D8	1	AddRef	u32	ULONG	this:IDirect3D8*:ptr:1
+IDirect3D8	2	Release	u32	ULONG	this:IDirect3D8*:ptr:1
+IDirect3D8	3	RegisterSoftwareDevice	i32	HRESULT	this:IDirect3D8*:ptr:1|pInitializeFunction:void*:ptr:1
+IDirect3D8	4	GetAdapterCount	u32	UINT	this:IDirect3D8*:ptr:1
+IDirect3D8	5	GetAdapterIdentifier	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|Flags:DWORD:u32:1|pIdentifier:D3DADAPTER_IDENTIFIER8*:ptr:1
+IDirect3D8	6	GetAdapterModeCount	u32	UINT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1
+IDirect3D8	7	EnumAdapterModes	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|Mode:UINT:u32:1|pMode:D3DDISPLAYMODE*:ptr:1
+IDirect3D8	8	GetAdapterDisplayMode	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|pMode:D3DDISPLAYMODE*:ptr:1
+IDirect3D8	9	CheckDeviceType	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|CheckType:D3DDEVTYPE:i32:1|DisplayFormat:D3DFORMAT:u32:1|BackBufferFormat:D3DFORMAT:u32:1|Windowed:BOOL:i32:1
+IDirect3D8	10	CheckDeviceFormat	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|DeviceType:D3DDEVTYPE:i32:1|AdapterFormat:D3DFORMAT:u32:1|Usage:DWORD:u32:1|RType:D3DRESOURCETYPE:i32:1|CheckFormat:D3DFORMAT:u32:1
+IDirect3D8	11	CheckDeviceMultiSampleType	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|DeviceType:D3DDEVTYPE:i32:1|SurfaceFormat:D3DFORMAT:u32:1|Windowed:BOOL:i32:1|MultiSampleType:D3DMULTISAMPLE_TYPE:i32:1
+IDirect3D8	12	CheckDepthStencilMatch	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|DeviceType:D3DDEVTYPE:i32:1|AdapterFormat:D3DFORMAT:u32:1|RenderTargetFormat:D3DFORMAT:u32:1|DepthStencilFormat:D3DFORMAT:u32:1
+IDirect3D8	13	GetDeviceCaps	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|DeviceType:D3DDEVTYPE:i32:1|pCaps:D3DCAPS8*:ptr:1
+IDirect3D8	14	GetAdapterMonitor	handle	HMONITOR	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1
+IDirect3D8	15	CreateDevice	i32	HRESULT	this:IDirect3D8*:ptr:1|Adapter:UINT:u32:1|DeviceType:D3DDEVTYPE:i32:1|hFocusWindow:HWND:handle:1|BehaviorFlags:DWORD:u32:1|pPresentationParameters:D3DPRESENT_PARAMETERS*:ptr:1|ppReturnedDeviceInterface:IDirect3DDevice8**:ptr:1
+IDirect3DVolume8	0	QueryInterface	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DVolume8	1	AddRef	u32	ULONG	this:IDirect3DVolume8*:ptr:1
+IDirect3DVolume8	2	Release	u32	ULONG	this:IDirect3DVolume8*:ptr:1
+IDirect3DVolume8	3	GetDevice	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DVolume8	4	SetPrivateData	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DVolume8	5	GetPrivateData	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DVolume8	6	FreePrivateData	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DVolume8	7	GetContainer	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|riid:REFIID:ptr:1|ppContainer:void**:ptr:1
+IDirect3DVolume8	8	GetDesc	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|pDesc:D3DVOLUME_DESC*:ptr:1
+IDirect3DVolume8	9	LockBox	i32	HRESULT	this:IDirect3DVolume8*:ptr:1|locked_box:D3DLOCKED_BOX*:ptr:1|box:const D3DBOX*:ptr:1|flags:DWORD:u32:1
+IDirect3DVolume8	10	UnlockBox	i32	HRESULT	this:IDirect3DVolume8*:ptr:1
+IDirect3DSwapChain8	0	QueryInterface	i32	HRESULT	this:IDirect3DSwapChain8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DSwapChain8	1	AddRef	u32	ULONG	this:IDirect3DSwapChain8*:ptr:1
+IDirect3DSwapChain8	2	Release	u32	ULONG	this:IDirect3DSwapChain8*:ptr:1
+IDirect3DSwapChain8	3	Present	i32	HRESULT	this:IDirect3DSwapChain8*:ptr:1|src_rect:const RECT*:ptr:1|dst_rect:const RECT*:ptr:1|dst_window_override:HWND:handle:1|dirty_region:const RGNDATA*:ptr:1
+IDirect3DSwapChain8	4	GetBackBuffer	i32	HRESULT	this:IDirect3DSwapChain8*:ptr:1|BackBuffer:UINT:u32:1|Type:D3DBACKBUFFER_TYPE:i32:1|ppBackBuffer:IDirect3DSurface8**:ptr:1
+IDirect3DSurface8	0	QueryInterface	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DSurface8	1	AddRef	u32	ULONG	this:IDirect3DSurface8*:ptr:1
+IDirect3DSurface8	2	Release	u32	ULONG	this:IDirect3DSurface8*:ptr:1
+IDirect3DSurface8	3	GetDevice	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DSurface8	4	SetPrivateData	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DSurface8	5	GetPrivateData	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DSurface8	6	FreePrivateData	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DSurface8	7	GetContainer	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|riid:REFIID:ptr:1|ppContainer:void**:ptr:1
+IDirect3DSurface8	8	GetDesc	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|pDesc:D3DSURFACE_DESC*:ptr:1
+IDirect3DSurface8	9	LockRect	i32	HRESULT	this:IDirect3DSurface8*:ptr:1|locked_rect:D3DLOCKED_RECT*:ptr:1|rect:const RECT*:ptr:1|flags:DWORD:u32:1
+IDirect3DSurface8	10	UnlockRect	i32	HRESULT	this:IDirect3DSurface8*:ptr:1
+IDirect3DResource8	0	QueryInterface	i32	HRESULT	this:IDirect3DResource8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DResource8	1	AddRef	u32	ULONG	this:IDirect3DResource8*:ptr:1
+IDirect3DResource8	2	Release	u32	ULONG	this:IDirect3DResource8*:ptr:1
+IDirect3DResource8	3	GetDevice	i32	HRESULT	this:IDirect3DResource8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DResource8	4	SetPrivateData	i32	HRESULT	this:IDirect3DResource8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DResource8	5	GetPrivateData	i32	HRESULT	this:IDirect3DResource8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DResource8	6	FreePrivateData	i32	HRESULT	this:IDirect3DResource8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DResource8	7	SetPriority	u32	DWORD	this:IDirect3DResource8*:ptr:1|PriorityNew:DWORD:u32:1
+IDirect3DResource8	8	GetPriority	u32	DWORD	this:IDirect3DResource8*:ptr:1
+IDirect3DResource8	9	PreLoad	void	void	this:IDirect3DResource8*:ptr:1
+IDirect3DResource8	10	GetType	i32	D3DRESOURCETYPE	this:IDirect3DResource8*:ptr:1
+IDirect3DVertexBuffer8	0	QueryInterface	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DVertexBuffer8	1	AddRef	u32	ULONG	this:IDirect3DVertexBuffer8*:ptr:1
+IDirect3DVertexBuffer8	2	Release	u32	ULONG	this:IDirect3DVertexBuffer8*:ptr:1
+IDirect3DVertexBuffer8	3	GetDevice	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DVertexBuffer8	4	SetPrivateData	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DVertexBuffer8	5	GetPrivateData	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DVertexBuffer8	6	FreePrivateData	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DVertexBuffer8	7	SetPriority	u32	DWORD	this:IDirect3DVertexBuffer8*:ptr:1|PriorityNew:DWORD:u32:1
+IDirect3DVertexBuffer8	8	GetPriority	u32	DWORD	this:IDirect3DVertexBuffer8*:ptr:1
+IDirect3DVertexBuffer8	9	PreLoad	void	void	this:IDirect3DVertexBuffer8*:ptr:1
+IDirect3DVertexBuffer8	10	GetType	i32	D3DRESOURCETYPE	this:IDirect3DVertexBuffer8*:ptr:1
+IDirect3DVertexBuffer8	11	Lock	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1|OffsetToLock:UINT:u32:1|SizeToLock:UINT:u32:1|ppbData:BYTE**:ptr:1|Flags:DWORD:u32:1
+IDirect3DVertexBuffer8	12	Unlock	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1
+IDirect3DVertexBuffer8	13	GetDesc	i32	HRESULT	this:IDirect3DVertexBuffer8*:ptr:1|pDesc:D3DVERTEXBUFFER_DESC*:ptr:1
+IDirect3DIndexBuffer8	0	QueryInterface	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DIndexBuffer8	1	AddRef	u32	ULONG	this:IDirect3DIndexBuffer8*:ptr:1
+IDirect3DIndexBuffer8	2	Release	u32	ULONG	this:IDirect3DIndexBuffer8*:ptr:1
+IDirect3DIndexBuffer8	3	GetDevice	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DIndexBuffer8	4	SetPrivateData	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DIndexBuffer8	5	GetPrivateData	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DIndexBuffer8	6	FreePrivateData	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DIndexBuffer8	7	SetPriority	u32	DWORD	this:IDirect3DIndexBuffer8*:ptr:1|PriorityNew:DWORD:u32:1
+IDirect3DIndexBuffer8	8	GetPriority	u32	DWORD	this:IDirect3DIndexBuffer8*:ptr:1
+IDirect3DIndexBuffer8	9	PreLoad	void	void	this:IDirect3DIndexBuffer8*:ptr:1
+IDirect3DIndexBuffer8	10	GetType	i32	D3DRESOURCETYPE	this:IDirect3DIndexBuffer8*:ptr:1
+IDirect3DIndexBuffer8	11	Lock	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1|OffsetToLock:UINT:u32:1|SizeToLock:UINT:u32:1|ppbData:BYTE**:ptr:1|Flags:DWORD:u32:1
+IDirect3DIndexBuffer8	12	Unlock	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1
+IDirect3DIndexBuffer8	13	GetDesc	i32	HRESULT	this:IDirect3DIndexBuffer8*:ptr:1|pDesc:D3DINDEXBUFFER_DESC*:ptr:1
+IDirect3DBaseTexture8	0	QueryInterface	i32	HRESULT	this:IDirect3DBaseTexture8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DBaseTexture8	1	AddRef	u32	ULONG	this:IDirect3DBaseTexture8*:ptr:1
+IDirect3DBaseTexture8	2	Release	u32	ULONG	this:IDirect3DBaseTexture8*:ptr:1
+IDirect3DBaseTexture8	3	GetDevice	i32	HRESULT	this:IDirect3DBaseTexture8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DBaseTexture8	4	SetPrivateData	i32	HRESULT	this:IDirect3DBaseTexture8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DBaseTexture8	5	GetPrivateData	i32	HRESULT	this:IDirect3DBaseTexture8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DBaseTexture8	6	FreePrivateData	i32	HRESULT	this:IDirect3DBaseTexture8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DBaseTexture8	7	SetPriority	u32	DWORD	this:IDirect3DBaseTexture8*:ptr:1|PriorityNew:DWORD:u32:1
+IDirect3DBaseTexture8	8	GetPriority	u32	DWORD	this:IDirect3DBaseTexture8*:ptr:1
+IDirect3DBaseTexture8	9	PreLoad	void	void	this:IDirect3DBaseTexture8*:ptr:1
+IDirect3DBaseTexture8	10	GetType	i32	D3DRESOURCETYPE	this:IDirect3DBaseTexture8*:ptr:1
+IDirect3DBaseTexture8	11	SetLOD	u32	DWORD	this:IDirect3DBaseTexture8*:ptr:1|LODNew:DWORD:u32:1
+IDirect3DBaseTexture8	12	GetLOD	u32	DWORD	this:IDirect3DBaseTexture8*:ptr:1
+IDirect3DBaseTexture8	13	GetLevelCount	u32	DWORD	this:IDirect3DBaseTexture8*:ptr:1
+IDirect3DCubeTexture8	0	QueryInterface	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DCubeTexture8	1	AddRef	u32	ULONG	this:IDirect3DCubeTexture8*:ptr:1
+IDirect3DCubeTexture8	2	Release	u32	ULONG	this:IDirect3DCubeTexture8*:ptr:1
+IDirect3DCubeTexture8	3	GetDevice	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DCubeTexture8	4	SetPrivateData	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DCubeTexture8	5	GetPrivateData	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DCubeTexture8	6	FreePrivateData	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DCubeTexture8	7	SetPriority	u32	DWORD	this:IDirect3DCubeTexture8*:ptr:1|PriorityNew:DWORD:u32:1
+IDirect3DCubeTexture8	8	GetPriority	u32	DWORD	this:IDirect3DCubeTexture8*:ptr:1
+IDirect3DCubeTexture8	9	PreLoad	void	void	this:IDirect3DCubeTexture8*:ptr:1
+IDirect3DCubeTexture8	10	GetType	i32	D3DRESOURCETYPE	this:IDirect3DCubeTexture8*:ptr:1
+IDirect3DCubeTexture8	11	SetLOD	u32	DWORD	this:IDirect3DCubeTexture8*:ptr:1|LODNew:DWORD:u32:1
+IDirect3DCubeTexture8	12	GetLOD	u32	DWORD	this:IDirect3DCubeTexture8*:ptr:1
+IDirect3DCubeTexture8	13	GetLevelCount	u32	DWORD	this:IDirect3DCubeTexture8*:ptr:1
+IDirect3DCubeTexture8	14	GetLevelDesc	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|Level:UINT:u32:1|pDesc:D3DSURFACE_DESC*:ptr:1
+IDirect3DCubeTexture8	15	GetCubeMapSurface	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|FaceType:D3DCUBEMAP_FACES:i32:1|Level:UINT:u32:1|ppCubeMapSurface:IDirect3DSurface8**:ptr:1
+IDirect3DCubeTexture8	16	LockRect	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|face:D3DCUBEMAP_FACES:i32:1|level:UINT:u32:1|locked_rect:D3DLOCKED_RECT*:ptr:1|rect:const RECT*:ptr:1|flags:DWORD:u32:1
+IDirect3DCubeTexture8	17	UnlockRect	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|FaceType:D3DCUBEMAP_FACES:i32:1|Level:UINT:u32:1
+IDirect3DCubeTexture8	18	AddDirtyRect	i32	HRESULT	this:IDirect3DCubeTexture8*:ptr:1|face:D3DCUBEMAP_FACES:i32:1|dirty_rect:const RECT*:ptr:1
+IDirect3DTexture8	0	QueryInterface	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DTexture8	1	AddRef	u32	ULONG	this:IDirect3DTexture8*:ptr:1
+IDirect3DTexture8	2	Release	u32	ULONG	this:IDirect3DTexture8*:ptr:1
+IDirect3DTexture8	3	GetDevice	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DTexture8	4	SetPrivateData	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DTexture8	5	GetPrivateData	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DTexture8	6	FreePrivateData	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DTexture8	7	SetPriority	u32	DWORD	this:IDirect3DTexture8*:ptr:1|PriorityNew:DWORD:u32:1
+IDirect3DTexture8	8	GetPriority	u32	DWORD	this:IDirect3DTexture8*:ptr:1
+IDirect3DTexture8	9	PreLoad	void	void	this:IDirect3DTexture8*:ptr:1
+IDirect3DTexture8	10	GetType	i32	D3DRESOURCETYPE	this:IDirect3DTexture8*:ptr:1
+IDirect3DTexture8	11	SetLOD	u32	DWORD	this:IDirect3DTexture8*:ptr:1|LODNew:DWORD:u32:1
+IDirect3DTexture8	12	GetLOD	u32	DWORD	this:IDirect3DTexture8*:ptr:1
+IDirect3DTexture8	13	GetLevelCount	u32	DWORD	this:IDirect3DTexture8*:ptr:1
+IDirect3DTexture8	14	GetLevelDesc	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|Level:UINT:u32:1|pDesc:D3DSURFACE_DESC*:ptr:1
+IDirect3DTexture8	15	GetSurfaceLevel	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|Level:UINT:u32:1|ppSurfaceLevel:IDirect3DSurface8**:ptr:1
+IDirect3DTexture8	16	LockRect	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|level:UINT:u32:1|locked_rect:D3DLOCKED_RECT*:ptr:1|rect:const RECT*:ptr:1|flags:DWORD:u32:1
+IDirect3DTexture8	17	UnlockRect	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|Level:UINT:u32:1
+IDirect3DTexture8	18	AddDirtyRect	i32	HRESULT	this:IDirect3DTexture8*:ptr:1|dirty_rect:const RECT*:ptr:1
+IDirect3DVolumeTexture8	0	QueryInterface	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DVolumeTexture8	1	AddRef	u32	ULONG	this:IDirect3DVolumeTexture8*:ptr:1
+IDirect3DVolumeTexture8	2	Release	u32	ULONG	this:IDirect3DVolumeTexture8*:ptr:1
+IDirect3DVolumeTexture8	3	GetDevice	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|ppDevice:IDirect3DDevice8**:ptr:1
+IDirect3DVolumeTexture8	4	SetPrivateData	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|refguid:REFGUID:ptr:1|data:const void*:ptr:1|data_size:DWORD:u32:1|flags:DWORD:u32:1
+IDirect3DVolumeTexture8	5	GetPrivateData	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|refguid:REFGUID:ptr:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DVolumeTexture8	6	FreePrivateData	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|refguid:REFGUID:ptr:1
+IDirect3DVolumeTexture8	7	SetPriority	u32	DWORD	this:IDirect3DVolumeTexture8*:ptr:1|PriorityNew:DWORD:u32:1
+IDirect3DVolumeTexture8	8	GetPriority	u32	DWORD	this:IDirect3DVolumeTexture8*:ptr:1
+IDirect3DVolumeTexture8	9	PreLoad	void	void	this:IDirect3DVolumeTexture8*:ptr:1
+IDirect3DVolumeTexture8	10	GetType	i32	D3DRESOURCETYPE	this:IDirect3DVolumeTexture8*:ptr:1
+IDirect3DVolumeTexture8	11	SetLOD	u32	DWORD	this:IDirect3DVolumeTexture8*:ptr:1|LODNew:DWORD:u32:1
+IDirect3DVolumeTexture8	12	GetLOD	u32	DWORD	this:IDirect3DVolumeTexture8*:ptr:1
+IDirect3DVolumeTexture8	13	GetLevelCount	u32	DWORD	this:IDirect3DVolumeTexture8*:ptr:1
+IDirect3DVolumeTexture8	14	GetLevelDesc	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|Level:UINT:u32:1|pDesc:D3DVOLUME_DESC*:ptr:1
+IDirect3DVolumeTexture8	15	GetVolumeLevel	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|Level:UINT:u32:1|ppVolumeLevel:IDirect3DVolume8**:ptr:1
+IDirect3DVolumeTexture8	16	LockBox	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|level:UINT:u32:1|locked_box:D3DLOCKED_BOX*:ptr:1|box:const D3DBOX*:ptr:1|flags:DWORD:u32:1
+IDirect3DVolumeTexture8	17	UnlockBox	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|Level:UINT:u32:1
+IDirect3DVolumeTexture8	18	AddDirtyBox	i32	HRESULT	this:IDirect3DVolumeTexture8*:ptr:1|dirty_box:const D3DBOX*:ptr:1
+IDirect3DDevice8	0	QueryInterface	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|riid:REFIID:ptr:1|ppvObject:void**:ptr:1
+IDirect3DDevice8	1	AddRef	u32	ULONG	this:IDirect3DDevice8*:ptr:1
+IDirect3DDevice8	2	Release	u32	ULONG	this:IDirect3DDevice8*:ptr:1
+IDirect3DDevice8	3	TestCooperativeLevel	i32	HRESULT	this:IDirect3DDevice8*:ptr:1
+IDirect3DDevice8	4	GetAvailableTextureMem	u32	UINT	this:IDirect3DDevice8*:ptr:1
+IDirect3DDevice8	5	ResourceManagerDiscardBytes	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Bytes:DWORD:u32:1
+IDirect3DDevice8	6	GetDirect3D	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|ppD3D8:IDirect3D8**:ptr:1
+IDirect3DDevice8	7	GetDeviceCaps	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pCaps:D3DCAPS8*:ptr:1
+IDirect3DDevice8	8	GetDisplayMode	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pMode:D3DDISPLAYMODE*:ptr:1
+IDirect3DDevice8	9	GetCreationParameters	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pParameters:D3DDEVICE_CREATION_PARAMETERS*:ptr:1
+IDirect3DDevice8	10	SetCursorProperties	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|XHotSpot:UINT:u32:1|YHotSpot:UINT:u32:1|pCursorBitmap:IDirect3DSurface8*:ptr:1
+IDirect3DDevice8	11	SetCursorPosition	void	void	this:IDirect3DDevice8*:ptr:1|XScreenSpace:UINT:u32:1|YScreenSpace:UINT:u32:1|Flags:DWORD:u32:1
+IDirect3DDevice8	12	ShowCursor	i32	BOOL	this:IDirect3DDevice8*:ptr:1|bShow:BOOL:i32:1
+IDirect3DDevice8	13	CreateAdditionalSwapChain	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pPresentationParameters:D3DPRESENT_PARAMETERS*:ptr:1|pSwapChain:IDirect3DSwapChain8**:ptr:1
+IDirect3DDevice8	14	Reset	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pPresentationParameters:D3DPRESENT_PARAMETERS*:ptr:1
+IDirect3DDevice8	15	Present	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|src_rect:const RECT*:ptr:1|dst_rect:const RECT*:ptr:1|dst_window_override:HWND:handle:1|dirty_region:const RGNDATA*:ptr:1
+IDirect3DDevice8	16	GetBackBuffer	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|BackBuffer:UINT:u32:1|Type:D3DBACKBUFFER_TYPE:i32:1|ppBackBuffer:IDirect3DSurface8**:ptr:1
+IDirect3DDevice8	17	GetRasterStatus	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pRasterStatus:D3DRASTER_STATUS*:ptr:1
+IDirect3DDevice8	18	SetGammaRamp	void	void	this:IDirect3DDevice8*:ptr:1|flags:DWORD:u32:1|ramp:const D3DGAMMARAMP*:ptr:1
+IDirect3DDevice8	19	GetGammaRamp	void	void	this:IDirect3DDevice8*:ptr:1|pRamp:D3DGAMMARAMP*:ptr:1
+IDirect3DDevice8	20	CreateTexture	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Width:UINT:u32:1|Height:UINT:u32:1|Levels:UINT:u32:1|Usage:DWORD:u32:1|Format:D3DFORMAT:u32:1|Pool:D3DPOOL:i32:1|ppTexture:IDirect3DTexture8**:ptr:1
+IDirect3DDevice8	21	CreateVolumeTexture	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Width:UINT:u32:1|Height:UINT:u32:1|Depth:UINT:u32:1|Levels:UINT:u32:1|Usage:DWORD:u32:1|Format:D3DFORMAT:u32:1|Pool:D3DPOOL:i32:1|ppVolumeTexture:IDirect3DVolumeTexture8**:ptr:1
+IDirect3DDevice8	22	CreateCubeTexture	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|EdgeLength:UINT:u32:1|Levels:UINT:u32:1|Usage:DWORD:u32:1|Format:D3DFORMAT:u32:1|Pool:D3DPOOL:i32:1|ppCubeTexture:IDirect3DCubeTexture8**:ptr:1
+IDirect3DDevice8	23	CreateVertexBuffer	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Length:UINT:u32:1|Usage:DWORD:u32:1|FVF:DWORD:u32:1|Pool:D3DPOOL:i32:1|ppVertexBuffer:IDirect3DVertexBuffer8**:ptr:1
+IDirect3DDevice8	24	CreateIndexBuffer	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Length:UINT:u32:1|Usage:DWORD:u32:1|Format:D3DFORMAT:u32:1|Pool:D3DPOOL:i32:1|ppIndexBuffer:IDirect3DIndexBuffer8**:ptr:1
+IDirect3DDevice8	25	CreateRenderTarget	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Width:UINT:u32:1|Height:UINT:u32:1|Format:D3DFORMAT:u32:1|MultiSample:D3DMULTISAMPLE_TYPE:i32:1|Lockable:BOOL:i32:1|ppSurface:IDirect3DSurface8**:ptr:1
+IDirect3DDevice8	26	CreateDepthStencilSurface	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Width:UINT:u32:1|Height:UINT:u32:1|Format:D3DFORMAT:u32:1|MultiSample:D3DMULTISAMPLE_TYPE:i32:1|ppSurface:IDirect3DSurface8**:ptr:1
+IDirect3DDevice8	27	CreateImageSurface	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Width:UINT:u32:1|Height:UINT:u32:1|Format:D3DFORMAT:u32:1|ppSurface:IDirect3DSurface8**:ptr:1
+IDirect3DDevice8	28	CopyRects	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|src_surface:IDirect3DSurface8*:ptr:1|src_rects:const RECT*:ptr:1|rect_count:UINT:u32:1|dst_surface:IDirect3DSurface8*:ptr:1|dst_points:const POINT*:ptr:1
+IDirect3DDevice8	29	UpdateTexture	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pSourceTexture:IDirect3DBaseTexture8*:ptr:1|pDestinationTexture:IDirect3DBaseTexture8*:ptr:1
+IDirect3DDevice8	30	GetFrontBuffer	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pDestSurface:IDirect3DSurface8*:ptr:1
+IDirect3DDevice8	31	SetRenderTarget	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pRenderTarget:IDirect3DSurface8*:ptr:1|pNewZStencil:IDirect3DSurface8*:ptr:1
+IDirect3DDevice8	32	GetRenderTarget	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|ppRenderTarget:IDirect3DSurface8**:ptr:1
+IDirect3DDevice8	33	GetDepthStencilSurface	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|ppZStencilSurface:IDirect3DSurface8**:ptr:1
+IDirect3DDevice8	34	BeginScene	i32	HRESULT	this:IDirect3DDevice8*:ptr:1
+IDirect3DDevice8	35	EndScene	i32	HRESULT	this:IDirect3DDevice8*:ptr:1
+IDirect3DDevice8	36	Clear	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|rect_count:DWORD:u32:1|rects:const D3DRECT*:ptr:1|flags:DWORD:u32:1|color:D3DCOLOR:u32:1|z:float:f32:1|stencil:DWORD:u32:1
+IDirect3DDevice8	37	SetTransform	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|state:D3DTRANSFORMSTATETYPE:i32:1|matrix:const D3DMATRIX*:ptr:1
+IDirect3DDevice8	38	GetTransform	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|State:D3DTRANSFORMSTATETYPE:i32:1|pMatrix:D3DMATRIX*:ptr:1
+IDirect3DDevice8	39	MultiplyTransform	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|state:D3DTRANSFORMSTATETYPE:i32:1|matrix:const D3DMATRIX*:ptr:1
+IDirect3DDevice8	40	SetViewport	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|viewport:const D3DVIEWPORT8*:ptr:1
+IDirect3DDevice8	41	GetViewport	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pViewport:D3DVIEWPORT8*:ptr:1
+IDirect3DDevice8	42	SetMaterial	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|material:const D3DMATERIAL8*:ptr:1
+IDirect3DDevice8	43	GetMaterial	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pMaterial:D3DMATERIAL8*:ptr:1
+IDirect3DDevice8	44	SetLight	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|index:DWORD:u32:1|light:const D3DLIGHT8*:ptr:1
+IDirect3DDevice8	45	GetLight	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Index:DWORD:u32:1|pLight:D3DLIGHT8*:ptr:1
+IDirect3DDevice8	46	LightEnable	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Index:DWORD:u32:1|Enable:BOOL:i32:1
+IDirect3DDevice8	47	GetLightEnable	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Index:DWORD:u32:1|pEnable:BOOL*:ptr:1
+IDirect3DDevice8	48	SetClipPlane	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|index:DWORD:u32:1|plane:const float*:ptr:1
+IDirect3DDevice8	49	GetClipPlane	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Index:DWORD:u32:1|pPlane:float*:ptr:1
+IDirect3DDevice8	50	SetRenderState	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|State:D3DRENDERSTATETYPE:i32:1|Value:DWORD:u32:1
+IDirect3DDevice8	51	GetRenderState	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|State:D3DRENDERSTATETYPE:i32:1|pValue:DWORD*:ptr:1
+IDirect3DDevice8	52	BeginStateBlock	i32	HRESULT	this:IDirect3DDevice8*:ptr:1
+IDirect3DDevice8	53	EndStateBlock	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pToken:DWORD*:ptr:1
+IDirect3DDevice8	54	ApplyStateBlock	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Token:DWORD:u32:1
+IDirect3DDevice8	55	CaptureStateBlock	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Token:DWORD:u32:1
+IDirect3DDevice8	56	DeleteStateBlock	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Token:DWORD:u32:1
+IDirect3DDevice8	57	CreateStateBlock	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Type:D3DSTATEBLOCKTYPE:i32:1|pToken:DWORD*:ptr:1
+IDirect3DDevice8	58	SetClipStatus	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|clip_status:const D3DCLIPSTATUS8*:ptr:1
+IDirect3DDevice8	59	GetClipStatus	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pClipStatus:D3DCLIPSTATUS8*:ptr:1
+IDirect3DDevice8	60	GetTexture	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Stage:DWORD:u32:1|ppTexture:IDirect3DBaseTexture8**:ptr:1
+IDirect3DDevice8	61	SetTexture	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Stage:DWORD:u32:1|pTexture:IDirect3DBaseTexture8*:ptr:1
+IDirect3DDevice8	62	GetTextureStageState	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Stage:DWORD:u32:1|Type:D3DTEXTURESTAGESTATETYPE:i32:1|pValue:DWORD*:ptr:1
+IDirect3DDevice8	63	SetTextureStageState	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Stage:DWORD:u32:1|Type:D3DTEXTURESTAGESTATETYPE:i32:1|Value:DWORD:u32:1
+IDirect3DDevice8	64	ValidateDevice	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pNumPasses:DWORD*:ptr:1
+IDirect3DDevice8	65	GetInfo	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|DevInfoID:DWORD:u32:1|pDevInfoStruct:void*:ptr:1|DevInfoStructSize:DWORD:u32:1
+IDirect3DDevice8	66	SetPaletteEntries	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|palette_idx:UINT:u32:1|entries:const PALETTEENTRY*:ptr:1
+IDirect3DDevice8	67	GetPaletteEntries	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|PaletteNumber:UINT:u32:1|pEntries:PALETTEENTRY*:ptr:1
+IDirect3DDevice8	68	SetCurrentTexturePalette	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|PaletteNumber:UINT:u32:1
+IDirect3DDevice8	69	GetCurrentTexturePalette	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|PaletteNumber:UINT*:ptr:1
+IDirect3DDevice8	70	DrawPrimitive	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|PrimitiveType:D3DPRIMITIVETYPE:i32:1|StartVertex:UINT:u32:1|PrimitiveCount:UINT:u32:1
+IDirect3DDevice8	71	DrawIndexedPrimitive	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|PrimitiveType:D3DPRIMITIVETYPE:i32:1|minIndex:UINT:u32:1|NumVertices:UINT:u32:1|startIndex:UINT:u32:1|primCount:UINT:u32:1
+IDirect3DDevice8	72	DrawPrimitiveUP	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|primitive_type:D3DPRIMITIVETYPE:i32:1|primitive_count:UINT:u32:1|data:const void*:ptr:1|stride:UINT:u32:1
+IDirect3DDevice8	73	DrawIndexedPrimitiveUP	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|primitive_type:D3DPRIMITIVETYPE:i32:1|min_vertex_idx:UINT:u32:1|vertex_count:UINT:u32:1|primitive_count:UINT:u32:1|index_data:const void*:ptr:1|index_format:D3DFORMAT:u32:1|data:const void*:ptr:1|stride:UINT:u32:1
+IDirect3DDevice8	74	ProcessVertices	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|SrcStartIndex:UINT:u32:1|DestIndex:UINT:u32:1|VertexCount:UINT:u32:1|pDestBuffer:IDirect3DVertexBuffer8*:ptr:1|Flags:DWORD:u32:1
+IDirect3DDevice8	75	CreateVertexShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|declaration:const DWORD*:ptr:1|byte_code:const DWORD*:ptr:1|shader:DWORD*:ptr:1|usage:DWORD:u32:1
+IDirect3DDevice8	76	SetVertexShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:DWORD:u32:1
+IDirect3DDevice8	77	GetVertexShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pHandle:DWORD*:ptr:1
+IDirect3DDevice8	78	DeleteVertexShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:DWORD:u32:1
+IDirect3DDevice8	79	SetVertexShaderConstant	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|reg_idx:DWORD:u32:1|data:const void*:ptr:1|count:DWORD:u32:1
+IDirect3DDevice8	80	GetVertexShaderConstant	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Register:DWORD:u32:1|pConstantData:void*:ptr:1|ConstantCount:DWORD:u32:1
+IDirect3DDevice8	81	GetVertexShaderDeclaration	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:DWORD:u32:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DDevice8	82	GetVertexShaderFunction	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:DWORD:u32:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DDevice8	83	SetStreamSource	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|StreamNumber:UINT:u32:1|pStreamData:IDirect3DVertexBuffer8*:ptr:1|Stride:UINT:u32:1
+IDirect3DDevice8	84	GetStreamSource	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|StreamNumber:UINT:u32:1|ppStreamData:IDirect3DVertexBuffer8**:ptr:1|pStride:UINT*:ptr:1
+IDirect3DDevice8	85	SetIndices	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pIndexData:IDirect3DIndexBuffer8*:ptr:1|BaseVertexIndex:UINT:u32:1
+IDirect3DDevice8	86	GetIndices	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|ppIndexData:IDirect3DIndexBuffer8**:ptr:1|pBaseVertexIndex:UINT*:ptr:1
+IDirect3DDevice8	87	CreatePixelShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|byte_code:const DWORD*:ptr:1|shader:DWORD*:ptr:1
+IDirect3DDevice8	88	SetPixelShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:DWORD:u32:1
+IDirect3DDevice8	89	GetPixelShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|pHandle:DWORD*:ptr:1
+IDirect3DDevice8	90	DeletePixelShader	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:DWORD:u32:1
+IDirect3DDevice8	91	SetPixelShaderConstant	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|reg_idx:DWORD:u32:1|data:const void*:ptr:1|count:DWORD:u32:1
+IDirect3DDevice8	92	GetPixelShaderConstant	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Register:DWORD:u32:1|pConstantData:void*:ptr:1|ConstantCount:DWORD:u32:1
+IDirect3DDevice8	93	GetPixelShaderFunction	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:DWORD:u32:1|pData:void*:ptr:1|pSizeOfData:DWORD*:ptr:1
+IDirect3DDevice8	94	DrawRectPatch	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|handle:UINT:u32:1|segment_count:const float*:ptr:1|patch_info:const D3DRECTPATCH_INFO*:ptr:1
+IDirect3DDevice8	95	DrawTriPatch	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|handle:UINT:u32:1|segment_count:const float*:ptr:1|patch_info:const D3DTRIPATCH_INFO*:ptr:1
+IDirect3DDevice8	96	DeletePatch	i32	HRESULT	this:IDirect3DDevice8*:ptr:1|Handle:UINT:u32:1

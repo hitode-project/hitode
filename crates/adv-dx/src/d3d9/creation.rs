@@ -117,7 +117,7 @@ fn parameters(
     }
 }
 #[win32(d3d9, name = "IDirect3DDevice9::SetSoftwareVertexProcessing", level = implement)]
-fn set_software(env: &mut Env<'_>, this: GuestPtr<()>, software: i32) -> u32 {
+pub(super) fn set_software(env: &mut Env<'_>, this: GuestPtr<()>, software: i32) -> u32 {
     let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
         return INVALID;
     };
@@ -210,7 +210,7 @@ fn create_cube_texture(
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::ProcessVertices", level = implement)]
-fn process_vertices(
+pub(super) fn process_vertices(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     _src_start: u32,

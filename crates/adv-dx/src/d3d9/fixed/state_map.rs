@@ -6,16 +6,65 @@ use adv_device::surface::Rect;
 pub(in crate::d3d9) const RULES: core_fixed::Rules = core_fixed::Rules {
     color_key_mask: None,
     uncapped_op: None,
-    integer_zbias: false,
+    zbias_scale: None,
     round_points: false,
     line_last_pixel: None,
 };
 
-pub(in crate::d3d9) fn defaults(width: u32, height: u32) -> Fixed {
-    core_fixed::defaults(width, height)
+/// The rules a device's draws lower with: Direct3D 8 devices step ZBIAS in
+/// units of their bound depth format.
+pub(in crate::d3d9) fn rules(hot: &HotDevice) -> core_fixed::Rules {
+    core_fixed::Rules {
+        zbias_scale: hot.zbias_scale,
+        ..RULES
+    }
 }
 
-pub(super) fn render(state: i32, value: u32) -> Result<Setting, u32> {
+pub(in crate::d3d9) fn defaults(dialect: Dialect, width: u32, height: u32) -> Fixed {
+    let mut state = core_fixed::defaults(width, height);
+    if dialect == Dialect::D3D8 {
+        for (slot, value) in [
+            (Render::LinePattern, 0),
+            (Render::ZVisible, 0),
+            (Render::EdgeAntialias, 0),
+            (Render::ZBias, 0),
+            (Render::PatchSegments, 1f32.to_bits()),
+            (Render::PointSizeMin, 0),
+        ] {
+            state.apply(Setting::Render(slot, value));
+        }
+    }
+    state
+}
+
+/// The render states Direct3D 9 retired or narrowed, as Direct3D 8 sets them.
+fn retired_render(state: i32, value: u32) -> Option<Result<Setting, u32>> {
+    let (slot, valid) = match state {
+        // D3DLINEPATTERN with a zero repeat factor draws solid lines.
+        10 if value & 0xffff == 0 => (Render::LinePattern, true),
+        10 => return Some(Err(UNAVAILABLE)),
+        30 | 40 if value == 1 => return Some(Err(UNAVAILABLE)),
+        30 => (Render::ZVisible, value == 0),
+        40 => (Render::EdgeAntialias, value == 0),
+        47 => (Render::ZBias, value <= 16),
+        164 => (Render::PatchSegments, f32::from_bits(value) >= 1.),
+        // Direct3D 8 starts POINTSIZE_MIN at 0, which Direct3D 9 refuses.
+        155 => (Render::PointSizeMin, f32::from_bits(value) >= 0.),
+        _ => return None,
+    };
+    Some(if valid {
+        Ok(Setting::Render(slot, value))
+    } else {
+        Err(INVALID)
+    })
+}
+
+pub(in crate::d3d9) fn render(dialect: Dialect, state: i32, value: u32) -> Result<Setting, u32> {
+    if dialect == Dialect::D3D8
+        && let Some(setting) = retired_render(state, value)
+    {
+        return setting;
+    }
     let valid = match state {
         8 => match value {
             3 => true,
@@ -77,9 +126,31 @@ pub(super) fn render(state: i32, value: u32) -> Result<Setting, u32> {
     Ok(Setting::Render(Render::from_raw(state).unwrap(), value))
 }
 
-pub(super) fn stage(stage: u32, kind: i32, value: u32) -> Result<Setting, u32> {
+/// Direct3D 8 texture stage states that Direct3D 9 made sampler states.
+fn stage_sampler(dialect: Dialect, kind: i32) -> Option<i32> {
+    if dialect != Dialect::D3D8 {
+        return None;
+    }
+    Some(match kind {
+        13 => 1,              // ADDRESSU
+        14 => 2,              // ADDRESSV
+        25 => 3,              // ADDRESSW
+        15..=21 => kind - 11, // BORDERCOLOR through MAXANISOTROPY
+        _ => return None,
+    })
+}
+
+pub(in crate::d3d9) fn stage(
+    dialect: Dialect,
+    stage: u32,
+    kind: i32,
+    value: u32,
+) -> Result<Setting, u32> {
     if stage >= 8 {
         return Err(INVALID);
+    }
+    if let Some(kind) = stage_sampler(dialect, kind) {
+        return sampler(stage, kind, value);
     }
     if matches!(kind, 7..=10 | 22 | 23) {
         return Ok(Setting::StageRegister(
@@ -243,21 +314,26 @@ pub(in crate::d3d9) fn to_scissor(r: Rect) -> RECT {
 
 pub(in crate::d3d9) fn apply_render(
     f: &mut CachedFixed,
+    dialect: Dialect,
     state: i32,
     value: u32,
 ) -> Result<bool, u32> {
-    Ok(f.state_mut().apply(render(state, value)?).changed)
+    Ok(f.state_mut().apply(render(dialect, state, value)?).changed)
 }
 
+/// Apply a texture stage state, returning the class it changed: a Direct3D 8
+/// sampler state changes the sampler class rather than the stage class.
 pub(in crate::d3d9) fn apply_stage(
     f: &mut CachedFixed,
+    dialect: Dialect,
     stage: u32,
     kind: i32,
     value: u32,
-) -> Result<bool, u32> {
-    Ok(f.state_mut()
-        .apply(self::stage(stage, kind, value)?)
-        .changed)
+) -> Result<Option<usize>, u32> {
+    let change = f
+        .state_mut()
+        .apply(self::stage(dialect, stage, kind, value)?);
+    Ok(change.changed.then(|| change.slot.class()))
 }
 
 pub(in crate::d3d9) fn apply_sampler(
@@ -283,9 +359,17 @@ pub(in crate::d3d9) fn apply_scissor(f: &mut CachedFixed, rect: RECT) -> Result<
     Ok(f.state_mut().apply(scissor(rect)?).changed)
 }
 
-pub(in crate::d3d9) fn stage_value(f: &Fixed, stage: u32, kind: i32) -> Option<u32> {
+pub(in crate::d3d9) fn stage_value(
+    f: &Fixed,
+    dialect: Dialect,
+    stage: u32,
+    kind: i32,
+) -> Option<u32> {
     if stage >= 8 {
         return None;
+    }
+    if let Some(kind) = stage_sampler(dialect, kind) {
+        return sampler_value(f, stage, kind);
     }
     let states = if stage != 0 || matches!(kind, 7..=10 | 22 | 23) {
         &f.stage_slots[stage as usize]

@@ -76,6 +76,8 @@ pub(super) struct HotDevice {
     pub(super) pixel_shader_ptr: u32,
     pub(super) texture_ptrs: [u32; 20],
     pub(super) texture_clean: u32,
+    /// Depth each Direct3D 8 ZBIAS step moves, from the bound depth format.
+    pub(super) zbias_scale: Option<f32>,
     /// Unavailable options already reported by the full handler.
     pub(super) reported: rustc_hash::FxHashSet<[u32; 4]>,
 }
@@ -103,6 +105,7 @@ impl HotDevice {
             pixel_shader_ptr: 0,
             texture_ptrs: [0; 20],
             texture_clean: 0,
+            zbias_scale: None,
             reported: Default::default(),
         };
         hot.refresh_all();
@@ -120,7 +123,7 @@ impl HotDevice {
                 self.buffers.streams.map(|s| (s.buffer, s.offset, s.stride)),
                 self.buffers.frequencies,
             )),
-            11 => hash(self.buffers.indices),
+            11 => hash((self.buffers.indices, self.buffers.base_vertex)),
             12 => hash((self.texture, self.shaders.textures)),
             13 => self.shaders.vertex_constants.fingerprint(),
             14 => self.shaders.pixel_constants.fingerprint(),
@@ -245,12 +248,31 @@ fn write_f32s<M: Mem, const N: usize>(
 }
 
 body!(pub(super) SET_RENDER = set_render, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
-fn set_render<M: Mem>(mem: &mut M, [this, state, value, ..]: [u32; 7]) -> Result<Ret, Stop> {
+fn set_render<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    set_render_in(mem, args, Dialect::D3D9)
+}
+body!(pub(super) SET_RENDER8 = set_render8, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
+fn set_render8<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    // SOFTWAREVERTEXPROCESSING is device creation state, not fixed state.
+    if args[1] == SOFTWARE_VERTEX_PROCESSING {
+        return Err(Stop::Guest);
+    }
+    set_render_in(mem, args, Dialect::D3D8)
+}
+/// D3DRS_SOFTWAREVERTEXPROCESSING, which Direct3D 9 made a device method.
+pub(super) const SOFTWARE_VERTEX_PROCESSING: u32 = 153;
+/// D3DRS_DEBUGMONITORTOKEN, which Direct3D 8 reads without an answer.
+pub(super) const DEBUG_MONITOR_TOKEN: u32 = 165;
+fn set_render_in<M: Mem>(
+    mem: &mut M,
+    [this, state, value, ..]: [u32; 7],
+    dialect: Dialect,
+) -> Result<Ret, Stop> {
     with_device_mut(mem, this, |hot| {
         if hot.recording {
             return Err(Stop::Guest);
         }
-        match fixed::apply_render(&mut hot.fixed, state as i32, value) {
+        match fixed::apply_render(&mut hot.fixed, dialect, state as i32, value) {
             Ok(changed) => {
                 if changed {
                     hot.touch(0);
@@ -281,19 +303,37 @@ fn get_render<M: Mem>(mem: &mut M, [this, state, output, ..]: [u32; 7]) -> Resul
         None => Ok(INVALID.into()),
     }
 }
+body!(pub(super) GET_RENDER8 = get_render8, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
+fn get_render8<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    if matches!(args[1], SOFTWARE_VERTEX_PROCESSING | DEBUG_MONITOR_TOKEN) {
+        return Err(Stop::Guest);
+    }
+    get_render(mem, args)
+}
 
 body!(pub(super) SET_STAGE = set_stage, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2), Input::Stack(3)], outputs: EAX, pop: 16);
-fn set_stage<M: Mem>(mem: &mut M, [this, stage, kind, value, ..]: [u32; 7]) -> Result<Ret, Stop> {
+fn set_stage<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    set_stage_in(mem, args, Dialect::D3D9)
+}
+body!(pub(super) SET_STAGE8 = set_stage8, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2), Input::Stack(3)], outputs: EAX, pop: 16);
+fn set_stage8<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    set_stage_in(mem, args, Dialect::D3D8)
+}
+fn set_stage_in<M: Mem>(
+    mem: &mut M,
+    [this, stage, kind, value, ..]: [u32; 7],
+    dialect: Dialect,
+) -> Result<Ret, Stop> {
     with_device_mut(mem, this, |hot| {
         if hot.recording {
             return Err(Stop::Guest);
         }
-        match fixed::apply_stage(&mut hot.fixed, stage, kind as i32, value) {
-            Ok(changed) => {
-                if changed {
-                    hot.touch(1);
+        match fixed::apply_stage(&mut hot.fixed, dialect, stage, kind as i32, value) {
+            Ok(class) => {
+                if let Some(class) = class {
+                    hot.touch(class);
                 }
-                Ok((0u32.into(), changed))
+                Ok((0u32.into(), class.is_some()))
             }
             Err(code) => reject(hot, [1, stage, kind, value], code),
         }
@@ -301,9 +341,20 @@ fn set_stage<M: Mem>(mem: &mut M, [this, stage, kind, value, ..]: [u32; 7]) -> R
 }
 
 body!(pub(super) GET_STAGE = get_stage, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2), Input::Stack(3)], outputs: EAX, pop: 16);
-fn get_stage<M: Mem>(mem: &mut M, [this, stage, kind, output, ..]: [u32; 7]) -> Result<Ret, Stop> {
+fn get_stage<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    get_stage_in(mem, args, Dialect::D3D9)
+}
+body!(pub(super) GET_STAGE8 = get_stage8, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2), Input::Stack(3)], outputs: EAX, pop: 16);
+fn get_stage8<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
+    get_stage_in(mem, args, Dialect::D3D8)
+}
+fn get_stage_in<M: Mem>(
+    mem: &mut M,
+    [this, stage, kind, output, ..]: [u32; 7],
+    dialect: Dialect,
+) -> Result<Ret, Stop> {
     let value = with_device(mem, this, |hot| {
-        Ok(fixed::stage_value(&hot.fixed, stage, kind as i32))
+        Ok(fixed::stage_value(&hot.fixed, dialect, stage, kind as i32))
     })?;
     match value {
         Some(value) => write_u32(mem, output, value),
@@ -753,6 +804,15 @@ fn set_stream_source<M: Mem>(
     })
 }
 
+body!(pub(super) SET_STREAM_SOURCE8 = set_stream_source8, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2), Input::Stack(3)], outputs: EAX, pop: 16);
+/// Direct3D 8 streams have no offset.
+fn set_stream_source8<M: Mem>(
+    mem: &mut M,
+    [this, stream, pointer, stride, ..]: [u32; 7],
+) -> Result<Ret, Stop> {
+    set_stream_source(mem, [this, stream, pointer, 0, stride, 0, 0])
+}
+
 body!(pub(super) SET_STREAM_SOURCE_FREQ = set_stream_source_freq, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
 fn set_stream_source_freq<M: Mem>(
     mem: &mut M,
@@ -795,6 +855,17 @@ body!(pub(super) SET_INDICES = set_indices, inputs: &[Input::Stack(0), Input::St
 fn set_indices<M: Mem>(mem: &mut M, [this, pointer, ..]: [u32; 7]) -> Result<Ret, Stop> {
     with_device(mem, this, |hot| {
         if hot.recording || pointer != hot.indices_ptr {
+            Err(Stop::Guest)
+        } else {
+            Ok(0u32.into())
+        }
+    })
+}
+
+body!(pub(super) SET_INDICES8 = set_indices8, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
+fn set_indices8<M: Mem>(mem: &mut M, [this, pointer, base, ..]: [u32; 7]) -> Result<Ret, Stop> {
+    with_device(mem, this, |hot| {
+        if hot.recording || pointer != hot.indices_ptr || base != hot.buffers.base_vertex {
             Err(Stop::Guest)
         } else {
             Ok(0u32.into())
@@ -870,6 +941,10 @@ fn stateblock_apply<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
 pub(super) fn lookup(method: &str) -> Option<adv_cpu::body::DirectBody> {
     Some(match method {
         "IDirect3DDevice9::SetRenderState" => SET_RENDER.direct,
+        "IDirect3DDevice8::SetRenderState" => SET_RENDER8.direct,
+        "IDirect3DDevice8::GetRenderState" => GET_RENDER8.direct,
+        "IDirect3DDevice8::SetTextureStageState" => SET_STAGE8.direct,
+        "IDirect3DDevice8::GetTextureStageState" => GET_STAGE8.direct,
         "IDirect3DDevice9::GetRenderState" => GET_RENDER.direct,
         "IDirect3DDevice9::SetTextureStageState" => SET_STAGE.direct,
         "IDirect3DDevice9::GetTextureStageState" => GET_STAGE.direct,
@@ -902,6 +977,8 @@ pub(super) fn lookup(method: &str) -> Option<adv_cpu::body::DirectBody> {
         "IDirect3DDevice9::SetPixelShader" => SET_PIXEL_SHADER.direct,
         "IDirect3DDevice9::SetVertexDeclaration" => SET_VERTEX_DECLARATION.direct,
         "IDirect3DDevice9::SetStreamSource" => SET_STREAM_SOURCE.direct,
+        "IDirect3DDevice8::SetStreamSource" => SET_STREAM_SOURCE8.direct,
+        "IDirect3DDevice8::SetIndices" => SET_INDICES8.direct,
         "IDirect3DDevice9::SetStreamSourceFreq" => SET_STREAM_SOURCE_FREQ.direct,
         "IDirect3DDevice9::GetStreamSourceFreq" => GET_STREAM_SOURCE_FREQ.direct,
         "IDirect3DDevice9::SetIndices" => SET_INDICES.direct,

@@ -73,13 +73,17 @@ Its scoped supplement preserves two GUID pointers and a BOOL result.
 
 ## Graphics declarations and capability data
 
-`com.tsv` includes the Direct3D 1–7, DXGI, Direct3D 10.1 and Direct3D 11.2 slots.
+`com.tsv` includes the Direct3D 1–8, DXGI, Direct3D 10.1 and Direct3D 11.2 slots.
 DXGI includes factory slots through Factory7, adapter slots through Adapter4
 and output slots through Output6.
 `gfx-iids.rs`, `structs.rs` and `constants.tsv` project interface IDs, x86 record
 layouts, enums and numeric D3D11 limits. The legacy COM declarations and legacy
 enum spellings come from the pinned SDK headers. To check them, run
 `python3 tools/abi/generate_d3d7.py <SDK-um> --check` with the x86 MinGW tools.
+The Windows SDK no longer ships `d3d8.h`, so the Direct3D 8 slots and interface
+IDs come from the pinned mingw-w64 header instead:
+`python3 tools/abi/generate_d3d8.py <mingw-w64 i686-w64-mingw32/include> --check`.
+Each script owns its marked section of `sdk-com-input.tsv` and `gfx-iids-input.tsv`.
 
 `generate.ps1 -Winmd <winmd> -LayoutProbe <source.c>` writes the x86 layout probe.
 Compile it with `python3 tools/abi/check_gfx_layout.py --compile <source.c> <SDK-um> <exe>`.
