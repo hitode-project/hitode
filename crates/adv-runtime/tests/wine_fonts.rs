@@ -563,7 +563,7 @@ fn font_loading_and_drawing_timings() {
     );
 }
 
-// spec: WINE-UNIX-6, WINE-UNIX-7, DEV-FONT-1
+// spec: WINE-UNIX-6, WINE-UNIX-7, WINE-SES-5, DEV-FONT-1
 #[test]
 fn directwrite_uses_the_host_cff_glyphs_without_freetype() {
     let Some((bytes, _, _, stats)) = probe("font-dwrite", false) else {

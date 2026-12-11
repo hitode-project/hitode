@@ -21,6 +21,16 @@ int main(void){
  IDWriteFactory *factory=0;IDWriteFontFile *file=0;IDWriteFontFace *face=0;IDWriteGlyphRunAnalysis *analysis=0;
  WCHAR path[MAX_PATH];GetFullPathNameW(L"cff.otf",MAX_PATH,path,0);
  if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED,&IID_IDWriteFactory,(IUnknown**)&factory)))return 1;
+ IDWriteFontCollection *system_fonts;
+ if (FAILED(IDWriteFactory_GetSystemFontCollection(factory, &system_fonts, FALSE))) return 19;
+ const WCHAR *names[] = {L"ADV Japanese CFF Fixture", L"MS Gothic"};
+ for (UINT i = 0; i < ARRAYSIZE(names); ++i) {
+     UINT32 index;
+     BOOL exists;
+     if (FAILED(IDWriteFontCollection_FindFamilyName(system_fonts, names[i], &index, &exists)) || !exists)
+         return 20 + i;
+ }
+ IDWriteFontCollection_Release(system_fonts);
  if(FAILED(IDWriteFactory_CreateFontFileReference(factory,path,0,&file)))return 2;
  BOOL supported=FALSE;DWRITE_FONT_FILE_TYPE ft;DWRITE_FONT_FACE_TYPE type;UINT32 count=0;
  if(FAILED(IDWriteFontFile_Analyze(file,&supported,&ft,&type,&count))||!supported)return 3;

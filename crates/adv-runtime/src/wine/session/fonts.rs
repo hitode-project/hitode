@@ -2,6 +2,8 @@
 use super::*;
 use adv_device::text::{FontReplacements, Text};
 
+const SYSTEM_FONTS: &str = r"\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+
 struct Names(BTreeMap<String, String>);
 
 // Wine 11's NtGdiHfontCreate accepts LOGFONTW, ENUMLOGFONTEXW and
@@ -70,6 +72,7 @@ pub(super) struct Fonts {
     directories: Option<Vec<PathBuf>>,
     windows: PathBuf,
     resources: Vec<Vec<u8>>,
+    files: Vec<String>,
     overrides: crate::FontOverrides,
     locale: u32,
     saved: Vec<SavedSetting>,
@@ -98,7 +101,7 @@ impl Catalog {
     pub fn prepare(
         &mut self,
         config: &Config<'_>,
-        _drive: &Path,
+        prefix: &Path,
         options: &SessionOptions,
     ) -> Result<Fonts, String> {
         let directories: Option<Vec<PathBuf>> = (config.fonts != HOST_FONTS).then(|| {
@@ -121,10 +124,18 @@ impl Catalog {
             self.fonts.insert(key, catalog.clone());
             catalog
         };
+        let dosdevices = prefix.join("dosdevices");
+        let files = catalog
+            .files
+            .iter()
+            .chain(&options.font_files)
+            .map(|path| adv_nt::path::nt_name(&dosdevices, path).replacen(r"\??\", r"\\?\", 1))
+            .collect();
         Ok(Fonts {
             directories,
             windows,
             resources: crate::font::read_resources(&options.font_files)?,
+            files,
             overrides: options.fonts.clone(),
             locale: config.locale,
             saved: Vec::new(),
@@ -155,7 +166,37 @@ impl Fonts {
         Ok(())
     }
     pub fn install(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
-        self.configure(machine)
+        self.configure(machine)?;
+        // spec: WINE-SES-5
+        // DirectWrite builds its system collection from these registry values.
+        // Native GDI already has the catalog and does not read them.
+        machine
+            .visit_context(None, |env| {
+                for (index, file) in self.files.iter().enumerate() {
+                    let name = format!("Hitode Font {index} (TrueType)");
+                    self.saved.push(SavedSetting {
+                        key: SYSTEM_FONTS.into(),
+                        value: adv_nt::registry::platform_value(env, SYSTEM_FONTS, &name)?,
+                        name: name.clone(),
+                    });
+                    adv_nt::registry::set_volatile_string(env, SYSTEM_FONTS, &name, file)?;
+                }
+                let user = adv_nt::environment::user_key(env)?;
+                let key = format!(r"{user}\Software\Wine\Fonts\Replacements");
+                for (aliases, targets) in &self.catalog.families {
+                    for alias in aliases {
+                        self.saved.push(SavedSetting {
+                            key: key.clone(),
+                            name: alias.clone(),
+                            value: adv_nt::registry::platform_value(env, &key, alias)?,
+                        });
+                        adv_nt::registry::set_volatile_multi_string(env, &key, alias, targets)?;
+                    }
+                }
+                Ok::<_, adv_nt::status::Error>(())
+            })
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("DirectWrite system fonts: {e:?}"))
     }
     pub fn apply(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
         if self.overrides.families.is_empty() && self.overrides.antialiased.is_none() {
