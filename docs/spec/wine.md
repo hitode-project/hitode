@@ -507,7 +507,7 @@ Other windows follow WINE-GFX-10.
 **Rule**: When win32u starts explorer for its desktop, the process MUST NOT start. A new thread that skips the loader MUST instead create the desktop and message windows as explorer's desktop thread does, then dispatch their messages. The caller MUST return once the desktop is shown over the virtual screen, and showing it MUST NOT activate it.
 **Verification**: Test
 
-The desktop then answers sent messages whatever the process's own threads do, and no DLL sees its thread attach. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. The first window the process activates receives `WM_ACTIVATEAPP`.
+The desktop then answers sent messages whatever the process's own threads do, and no DLL sees its thread attach. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 

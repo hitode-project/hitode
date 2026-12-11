@@ -64,6 +64,8 @@ const GET_VIRTUAL_SCREEN_RECT: u32 = 8;
 const EVENT_ALL_ACCESS: u32 = 0x1f_0003;
 const THREAD_ALL_ACCESS: u32 = 0x1f_ffff;
 const CURRENT_PROCESS: u32 = 0xffff_ffff;
+/// `WaitAny` for NtWaitForMultipleObjects.
+const WAIT_ANY: u32 = 1;
 
 /// What win32u last reported about a window.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -379,10 +381,15 @@ struct DesktopThread(u32);
 const PEB_LOADER_LOCK: u32 = 0xa0;
 const CRITICAL_SECTION_OWNER: u32 = 0xc;
 
-/// The loader lock the thread asking for the desktop holds, by address and
-/// that thread's id, lent to the desktop thread until the desktop exists.
-#[derive(Default)]
-struct LoaderLockLoan(Option<(u32, u32)>);
+/// The block the thread asking for the desktop shares with the desktop
+/// thread, as the thread's parameter: the event the desktop thread sets once
+/// the desktop is shown, the desktop thread's handle, then the loader lock the
+/// asker lends it and the asker's id, both zero when it holds none. The
+/// event and thread handles are the wait's handle array.
+const START_EVENT: u32 = 0;
+const START_THREAD: u32 = 4;
+const START_LOCK: u32 = 8;
+const START_OWNER: u32 = 12;
 
 /// The loader lock's address when the calling thread holds it, with its id.
 fn held_loader_lock(env: &mut Env<'_>) -> Option<(u32, u32)> {
@@ -405,37 +412,40 @@ pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
     let (Some(create_event), Some(create_thread), Some(wait), Some(close)) = (
         export("NtCreateEvent"),
         export("NtCreateThreadEx"),
-        export("NtWaitForSingleObject"),
+        export("NtWaitForMultipleObjects"),
         export("NtClose"),
     ) else {
         return Outcome::Fail(format!("{MODULE}: ntdll.dll is needed"));
     };
     let entry = env.ext.get::<DesktopThread>().0;
     let loan = held_loader_lock(env);
-    env.ext.insert(LoaderLockLoan(loan));
-    let handles = match crate::slot(env) {
-        Ok(handles) => handles,
+    let start = match crate::slot(env) {
+        Ok(start) => start,
         Err(error) => return Outcome::Fail(error),
     };
+    let (lock, owner) = loan.unwrap_or((0, 0));
+    if let Err(error) = crate::write_words(env, start, &[0, 0, lock, owner]) {
+        return Outcome::Fail(error);
+    }
     // A notification event, created unsignaled, that the desktop thread sets.
-    let event = [handles, EVENT_ALL_ACCESS, 0, 0, 0];
+    let event = [start + START_EVENT, EVENT_ALL_ACCESS, 0, 0, 0];
     Outcome::call(create_event, event, move |env, status| {
         if status.value() != 0 {
-            crate::free_slot(env, handles);
+            crate::free_slot(env, start);
             return then(env);
         }
-        let Ok(event) = env.cpu.read_u32(handles) else {
+        let Ok(event) = env.cpu.read_u32(start + START_EVENT) else {
             return Outcome::Fail(format!("{MODULE}: unreadable event handle"));
         };
         let flags = adv_nt::thread::THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
             | adv_nt::thread::THREAD_CREATE_FLAGS_SKIP_LOADER_INIT;
         let args = [
-            handles + 4,
+            start + START_THREAD,
             THREAD_ALL_ACCESS,
             0,
             CURRENT_PROCESS,
             entry,
-            event,
+            start,
             flags,
             0,
             0,
@@ -443,33 +453,45 @@ pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
             0,
         ];
         Outcome::call(create_thread, args, move |env, status| {
-            let thread = env.cpu.read_u32(handles + 4).unwrap_or(0);
-            crate::free_slot(env, handles);
-            let close_all = move |created: bool| {
-                Outcome::call(close, [event], move |env, _| {
-                    if !created {
-                        return then(env);
-                    }
+            if status.value() != 0 {
+                crate::free_slot(env, start);
+                return Outcome::call(close, [event], move |env, _| then(env));
+            }
+            let Ok(thread) = env.cpu.read_u32(start + START_THREAD) else {
+                return Outcome::Fail(format!("{MODULE}: unreadable thread handle"));
+            };
+            // Either the desktop is shown, or its thread ended without
+            // giving the lock back, which the asker then takes back itself.
+            let any = [2, start, WAIT_ANY, 0, 0];
+            Outcome::call(wait, any, move |env, woke| {
+                crate::free_slot(env, start);
+                if woke.value() == 1
+                    && let Some((lock, owner)) = loan
+                    && let Err(error) = env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
+                {
+                    return Outcome::Fail(format!("{MODULE}: {error}"));
+                }
+                Outcome::call(close, [event], move |_, _| {
                     Outcome::call(close, [thread], move |env, _| then(env))
                 })
-            };
-            if status.value() != 0 {
-                return close_all(false);
-            }
-            Outcome::call(wait, [event, 0, 0], move |_, _| close_all(true))
+            })
         })
     })
 }
 
-/// The desktop thread, given the event to set once the desktop exists: create
+/// The desktop thread, given the start block of its asker: create
 /// the desktop and message windows, show the desktop over the virtual screen,
 /// then dispatch their messages. The desktop is never a window this process
 /// activates, so showing it does not activate it: the first window the
 /// process activates then receives WM_ACTIVATEAPP, as it would coming from
 /// explorer's thread.
 fn desktop_thread(env: &mut Env<'_>) -> Outcome {
-    let event = env.arg(0);
-    let loan = env.ext.get_or_default::<LoaderLockLoan>().0.take();
+    let start = env.arg(0);
+    let words = [START_EVENT, START_LOCK, START_OWNER].map(|at| env.cpu.read_u32(start + at));
+    let [Ok(event), Ok(lock), Ok(owner)] = words else {
+        return Outcome::Fail(format!("{MODULE}: unreadable desktop start block"));
+    };
+    let loan = (lock != 0).then_some((lock, owner));
     if let Some((lock, _)) = loan {
         let tid = match adv_nt::server::current_tid(env) {
             Ok(tid) => tid,
