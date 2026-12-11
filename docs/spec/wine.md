@@ -941,6 +941,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
 Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances.
+A real-time source state query MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
 **Verification**: Test
 
 ### WINE-XAUDIO-7 Native reverb
