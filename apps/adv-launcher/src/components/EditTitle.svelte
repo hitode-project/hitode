@@ -133,19 +133,6 @@
     color: var(--fg3);
     letter-spacing: 0.04em;
   }
-  .input-wrap {
-    height: 40px;
-    padding: 0 12px;
-    border-radius: 10px;
-  }
-  .input-wrap:focus-within {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-  .input-wrap input {
-    font-size: 14px;
-    color: var(--fg);
-  }
   .error {
     margin: 0;
     padding: 8px 12px;

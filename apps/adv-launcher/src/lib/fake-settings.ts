@@ -80,6 +80,7 @@ export interface GameSetup {
   nativeCodepage: number;
   exes: string[];
   exe: string;
+  launchArguments?: Record<string, string>;
   discs: string[];
   fontFiles: string[];
   /** Per-game remembered audio level (0–100) and mute state. */

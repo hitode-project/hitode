@@ -78,6 +78,9 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .field { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: 8px; background: var(--field); color: var(--fg3); box-sizing: border-box; }
 .field input { all: unset; flex: 1; min-width: 0; font-size: 13px; color: var(--fg); }
 .field input::placeholder { color: var(--fg3); }
+.field.input-wrap { height: 40px; padding: 0 12px; border-radius: 10px; }
+.field.input-wrap:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.field.input-wrap input { font-size: 14px; }
 
 .pill { all: unset; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 8px; font-size: 13px; color: var(--fg2); cursor: pointer; }
 .pill:hover { background: var(--hover); }

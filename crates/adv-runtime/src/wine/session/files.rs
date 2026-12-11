@@ -326,10 +326,15 @@ pub(super) fn prepare(
     // window (WINE-SES-11).
     let script = options.program.is_some() && super::registry::is_script(Path::new(&image));
     let (command_line, start) = match &options.program {
-        None => (
-            image.rsplit('\\').next().unwrap_or_default().to_owned(),
-            directory.clone(),
-        ),
+        None => {
+            let name = image.rsplit('\\').next().unwrap_or_default();
+            let command_line = if options.main_arguments.is_empty() {
+                name.to_owned()
+            } else {
+                format!("\"{name}\" {}", options.main_arguments)
+            };
+            (command_line, directory.clone())
+        }
         Some(program) => {
             let mut command_line = format!("\"{image}\"");
             if !program.arguments.is_empty() {
@@ -526,6 +531,7 @@ mod tests {
         }
         for exe in [
             installed.join("game.exe"),
+            installed.join("Sample Title.exe"),
             custom.join("game.exe"),
             game.join("game.exe"),
             game.join("tools/config.exe"),
@@ -541,7 +547,9 @@ mod tests {
             let prepared = prepare(&config, options, &prefix).unwrap();
             (prepared.image, prepared.command_line, prepared.start)
         };
+        let main_arguments = r#"--label "夜 明け"  --data "sample\folder""#;
         let program = |image: Image| SessionOptions {
+            main_arguments: main_arguments.into(),
             program: Some(Program {
                 arguments: "/x".into(),
                 ..Program::new(image)
@@ -556,6 +564,20 @@ mod tests {
             (
                 r"C:\Program Files\Vendor\Game\game.exe".into(),
                 "game.exe".into(),
+                r"C:\Program Files\Vendor\Game\".into()
+            )
+        );
+        assert_eq!(
+            start(
+                Some(&installed.join("Sample Title.exe")),
+                &SessionOptions {
+                    main_arguments: main_arguments.into(),
+                    ..SessionOptions::default()
+                }
+            ),
+            (
+                r"C:\Program Files\Vendor\Game\Sample Title.exe".into(), // privacy: allow authored guest path
+                format!(r#""Sample Title.exe" {main_arguments}"#),
                 r"C:\Program Files\Vendor\Game\".into()
             )
         );

@@ -4,11 +4,10 @@
 //! commands reach the UI thread through Wry's JNI pipe. The JNI callbacks in
 //! `android.rs` already run there.
 use crate::android;
-use crate::library::Library;
 pub use crate::play::Playback;
 use adv_shell::{Session, window::GameView, window::TouchAction};
 use ndk_sys::ANativeWindow;
-use std::{cell::RefCell, ptr::NonNull, rc::Rc, sync::Mutex, time::Instant};
+use std::{cell::RefCell, ptr::NonNull, rc::Rc, time::Instant};
 use tauri::{Manager, WebviewWindow};
 
 thread_local! {
@@ -236,30 +235,10 @@ pub async fn start_game(
 ) -> Result<(), String> {
     let filter = crate::play::upscaler(&filter)?;
     let files = window.state::<crate::game_storage::Activity>().acquire()?;
-    let (exe, data_dir, codepage) = window
-        .state::<Mutex<Library>>()
-        .lock()
-        .unwrap()
-        .launch(&id)
-        .map_err(|e| e.to_string())?;
-    let installation = window
-        .state::<Mutex<Library>>()
-        .lock()
-        .unwrap()
-        .installation(&id)
-        .map_err(|e| e.to_string())?;
+    let launch = playback.launch(window.app_handle(), &id)?;
     let script = playback.script();
-    let exe_for_saves = exe.clone();
-    let (options, console, save_mode) = playback
-        .prepare(
-            window.app_handle(),
-            &id,
-            exe,
-            data_dir,
-            codepage,
-            installation,
-        )
-        .await?;
+    let exe_for_saves = launch.exe.clone();
+    let (options, console, save_mode) = playback.prepare(window.app_handle(), &id, launch).await?;
     let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
         crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?
     } else {

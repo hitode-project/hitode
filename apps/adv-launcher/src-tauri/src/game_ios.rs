@@ -3,7 +3,6 @@
 //! Tauri commands run elsewhere, so they reach the main thread through
 //! `run_on_main_thread`. The game view sits below the webview in adv-shell's
 //! `GameContainer`, which routes each touch with the overlay's claim.
-use crate::library::Library;
 use crate::overlay::OverlayState;
 pub use crate::play::Playback;
 use adv_shell::{
@@ -28,7 +27,7 @@ use objc2_ui_kit::{
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification,
     UIApplicationState, UIApplicationWillResignActiveNotification, UIBackgroundTaskInvalid, UIView,
 };
-use std::{cell::RefCell, ptr::NonNull, rc::Rc, sync::Mutex, time::Instant};
+use std::{cell::RefCell, ptr::NonNull, rc::Rc, time::Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_storage::StorageExt;
 
@@ -438,35 +437,15 @@ pub async fn start_game(
 ) -> Result<(), String> {
     let filter = crate::play::upscaler(&filter)?;
     let files = window.state::<crate::game_storage::Activity>().acquire()?;
-    let (exe, data_dir, codepage) = window
-        .state::<Mutex<Library>>()
-        .lock()
-        .unwrap()
-        .launch(&id)
-        .map_err(|e| e.to_string())?;
-    let installation = window
-        .state::<Mutex<Library>>()
-        .lock()
-        .unwrap()
-        .installation(&id)
-        .map_err(|e| e.to_string())?;
+    let mut launch = playback.launch(window.app_handle(), &id)?;
     let folder = window
         .storage()
-        .prepare_folder(exe.parent().unwrap())
+        .prepare_folder(launch.exe.parent().unwrap())
         .await?;
-    let exe = folder.join(exe.file_name().unwrap());
+    launch.exe = folder.join(launch.exe.file_name().unwrap());
     let script = playback.script();
-    let exe_for_saves = exe.clone();
-    let (options, console, save_mode) = playback
-        .prepare(
-            window.app_handle(),
-            &id,
-            exe,
-            data_dir,
-            codepage,
-            installation,
-        )
-        .await?;
+    let exe_for_saves = launch.exe.clone();
+    let (options, console, save_mode) = playback.prepare(window.app_handle(), &id, launch).await?;
     let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
         crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?
     } else {

@@ -103,6 +103,8 @@ pub struct SessionOptions {
     pub font_files: Vec<PathBuf>,
     pub cdroms: Vec<(char, PathBuf)>,
     pub install_dir: Option<PathBuf>,
+    /// The command line after the game executable when it starts normally.
+    pub main_arguments: String,
     /// Started instead of [`Config::exe`], on the same drives and prefix.
     pub program: Option<Program>,
     /// Host files the guest reads with these contents instead; the files
