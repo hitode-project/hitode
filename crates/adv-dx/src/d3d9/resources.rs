@@ -5,10 +5,10 @@ use adv_device::surface::Rect;
 pub(super) const IID_RESOURCE: Iid = [
     0x5d, 0xc0, 0xee, 5, 0x7d, 0x8f, 0x62, 0x43, 0xb9, 0x99, 0xd1, 0xba, 0xf3, 0x57, 0xc7, 4,
 ];
-const IID_BASE_TEXTURE: Iid = [
+pub(super) const IID_BASE_TEXTURE: Iid = [
     0x7e, 0xa8, 0x0c, 0x58, 0x3c, 0x1d, 0x54, 0x4d, 0x99, 0x1d, 0xb7, 0xd3, 0xe3, 0xc2, 0x98, 0xce,
 ];
-const IID_TEXTURE: Iid = [
+pub(super) const IID_TEXTURE: Iid = [
     0x27, 0x12, 0xc3, 0x85, 0xe5, 0x3d, 0, 0x4f, 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5,
 ];
 pub(super) const IID_SURFACE: Iid = [
@@ -282,7 +282,7 @@ fn texture_surface(
         if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
             r.pointer = pointer;
         }
-        assert!(com(env).register_interface(&mut env.sys.objects, id, IID_RESOURCE, pointer));
+        assert!(register_base(env, id, IID_RESOURCE, pointer));
         if !com(env).retain_internal(&mut env.sys.objects, id) {
             if let Some(released) = com(env).release_identity(&mut env.sys.objects, id)
                 && let Some(dead) = released.destroyed
@@ -466,9 +466,9 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         r.pointer = pointer;
     }
-    assert!(com(env).register_interface(&mut env.sys.objects, id, IID_RESOURCE, pointer));
+    assert!(register_base(env, id, IID_RESOURCE, pointer));
     if interface == "IDirect3DTexture9" {
-        assert!(com(env).register_interface(&mut env.sys.objects, id, IID_BASE_TEXTURE, pointer));
+        assert!(register_base(env, id, IID_BASE_TEXTURE, pointer));
     }
     Some((pointer, id))
 }

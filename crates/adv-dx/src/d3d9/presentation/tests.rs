@@ -113,7 +113,13 @@ fn profile_can_withhold_copy_but_keeps_discard() {
 fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publication() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
-    let (factory, id) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+    let (factory, id) = object(
+        &mut env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
     let input = D3DPRESENT_PARAMETERS {
         SwapEffect: 2,
         BackBufferCount: 4,
@@ -505,7 +511,13 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
-    let (factory, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+    let (factory, _) = object(
+        &mut env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
     let aliases = env.sys.objects.alias_count(com(&env).namespace());
     let input = packet(&mut env, parameters());
     let output = packet(&mut env, 0u32);
@@ -688,7 +700,13 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
-    let (factory, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+    let (factory, _) = object(
+        &mut env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
     let input = packet(&mut env, parameters());
     let output = packet(&mut env, 0u32);
     assert!(matches!(
@@ -915,7 +933,13 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
             Some(base == Some(surface))
         };
     }
-    let (factory, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+    let (factory, _) = object(
+        &mut env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
     let mut p = parameters();
     p.PresentationInterval = 0;
     let input = packet(&mut env, p);

@@ -111,7 +111,7 @@ pub(super) fn has_stencil(env: &Env<'_>, this: u32) -> bool {
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::CreateDepthStencilSurface",level=implement)]
-fn create(
+pub(super) fn create(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     width: u32,
@@ -143,7 +143,7 @@ fn create(
     0
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetDepthStencilSurface",level=state)]
-fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
+pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
@@ -173,10 +173,30 @@ fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
         d.hot.borrow_mut().target_version += 1;
     }
     release_binding(env, old);
+    refresh_zbias(env, owner);
     0
 }
+/// A Direct3D 8 ZBIAS step is one unit of the bound depth format.
+pub(super) fn refresh_zbias(env: &Env<'_>, device: Id) {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device) else {
+        return;
+    };
+    let format = d
+        .depth_stencil
+        .and_then(|id| match com(env).get_identity(&env.sys.objects, id) {
+            Some(Payload::Resource(r)) => format(r.desc.Format),
+            _ => None,
+        });
+    let scale = match format {
+        _ if d.dialect == Dialect::D3D9 => None,
+        Some(DepthFormat::Unorm16) => Some(1. / 65535.),
+        Some(_) => Some(1. / 16_777_215.),
+        None => None,
+    };
+    d.hot.borrow_mut().zbias_scale = scale;
+}
 #[win32(d3d9,name="IDirect3DDevice9::GetDepthStencilSurface",level=implement)]
-fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
+pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }

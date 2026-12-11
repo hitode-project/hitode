@@ -105,7 +105,13 @@ fn creation_rejects_missing_combined_and_unimplemented_policies_before_publicati
         ext: &mut m.ext,
         thunk: 0,
     };
-    let (factory, id) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+    let (factory, id) = object(
+        &mut env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
     let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
     let count = env.sys.objects.alias_count(com(&env).namespace());
     for (flags, expected) in [

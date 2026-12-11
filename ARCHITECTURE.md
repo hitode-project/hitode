@@ -8,7 +8,7 @@ Hitode runs the original x86-32 Windows executables and DLLs of classic ADV (vis
 
 The approach is borrowed from console emulators. The game's own code runs unchanged as the *guest*. Hitode provides what that code expects from its "hardware": Wine's Windows userland over an NT platform of its own, graphics, audio and video devices, time and threads. Where a library call or a hot leaf function has a proven-equivalent native implementation, Hitode may run that instead, as long as the guest cannot tell the difference.
 
-The main targets are games that use GDI, DirectDraw, Direct3D 9–11, DirectSound and the classic video paths. x64 guests and OpenGL are out of scope.
+The main targets are games that use GDI, DirectDraw, Direct3D 8–11, DirectSound and the classic video paths. x64 guests and OpenGL are out of scope.
 
 ## Principles
 
@@ -68,6 +68,11 @@ and display state. DC operations complete through `Outcome` continuations so an
 assembly can call guest Windows interfaces. DirectDraw keeps its private surface arena. Other DirectX fronts retain a
 transitional dependency on `adv-os` for heaps, activation, Automation, files and
 input state.
+
+Direct3D 8 is a dialect of the D3D9 front, not a front of its own: the D3D9
+objects answer the Direct3D 8 interfaces, and each Direct3D 8 slot either
+publishes the D3D9 method that shares its stack words or names a
+`d3d8.dll` handler over the D3D9 bodies (`adv_dx::d3d9::d3d8`).
 
 The shared `adv-dx` modules for fixed-function state and lowering, frame recording,
 shader translation and pacing depend on no API front. `tools/layering/check_modules.py`
@@ -242,7 +247,7 @@ The machine owns the virtual clock. Holding Ctrl to skip may advance time to the
 
 ## Personality and compatibility
 
-Wine provides the Windows personality. Hitode serves the device fronts DirectDraw, Direct3D 9, DirectSound, DirectMusic synthesis, DirectShow, Windows Media and XAudio2 natively, as host-module images whose exports follow the native contracts; every other module is Wine's own code. The rules are in [docs/spec/wine.md](docs/spec/wine.md), [docs/spec/graphics.md](docs/spec/graphics.md) and [docs/spec/media.md](docs/spec/media.md).
+Wine provides the Windows personality. Hitode serves the device fronts DirectDraw, Direct3D 8 and 9, DirectSound, DirectMusic synthesis, DirectShow, Windows Media and XAudio2 natively, as host-module images whose exports follow the native contracts; every other module is Wine's own code. The rules are in [docs/spec/wine.md](docs/spec/wine.md), [docs/spec/graphics.md](docs/spec/graphics.md) and [docs/spec/media.md](docs/spec/media.md).
 
 Games share one Wine prefix, whose registry keeps their settings, and run in place from their own folders. Read-only ISO 9660, Joliet and UDF images can be attached as CD drives through `adv-nt`'s read-only volume interface.
 Sparse identity files retain wineserver handle and section ownership; data and lazy

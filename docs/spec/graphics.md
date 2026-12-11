@@ -179,6 +179,46 @@ A Flip of a chain with a recorded target presents. So does a Blt or BltFast of a
 Draw identities change with every CPU write to sampled textures and their mip levels. A frame repeating the previous one skips execution once every chain image holds it. A Flip then also skips the exchange and publication.
 Damage is unknown when a Flip frame does not begin by overwriting its whole target, or writes another chain member. It is also unknown after a CPU write to a surface with damage history or to a chain member.
 
+## Direct3D 8
+
+Direct3D 8 is a dialect of the Direct3D 9 front: the same objects answer the
+Direct3D 8 interfaces, and only the calls whose words or meaning differ have
+their own handlers.
+
+### GFX-D3D8-1 Factory, identity and slots
+
+**Rule**: `Direct3DCreate8` MUST accept SDK versions 120 and 220, and its objects MUST answer only the Direct3D 8 interface IDs. Every Direct3D 8 slot MUST have a handler, and a slot with the Direct3D 9 method's stack words and meaning MUST use that handler. Device caps MUST be the Direct3D 9 caps prefix, capped at vs.1.1, ps.1.4 and 96 vertex shader constants.
+**Verification**: Test
+**Basis**: d3d8.h (mingw-w64)
+
+### GFX-D3D8-2 Shaders and state blocks
+
+**Rule**: A vertex shader handle MUST bind a declaration, an optional shader and the declaration's constants, which load together when the handle is set. A handle with bit 0 clear MUST bind that FVF instead, and `GetVertexShader` MUST return the bound handle or FVF. Shader handles and state block tokens MUST stay valid until deleted or the device is destroyed, without holding a device reference.
+A fixed-function declaration MUST map registers to their FVF usages, with a FLOAT4 position as POSITIONT. Creation MUST reject a fixed-function register whose type the FVF cannot carry.
+A vs.1.0 or ps.1.0 program MUST run as 1.1. `GetVertexShaderDeclaration` and the `Get*ShaderFunction` methods MUST return the caller's tokens.
+**Verification**: Test
+**Basis**: d3d8.h; Wine d3d8 declaration tests
+
+### GFX-D3D8-3 Presentation and Reset
+
+**Rule**: A windowed device MUST present immediately, and a nonzero windowed presentation interval MUST be invalid. `D3DSWAPEFFECT_COPY_VSYNC` MUST present as COPY on the next vertical blank. `Reset` MUST report `D3DERR_DEVICELOST` while default-pool resources are outstanding, and state blocks MUST survive it.
+**Verification**: Test
+**Basis**: d3d8.h; Wine d3d8 Reset tests
+
+### GFX-D3D8-4 Render and stage state
+
+**Rule**: Direct3D 8 render states without a Direct3D 9 counterpart MUST keep their values. `D3DRS_ZBIAS` MUST offset depth by one step of the bound depth format. `SetIndices` MUST carry its base vertex into indexed draws, `GetIndices` and state blocks.
+Texture stage addressing, border, filter and LOD states MUST set the stage's sampler.
+**Verification**: Test
+**Basis**: d3d8.h
+
+### GFX-D3D8-5 CopyRects
+
+**Rule**: `CopyRects` MUST copy each source rectangle to its destination point, or to its own corner without points. A null rectangle array MUST copy the whole surface. Formats MUST match, and every rectangle MUST lie in both surfaces.
+System memory to a default surface MUST upload, and default to default MUST copy on the GPU. A default surface MUST read back into system memory whole. Copies between lockable surfaces MUST copy rows, and other pool pairs MUST be unavailable.
+**Verification**: Test
+**Basis**: d3d8.h
+
 ## Native programmable execution
 
 ### GFX-METAL-1 Apple programmable draws

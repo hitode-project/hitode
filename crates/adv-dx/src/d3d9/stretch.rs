@@ -39,7 +39,7 @@ fn rectangle(env: &Env<'_>, pointer: GuestPtr<RECT>, width: u32, height: u32) ->
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::StretchRect", level = implement)]
-fn stretch(
+pub(super) fn stretch(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<()>,
@@ -217,7 +217,7 @@ fn stretch_body(
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::UpdateSurface", level = implement)]
-fn update_surface(
+pub(super) fn update_surface(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     source: GuestPtr<()>,

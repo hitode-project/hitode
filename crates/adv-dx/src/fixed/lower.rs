@@ -10,7 +10,8 @@ use adv_device::surface::Rect;
 pub(crate) struct Rules {
     pub color_key_mask: Option<u32>,
     pub uncapped_op: Option<(u32, u32)>,
-    pub integer_zbias: bool,
+    /// The depth each ZBIAS step moves; None leaves ZBIAS inert.
+    pub zbias_scale: Option<f32>,
     pub round_points: bool,
     /// None uses the state's line endpoint setting.
     pub line_last_pixel: Option<bool>,
@@ -233,7 +234,7 @@ pub(crate) fn features(f: &State, transformed: Option<bool>, rules: Rules) -> u3
         | (u32::from(
             f.render[&Render::SlopeDepthBias] != 0
                 || f.render[&Render::DepthBias] != 0
-                || rules.integer_zbias && f.render[&Render::ZBias] != 0,
+                || rules.zbias_scale.is_some() && f.render[&Render::ZBias] != 0,
         ) << 7)
         | (u32::from(transformed == Some(false) && f.render[&Render::PointScale] != 0) << 8)
 }
@@ -427,14 +428,14 @@ pub(crate) fn lower(f: &State, layout: &Layout, rules: Rules) -> Result<Lowered,
             f.stage[&Stage::AlphaArg1] | f.stage[&Stage::AlphaArg2] << 8,
         ],
         raster_parameters: [
-            if rules.integer_zbias {
-                (-(f.render[&Render::ZBias] as i32 as f32) / 65535.).to_bits()
+            if let Some(scale) = rules.zbias_scale {
+                (-(f.render[&Render::ZBias] as i32 as f32) * scale).to_bits()
             } else {
                 f.render[&Render::DepthBias]
             },
             f.render[&Render::SlopeDepthBias],
             rules.color_key_mask.unwrap_or(0),
-            u32::from(rules.integer_zbias) | (u32::from(rules.round_points) << 1),
+            u32::from(rules.zbias_scale.is_some()) | (u32::from(rules.round_points) << 1),
         ],
     })
 }

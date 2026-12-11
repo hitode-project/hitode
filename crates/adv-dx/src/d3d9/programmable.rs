@@ -147,7 +147,7 @@ pub(super) fn active(env: &Env<'_>, pointer: u32) -> bool {
             || fixed_core::features(
                 &hot.fixed,
                 fixed::layout(env, pointer).ok().map(|l| l.transformed),
-                fixed::state_map::RULES,
+                fixed::state_map::rules(&hot),
             ) != 0
             || !matches!(
                 fixed::second_stage(
@@ -400,7 +400,7 @@ fn prepare_checked(
         && (fixed_core::features(
             &hot.fixed,
             Some(layout.transformed),
-            fixed::state_map::RULES,
+            fixed::state_map::rules(&hot),
         ) != 0
             || layout.specular.is_some())
     {

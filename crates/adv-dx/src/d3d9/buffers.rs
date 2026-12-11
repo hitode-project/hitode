@@ -4,10 +4,10 @@ use super::*;
 mod tests;
 use adv_abi::types::{D3DINDEXBUFFER_DESC, D3DVERTEXBUFFER_DESC};
 const MAX_BUFFER: u32 = 16 * 1024 * 1024;
-const IID_VERTEX: Iid = [
+pub(super) const IID_VERTEX: Iid = [
     0xb5, 0xb1, 0x4b, 0xb6, 0x70, 0xfd, 0xf6, 0x4d, 0xbf, 0x91, 0x19, 0xd0, 0xa1, 0x24, 0x55, 0xe3,
 ];
-const IID_INDEX: Iid = [
+pub(super) const IID_INDEX: Iid = [
     0x5e, 0xd6, 0x9d, 0x7c, 0xf7, 0xd3, 0x29, 0x45, 0xac, 0xee, 0x78, 0x58, 0x30, 0xac, 0xde, 0x35,
 ];
 
@@ -40,6 +40,8 @@ pub(super) struct Bindings {
     pub streams: [Stream; 16],
     pub frequencies: [u32; 16],
     pub indices: Option<Id>,
+    /// Direct3D 8 binds the base vertex index with the index buffer.
+    pub base_vertex: u32,
     pub declaration: Option<Id>,
 }
 impl Default for Bindings {
@@ -48,6 +50,7 @@ impl Default for Bindings {
             streams: [Stream::default(); 16],
             frequencies: [1; 16],
             indices: None,
+            base_vertex: 0,
             declaration: None,
         }
     }
@@ -220,7 +223,7 @@ fn create(
     if let Some(Payload::Buffer(buffer)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         buffer.pointer = pointer;
     }
-    if !com(env).register_interface(&mut env.sys.objects, id, resources::IID_RESOURCE, pointer) {
+    if !register_base(env, id, resources::IID_RESOURCE, pointer) {
         release(env, pointer);
         return OUT_OF_MEMORY;
     }
@@ -231,7 +234,7 @@ fn create(
     0
 }
 #[win32(d3d9,name="IDirect3DDevice9::CreateVertexBuffer",level=implement)]
-fn create_vertex(
+pub(super) fn create_vertex(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     len: u32,
@@ -255,7 +258,7 @@ fn create_vertex(
     )
 }
 #[win32(d3d9,name="IDirect3DDevice9::CreateIndexBuffer",level=implement)]
-fn create_index(
+pub(super) fn create_index(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     len: u32,
@@ -398,7 +401,7 @@ fn index_unlock(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::SetStreamSource",level=state)]
-fn set_stream(
+pub(super) fn set_stream(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     stream: u32,
@@ -477,7 +480,7 @@ fn set_stream(
     0
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetStreamSource",level=implement)]
-fn get_stream(
+pub(super) fn get_stream(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     stream: u32,
@@ -583,10 +586,21 @@ fn get_stream_freq(
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetIndices",level=state)]
 fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> u32 {
+    set_indices_from(env, this, pointer, 0)
+}
+pub(super) fn set_indices_from(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    pointer: GuestPtr<()>,
+    base: u32,
+) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
-    let old = d.hot.borrow().buffers.indices;
+    let (old, old_base) = {
+        let hot = d.hot.borrow();
+        (hot.buffers.indices, hot.buffers.base_vertex)
+    };
     let device = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
@@ -598,7 +612,7 @@ fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> 
         };
         Some(new)
     };
-    if d.recording.is_none() && new == old {
+    if d.recording.is_none() && new == old && base == old_base {
         return 0;
     }
     let new_ptr = match new {
@@ -608,7 +622,7 @@ fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> 
         },
         None => 0,
     };
-    if let Some(result) = super::shaders::stateblocks::record_indices(env, device, new) {
+    if let Some(result) = super::shaders::stateblocks::record_indices(env, device, new, base) {
         return result;
     }
     if new != old && new.is_some_and(|id| !com(env).retain_internal(&mut env.sys.objects, id)) {
@@ -620,6 +634,7 @@ fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> 
     {
         let mut hot = d.hot.borrow_mut();
         hot.buffers.indices = new;
+        hot.buffers.base_vertex = base;
         hot.indices_ptr = new_ptr;
         hot.touch(11);
     }
@@ -632,7 +647,7 @@ fn set_indices(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) -> 
     0
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetIndices",level=implement)]
-fn get_indices(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
+pub(super) fn get_indices(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
@@ -781,7 +796,7 @@ fn decode_indices(
     Ok(indices)
 }
 #[win32(d3d9,name="IDirect3DDevice9::DrawIndexedPrimitive",level=implement)]
-fn draw_indexed(
+pub(super) fn draw_indexed(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     kind: i32,

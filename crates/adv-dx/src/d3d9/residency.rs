@@ -47,7 +47,7 @@ fn surfaces(env: &mut Env<'_>, id: Id, views: &[Option<u32>], dirty: bool) {
 }
 
 #[win32(d3d9, name = "IDirect3DDevice9::EvictManagedResources", level = implement)]
-fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
+pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };

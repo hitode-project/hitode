@@ -406,7 +406,13 @@ mod state_tests {
         let mut machine = machine();
         let mut env = env(&mut machine);
         gpu(&mut env);
-        let (factory, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+        let (factory, _) = object(
+            &mut env,
+            "IDirect3D9",
+            IID_FACTORY,
+            Payload::Factory(Dialect::D3D9),
+        )
+        .unwrap();
         let parameters = GuestPtr::new(DATA + 0x100);
         parameters
             .write(
@@ -523,7 +529,13 @@ mod state_tests {
         let mut machine = machine();
         let mut env = env(&mut machine);
         gpu(&mut env);
-        let (factory, _) = object(&mut env, "IDirect3D9", IID_FACTORY, Payload::Factory).unwrap();
+        let (factory, _) = object(
+            &mut env,
+            "IDirect3D9",
+            IID_FACTORY,
+            Payload::Factory(Dialect::D3D9),
+        )
+        .unwrap();
         let parameters = GuestPtr::new(DATA + 0x100);
         let present = D3DPRESENT_PARAMETERS {
             BackBufferWidth: 16,
@@ -1591,7 +1603,7 @@ mod fixed_completion_lighting {
     // spec: GFX-FIXED-1
     #[test]
     fn spot_falloff_and_range() {
-        let mut f = state_map::defaults(16, 12);
+        let mut f = state_map::defaults(Dialect::D3D9, 16, 12);
         let mut l = Light {
             enabled: true,
             value: state_map::default_light(),
@@ -1618,7 +1630,7 @@ mod fixed_completion_lighting {
     // spec: GFX-FIXED-1
     #[test]
     fn normal_inverse_transpose_and_normalization() {
-        let mut f = state_map::defaults(16, 12);
+        let mut f = state_map::defaults(Dialect::D3D9, 16, 12);
         let l = Light {
             enabled: true,
             value: state_map::default_light(),
@@ -1643,7 +1655,7 @@ mod fixed_completion_lighting {
     #[test]
     fn material_sources_and_colorvertex() {
         for state in 145..=148 {
-            let mut f = state_map::defaults(16, 12);
+            let mut f = state_map::defaults(Dialect::D3D9, 16, 12);
             f.material = state_map::material([0.; 17]);
             for state in 145..=148 {
                 f.render.insert(state, 0);
@@ -1698,7 +1710,7 @@ mod fixed_completion_lighting {
     // spec: GFX-FIXED-1
     #[test]
     fn specular_local_viewer() {
-        let mut f = state_map::defaults(16, 12);
+        let mut f = state_map::defaults(Dialect::D3D9, 16, 12);
         f.material.colors[2][..3].fill(1.);
         f.material.power = 2.;
         f.render.insert(29, 1);
@@ -1732,7 +1744,7 @@ mod fixed_completion_lighting {
     // spec: GFX-FIXED-2
     #[test]
     fn range_fog_and_supplied_factor() {
-        let mut f = state_map::defaults(16, 12);
+        let mut f = state_map::defaults(Dialect::D3D9, 16, 12);
         f.render.insert(140, 3);
         f.render.insert(37, 10f32.to_bits());
         assert_eq!(fog(&f, false, 0., [3., 0., 4., 1.], 0.25), 0.6);

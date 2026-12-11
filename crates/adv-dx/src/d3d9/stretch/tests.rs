@@ -24,7 +24,7 @@ struct Surfaces {
     next: u32,
     targets: BTreeMap<u32, Target>,
 }
-fn env(m: &mut Machine<JitCpu>) -> Env<'_> {
+pub(in crate::d3d9) fn env(m: &mut Machine<JitCpu>) -> Env<'_> {
     Env {
         context: m.sys.current,
         cpu: &mut m.cpu,
@@ -61,6 +61,13 @@ impl Fixture {
         Self::with_native(limits, false)
     }
     pub(in crate::d3d9) fn with_native(limits: adv_machine::ObjectLimits, native: bool) -> Self {
+        Self::build(limits, native, Dialect::D3D9)
+    }
+    pub(in crate::d3d9) fn build(
+        limits: adv_machine::ObjectLimits,
+        native: bool,
+        dialect: Dialect,
+    ) -> Self {
         let mut m = super::super::tests::machine_with_native(native);
         // The ownership-only base deliberately limits references to three.
         // This fixture exercises two live DEFAULT resources and a device wait.
@@ -103,7 +110,7 @@ impl Fixture {
             &mut env(&mut m),
             "IDirect3D9",
             IID_FACTORY,
-            Payload::Factory,
+            Payload::Factory(dialect),
         )
         .unwrap();
         let mut f = Self {
@@ -114,12 +121,22 @@ impl Fixture {
             wake,
             _service: service,
         };
-        let input = f.packet(parameters());
+        let input = match dialect {
+            Dialect::D3D9 => f.packet(parameters()),
+            Dialect::D3D8 => f.packet(crate::d3d9::d3d8::tests::parameters()),
+        };
         let output = f.packet(0u32);
-        let result = f.call(
-            "IDirect3D9::CreateDevice",
-            &[factory, 0, 1, 0x7788, 0x22, input, output],
-        );
+        let result = match dialect {
+            Dialect::D3D9 => f.call(
+                "IDirect3D9::CreateDevice",
+                &[factory, 0, 1, 0x7788, 0x22, input, output],
+            ),
+            Dialect::D3D8 => f.call_in(
+                "d3d8.dll",
+                "IDirect3D8::CreateDevice",
+                &[factory, 0, 1, 0x7788, 0x22, input, output],
+            ),
+        };
         assert_eq!(f.finish(result), 0);
         f.device = f.m.cpu.read_u32(output).unwrap();
         let e = env(&mut f.m);
@@ -139,6 +156,9 @@ impl Fixture {
         address
     }
     pub(in crate::d3d9) fn call(&mut self, name: &str, args: &[u32]) -> Outcome {
+        self.call_in("d3d9.dll", name, args)
+    }
+    pub(in crate::d3d9) fn call_in(&mut self, module: &str, name: &str, args: &[u32]) -> Outcome {
         let mut registry = Registry::default();
         super::super::register(&mut registry);
         self.m.cpu.set_reg(Reg::Esp, STACK);
@@ -149,7 +169,7 @@ impl Fixture {
                 .write_u32(STACK + 4 + index as u32 * 4, *value)
                 .unwrap();
         }
-        (registry.get("d3d9.dll", name).unwrap().handler)(&mut env(&mut self.m))
+        (registry.get(module, name).unwrap().handler)(&mut env(&mut self.m))
     }
     pub(in crate::d3d9) fn finish(&mut self, outcome: Outcome) -> u32 {
         let outcome = match outcome {

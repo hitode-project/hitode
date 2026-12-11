@@ -236,7 +236,9 @@ fn expand(args: Args, function: ItemFn) -> syn::Result<proc_macro2::TokenStream>
     let visibility = &function.vis;
     let return_message = format!("{module}!{name} has an incompatible guest return type");
     let invoke = quote!(::adv_abi::GuestReturn::into_outcome(#ident(__win32_env, #(#names),*)));
-    let invoke = if module == "d3d9.dll" && fields[4] == "Windows.Win32.Foundation.HRESULT" {
+    let invoke = if matches!(module.as_str(), "d3d9.dll" | "d3d8.dll")
+        && matches!(fields[4], "Windows.Win32.Foundation.HRESULT" | "HRESULT")
+    {
         let api = format!("{module}!{name}");
         quote! {
             ::adv_abi::capability::begin(__win32_env, #api, #stack_words, &[#(#selectors),*]);

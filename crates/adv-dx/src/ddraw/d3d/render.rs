@@ -1202,7 +1202,8 @@ fn rules(kind: caps::Device) -> Rules {
     Rules {
         color_key_mask: rgb.then_some(u32::MAX),
         uncapped_op: rgb.then_some((10, 7)),
-        integer_zbias: !rgb,
+        // Direct3D 7 hardware devices step ZBIAS in 16-bit depth units.
+        zbias_scale: (!rgb).then_some(1. / 65535.),
         round_points: rgb,
         line_last_pixel: Some(rgb),
     }

@@ -106,7 +106,7 @@ pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::CreateRenderTarget",level=implement)]
-fn create(
+pub(super) fn create(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
     width: u32,
@@ -188,7 +188,7 @@ fn create(
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::SetRenderTarget",level=state)]
-fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>) -> u32 {
+pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>) -> u32 {
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
@@ -240,7 +240,7 @@ fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: GuestPtr<()>)
 }
 
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
-fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
+pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() || index != 0 {
         return INVALID;
     }
