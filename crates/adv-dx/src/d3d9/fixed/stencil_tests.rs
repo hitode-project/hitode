@@ -106,16 +106,20 @@ fn rejected_up_draw_records_the_exact_phase_without_changing_com_ownership() {
     assert!(env.ext.get::<State>().pending.is_empty());
 }
 
+// spec: GFX-PASS-2
 #[test]
 fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_reject_pixels() {
     let mut gpu = Gpu::request(!cfg!(any(target_os = "macos", target_os = "android")))
         .expect("test drawing adapter");
-    for (format, z_never, expected) in [
-        (80, false, [0, 0, 255, 255]),
-        (77, false, [0, 0, 255, 255]),
-        (75, false, [0, 0, 0, 255]),
-        (0, false, [0, 0, 255, 255]),
-        (80, true, [0, 0, 0, 255]),
+    // A depth bias writes fragment depth, which a pass without a depth
+    // attachment drops instead of failing the pipeline.
+    for (format, z_never, bias, expected) in [
+        (80, false, 0., [0, 0, 255, 255]),
+        (77, false, 0., [0, 0, 255, 255]),
+        (75, false, 0., [0, 0, 0, 255]),
+        (0, false, 0., [0, 0, 255, 255]),
+        (0, false, 0.25f32, [0, 0, 255, 255]),
+        (80, true, 0., [0, 0, 0, 255]),
     ] {
         let mut machine = super::super::tests::machine();
         let color = gpu.target(16, 12, false).unwrap();
@@ -191,6 +195,7 @@ fn depth_only_stencil_never_is_ignored_but_real_stencil_and_depth_tests_still_re
         assert_eq!(set_render(&mut env, this, 56, 1), 0); // stencil NEVER
         assert_eq!(set_render(&mut env, this, 7, u32::from(z_never)), 0);
         assert_eq!(set_render(&mut env, this, 23, 1), 0); // depth NEVER
+        assert_eq!(set_render(&mut env, this, 195, bias.to_bits()), 0); // DEPTHBIAS
         let output = GuestPtr::new(alloc(&mut env, 4).unwrap());
         assert_eq!(get_render(&mut env, this, 52, output), 0);
         assert_eq!(

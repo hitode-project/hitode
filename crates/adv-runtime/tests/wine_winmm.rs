@@ -63,7 +63,31 @@ fn native_winmm_callbacks_sounds_and_forwarding() {
             .map(|e| (e.ordinal, e.name))
             .collect::<Vec<_>>()
     };
-    assert_eq!(exports("winmm.dll"), exports("winewinmm.dll"));
+    // Wine's table, then the entry points retail Windows also exports.
+    let (native, wine) = (exports("winmm.dll"), exports("winewinmm.dll"));
+    assert_eq!(native[..wine.len()], wine[..]);
+    assert_eq!(
+        native[wine.len()..]
+            .iter()
+            .map(|(_, name)| name.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "NotifyCallbackData",
+            "WOW32DriverCallback",
+            "WOW32ResolveMultiMediaHandle",
+            "WOWAppExit",
+            "aux32Message",
+            "joy32Message",
+            "mci32Message",
+            "mid32Message",
+            "mmDrvInstall",
+            "mod32Message",
+            "mxd32Message",
+            "tid32Message",
+            "wid32Message",
+            "wod32Message",
+        ]
+    );
     let mut reader = session.audio_stream().device_reader(44100, 2).unwrap();
     let running = Arc::new(AtomicBool::new(true));
     let consuming = running.clone();

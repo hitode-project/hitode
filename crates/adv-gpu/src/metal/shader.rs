@@ -13,6 +13,7 @@ pub(super) struct Function {
     pub name: String,
     pub stage: Stage,
     pub raw: Object<dyn MTLFunction>,
+    pub depthless: Option<Object<dyn MTLFunction>>,
     pub workgroup: [u32; 3],
     /// Bytes of each threadgroup argument, by index.
     pub threadgroup: Box<[u32]>,
@@ -28,6 +29,64 @@ pub(super) struct Function {
 pub(super) struct Remapped {
     pub layout: Remap,
     pub function: Object<dyn MTLFunction>,
+}
+
+fn without_fragment_depth(
+    module: &naga::Module,
+    entry_name: &str,
+    capabilities: naga::valid::Capabilities,
+) -> Option<(naga::Module, naga::valid::ModuleInfo)> {
+    let mut module = module.clone();
+    let index = module
+        .entry_points
+        .iter()
+        .position(|ep| ep.stage == naga::ShaderStage::Fragment && ep.name == entry_name)?;
+    {
+        let ep = &mut module.entry_points[index];
+        let result = ep.function.result.as_mut()?;
+        let old_type = result.ty;
+        let naga::TypeInner::Struct { members, span } = &module.types[old_type].inner else {
+            return None;
+        };
+        let depth_index = members.iter().position(|member| {
+            matches!(
+                member.binding,
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::FragDepth))
+            )
+        })?;
+        let mut members = members.clone();
+        members.remove(depth_index);
+        let span = *span;
+        let ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Struct { members, span },
+            },
+            naga::Span::UNDEFINED,
+        );
+        result.ty = ty;
+        for (_, expression) in ep.function.expressions.iter_mut() {
+            if let naga::Expression::Compose {
+                ty: composed,
+                components,
+            } = expression
+                && *composed == old_type
+            {
+                components.remove(depth_index);
+                *composed = ty;
+            }
+        }
+    }
+    module
+        .entry_points
+        .retain(|ep| ep.name == entry_name && ep.stage == naga::ShaderStage::Fragment);
+    if module.entry_points.is_empty() {
+        return None;
+    }
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
+        .validate(&module)
+        .ok()?;
+    Some((module, info))
 }
 
 fn version() -> (u8, u8) {
@@ -90,6 +149,7 @@ impl Device {
                             name: entry.name.to_owned(),
                             stage,
                             raw,
+                            depthless: None,
                             workgroup: entry.workgroup,
                             threadgroup: entry.threadgroup.into(),
                             used: None,
@@ -142,7 +202,7 @@ impl Device {
                     .validate(&module)
                     .map_err(|e| compile_error("shader validation", e))?;
             let mut entries = Vec::new();
-            for ep in &module.entry_points {
+            for ep in module.entry_points.clone() {
                 let stage = match ep.stage {
                     naga::ShaderStage::Vertex => Stage::Vertex,
                     naga::ShaderStage::Fragment => Stage::Fragment,
@@ -182,6 +242,46 @@ impl Device {
                 let raw = library
                     .newFunctionWithName(&NSString::from_str(&entry.name))
                     .ok_or_else(|| compile_error(&ep.name, "missing translated entry"))?;
+                let depthless = if stage == Stage::Fragment {
+                    if let Some((variant, variant_info)) =
+                        without_fragment_depth(&module, &ep.name, capabilities)
+                    {
+                        let lowered = crate::shader::compile::metal(
+                            &variant,
+                            &variant_info,
+                            None,
+                            crate::shader::compile::Options {
+                                version,
+                                textures: self.caps().limits.max_sampled_images,
+                                compact,
+                                argument_buffers: compact
+                                    && self.0.raw.argumentBuffersSupport()
+                                        == MTLArgumentBuffersTier::Tier2,
+                                bounds: naga::proc::BoundsCheckPolicies {
+                                    index: naga::proc::BoundsCheckPolicy::Restrict,
+                                    buffer: naga::proc::BoundsCheckPolicy::Restrict,
+                                    image_load: naga::proc::BoundsCheckPolicy::Restrict,
+                                    ..Default::default()
+                                },
+                            },
+                        )?;
+                        let library = self
+                            .library(&lowered.source)
+                            .map_err(|e| compile_error(&ep.name, e))?;
+                        let name = &lowered.entries[0].name;
+                        Some(
+                            library
+                                .newFunctionWithName(&NSString::from_str(name))
+                                .ok_or_else(|| {
+                                    compile_error(&ep.name, "missing depthless translated entry")
+                                })?,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 entries.push(Function {
                     name: ep.name.clone(),
                     stage,
@@ -192,6 +292,7 @@ impl Device {
                         })
                     }),
                     raw,
+                    depthless,
                     workgroup: module.entry_points[0].workgroup_size,
                     threadgroup: lowered.threadgroup.into_iter().next().unwrap().into(),
                     used: Some(entry.used),
@@ -257,5 +358,58 @@ impl Shader {
             .ok_or_else(|| {
                 compile_error(format!("{:?}", entry.stage), "invalid entry index or stage")
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    // spec: GFX-PASS-2
+    fn depthless_variant_removes_fragment_depth_output() {
+        let source = r#"
+            struct Output {
+                @location(0) color: vec4<f32>,
+                @builtin(frag_depth) depth: f32,
+            }
+            @fragment fn other() -> @location(0) vec4<f32> {
+                return vec4<f32>(0.0);
+            }
+            @fragment fn fs() -> Output {
+                return Output(vec4<f32>(1.0), 0.25);
+            }
+        "#;
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let (variant, variant_info) =
+            without_fragment_depth(&module, "fs", naga::valid::Capabilities::all()).unwrap();
+        assert_eq!(variant.entry_points.len(), 1);
+        assert_eq!(variant.entry_points[0].name, "fs");
+        let ep = &variant.entry_points[0];
+        let naga::TypeInner::Struct { members, .. } =
+            &variant.types[ep.function.result.as_ref().unwrap().ty].inner
+        else {
+            panic!("fragment output must remain a struct");
+        };
+        assert_eq!(members.len(), 1);
+        assert!(matches!(
+            members[0].binding,
+            Some(naga::Binding::Location { .. })
+        ));
+        let lowered = crate::shader::compile::metal(
+            &variant,
+            &variant_info,
+            None,
+            crate::shader::compile::Options {
+                version: (3, 0),
+                textures: 128,
+                compact: false,
+                argument_buffers: false,
+                bounds: naga::proc::BoundsCheckPolicies::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(lowered.entries.len(), 1);
+        assert!(!lowered.source.contains("[[depth("));
     }
 }
