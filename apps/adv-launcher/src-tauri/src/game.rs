@@ -1,5 +1,4 @@
 //! macOS game ownership on Tauri's main AppKit thread.
-use crate::library::Library;
 use crate::overlay::OverlayState;
 pub use crate::play::Playback;
 use crate::play::upscaler;
@@ -27,7 +26,6 @@ use objc2_foundation::{
 };
 use std::{
     cell::RefCell,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, WebviewWindow};
@@ -291,30 +289,10 @@ pub async fn start_game(
 ) -> Result<(), String> {
     let filter = upscaler(&filter)?;
     let files = window.state::<crate::game_storage::Activity>().acquire()?;
-    let (exe, data_dir, codepage) = window
-        .state::<Mutex<Library>>()
-        .lock()
-        .unwrap()
-        .launch(&id)
-        .map_err(|e| e.to_string())?;
-    let installation = window
-        .state::<Mutex<Library>>()
-        .lock()
-        .unwrap()
-        .installation(&id)
-        .map_err(|e| e.to_string())?;
+    let launch = playback.launch(window.app_handle(), &id)?;
     let script = playback.script();
-    let exe_for_saves = exe.clone();
-    let (options, console, save_mode) = playback
-        .prepare(
-            window.app_handle(),
-            &id,
-            exe,
-            data_dir,
-            codepage,
-            installation,
-        )
-        .await?;
+    let exe_for_saves = launch.exe.clone();
+    let (options, console, save_mode) = playback.prepare(window.app_handle(), &id, launch).await?;
     let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
         crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?
     } else {

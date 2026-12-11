@@ -247,6 +247,8 @@ pub struct Options {
     row_batching: bool,
     /// The game; none when only a program such as a disc's setup runs.
     exe: Option<PathBuf>,
+    /// The command line after the game executable when it starts normally.
+    pub main_arguments: String,
     /// Started instead of the game.
     pub program: Option<Program>,
     /// The program's console; none leaves its standard handles empty.
@@ -535,6 +537,7 @@ impl Options {
             row_workers: None,
             row_batching: true,
             exe,
+            main_arguments: String::new(),
             program: None,
             console: None,
             data_dir,

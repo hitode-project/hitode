@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GameLaunchOptions from "./GameLaunchOptions.svelte";
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
   import Icon from "./Icon.svelte";
@@ -76,6 +77,7 @@
             </select>
           </label>
         </div>
+        {#if !game.setup}<GameLaunchOptions {form} />{/if}
         <div class="row" style="min-height: 64px">
           <span class="t" style="display: flex; flex-direction: column; gap: 3px">
             <span>{t("编码")}</span>

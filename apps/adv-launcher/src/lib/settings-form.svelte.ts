@@ -158,6 +158,15 @@ export class GameForm {
     void library.setRun(this.game.id, codepage ? { exe, codepage } : { exe });
   }
 
+  get launchArguments(): string {
+    return this.setup.launchArguments?.[this.exe] ?? "";
+  }
+
+  setLaunchArguments(value: string): void {
+    if (value === "") delete this.setup.launchArguments?.[this.exe];
+    else (this.setup.launchArguments ??= {})[this.exe] = value;
+  }
+
   setCodepage(codepage: Codepage): void {
     if (inTauri) void library.setRun(this.game.id, { codepage });
     else this.game.codepage = codepage;

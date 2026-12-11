@@ -2,7 +2,7 @@
 use crate::library::{self, LastRun, Library};
 use adv_shell::Session;
 use serde::Serialize;
-use std::{sync::Mutex, time::Instant};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Instant};
 use tauri::{Emitter, Manager, WebviewWindow};
 
 #[derive(Clone, Serialize)]
@@ -262,8 +262,45 @@ pub struct Playback {
     /// launched in this game's Wine environment without changing its main exe.
     #[serde(default)]
     exe: Option<String>,
+    /// Saved launch arguments by executable path relative to the game folder.
+    #[serde(default)]
+    launch_arguments: BTreeMap<String, String>,
+}
+
+pub(crate) struct GameLaunch {
+    pub(crate) exe: PathBuf,
+    data_dir: PathBuf,
+    codepage: u32,
+    installation: (Option<String>, Option<PathBuf>),
+    main_arguments: String,
 }
 impl Playback {
+    pub(crate) fn launch(&self, app: &tauri::AppHandle, id: &str) -> Result<GameLaunch, String> {
+        let library = app.state::<Mutex<Library>>();
+        let library = library.lock().unwrap();
+        let (exe, data_dir, codepage) = library.launch(id).map_err(|e| e.to_string())?;
+        let installation = library.installation(id).map_err(|e| e.to_string())?;
+        let main_arguments = if self.exe.is_none()
+            && installation.0.is_none()
+            && !self.launch_arguments.is_empty()
+        {
+            let game = &library.games[library.game(id).map_err(|e| e.to_string())?];
+            self.launch_arguments
+                .get(&game.exe)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Ok(GameLaunch {
+            exe,
+            data_dir,
+            codepage,
+            installation,
+            main_arguments,
+        })
+    }
+
     /// Whether this run starts a script rather than the game or a program:
     /// it stays behind the run page until it shows something.
     pub(crate) fn script(&self) -> bool {
@@ -282,11 +319,15 @@ impl Playback {
         &self,
         app: &tauri::AppHandle,
         id: &str,
-        exe: std::path::PathBuf,
-        data_dir: std::path::PathBuf,
-        codepage: u32,
-        (setup, program_files): (Option<String>, Option<std::path::PathBuf>),
+        launch: GameLaunch,
     ) -> Result<(adv_shell::Options, Option<Script>, crate::saves::MergeMode), String> {
+        let GameLaunch {
+            exe,
+            data_dir,
+            codepage,
+            installation: (setup, program_files),
+            main_arguments,
+        } = launch;
         // Another program of the game runs on the game's drives, its folder
         // still the program drive (WINE-SES-12).
         let program = self.exe.as_ref().map(|target| {
@@ -309,6 +350,7 @@ impl Playback {
             }
         }
         let mut options = self.options(exe, data_dir.clone(), codepage)?;
+        options.main_arguments = main_arguments;
         options.program = program.map(|path| adv_shell::Program {
             image: adv_shell::ProgramImage::Host(path),
             arguments: String::new(),
