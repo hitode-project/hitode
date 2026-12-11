@@ -309,7 +309,7 @@ pub fn wait_then_alertable(
 /// Lets a thread that owns windows run its sent messages before it waits,
 /// as a thread that pumps its queue would. The crate with a user driver installs it.
 #[derive(Clone, Copy)]
-pub struct Pump(pub fn(&mut Env<'_>, Box<dyn FnOnce(&mut Env<'_>) -> Outcome>) -> Outcome);
+pub struct Pump(pub fn(&mut Env<'_>, crate::process::Started) -> Outcome);
 
 /// NtDelayExecution(alertable, *timeout)
 pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
