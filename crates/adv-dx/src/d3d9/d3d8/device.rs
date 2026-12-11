@@ -50,7 +50,14 @@ fn reset(
     this: GuestPtr<()>,
     parameters: GuestPtr<PresentParameters>,
 ) -> Outcome {
-    reset_from(env, this, Presentation::Eight(parameters))
+    let outcome = reset_from(env, this, Presentation::Eight(parameters));
+    // A reset device starts without state blocks; shader handles survive.
+    after(env, outcome, move |env, outcome| {
+        if matches!(outcome, Outcome::Return(0)) {
+            handles::release_blocks(env, this);
+        }
+        outcome
+    })
 }
 #[win32(d3d8, name = "IDirect3DDevice8::GetBackBuffer", level = implement)]
 fn back_buffer(

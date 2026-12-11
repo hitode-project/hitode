@@ -63,6 +63,16 @@ pub(in crate::d3d9) fn release(env: &mut Env<'_>, handles: Handles) {
         discard(env, id);
     }
 }
+pub(super) fn release_blocks(env: &mut Env<'_>, this: GuestPtr<()>) {
+    let Some(blocks) = handles(env, this).map(|h| std::mem::take(&mut h.blocks)) else {
+        return;
+    };
+    for token in blocks {
+        if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, token) {
+            discard(env, id);
+        }
+    }
+}
 fn discard(env: &mut Env<'_>, id: Id) {
     if let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id) {
         destroy(env, dead);
@@ -469,9 +479,10 @@ fn block(env: &mut Env<'_>, this: GuestPtr<()>, token: u32) -> Option<GuestPtr<(
     let owned = handles(env, this)?.blocks.contains(&token);
     owned.then(|| GuestPtr::new(token))
 }
+/// The Windows runtime applies a deleted or released token as a no-op.
 #[win32(d3d8, name = "IDirect3DDevice8::ApplyStateBlock", level = state)]
 fn apply_block(env: &mut Env<'_>, this: GuestPtr<()>, token: u32) -> u32 {
-    block(env, this, token).map_or(INVALID, |b| shaders::stateblocks::apply(env, b))
+    block(env, this, token).map_or(0, |b| shaders::stateblocks::apply(env, b))
 }
 #[win32(d3d8, name = "IDirect3DDevice8::CaptureStateBlock", level = state)]
 fn capture_block(env: &mut Env<'_>, this: GuestPtr<()>, token: u32) -> u32 {

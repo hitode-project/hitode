@@ -261,6 +261,8 @@ fn set_render8<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
 }
 /// D3DRS_SOFTWAREVERTEXPROCESSING, which Direct3D 9 made a device method.
 pub(super) const SOFTWARE_VERTEX_PROCESSING: u32 = 153;
+/// D3DRS_DEBUGMONITORTOKEN, which Direct3D 8 reads without an answer.
+pub(super) const DEBUG_MONITOR_TOKEN: u32 = 165;
 fn set_render_in<M: Mem>(
     mem: &mut M,
     [this, state, value, ..]: [u32; 7],
@@ -303,7 +305,7 @@ fn get_render<M: Mem>(mem: &mut M, [this, state, output, ..]: [u32; 7]) -> Resul
 }
 body!(pub(super) GET_RENDER8 = get_render8, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
 fn get_render8<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
-    if args[1] == SOFTWARE_VERTEX_PROCESSING {
+    if matches!(args[1], SOFTWARE_VERTEX_PROCESSING | DEBUG_MONITOR_TOKEN) {
         return Err(Stop::Guest);
     }
     get_render(mem, args)

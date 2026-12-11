@@ -188,29 +188,31 @@ their own handlers.
 ### GFX-D3D8-1 Factory, identity and slots
 
 **Rule**: `Direct3DCreate8` MUST accept SDK versions 120 and 220, and its objects MUST answer only the Direct3D 8 interface IDs. Every Direct3D 8 slot MUST have a handler, and a slot with the Direct3D 9 method's stack words and meaning MUST use that handler. Device caps MUST be the Direct3D 9 caps prefix, capped at vs.1.1, ps.1.4 and 96 vertex shader constants.
+A compressed texture's top level MUST hold whole blocks. A level's reported Size MUST be its rows at a pitch aligned to four bytes.
 **Verification**: Test
-**Basis**: d3d8.h (mingw-w64)
+**Basis**: d3d8.h (mingw-w64); Windows 11 d3d8.dll dialect probe
 
 ### GFX-D3D8-2 Shaders and state blocks
 
-**Rule**: A vertex shader handle MUST bind a declaration, an optional shader and the declaration's constants, which load together when the handle is set. A handle with bit 0 clear MUST bind that FVF instead, and `GetVertexShader` MUST return the bound handle or FVF. Shader handles and state block tokens MUST stay valid until deleted or the device is destroyed, without holding a device reference.
+**Rule**: A vertex shader handle MUST bind a declaration, an optional shader and the declaration's constants, which load together when the handle is set. A handle with bit 0 clear MUST bind that FVF instead, and `GetVertexShader` MUST return the bound handle or FVF. Shader handles and state block tokens MUST NOT hold a device reference, and a vertex shader handle MUST survive Reset.
+Deleting a bound shader MUST leave its Get method returning 0. Applying a deleted or released state block token MUST succeed without effect.
 A fixed-function declaration MUST map registers to their FVF usages, with a FLOAT4 position as POSITIONT. Creation MUST reject a fixed-function register whose type the FVF cannot carry.
 A vs.1.0 or ps.1.0 program MUST run as 1.1. `GetVertexShaderDeclaration` and the `Get*ShaderFunction` methods MUST return the caller's tokens.
 **Verification**: Test
-**Basis**: d3d8.h; Wine d3d8 declaration tests
+**Basis**: d3d8.h; Wine d3d8 declaration tests; Windows 11 d3d8.dll dialect probe
 
 ### GFX-D3D8-3 Presentation and Reset
 
-**Rule**: A windowed device MUST present immediately, and a nonzero windowed presentation interval MUST be invalid. `D3DSWAPEFFECT_COPY_VSYNC` MUST present as COPY on the next vertical blank. `Reset` MUST report `D3DERR_DEVICELOST` while default-pool resources are outstanding, and state blocks MUST survive it.
+**Rule**: A windowed device MUST present immediately, and a nonzero windowed presentation interval MUST be invalid. `D3DSWAPEFFECT_COPY_VSYNC` MUST present as COPY on the next vertical blank. `Reset` MUST report `D3DERR_DEVICELOST` while default-pool resources are outstanding, and a successful Reset MUST release every state block.
 **Verification**: Test
-**Basis**: d3d8.h; Wine d3d8 Reset tests
+**Basis**: d3d8.h; Windows 11 d3d8.dll dialect probe
 
 ### GFX-D3D8-4 Render and stage state
 
 **Rule**: Direct3D 8 render states without a Direct3D 9 counterpart MUST keep their values. `D3DRS_ZBIAS` MUST offset depth by one step of the bound depth format. `SetIndices` MUST carry its base vertex into indexed draws, `GetIndices` and state blocks.
-Texture stage addressing, border, filter and LOD states MUST set the stage's sampler.
+Texture stage addressing, border, filter and LOD states MUST set the stage's sampler. `D3DRS_POINTSIZE_MIN` MUST start at 0, and reading `D3DRS_DEBUGMONITORTOKEN` MUST succeed without writing.
 **Verification**: Test
-**Basis**: d3d8.h
+**Basis**: d3d8.h; Windows 11 d3d8.dll dialect probe
 
 ### GFX-D3D8-5 CopyRects
 

@@ -603,3 +603,47 @@ mod vsd;
 pub(super) use handles::{Handles, release as release_handles};
 #[cfg(test)]
 pub(super) mod tests;
+
+/// Run `then` on the outcome `outcome` ends with, after any guest call,
+/// wait or deferral it starts.
+pub(super) fn after(
+    env: &mut Env<'_>,
+    outcome: Outcome,
+    then: impl FnOnce(&mut Env<'_>, Outcome) -> Outcome + 'static,
+) -> Outcome {
+    match outcome {
+        Outcome::Call {
+            target,
+            args,
+            then: resume,
+            stack,
+            unwindable,
+        } => Outcome::Call {
+            target,
+            args,
+            stack,
+            unwindable,
+            then: Box::new(move |env, value| {
+                let outcome = resume(env, value);
+                after(env, outcome, then)
+            }),
+        },
+        Outcome::Block {
+            wait,
+            then: resume,
+            allow_time_skip,
+        } => Outcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, value| {
+                let outcome = resume(env, value);
+                after(env, outcome, then)
+            }),
+        },
+        Outcome::Defer { then: resume } => Outcome::defer(move |env| {
+            let outcome = resume(env);
+            after(env, outcome, then)
+        }),
+        outcome => then(env, outcome),
+    }
+}

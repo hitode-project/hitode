@@ -29,6 +29,7 @@ pub(in crate::d3d9) fn defaults(dialect: Dialect, width: u32, height: u32) -> Fi
             (Render::EdgeAntialias, 0),
             (Render::ZBias, 0),
             (Render::PatchSegments, 1f32.to_bits()),
+            (Render::PointSizeMin, 0),
         ] {
             state.apply(Setting::Render(slot, value));
         }
@@ -36,7 +37,7 @@ pub(in crate::d3d9) fn defaults(dialect: Dialect, width: u32, height: u32) -> Fi
     state
 }
 
-/// The render states Direct3D 9 retired, which Direct3D 8 still sets.
+/// The render states Direct3D 9 retired or narrowed, as Direct3D 8 sets them.
 fn retired_render(state: i32, value: u32) -> Option<Result<Setting, u32>> {
     let (slot, valid) = match state {
         // D3DLINEPATTERN with a zero repeat factor draws solid lines.
@@ -47,6 +48,8 @@ fn retired_render(state: i32, value: u32) -> Option<Result<Setting, u32>> {
         40 => (Render::EdgeAntialias, value == 0),
         47 => (Render::ZBias, value <= 16),
         164 => (Render::PatchSegments, f32::from_bits(value) >= 1.),
+        // Direct3D 8 starts POINTSIZE_MIN at 0, which Direct3D 9 refuses.
+        155 => (Render::PointSizeMin, f32::from_bits(value) >= 0.),
         _ => return None,
     };
     Some(if valid {

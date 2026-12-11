@@ -34,6 +34,11 @@ fn create_texture(
     pool: i32,
     output: GuestPtr<u32>,
 ) -> Outcome {
+    // Compressed top levels hold whole blocks; smaller levels may not.
+    if format::is_compressed(format) && !(width.is_multiple_of(4) && height.is_multiple_of(4)) {
+        let _ = output.write(env.cpu, 0);
+        return Outcome::Return(INVALID);
+    }
     let shared = GuestPtr::new(0);
     resources::create_texture(
         env, this, width, height, levels, usage, format, pool, output, shared,
@@ -201,7 +206,8 @@ fn level_desc(
     let desc = surface(selected.desc);
     output.write(env.cpu, desc).map_or(INVALID, |()| 0)
 }
-/// The Direct3D 8 description, whose Size is the bytes of the level.
+/// The Direct3D 8 description, whose Size is the level's rows at a pitch
+/// aligned to four bytes, as the Windows runtime reports it.
 fn surface(nine: D3DSURFACE_DESC) -> SurfaceDesc {
     let (format, width, height) = (nine.Format, nine.Width, nine.Height);
     let depth_bytes = match depth::format(format) {
@@ -209,8 +215,12 @@ fn surface(nine: D3DSURFACE_DESC) -> SurfaceDesc {
         Some(_) => Some(4),
         None => None,
     };
-    let size = format::length(format, width, height)
-        .or_else(|| depth_bytes?.checked_mul(width)?.checked_mul(height))
+    let size = format::pitch(format, width)
+        .or_else(|| depth_bytes?.checked_mul(width))
+        .and_then(|row| {
+            row.next_multiple_of(4)
+                .checked_mul(format::row_count(format, height))
+        })
         .unwrap_or(0);
     SurfaceDesc {
         Format: format,

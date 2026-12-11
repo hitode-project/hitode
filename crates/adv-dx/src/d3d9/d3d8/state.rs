@@ -18,6 +18,10 @@ fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, value: u32) -> 
 }
 #[win32(d3d8, name = "IDirect3DDevice8::GetRenderState", level = implement)]
 fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPtr<u32>) -> u32 {
+    // The Windows runtime succeeds without writing the token.
+    if state as u32 == direct::DEBUG_MONITOR_TOKEN {
+        return 0;
+    }
     let value = if state as u32 == direct::SOFTWARE_VERTEX_PROCESSING {
         device(env, this.addr()).map(|d| u32::from(d.creation.software()))
     } else {

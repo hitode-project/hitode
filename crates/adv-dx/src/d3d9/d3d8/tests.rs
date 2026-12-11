@@ -201,7 +201,8 @@ fn direct3d8_level_descriptions_carry_their_size() {
     for (format, width, height, sizes) in [
         (21, 64, 32, &[8192, 2048, 512, 128, 32, 8, 4][..]),
         (format::DXT1, 64, 64, &[2048, 512, 128, 32, 8, 8, 8][..]),
-        (23, 30, 10, &[600, 150][..]),
+        // A 15-texel R5G6B5 row reports a 32-byte pitch.
+        (23, 30, 10, &[600, 160][..]),
     ] {
         let levels = if format == 23 { 2 } else { 0 };
         let texture = f.texture(width, height, levels, format, 1);
@@ -340,8 +341,15 @@ fn shader_handles_bind_declarations_without_referencing_the_device() {
 
 // spec: GFX-D3D8-2, GFX-D3D8-3
 #[test]
-fn state_block_tokens_survive_reset_and_end_with_delete() {
+fn state_blocks_last_until_deleted_or_reset_and_shader_handles_outlive_reset() {
     let mut f = Eight::new();
+    set_shader_caps(
+        &mut f.0.m.ext,
+        ShaderCaps {
+            sm2: true,
+            sm3: false,
+        },
+    );
     let device = f.device();
     let references = f.references();
     f.okay("IDirect3DDevice8::SetRenderState", &[device, 47, 3]);
@@ -355,26 +363,37 @@ fn state_block_tokens_survive_reset_and_end_with_delete() {
     f.okay("IDirect3DDevice8::BeginStateBlock", &[device]);
     f.okay("IDirect3DDevice8::SetRenderState", &[device, 47, 5]);
     let recorded = f.get("IDirect3DDevice8::EndStateBlock", &[device]);
-
-    let input = f.packet(super::tests::parameters());
-    f.okay("IDirect3DDevice8::Reset", &[device, input]);
-    assert_eq!(f.get("IDirect3DDevice8::GetRenderState", &[device, 47]), 0);
+    f.okay("IDirect3DDevice8::SetRenderState", &[device, 47, 0]);
     f.okay("IDirect3DDevice8::ApplyStateBlock", &[device, recorded]);
     assert_eq!(f.get("IDirect3DDevice8::GetRenderState", &[device, 47]), 5);
-    f.okay("IDirect3DDevice8::ApplyStateBlock", &[device, token]);
-    assert_eq!(f.get("IDirect3DDevice8::GetRenderState", &[device, 47]), 3);
-
-    for token in [token, recorded] {
-        f.okay("IDirect3DDevice8::DeleteStateBlock", &[device, token]);
-        assert_eq!(
-            f.call("IDirect3DDevice8::ApplyStateBlock", &[device, token]),
-            INVALID
-        );
-    }
+    f.okay("IDirect3DDevice8::DeleteStateBlock", &[device, recorded]);
+    // Windows applies a deleted token as a no-op.
+    f.okay("IDirect3DDevice8::ApplyStateBlock", &[device, recorded]);
+    assert_eq!(f.get("IDirect3DDevice8::GetRenderState", &[device, 47]), 5);
     assert_eq!(
-        f.call("IDirect3DDevice8::ApplyStateBlock", &[device, device]),
+        f.call("IDirect3DDevice8::DeleteStateBlock", &[device, recorded]),
         INVALID
     );
+
+    let declaration = f.words(&DECLARATION);
+    let output = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice8::CreateVertexShader",
+        &[device, declaration, 0, output, 0],
+    );
+    let shader = f.read::<u32>(output);
+    // Reset releases the remaining blocks; shader handles survive it.
+    let input = f.packet(super::tests::parameters());
+    f.okay("IDirect3DDevice8::Reset", &[device, input]);
+    assert_eq!(f.references(), references);
+    f.okay("IDirect3DDevice8::ApplyStateBlock", &[device, token]);
+    assert_eq!(f.get("IDirect3DDevice8::GetRenderState", &[device, 47]), 0);
+    assert_eq!(
+        f.call("IDirect3DDevice8::DeleteStateBlock", &[device, token]),
+        INVALID
+    );
+    f.okay("IDirect3DDevice8::SetVertexShader", &[device, shader]);
+    f.okay("IDirect3DDevice8::DeleteVertexShader", &[device, shader]);
     assert_eq!(f.references(), references);
 }
 
@@ -437,6 +456,12 @@ fn retired_states_keep_their_direct3d8_meaning() {
             value
         );
     }
+    // POINTSIZE_MIN starts at 0, and DEBUGMONITORTOKEN reads nothing.
+    assert_eq!(f.get("IDirect3DDevice8::GetRenderState", &[device, 155]), 0);
+    assert_eq!(
+        f.get("IDirect3DDevice8::GetRenderState", &[device, 165]),
+        0xdead_beef
+    );
     assert_eq!(
         f.call("IDirect3DDevice8::SetRenderState", &[device, 47, 17]),
         INVALID
@@ -588,4 +613,19 @@ fn copy_rects_copies_rows_between_lockable_surfaces() {
         f.call("IDirect3DSurface8::Release", &[surface]);
     }
     f.call("IDirect3DTexture8::Release", &[texture]);
+}
+
+// spec: GFX-D3D8-1
+#[test]
+fn compressed_textures_need_whole_blocks_at_the_top_level() {
+    let mut f = Eight::new();
+    let device = f.device();
+    let output = f.packet(0u32);
+    assert_eq!(
+        f.call(
+            "IDirect3DDevice8::CreateTexture",
+            &[device, 6, 6, 0, 0, format::DXT5, 1, output]
+        ),
+        INVALID
+    );
 }
