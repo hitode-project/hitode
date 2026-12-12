@@ -132,6 +132,14 @@ impl From<adv_gpu::Error> for Error {
         Self::Gpu(e)
     }
 }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gpu(e) => e.fmt(f),
+            Self::Compositor(e) => e.fmt(f),
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Failure {
     pub error: Error,

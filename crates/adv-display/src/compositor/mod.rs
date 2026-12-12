@@ -29,6 +29,14 @@ pub enum Error {
     SurfaceLost,
     DeviceLost(String),
 }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SurfaceLost => f.write_str("compositor surface lost"),
+            Self::DeviceLost(m) => write!(f, "compositor device lost: {m}"),
+        }
+    }
+}
 
 /// Identifies the layer whose image is transferred, including host layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

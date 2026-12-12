@@ -10,6 +10,7 @@ mod frontend;
 pub use adv_device::android_asset;
 pub mod gamepad;
 mod heap;
+mod host_error;
 mod panic_report;
 #[cfg(host_view)]
 pub use adv_runtime::system_font_families;
@@ -1012,7 +1013,17 @@ fn extract_errno(message: &str) -> Option<String> {
 }
 
 /// Classifies known host-side errors into privacy-safe `(source, op, code)` tags.
-fn classify_host_error(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
+fn classify_host_error(message: &str) -> Option<(&'static str, String, Option<String>)> {
+    classify_host_text(message)
+        .map(|(source, op, code)| (source, op.to_owned(), code))
+        .or_else(|| host_error::classify(message))
+        .or_else(|| {
+            classify_host_fallback(message).map(|(source, op, code)| (source, op.to_owned(), code))
+        })
+}
+
+/// Host errors recognized by subsystem phrases, ahead of GPU errors.
+fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
     let lower = message.to_ascii_lowercase();
     let errno = extract_errno(message);
     if lower.contains("address space") || lower.contains("guest window") || lower.contains("4 gib")
@@ -1028,12 +1039,25 @@ fn classify_host_error(message: &str) -> Option<(&'static str, &'static str, Opt
     if lower.contains("launch_folder_access") {
         return Some(("fs", "folder_access_denied", errno));
     }
+    if let Some(code) = message
+        .strip_prefix("Wine server exited with ")
+        .and_then(|code| code.trim().parse::<i32>().ok())
+    {
+        return Some(("wineserver", "exited", Some(format!("exit:{code}"))));
+    }
     if lower.contains("server event watcher") {
         return Some(("wineserver", "event_watcher_io", errno));
     }
     if lower.contains("wineserver") || lower.contains("server:") || lower.contains("no server") {
         return Some(("wineserver", "server_io", errno));
     }
+    None
+}
+
+/// Coarse tags for host errors with no more specific classification.
+fn classify_host_fallback(message: &str) -> Option<(&'static str, &'static str, Option<String>)> {
+    let lower = message.to_ascii_lowercase();
+    let errno = extract_errno(message);
     if lower.contains("vulkan") || lower.contains("vkresult") || lower.contains("vk_") {
         return Some(("vulkan", "device_error", errno));
     }
@@ -1380,7 +1404,7 @@ fn report_failure(
         if let Some((source, op, code)) = classify_host_error(message) {
             let mut failure = empty_failure(FailureKind::HostError, elapsed);
             failure.source = Some(source.into());
-            failure.op = Some(op.into());
+            failure.op = Some(op);
             failure.code = code;
             return Some(failure);
         }
@@ -1530,6 +1554,17 @@ fn report_failures_are_classified_without_host_text() {
     assert_eq!(watcher.source.as_deref(), Some("wineserver"));
     assert_eq!(watcher.op.as_deref(), Some("event_watcher_io"));
     assert_eq!(watcher.code.as_deref(), Some("errno:9"));
+    let server =
+        report_failure(Some("Wine server exited with 3"), None, None, None, minute).unwrap();
+    assert_eq!(
+        (server.kind, server.source, server.op, server.code),
+        (
+            FailureKind::HostError,
+            Some("wineserver".into()),
+            Some("exited".into()),
+            Some("exit:3".into())
+        )
+    );
     let cpu = report_failure(
         Some("unhandled CPU stop: Fault(..)"),
         None,

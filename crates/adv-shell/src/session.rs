@@ -133,7 +133,7 @@ fn prepare_android_display(
                     Err(adv_display::compositor::Error::SurfaceLost) => {
                         (Box::new(PendingCompositor(caps)), None)
                     }
-                    Err(error) => return Ok(Err(format!("SurfaceControl: {error:?}"))),
+                    Err(error) => return Ok(Err(format!("display surface: {error}"))),
                 },
                 None => (Box::new(PendingCompositor(caps)), None),
             };
