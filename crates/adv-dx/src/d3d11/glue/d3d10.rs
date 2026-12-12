@@ -501,6 +501,7 @@ fn translate_outputs(
             {
                 retired.shared.extend(released.shared);
                 retired.keyed_wakes.extend(released.keyed_wakes);
+                retired.forgotten.extend(released.forgotten);
             }
         }
     }

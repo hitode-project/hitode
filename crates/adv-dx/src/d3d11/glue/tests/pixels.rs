@@ -974,6 +974,46 @@ fn resize_unbinds_back_buffer_views_from_the_immediate_context_only() {
     assert_eq!(method(&mut machine, device, 2, &[]), 0);
 }
 
+// spec: GFX-REC-11
+#[test]
+fn destroyed_render_targets_leave_no_recorded_history() {
+    let mut machine = machine();
+    let (chain, device, context, frames) = presented_device(&mut machine);
+    machine.cpu.write(IID, &IID_ID3D11TEXTURE2D).unwrap();
+    assert_eq!(method(&mut machine, chain, 9, &[0, IID, OUT]), 0);
+    let back = machine.cpu.read_u32(OUT).unwrap();
+    let frame = |machine: &mut Machine<JitCpu>| {
+        let target = texture(machine, device, 0, 0x20, 0, 0, 4);
+        let rtv = create_object(machine, device, 9, &[target, 0]);
+        write_value(machine, DESCRIPTOR, [0.0f32, 0.5, 1.0, 1.0]);
+        assert_eq!(method(machine, context, 50, &[rtv, DESCRIPTOR]), 0);
+        method(machine, context, 46, &[back, 0, 0, 0, 0, target, 0, 0]);
+        method(machine, rtv, 2, &[]);
+        method(machine, target, 2, &[]);
+        assert_eq!(method(machine, chain, 8, &[0, 0]), 0);
+        frames
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap();
+        machine
+            .ext
+            .get::<State>()
+            .execution
+            .as_ref()
+            .unwrap()
+            .recording
+            .tracked()
+    };
+    let settled = (0..4).map(|_| frame(&mut machine)).last().unwrap();
+    assert_ne!(settled, 0);
+    for _ in 0..16 {
+        assert_eq!(frame(&mut machine), settled);
+    }
+    method(&mut machine, back, 2, &[]);
+    assert_eq!(method(&mut machine, chain, 2, &[]), 0);
+    assert_eq!(method(&mut machine, context, 2, &[]), 0);
+    assert_eq!(method(&mut machine, device, 2, &[]), 0);
+}
+
 // spec: GFX-RES-1 GFX-REC-8
 #[test]
 fn guest_staging_write_uploads_before_the_recorded_copy() {

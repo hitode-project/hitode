@@ -403,6 +403,12 @@ fn reclaim(env: &mut Env<'_>, released: Release) -> Vec<u32> {
     for handle in released.shared {
         env.ext.get_mut::<State>().shared.remove(&handle);
     }
+    #[cfg(feature = "gpu")]
+    if let Ok(execution) = gpu::execution(env.ext) {
+        for allocation in released.forgotten {
+            execution.recording.forget(allocation);
+        }
+    }
     for pointer in released.allocations {
         free(env, pointer);
     }

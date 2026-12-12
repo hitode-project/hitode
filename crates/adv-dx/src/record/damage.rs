@@ -919,6 +919,10 @@ impl Analysis {
         }
         repeated
     }
+    #[cfg(test)]
+    pub fn histories(&self) -> usize {
+        self.histories.len()
+    }
     /// How many writes the frame recorded.
     pub fn len(&self) -> usize {
         self.nodes.len()
