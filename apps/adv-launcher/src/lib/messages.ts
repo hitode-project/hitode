@@ -120,6 +120,7 @@ export const messages: Record<string, [string, string]> = {
   "系统字体": ["System fonts", "システムフォント"],
   "缺少的字体": ["Missing fonts", "見つからないフォント"],
   "游戏上次运行时没有找到": ["Not found at the game's last run", "前回のゲーム実行で見つかりませんでした"],
+  "{0} 个 · 已替换 {1} 个": ["{0} · {1} replaced", "{0} 個 · {1} 個置き換え済み"],
   "字体文件夹": ["Fonts folder", "フォントフォルダー"],
   "C:\\windows\\Fonts 中有 {0} 个字体文件，所有游戏启动时都会安装": ["{0} font files in C:\\windows\\Fonts, installed for every game at its start", "C:\\windows\\Fonts のフォントファイル {0} 個は、すべてのゲームの起動時にインストールされます"],
   "、": [", ", "、"],
