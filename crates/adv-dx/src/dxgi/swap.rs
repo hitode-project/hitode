@@ -179,6 +179,8 @@ pub trait Buffers: Sync {
     ) -> Result<Vec<u32>, Error>;
     fn query(&self, env: &mut Env<'_>, pointer: u32, iid: Iid) -> Result<u32, Error>;
     fn referenced(&self, env: &Env<'_>, pointer: u32) -> bool;
+    /// Drops the device's immediate context bindings of these buffers.
+    fn unbind(&self, env: &mut Env<'_>, device: u32, buffers: &[u32], interfaces: &mut Vec<u32>);
     fn release(&self, env: &mut Env<'_>, pointer: u32, interfaces: &mut Vec<u32>);
     fn present(
         &self,

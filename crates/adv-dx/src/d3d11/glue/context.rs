@@ -391,6 +391,33 @@ fn clear_bindings(env: &mut Env<'_>, released: &mut Release) -> Result<(), Error
     Ok(())
 }
 
+/// Drops the immediate context's bindings of swap chain buffers before a resize (GFX-DXGI-6).
+#[cfg(feature = "gpu")]
+pub(super) fn unbind_buffers(
+    env: &mut Env<'_>,
+    device: u32,
+    buffers: &[u32],
+    released: &mut Release,
+) {
+    let table = table(env);
+    let objects = &mut env.sys.objects;
+    let immediate = table
+        .get(objects, device)
+        .and_then(Object::immediate)
+        .unwrap();
+    for &buffer in buffers {
+        let allocation = table.allocation_key(objects, buffer).unwrap();
+        let views = table
+            .get_mut(objects, immediate)
+            .and_then(Object::context_mut)
+            .unwrap()
+            .unbind_allocation(allocation);
+        for view in views {
+            table.drop_binding(objects, view.pointer, released);
+        }
+    }
+}
+
 fn ia_set_layout(env: &mut Env<'_>) -> Outcome {
     let new = object_pointer(env, env.arg(1), |object| object.input_layout().is_some());
     match groups(env).map(|state| state.ia.layout) {

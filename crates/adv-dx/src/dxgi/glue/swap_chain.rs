@@ -609,45 +609,44 @@ fn restrict_output(env: &mut Env<'_>) -> Outcome {
 
 fn resize_buffers(env: &mut Env<'_>) -> Outcome {
     let [this, buffers, width, height, format, flags] = std::array::from_fn(|i| env.arg(i as u32));
+    let mut release = Vec::new();
     let result = (|| {
         let backend = services(env)?;
-        let chain = chain(env, this)?;
-        let device = chain.device;
-        let raw = chain.description.desc();
-        let window = window_state(env, chain.window, [raw.Width, raw.Height])?;
+        let state = chain(env, this)?;
+        let (device, current, window) = (state.device, state.buffers.clone(), state.window);
+        let raw = state.description.desc();
+        let window = window_state(env, window, [raw.Width, raw.Height])?;
+        if (raw.Flags ^ flags) & 64 != 0 {
+            return Err(Error::InvalidCall);
+        }
+        backend.unbind(env, device, &current, &mut release);
         let resize = Resize {
             buffers,
             size: [width, height],
             format: format as i32,
             flags,
-            referenced: chain
-                .buffers
+            referenced: current
                 .iter()
                 .any(|&pointer| backend.referenced(env, pointer)),
         };
-        if (raw.Flags ^ flags) & 64 != 0 {
-            return Err(Error::InvalidCall);
-        }
         let caps = coverage(env.ext.get::<Services>().reported_build);
-        let desc = chain
-            .description
-            .resize(resize, window, backend.caps(env.ext)?, caps)?;
+        let desc =
+            chain(env, this)?
+                .description
+                .resize(resize, window, backend.caps(env.ext)?, caps)?;
         let buffers = backend.create(env, device, desc.desc())?;
         let chain = chain_mut(env, this)?;
         let previous = std::mem::replace(&mut chain.buffers, buffers);
         chain.description = desc;
         chain.source = [desc.desc().Width, desc.desc().Height];
         chain.generation = 0;
-        let mut release = Vec::new();
         for pointer in previous {
             backend.release(env, pointer, &mut release);
         }
-        Ok(release)
+        Ok(())
     })();
-    result.map_or_else(
-        |error: Error| Outcome::Return(error.hresult()),
-        |pointers| ops::release_interfaces(env, pointers, 0),
-    )
+    let status = result.map_or_else(|error: Error| error.hresult(), |()| 0);
+    ops::release_interfaces(env, release, status)
 }
 
 fn resize_target(env: &mut Env<'_>) -> Outcome {
