@@ -1,0 +1,176 @@
+ntdll: read loader names as counted strings
+
+Windows bounds the module name of LdrLoadDll and LdrGetDllHandle(Ex), the
+procedure name of LdrGetProcedureAddress and the path of LdrAddDllDirectory
+by their Length, and reads no further: none of them needs a terminator.
+Wine read the buffers up to a null. A localization launcher that writes a
+module name into the game process without its terminator, then loads it
+with LdrLoadDll, fails there with STATUS_DLL_NOT_FOUND.
+
+The names are now copied by Length. As measured on Windows 11, an odd
+module name length fails with STATUS_INVALID_PARAMETER; an empty module
+name, or one with a null in it, fails with STATUS_UNTRUSTED_MOUNT_POINT in
+LdrLoadDll and STATUS_DLL_NOT_FOUND in LdrGetDllHandle(Ex); a procedure
+name ends at a null within Length; a directory path with a null in it fails
+with STATUS_OBJECT_NAME_INVALID. GetProcAddress keeps its terminated names
+uncopied.
+
+A procedure that is not found fails with STATUS_ENTRYPOINT_NOT_FOUND by
+name and STATUS_ORDINAL_NOT_FOUND by ordinal, as on Windows, rather than
+STATUS_PROCEDURE_NOT_FOUND. GetProcAddress then sets ERROR_INVALID_ORDINAL
+for a missing ordinal, as Windows does.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -780,22 +780,28 @@
+ 
+ 
+ /**********************************************************************
+- *	    append_dll_ext
+- */
+-static WCHAR *append_dll_ext( const WCHAR *name )
++ *	    get_dll_name
++ *
++ * Copies a module name as Windows reads it: Length bounds it and no
++ * terminator is needed. Appends .dll to a name without an extension.
++ * An empty name, or one with a null in it, names no module.
++ */
++static NTSTATUS get_dll_name( const UNICODE_STRING *name, WCHAR **ret )
+ {
+-    const WCHAR *ext = wcsrchr( name, '.' );
++    ULONG len = name->Length / sizeof(WCHAR);
++    const WCHAR *ext;
++    WCHAR *dllname;
+ 
+-    if (!ext || wcschr( ext, '/' ) || wcschr( ext, '\\'))
+-    {
+-        WCHAR *ret = RtlAllocateHeap( GetProcessHeap(), 0,
+-                                      wcslen(name) * sizeof(WCHAR) + sizeof(L".dll") );
+-        if (!ret) return NULL;
+-        wcscpy( ret, name );
+-        wcscat( ret, L".dll" );
+-        return ret;
+-    }
+-    return NULL;
++    if (name->Length % sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
++    if (!len || wcsnlen( name->Buffer, len ) != len) return STATUS_DLL_NOT_FOUND;
++    if (!(dllname = RtlAllocateHeap( GetProcessHeap(), 0, name->Length + sizeof(L".dll") )))
++        return STATUS_NO_MEMORY;
++    memcpy( dllname, name->Buffer, name->Length );
++    dllname[len] = 0;
++    ext = wcsrchr( dllname, '.' );
++    if (!ext || wcschr( ext, '/' ) || wcschr( ext, '\\' )) wcscat( dllname, L".dll" );
++    *ret = dllname;
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -2069,7 +2075,20 @@
+     IMAGE_EXPORT_DIRECTORY *exports;
+     WINE_MODREF *wm;
+     DWORD exp_size;
+-    NTSTATUS ret = STATUS_PROCEDURE_NOT_FOUND;
++    NTSTATUS ret = name ? STATUS_ENTRYPOINT_NOT_FOUND : STATUS_ORDINAL_NOT_FOUND;
++    const char *proc_name = NULL;
++    char *copy = NULL;
++
++    /* Windows reads the name as a counted string. Most callers terminate it
++     * within MaximumLength; copy the others. */
++    if (name && name->MaximumLength > name->Length && !name->Buffer[name->Length]) proc_name = name->Buffer;
++    else if (name)
++    {
++        if (!(copy = RtlAllocateHeap( GetProcessHeap(), 0, name->Length + 1 ))) return STATUS_NO_MEMORY;
++        memcpy( copy, name->Buffer, name->Length );
++        copy[name->Length] = 0;
++        proc_name = copy;
++    }
+ 
+     RtlEnterCriticalSection( &loader_section );
+ 
+@@ -2078,7 +2097,7 @@
+     else if ((exports = RtlImageDirectoryEntryToData( module, TRUE,
+                                                       IMAGE_DIRECTORY_ENTRY_EXPORT, &exp_size )))
+     {
+-        void *proc = name ? find_named_export( module, exports, exp_size, name->Buffer, -1, NULL, wm, TRUE )
++        void *proc = name ? find_named_export( module, exports, exp_size, proc_name, -1, NULL, wm, TRUE )
+                           : find_ordinal_export( module, exports, exp_size, ord - exports->Base, NULL, wm, TRUE );
+         if (proc)
+         {
+@@ -2087,12 +2106,13 @@
+         }
+         else
+         {
+-            WARN( "%s (ordinal %lu) not found in %s\n", debugstr_a(name ? name->Buffer : NULL),
++            WARN( "%s (ordinal %lu) not found in %s\n", debugstr_a(proc_name),
+                   ord, debugstr_us(&wm->ldr.FullDllName) );
+         }
+     }
+ 
+     RtlLeaveCriticalSection( &loader_section );
++    RtlFreeHeap( GetProcessHeap(), 0, copy );
+     return ret;
+ }
+ 
+@@ -3444,12 +3464,20 @@
+                                              const UNICODE_STRING *libname, HMODULE* hModule)
+ {
+     WINE_MODREF *wm;
+-    NTSTATUS nts;
+-    WCHAR *dllname = append_dll_ext( libname->Buffer );
++    WCHAR *dllname;
++    NTSTATUS nts = get_dll_name( libname, &dllname );
+ 
++    if (nts)
++    {
++        /* Windows fails an empty name, or one with a null in it, this way. */
++        if (nts == STATUS_DLL_NOT_FOUND) nts = STATUS_UNTRUSTED_MOUNT_POINT;
++        *hModule = NULL;
++        return nts;
++    }
++
+     RtlEnterCriticalSection( &loader_section );
+ 
+-    nts = load_dll( path_name, dllname ? dllname : libname->Buffer, flags, &wm, FALSE );
++    nts = load_dll( path_name, dllname, flags, &wm, FALSE );
+ 
+     if (nts == STATUS_SUCCESS)
+     {
+@@ -3525,11 +3553,11 @@
+     if (flags & ~supported_flags) FIXME( "Unsupported flags %#lx.\n", flags );
+     if (dll_characteristics) FIXME( "dll_characteristics unsupported.\n" );
+ 
+-    dllname = append_dll_ext( name->Buffer );
++    if ((status = get_dll_name( name, &dllname ))) return status;
+ 
+     RtlEnterCriticalSection( &loader_section );
+ 
+-    status = find_dll_file( load_path, dllname ? dllname : name->Buffer,
++    status = find_dll_file( load_path, dllname,
+                             &nt_name, &wm, &mapping, &image_info, &id, &redirected, TRUE );
+ 
+     if (wm) *base = wm->ldr.DllBase;
+@@ -4715,12 +4743,20 @@
+     OBJECT_ATTRIBUTES attr;
+     DWORD len;
+     struct dll_dir_entry *ptr;
+-    RTL_PATH_TYPE type = RtlDetermineDosPathNameType_U( dir->Buffer );
++    RTL_PATH_TYPE type;
++    WCHAR *path;
+ 
++    /* As on Windows, Length bounds the path and no terminator is needed. */
++    len = dir->Length / sizeof(WCHAR);
++    if (!(path = RtlAllocateHeap( GetProcessHeap(), 0, (len + 1) * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    memcpy( path, dir->Buffer, len * sizeof(WCHAR) );
++    path[len] = 0;
++    type = RtlDetermineDosPathNameType_U( path );
+     if (type != RtlPathTypeRooted && type != RtlPathTypeDriveAbsolute && type != RtlPathTypeUncAbsolute)
+-        return STATUS_INVALID_PARAMETER;
+-
+-    status = RtlDosPathNameToNtPathName_U_WithStatus( dir->Buffer, &nt_name, NULL, NULL );
++        status = STATUS_INVALID_PARAMETER;
++    else if (wcslen( path ) != len) status = STATUS_OBJECT_NAME_INVALID;
++    else status = RtlDosPathNameToNtPathName_U_WithStatus( path, &nt_name, NULL, NULL );
++    RtlFreeHeap( GetProcessHeap(), 0, path );
+     if (status) return status;
+     len = nt_name.Length / sizeof(WCHAR);
+     if (!(ptr = RtlAllocateHeap( GetProcessHeap(), 0, offsetof(struct dll_dir_entry, dir[++len] ))))

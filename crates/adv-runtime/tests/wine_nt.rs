@@ -553,6 +553,55 @@ fn heap_blocks_shrink_in_place() {
     );
 }
 
+// spec: WINE-SYS-17
+#[test]
+fn loader_reads_counted_names() {
+    let Some((stop, text)) = probe(
+        "loader_reads_counted_names",
+        "ldr_counted_names.exe",
+        |_, _| {},
+    ) else {
+        return;
+    };
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+    assert_checks(
+        &text,
+        "=ok",
+        &[
+            "load_trailing",
+            "load_short_ext",
+            "load_embedded_nul",
+            "load_odd_length",
+            "load_empty",
+            "handle_trailing",
+            "handle_short_ext",
+            "handle_ex_trailing",
+            "handle_embedded_nul",
+            "handle_ex_embedded_nul",
+            "handle_odd_length",
+            "handle_empty",
+            "proc_prefix",
+            "proc_trailing",
+            "proc_embedded_nul",
+            "proc_empty",
+            "proc_empty_terminated",
+            "proc_missing",
+            "proc_missing_ordinal",
+            "proc_no_exports",
+            "proc_no_exports_ordinal",
+            "proc_error_name",
+            "proc_error_ordinal",
+            "directory_trailing",
+            "directory_embedded_nul",
+            "directory_odd_length",
+            "load_unterminated",
+            "handle_unterminated",
+            "proc_unterminated",
+            "directory_unterminated",
+        ],
+    );
+}
+
 // spec: PROC-CLOCK-1, PROC-CLOCK-2
 #[test]
 fn time_skip_respects_external_waits_and_process_families() {

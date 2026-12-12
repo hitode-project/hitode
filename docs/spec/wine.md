@@ -217,6 +217,13 @@ relinking the game drive for the next session ends them.
 
 > Note: Windows 10's low-fragmentation heap moves a block shrunk into another size class. Engines of the Windows 7 era keep using the pointer they shrank, and crash there.
 
+### WINE-SYS-17 Counted loader names
+
+**Rule**: `LdrLoadDll`, `LdrGetDllHandle`, `LdrGetDllHandleEx`, `LdrGetProcedureAddress` and `LdrAddDllDirectory` MUST bound their names by `Length` and MUST NOT read past it, so a name needs no terminator. Odd lengths, empty names, nulls within `Length` and procedures not found MUST fail or resolve with the statuses Windows 11 returns.
+**Verification**: Test
+
+> Note: Localization launchers write a module name into the game process without its terminator and load it with `LdrLoadDll`.
+
 ### NT-SOCK-1 Wine socket I/O
 
 **Rule**: The NT platform MUST transfer Winsock stream and datagram payloads between guest buffers and server-owned sockets. It MUST preserve receive addresses, byte counts, readiness and asynchronous completion.
