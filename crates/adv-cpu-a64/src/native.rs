@@ -2759,6 +2759,21 @@ mod tests {
         repeated_optional_cold_site((&[0xf7, 0xf6], 0), ResidentCold::Division, false, |_, _| {});
     }
 
+    // spec: A64-OPT-6, A64-OPT-9
+    #[test]
+    fn repeated_misaligned_access_cuts_before_the_instruction() {
+        // movaps xmm0,[esi] off its alignment.
+        repeated_optional_cold_site(
+            (&[0x0f, 0x28, 0x06], 0),
+            ResidentCold::Alignment,
+            false,
+            |memory, state| {
+                memory.map(DATA, 0x4000, READ | WRITE).unwrap();
+                state.regs[6] = DATA + 8;
+            },
+        );
+    }
+
     // spec: A64-MEM-7, A64-OPT-9
     #[test]
     fn repeated_blocked_access_on_every_iteration_declines_the_head() {

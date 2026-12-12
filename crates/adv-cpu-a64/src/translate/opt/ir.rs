@@ -458,6 +458,13 @@ pub(crate) enum Op {
         hi: i32,
         record: RecordId,
     },
+    /// Recovers to the region start unless the guest address is a
+    /// multiple of 16; an aligned SSE access off it faults on the ordinary
+    /// path. `pc` is the access's instruction.
+    Aligned {
+        addr: Value,
+        pc: u32,
+    },
     /// The host address of a guest address: the base frame accesses add
     /// their offsets to.
     Host(Value),
@@ -625,6 +632,7 @@ impl Op {
             | Op::PlainPage { addr: a, .. }
             | Op::PageCross { addr: a, .. }
             | Op::Host(a)
+            | Op::Aligned { addr: a, .. }
             | Op::FrameLoad { base: a, .. }
             | Op::X87Load { bits: a, .. }
             | Op::Test { flags: a, .. } => [Some(a), None, None, None],
@@ -733,6 +741,7 @@ impl Op {
                     | Op::FromInt(_)
                     | Op::PageCross { .. }
                     | Op::FrameDisjoint { .. }
+                    | Op::Aligned { .. }
                     | Op::Load { .. }
                     | Op::VecDeintLoad { .. }
                     | Op::VecLoadBcast { .. }
@@ -1009,7 +1018,8 @@ impl Func {
             | Op::PlainPage { .. }
             | Op::DomainGuard { .. }
             | Op::PageCross { .. }
-            | Op::FrameDisjoint { .. } => {
+            | Op::FrameDisjoint { .. }
+            | Op::Aligned { .. } => {
                 return None;
             }
         })
