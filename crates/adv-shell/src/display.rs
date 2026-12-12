@@ -227,7 +227,7 @@ impl Startup {
             self.queue,
             Box::new(self.presenter),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("display start: {e}"))
     }
 }
 struct Presenter {
@@ -336,7 +336,7 @@ pub(crate) fn open_with<T>(
         },
         init,
     )
-    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("display open: {e}"))?
 }
 #[allow(dead_code)]
 pub(crate) fn channel(

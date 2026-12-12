@@ -5,11 +5,14 @@
 //! result; any other text, such as a driver or loader message, is dropped.
 
 /// The presenter's `display <phase>: <error>` prefixes.
-const DISPLAY_PHASES: [&str; 5] = ["present", "service", "rebuild", "settings", "surface"];
+const DISPLAY_PHASES: [&str; 7] = [
+    "open", "start", "present", "service", "rebuild", "settings", "surface",
+];
 
 /// The texts `adv_gpu::Error`, `adv_device::gpu::Error` and
-/// `adv_display::Error` display, each with its kind.
-const KINDS: [(&str, &str); 10] = [
+/// `adv_display::Error` display, and the GPU owner's fixed failures, each
+/// with its kind.
+const KINDS: [(&str, &str); 14] = [
     ("GPU unavailable: ", "unavailable"),
     ("GPU device lost: ", "device_lost"),
     ("invalid GPU request: ", "invalid"),
@@ -20,6 +23,10 @@ const KINDS: [(&str, &str); 10] = [
     ("GPU resource busy", "busy"),
     ("GPU command resource budget exhausted", "busy"),
     ("compositor surface lost", "surface_lost"),
+    ("GPU owner stopped", "owner_stopped"),
+    ("adv-gfx-worker stopped", "worker_stopped"),
+    ("GPU readback cancelled", "readback_cancelled"),
+    ("D3D11 present: ", "d3d11_present"),
 ];
 
 const MAX_CODE: usize = 64;
@@ -156,7 +163,7 @@ mod tests {
     // spec: REPORT-FAIL-3
     #[test]
     fn display_errors_carry_phase_kind_and_detail() {
-        let cases: [Case; 11] = [
+        let cases: [Case; 15] = [
             (
                 "display present: GPU unavailable: AHardwareBuffer allocation: -22",
                 (
@@ -216,6 +223,26 @@ mod tests {
             (
                 "GPU unavailable: AHardwareBuffer allocation: -22",
                 ("gpu", "unavailable", Some("AHardwareBuffer_allocation:-22")),
+            ),
+            (
+                "display open: GPU unavailable: graphics canary failed",
+                (
+                    "display",
+                    "open:unavailable",
+                    Some("graphics_canary_failed"),
+                ),
+            ),
+            (
+                "display start: GPU owner stopped",
+                ("display", "start:owner_stopped", None),
+            ),
+            (
+                "GPU owner stopped before readback completed",
+                ("gpu", "owner_stopped", Some("before_readback_completed")),
+            ),
+            (
+                "D3D11 present: 0x887a0005",
+                ("gpu", "d3d11_present", Some("0x887a0005")),
             ),
             (
                 "GPU command resource budget exhausted",

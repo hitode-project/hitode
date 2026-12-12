@@ -60,6 +60,8 @@ pub struct Worker {
     dialog_set: DialogSet,
     pub ui_wake: WakeEvent,
     stopped: Arc<AtomicBool>,
+    /// Set with `stopped` when the player force-closed the game.
+    force_closed: Arc<AtomicBool>,
     metrics_dropped: Arc<AtomicU64>,
 }
 pub struct Ui {
@@ -96,6 +98,8 @@ pub struct Ui {
     execution_wake: WakeEvent,
     wake: WakeEvent,
     stopped: Arc<AtomicBool>,
+    #[cfg_attr(not(host_view), allow(dead_code))]
+    force_closed: Arc<AtomicBool>,
     metrics_dropped: Arc<AtomicU64>,
 }
 pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), String> {
@@ -109,6 +113,7 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
     let (dialogs_tx, dialogs_rx) =
         adv_sync::mailbox::channel(std::array::from_fn(|_| DialogSet::default()));
     let stopped = Arc::new(AtomicBool::new(false));
+    let force_closed = Arc::new(AtomicBool::new(false));
     let metrics_dropped = Arc::new(AtomicU64::new(0));
     #[cfg(mobile)]
     let input_epoch = Arc::new(window::android_epoch::Generation::default());
@@ -135,6 +140,7 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
             dialog_set: DialogSet::default(),
             ui_wake: ui_wake.clone(),
             stopped: stopped.clone(),
+            force_closed: force_closed.clone(),
             metrics_dropped: metrics_dropped.clone(),
         },
         Ui {
@@ -168,6 +174,7 @@ pub fn channel(wake: WakeEvent, keys: Arc<KeyState>) -> Result<(Worker, Ui), Str
             execution_wake: wake,
             wake: ui_wake,
             stopped,
+            force_closed,
             metrics_dropped,
         },
     ))
@@ -221,6 +228,10 @@ impl Worker {
     }
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+    /// Whether the UI stopped because the player force-closed the game.
+    pub fn force_closed(&self) -> bool {
+        self.force_closed.load(Ordering::Acquire)
     }
     pub fn hide(&mut self) {
         let _ = self.requests.push(Request::Hide);
@@ -437,6 +448,7 @@ impl Ui {
                 | window::Event::SaveSnapshot(_) => {}
                 #[cfg(host_view)]
                 window::Event::ForceClose => {
+                    self.force_closed.store(true, Ordering::Release);
                     self.stopped.store(true, Ordering::Release);
                     self.execution_wake.signal_frontend();
                     continue;
@@ -1341,7 +1353,7 @@ mod tests {
             wake.clear_frontend();
             ui.pump_events(vec![window::Event::ForceClose], Instant::now())
                 .unwrap();
-            assert!(worker.stopped());
+            assert!(worker.stopped() && worker.force_closed());
             assert!(wake.wait(Some(Duration::ZERO)).unwrap());
             assert!(wake.frontend_pending());
         }

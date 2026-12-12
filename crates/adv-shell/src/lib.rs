@@ -1039,6 +1039,12 @@ fn classify_host_text(message: &str) -> Option<(&'static str, &'static str, Opti
     if lower.contains("launch_folder_access") {
         return Some(("fs", "folder_access_denied", errno));
     }
+    if let Some(code) = message
+        .strip_prefix("Wine server exited with ")
+        .and_then(|code| code.trim().parse::<i32>().ok())
+    {
+        return Some(("wineserver", "exited", Some(format!("exit:{code}"))));
+    }
     if lower.contains("server event watcher") {
         return Some(("wineserver", "event_watcher_io", errno));
     }
@@ -1548,6 +1554,17 @@ fn report_failures_are_classified_without_host_text() {
     assert_eq!(watcher.source.as_deref(), Some("wineserver"));
     assert_eq!(watcher.op.as_deref(), Some("event_watcher_io"));
     assert_eq!(watcher.code.as_deref(), Some("errno:9"));
+    let server =
+        report_failure(Some("Wine server exited with 3"), None, None, None, minute).unwrap();
+    assert_eq!(
+        (server.kind, server.source, server.op, server.code),
+        (
+            FailureKind::HostError,
+            Some("wineserver".into()),
+            Some("exited".into()),
+            Some("exit:3".into())
+        )
+    );
     let cpu = report_failure(
         Some("unhandled CPU stop: Fault(..)"),
         None,

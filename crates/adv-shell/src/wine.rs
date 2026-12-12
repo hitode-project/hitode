@@ -1180,7 +1180,13 @@ fn drive(
     let result = (|| -> Result<(), String> {
         'run: loop {
             wake.clear_frontend();
-            if worker.as_ref().is_some_and(frontend::Worker::stopped) {
+            if let Some(worker) = worker.as_ref().filter(|w| w.stopped()) {
+                // A force close from the UI ends the run as the window
+                // event does; any other stop leaves the guest stranded.
+                if worker.force_closed() {
+                    user_force_closed = true;
+                    break 'run;
+                }
                 return Err("UI stopped while the guest was running".into());
             }
             sequencer.advance(
