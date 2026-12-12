@@ -41,7 +41,7 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
         let path = file.into_path().map_err(|e| e.to_string())?;
         let path = match files {
             Some(files) => {
-                if file_families(&path)?.is_empty() {
+                if font_file(path.clone()).families.is_empty() {
                     return Err("the file contains no usable font faces".into());
                 }
                 keep_copy(&files, &path)?
@@ -198,31 +198,52 @@ pub async fn font_families(path: Option<PathBuf>) -> Result<Vec<String>, String>
         let Some(path) = path else {
             return Ok(adv_shell::system_font_families());
         };
-        file_families(&path)
+        Ok(font_file(path).families)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// The family names of the faces in a font file, sorted.
-fn file_families(path: &Path) -> Result<Vec<String>, String> {
-    let mut db = fontdb::Database::new();
-    db.load_font_file(path).map_err(|e| e.to_string())?;
-    let mut names: Vec<_> = db
-        .faces()
-        .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
-        .collect();
-    names.sort();
-    names.dedup();
-    Ok(names)
-}
-
-/// A font file the settings screen lists, with its families: none if the
-/// file is gone or holds no font.
+/// A font file the settings screen lists: no families if the file is gone
+/// or holds no font.
 #[derive(serde::Serialize)]
 pub struct FontFile {
     path: PathBuf,
+    /// Each face's family as Windows falls back to naming it, in English.
     families: Vec<String>,
+    /// The faces' other localized family names, which GDI also matches.
+    aliases: Vec<String>,
+}
+
+fn font_file(path: PathBuf) -> FontFile {
+    let mut db = fontdb::Database::new();
+    let _ = db.load_font_file(&path);
+    let mut families = Vec::new();
+    let mut aliases = Vec::new();
+    for face in db.faces() {
+        // fontdb lists the English name first when the font has one.
+        let mut names = face.families.iter().map(|(name, _)| name.clone());
+        families.extend(names.next());
+        aliases.extend(names);
+    }
+    families.sort();
+    families.dedup();
+    aliases.sort();
+    aliases.dedup();
+    aliases.retain(|name| !families.contains(name));
+    FontFile {
+        path,
+        families,
+        aliases,
+    }
+}
+
+/// An imported font file's families, for the settings screen to keep.
+#[tauri::command]
+pub async fn read_font_file(path: PathBuf) -> Result<FontFile, String> {
+    tauri::async_runtime::spawn_blocking(move || font_file(path))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[derive(serde::Serialize)]
@@ -232,6 +253,9 @@ pub struct GameFonts {
     /// The files the game ships, which every start installs; paths are
     /// relative to the main program's folder.
     shipped: Vec<FontFile>,
+    /// The files in drive C:'s Fonts folder, which every game installs;
+    /// paths are file names.
+    drive: Vec<FontFile>,
 }
 
 /// The game's imported and shipped font files, as the next start installs
@@ -249,22 +273,23 @@ pub async fn game_fonts(
         .unwrap()
         .launch(&id)
         .map_err(|e| e.to_string())?;
+    let drive = crate::drive::drive(&app).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let families = |path: &Path| file_families(path).unwrap_or_default();
         let folder = exe.parent().unwrap_or(Path::new(""));
         Ok(GameFonts {
-            imported: imported
-                .into_iter()
-                .map(|path| FontFile {
-                    families: families(&path),
-                    path,
-                })
-                .collect(),
+            imported: imported.into_iter().map(font_file).collect(),
             shipped: adv_shell::game_fonts(folder)
                 .into_iter()
                 .map(|path| FontFile {
-                    families: families(&path),
                     path: path.strip_prefix(folder).unwrap_or(&path).to_path_buf(),
+                    ..font_file(path)
+                })
+                .collect(),
+            drive: adv_shell::prefix_fonts(&drive)
+                .into_iter()
+                .map(|path| FontFile {
+                    path: path.file_name().map(PathBuf::from).unwrap_or_default(),
+                    ..font_file(path)
                 })
                 .collect(),
         })

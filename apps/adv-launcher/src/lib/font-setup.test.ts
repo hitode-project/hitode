@@ -5,9 +5,9 @@ import { SLOT_FAMILIES, fontFileList, fontReplacements } from "./font-setup.ts";
 const auto = { gothic: "auto", mincho: "auto", chinese: "auto" };
 
 test("fontFileList reads setups saved as bare paths and drops malformed entries", () => {
-  assert.deepEqual(fontFileList(["/a.ttf", { path: "/b.ttc", families: ["B", 3] }, { families: [] }, 7]), [
+  assert.deepEqual(fontFileList(["/a.ttf", { path: "/b.ttc", families: ["B", 3], aliases: ["ビー"] }, { families: [] }, 7]), [
     { path: "/a.ttf", families: [] },
-    { path: "/b.ttc", families: ["B"] },
+    { path: "/b.ttc", families: ["B"], aliases: ["ビー"] },
   ]);
   assert.deepEqual(fontFileList(undefined), []);
 });
@@ -20,10 +20,14 @@ test("a slot choice replaces every family of the slot", () => {
 });
 
 test("a slot leaves alone the families the chosen file holds itself", () => {
-  const collection = { path: "/msgothic.ttc", families: ["MS Gothic", "ms pgothic", "MS UI Gothic"] };
+  const collection = {
+    path: "/msgothic.ttc",
+    families: ["MS Gothic", "ms pgothic", "MS UI Gothic"],
+    aliases: ["ＭＳ Ｐゴシック"],
+  };
   const other = { path: "/other.ttf", families: ["ＭＳ ゴシック"] };
   const replacements = fontReplacements({ ...auto, gothic: "font:MS Gothic" }, [collection, other]);
-  assert.deepEqual(replacements, { "ＭＳ ゴシック": "MS Gothic", "ＭＳ Ｐゴシック": "MS Gothic" });
+  assert.deepEqual(replacements, { "ＭＳ ゴシック": "MS Gothic" });
 });
 
 test("the player's own replacements win over a slot's, ignoring case", () => {

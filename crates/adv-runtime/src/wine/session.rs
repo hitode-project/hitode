@@ -27,7 +27,7 @@ pub use debug::{
     RawDiagnostics, RawThreadSnapshot, current_stack_addresses, decode_fault_insn,
     guest_stack_addresses,
 };
-pub use fonts::game_fonts;
+pub use fonts::{game_fonts, prefix_fonts};
 pub use host::Host;
 pub use installed::Installed;
 pub use probes::TextProbe;

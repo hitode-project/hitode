@@ -118,6 +118,8 @@ export const messages: Record<string, [string, string]> = {
   "文件丢失": ["File missing", "ファイルが見つかりません"],
   "游戏自带": ["Shipped with the game", "ゲーム同梱"],
   "系统字体": ["System fonts", "システムフォント"],
+  "C 盘字体": ["Drive C: fonts", "C ドライブのフォント"],
+  "打开 C 盘字体文件夹": ["Open drive C: Fonts folder", "C ドライブの Fonts フォルダーを開く"],
   "其他字体替换": ["Other font replacements", "その他のフォント置き換え"],
   "游戏使用的字体名": ["Font name the game uses", "ゲームが使うフォント名"],
   "替换为": ["Replace with", "置き換え先"],

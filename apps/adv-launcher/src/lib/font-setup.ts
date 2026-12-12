@@ -1,7 +1,10 @@
 /** A font file imported for one game, with the families it holds. */
 export interface FontFile {
   path: string;
+  /** Each face's family, in English when the font names one. */
   families: string[];
+  /** The faces' other localized family names, which Windows also matches. */
+  aliases?: string[];
 }
 
 export type FontSlot = "gothic" | "mincho" | "chinese";
@@ -22,8 +25,8 @@ export function fontFileList(saved: unknown): FontFile[] {
   return saved.flatMap((item): FontFile[] => {
     if (typeof item === "string") return [{ path: item, families: [] }];
     if (item && typeof item === "object" && typeof item.path === "string") {
-      const families = Array.isArray(item.families) ? item.families.filter((f: unknown) => typeof f === "string") : [];
-      return [{ path: item.path, families }];
+      const strings = (list: unknown) => (Array.isArray(list) ? list.filter((f): f is string => typeof f === "string") : []);
+      return [{ path: item.path, families: strings(item.families), aliases: strings(item.aliases) }];
     }
     return [];
   });
@@ -48,9 +51,10 @@ export function fontReplacements(
     const choice = choices[slot];
     if (!choice.startsWith("font:")) continue;
     const target = choice.slice(5);
-    const holders = files.filter((file) => file.families.some((family) => key(family) === key(target)));
+    const names = (file: FontFile) => [...file.families, ...(file.aliases ?? [])];
+    const holders = files.filter((file) => names(file).some((family) => key(family) === key(target)));
     for (const family of SLOT_FAMILIES[slot]) {
-      if (holders.some((file) => file.families.some((held) => key(held) === key(family)))) continue;
+      if (holders.some((file) => names(file).some((held) => key(held) === key(family)))) continue;
       replacements[family] = target;
     }
   }

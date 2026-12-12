@@ -169,6 +169,26 @@ pub fn game_fonts(directory: &Path) -> Vec<PathBuf> {
     }
     files
 }
+/// Drive C:'s Fonts folder, if the guest has one.
+fn fonts_folder(drive: &Path) -> Option<PathBuf> {
+    entry(drive, "windows").and_then(|windows| entry(&windows, "Fonts"))
+}
+/// Whether `path` is a link to a host font that releases before native
+/// text put in the Fonts folder; the host layer serves those fonts.
+fn legacy_link(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("hitode-host-"))
+        && path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+/// The font files in drive C:'s Fonts folder, which every session
+/// installs, as players and installers put them there.
+pub fn prefix_fonts(drive: &Path) -> Vec<PathBuf> {
+    let mut files = fonts_folder(drive).map_or_else(Vec::new, |folder| font_files(&folder));
+    files.retain(|path| !legacy_link(path));
+    files
+}
 /// A file's identity across symbolic links and the case Windows ignores.
 fn identity(path: &Path) -> String {
     path.canonicalize()
@@ -252,14 +272,27 @@ impl Catalog {
             .iter()
             .cloned()
             .partition(|path| path.is_file());
-        let fonts_directory = entry(drive, "windows").and_then(|windows| entry(&windows, "Fonts"));
+        let fonts_directory = fonts_folder(drive);
+        if let Some(directory) = &fonts_directory {
+            let links: Vec<_> = std::fs::read_dir(directory)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| legacy_link(path))
+                .collect();
+            if !links.is_empty() {
+                for link in links {
+                    std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+                }
+                adv_wineserver::names_changed();
+            }
+        }
         let mut installed = imported;
         if let Some(directory) = config.exe.and_then(Path::parent) {
             installed.extend(game_fonts(directory));
         }
-        if let Some(directory) = &fonts_directory {
-            installed.extend(font_files(directory));
-        }
+        installed.extend(prefix_fonts(drive));
         // A player may import a file the game ships.
         let mut known = std::collections::BTreeSet::new();
         installed.retain(|path| known.insert(identity(path)));
@@ -473,5 +506,33 @@ impl Fonts {
             })
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("restore font choices: {e:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fonts_folder_lists_guest_fonts_but_not_old_host_links() {
+        let root = std::env::temp_dir().join(format!("hitode-prefix-fonts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("WINDOWS/fonts");
+        std::fs::create_dir_all(&folder).unwrap();
+        let host = root.join("host.ttf");
+        std::fs::write(&host, b"host").unwrap();
+        std::fs::write(folder.join("player.TTF"), b"font").unwrap();
+        std::fs::write(folder.join("notes.txt"), b"text").unwrap();
+        std::fs::write(folder.join("hitode-host-copy.ttf"), b"font").unwrap();
+        std::os::unix::fs::symlink(&host, folder.join("hitode-host-0000.ttf")).unwrap();
+
+        let names: Vec<_> = prefix_fonts(&root)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["hitode-host-copy.ttf", "player.TTF"]);
+        assert!(prefix_fonts(&root.join("missing")).is_empty());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

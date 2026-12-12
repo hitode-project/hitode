@@ -46,6 +46,11 @@
 </div>
 
 <style>
+  .ellipsis {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .row {
     display: flex;
     align-items: center;

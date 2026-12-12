@@ -10,6 +10,9 @@
   const families = (names: string[]) => names.join(t("、"));
 </script>
 
+<!-- Files put in the folder while the launcher was in the background show on return. -->
+<svelte:window onfocus={() => void form.readFonts()} />
+
 
 <div class="row">
   <span class="t">{t("字体文件")}</span>
@@ -30,11 +33,25 @@
     <span class="tag">{t("游戏自带")}</span>
   </div>
 {/each}
+{#each form.driveFonts as file (file.path)}
+  <div class="row sm">
+    <span class="name ellipsis" title={file.path}>{file.path}</span>
+    <span class="val ellipsis">{families(file.families)}</span>
+    <span class="tag">{t("C 盘")}</span>
+  </div>
+{/each}
 <div class="row sm">
   <button class="quiet start" onclick={() => form.importFont()}>{t("导入字体文件…")}</button>
+  <span class="t"></span>
+  <button class="quiet end" onclick={() => form.openFontsFolder()}>{t("打开 C 盘字体文件夹")}</button>
 </div>
 
 <style>
+  .ellipsis {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .row {
     display: flex;
     align-items: center;
