@@ -1638,12 +1638,19 @@ impl Translator<'_> {
         self.canonicalize();
         let data = self.register(simd.dst);
         let mask = self.register(simd.src);
-        let slow = self.leave_for_event(runtime::Event::CheckedAccess);
         let guest = Reg::new(7);
         let width = u32::from(simd.width);
         let (bytes, done) = (self.asm.label(), self.asm.label());
         let general = self.asm.label();
         self.emit(mov(W, guest, address));
+        if self.computation {
+            // Admission proved every byte writable in the worker's alias.
+            self.emit(mov(X, super::X2, self.data_view()));
+            self.mask_store(data, mask, width, guest, bytes, done);
+            self.asm.bind(done);
+            return;
+        }
+        let slow = self.leave_for_event(runtime::Event::CheckedAccess);
         *self.uses_permissions = true;
         // Within one code line, and so one page, a single check covers
         // every byte, selected or not. NZCV holds guest flags.
@@ -1655,6 +1662,37 @@ impl Translator<'_> {
         self.checked_base(guest, true, false, super::X2, slow);
         self.checked_alias(guest, true, false, slow);
         self.emit(ldr(X, super::X2, RUNTIME, runtime::ALIAS));
+        self.mask_store(data, mask, width, guest, bytes, done);
+        self.asm.b(done);
+        // Check every selected byte before any store; unselected bytes are untouched.
+        self.asm.bind(general);
+        for lane in 0..width {
+            let skip = self.asm.label();
+            self.emit(vumov(0, X6, mask, lane));
+            self.asm.tbz(false, X6, 7, skip);
+            self.emit(add_imm(X, X16, guest, lane, false));
+            self.asm.tbz(true, X16, 32, slow);
+            self.checked_base(X16, true, false, super::X2, slow);
+            self.checked_alias(X16, true, false, slow);
+            self.asm.bind(skip);
+        }
+        self.emit(ldr(X, super::X2, RUNTIME, runtime::ALIAS));
+        self.asm.b(bytes);
+        self.asm.bind(done);
+    }
+
+    /// Stores the bytes of `data` that `mask` selects at guest `guest`
+    /// through the view in x2: leading runs of whole words at once, branching
+    /// to `done`, and other masks byte by byte from `bytes`, falling through.
+    fn mask_store(
+        &mut self,
+        data: VReg,
+        mask: VReg,
+        width: u32,
+        guest: Reg,
+        bytes: Label,
+        done: Label,
+    ) {
         // x17 the selected bytes as bits, as `pmovmskb` forms them.
         self.emit_all(&[
             movz(X, X6, 0x4081, 0),
@@ -1706,20 +1744,6 @@ impl Translator<'_> {
             self.asm.b(done);
             self.asm.bind(next);
         }
-        self.asm.b(bytes);
-        // Check every selected byte before any store; unselected bytes are untouched.
-        self.asm.bind(general);
-        for lane in 0..width {
-            let skip = self.asm.label();
-            self.emit(vumov(0, X6, mask, lane));
-            self.asm.tbz(false, X6, 7, skip);
-            self.emit(add_imm(X, X16, guest, lane, false));
-            self.asm.tbz(true, X16, 32, slow);
-            self.checked_base(X16, true, false, super::X2, slow);
-            self.checked_alias(X16, true, false, slow);
-            self.asm.bind(skip);
-        }
-        self.emit(ldr(X, super::X2, RUNTIME, runtime::ALIAS));
         self.asm.bind(bytes);
         for lane in 0..width {
             let skip = self.asm.label();
@@ -1733,7 +1757,6 @@ impl Translator<'_> {
             self.emit(str_narrow(Narrow::Byte, X6, super::X2, X16));
             self.asm.bind(skip);
         }
-        self.asm.bind(done);
     }
 
     /// Arithmetic, conversions and binary32/64 compares.

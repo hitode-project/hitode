@@ -1171,7 +1171,17 @@ impl Builder<'_> {
                 let addr = self.address(state, mem)?;
                 self.read(state, addr, 8, record);
             }
-            Op::Simd(s) if s.kind != Kind::MaskMove => {
+            // A masked store writes some of its bytes: taking all of them
+            // keeps every disjointness check conservative. Frames keep
+            // their slots exact.
+            Op::Simd(s) if s.kind == Kind::MaskMove => {
+                let addr = self.address(state, s.mem)?;
+                if self.frame_offset(&addr).is_some() {
+                    return None;
+                }
+                self.write(state, addr, s.width, None, record);
+            }
+            Op::Simd(s) => {
                 if s.memory() {
                     let addr = self.address(state, s.mem)?;
                     if s.aligned && self.rows.is_some() {

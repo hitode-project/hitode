@@ -4015,6 +4015,74 @@ mod tests {
         assert_eq!(cpu.x87.regs[7].sign_exponent(), 0x3fff);
     }
 
+    // spec: A64-OPT-1 A64-TR-9
+    #[test]
+    fn an_admitted_masked_store_loop_splits_and_matches_serial() {
+        let _pool = exclusive_pool();
+        if Pool::get().is_none_or(|pool| pool.limit < 2) {
+            return;
+        }
+        // head: the first twelve bytes of dst[i] = src[i] + xmm6, per dword.
+        let mut a = CodeAssembler::new(32).unwrap();
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.movups(xmm0, xmmword_ptr(esi)).unwrap();
+        a.paddd(xmm0, xmm6).unwrap();
+        a.maskmovdqu(xmm0, xmm7).unwrap();
+        a.add(esi, 16).unwrap();
+        a.add(edi, 16).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(head).unwrap();
+        a.int3().unwrap();
+        let stop = CODE + a.assemble(u64::from(CODE)).unwrap().len() as u32 - 1;
+        let (mut executor, mut native) = fixture(&mut a);
+        let count = N;
+        let len = count as usize * 16;
+        let memory = executor.memory_mut();
+        memory.map(SRC, len, READ | WRITE).unwrap();
+        memory.map(DST, len, READ | WRITE).unwrap();
+        let src: Vec<u8> = (0..count * 4)
+            .flat_map(|i| (i.wrapping_mul(0x1357_2461)).to_le_bytes())
+            .collect();
+        let dst: Vec<u8> = (0..count * 4)
+            .flat_map(|i| (i ^ 0x2468_1357).to_le_bytes())
+            .collect();
+        memory.write(SRC, &src).unwrap();
+        let expected: Vec<u8> = src
+            .chunks(4)
+            .zip(dst.chunks(4))
+            .enumerate()
+            .flat_map(|(i, (s, d))| {
+                if i % 4 == 3 {
+                    d.to_vec()
+                } else {
+                    let s = u32::from_le_bytes(s.try_into().unwrap());
+                    s.wrapping_add(0x0101_0101).to_le_bytes().to_vec()
+                }
+            })
+            .collect();
+        executor.state.eip = CODE;
+        executor.state.regs[1] = count;
+        executor.state.regs[6] = SRC;
+        executor.state.regs[7] = DST;
+        executor.state.mxcsr = 0x1f80;
+        executor.state.x87.control = 0x27f;
+        executor.state.xmm[6] = [1; 16];
+        executor.state.xmm[7] = std::array::from_fn(|n| if n < 12 { 0x80 } else { 0x7f });
+        let start = Some(executor.save_context().unwrap());
+        let reset = |memory: &mut Memory| memory.write(DST, &dst).unwrap();
+        let (retired, _) = whole_then_split(
+            &mut executor,
+            &mut native,
+            &start,
+            stop,
+            reset,
+            &[(DST, len)],
+        );
+        assert_eq!(retired, u64::from(count) * 7);
+        assert_eq!(executor.memory().read(DST, len).unwrap(), expected);
+    }
+
     // spec: A64-OPT-1 A64-TR-9 A64F-FP-4
     #[test]
     fn an_mmx_accumulator_loop_refuses_split_and_runs_serially() {
