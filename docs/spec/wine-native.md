@@ -12,7 +12,7 @@ This spec covers host code that runs in place of identified Wine and guest funct
 
 ### NAT-ID-1 Code identity
 
-**Rule**: A code identity table MUST describe a mapped image only when the hash of the image's headers equals the table's. A function MUST be bound to a native body only when its bytes, with base relocations masked, hash to the table's value. Native bodies MUST find Wine data by the symbol names the table lists, never by pinned addresses.
+**Rule**: A code identity table MUST describe a mapped image only when the hash of the image's headers equals the table's. A native binding MUST match the function hash after masking base relocations and counting WINE-SRC-6 `0x90` slack as its distribution bytes. Native bodies MUST find Wine data by the symbol names the table lists, never by pinned addresses.
 **Verification**: Test
 
 A family of bodies whose data symbols the table lacks keeps Wine's code.
