@@ -13,6 +13,7 @@ import {
   type OverrideKey,
 } from "./fake-settings";
 import { call, inTauri } from "./bridge";
+import type { FontFile, FontSlot } from "./font-setup";
 import { libraryInspect, type Codepage, type ExeCandidate } from "./host";
 import { library } from "./library.svelte";
 import { prefs, savePrefs, type Accent, type Filter, type Prefs } from "./prefs.svelte";
@@ -56,7 +57,13 @@ class GeneralSettings {
 
 export const general = new GeneralSettings();
 
-type FontKey = "gothic" | "mincho" | "chinese";
+type FontKey = FontSlot;
+
+/** What `game_fonts` reports: the imported files' current families and the game's own files. */
+interface GameFonts {
+  imported: FontFile[];
+  shipped: FontFile[];
+}
 
 /**
  * One game's settings form: run setup and per-game overrides of global values.
@@ -69,8 +76,12 @@ export class GameForm {
   #candidates = $state<ExeCandidate[]>([]);
   /** Top-level `.bat`/`.cmd`/`.reg` files discovered in the game folder. */
   #scripts = $state<string[]>([]);
-  /** Local or imported fonts picked this session, offered in both font menus. */
-  picked = $state<string[]>([]);
+  /** The host's font families, offered in the font menus. */
+  systemFonts = $state<string[]>([]);
+  /** Font files the game ships, relative to its program; each start installs them. */
+  shippedFonts = $state<FontFile[]>([]);
+  /** Imported files that are gone or no longer hold a font. */
+  unavailableFonts = $state<string[]>([]);
   error = $state("");
 
   static readonly LETTERS = ["D:", "E:", "F:", "G:"];
@@ -90,14 +101,24 @@ export class GameForm {
   readonly anyOverridden = $derived((Object.keys(this.global) as OverrideKey[]).some((k) => this.overridden(k)));
   /** The game's title as it reads with the current code page. */
   readonly encPreview: string;
-  readonly extraFonts = $derived([
-    ...new Set([
-      ...this.picked,
-      ...GameForm.FONTS.map((f) => this.value(f.key))
-        .filter((v) => v.startsWith("font:"))
-        .map((v) => v.slice(5)),
-    ]),
-  ]);
+  /** Families for the font menus: imported, then shipped, then the host's. */
+  readonly fontGroups = $derived.by(() => {
+    const imported = this.setup.fontFiles.flatMap((f) => f.families);
+    const shipped = this.shippedFonts.flatMap((f) => f.families);
+    const listed = new Set([...imported, ...shipped, ...this.systemFonts]);
+    // A choice whose file was removed stays listed with the imported ones.
+    const chosen = [
+      ...GameForm.FONTS.map((f) => this.value(f.key)).filter((v) => v.startsWith("font:")).map((v) => v.slice(5)),
+      ...Object.values(this.setup.fontMap ?? {}),
+    ];
+    const seen = new Set<string>();
+    const unique = (names: string[]) => names.filter((name) => !seen.has(name) && !!seen.add(name));
+    return [
+      { label: t("已导入"), names: unique([...imported, ...chosen.filter((name) => !listed.has(name))]) },
+      { label: t("游戏自带"), names: unique(shipped) },
+      { label: t("系统字体"), names: unique(this.systemFonts) },
+    ].filter((group) => group.names.length > 0);
+  });
   readonly smoothClass = $derived(this.value("smooth") === "on" ? "sm-on" : this.value("smooth") === "off" ? "sm-off" : "");
 
   /** Main program choices; in Tauri the current one stays listed even if it is gone. */
@@ -127,7 +148,8 @@ export class GameForm {
     $effect(() => saveGameSetup(this.game.id, $state.snapshot(this.setup)));
     if (inTauri) {
       void this.#inspect();
-      void call<string[]>("font_families", { path: null }, []).then((names) => this.picked = names).catch((e) => this.error = String(e));
+      void call<string[]>("font_families", { path: null }, []).then((names) => this.systemFonts = names).catch((e) => this.error = String(e));
+      void this.#readFonts();
     } else {
       this.#scripts = [...(fakeRegistryFiles[game.id] ?? [])];
     }
@@ -145,6 +167,22 @@ export class GameForm {
       this.#scripts = found?.registryFiles ?? [];
     } catch (error) {
       console.error("library_inspect failed", error);
+    }
+  }
+
+  /** Refreshes the imported files' families and lists the game's own font files. */
+  async #readFonts(): Promise<void> {
+    try {
+      const paths = this.setup.fontFiles.map((f) => f.path);
+      const found = await call<GameFonts>("game_fonts", { id: this.game.id, imported: paths }, { imported: [], shipped: [] });
+      this.shippedFonts = found.shipped;
+      this.unavailableFonts = found.imported.filter((f) => f.families.length === 0).map((f) => f.path);
+      for (const file of found.imported) {
+        const kept = this.setup.fontFiles.find((f) => f.path === file.path);
+        if (kept && file.families.length > 0) kept.families = file.families;
+      }
+    } catch (error) {
+      console.error("game_fonts failed", error);
     }
   }
 
@@ -224,25 +262,38 @@ export class GameForm {
     this.setup.discs.splice(index, 1);
   }
 
-  /** Applies a font menu choice; "local" and "import" open the host picker first. */
-  async changeFont(key: FontKey, select: HTMLSelectElement): Promise<void> {
-    const next = select.value;
-    if (next !== "local" && next !== "import") {
-      this.pick(key, next);
-      return;
-    }
-    // Keep showing the current choice while the host dialog is open.
-    select.value = this.value(key);
+  /** Installs a font file for this game; the menus then offer its families. */
+  async importFont(): Promise<void> {
+    this.error = "";
     try {
       const path = await call<string | null>("pick_game_file", { kind: "font" }, null);
       if (!path) return;
-      const names = await call<string[]>("font_families", { path }, []);
-      const family = names[0];
-      if (!family) throw new Error(t("字体文件没有可用的字形面"));
-      if (!this.setup.fontFiles.includes(path)) this.setup.fontFiles.push(path);
-      this.picked = [...new Set([...this.picked, ...names])];
-      this.pick(key, `font:${family}`);
+      const families = await call<string[]>("font_families", { path }, []);
+      if (families.length === 0) throw new Error(t("字体文件没有可用的字形面"));
+      const kept = this.setup.fontFiles.find((f) => f.path === path);
+      if (kept) kept.families = families;
+      else this.setup.fontFiles.push({ path, families });
+      this.unavailableFonts = this.unavailableFonts.filter((p) => p !== path);
     } catch (e) { this.error = String(e); }
+  }
+
+  removeFont(path: string): void {
+    this.setup.fontFiles = this.setup.fontFiles.filter((f) => f.path !== path);
+  }
+
+  /** Replaces `family` with `target` in every font call of the game. */
+  addReplacement(family: string, target: string): void {
+    family = family.trim();
+    if (!family || !target) return;
+    const map = (this.setup.fontMap ??= {});
+    for (const known of Object.keys(map)) {
+      if (known.toLowerCase() === family.toLowerCase()) delete map[known];
+    }
+    map[family] = target;
+  }
+
+  removeReplacement(family: string): void {
+    if (this.setup.fontMap) delete this.setup.fontMap[family];
   }
 
   /** CSS font stack previewing a font choice. */

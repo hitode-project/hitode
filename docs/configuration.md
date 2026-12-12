@@ -36,9 +36,12 @@ Launch arguments are stored there for each executable. The launcher passes the t
 The launcher offers Japanese (932), Simplified Chinese (936) and Traditional Chinese (950 / Big5) for game text when importing games and in per-game settings.
 Font replacements, smoothing and up to four ISO images on D: through G: apply on the next launch; font and disc defaults follow the game and mount nothing.
 The per-game Chinese font menu overrides common simplified and traditional Chinese families, including SimSun, SimHei, Microsoft YaHei and MingLiU.
-It accepts installed families and imported font files; Auto restores the runtime's default matching.
+The three font menus offer imported, shipped and host families; Auto restores the runtime's default matching.
+A menu leaves out the families the chosen file holds itself, so an imported collection such as MS Gothic keeps each face.
+Other replacements map any family the game asks for to a listed family, and win over the menus.
+Importing a font file only installs it for the game; desktop launchers keep a copy among the imported files, as mobile ones do.
 Imported font files are installed for the game's processes; a missing file is skipped with a diagnostic warning.
-Every session also installs the font files in the game's directory and its subdirectories named with "font", and those installed in the prefix.
+Every session also installs the font files in the game's directory and its subdirectories named with "font", and those installed in the prefix; the settings screen lists the shipped ones.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
 Cross-device save sync stores device identity, paired LAN peers, cloud settings and credentials under `<app_data_dir>/saves-sync/` (excluded from Android Auto Backup). LAN sync defaults to on (`lan.json`) and listens only while paired peers exist or pairing is active. Cloud sync supports WebDAV and S3-compatible stores (`cloud.json`, `cloud-secrets.json`) with HTTPS required by default, automatic launch and exit sync on by default, and end-to-end encryption on by default (Argon2id key wrapping, opaque blob paths and XChaCha20-Poly1305 with path-scoped AAD).

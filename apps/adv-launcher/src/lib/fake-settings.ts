@@ -1,4 +1,5 @@
 import { call } from "./bridge";
+import { fontFileList, type FontFile } from "./font-setup";
 import type { FastForward, Filter } from "./prefs.svelte";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
@@ -82,7 +83,9 @@ export interface GameSetup {
   exe: string;
   launchArguments?: Record<string, string>;
   discs: string[];
-  fontFiles: string[];
+  fontFiles: FontFile[];
+  /** The player's own font replacements, by requested family. */
+  fontMap?: Record<string, string>;
   /** Per-game remembered audio level (0–100) and mute state. */
   volume?: number;
   muted?: boolean;
@@ -112,7 +115,11 @@ export const fakeRegistryFiles: Record<string, string[]> = {
 // Persisted separately from the library, keyed by its stable game id.
 const SETUP_KEY = "adv-launcher.game-settings";
 function savedSetups(): [string, GameSetup][] {
-  try { return Object.entries(JSON.parse(localStorage.getItem(SETUP_KEY) ?? "{}")); }
+  try {
+    const saved: [string, GameSetup][] = Object.entries(JSON.parse(localStorage.getItem(SETUP_KEY) ?? "{}"));
+    for (const [, setup] of saved) setup.fontFiles = fontFileList(setup.fontFiles);
+    return saved;
+  }
   catch { return []; }
 }
 const setups = new Map<string, GameSetup>(savedSetups());
@@ -133,7 +140,7 @@ export function saveGameSetup(gameId: string, setup: GameSetup): void {
 /** Returns whether the saved run setup of `gameId` references `path` as a disc or font file. */
 export function setupUsesFile(gameId: string, path: string): boolean {
   const setup = setups.get(gameId);
-  return !!setup && (setup.discs.includes(path) || setup.fontFiles.includes(path));
+  return !!setup && (setup.discs.includes(path) || setup.fontFiles.some((file) => file.path === path));
 }
 
 /** Removes a deleted imported file path from every saved game setup. */
@@ -141,7 +148,7 @@ export function removeFileFromSetups(path: string): void {
   let changed = false;
   for (const setup of setups.values()) {
     const discs = setup.discs.filter((item) => item !== path);
-    const fonts = setup.fontFiles.filter((item) => item !== path);
+    const fonts = setup.fontFiles.filter((item) => item.path !== path);
     if (discs.length !== setup.discs.length || fonts.length !== setup.fontFiles.length) {
       setup.discs = discs;
       setup.fontFiles = fonts;

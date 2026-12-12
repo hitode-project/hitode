@@ -18,8 +18,8 @@ pub use adv_runtime::system_font_families;
 pub use adv_runtime::wine::session::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, RegistryReport,
     RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
-    find_ci_child, is_known_save_dir_name, is_rollup_save_dir_name, is_safe_save_directory,
-    normalize_nfc, notify_names_changed as wine_names_changed,
+    find_ci_child, game_fonts, is_known_save_dir_name, is_rollup_save_dir_name,
+    is_safe_save_directory, normalize_nfc, notify_names_changed as wine_names_changed,
     server_started as wine_server_started, validate_save_registry_root,
 };
 #[cfg(host_view)]

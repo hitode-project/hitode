@@ -147,7 +147,7 @@ fn font_files(directory: &Path) -> Vec<PathBuf> {
 }
 /// The font files a game ships for players to install: those in its
 /// directory, and in its subdirectories whose names hold "font".
-fn game_fonts(directory: &Path) -> Vec<PathBuf> {
+pub fn game_fonts(directory: &Path) -> Vec<PathBuf> {
     let mut files = font_files(directory);
     let mut folders: Vec<_> = std::fs::read_dir(directory)
         .into_iter()
