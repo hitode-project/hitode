@@ -12,9 +12,9 @@ static void use_guest_reads(void)
     BYTE *entry = (BYTE *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "ReadFile");
     DWORD protect;
     /* Vary Wine's unused hot-patch padding while keeping ReadFile itself intact. */
-    if (!entry || entry[-1] != 0xcc || !VirtualProtect(entry - 1, 1, PAGE_EXECUTE_READWRITE, &protect))
+    if (!entry || entry[-1] != 0x90 || !VirtualProtect(entry - 1, 1, PAGE_EXECUTE_READWRITE, &protect))
         ExitProcess(4);
-    entry[-1] = 0x90;
+    entry[-1] = 0xcc;
     if (!VirtualProtect(entry - 1, 1, protect, &protect)) ExitProcess(5);
 }
 #endif

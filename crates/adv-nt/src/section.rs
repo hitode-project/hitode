@@ -909,10 +909,8 @@ fn bind_builtin_bodies(env: &mut Env<'_>, base: u32, pe: &Pe) {
     }
 }
 
-/// Wine's Clang-built i386 builtin DLLs fill the five-byte hot-patch slack
-/// before `mov edi, edi` exports with `int3` (`0xcc`), whereas Windows x86 and
-/// GCC-built Wine use five `nop` (`0x90`) bytes. Normalize that slack on load
-/// so hookers requiring `90 90 90 90 90` before `8b ff` succeed (WINE-SRC-5).
+/// Some hooks require five NOPs before an exported `mov edi, edi` entry.
+/// Replace only the builtin DLL's INT3 padding there (WINE-SRC-5).
 pub(crate) fn normalize_builtin_hotpatch_padding(file: &[u8], pe: &mut Pe) {
     if file.get(0x40..0x51) != Some(b"Wine builtin DLL\0") {
         return;

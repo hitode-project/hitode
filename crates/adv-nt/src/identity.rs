@@ -247,6 +247,23 @@ pub fn intact(
             }
         }
     }
+    if fnv1a64(&code) as u32 == function.hash {
+        return true;
+    }
+    // The table hashes up to the next symbol, including its hot-patch
+    // padding. WINE-SRC-5 maps those five INT3s as NOPs in builtin DLLs.
+    let base = address.wrapping_sub(function.rva);
+    let mut marker = [0; 17];
+    let mut entry = [0; 2];
+    if !code.ends_with(&[0x90; 5])
+        || cpu.read(address + function.size, &mut entry).is_err()
+        || entry != [0x8b, 0xff]
+        || cpu.read(base + 0x40, &mut marker).is_err()
+        || &marker != b"Wine builtin DLL\0"
+    {
+        return false;
+    }
+    code[function.size as usize - 5..].fill(0xcc);
     fnv1a64(&code) as u32 == function.hash
 }
 
