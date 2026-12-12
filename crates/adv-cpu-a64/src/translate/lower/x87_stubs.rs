@@ -21,7 +21,6 @@ const X1: Reg = Reg::new(1);
 const X2: Reg = Reg::new(2);
 const X3: Reg = Reg::new(3);
 const X5: Reg = Reg::new(5);
-const X6: Reg = Reg::new(6);
 const X7: Reg = Reg::new(7);
 const X8: Reg = Reg::new(8);
 const X9: Reg = Reg::new(9);
@@ -61,10 +60,15 @@ pub struct X87Stubs {
     /// Returns `W0 = 0` on match, `1` on mismatch.
     /// Clobbers: X0, X1, X2, X3, X16, X17, V0, V1, LR.
     pub match_slot: usize,
-    /// Publish x87 model from 44-bit packed descriptor in `X0` and status in `W1`.
-    /// Preserves X3..X15 (including X5, X7, X8, X15), X19..X29 and V7..V31.
-    /// Clobbers: X0, X1, X2, X16, X17, V0, V1, LR.
-    pub publish: usize,
+    /// Publish host register `n` (the index) into the slot `W2 & 7` past
+    /// TOP at entry: its extended value, MMX alias and tag, the tag empty
+    /// when `W2` bit 3 marks the slot freed. The second entry takes a
+    /// register whose low lane is known zero.
+    /// Clobbers: X0, X1, X2, X16, X17, V0, V1.
+    pub publish: [[usize; 2]; 8],
+    /// Mark empty the slots past TOP at entry whose tag bits `W0` sets.
+    /// Clobbers: X0, X16, X17.
+    pub free: usize,
     /// Check zero- and special-tag payloads (zeros and infinities) for
     /// `need.value` in `W0` with rotated tags in `W16`.
     /// Returns `W0 = 0` on success (preserving `W16`), `1` on failure.
@@ -89,7 +93,16 @@ impl X87Stubs {
             pair_from_extended: base + self.pair_from_extended,
             fetch: base + self.fetch,
             match_slot: base + self.match_slot,
-            publish: base + self.publish,
+            publish: {
+                let mut publish = self.publish;
+                let mut n = 0;
+                while n < 8 {
+                    publish[n] = [base + publish[n][0], base + publish[n][1]];
+                    n += 1;
+                }
+                publish
+            },
+            free: base + self.free,
             tags: base + self.tags,
             materialize_mmx: base + self.materialize_mmx,
             value_call: base + self.value_call,
@@ -119,8 +132,10 @@ pub(super) fn emit(asm: &mut Asm, fp_boundary: Option<Label>) -> X87Stubs {
     let match_slot = asm.offset();
     emit_match_slot(asm, pair_to_extended_label);
 
-    let publish = asm.offset();
-    emit_publish(asm, pair_to_extended_label);
+    let publish = emit_publish(asm);
+
+    let free = asm.offset();
+    emit_free(asm);
 
     let tags = asm.offset();
     emit_tags(asm);
@@ -138,6 +153,7 @@ pub(super) fn emit(asm: &mut Asm, fp_boundary: Option<Label>) -> X87Stubs {
         fetch,
         match_slot,
         publish,
+        free,
         tags,
         materialize_mmx,
         value_call,
@@ -145,6 +161,11 @@ pub(super) fn emit(asm: &mut Asm, fp_boundary: Option<Label>) -> X87Stubs {
 }
 
 fn emit_pair_to_extended(asm: &mut Asm) {
+    emit_pair_to_extended_body(asm, |asm| asm.emit(ret(Reg::LR)));
+}
+
+/// `(X0 = sig, X1 = sexp)` from the pair in V0, then `finish`.
+fn emit_pair_to_extended_body(asm: &mut Asm, finish: impl Fn(&mut Asm)) {
     let (zero, infinity, case_a, sign) = (asm.label(), asm.label(), asm.label(), asm.label());
     asm.emit_all(&[fmov_from_v(X, X16, V0), lsl_imm(X, X17, X16, 1)]);
     asm.cbz(X, false, X17, zero);
@@ -178,25 +199,32 @@ fn emit_pair_to_extended(asm: &mut Asm) {
     asm.bind(case_a);
     asm.emit(add(X, X0, X17, X0, Shift::Asr, 1));
     asm.bind(sign);
-    asm.emit_all(&[
-        lsr_imm(X, X17, X16, 63),
-        orr(W, X1, X1, X17, Lsl, 15),
-        ret(Reg::LR),
-    ]);
+    asm.emit_all(&[lsr_imm(X, X17, X16, 63), orr(W, X1, X1, X17, Lsl, 15)]);
+    finish(asm);
     asm.bind(infinity);
+    extended_infinity(asm);
+    finish(asm);
+    asm.bind(zero);
+    extended_zero(asm);
+    finish(asm);
+}
+
+/// `(X0, X1)` the extended infinity with the sign of X16.
+fn extended_infinity(asm: &mut Asm) {
     asm.emit_all(&[
         movz(X, X0, 0x8000, 48),
         movz(W, X1, 0x7fff, 0),
         lsr_imm(X, X17, X16, 63),
         orr(W, X1, X1, X17, Lsl, 15),
-        ret(Reg::LR),
     ]);
-    asm.bind(zero);
+}
+
+/// `(X0, X1)` the extended zero with the sign of X16.
+fn extended_zero(asm: &mut Asm) {
     asm.emit_all(&[
         movz(X, X0, 0, 0),
         lsr_imm(X, X1, X16, 63),
         lsl_imm(W, X1, X1, 15),
-        ret(Reg::LR),
     ]);
 }
 
@@ -355,52 +383,48 @@ fn emit_match_slot(asm: &mut Asm, pair_to_extended: Label) {
     asm.emit_all(&[movz(W, X0, 1, 0), ret(Reg::LR)]);
 }
 
-fn emit_publish(asm: &mut Asm, pair_to_extended: Label) {
-    let (loop_head, next, freed_tag, update_status, store_status) = (
-        asm.label(),
-        asm.label(),
-        asm.label(),
-        asm.label(),
-        asm.label(),
-    );
-    asm.emit_all(&[
-        stp(X, Pre, X6, X7, SP, -32),
-        stp(X, Offset, X8, Reg::LR, SP, 16),
-        mov(X, X6, X0),
-        mov(W, X7, X1),
-    ]);
-    asm.tbz(false, X6, 43, update_status);
-    // Rotate the tags to TOP at entry, update every modified slot, rotate back.
-    asm.emit_all(&[
-        ldrh(X8, X5, runtime::X87_TAG),
-        orr(W, X8, X8, X8, Lsl, 16),
-        lsl_imm(W, X1, X15, 1),
-        shiftv(W, Shift::Lsr, X8, X8, X1),
-        movz(W, X2, 0, 0),
-    ]);
-    asm.bind(loop_head);
-    asm.emit(and_imm(W, X16, X6, 0x1f));
-    asm.cbz(W, false, X16, next);
-    let freed_none = asm.label();
-    asm.emit_all(&[lsr_imm(W, X17, X16, 3), cmp_imm(W, X17, 3, false)]);
-    asm.b_cond(Cond::Eq, freed_none);
-    // Copy v(24 + (X16 & 7)) into V0.
-    asm.emit(and_imm(W, X17, X16, 7));
-    let loaded = asm.label();
-    for n in 0u8..8 {
-        let next_n = (n < 7).then(|| asm.label());
-        if let Some(next_n) = next_n {
-            asm.emit(cmp_imm(W, X17, u32::from(n), false));
-            asm.b_cond(Cond::Ne, next_n);
-        }
-        asm.emit(vmov(true, V0, VReg::new(24 + n)));
-        if let Some(next_n) = next_n {
-            asm.b(loaded);
-            asm.bind(next_n);
-        }
+/// The entries of `X87Stubs::publish`: each moves its register into V0, or
+/// for a narrow one its high lane into X16, and joins the shared
+/// conversion, store and tag update.
+fn emit_publish(asm: &mut Asm) -> [[usize; 2]; 8] {
+    let (wide, narrow, store) = (asm.label(), asm.label(), asm.label());
+    let mut entries = [[0; 2]; 8];
+    for (n, entry) in entries.iter_mut().enumerate() {
+        let register = VReg::new(24 + n as u8);
+        entry[0] = asm.offset();
+        asm.emit(vmov(true, V0, register));
+        asm.b(wide);
+        entry[1] = asm.offset();
+        asm.emit(fmov_from_v(X, X16, register));
+        asm.b(narrow);
     }
-    asm.bind(loaded);
-    asm.bl(pair_to_extended);
+    asm.bind(wide);
+    emit_pair_to_extended_body(asm, |asm| asm.b(store));
+    // A narrow pair is its high lane: a zero, a normal or an infinity.
+    asm.bind(narrow);
+    let (zero, infinity) = (asm.label(), asm.label());
+    asm.emit(lsl_imm(X, X17, X16, 1));
+    asm.cbz(X, false, X17, zero);
+    asm.emit_all(&[ubfx(X, X17, X16, 52, 11), cmp_imm(W, X17, 2047, false)]);
+    asm.b_cond(Cond::Eq, infinity);
+    asm.emit_all(&[
+        lsl_imm(X, X0, X16, 11),
+        orr_imm(X, X0, X0, 1 << 63),
+        add_imm(W, X1, X17, 15360 >> 12, true),
+        add_imm(W, X1, X1, 15360 & 0xfff, false),
+        lsr_imm(X, X17, X16, 63),
+        orr(W, X1, X1, X17, Lsl, 15),
+    ]);
+    asm.b(store);
+    asm.bind(infinity);
+    extended_infinity(asm);
+    asm.b(store);
+    asm.bind(zero);
+    extended_zero(asm);
+    // Store the value and its MMX alias into the physical register, then
+    // its tag: empty when freed, else 1 for a zero, 2 for an infinity.
+    asm.bind(store);
+    let tagged = asm.label();
     asm.emit_all(&[
         add(W, X16, X15, X2, Lsl, 0),
         and_imm(W, X16, X16, 7),
@@ -411,62 +435,42 @@ fn emit_publish(asm: &mut Asm, pair_to_extended: Label) {
         strh(X1, X17, 8),
         add(X, X17, X5, X16, Lsl, 3),
         str(X, X0, X17, runtime::MMX),
-        lsl_imm(W, X16, X2, 1),
-        movz(W, X17, 3, 0),
-        shiftv(W, Shift::Lsl, X17, X17, X16),
-    ]);
-    // Bit 4 of X6 is 1 for Freed(Some), 0 for Dirty.
-    asm.tbz(true, X6, 4, freed_tag);
-    // Tag 1 for a zero, 2 for an infinity, the largest exponent.
-    asm.emit_all(&[
-        bic(W, X8, X8, X17, Lsl, 0),
         cmp_imm(X, X0, 0, false),
         cset(W, X0, Cond::Eq),
         and_imm(W, X1, X1, 0x7fff),
         add_imm(W, X1, X1, 1, false),
         lsr_imm(W, X1, X1, 15),
         orr(W, X0, X0, X1, Lsl, 1),
+    ]);
+    asm.tbz(false, X2, 3, tagged);
+    asm.emit(movz(W, X0, 3, 0));
+    asm.bind(tagged);
+    asm.emit_all(&[
+        lsl_imm(W, X16, X16, 1),
+        movz(W, X1, 3, 0),
+        shiftv(W, Shift::Lsl, X1, X1, X16),
         shiftv(W, Shift::Lsl, X0, X0, X16),
-        orr(W, X8, X8, X0, Lsl, 0),
+        ldrh(X17, X5, runtime::X87_TAG),
+        bic(W, X17, X17, X1, Lsl, 0),
+        orr(W, X17, X17, X0, Lsl, 0),
+        strh(X17, X5, runtime::X87_TAG),
+        ret(Reg::LR),
     ]);
-    asm.b(next);
-    asm.bind(freed_none);
+    entries
+}
+
+/// Rotates the tag bits in W0 from TOP at entry to physical registers and
+/// marks those registers empty.
+fn emit_free(asm: &mut Asm) {
     asm.emit_all(&[
-        lsl_imm(W, X16, X2, 1),
-        movz(W, X17, 3, 0),
-        shiftv(W, Shift::Lsl, X17, X17, X16),
-    ]);
-    asm.bind(freed_tag);
-    asm.emit(orr(W, X8, X8, X17, Lsl, 0));
-    asm.bind(next);
-    asm.emit_all(&[
-        lsr_imm(X, X6, X6, 5),
-        add_imm(W, X2, X2, 1, false),
-        cmp_imm(W, X2, 8, false),
-    ]);
-    asm.b_cond(Cond::Lo, loop_head);
-    // Rotate tags back and write X87_TAG. After 8 iterations, X6 holds delta.
-    asm.emit_all(&[
-        and_imm(W, X8, X8, 0xffff),
-        orr(W, X8, X8, X8, Lsl, 16),
-        lsl_imm(W, X1, X15, 1),
-        movz(W, X2, 16, 0),
-        sub(W, X2, X2, X1, Lsl, 0),
-        shiftv(W, Shift::Lsr, X8, X8, X2),
-        strh(X8, X5, runtime::X87_TAG),
-    ]);
-    asm.b(store_status);
-    asm.bind(update_status);
-    asm.emit(lsr_imm(X, X6, X6, 40));
-    asm.bind(store_status);
-    asm.emit_all(&[
-        and_imm(W, X6, X6, 7),
-        add(W, X16, X15, X6, Lsl, 0),
-        and_imm(W, X16, X16, 7),
-        bfi(W, X7, X16, 11, 3),
-        strh(X7, X5, runtime::X87_STATUS),
-        ldp(X, Offset, X8, Reg::LR, SP, 16),
-        ldp(X, Post, X6, X7, SP, 32),
+        orr(W, X0, X0, X0, Lsl, 16),
+        lsl_imm(W, X16, X15, 1),
+        movz(W, X17, 16, 0),
+        sub(W, X16, X17, X16, Lsl, 0),
+        shiftv(W, Shift::Lsr, X0, X0, X16),
+        ldrh(X17, X5, runtime::X87_TAG),
+        orr(W, X17, X17, X0, Lsl, 0),
+        strh(X17, X5, runtime::X87_TAG),
         ret(Reg::LR),
     ]);
 }

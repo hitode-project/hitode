@@ -3216,32 +3216,34 @@ impl Translator<'_> {
             self.emit_materialize_status_recipe(model.status_recipe, status);
         }
         if let Some(x87) = self.x87_stubs() {
-            let mut desc = u64::from(model.delta) << 40;
-            let mut modified = false;
+            // Each written slot calls the entry of its host register, narrow
+            // when its low lane is known zero; empty slots set their tags.
+            let mut free = 0u32;
             for (r, slot) in model.slots.iter().enumerate() {
-                let bits = match *slot {
-                    Slot::Entry | Slot::Clean(_) => 0u64,
-                    Slot::Dirty(n) => {
-                        modified = true;
-                        (1 << 3) | u64::from(n)
-                    }
-                    Slot::Freed(Some(n)) => {
-                        modified = true;
-                        (2 << 3) | u64::from(n)
-                    }
+                let (n, freed) = match *slot {
+                    Slot::Entry | Slot::Clean(_) => continue,
+                    Slot::Dirty(n) => (n, 0),
+                    Slot::Freed(Some(n)) => (n, 8),
                     Slot::Freed(None) => {
-                        modified = true;
-                        3 << 3
+                        free |= 3 << (2 * r);
+                        continue;
                     }
                 };
-                desc |= bits << (5 * r);
+                let narrow = model.narrow & (1 << n) != 0;
+                self.emit(movz(W, X2, r as u16 | freed, 0));
+                self.far_call(x87.publish[usize::from(n)][usize::from(narrow)]);
             }
-            if modified {
-                desc |= 1 << 43;
+            if free != 0 {
+                self.emit(movz(W, X0, free as u16, 0));
+                self.far_call(x87.free);
             }
-            self.mov_u64(X0, desc);
-            self.emit(mov(W, X1, status));
-            self.far_call(x87.publish);
+            self.emit_all(&[
+                add_imm(W, X16, X15, u32::from(model.delta), false),
+                and_imm(W, X16, X16, 7),
+                mov(W, X17, status),
+                bfi(W, X17, X16, 11, 3),
+                strh(X17, X5, runtime::X87_STATUS),
+            ]);
         } else if model.shared {
             let state = Model {
                 ip: None,
