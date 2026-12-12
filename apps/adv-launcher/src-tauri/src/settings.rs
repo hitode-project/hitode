@@ -109,7 +109,7 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
     std::fs::create_dir_all(&files).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     crate::game_storage::exclude_from_backup(&files);
-    let Some(mut path) = app
+    let Some(path) = app
         .storage()
         .pick_file_filtered(&files, direct_extensions, copy_extensions)
         .await?
@@ -130,12 +130,13 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
         cleanup_rejected_pick(&files, &path, cfg!(target_os = "ios"));
         return Err(format!("choose a .{} file", allowed.join(" / .")));
     }
-    if cfg!(target_os = "ios") {
+    #[cfg(target_os = "ios")]
+    let path = {
         let folder = fresh_folder(&files)?;
         let target = folder.join(path.file_name().ok_or("the file has no name")?);
         std::fs::rename(&path, &target).map_err(|e| e.to_string())?;
-        path = target;
-    }
+        target
+    };
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
