@@ -595,6 +595,7 @@ fn new_machine(
         &mut machine,
         adv_device::text::Text::with_font_directories(&[]),
         config.locale,
+        Default::default(),
     );
     Ok(machine)
 }
@@ -860,7 +861,7 @@ impl Session {
             &audio,
         )?;
 
-        let mut fonts = host.fonts.prepare(&config, &prefix, options)?;
+        let mut fonts = host.fonts.prepare(&config, &prefix, &drive, options)?;
         let config = process_config;
         let mut machine = new_machine(&config, &drive, clock, &wake, &audio)?;
         machine.ext.insert(prepared.mounts);

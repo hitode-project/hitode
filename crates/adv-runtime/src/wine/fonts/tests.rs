@@ -32,7 +32,7 @@ fn fixture() -> (Machine<JitCpu>, u32, u32) {
         "../../../../adv-device/tests/fixtures/font-resource.ttf"
     ))
     .unwrap();
-    install(&mut machine, text, 0x411);
+    install(&mut machine, text, 0x411, Default::default());
     adv_nt::identity::note_unix(
         &mut Env {
             context: machine.sys.current,
@@ -336,7 +336,12 @@ fn traditional_chinese_sessions_use_big5_as_the_ansi_code_page() {
     let (mut machine, _, _) = fixture();
     let locale = crate::wine::session::locale(950);
     assert_eq!(locale, 0x404);
-    install(&mut machine, Text::with_font_directories(&[]), locale);
+    install(
+        &mut machine,
+        Text::with_font_directories(&[]),
+        locale,
+        Default::default(),
+    );
     assert_eq!(machine.ext.get::<Fonts>().codec.acp, 950);
 }
 
@@ -480,86 +485,120 @@ fn dwrite_font_object_lifecycle_preserves_gdi_font_and_glyph_caches() {
     );
 }
 
-// spec: DEV-FONT-1 WINE-UNIX-6
+fn env(machine: &mut Machine<JitCpu>) -> Env<'_> {
+    Env {
+        context: machine.sys.current,
+        cpu: &mut machine.cpu,
+        sys: &mut machine.sys,
+        ext: &mut machine.ext,
+        thunk: 0,
+    }
+}
+
+const TTF: &[u8] = include_bytes!("../../../../adv-device/tests/fixtures/font-resource.ttf");
+
+// spec: DEV-FONT-1 WINE-UNIX-6 WIN32-GDI-19
 #[test]
 fn font_resource_refcount_changes_preserve_caches_until_final_removal() {
-    let (mut machine, data, dc) = fixture();
-    let ttf = include_bytes!("../../../../adv-device/tests/fixtures/font-resource.ttf");
-    let (id, faces) = machine
+    // A process's own file, then one the whole session shares.
+    for flags in [0x10, 0] {
+        let (mut machine, data, dc) = fixture();
+        let path = r"C:\test\custom.ttf";
+        let key = (format!(r"\??\{path}").to_lowercase(), flags);
+        let fonts = machine.ext.get_mut::<Fonts>();
+        if flags == 0 {
+            assert_eq!(
+                resource::register_public(fonts, key, std::sync::Arc::new(TTF.to_vec())),
+                1
+            );
+        } else {
+            let (id, faces) = fonts.text.add_file_resource(TTF, true).unwrap();
+            fonts.resources.insert(
+                key,
+                resource::Reference {
+                    id,
+                    count: 1,
+                    faces,
+                },
+            );
+        }
+
+        let matrix = data + 64;
+        machine.cpu.write_u32(matrix, 1 << 16).unwrap();
+        machine.cpu.write_u32(matrix + 12, 1 << 16).unwrap();
+        assert_ne!(
+            invoke(
+                &mut machine,
+                data,
+                "GetGlyphOutlineW",
+                &[dc, b'A' as u32, 6, data, 0, 0, matrix]
+            ),
+            GDI_ERROR
+        );
+        let before = machine.ext.get::<Fonts>().text.stats();
+        assert_eq!((before.fonts, before.glyphs), (1, 1));
+
+        // Refcount 1 -> 2 must NOT wipe cached fonts/glyphs.
+        assert_eq!(resource::add(&mut env(&mut machine), path, flags), 1);
+        assert_eq!(machine.ext.get::<Fonts>().text.stats(), before);
+
+        // Refcount 2 -> 1 must NOT wipe cached fonts/glyphs.
+        assert_eq!(resource::remove(&mut env(&mut machine), path, flags), 1);
+        assert_eq!(machine.ext.get::<Fonts>().text.stats(), before);
+
+        // Final removal 1 -> 0 removes the resource and invalidates caches.
+        assert_eq!(resource::remove(&mut env(&mut machine), path, flags), 1);
+        let after = machine.ext.get::<Fonts>().text.stats();
+        assert_eq!((after.fonts, after.glyphs), (0, 0));
+        assert_eq!(resource::remove(&mut env(&mut machine), path, flags), 0);
+    }
+}
+
+// spec: WIN32-GDI-19
+#[test]
+fn files_added_without_fr_private_reach_every_process_of_the_session() {
+    let (mut first, _, _) = fixture();
+    let (mut second, _, _) = fixture();
+    let public = first.ext.get::<Fonts>().public.clone();
+    second.ext.get_mut::<Fonts>().public = public;
+    let key = (r"\??\c:\test\public.ttf".to_owned(), 0);
+    let registered = |machine: &Machine<JitCpu>| machine.ext.get::<Fonts>().text.resource_stats().0;
+    // Each fixture holds one memory resource of its own.
+    assert_eq!(
+        resource::register_public(
+            first.ext.get_mut::<Fonts>(),
+            key.clone(),
+            std::sync::Arc::new(TTF.to_vec())
+        ),
+        1
+    );
+    assert_eq!(registered(&first), 2);
+    assert_eq!(registered(&second), 1);
+    resource::sync(second.ext.get_mut::<Fonts>());
+    assert_eq!(registered(&second), 2);
+    // Any process removes it for all, as on Windows.
+    assert_eq!(
+        resource::remove(&mut env(&mut second), r"C:\test\public.ttf", 0),
+        1
+    );
+    assert_eq!(registered(&second), 1);
+    resource::sync(first.ext.get_mut::<Fonts>());
+    assert_eq!(registered(&first), 1);
+    // A private file stays in its process.
+    let (id, faces) = first
         .ext
         .get_mut::<Fonts>()
         .text
-        .add_file_resource(ttf, true)
+        .add_file_resource(TTF, true)
         .unwrap();
-    let path = r"C:\test\custom.ttf";
-    let key = (format!(r"\??\{path}").to_lowercase(), 0u32);
-    machine.ext.get_mut::<Fonts>().resources.insert(
-        key,
+    first.ext.get_mut::<Fonts>().resources.insert(
+        (key.0.clone(), 0x10),
         resource::Reference {
             id,
             count: 1,
             faces,
         },
     );
-
-    let matrix = data + 64;
-    machine.cpu.write_u32(matrix, 1 << 16).unwrap();
-    machine.cpu.write_u32(matrix + 12, 1 << 16).unwrap();
-    assert_ne!(
-        invoke(
-            &mut machine,
-            data,
-            "GetGlyphOutlineW",
-            &[dc, b'A' as u32, 6, data, 0, 0, matrix]
-        ),
-        GDI_ERROR
-    );
-    let before = machine.ext.get::<Fonts>().text.stats();
-    assert_eq!((before.fonts, before.glyphs), (1, 1));
-
-    // Refcount 1 -> 2 must NOT wipe cached fonts/glyphs.
-    let added = resource::add(
-        &mut Env {
-            context: machine.sys.current,
-            cpu: &mut machine.cpu,
-            sys: &mut machine.sys,
-            ext: &mut machine.ext,
-            thunk: 0,
-        },
-        path,
-        0,
-    );
-    assert_eq!(added, faces as i32);
-    assert_eq!(machine.ext.get::<Fonts>().text.stats(), before);
-
-    // Refcount 2 -> 1 must NOT wipe cached fonts/glyphs.
-    let removed = resource::remove(
-        &mut Env {
-            context: machine.sys.current,
-            cpu: &mut machine.cpu,
-            sys: &mut machine.sys,
-            ext: &mut machine.ext,
-            thunk: 0,
-        },
-        path,
-        0,
-    );
-    assert_eq!(removed, 1);
-    assert_eq!(machine.ext.get::<Fonts>().text.stats(), before);
-
-    // Final removal 1 -> 0 removes the resource and invalidates caches.
-    let removed = resource::remove(
-        &mut Env {
-            context: machine.sys.current,
-            cpu: &mut machine.cpu,
-            sys: &mut machine.sys,
-            ext: &mut machine.ext,
-            thunk: 0,
-        },
-        path,
-        0,
-    );
-    assert_eq!(removed, 1);
-    let after = machine.ext.get::<Fonts>().text.stats();
-    assert_eq!((after.fonts, after.glyphs), (0, 0));
+    resource::sync(second.ext.get_mut::<Fonts>());
+    assert_eq!(registered(&second), 1);
 }

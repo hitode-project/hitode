@@ -758,6 +758,8 @@ impl<'a> Borrow<dyn GlyphLookup + 'a> for GlyphKey {
 #[derive(Default)]
 pub struct Text {
     overrides: Overrides,
+    /// The override targets by [`family_key`].
+    override_index: BTreeMap<String, String>,
 
     fonts: LruCache<Arc<FontRequest>, portable::Font>,
 
@@ -778,11 +780,33 @@ pub struct Overrides {
     pub families: BTreeMap<String, String>,
     pub antialiased: Option<bool>,
 }
+/// The name a family override matches, as GDI matches family names:
+/// ignoring case and the `@` of a vertical face.
+pub fn family_key(face: &str) -> String {
+    face.strip_prefix('@').unwrap_or(face).to_lowercase()
+}
 impl Overrides {
-    fn apply(&self, request: &FontRequest) -> FontRequest {
+    /// The override targets by [`family_key`].
+    pub fn index(&self) -> BTreeMap<String, String> {
+        self.families
+            .iter()
+            .map(|(name, target)| (family_key(name), target.clone()))
+            .collect()
+    }
+    /// The face `face` is replaced with under `index`: a vertical face's
+    /// replacement is the target's vertical face.
+    pub fn target(index: &BTreeMap<String, String>, face: &str) -> Option<String> {
+        let target = index.get(&family_key(face))?;
+        Some(if face.starts_with('@') && !target.starts_with('@') {
+            format!("@{target}")
+        } else {
+            target.clone()
+        })
+    }
+    fn apply(&self, index: &BTreeMap<String, String>, request: &FontRequest) -> FontRequest {
         let mut result = request.clone();
-        if let Some(face) = self.families.get(&request.face) {
-            result.face = face.clone();
+        if let Some(face) = Self::target(index, &request.face) {
+            result.face = face;
             result.default = None;
         }
         if let Some(smooth) = self.antialiased {
@@ -816,9 +840,11 @@ pub fn system_font_families() -> Vec<String> {
 /// Immutable data of one realized OpenType face, including its TTC index.
 #[derive(Clone)]
 pub struct FontFile {
-    pub data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    pub data: FontData,
     pub index: u32,
 }
+/// Immutable font file bytes that several owners can share.
+pub type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 impl FontFile {
     /// The selected sfnt item starts at its TTC directory offset.
     pub fn item_offset(&self) -> usize {
@@ -944,6 +970,7 @@ impl Text {
     }
     pub fn set_overrides(&mut self, overrides: Overrides) {
         self.invalidate_fonts();
+        self.override_index = overrides.index();
         self.overrides = overrides;
     }
 
@@ -990,13 +1017,9 @@ impl Text {
         mode: FontEnumeration,
     ) -> Result<Vec<EnumeratedFont>, TextError> {
         if let Some(face) = face
-            && let Some(target) = self
-                .overrides
-                .families
-                .iter()
-                .find_map(|(name, target)| name.eq_ignore_ascii_case(face).then_some(target))
+            && let Some(target) = Overrides::target(&self.override_index, face)
         {
-            let mut fonts = self.backend.enumerate(Some(target), mode)?;
+            let mut fonts = self.backend.enumerate(Some(&target), mode)?;
             for font in &mut fonts {
                 font.font.face = face.to_owned();
                 font.substitute = true;
@@ -1008,7 +1031,7 @@ impl Text {
     /// Install owned backend font data. Successful resource changes invalidate
     /// matching and glyph caches; immutable glyph results held by callers live on.
     pub fn add_resource(&mut self, bytes: &[u8]) -> Result<(FontResourceId, u32), TextError> {
-        self.register_resource(bytes, None)
+        self.register_resource(Arc::new(bytes.to_vec()), None, false)
     }
     /// Register a file image read through the guest filesystem. The backend
     /// owns its private registration and copied data; file visibility is separate
@@ -1018,16 +1041,26 @@ impl Text {
         bytes: &[u8],
         enumerable: bool,
     ) -> Result<(FontResourceId, u32), TextError> {
-        self.register_resource(bytes, Some(enumerable))
+        self.register_resource(Arc::new(bytes.to_vec()), Some(enumerable), false)
+    }
+    /// Register a file image that every process of the session shares. The
+    /// data is not copied, and a process's own registrations take priority.
+    pub fn add_shared_file_resource(
+        &mut self,
+        data: FontData,
+        enumerable: bool,
+    ) -> Result<(FontResourceId, u32), TextError> {
+        self.register_resource(data, Some(enumerable), true)
     }
     fn register_resource(
         &mut self,
-        bytes: &[u8],
+        data: FontData,
         file_visibility: Option<bool>,
+        shared: bool,
     ) -> Result<(FontResourceId, u32), TextError> {
         let result = self
             .backend
-            .add_resource(bytes, file_visibility.unwrap_or(false))?;
+            .add_resource(data, file_visibility.unwrap_or(false), shared)?;
         self.invalidate_fonts();
         Ok(result)
     }
@@ -1180,7 +1213,9 @@ impl Text {
 
     fn font(&mut self, request: &FontRequest) -> Result<&portable::Font, TextError> {
         if !self.fonts.contains_key(request) {
-            let font = self.backend.font(&self.overrides.apply(request))?;
+            let font = self
+                .backend
+                .font(&self.overrides.apply(&self.override_index, request))?;
             while self.fonts.len() >= FONT_CACHE_CAPACITY {
                 self.fonts.pop_lru();
             }
@@ -1193,7 +1228,9 @@ impl Text {
         request: &FontRequest,
     ) -> Result<(Arc<FontRequest>, &portable::Font), TextError> {
         if !self.fonts.contains_key(request) {
-            let font = self.backend.font(&self.overrides.apply(request))?;
+            let font = self
+                .backend
+                .font(&self.overrides.apply(&self.override_index, request))?;
             while self.fonts.len() >= FONT_CACHE_CAPACITY {
                 self.fonts.pop_lru();
             }
@@ -1230,6 +1267,15 @@ impl Text {
     /// families no discovered host font has. Call before adding resources.
     pub fn with_windows_fonts(mut self, directory: &std::path::Path) -> Self {
         self.backend.set_windows_fonts(directory);
+        self.invalidate_fonts();
+        self
+    }
+    /// Add the font files installed on the guest machine. Their faces take
+    /// priority over the host's for the same family, after resources; a file
+    /// that is missing or not a complete OpenType font adds none. Call before
+    /// adding resources.
+    pub fn with_installed_fonts(mut self, files: &[std::path::PathBuf]) -> Self {
+        self.backend.set_installed_fonts(files);
         self.invalidate_fonts();
         self
     }

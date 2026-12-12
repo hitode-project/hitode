@@ -4,7 +4,6 @@ pub use adv_device::text::system_font_families;
 pub mod codepage;
 mod debug_views;
 pub mod disc;
-mod font;
 mod graphics;
 pub mod reallive;
 /// The Wine userland: sessions, the host fronts and their drivers.

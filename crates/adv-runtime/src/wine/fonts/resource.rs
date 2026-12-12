@@ -1,11 +1,64 @@
 //! Resource file names are guest VFS paths; the shared text owner registers a
 //! private copy with visibility separate from memory-font registrations.
+//! A file added without `FR_PRIVATE` is the session's: every process of the
+//! session sees it, as every process of a Windows session does, until it is
+//! removed or the session ends.
 use super::*;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 pub(super) struct Reference {
     pub id: text::FontResourceId,
     pub(super) count: u32,
     pub(super) faces: u32,
+}
+
+/// The font files the session's processes added without `FR_PRIVATE`, by
+/// NT path and flags. Each process mirrors them into its own text owner
+/// before its next font call.
+#[derive(Default)]
+pub(crate) struct Public {
+    generation: u64,
+    entries: BTreeMap<(String, u32), Entry>,
+}
+struct Entry {
+    data: text::FontData,
+    count: u32,
+    faces: u32,
+    /// The generation that added it, telling a re-added file from the old.
+    serial: u64,
+}
+pub(crate) type SharedPublic = Rc<RefCell<Public>>;
+
+/// Mirror the session's files into this process's text owner, if any were
+/// added or removed since it last did.
+pub(super) fn sync(fonts: &mut Fonts) {
+    if fonts.public.borrow().generation == fonts.public_seen {
+        return;
+    }
+    let public = Rc::clone(&fonts.public);
+    let public = public.borrow();
+    let text = &mut fonts.text;
+    fonts.mirrored.retain(|key, (serial, id)| {
+        let kept = public
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.serial == *serial);
+        if !kept {
+            let _ = text.remove_resource(*id);
+        }
+        kept
+    });
+    for (key, entry) in &public.entries {
+        if fonts.mirrored.contains_key(key) {
+            continue;
+        }
+        if let Ok((id, _)) =
+            text.add_shared_file_resource(Arc::clone(&entry.data), key.1 & FR_NOT_ENUM == 0)
+        {
+            fonts.mirrored.insert(key.clone(), (entry.serial, id));
+        }
+    }
+    fonts.public_seen = public.generation;
 }
 pub(super) fn register(registry: &mut Registry) {
     for api in [
@@ -180,6 +233,9 @@ pub(super) fn add(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
         return 0;
     }
     let key = (key(env, path), flags);
+    if flags & FR_PRIVATE == 0 {
+        return add_public(env, path, key);
+    }
     let fonts = env.ext.get_mut::<Fonts>();
     if let Some(reference) = fonts.resources.get_mut(&key) {
         let Some(count) = reference.count.checked_add(1) else {
@@ -208,11 +264,82 @@ pub(super) fn add(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
     );
     faces as i32
 }
+fn add_public(env: &mut Env<'_>, path: &str, key: (String, u32)) -> i32 {
+    let fonts = env.ext.get_mut::<Fonts>();
+    sync(fonts);
+    if let Some(entry) = fonts.public.borrow_mut().entries.get_mut(&key) {
+        let Some(count) = entry.count.checked_add(1) else {
+            return 0;
+        };
+        entry.count = count;
+        return entry.faces as i32;
+    }
+    let Some(bytes) = read(env, path) else {
+        return 0;
+    };
+    register_public(env.ext.get_mut::<Fonts>(), key, Arc::new(bytes))
+}
+/// Register `data` for every process of the session, as the file `key`
+/// names; the face count, or 0 if it is not a font.
+pub(super) fn register_public(fonts: &mut Fonts, key: (String, u32), data: text::FontData) -> i32 {
+    let Ok((id, faces)) = fonts
+        .text
+        .add_shared_file_resource(Arc::clone(&data), key.1 & FR_NOT_ENUM == 0)
+    else {
+        return 0;
+    };
+    let mut public = fonts.public.borrow_mut();
+    public.generation += 1;
+    let serial = public.generation;
+    public.entries.insert(
+        key.clone(),
+        Entry {
+            data,
+            count: 1,
+            faces,
+            serial,
+        },
+    );
+    fonts.mirrored.insert(key, (serial, id));
+    fonts.public_seen = serial;
+    faces as i32
+}
+fn remove_public(env: &mut Env<'_>, key: (String, u32)) -> i32 {
+    let fonts = env.ext.get_mut::<Fonts>();
+    sync(fonts);
+    let public = Rc::clone(&fonts.public);
+    let mut public = public.borrow_mut();
+    match public.entries.get_mut(&key) {
+        None => {
+            return i32::from(
+                key.1 & FR_NOT_ENUM != 0
+                    && public
+                        .entries
+                        .contains_key(&(key.0.clone(), key.1 & !FR_NOT_ENUM)),
+            );
+        }
+        Some(entry) if entry.count > 1 => {
+            entry.count -= 1;
+            return 1;
+        }
+        Some(_) => {}
+    }
+    public.entries.remove(&key);
+    public.generation += 1;
+    if let Some((_, id)) = fonts.mirrored.remove(&key) {
+        let _ = fonts.text.remove_resource(id);
+    }
+    fonts.public_seen = public.generation;
+    1
+}
 pub(super) fn remove(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
     if !valid_flags(env, flags) {
         return 0;
     }
     let key = (key(env, path), flags);
+    if flags & FR_PRIVATE == 0 {
+        return remove_public(env, key);
+    }
     let fonts = env.ext.get_mut::<Fonts>();
     let Some(reference) = fonts.resources.get_mut(&key) else {
         return i32::from(

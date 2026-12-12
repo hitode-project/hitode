@@ -1,9 +1,20 @@
 //! Host font configuration is shared by native text queries and drawing.
+//!
+//! Besides the host's fonts, a session sees the font files installed on its
+//! guest machine: those in `C:\windows\Fonts`, those the `Fonts` registry
+//! keys name elsewhere, those the game ships in its directory for players to
+//! install, and those the player imports. Native GDI reads them once, at
+//! session start, as Windows does at logon.
 use super::*;
-use adv_device::text::{FontReplacements, Text};
+use adv_device::text::{FontReplacements, Overrides, Text};
 
 const SYSTEM_FONTS: &str = r"\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+const USER_FONTS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+/// The value names the session gives DirectWrite's files.
+const DIRECTWRITE_NAME: &str = "Hitode Font ";
+const FONT_EXTENSIONS: [&str; 4] = ["ttf", "ttc", "otf", "otc"];
 
+/// Override targets by [`adv_device::text::family_key`].
 struct Names(BTreeMap<String, String>);
 
 // Wine 11's NtGdiHfontCreate accepts LOGFONTW, ENUMLOGFONTEXW and
@@ -27,17 +38,7 @@ fn create_font(
         .take_while(|&unit| unit != 0)
         .collect();
     let name = String::from_utf16(&name).ok()?;
-    let vertical = name.starts_with('@');
-    let target = env
-        .ext
-        .get::<Names>()
-        .0
-        .get(&name.strip_prefix('@').unwrap_or(&name).to_lowercase())?;
-    let target = if vertical && !target.starts_with('@') {
-        format!("@{target}")
-    } else {
-        target.clone()
-    };
+    let target = Overrides::target(&env.ext.get::<Names>().0, &name)?;
     bytes[28..92].fill(0);
     for (output, unit) in bytes[28..90]
         .as_chunks_mut::<2>()
@@ -71,12 +72,19 @@ fn create_font(
 pub(super) struct Fonts {
     directories: Option<Vec<PathBuf>>,
     windows: PathBuf,
-    resources: Vec<Vec<u8>>,
-    files: Vec<String>,
+    /// Installed font files on the host, in priority order.
+    installed: Vec<PathBuf>,
+    /// The guest's `C:\windows\Fonts`, if it exists.
+    fonts_directory: Option<PathBuf>,
+    /// Imported font files that could not be found.
+    unavailable: usize,
+    dosdevices: PathBuf,
     overrides: crate::FontOverrides,
     locale: u32,
     saved: Vec<SavedSetting>,
     catalog: Rc<FontReplacements>,
+    /// The font files every process of the session added without `FR_PRIVATE`.
+    public: super::super::fonts::SharedPublic,
 }
 
 /// Discovery is retained by the device's process-wide directory catalog.
@@ -97,11 +105,123 @@ fn text(directories: Option<&[PathBuf]>, windows: &Path) -> Text {
     .with_windows_fonts(windows)
 }
 
+/// The entry of `directory` named `name`, ignoring case as Windows does.
+fn entry(directory: &Path, name: &str) -> Option<PathBuf> {
+    let exact = directory.join(name);
+    if exact.exists() {
+        return Some(exact);
+    }
+    std::fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(name)
+        })
+        .map(|entry| entry.path())
+}
+fn is_font_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                FONT_EXTENSIONS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(extension))
+            })
+}
+/// The font files directly in `directory`, by name.
+fn font_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_font_file(path))
+        .collect();
+    files.sort();
+    files
+}
+/// The font files a game ships for players to install: those in its
+/// directory, and in its subdirectories whose names hold "font".
+fn game_fonts(directory: &Path) -> Vec<PathBuf> {
+    let mut files = font_files(directory);
+    let mut folders: Vec<_> = std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("font")
+                && entry.path().is_dir()
+        })
+        .map(|entry| entry.path())
+        .collect();
+    folders.sort();
+    for folder in folders {
+        files.extend(font_files(&folder));
+    }
+    files
+}
+/// A file's identity across symbolic links and the case Windows ignores.
+fn identity(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_owned())
+        .to_string_lossy()
+        .to_lowercase()
+}
+/// The string values of the `Fonts` keys: the machine's, then the user's,
+/// each with whether the machine's key holds it.
+fn registered_fonts(
+    env: &mut adv_machine::Env<'_>,
+) -> Result<Vec<(bool, String, String)>, adv_nt::status::Error> {
+    let user = adv_nt::environment::user_key(env)?;
+    let mut values = Vec::new();
+    for (machine, key) in [
+        (true, SYSTEM_FONTS.to_owned()),
+        (false, format!(r"{user}\{USER_FONTS}")),
+    ] {
+        let Ok(handle) = adv_nt::registry::open_for_reading(env, 0, &key) else {
+            continue;
+        };
+        let mut index = 0;
+        while let Some(value) = adv_nt::registry::value_at(env, handle, index, 2048)? {
+            index += 1;
+            // REG_SZ and REG_EXPAND_SZ
+            if !matches!(value.kind, 1 | 2) {
+                continue;
+            }
+            let units: Vec<u16> = value
+                .data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            values.push((
+                machine,
+                String::from_utf16_lossy(&value.name),
+                String::from_utf16_lossy(&units),
+            ));
+        }
+        adv_nt::server::close(env, handle)?;
+    }
+    Ok(values)
+}
+
 impl Catalog {
     pub fn prepare(
         &mut self,
         config: &Config<'_>,
         prefix: &Path,
+        drive: &Path,
         options: &SessionOptions,
     ) -> Result<Fonts, String> {
         let directories: Option<Vec<PathBuf>> = (config.fonts != HOST_FONTS).then(|| {
@@ -124,56 +244,126 @@ impl Catalog {
             self.fonts.insert(key, catalog.clone());
             catalog
         };
-        let dosdevices = prefix.join("dosdevices");
-        let files = catalog
-            .files
+        // spec: DEV-FONT-12
+        // The player's imports come first, then what the game ships, then
+        // what the guest installed in its Fonts folder.
+        let (imported, unavailable): (Vec<_>, Vec<_>) = options
+            .font_files
             .iter()
-            .chain(&options.font_files)
-            .map(|path| adv_nt::path::nt_name(&dosdevices, path).replacen(r"\??\", r"\\?\", 1))
-            .collect();
+            .cloned()
+            .partition(|path| path.is_file());
+        let fonts_directory = entry(drive, "windows").and_then(|windows| entry(&windows, "Fonts"));
+        let mut installed = imported;
+        if let Some(directory) = config.exe.and_then(Path::parent) {
+            installed.extend(game_fonts(directory));
+        }
+        if let Some(directory) = &fonts_directory {
+            installed.extend(font_files(directory));
+        }
+        // A player may import a file the game ships.
+        let mut known = std::collections::BTreeSet::new();
+        installed.retain(|path| known.insert(identity(path)));
         Ok(Fonts {
             directories,
             windows,
-            resources: crate::font::read_resources(&options.font_files)?,
-            files,
+            installed,
+            fonts_directory,
+            unavailable: unavailable.len(),
+            dosdevices: prefix.join("dosdevices"),
             overrides: options.fonts.clone(),
             locale: config.locale,
             saved: Vec::new(),
             catalog,
+            public: Default::default(),
         })
     }
 }
 impl Fonts {
     pub fn configure(&self, machine: &mut Machine<Cpu>) -> Result<(), String> {
-        let mut text = text(self.directories.as_deref(), &self.windows);
-        for bytes in &self.resources {
-            text.add_file_resource(bytes, true)
-                .map_err(|e| e.to_string())?;
-        }
+        let mut text =
+            text(self.directories.as_deref(), &self.windows).with_installed_fonts(&self.installed);
         text.set_font_replacements(&self.catalog);
         text.set_overrides(self.overrides.clone());
-        super::super::fonts::install(machine, text, self.locale);
+        super::super::fonts::install(machine, text, self.locale, self.public.clone());
         if !self.overrides.families.is_empty() {
-            machine.ext.insert(Names(
-                self.overrides
-                    .families
-                    .iter()
-                    .map(|(name, target)| (name.to_lowercase(), target.clone()))
-                    .collect(),
-            ));
+            machine.ext.insert(Names(self.overrides.index()));
             machine.ext.insert(adv_nt::win32k::CallFilter(create_font));
         }
         Ok(())
     }
+    /// Add the files the `Fonts` keys name outside the Fonts folder, and
+    /// return the installed files DirectWrite's collection lacks: those no
+    /// value of the machine's key names, the only key it reads.
+    fn read_registered(&mut self, machine: &mut Machine<Cpu>) -> Result<Vec<PathBuf>, String> {
+        let values = machine
+            .visit_context(None, registered_fonts)
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("installed fonts: {e:?}"))?;
+        let mut named = std::collections::BTreeSet::new();
+        let mut known: std::collections::BTreeSet<_> =
+            self.installed.iter().map(|path| identity(path)).collect();
+        for (machine, name, value) in values {
+            if name.starts_with(DIRECTWRITE_NAME) {
+                continue;
+            }
+            if !value.contains(['\\', ':']) {
+                // A file name in the Fonts folder.
+                if let Some(path) = self.fonts_directory.as_ref().and_then(|d| entry(d, &value))
+                    && machine
+                {
+                    named.insert(identity(&path));
+                }
+                continue;
+            }
+            let nt = match value.strip_prefix(r"\\?\") {
+                Some(rest) => format!(r"\??\{rest}"),
+                None => format!(r"\??\{value}"),
+            };
+            let units: Vec<u16> = nt.encode_utf16().collect();
+            if let Ok(adv_nt::path::Lookup::Found(path)) =
+                adv_nt::path::lookup(&self.dosdevices, &units)
+                && path.is_file()
+            {
+                if machine {
+                    named.insert(identity(&path));
+                }
+                if known.insert(identity(&path)) {
+                    self.installed.push(path);
+                }
+            }
+        }
+        Ok(self
+            .installed
+            .iter()
+            .filter(|path| !named.contains(&identity(path)))
+            .cloned()
+            .collect())
+    }
     pub fn install(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
+        let unnamed = self.read_registered(machine)?;
         self.configure(machine)?;
+        if self.unavailable > 0 {
+            *machine
+                .ext
+                .get_or_default::<adv_abi::ApiDiagnostics>()
+                .warnings
+                .entry(("font files".into(), "imported font file unavailable".into()))
+                .or_default() += self.unavailable as u64;
+        }
+        let files: Vec<String> = self
+            .catalog
+            .files
+            .iter()
+            .chain(&unnamed)
+            .map(|path| adv_nt::path::nt_name(&self.dosdevices, path).replacen(r"\??\", r"\\?\", 1))
+            .collect();
         // spec: WINE-SES-5
         // DirectWrite builds its system collection from these registry values.
         // Native GDI already has the catalog and does not read them.
         machine
             .visit_context(None, |env| {
-                for (index, file) in self.files.iter().enumerate() {
-                    let name = format!("Hitode Font {index} (TrueType)");
+                for (index, file) in files.iter().enumerate() {
+                    let name = format!("{DIRECTWRITE_NAME}{index} (TrueType)");
                     self.saved.push(SavedSetting {
                         key: SYSTEM_FONTS.into(),
                         value: adv_nt::registry::platform_value(env, SYSTEM_FONTS, &name)?,
@@ -192,6 +382,22 @@ impl Fonts {
                         });
                         adv_nt::registry::set_volatile_multi_string(env, &key, alias, targets)?;
                     }
+                }
+                // spec: WINE-SES-8
+                // DirectWrite replaces families by this key alone, so explicit
+                // choices go here too, after the automatic ones they override.
+                for (alias, target) in &self.overrides.families {
+                    self.saved.push(SavedSetting {
+                        key: key.clone(),
+                        name: alias.clone(),
+                        value: adv_nt::registry::platform_value(env, &key, alias)?,
+                    });
+                    adv_nt::registry::set_volatile_multi_string(
+                        env,
+                        &key,
+                        alias,
+                        std::slice::from_ref(target),
+                    )?;
                 }
                 Ok::<_, adv_nt::status::Error>(())
             })
