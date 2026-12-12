@@ -667,13 +667,16 @@ impl dxgi::swap::Buffers for SwapBuffers {
         table(env).buffer_referenced(&env.sys.objects, pointer)
     }
 
+    fn unbind(&self, env: &mut Env<'_>, device: u32, buffers: &[u32], interfaces: &mut Vec<u32>) {
+        let mut released = Release::default();
+        context::unbind_buffers(env, device, buffers, &mut released);
+        interfaces.extend(reclaim(env, released));
+    }
+
     fn release(&self, env: &mut Env<'_>, pointer: u32, interfaces: &mut Vec<u32>) {
         gpu::release_presentation(env.ext, pointer);
         let released = table(env).release_bound(&mut env.sys.objects, pointer);
-        for pointer in released.allocations {
-            free(env, pointer);
-        }
-        interfaces.extend(released.private_interfaces);
+        interfaces.extend(reclaim(env, released));
     }
 
     fn present(

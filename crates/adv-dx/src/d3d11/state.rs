@@ -339,6 +339,25 @@ impl ContextState {
         }
     }
 
+    /// Unbinds the views of one allocation as DXGI does before a swap chain resize:
+    /// a render target of it clears every render target slot, other views only their own.
+    pub fn unbind_allocation(&mut self, allocation: (u64, u64)) -> Vec<BoundView> {
+        let mut slots = Vec::new();
+        let mut candidate = self.index.first(allocation);
+        while let Some(slot) = candidate {
+            candidate = self.index.next(slot);
+            slots.push(slot);
+        }
+        if slots.iter().any(|slot| matches!(slot.0, Slot::Rtv(_))) {
+            slots.retain(|slot| !matches!(slot.0, Slot::Rtv(_)));
+            slots.extend((0..RENDER_TARGETS).filter_map(ViewSlot::rtv));
+        }
+        slots
+            .into_iter()
+            .filter_map(|slot| self.replace(slot, None))
+            .collect()
+    }
+
     fn replace(&mut self, slot: ViewSlot, new: Option<BoundView>) -> Option<BoundView> {
         let resource = new.as_ref().map(|view| view.allocation);
         let old = self.groups.replace_view(slot, new);

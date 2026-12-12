@@ -388,6 +388,13 @@ fn release(env: &mut Env<'_>) -> Outcome {
 }
 
 fn retire(env: &mut Env<'_>, released: Release) -> Outcome {
+    let status = released.references;
+    let interfaces = reclaim(env, released);
+    drop_private(env, interfaces, status)
+}
+
+/// Settles host-side releases and returns the private interfaces left for the guest to release.
+fn reclaim(env: &mut Env<'_>, released: Release) -> Vec<u32> {
     #[cfg(feature = "gpu")]
     for event in released.keyed_wakes {
         env.sys.set_event(event);
@@ -396,10 +403,16 @@ fn retire(env: &mut Env<'_>, released: Release) -> Outcome {
     for handle in released.shared {
         env.ext.get_mut::<State>().shared.remove(&handle);
     }
+    #[cfg(feature = "gpu")]
+    if let Ok(execution) = gpu::execution(env.ext) {
+        for allocation in released.forgotten {
+            execution.recording.forget(allocation);
+        }
+    }
     for pointer in released.allocations {
         free(env, pointer);
     }
-    drop_private(env, released.private_interfaces, released.references)
+    released.private_interfaces
 }
 
 fn drop_private(env: &mut Env<'_>, mut interfaces: Vec<u32>, status: u32) -> Outcome {

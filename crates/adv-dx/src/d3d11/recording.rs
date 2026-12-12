@@ -198,6 +198,16 @@ impl Recording {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn tracked(&self) -> usize {
+        self.inner.damage.histories()
+    }
+
+    /// Drops the history of a destroyed allocation; identities are never reused.
+    pub(super) fn forget(&mut self, allocation: (u64, u64)) {
+        self.inner.forget(allocation);
+    }
+
     pub fn flush(&mut self, gpu: &mut Gpu, boundary: Boundary) -> Result<(), Error> {
         use record::Front as _;
         self.submit(gpu)?;

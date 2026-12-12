@@ -489,6 +489,15 @@ A Win32 desktop process can create a composition chain with a hardware or softwa
 The D3D11 device exposes one DXGI device face through IDXGIDevice3.
 The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
+### GFX-DXGI-6 Swap chain resize references
+
+**Rule**: `ResizeBuffers` MUST first unbind the back buffers from the device's immediate context as listed below. It MUST then return `DXGI_ERROR_INVALID_CALL` while any other reference to a back buffer remains.
+**Verification**: Test
+
+- A bound render target view of a back buffer clears every render target slot.
+- Any other view of a back buffer clears only its own slot.
+- Views the caller holds, deferred context bindings and command lists remain references.
+
 ## Capabilities
 
 ### GFX-CAP-1 Honest capabilities

@@ -892,6 +892,128 @@ fn guest_swap_chain_presents_the_back_buffer_and_resizes_after_release() {
     assert_eq!(method(&mut machine, device, 2, &[]), 0);
 }
 
+// spec: GFX-DXGI-6
+#[test]
+fn resize_unbinds_back_buffer_views_from_the_immediate_context_only() {
+    let mut machine = machine();
+    let (chain, device, context, _frames) = presented_device(&mut machine);
+    let back_buffer_views = |machine: &mut Machine<JitCpu>| {
+        machine.cpu.write(IID, &IID_ID3D11TEXTURE2D).unwrap();
+        assert_eq!(method(machine, chain, 9, &[0, IID, OUT]), 0);
+        let resource = machine.cpu.read_u32(OUT).unwrap();
+        let rtv = create_object(machine, device, 9, &[resource, 0]);
+        let srv = create_object(machine, device, 7, &[resource, 0]);
+        method(machine, resource, 2, &[]);
+        (rtv, srv)
+    };
+    let other = texture(&mut machine, device, 0, 0x20, 0, 0, 4);
+    let other_rtv = create_object(&mut machine, device, 9, &[other, 0]);
+    method(&mut machine, other, 2, &[]);
+    let other = texture(&mut machine, device, 0, 0x8, 0, 0, 4);
+    let other_srv = create_object(&mut machine, device, 7, &[other, 0]);
+    method(&mut machine, other, 2, &[]);
+
+    // Windows: every render target slot clears; unrelated shader views stay.
+    let (rtv, srv) = back_buffer_views(&mut machine);
+    write_value(&mut machine, ARRAY, [rtv, other_rtv]);
+    method(&mut machine, context, 33, &[2, ARRAY, 0]);
+    write_value(&mut machine, ARRAY, other_srv);
+    method(&mut machine, context, 8, &[1, 1, ARRAY]);
+    method(&mut machine, rtv, 2, &[]);
+    method(&mut machine, srv, 2, &[]);
+    assert_eq!(method(&mut machine, chain, 13, &[1, 40, 20, 28, 0]), 0);
+    method(&mut machine, context, 89, &[2, ARRAY, 0]);
+    assert_eq!(machine.cpu.read_u32(ARRAY).unwrap(), 0);
+    assert_eq!(machine.cpu.read_u32(ARRAY + 4).unwrap(), 0);
+    method(&mut machine, context, 73, &[1, 1, ARRAY]);
+    assert_eq!(machine.cpu.read_u32(ARRAY).unwrap(), other_srv);
+    method(&mut machine, other_srv, 2, &[]);
+
+    // A bound shader view of a back buffer clears only its own slot.
+    let (rtv, srv) = back_buffer_views(&mut machine);
+    method(&mut machine, rtv, 2, &[]);
+    write_value(&mut machine, ARRAY, srv);
+    method(&mut machine, context, 8, &[0, 1, ARRAY]);
+    method(&mut machine, srv, 2, &[]);
+    assert_eq!(method(&mut machine, chain, 13, &[1, 44, 20, 28, 0]), 0);
+    method(&mut machine, context, 73, &[0, 2, ARRAY]);
+    assert_eq!(machine.cpu.read_u32(ARRAY).unwrap(), 0);
+    assert_eq!(machine.cpu.read_u32(ARRAY + 4).unwrap(), other_srv);
+    method(&mut machine, other_srv, 2, &[]);
+
+    // A view still referenced by the caller blocks the resize.
+    let (rtv, srv) = back_buffer_views(&mut machine);
+    method(&mut machine, srv, 2, &[]);
+    assert_eq!(
+        method(&mut machine, chain, 13, &[1, 48, 20, 28, 0]),
+        0x887a0001
+    );
+    method(&mut machine, rtv, 2, &[]);
+
+    // A deferred binding blocks it, but the immediate binding is dropped first.
+    let (rtv, srv) = back_buffer_views(&mut machine);
+    method(&mut machine, srv, 2, &[]);
+    let deferred = create_object(&mut machine, device, 27, &[0]);
+    write_value(&mut machine, ARRAY, rtv);
+    method(&mut machine, deferred, 33, &[1, ARRAY, 0]);
+    method(&mut machine, context, 33, &[1, ARRAY, 0]);
+    method(&mut machine, rtv, 2, &[]);
+    assert_eq!(
+        method(&mut machine, chain, 13, &[1, 48, 20, 28, 0]),
+        0x887a0001
+    );
+    method(&mut machine, context, 89, &[1, ARRAY, 0]);
+    assert_eq!(machine.cpu.read_u32(ARRAY).unwrap(), 0);
+    method(&mut machine, deferred, 2, &[]);
+    assert_eq!(method(&mut machine, chain, 13, &[1, 48, 20, 28, 0]), 0);
+
+    method(&mut machine, other_rtv, 2, &[]);
+    method(&mut machine, other_srv, 2, &[]);
+    assert_eq!(method(&mut machine, chain, 2, &[]), 0);
+    assert_eq!(method(&mut machine, context, 2, &[]), 0);
+    assert_eq!(method(&mut machine, device, 2, &[]), 0);
+}
+
+// spec: GFX-REC-11
+#[test]
+fn destroyed_render_targets_leave_no_recorded_history() {
+    let mut machine = machine();
+    let (chain, device, context, frames) = presented_device(&mut machine);
+    machine.cpu.write(IID, &IID_ID3D11TEXTURE2D).unwrap();
+    assert_eq!(method(&mut machine, chain, 9, &[0, IID, OUT]), 0);
+    let back = machine.cpu.read_u32(OUT).unwrap();
+    let frame = |machine: &mut Machine<JitCpu>| {
+        let target = texture(machine, device, 0, 0x20, 0, 0, 4);
+        let rtv = create_object(machine, device, 9, &[target, 0]);
+        write_value(machine, DESCRIPTOR, [0.0f32, 0.5, 1.0, 1.0]);
+        assert_eq!(method(machine, context, 50, &[rtv, DESCRIPTOR]), 0);
+        method(machine, context, 46, &[back, 0, 0, 0, 0, target, 0, 0]);
+        method(machine, rtv, 2, &[]);
+        method(machine, target, 2, &[]);
+        assert_eq!(method(machine, chain, 8, &[0, 0]), 0);
+        frames
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap();
+        machine
+            .ext
+            .get::<State>()
+            .execution
+            .as_ref()
+            .unwrap()
+            .recording
+            .tracked()
+    };
+    let settled = (0..4).map(|_| frame(&mut machine)).last().unwrap();
+    assert_ne!(settled, 0);
+    for _ in 0..16 {
+        assert_eq!(frame(&mut machine), settled);
+    }
+    method(&mut machine, back, 2, &[]);
+    assert_eq!(method(&mut machine, chain, 2, &[]), 0);
+    assert_eq!(method(&mut machine, context, 2, &[]), 0);
+    assert_eq!(method(&mut machine, device, 2, &[]), 0);
+}
+
 // spec: GFX-RES-1 GFX-REC-8
 #[test]
 fn guest_staging_write_uploads_before_the_recorded_copy() {
@@ -1381,7 +1503,7 @@ fn presented_device_with(
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: 32,
+            BufferUsage: 48,
             BufferCount: 1,
             OutputWindow: 1,
             Windowed: 1,

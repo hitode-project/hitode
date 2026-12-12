@@ -548,6 +548,9 @@ pub struct Release {
     pub(super) shared: Vec<u32>,
     #[cfg(feature = "gpu")]
     pub(super) keyed_wakes: Vec<u32>,
+    /// Allocations whose recorded history the GPU execution can drop.
+    #[cfg(feature = "gpu")]
+    pub(super) forgotten: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1026,11 +1029,12 @@ impl Table {
         };
         let device = object.device;
         let last = device != 0 && self.references(objects, pointer) == Some(1);
+        let key = self.key(objects, pointer).unwrap();
         let Some(released) = self.com.release::<Object>(objects, pointer) else {
             return 0;
         };
         if let Some(destroyed) = released.destroyed {
-            self.destroy(objects, destroyed, result);
+            self.destroy(objects, key, destroyed, result);
         }
         if last {
             self.release_public(objects, device, result);
@@ -1040,12 +1044,30 @@ impl Table {
 
     fn release_internal(self, objects: &mut Objects, pointer: u32, result: &mut Release) {
         let identity = self.com.identity::<Object>(objects, pointer).unwrap();
+        let key = identity.key();
         if let Some(Some(destroyed)) = self.com.release_internal(objects, identity) {
-            self.destroy(objects, destroyed, result);
+            self.destroy(objects, key, destroyed, result);
         }
     }
 
-    fn destroy(self, objects: &mut Objects, destroyed: Destroyed<Object>, result: &mut Release) {
+    fn destroy(
+        self,
+        objects: &mut Objects,
+        key: (u64, u64),
+        destroyed: Destroyed<Object>,
+        result: &mut Release,
+    ) {
+        #[cfg(not(feature = "gpu"))]
+        let _ = key;
+        #[cfg(feature = "gpu")]
+        match destroyed.value.shared() {
+            Some(shared) if Arc::strong_count(shared) == 1 => {
+                result.forgotten.push(shared.identity)
+            }
+            Some(_) => {}
+            None if destroyed.value.resource().is_some() => result.forgotten.push(key),
+            None => {}
+        }
         #[cfg(feature = "gpu")]
         if let Some(shared) = destroyed.value.shared() {
             if Arc::strong_count(shared) == 1 {
