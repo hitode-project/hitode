@@ -59,11 +59,10 @@ export const general = new GeneralSettings();
 
 type FontKey = FontSlot;
 
-/** What `game_fonts` reports: the imported files' current families, the game's own files and drive C:'s. */
+/** What `game_fonts` reports: the imported files' current families and the game's own files. */
 interface GameFonts {
   imported: FontFile[];
   shipped: FontFile[];
-  drive: FontFile[];
 }
 
 /**
@@ -77,12 +76,11 @@ export class GameForm {
   #candidates = $state<ExeCandidate[]>([]);
   /** Top-level `.bat`/`.cmd`/`.reg` files discovered in the game folder. */
   #scripts = $state<string[]>([]);
-  /** The host's font families, offered in the font menus. */
+  /** The host's families and those of drive C:'s Fonts folder, offered in the font menus. */
   systemFonts = $state<string[]>([]);
   /** Font files the game ships, relative to its program; each start installs them. */
   shippedFonts = $state<FontFile[]>([]);
-  /** Font files in drive C:'s Fonts folder, by name; every game's start installs them. */
-  driveFonts = $state<FontFile[]>([]);
+
   /** Imported files that are gone or no longer hold a font. */
   unavailableFonts = $state<string[]>([]);
   error = $state("");
@@ -108,8 +106,7 @@ export class GameForm {
   readonly fontGroups = $derived.by(() => {
     const imported = this.setup.fontFiles.flatMap((f) => f.families);
     const shipped = this.shippedFonts.flatMap((f) => f.families);
-    const drive = this.driveFonts.flatMap((f) => f.families);
-    const listed = new Set([...imported, ...shipped, ...drive, ...this.systemFonts]);
+    const listed = new Set([...imported, ...shipped, ...this.systemFonts]);
     // A choice whose file was removed stays listed with the imported ones.
     const chosen = [
       ...GameForm.FONTS.map((f) => this.value(f.key)).filter((v) => v.startsWith("font:")).map((v) => v.slice(5)),
@@ -120,7 +117,6 @@ export class GameForm {
     return [
       { label: t("已导入"), names: unique([...imported, ...chosen.filter((name) => !listed.has(name))]) },
       { label: t("游戏自带"), names: unique(shipped) },
-      { label: t("C 盘字体"), names: unique(drive) },
       { label: t("系统字体"), names: unique(this.systemFonts) },
     ].filter((group) => group.names.length > 0);
   });
@@ -153,8 +149,12 @@ export class GameForm {
     $effect(() => saveGameSetup(this.game.id, $state.snapshot(this.setup)));
     if (inTauri) {
       void this.#inspect();
-      void call<string[]>("font_families", { path: null }, []).then((names) => this.systemFonts = names).catch((e) => this.error = String(e));
-      void this.readFonts();
+      void Promise.all([
+        call<FontFile[]>("drive_fonts", {}, []),
+        call<string[]>("font_families", { path: null }, []),
+      ]).then(([drive, host]) => this.systemFonts = [...drive.flatMap((f) => f.families), ...host].sort())
+        .catch((e) => this.error = String(e));
+      void this.#readFonts();
     } else {
       this.#scripts = [...(fakeRegistryFiles[game.id] ?? [])];
     }
@@ -175,14 +175,12 @@ export class GameForm {
     }
   }
 
-  /** Refreshes the imported files' families and lists the game's and drive C:'s font files. */
-  async readFonts(): Promise<void> {
-    if (!inTauri) return;
+  /** Refreshes the imported files' families and lists the game's own font files. */
+  async #readFonts(): Promise<void> {
     try {
       const paths = this.setup.fontFiles.map((f) => f.path);
-      const found = await call<GameFonts>("game_fonts", { id: this.game.id, imported: paths }, { imported: [], shipped: [], drive: [] });
+      const found = await call<GameFonts>("game_fonts", { id: this.game.id, imported: paths }, { imported: [], shipped: [] });
       this.shippedFonts = found.shipped;
-      this.driveFonts = found.drive;
       this.unavailableFonts = found.imported.filter((f) => f.families.length === 0).map((f) => f.path);
       for (const file of found.imported) {
         const kept = this.setup.fontFiles.find((f) => f.path === file.path);
@@ -281,14 +279,6 @@ export class GameForm {
       if (kept) Object.assign(kept, file);
       else this.setup.fontFiles.push(file);
       this.unavailableFonts = this.unavailableFonts.filter((p) => p !== path);
-    } catch (e) { this.error = String(e); }
-  }
-
-  /** Opens drive C:'s Fonts folder, where players drop fonts for every game. */
-  async openFontsFolder(): Promise<void> {
-    this.error = "";
-    try {
-      await call<void>("reveal_fonts_folder", {}, undefined);
     } catch (e) { this.error = String(e); }
   }
 

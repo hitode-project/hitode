@@ -253,9 +253,6 @@ pub struct GameFonts {
     /// The files the game ships, which every start installs; paths are
     /// relative to the main program's folder.
     shipped: Vec<FontFile>,
-    /// The files in drive C:'s Fonts folder, which every game installs;
-    /// paths are file names.
-    drive: Vec<FontFile>,
 }
 
 /// The game's imported and shipped font files, as the next start installs
@@ -273,7 +270,6 @@ pub async fn game_fonts(
         .unwrap()
         .launch(&id)
         .map_err(|e| e.to_string())?;
-    let drive = crate::drive::drive(&app).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let folder = exe.parent().unwrap_or(Path::new(""));
         Ok(GameFonts {
@@ -285,17 +281,28 @@ pub async fn game_fonts(
                     ..font_file(path)
                 })
                 .collect(),
-            drive: adv_shell::prefix_fonts(&drive)
-                .into_iter()
-                .map(|path| FontFile {
-                    path: path.file_name().map(PathBuf::from).unwrap_or_default(),
-                    ..font_file(path)
-                })
-                .collect(),
         })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The font files in drive C:'s Fonts folder, by name, which every game
+/// installs at its start.
+#[tauri::command]
+pub async fn drive_fonts(app: tauri::AppHandle) -> Result<Vec<FontFile>, String> {
+    let drive = crate::drive::drive(&app).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        adv_shell::prefix_fonts(&drive)
+            .into_iter()
+            .map(|path| FontFile {
+                path: path.file_name().map(PathBuf::from).unwrap_or_default(),
+                ..font_file(path)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

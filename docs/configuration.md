@@ -42,7 +42,8 @@ Other replacements map any family the game asks for to a listed family, and win 
 Importing a font file only installs it for the game; desktop launchers keep a copy among the imported files, as mobile ones do.
 Imported font files are installed for the game's processes; a missing file is skipped with a diagnostic warning.
 Every session also installs the font files in the game's directory and its subdirectories named with "font", and those installed in the prefix.
-Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry and serve every game; the settings screen lists them and the shipped ones, and opens that folder.
+Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry and serve every game; the Wine environment page counts and opens that folder, and the font menus offer its families with the host's.
+A game's settings list its imported and shipped files.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
 Cross-device save sync stores device identity, paired LAN peers, cloud settings and credentials under `<app_data_dir>/saves-sync/` (excluded from Android Auto Backup). LAN sync defaults to on (`lan.json`) and listens only while paired peers exist or pairing is active. Cloud sync supports WebDAV and S3-compatible stores (`cloud.json`, `cloud-secrets.json`) with HTTPS required by default, automatic launch and exit sync on by default, and end-to-end encryption on by default (Argon2id key wrapping, opaque blob paths and XChaCha20-Poly1305 with path-scoped AAD).
