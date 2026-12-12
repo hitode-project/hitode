@@ -137,6 +137,26 @@ export function saveGameSetup(gameId: string, setup: GameSetup): void {
   localStorage.setItem(SETUP_KEY, JSON.stringify(Object.fromEntries(setups)));
 }
 
+// Font families each game's last run asked for that nothing installed
+// provided, kept apart so a run's end never rewrites the game's setup.
+const MISSING_FONTS_KEY = "adv-launcher.missing-fonts";
+function savedMissingFonts(): Record<string, string[]> {
+  try { return JSON.parse(localStorage.getItem(MISSING_FONTS_KEY) ?? "{}"); }
+  catch { return {}; }
+}
+
+/** The font families `gameId`'s last run asked for that nothing installed provided. */
+export function loadMissingFonts(gameId: string): string[] {
+  return savedMissingFonts()[gameId] ?? [];
+}
+
+export function saveMissingFonts(gameId: string, families: string[]): void {
+  const all = savedMissingFonts();
+  if (families.length > 0) all[gameId] = families;
+  else delete all[gameId];
+  localStorage.setItem(MISSING_FONTS_KEY, JSON.stringify(all));
+}
+
 /** Returns whether the saved run setup of `gameId` references `path` as a disc or font file. */
 export function setupUsesFile(gameId: string, path: string): boolean {
   const setup = setups.get(gameId);

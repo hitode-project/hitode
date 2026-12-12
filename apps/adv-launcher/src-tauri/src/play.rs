@@ -18,6 +18,10 @@ enum Finished {
         /// What a script wrote to the registry.
         #[serde(skip_serializing_if = "Option::is_none")]
         registry: Option<crate::drive::RegistryImport>,
+        /// Font families the game asked for that nothing installed provides;
+        /// kept on this device, never in a report.
+        #[serde(rename = "missingFonts")]
+        missing_fonts: Vec<String>,
     },
     Error {
         #[serde(rename = "gameId")]
@@ -178,6 +182,7 @@ pub(crate) fn finished(
                     entries: report.entries,
                     normalized_wow64: report.normalized_wow64,
                 }),
+            missing_fonts: finished.missing_fonts,
         },
         Err(error) => Finished::Error {
             game_id: id,

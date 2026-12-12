@@ -771,7 +771,11 @@ pub struct Text {
     /// Snapshots by requested face, mode and language. Cleared with realized
     /// fonts while any callbacks in progress retain their snapshot.
     enumerations: std::sync::Mutex<Vec<(Enumerated, Arc<[EnumeratedFont]>)>>,
+    /// Families requested that no face or catalog replacement provides.
+    unresolved: std::collections::BTreeSet<String>,
 }
+/// How many unresolved families a text owner keeps.
+const UNRESOLVED_CAPACITY: usize = 32;
 type Enumerated = (Option<String>, FontEnumeration, Option<&'static str>);
 
 /// Explicit host font substitutions and text paint quality. Guest outline formats remain unchanged.
@@ -1212,25 +1216,19 @@ impl Text {
     }
 
     fn font(&mut self, request: &FontRequest) -> Result<&portable::Font, TextError> {
-        if !self.fonts.contains_key(request) {
-            let font = self
-                .backend
-                .font(&self.overrides.apply(&self.override_index, request))?;
-            while self.fonts.len() >= FONT_CACHE_CAPACITY {
-                self.fonts.pop_lru();
-            }
-            self.fonts.insert(Arc::new(request.clone()), font);
-        }
-        Ok(self.fonts.get(request).unwrap())
+        Ok(self.font_entry(request)?.1)
     }
     fn font_entry(
         &mut self,
         request: &FontRequest,
     ) -> Result<(Arc<FontRequest>, &portable::Font), TextError> {
         if !self.fonts.contains_key(request) {
-            let font = self
-                .backend
-                .font(&self.overrides.apply(&self.override_index, request))?;
+            let applied = self.overrides.apply(&self.override_index, request);
+            let font = self.backend.font(&applied)?;
+            if font.unresolved() && self.unresolved.len() < UNRESOLVED_CAPACITY {
+                let face = applied.face.strip_prefix('@').unwrap_or(&applied.face);
+                self.unresolved.insert(face.to_owned());
+            }
             while self.fonts.len() >= FONT_CACHE_CAPACITY {
                 self.fonts.pop_lru();
             }
@@ -1238,6 +1236,11 @@ impl Text {
         }
         let (key, font) = self.fonts.get_key_value(request).unwrap();
         Ok((Arc::clone(key), font))
+    }
+    /// The families fonts were realized for that no installed face or
+    /// catalog replacement provides, at most 32: what a player may supply.
+    pub fn unresolved_families(&self) -> &std::collections::BTreeSet<String> {
+        &self.unresolved
     }
     /// Name enumerated families in the guest UI language (a BCP 47 tag such
     /// as "zh-Hans") when a font provides it, as GDI does. Native GDI already

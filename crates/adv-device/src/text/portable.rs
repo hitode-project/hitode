@@ -860,9 +860,12 @@ impl Backend {
                                 .unwrap_or(0);
                             replacements::covers_cjk(&font, cp)
                         }))));
-        Font::new(
+        let mut font = Font::new(
             self, request, db, candidates, face, None, cell, duospace, true,
-        )
+        )?;
+        font.unresolved =
+            substitute && replacement.is_none() && !name.is_empty() && !is_bitmap_family(&name);
+        Ok(font)
     }
     pub(super) fn resource_font(
         &self,
@@ -1881,6 +1884,23 @@ fn is_cjk_encoding(encoding: Encoding) -> bool {
             | Encoding::Johab
     )
 }
+/// The bitmap families every Windows installs as `.fon` files, which no
+/// player supplies.
+fn is_bitmap_family(name: &str) -> bool {
+    matches!(
+        name,
+        "system"
+            | "terminal"
+            | "fixedsys"
+            | "ms sans serif"
+            | "ms serif"
+            | "small fonts"
+            | "courier"
+            | "modern"
+            | "roman"
+            | "script"
+    )
+}
 /// Standard Windows CJK families with a strict 1:2 halfwidth-to-fullwidth grid.
 fn is_fixed_cjk_family(name: &str) -> bool {
     matches!(
@@ -2437,6 +2457,8 @@ pub(super) struct Font {
     duospace: bool,
     full_database_candidates: bool,
     metrics: TextMetrics,
+    /// No face and no catalog replacement provides the requested family.
+    unresolved: bool,
 }
 impl Font {
     #[expect(
@@ -2489,7 +2511,11 @@ impl Font {
             duospace,
             full_database_candidates,
             metrics,
+            unresolved: false,
         })
+    }
+    pub(super) fn unresolved(&self) -> bool {
+        self.unresolved
     }
     pub(super) fn metrics(&self) -> TextMetrics {
         self.metrics.clone()

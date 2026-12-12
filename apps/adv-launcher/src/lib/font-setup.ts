@@ -34,6 +34,37 @@ export function fontFileList(saved: unknown): FontFile[] {
 
 /** Font names compare as Windows compares them, ignoring case. */
 const key = (family: string) => family.toLowerCase();
+const names = (file: FontFile) => [...file.families, ...(file.aliases ?? [])];
+
+/** A family the game lacked or the player replaced, with its replacement if one is chosen. */
+export interface MissingFont {
+  family: string;
+  target: string | null;
+}
+
+/**
+ * The families a game's settings offer to replace: those its last run asked
+ * for that nothing provided, then those already replaced, each once. Slot
+ * families and families an imported file now holds stay out.
+ */
+export function missingFonts(
+  missing: readonly string[],
+  own: Record<string, string>,
+  files: readonly FontFile[],
+): MissingFont[] {
+  const chosen = new Map(Object.entries(own).map(([family, target]) => [key(family), target]));
+  const skipped = new Set([...Object.values(SLOT_FAMILIES).flat(), ...files.flatMap(names)].map(key));
+  const rows = new Map<string, MissingFont>();
+  for (const family of missing) {
+    const k = key(family);
+    if (rows.has(k) || (skipped.has(k) && !chosen.has(k))) continue;
+    rows.set(k, { family, target: chosen.get(k) ?? null });
+  }
+  for (const [family, target] of Object.entries(own)) {
+    if (!rows.has(key(family))) rows.set(key(family), { family, target });
+  }
+  return [...rows.values()];
+}
 
 /**
  * The replacements a run applies, by requested family: each slot's families
@@ -51,7 +82,6 @@ export function fontReplacements(
     const choice = choices[slot];
     if (!choice.startsWith("font:")) continue;
     const target = choice.slice(5);
-    const names = (file: FontFile) => [...file.families, ...(file.aliases ?? [])];
     const holders = files.filter((file) => names(file).some((family) => key(family) === key(target)));
     for (const family of SLOT_FAMILIES[slot]) {
       if (holders.some((file) => names(file).some((held) => key(held) === key(family)))) continue;

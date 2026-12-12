@@ -356,6 +356,7 @@ impl Session {
                             summary: Default::default(),
                             registry: None,
                             saves: None,
+                            missing_fonts: Vec::new(),
                         });
                     }
                     let (startup, mut display_ui, built_window) = prepare_android_display(
@@ -382,6 +383,7 @@ impl Session {
                             summary: Default::default(),
                             registry: None,
                             saves: None,
+                            missing_fonts: Vec::new(),
                         });
                     }
                 }

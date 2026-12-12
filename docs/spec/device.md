@@ -283,6 +283,13 @@ An automatic substitute for SimHei MUST use regular weight for lighter requests.
 
 Among a family's faces, a process's own resources come first, then the session's resources, then installed files, then host faces. Enumeration reports the family through the face that selection takes.
 
+### DEV-FONT-13 Unresolved families
+
+**Rule**: Font services MUST record each realized family that no face or catalog replacement provides, keeping at most 32. They MUST NOT record Windows bitmap families.
+**Verification**: Test
+
+A player can supply only outline fonts, so the bitmap families every Windows installs as `.fon` files stay out. A vertical request records its family without the `@`.
+
 ## Optical media
 
 ### DEV-DISC-1 Mount configuration

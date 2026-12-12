@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SLOT_FAMILIES, fontFileList, fontReplacements } from "./font-setup.ts";
+import { SLOT_FAMILIES, fontFileList, fontReplacements, missingFonts } from "./font-setup.ts";
 
 const auto = { gothic: "auto", mincho: "auto", chinese: "auto" };
 
@@ -36,4 +36,18 @@ test("the player's own replacements win over a slot's, ignoring case", () => {
   assert.equal(replacements["ms gothic"], "B");
   assert.equal(replacements.Custom, "C");
   assert.equal(replacements["MS PGothic"], "A");
+});
+
+test("missing fonts list each lacked or replaced family once, without slot or imported families", () => {
+  const files = [{ path: "/imported.ttf", families: ["Now Imported"], aliases: ["今の字体"] }];
+  const rows = missingFonts(
+    ["Commercial", "commercial", "ＭＳ ゴシック", "Now Imported", "今の字体", "Chosen"],
+    { chosen: "Target", Earlier: "Other" },
+    files,
+  );
+  assert.deepEqual(rows, [
+    { family: "Commercial", target: null },
+    { family: "Chosen", target: "Target" },
+    { family: "Earlier", target: "Other" },
+  ]);
 });

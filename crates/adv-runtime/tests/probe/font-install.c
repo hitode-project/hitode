@@ -163,6 +163,9 @@ int main(int argc, char **argv)
         int imported = realizes(dc, L"ADV Japanese Fixture", L"setup\\japanese.ttf", 0);
         int chosen = realizes(dc, L"ADV Host Choice", L"setup\\japanese.ttf", 0);
         int shared, own, removed;
+        /* Families nothing provides; the session reports the first only. */
+        realizes(dc, L"ADV Absent Family", L"font\\cff.otf", 0);
+        realizes(dc, L"System", L"font\\cff.otf", 0);
         printf("installed=%d user=%d game=%d imported=%d\n", installed, per_user, game, imported);
         printf("chosen=%d\n", chosen);
         directwrite();

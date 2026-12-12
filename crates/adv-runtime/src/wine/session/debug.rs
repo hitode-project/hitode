@@ -557,6 +557,18 @@ impl Session {
         self.debug_processes(|machine| merge_api_diagnostics(machine, &mut gaps));
     }
 
+    /// The font families the live processes realized that no installed face
+    /// or catalog replacement provides, at most 32 (DEV-FONT-13).
+    pub fn unresolved_fonts(&self) -> Vec<String> {
+        let mut families = std::collections::BTreeSet::new();
+        self.debug_processes(|machine| {
+            if let Some(fonts) = machine.ext.try_get::<crate::wine::fonts::Fonts>() {
+                families.extend(fonts.text.unresolved_families().iter().cloned());
+            }
+        });
+        families.into_iter().take(32).collect()
+    }
+
     /// Visit the foreground and parked processes without changing execution state.
     pub fn debug_processes(&self, mut visit: impl FnMut(&Machine<Cpu>)) {
         visit(&self.machine);

@@ -151,7 +151,7 @@ fn discovered_fonts_and_aliases_survive_prefix_reuse() {
     }
 }
 
-// spec: DEV-FONT-12, WIN32-GDI-19, WINE-SES-5, WINE-SES-8
+// spec: DEV-FONT-12, DEV-FONT-13, WIN32-GDI-19, WINE-SES-5, WINE-SES-8
 #[test]
 fn installed_shipped_and_imported_fonts_reach_every_process() {
     let Some(wine::Wine { dist, probes }) = wine::wine() else {
@@ -233,14 +233,16 @@ fn installed_shipped_and_imported_fonts_reach_every_process() {
             )
             .unwrap();
         let stop = session.run(Instant::now() + Duration::from_secs(60));
+        let unresolved = session.unresolved_fonts();
         drop(session);
         drop(stdout);
         let text = std::fs::read_to_string(output).unwrap();
         assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
-        text
+        (text, unresolved)
     };
     assert_eq!(
         run("install", &SessionOptions::default())
+            .0
             .lines()
             .collect::<Vec<_>>(),
         ["install=1"]
@@ -257,8 +259,9 @@ fn installed_shipped_and_imported_fonts_reach_every_process() {
         .fonts
         .families
         .insert("adv host choice".into(), "ADV Japanese Fixture".into());
+    let (text, unresolved) = run("check", &imported);
     assert_eq!(
-        run("check", &imported).lines().collect::<Vec<_>>(),
+        text.lines().collect::<Vec<_>>(),
         [
             "installed=1 user=1 game=1 imported=1",
             "chosen=1",
@@ -266,6 +269,8 @@ fn installed_shipped_and_imported_fonts_reach_every_process() {
             "shared=1 private=1 removed=1",
         ]
     );
+    // Bitmap families stay out of what a player is asked to supply.
+    assert_eq!(unresolved, ["ADV Absent Family"]);
 }
 
 // spec: WINE-UNIX-6, WINE-SES-5

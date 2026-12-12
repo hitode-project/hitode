@@ -27,7 +27,7 @@ export type ScriptRun = {
   shown: boolean;
   result?: { exitCode: number; entries: number } | { error: string };
 };
-import { loadGameSetup } from "./fake-settings";
+import { loadGameSetup, saveMissingFonts } from "./fake-settings";
 import { explainJit, jit } from "./jit.svelte";
 import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
@@ -248,6 +248,7 @@ class Runs {
 
   #finished(event: GameFinished): void {
     const id = event.gameId;
+    if ("missingFonts" in event) saveMissingFonts(id, event.missingFonts ?? []);
     const here = nav.route.name === "game" || nav.route.name === "launch";
     const showing = here && "gameId" in nav.route && nav.route.gameId === id;
     const stopped = this.stopping[id] === true;

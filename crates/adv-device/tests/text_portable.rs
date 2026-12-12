@@ -2715,3 +2715,37 @@ fn automatic_replacements_preserve_requested_logical_face_name() {
         "ADV Resource Fixture"
     );
 }
+
+// spec: DEV-FONT-13
+#[test]
+fn families_nothing_provides_are_reported_without_bitmap_or_catalog_families() {
+    let host = FixtureDirectory::new();
+    let mut text = Text::with_font_directories(std::slice::from_ref(&host.0));
+    text.set_font_replacements(&FontReplacements {
+        files: Vec::new(),
+        families: vec![(
+            vec!["MS Gothic".into()],
+            vec!["ADV Resource Fixture".into()],
+        )],
+    });
+    let mut overrides = Overrides::default();
+    overrides
+        .families
+        .insert("Chosen Face".into(), "Absent Target".into());
+    text.set_overrides(overrides);
+    for face in [
+        "ADV Resource Fixture",
+        "MS Gothic",
+        "System",
+        "Commercial Face",
+        "@Commercial Face",
+        "Chosen Face",
+        "",
+    ] {
+        text.metrics(&font(face)).unwrap();
+    }
+    assert_eq!(
+        text.unresolved_families().iter().collect::<Vec<_>>(),
+        ["Absent Target", "Commercial Face"]
+    );
+}
