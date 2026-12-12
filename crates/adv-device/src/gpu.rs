@@ -348,7 +348,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable(s) | Self::Invalid(s) | Self::Device(s) => f.write_str(s),
+            Self::Unavailable(s) => write!(f, "GPU unavailable: {s}"),
+            Self::Invalid(s) => write!(f, "invalid GPU request: {s}"),
+            Self::Device(s) => f.write_str(s),
             Self::Busy => f.write_str("GPU command resource budget exhausted"),
         }
     }

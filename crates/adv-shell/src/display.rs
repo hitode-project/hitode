@@ -198,7 +198,7 @@ impl Ui {
                     adv_display::compositor::android::SurfaceCompositor::new(w, self.caps.clone())
                 }
                 .map(|c| Box::new(c) as Box<dyn Compositor>)
-                .map_err(|e| format!("SurfaceControl: {e:?}"))
+                .map_err(|e| format!("display surface: {e}"))
             })
             .transpose()?;
         let mut m = self.shared.settings.lock().unwrap();
@@ -605,14 +605,14 @@ impl Presenter {
                 Some(c) => self
                     .display
                     .rebuild(c, queue)
-                    .map_err(|e| format!("display rebuild: {e:?}"))?,
+                    .map_err(|e| format!("display rebuild: {e}"))?,
                 None => self.display.suspend(),
             }
         }
         if let Some(settings) = settings {
             self.display
                 .settings(queue, settings)
-                .map_err(|e| format!("display settings: {e:?}"))?;
+                .map_err(|e| format!("display settings: {e}"))?;
         }
         if trim {
             self.display.trim();
@@ -771,7 +771,7 @@ impl frame::Presenter for Presenter {
             .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
         if let Err(e) = self.display.present(queue, frame) {
             self.shared
-                .send(Err(format!("display present: {:?}", e.error)));
+                .send(Err(format!("display present: {}", e.error)));
         }
         self.feedback();
     }
@@ -794,7 +794,7 @@ impl frame::Presenter for Presenter {
                 .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
             self.display
                 .service(queue)
-                .map_err(|e| format!("display service: {e:?}"))
+                .map_err(|e| format!("display service: {e}"))
         });
         if let Err(e) = result {
             self.shared.send(Err(e));
