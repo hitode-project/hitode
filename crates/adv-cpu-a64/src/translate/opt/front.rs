@@ -962,6 +962,11 @@ impl Front<'_> {
             .collect()
     }
     fn read(&mut self, mem: Mem, width: u8, ty: Type) -> Result<Value, Reject> {
+        if width == 16 && self.frame_offset(mem).is_some() {
+            let low = self.read(mem, 8, Type::V128)?;
+            let high = self.read(half(mem), 8, Type::V128)?;
+            return Ok(self.value(Op::Vec(VecOp::Insert64(true, false), low, high)));
+        }
         if let Some(offset) = self.frame_offset(mem) {
             if let Some(bits) = self.models[self.index].load(mem, width, &self.offsets[self.index])
             {
@@ -1046,6 +1051,24 @@ impl Front<'_> {
                 let addr = self.address(mem)?;
                 self.pending_store = Some((width, addr, value));
             }
+            if width == 16 {
+                let low = self.bits(Type::I64, value);
+                let high = self.value(Op::Vec(VecOp::Insert64(false, true), value, value));
+                let high = self.bits(Type::I64, high);
+                self.write_cells(offset, 8, low);
+                self.write_cells(offset + 8, 8, high);
+            } else {
+                self.write_cells(offset, width, value);
+            }
+        } else {
+            let addr = self.address(mem)?;
+            self.pending_store = Some((width, addr, value));
+        }
+        Ok(())
+    }
+    /// Hold `value` as the frame bytes at `offset`, at most eight wide.
+    fn write_cells(&mut self, offset: i32, width: u8, value: Value) {
+        {
             let integer = if width > 4 { Type::I64 } else { Type::I32 };
             self.state
                 .floats
@@ -1056,7 +1079,7 @@ impl Front<'_> {
                 if !self.write_through {
                     self.state.dirty.extend(offset..offset + 8);
                 }
-                return Ok(());
+                return;
             }
             let value = self.bits(integer, value);
             for (start, w) in cells {
@@ -1076,11 +1099,7 @@ impl Front<'_> {
                     self.state.dirty.extend(start..start + i32::from(w));
                 }
             }
-        } else {
-            let addr = self.address(mem)?;
-            self.pending_store = Some((width, addr, value));
         }
-        Ok(())
     }
     /// The record of a region start, holding the components `at` keeps live
     /// that the form may have changed.
@@ -1220,6 +1239,14 @@ impl Front<'_> {
     }
 }
 
+/// The upper half of a 16-byte access.
+fn half(mem: Mem) -> Mem {
+    Mem {
+        disp: mem.disp.wrapping_add(8),
+        ..mem
+    }
+}
+
 fn frame_offset(mem: Mem, offsets: &[Option<i32>; 8]) -> Option<i32> {
     if mem.fs || mem.address_bits != 32 || mem.index.is_some() {
         return None;
@@ -1264,6 +1291,10 @@ fn layout(unit: &Unit, esp_low: u8, ebp: Option<i32>, resident: bool) -> Result<
                 if let Some(end) = start.checked_add(i32::from(width)) {
                     frame.extend(start..end);
                     cuts.extend([start, end]);
+                    // Cells are at most eight bytes: a vector splits in halves.
+                    if width == 16 {
+                        cuts.insert(start + 8);
+                    }
                 } else {
                     outside_layout = true;
                 }

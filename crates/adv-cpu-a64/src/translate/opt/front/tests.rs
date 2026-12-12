@@ -934,6 +934,39 @@ fn aligned_accesses_at_varying_addresses_test_their_alignment() {
     compare(&code, &at, initialize, true);
 }
 
+// spec: A64-OPT-2
+#[test]
+fn vectors_in_frame_slots_split_into_eight_byte_cells() {
+    // A mask kept on the stack, as skinning loops keep theirs, and a
+    // vector stored to a slot whose dwords read back on their own.
+    let code = assemble(|a| {
+        row(a, |a| {
+            a.movaps(xmm7, xmmword_ptr(esp + 0x10)).unwrap();
+            a.movups(xmm0, xmmword_ptr(esi)).unwrap();
+            a.andps(xmm0, xmm7).unwrap();
+            a.movups(xmmword_ptr(esp + 0x20), xmm0).unwrap();
+            a.mov(eax, dword_ptr(esp + 0x2c)).unwrap();
+            a.add(eax, dword_ptr(esp + 0x24)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.movups(xmm1, xmmword_ptr(esp + 0x20)).unwrap();
+            a.movups(xmmword_ptr(edi + 4), xmm1).unwrap();
+        })
+    });
+    let built = differential(&code, &initial(), |m| {
+        let data: Vec<u8> = (0..64u8).map(|n| n.wrapping_mul(37) | 1).collect();
+        m.write(DATA, &data).unwrap();
+        let mask: Vec<u8> = (0..16u8)
+            .map(|n| if n % 3 == 0 { 0 } else { 0xf7 })
+            .collect();
+        m.write(FRAME + 0x10, &mask).unwrap();
+    });
+    // Only the row's vector comes from memory each iteration.
+    assert_eq!(
+        count(&built, |op| matches!(op, Op::Load { width: 16, .. })),
+        1
+    );
+}
+
 // spec: A64-OPT-3
 #[test]
 fn nested_inline_frames_restore_the_callers_base_pointer() {

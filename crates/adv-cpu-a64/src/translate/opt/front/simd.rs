@@ -14,10 +14,6 @@ impl Front<'_> {
             self.update_mmx_meta(true, None);
             return Ok(());
         }
-        // Frame cells are at most eight bytes.
-        if s.memory() && s.width == 16 && self.frame_offset(s.mem).is_some() {
-            return Err(Reject::Unsupported(self.index));
-        }
         // An aligned access off its alignment faults where the ordinary
         // path runs it; a constant address needs no test.
         let constant = !s.mem.fs
