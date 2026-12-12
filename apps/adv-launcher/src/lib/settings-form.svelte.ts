@@ -105,9 +105,11 @@ export class GameForm {
   readonly anyOverridden = $derived((Object.keys(this.global) as OverrideKey[]).some((k) => this.overridden(k)));
   /** The game's title as it reads with the current code page. */
   readonly encPreview: string;
+  /** The imported files still found, whose families a run has. */
+  readonly #foundFiles = $derived.by(() => this.setup.fontFiles.filter((f) => !this.unavailableFonts.includes(f.path)));
   /** Families for the font menus: imported, then shipped, then the host's. */
   readonly fontGroups = $derived.by(() => {
-    const imported = this.setup.fontFiles.flatMap((f) => f.families);
+    const imported = this.#foundFiles.flatMap((f) => f.families);
     const shipped = this.shippedFonts.flatMap((f) => f.families);
     const listed = new Set([...imported, ...shipped, ...this.systemFonts]);
     // A choice whose file was removed stays listed with the imported ones.
@@ -137,7 +139,7 @@ export class GameForm {
     this.#initial = game;
     this.#missing = loadMissingFonts(game.id);
     this.setup = $state(loadGameSetup(game.id, game.codepage));
-    this.missingFonts = $derived(missingFonts(this.#missing, this.setup.fontMap ?? {}, this.setup.fontFiles));
+    this.missingFonts = $derived(missingFonts(this.#missing, this.setup.fontMap ?? {}, this.#foundFiles));
     this.encPreview = $derived(codepagePreview(this.game.title, this.setup.nativeCodepage, this.game.codepage));
     this.exes = $derived.by(() => {
       if (!inTauri) return this.setup.exes;

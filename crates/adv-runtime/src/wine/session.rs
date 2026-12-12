@@ -197,6 +197,8 @@ pub struct Session {
     delivered: u64,
     retired_debug: [u64; 8],
     retired_boundaries: adv_nt::counters::Boundaries,
+    /// The unresolved font families of processes that exited.
+    retired_fonts: std::collections::BTreeSet<String>,
 }
 
 impl Drop for Session {
@@ -967,6 +969,7 @@ impl Session {
             delivered: 0,
             retired_debug: [0; 8],
             retired_boundaries: Default::default(),
+            retired_fonts: Default::default(),
             shared,
             finished: None,
             idle: BTreeMap::new(),
@@ -1123,6 +1126,7 @@ impl Session {
                             self.retired_boundaries
                                 .merge(&adv_nt::counters::Boundaries::of(&machine.ext));
                             debug::merge_api_diagnostics(machine, &mut self.stub_gaps.borrow_mut());
+                            debug::merge_unresolved_fonts(machine, &mut self.retired_fonts);
                         }
                         self.shared.driver.borrow_mut().parked.clear();
                         self.finished = Some(code);
@@ -1148,6 +1152,7 @@ impl Session {
                         self.retired_boundaries
                             .merge(&adv_nt::counters::Boundaries::of(&retired.ext));
                         debug::merge_api_diagnostics(&retired, &mut self.stub_gaps.borrow_mut());
+                        debug::merge_unresolved_fonts(&retired, &mut self.retired_fonts);
                         drop(retired);
                         self.idle.remove(&id);
                         // Closing the exited process's channels signals waiters in the server.

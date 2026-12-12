@@ -278,14 +278,14 @@ An automatic substitute for SimHei MUST use regular weight for lighter requests.
 
 ### DEV-FONT-12 Installed font files
 
-**Rule**: Faces of installed font files MUST outrank host and Windows-layer faces of a requested family, and resources MUST outrank installed files. Installed faces MUST NOT change fallback for a family no face provides. An installed file that is missing, incomplete or replaced MUST add no face, or its current faces.
+**Rule**: Faces of installed font files MUST outrank host and Windows-layer faces of a requested family, and resources MUST outrank installed files. A better installed layer MUST outrank a worse one whatever the weight, and enumeration MUST report the face selection draws. Installed faces MUST NOT stand in for other families, and a missing, incomplete or replaced file MUST add no face, or its current faces.
 **Verification**: Test
 
 Among a family's faces, a process's own resources come first, then the session's resources, then installed files, then host faces. Enumeration reports the family through the face that selection takes.
 
 ### DEV-FONT-13 Unresolved families
 
-**Rule**: Font services MUST record each realized family that no face or catalog replacement provides, keeping at most 32. They MUST NOT record Windows bitmap families.
+**Rule**: Font services MUST record each realized family that no face or catalog replacement provides, keeping at most 32. They MUST NOT record Windows bitmap families. A session MUST keep the families its exited processes recorded.
 **Verification**: Test
 
 A player can supply only outline fonts, so the bitmap families every Windows installs as `.fon` files stay out. A vertical request records its family without the `@`.

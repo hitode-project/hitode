@@ -976,10 +976,10 @@ fn installed_files_outrank_host_faces_and_precede_the_windows_layer() {
     let mut layered = Text::with_font_directories(std::slice::from_ref(&host.0))
         .with_windows_fonts(&windows.0)
         .with_installed_fonts(&[
-            variant.clone(),
-            broken,
-            files.0.join("missing.ttf"),
-            japanese,
+            (variant.clone(), 0),
+            (broken, 0),
+            (files.0.join("missing.ttf"), 1),
+            (japanese, 2),
         ]);
     let mut plain = Text::with_font_directories(std::slice::from_ref(&host.0));
     let request = font("ADV Resource Fixture");
@@ -1027,9 +1027,108 @@ fn installed_files_outrank_host_faces_and_precede_the_windows_layer() {
     );
     // A replaced file is read again.
     std::fs::write(&variant, SINGLE).unwrap();
-    let mut replaced = Text::with_font_directories(&[]).with_installed_fonts(&[variant]);
+    let mut replaced = Text::with_font_directories(&[]).with_installed_fonts(&[(variant, 0)]);
     assert_eq!(selected(&mut replaced, "ADV Resource Fixture"), SINGLE);
 }
+// spec: DEV-FONT-12
+#[test]
+fn installed_layers_rank_by_source_before_weight_and_stand_in_for_no_family() {
+    let host = FixtureDirectory::new();
+    let files = FixtureDirectory::new();
+    let write = |name: &str, bytes: Vec<u8>| {
+        let path = files.0.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    };
+    let (imported, imported_bytes) = write("imported.ttf", weighted(SINGLE, 500));
+    let (bold, bold_bytes) = write("bold.ttf", weighted(SINGLE, 700));
+    let (unrelated, _) = write(
+        "unrelated.ttf",
+        weighted(include_bytes!("fixtures/font-resource-japanese.ttf"), 700),
+    );
+    let text = |installed: &[(PathBuf, u8)]| {
+        Text::with_font_directories(std::slice::from_ref(&host.0)).with_installed_fonts(installed)
+    };
+    let selected = |text: &mut Text, request: &FontRequest| {
+        text.font_file(request)
+            .unwrap()
+            .data
+            .as_ref()
+            .as_ref()
+            .to_vec()
+    };
+    let weights = |text: &mut Text| -> Vec<i32> {
+        installed(text.enumerate(None, FontEnumeration::Families).unwrap())
+            .into_iter()
+            .filter(|entry| entry.font.face == "ADV Resource Fixture")
+            .map(|entry| entry.font.weight)
+            .collect()
+    };
+    let bold_request = FontRequest {
+        weight: 700,
+        ..font("ADV Resource Fixture")
+    };
+    // An imported regular face outranks a bold one on drive C:, even for
+    // bold text, and enumeration reports the face that draws.
+    let mut layered = text(&[(imported, 0), (bold.clone(), 2), (unrelated.clone(), 2)]);
+    assert_eq!(selected(&mut layered, &bold_request), imported_bytes);
+    assert_eq!(weights(&mut layered), [500]);
+    // A bold installed face outranks the host's regular one, for drawing
+    // and enumeration alike.
+    let mut drive = text(&[(bold, 2)]);
+    assert_eq!(
+        selected(&mut drive, &font("ADV Resource Fixture")),
+        bold_bytes
+    );
+    assert_eq!(weights(&mut drive), [700]);
+    // A bold file of another family leaves bold fallback as the host's.
+    let missing = FontRequest {
+        weight: 700,
+        ..font("Missing Family")
+    };
+    let mut plain = text(&[]);
+    let mut other = text(&[(unrelated, 2)]);
+    assert_eq!(
+        selected(&mut other, &missing),
+        selected(&mut plain, &missing)
+    );
+}
+
+// spec: WINE-SES-8
+#[test]
+fn a_family_override_applies_once() {
+    let host = FixtureDirectory::new();
+    let mut text = Text::with_font_directories(std::slice::from_ref(&host.0));
+    let selected = |text: &mut Text, face: &str| {
+        text.font_file(&font(face))
+            .unwrap()
+            .data
+            .as_ref()
+            .as_ref()
+            .to_vec()
+    };
+    let second = selected(&mut text, "ADV Collection Two");
+    assert_ne!(second, SINGLE);
+    text.set_overrides(Overrides {
+        families: [
+            (
+                "Requested Family".to_owned(),
+                "ADV Resource Fixture".to_owned(),
+            ),
+            (
+                "ADV Resource Fixture".to_owned(),
+                "ADV Collection Two".to_owned(),
+            ),
+        ]
+        .into(),
+        antialiased: None,
+    });
+    // Font creation already turned a request for the second entry's family
+    // into its target; the first entry's target is not replaced again.
+    assert_eq!(selected(&mut text, "Requested Family"), SINGLE);
+    assert_eq!(selected(&mut text, "ADV Resource Fixture"), SINGLE);
+}
+
 /// `font` declaring one more or one fewer code page.
 fn recoded(font: &[u8]) -> Vec<u8> {
     let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));

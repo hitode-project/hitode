@@ -201,6 +201,9 @@ fn installed_shipped_and_imported_fonts_reach_every_process() {
         game.join("font-install.exe"),
     )
     .unwrap();
+    // Where the sessions keep Program Files.
+    let programs = root.join("programs");
+    std::fs::create_dir_all(&programs).unwrap();
     let mut host = Host::default();
     let mut run = |arguments: &str, options: &SessionOptions| {
         let output = root.join(format!("stdout-{arguments}"));
@@ -222,6 +225,7 @@ fn installed_shipped_and_imported_fonts_reach_every_process() {
             main_arguments: arguments.into(),
             fonts: options.fonts.clone(),
             font_files: options.font_files.clone(),
+            install_dir: Some(programs.clone()),
             ..Default::default()
         };
         let mut session = host
@@ -267,10 +271,22 @@ fn installed_shipped_and_imported_fonts_reach_every_process() {
             "chosen=1",
             "dwrite 1 1 1 1 chosen=1",
             "shared=1 private=1 removed=1",
+            "absent=1 room=1",
         ]
     );
-    // Bitmap families stay out of what a player is asked to supply.
-    assert_eq!(unresolved, ["ADV Absent Family"]);
+    // Children that exited lacked these, one a family only their parent
+    // added; bitmap families stay out of what a player is asked to supply.
+    assert_eq!(unresolved, ["ADV Absent Family", "ADV Collection One"]);
+    let mut program = |arguments| {
+        run(arguments, &SessionOptions::default())
+            .0
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(program("program"), ["program=1"]);
+    assert!(programs.join("ADV Fonts/clipped.ttf").is_file());
+    assert_eq!(program("program-check"), ["gdi=1 dwrite=1"]);
 }
 
 // spec: WINE-UNIX-6, WINE-SES-5
@@ -757,8 +773,8 @@ fn direct_text() -> adv_device::text::Text {
     adv_device::text::Text::with_font_directories(std::slice::from_ref(&fixtures))
         .with_windows_fonts(&wine::dist().unwrap().join("share/wine/fonts"))
         .with_installed_fonts(&[
-            fixtures.join("font-resource.ttf"),
-            fixtures.join("font-resource-japanese-cff.otf"),
+            (fixtures.join("font-resource.ttf"), 1),
+            (fixtures.join("font-resource-japanese-cff.otf"), 1),
         ])
 }
 fn glyph_metrics(metrics: adv_device::text::GlyphMetrics) -> Vec<u8> {

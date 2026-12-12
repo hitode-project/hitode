@@ -13,25 +13,14 @@ test("fontFileList reads setups saved as bare paths and drops malformed entries"
 });
 
 test("a slot choice replaces every family of the slot", () => {
-  const replacements = fontReplacements({ ...auto, gothic: "font:Noto Sans JP" }, []);
+  const replacements = fontReplacements({ ...auto, gothic: "font:Noto Sans JP" });
   assert.deepEqual(Object.keys(replacements), [...SLOT_FAMILIES.gothic]);
   assert.ok(Object.values(replacements).every((target) => target === "Noto Sans JP"));
-  assert.deepEqual(fontReplacements(auto, []), {});
-});
-
-test("a slot leaves alone the families the chosen file holds itself", () => {
-  const collection = {
-    path: "/msgothic.ttc",
-    families: ["MS Gothic", "ms pgothic", "MS UI Gothic"],
-    aliases: ["ＭＳ Ｐゴシック"],
-  };
-  const other = { path: "/other.ttf", families: ["ＭＳ ゴシック"] };
-  const replacements = fontReplacements({ ...auto, gothic: "font:MS Gothic" }, [collection, other]);
-  assert.deepEqual(replacements, { "ＭＳ ゴシック": "MS Gothic" });
+  assert.deepEqual(fontReplacements(auto), {});
 });
 
 test("the player's own replacements win over a slot's, ignoring case", () => {
-  const replacements = fontReplacements({ ...auto, gothic: "font:A" }, [], { "ms gothic": "B", Custom: "C" });
+  const replacements = fontReplacements({ ...auto, gothic: "font:A" }, { "ms gothic": "B", Custom: "C" });
   assert.equal(replacements["MS Gothic"], undefined);
   assert.equal(replacements["ms gothic"], "B");
   assert.equal(replacements.Custom, "C");

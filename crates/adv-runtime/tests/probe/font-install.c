@@ -1,7 +1,9 @@
 /* Font files installed on the guest machine, shipped in the game's directory
  * or imported by the player, as GDI and DirectWrite see them, the player's
  * family choice in both, and files added without FR_PRIVATE, which every
- * process of the session sees.
+ * process of the session sees, even one whose own resources were full when
+ * the file was added. A font an installer registers by its path in Program
+ * Files is found where the session keeps Program Files.
  * Build: i686-w64-mingw32-gcc -O2 -Wall font-install.c -o font-install.exe -lgdi32 -ladvapi32 -lshell32 -ldwrite -lole32 -luuid */
 #define COBJMACROS
 #include <windows.h>
@@ -82,6 +84,19 @@ static int face_identity(IDWriteFontCollection *fonts, const WCHAR *name,
     return 1;
 }
 
+/* DirectWrite's system collection, or NULL. */
+static IDWriteFontCollection *system_collection(void)
+{
+    IDWriteFactory *factory;
+    IDWriteFontCollection *fonts = NULL;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, &IID_IDWriteFactory,
+                                   (IUnknown **)&factory)))
+        return NULL;
+    if (FAILED(IDWriteFactory_GetSystemFontCollection(factory, &fonts, FALSE))) fonts = NULL;
+    IDWriteFactory_Release(factory);
+    return fonts;
+}
+
 /* Print whether DirectWrite's system collection has each installed family,
    and whether the player's choice draws with the same face as in GDI. */
 static void directwrite(void)
@@ -90,12 +105,9 @@ static void directwrite(void)
         L"ADV Clipped Fixture", L"\x6d4b\x8bd5\x5b57\x4f53",
         L"ADV Japanese CFF Fixture", L"ADV Japanese Fixture",
     };
-    IDWriteFactory *factory;
-    IDWriteFontCollection *fonts;
+    IDWriteFontCollection *fonts = system_collection();
     int i;
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, &IID_IDWriteFactory,
-                                   (IUnknown **)&factory))
-        || FAILED(IDWriteFactory_GetSystemFontCollection(factory, &fonts, FALSE))) {
+    if (!fonts) {
         printf("dwrite=0\n");
         return;
     }
@@ -111,7 +123,34 @@ static void directwrite(void)
                    && !memcmp(&chosen, &target, sizeof(chosen)) && chosen_glyphs == target_glyphs);
     }
     IDWriteFontCollection_Release(fonts);
-    IDWriteFactory_Release(factory);
+}
+
+/* Forward declaration: the room check runs children. */
+static DWORD child(const char *mode);
+
+/* Whether a file another process adds without FR_PRIVATE while this one's
+   own resources are full reaches this one once it frees them. */
+static int waits_for_room(HDC dc)
+{
+    static BYTE data[65536];
+    HANDLE file = CreateFileW(L"setup\\clipped.ttf", GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, 0, NULL);
+    HANDLE memory[64];
+    DWORD size = 0, faces;
+    int count = 0, ok;
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    ok = ReadFile(file, data, sizeof(data), &size, NULL) && size < sizeof(data);
+    CloseHandle(file);
+    while (ok && count < 64 && (memory[count] = AddFontMemResourceEx(data, size, NULL, &faces)))
+        ++count;
+    /* Full: the last addition was refused. */
+    ok &= count > 0 && count < 64;
+    ok &= child("publish") == 1;
+    ok &= !realizes(dc, L"ADV Resource Fixture", L"data\\public.ttf", 0);
+    while (count > 0) RemoveFontMemResourceEx(memory[--count]);
+    ok &= realizes(dc, L"ADV Resource Fixture", L"data\\public.ttf", 0);
+    ok &= RemoveFontResourceW(L"data\\public.ttf") == 1;
+    return ok;
 }
 
 /* Run this program with `mode` and return its exit code. */
@@ -151,6 +190,33 @@ int main(int argc, char **argv)
         printf("install=%d\n", ok);
         return ok ? 0 : 2;
     }
+    if (!strcmp(mode, "program")) {
+        /* As an installer does that keeps its font in its own folder. */
+        int ok = CreateDirectoryW(L"C:\\Program Files\\ADV Fonts", NULL)
+              && CopyFileW(L"C:\\windows\\Fonts\\advclip.ttf",
+                           L"C:\\Program Files\\ADV Fonts\\clipped.ttf", FALSE)
+              && DeleteFileW(L"C:\\windows\\Fonts\\advclip.ttf")
+              && set_value(HKEY_LOCAL_MACHINE, L"ADV Clipped Fixture (TrueType)",
+                           L"C:\\Program Files\\ADV Fonts\\clipped.ttf");
+        printf("program=%d\n", ok);
+        return ok ? 0 : 2;
+    }
+    if (!strcmp(mode, "program-check")) {
+        IDWriteFontCollection *fonts = system_collection();
+        printf("gdi=%d dwrite=%d\n",
+               realizes(dc, L"ADV Clipped Fixture",
+                        L"C:\\Program Files\\ADV Fonts\\clipped.ttf", 0),
+               fonts && family(fonts, L"ADV Clipped Fixture") >= 0);
+        return 0;
+    }
+    if (!strcmp(mode, "absent")) {
+        /* Families nothing provides; the session reports the first only. */
+        realizes(dc, L"ADV Absent Family", L"font\\cff.otf", 0);
+        realizes(dc, L"System", L"font\\cff.otf", 0);
+        return 1;
+    }
+    if (!strcmp(mode, "publish"))
+        return AddFontResourceW(L"data\\public.ttf") == 1;
     if (!strcmp(mode, "shared"))
         return realizes(dc, L"ADV Resource Fixture", L"data\\public.ttf", 0)
             && !realizes(dc, L"ADV Collection One", L"data\\collection.ttc", 0x66637474);
@@ -163,9 +229,8 @@ int main(int argc, char **argv)
         int imported = realizes(dc, L"ADV Japanese Fixture", L"setup\\japanese.ttf", 0);
         int chosen = realizes(dc, L"ADV Host Choice", L"setup\\japanese.ttf", 0);
         int shared, own, removed;
-        /* Families nothing provides; the session reports the first only. */
-        realizes(dc, L"ADV Absent Family", L"font\\cff.otf", 0);
-        realizes(dc, L"System", L"font\\cff.otf", 0);
+        /* The session still reports what a process that exited lacked. */
+        int absent = child("absent") == 1;
         printf("installed=%d user=%d game=%d imported=%d\n", installed, per_user, game, imported);
         printf("chosen=%d\n", chosen);
         directwrite();
@@ -175,6 +240,7 @@ int main(int argc, char **argv)
         shared &= child("shared") == 1;
         removed = RemoveFontResourceW(L"data\\public.ttf") == 1 && child("removed") == 1;
         printf("shared=%d private=%d removed=%d\n", shared, own, removed);
+        printf("absent=%d room=%d\n", absent, waits_for_room(dc));
     }
     return 0;
 }

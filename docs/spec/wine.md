@@ -772,7 +772,7 @@ Installed font files come in this priority order:
 
 - the player's imported files; a missing one is left out and counted as a diagnostic warning
 - font files in the game's directory and in its subdirectories whose names contain "font"
-- the files in `C:\windows\Fonts`, and those the machine and user `Fonts` registry keys name
+- the files in `C:\windows\Fonts`, and those the machine and user `Fonts` registry keys name, where the session's mounts keep them
 **Verification**: Test
 
 - Time zones and `KUSER_SHARED_DATA` bias follow the session locale (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).
@@ -791,6 +791,7 @@ Installed font files come in this priority order:
 ### WINE-SES-8 Host font choices
 
 **Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering, follow child processes, and leave later sessions unaffected. DirectWrite MUST replace a chosen family it lacks with the target GDI uses.
+A choice MUST apply once, so its target is never replaced again. A choice MUST NOT apply when an installed file holding its target also holds the requested family.
 **Verification**: Test
 
 ### WINE-SES-9 Mounted file ownership

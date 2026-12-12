@@ -30,7 +30,8 @@ struct Entry {
 pub(crate) type SharedPublic = Rc<RefCell<Public>>;
 
 /// Mirror the session's files into this process's text owner, if any were
-/// added or removed since it last did.
+/// added or removed since it last did. A file its own resources leave no
+/// room for is tried again at the next font call.
 pub(super) fn sync(fonts: &mut Fonts) {
     if fonts.public.borrow().generation == fonts.public_seen {
         return;
@@ -48,17 +49,21 @@ pub(super) fn sync(fonts: &mut Fonts) {
         }
         kept
     });
+    let mut complete = true;
     for (key, entry) in &public.entries {
         if fonts.mirrored.contains_key(key) {
             continue;
         }
-        if let Ok((id, _)) =
-            text.add_shared_file_resource(Arc::clone(&entry.data), key.1 & FR_NOT_ENUM == 0)
-        {
-            fonts.mirrored.insert(key.clone(), (entry.serial, id));
+        match text.add_shared_file_resource(Arc::clone(&entry.data), key.1 & FR_NOT_ENUM == 0) {
+            Ok((id, _)) => {
+                fonts.mirrored.insert(key.clone(), (entry.serial, id));
+            }
+            Err(_) => complete = false,
         }
     }
-    fonts.public_seen = public.generation;
+    if complete {
+        fonts.public_seen = public.generation;
+    }
 }
 pub(super) fn register(registry: &mut Registry) {
     for api in [

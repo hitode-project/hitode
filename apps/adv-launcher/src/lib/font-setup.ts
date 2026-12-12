@@ -68,25 +68,19 @@ export function missingFonts(
 
 /**
  * The replacements a run applies, by requested family: each slot's families
- * to the slot's choice, then the player's own entries. A slot leaves out a
- * family that the file holding its choice also holds, so an imported
- * collection keeps each of its faces.
+ * to the slot's choice, then the player's own entries. The run leaves out
+ * the families a collection holding the target has itself, wherever the
+ * collection is installed.
  */
 export function fontReplacements(
   choices: Record<FontSlot, string>,
-  files: readonly FontFile[],
   own: Record<string, string> = {},
 ): Record<string, string> {
   const replacements: Record<string, string> = {};
   for (const slot of Object.keys(SLOT_FAMILIES) as FontSlot[]) {
     const choice = choices[slot];
     if (!choice.startsWith("font:")) continue;
-    const target = choice.slice(5);
-    const holders = files.filter((file) => names(file).some((family) => key(family) === key(target)));
-    for (const family of SLOT_FAMILIES[slot]) {
-      if (holders.some((file) => names(file).some((held) => key(held) === key(family)))) continue;
-      replacements[family] = target;
-    }
+    for (const family of SLOT_FAMILIES[slot]) replacements[family] = choice.slice(5);
   }
   for (const [family, target] of Object.entries(own)) {
     for (const slotFamily of Object.keys(replacements)) {

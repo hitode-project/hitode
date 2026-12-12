@@ -37,9 +37,9 @@ The launcher offers Japanese (932), Simplified Chinese (936) and Traditional Chi
 Font replacements, smoothing and up to four ISO images on D: through G: apply on the next launch; font and disc defaults follow the game and mount nothing.
 The per-game Chinese font menu overrides common simplified and traditional Chinese families, including SimSun, SimHei, Microsoft YaHei and MingLiU.
 The three font menus offer imported, shipped and host families; Auto restores the runtime's default matching.
-A menu leaves out the families the chosen file holds itself, so an imported collection such as MS Gothic keeps each face.
+A choice leaves out the families its target's file holds itself, wherever that file is installed, so a collection such as MS Gothic keeps each face; choices never chain.
 A game's settings also list the families its last run asked for that no installed face or catalog replacement provided, each with its own replacement menu; those choices win over the three menus. Windows bitmap families such as System never appear there, and the list stays on the device, out of reports.
-Importing a font file only installs it for the game; desktop launchers keep a copy among the imported files, as mobile ones do.
+Importing a font file only installs it for the game; desktop launchers keep a copy among the imported files, as mobile ones do. An imported file that went missing offers no families until it is found again.
 Imported font files are installed for the game's processes; a missing file is skipped with a diagnostic warning.
 Every session also installs the font files in the game's directory and its subdirectories named with "font", and those installed in the prefix.
 Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry and serve every game; the Wine environment page counts and opens that folder, and the font menus offer its families with the host's.

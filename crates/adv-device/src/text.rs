@@ -784,6 +784,12 @@ pub struct Overrides {
     pub families: BTreeMap<String, String>,
     pub antialiased: Option<bool>,
 }
+/// Every family name, in each language, of the faces of the font file at
+/// `path`, read as an installed file is; none for a missing or incomplete
+/// file.
+pub fn font_file_families(path: &std::path::Path) -> Vec<String> {
+    portable::file_families(path)
+}
 /// The name a family override matches, as GDI matches family names:
 /// ignoring case and the `@` of a vertical face.
 pub fn family_key(face: &str) -> String {
@@ -807,9 +813,15 @@ impl Overrides {
             target.clone()
         })
     }
+    /// `request` with its family replaced once. Font creation already
+    /// replaced the family of most requests, so a face that is itself a
+    /// target stays: overrides never chain, as in DirectWrite.
     fn apply(&self, index: &BTreeMap<String, String>, request: &FontRequest) -> FontRequest {
         let mut result = request.clone();
-        if let Some(face) = Self::target(index, &request.face) {
+        let key = family_key(&request.face);
+        if !index.values().any(|target| family_key(target) == key)
+            && let Some(face) = Self::target(index, &request.face)
+        {
             result.face = face;
             result.default = None;
         }
@@ -1273,11 +1285,13 @@ impl Text {
         self.invalidate_fonts();
         self
     }
-    /// Add the font files installed on the guest machine. Their faces take
-    /// priority over the host's for the same family, after resources; a file
-    /// that is missing or not a complete OpenType font adds none. Call before
-    /// adding resources.
-    pub fn with_installed_fonts(mut self, files: &[std::path::PathBuf]) -> Self {
+    /// Add the font files installed on the guest machine, each with its
+    /// layer, best first. Their faces take priority over the host's for the
+    /// same family, after resources, and a better layer's over a worse one's
+    /// whatever their weights; they never stand in for other families. A
+    /// file that is missing or not a complete OpenType font adds none. Call
+    /// before adding resources.
+    pub fn with_installed_fonts(mut self, files: &[(std::path::PathBuf, u8)]) -> Self {
         self.backend.set_installed_fonts(files);
         self.invalidate_fonts();
         self

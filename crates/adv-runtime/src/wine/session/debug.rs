@@ -193,6 +193,16 @@ fn is_capability_gap(api: &str, reason: &str) -> bool {
         || (name.starts_with("EnumFont") && reason.starts_with("font unavailable; substituting")))
 }
 
+/// Add the unresolved font families of `machine`'s text owner to `families`.
+pub(super) fn merge_unresolved_fonts(
+    machine: &Machine<Cpu>,
+    families: &mut std::collections::BTreeSet<String>,
+) {
+    if let Some(fonts) = machine.ext.try_get::<crate::wine::fonts::Fonts>() {
+        families.extend(fonts.text.unresolved_families().iter().cloned());
+    }
+}
+
 /// Merge host-side ABI stubs and capability rejections from `machine` into the
 /// session gap set without changing `failure`.
 pub(super) fn merge_api_diagnostics(
@@ -557,15 +567,11 @@ impl Session {
         self.debug_processes(|machine| merge_api_diagnostics(machine, &mut gaps));
     }
 
-    /// The font families the live processes realized that no installed face
-    /// or catalog replacement provides, at most 32 (DEV-FONT-13).
+    /// The font families the session's processes realized that no installed
+    /// face or catalog replacement provides, at most 32 (DEV-FONT-13).
     pub fn unresolved_fonts(&self) -> Vec<String> {
-        let mut families = std::collections::BTreeSet::new();
-        self.debug_processes(|machine| {
-            if let Some(fonts) = machine.ext.try_get::<crate::wine::fonts::Fonts>() {
-                families.extend(fonts.text.unresolved_families().iter().cloned());
-            }
-        });
+        let mut families = self.retired_fonts.clone();
+        self.debug_processes(|machine| merge_unresolved_fonts(machine, &mut families));
         families.into_iter().take(32).collect()
     }
 

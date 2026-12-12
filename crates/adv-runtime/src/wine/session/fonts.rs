@@ -6,7 +6,7 @@
 //! install, and those the player imports. Native GDI reads them once, at
 //! session start, as Windows does at logon.
 use super::*;
-use adv_device::text::{FontReplacements, Overrides, Text};
+use adv_device::text::{FontReplacements, Overrides, Text, family_key};
 
 const SYSTEM_FONTS: &str = r"\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion\Fonts";
 const USER_FONTS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
@@ -69,11 +69,34 @@ fn create_font(
     ))
 }
 
+// spec: WINE-SES-8
+/// Drop the choices whose target an installed file holds together with the
+/// requested family: a collection such as MS Gothic's keeps each of its
+/// faces, so its proportional family does not become the fixed one.
+fn keep_collections(overrides: &mut crate::FontOverrides, held: &[Vec<String>]) {
+    let held: Vec<std::collections::BTreeSet<String>> = held
+        .iter()
+        .map(|families| families.iter().map(|name| family_key(name)).collect())
+        .collect();
+    overrides.families.retain(|family, target| {
+        let (family, target) = (family_key(family), family_key(target));
+        !held
+            .iter()
+            .any(|names| names.contains(&family) && names.contains(&target))
+    });
+}
+
+/// Installed font layers, best first.
+const IMPORTED: u8 = 0;
+const SHIPPED: u8 = 1;
+const DRIVE: u8 = 2;
+
 pub(super) struct Fonts {
     directories: Option<Vec<PathBuf>>,
     windows: PathBuf,
-    /// Installed font files on the host, in priority order.
-    installed: Vec<PathBuf>,
+    /// Installed font files on the host, each with its layer: imported,
+    /// shipped with the game, or installed on drive C:.
+    installed: Vec<(PathBuf, u8)>,
     /// The guest's `C:\windows\Fonts`, if it exists.
     fonts_directory: Option<PathBuf>,
     /// Imported font files that could not be found.
@@ -288,14 +311,18 @@ impl Catalog {
                 adv_wineserver::names_changed();
             }
         }
-        let mut installed = imported;
-        if let Some(directory) = config.exe.and_then(Path::parent) {
-            installed.extend(game_fonts(directory));
-        }
-        installed.extend(prefix_fonts(drive));
+        let shipped = config
+            .exe
+            .and_then(Path::parent)
+            .map(game_fonts)
+            .unwrap_or_default();
+        let mut installed: Vec<_> = (imported.into_iter().map(|path| (path, IMPORTED)))
+            .chain(shipped.into_iter().map(|path| (path, SHIPPED)))
+            .chain(prefix_fonts(drive).into_iter().map(|path| (path, DRIVE)))
+            .collect();
         // A player may import a file the game ships.
         let mut known = std::collections::BTreeSet::new();
-        installed.retain(|path| known.insert(identity(path)));
+        installed.retain(|(path, _)| known.insert(identity(path)));
         Ok(Fonts {
             directories,
             windows,
@@ -332,9 +359,17 @@ impl Fonts {
             .visit_context(None, registered_fonts)
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("installed fonts: {e:?}"))?;
+        let mounts = machine
+            .ext
+            .try_get::<adv_nt::file::volume::Mounts>()
+            .cloned()
+            .unwrap_or_default();
         let mut named = std::collections::BTreeSet::new();
-        let mut known: std::collections::BTreeSet<_> =
-            self.installed.iter().map(|path| identity(path)).collect();
+        let mut known: std::collections::BTreeSet<_> = self
+            .installed
+            .iter()
+            .map(|(path, _)| identity(path))
+            .collect();
         for (machine, name, value) in values {
             if name.starts_with(DIRECTWRITE_NAME) {
                 continue;
@@ -353,27 +388,40 @@ impl Fonts {
                 None => format!(r"\??\{value}"),
             };
             let units: Vec<u16> = nt.encode_utf16().collect();
-            if let Ok(adv_nt::path::Lookup::Found(path)) =
-                adv_nt::path::lookup(&self.dosdevices, &units)
+            // The session's mounts place an installer's Program Files in the
+            // player's chosen folder.
+            let found = mounts
+                .lookup(&self.dosdevices, &units)
+                .unwrap_or_else(|| adv_nt::path::lookup(&self.dosdevices, &units).map_err(|_| 0));
+            if let Ok(adv_nt::path::Lookup::Found(path)) = found
                 && path.is_file()
             {
                 if machine {
                     named.insert(identity(&path));
                 }
                 if known.insert(identity(&path)) {
-                    self.installed.push(path);
+                    self.installed.push((path, DRIVE));
                 }
             }
         }
         Ok(self
             .installed
             .iter()
+            .map(|(path, _)| path)
             .filter(|path| !named.contains(&identity(path)))
             .cloned()
             .collect())
     }
     pub fn install(&mut self, machine: &mut Machine<Cpu>) -> Result<(), String> {
         let unnamed = self.read_registered(machine)?;
+        if !self.overrides.families.is_empty() {
+            let held: Vec<_> = self
+                .installed
+                .iter()
+                .map(|(path, _)| adv_device::text::font_file_families(path))
+                .collect();
+            keep_collections(&mut self.overrides, &held);
+        }
         self.configure(machine)?;
         if self.unavailable > 0 {
             *machine
@@ -512,6 +560,38 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-SES-8
+    #[test]
+    fn a_choice_leaves_the_families_its_targets_collection_holds() {
+        let mut overrides = crate::FontOverrides::default();
+        for family in [
+            "ＭＳ Ｐゴシック",
+            "MS PGothic",
+            "MS Gothic",
+            "Absent Family",
+        ] {
+            overrides.families.insert(family.into(), "ms gothic".into());
+        }
+        overrides
+            .families
+            .insert("MS Mincho".into(), "Other".into());
+        // A collection holding both Gothic families, and a file holding
+        // only the requested Mincho.
+        let held = [
+            vec![
+                "MS Gothic".into(),
+                "MS PGothic".into(),
+                "ＭＳ Ｐゴシック".into(),
+            ],
+            vec!["MS Mincho".into()],
+        ];
+        keep_collections(&mut overrides, &held);
+        assert_eq!(
+            overrides.families.keys().collect::<Vec<_>>(),
+            ["Absent Family", "MS Mincho"]
+        );
+    }
 
     #[test]
     fn the_fonts_folder_lists_guest_fonts_but_not_old_host_links() {

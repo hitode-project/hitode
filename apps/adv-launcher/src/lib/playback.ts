@@ -6,7 +6,7 @@ export function playback(gameId: string, exe?: string) {
   const setup = loadGameSetup(gameId, 932);
   const values = { scale: prefs.scale, ff: prefs.fastForward, ...GAME_DEFAULTS, ...setup.overrides };
   const audio = resolveGameAudio(setup, { volume: prefs.volume, muted: prefs.muted });
-  const fontFamilies = fontReplacements(values, setup.fontFiles, setup.fontMap);
+  const fontFamilies = fontReplacements(values, setup.fontMap);
   return {
     scale: values.scale, customAspect: values.customAspect, customZoom: values.customZoom,
     volume: audio.volume, muted: audio.muted,
