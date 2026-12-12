@@ -46,12 +46,20 @@ pub(super) struct Fonts {
     logfont_cache: std::cell::RefCell<Vec<([u8; 92], FontRequest)>>,
     /// The fonts text records name, by key (WINE-UNIX-8).
     pub(super) recorded: Vec<FontRequest>,
+    /// The session's font files, which every process sees.
+    public: resource::SharedPublic,
+    /// The generation of `public` mirrored into `text`.
+    public_seen: u64,
+    /// `text`'s registrations of `public`'s files, with their serials.
+    mirrored: std::collections::BTreeMap<(String, u32), (u64, text::FontResourceId)>,
 }
+pub(crate) use resource::SharedPublic;
 
 pub(super) fn install<B: adv_cpu::backend::Backend>(
     machine: &mut adv_machine::Machine<B>,
     text: Text,
     locale: u32,
+    public: SharedPublic,
 ) {
     let acp = match locale {
         0x411 => 932,
@@ -82,6 +90,9 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         win32u_base: std::cell::Cell::new(None),
         logfont_cache: std::cell::RefCell::new(Vec::with_capacity(16)),
         recorded: Vec::new(),
+        public,
+        public_seen: 0,
+        mirrored: Default::default(),
     });
     machine
         .ext

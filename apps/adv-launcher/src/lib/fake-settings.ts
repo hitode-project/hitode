@@ -1,4 +1,5 @@
 import { call } from "./bridge";
+import { fontFileList, type FontFile } from "./font-setup";
 import type { FastForward, Filter } from "./prefs.svelte";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
@@ -82,7 +83,9 @@ export interface GameSetup {
   exe: string;
   launchArguments?: Record<string, string>;
   discs: string[];
-  fontFiles: string[];
+  fontFiles: FontFile[];
+  /** The player's own font replacements, by requested family. */
+  fontMap?: Record<string, string>;
   /** Per-game remembered audio level (0–100) and mute state. */
   volume?: number;
   muted?: boolean;
@@ -112,7 +115,11 @@ export const fakeRegistryFiles: Record<string, string[]> = {
 // Persisted separately from the library, keyed by its stable game id.
 const SETUP_KEY = "adv-launcher.game-settings";
 function savedSetups(): [string, GameSetup][] {
-  try { return Object.entries(JSON.parse(localStorage.getItem(SETUP_KEY) ?? "{}")); }
+  try {
+    const saved: [string, GameSetup][] = Object.entries(JSON.parse(localStorage.getItem(SETUP_KEY) ?? "{}"));
+    for (const [, setup] of saved) setup.fontFiles = fontFileList(setup.fontFiles);
+    return saved;
+  }
   catch { return []; }
 }
 const setups = new Map<string, GameSetup>(savedSetups());
@@ -130,10 +137,30 @@ export function saveGameSetup(gameId: string, setup: GameSetup): void {
   localStorage.setItem(SETUP_KEY, JSON.stringify(Object.fromEntries(setups)));
 }
 
+// Font families each game's last run asked for that nothing installed
+// provided, kept apart so a run's end never rewrites the game's setup.
+const MISSING_FONTS_KEY = "adv-launcher.missing-fonts";
+function savedMissingFonts(): Record<string, string[]> {
+  try { return JSON.parse(localStorage.getItem(MISSING_FONTS_KEY) ?? "{}"); }
+  catch { return {}; }
+}
+
+/** The font families `gameId`'s last run asked for that nothing installed provided. */
+export function loadMissingFonts(gameId: string): string[] {
+  return savedMissingFonts()[gameId] ?? [];
+}
+
+export function saveMissingFonts(gameId: string, families: string[]): void {
+  const all = savedMissingFonts();
+  if (families.length > 0) all[gameId] = families;
+  else delete all[gameId];
+  localStorage.setItem(MISSING_FONTS_KEY, JSON.stringify(all));
+}
+
 /** Returns whether the saved run setup of `gameId` references `path` as a disc or font file. */
 export function setupUsesFile(gameId: string, path: string): boolean {
   const setup = setups.get(gameId);
-  return !!setup && (setup.discs.includes(path) || setup.fontFiles.includes(path));
+  return !!setup && (setup.discs.includes(path) || setup.fontFiles.some((file) => file.path === path));
 }
 
 /** Removes a deleted imported file path from every saved game setup. */
@@ -141,7 +168,7 @@ export function removeFileFromSetups(path: string): void {
   let changed = false;
   for (const setup of setups.values()) {
     const discs = setup.discs.filter((item) => item !== path);
-    const fonts = setup.fontFiles.filter((item) => item !== path);
+    const fonts = setup.fontFiles.filter((item) => item.path !== path);
     if (discs.length !== setup.discs.length || fonts.length !== setup.fontFiles.length) {
       setup.discs = discs;
       setup.fontFiles = fonts;

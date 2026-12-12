@@ -1814,6 +1814,7 @@ enum AndroidRevealTarget {
     External(PathBuf),
 }
 
+#[cfg(any(desktop, target_os = "android", test))]
 fn reveal_target_dir(host: &Path) -> Option<PathBuf> {
     let meta = fs::symlink_metadata(host).ok()?;
     if meta.file_type().is_symlink() {

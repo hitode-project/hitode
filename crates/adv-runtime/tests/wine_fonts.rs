@@ -151,6 +151,144 @@ fn discovered_fonts_and_aliases_survive_prefix_reuse() {
     }
 }
 
+// spec: DEV-FONT-12, DEV-FONT-13, WIN32-GDI-19, WINE-SES-5, WINE-SES-8
+#[test]
+fn installed_shipped_and_imported_fonts_reach_every_process() {
+    let Some(wine::Wine { dist, probes }) = wine::wine() else {
+        return;
+    };
+    // A process runs one wineserver, so the sessions run in a child.
+    let Some(root) = std::env::var_os("ADV_FONT_INSTALL_ROOT").map(PathBuf::from) else {
+        let root =
+            std::env::temp_dir().join(format!("adv-wine-font-install-{}", std::process::id()));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "installed_shipped_and_imported_fonts_reach_every_process",
+                "--nocapture",
+            ])
+            .env("ADV_FONT_INSTALL_ROOT", &root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    };
+    let game = root.join("game");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../adv-device/tests/fixtures");
+    for (from, to) in [
+        // Copied by the probe as an installer would, or read for sizes.
+        ("font-resource-clipped.ttf", "setup/clipped.ttf"),
+        ("font-resource-legacy.ttf", "setup/legacy.ttf"),
+        ("font-resource-japanese.ttf", "setup/japanese.ttf"),
+        // Shipped for players to install.
+        ("font-resource-japanese-cff.otf", "font/cff.otf"),
+        // Added by the probe at run time.
+        ("font-resource.ttf", "data/public.ttf"),
+        ("font-resource.ttc", "data/collection.ttc"),
+    ] {
+        let to = game.join(to);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(fixtures.join(from), to).unwrap();
+    }
+    std::fs::copy(
+        probes.join("font-install.exe"),
+        game.join("font-install.exe"),
+    )
+    .unwrap();
+    // Where the sessions keep Program Files.
+    let programs = root.join("programs");
+    std::fs::create_dir_all(&programs).unwrap();
+    let mut host = Host::default();
+    let mut run = |arguments: &str, options: &SessionOptions| {
+        let output = root.join(format!("stdout-{arguments}"));
+        let stdout = std::fs::File::create(&output).unwrap();
+        let config = Config {
+            dist: &dist,
+            prefix: &root.join("prefix"),
+            drive: None,
+            locale: 0x411,
+            fonts: "",
+            exe: Some(&game.join("font-install.exe")),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: Some(std::os::fd::AsRawFd::as_raw_fd(&stdout)),
+        };
+        let options = SessionOptions {
+            main_arguments: arguments.into(),
+            fonts: options.fonts.clone(),
+            font_files: options.font_files.clone(),
+            install_dir: Some(programs.clone()),
+            ..Default::default()
+        };
+        let mut session = host
+            .start(
+                &config,
+                adv_sync::WakeEvent::new().unwrap(),
+                &options,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let stop = session.run(Instant::now() + Duration::from_secs(60));
+        let unresolved = session.unresolved_fonts();
+        drop(session);
+        drop(stdout);
+        let text = std::fs::read_to_string(output).unwrap();
+        assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+        (text, unresolved)
+    };
+    assert_eq!(
+        run("install", &SessionOptions::default())
+            .0
+            .lines()
+            .collect::<Vec<_>>(),
+        ["install=1"]
+    );
+    // A missing import is left out rather than failing the start.
+    let mut imported = SessionOptions {
+        font_files: vec![
+            root.join("missing.ttf"),
+            fixtures.join("font-resource-japanese.ttf"),
+        ],
+        ..Default::default()
+    };
+    imported
+        .fonts
+        .families
+        .insert("adv host choice".into(), "ADV Japanese Fixture".into());
+    let (text, unresolved) = run("check", &imported);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "installed=1 user=1 game=1 imported=1",
+            "chosen=1",
+            "dwrite 1 1 1 1 chosen=1",
+            "shared=1 private=1 removed=1",
+            "absent=1 room=1",
+        ]
+    );
+    // Children that exited lacked these, one a family only their parent
+    // added; bitmap families stay out of what a player is asked to supply.
+    assert_eq!(unresolved, ["ADV Absent Family", "ADV Collection One"]);
+    let mut program = |arguments| {
+        run(arguments, &SessionOptions::default())
+            .0
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(program("program"), ["program=1"]);
+    assert!(programs.join("ADV Fonts/clipped.ttf").is_file());
+    assert_eq!(program("program-check"), ["gdi=1 dwrite=1"]);
+}
+
 // spec: WINE-UNIX-6, WINE-SES-5
 #[test]
 fn dc_font_code_page_and_hooked_glyph_outline_follow_locale_association() {
@@ -628,11 +766,16 @@ fn request(face: &str, height: i32) -> adv_device::text::FontRequest {
 }
 /// The session's font environment: the fixtures, and Wine's fonts for the
 /// families they lack.
+/// The fonts a [`probe`] session sees: the fixtures as host fonts, Wine's,
+/// and the two the probe's directory ships as installed files.
 fn direct_text() -> adv_device::text::Text {
-    adv_device::text::Text::with_font_directories(&[
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../adv-device/tests/fixtures")
-    ])
-    .with_windows_fonts(&wine::dist().unwrap().join("share/wine/fonts"))
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../adv-device/tests/fixtures");
+    adv_device::text::Text::with_font_directories(std::slice::from_ref(&fixtures))
+        .with_windows_fonts(&wine::dist().unwrap().join("share/wine/fonts"))
+        .with_installed_fonts(&[
+            (fixtures.join("font-resource.ttf"), 1),
+            (fixtures.join("font-resource-japanese-cff.otf"), 1),
+        ])
 }
 fn glyph_metrics(metrics: adv_device::text::GlyphMetrics) -> Vec<u8> {
     [

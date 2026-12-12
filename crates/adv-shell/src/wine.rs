@@ -613,7 +613,7 @@ pub(super) fn run_execution(
         pacer: Some(pacer),
     };
     let debugger = super::debug::start(options, true, wake.clone(), debug_display);
-    let ((exit_code, summary, pending_saves), registry) =
+    let ((exit_code, summary, pending_saves, missing_fonts), registry) =
         watching_registry::<_, RunError>(environment, options, dist, |environment| {
             let session = start(environment, options, dist, wake.clone(), &keys, host)
                 .map_err(|e| RunError::from_message(e, started.elapsed()))?;
@@ -628,8 +628,9 @@ pub(super) fn run_execution(
                 started,
             )?;
             let pending_saves = session.take_save_journal();
+            let missing_fonts = session.unresolved_fonts();
             drop(session);
-            Ok((exit_code, summary, pending_saves))
+            Ok((exit_code, summary, pending_saves, missing_fonts))
         })?;
     let saves =
         pending_saves.and_then(|pending| settle_saves(environment, options, dist, &pending));
@@ -638,6 +639,7 @@ pub(super) fn run_execution(
         summary,
         registry,
         saves,
+        missing_fonts,
     })
 }
 

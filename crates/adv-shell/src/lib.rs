@@ -18,9 +18,9 @@ pub use adv_runtime::system_font_families;
 pub use adv_runtime::wine::session::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, RegistryReport,
     RegistryTree, RegistryValue, SaveAnchor, SaveEntryKind, SaveObservation, decode_codepage_text,
-    find_ci_child, is_known_save_dir_name, is_rollup_save_dir_name, is_safe_save_directory,
-    normalize_nfc, notify_names_changed as wine_names_changed,
-    server_started as wine_server_started, validate_save_registry_root,
+    find_ci_child, game_fonts, is_known_save_dir_name, is_rollup_save_dir_name,
+    is_safe_save_directory, normalize_nfc, notify_names_changed as wine_names_changed,
+    prefix_fonts, server_started as wine_server_started, validate_save_registry_root,
 };
 #[cfg(host_view)]
 pub use execution::Execution;
@@ -72,6 +72,9 @@ pub struct Finished {
     pub registry: Option<adv_runtime::wine::session::RegistryReport>,
     /// Portable save locations observed during the run (WINE-SES-16).
     pub saves: Option<adv_runtime::wine::session::SaveObservation>,
+    /// Font families the game asked for that nothing installed provides,
+    /// for the player to supply; never part of a report.
+    pub missing_fonts: Vec<String>,
 }
 
 /// A run failure that still carries whatever anonymous summary was collected

@@ -65,7 +65,7 @@ export interface RunSummary {
   api_gaps?: import("./report").ReportApiGaps | null;
 }
 export type GameFinished =
-  | { gameId: string; exitCode: number; summary: RunSummary; registry?: RegistryImportResult }
+  | { gameId: string; exitCode: number; summary: RunSummary; registry?: RegistryImportResult; missingFonts?: string[] }
   | { gameId: string; error: string; summary: RunSummary };
 
 export async function libraryPickFolder(options?: FolderPickOptions): Promise<string | null> {

@@ -2052,11 +2052,16 @@ struct Color {rgba:vec4<f32>}
         };
         let owner = std::thread::spawn(move || run(queue, consumer, Box::new(presenter), None));
         producer.push(color(&image));
-        for serial in 1..=4 {
-            producer.push(clear(rect(0, 0, 4, 4), [0., 0., serial as f64 / 4., 1.]));
+        // One more present than the pool holds images.
+        let images = u64::from(backing::SWAP_IMAGES);
+        for serial in 1..=images + 1 {
+            producer.push(clear(
+                rect(0, 0, 4, 4),
+                [0., 0., serial as f64 / (images + 1) as f64, 1.],
+            ));
             producer.push(present(&image, whole(&image), serial));
         }
-        for serial in 1..=3 {
+        for serial in 1..=images {
             assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), serial);
         }
         assert!(frames.recv_timeout(Duration::from_millis(20)).is_err());
@@ -2071,7 +2076,7 @@ struct Color {rgba:vec4<f32>}
         assert!(frames.recv_timeout(Duration::from_millis(20)).is_err());
         drop(display.frames.lock().unwrap().pop_front());
         wake.poke();
-        assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), 4);
+        assert_eq!(frames.recv_timeout(TIMEOUT).unwrap(), images + 1);
         drop(producer);
         owner.join().unwrap().unwrap();
     }

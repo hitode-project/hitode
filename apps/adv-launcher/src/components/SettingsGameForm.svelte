@@ -1,4 +1,7 @@
 <script lang="ts">
+  import FontOptions from "./FontOptions.svelte";
+  import GameFontFiles from "./GameFontFiles.svelte";
+  import GameFontMap from "./GameFontMap.svelte";
   import GameLaunchOptions from "./GameLaunchOptions.svelte";
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
@@ -208,6 +211,7 @@
       {#if device.gameView || device.simulated}
         <section class="sec" aria-labelledby="gs-font">
           <h2 id="gs-font">{t("字体")}</h2>
+          <GameFontFiles {form} />
           {#each fonts as f (f.key)}
             {@const cur = form.value(f.key)}
             <div class="row" class:ov={form.overridden(f.key)}>
@@ -216,16 +220,14 @@
               <label class="selw">
                 <span class="sel-label">{cur === "auto" ? t("自动") : cur.startsWith("font:") ? cur.slice(5) : cur}</span>
                 <Icon name="chevron-down" size={12} stroke={1.6} />
-                <select aria-label={t("{0} 的替换字体", f.name)} onchange={(e) => form.changeFont(f.key, e.currentTarget)}>
+                <select aria-label={t("{0} 的替换字体", f.name)} onchange={(e) => form.pick(f.key, e.currentTarget.value)}>
                   <option value="auto" selected={cur === "auto"}>{t("自动")}</option>
-                  {#each form.extraFonts as name (name)}
-                    <option value="font:{name}" selected={cur === `font:${name}`}>{name}</option>
-                  {/each}
-                  <option value="import">{t("导入字体文件…")}</option>
+                  <FontOptions {form} value={cur} />
                 </select>
               </label>
             </div>
           {/each}
+          <GameFontMap {form} />
           <div style="padding: 14px 0; border-bottom: 1px solid var(--line)">
             <div class="pv {form.smoothClass}" role="group" aria-label={t("字体预览")}>
               {#each fonts as f (f.key)}

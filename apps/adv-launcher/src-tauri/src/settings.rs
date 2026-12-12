@@ -1,5 +1,5 @@
 //! Launcher file selection and native font discovery.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
@@ -21,18 +21,63 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
         "component" => picker.add_filter("Runtime installer or DLL", &["exe", "dll", "cab"]),
         _ => return Err("unknown file type".into()),
     };
+    // A font is copied, so moving or deleting the picked file keeps it
+    // installed; the copy shows among the imported files to delete.
+    let files = if kind == "font" {
+        use tauri::Manager;
+        Some(
+            app.path()
+                .app_data_dir()
+                .map_err(|e| e.to_string())?
+                .join("files"),
+        )
+    } else {
+        None
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        picker
-            .blocking_pick_file()
-            .map(|file| {
-                file.into_path()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .map_err(|e| e.to_string())
-            })
-            .transpose()
+        let Some(file) = picker.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = file.into_path().map_err(|e| e.to_string())?;
+        let path = match files {
+            Some(files) => {
+                if font_file(path.clone()).families.is_empty() {
+                    return Err("the file contains no usable font faces".into());
+                }
+                keep_copy(&files, &path)?
+            }
+            None => path,
+        };
+        Ok(Some(path.to_string_lossy().into_owned()))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// A copy of `source` in its own folder under `files`: an earlier copy with
+/// the same name and bytes, or a new one.
+#[cfg(any(desktop, test))]
+fn keep_copy(files: &Path, source: &Path) -> Result<PathBuf, String> {
+    let name = source.file_name().ok_or("the file has no name")?;
+    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(files).map_err(|e| e.to_string())?;
+    let mut folders: Vec<_> = std::fs::read_dir(files)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    folders.sort();
+    for folder in folders {
+        let copy = folder.join(name);
+        if std::fs::metadata(&copy).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+            && std::fs::read(&copy).is_ok_and(|kept| kept == bytes)
+        {
+            return Ok(copy);
+        }
+    }
+    let target = fresh_folder(files)?.join(name);
+    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    Ok(target)
 }
 
 /// The system picker shows every file, so the extension is checked here.
@@ -64,7 +109,7 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
     std::fs::create_dir_all(&files).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     crate::game_storage::exclude_from_backup(&files);
-    let Some(mut path) = app
+    let Some(path) = app
         .storage()
         .pick_file_filtered(&files, direct_extensions, copy_extensions)
         .await?
@@ -85,12 +130,13 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
         cleanup_rejected_pick(&files, &path, cfg!(target_os = "ios"));
         return Err(format!("choose a .{} file", allowed.join(" / .")));
     }
-    if cfg!(target_os = "ios") {
+    #[cfg(target_os = "ios")]
+    let path = {
         let folder = fresh_folder(&files)?;
         let target = folder.join(path.file_name().ok_or("the file has no name")?);
         std::fs::rename(&path, &target).map_err(|e| e.to_string())?;
-        path = target;
-    }
+        target
+    };
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
@@ -133,7 +179,7 @@ pub(crate) fn cleanup_rejected_pick(
 }
 
 /// A new folder under `parent`, so a kept copy keeps its original name.
-#[cfg(mobile)]
+#[cfg(any(desktop, target_os = "ios", test))]
 fn fresh_folder(parent: &std::path::Path) -> Result<PathBuf, String> {
     for attempt in 0..100u32 {
         let folder = parent.join(format!("file-{}-{attempt}", crate::library::now()));
@@ -153,18 +199,111 @@ pub async fn font_families(path: Option<PathBuf>) -> Result<Vec<String>, String>
         let Some(path) = path else {
             return Ok(adv_shell::system_font_families());
         };
-        let mut db = fontdb::Database::new();
-        db.load_font_file(path).map_err(|e| e.to_string())?;
-        let mut names: Vec<_> = db
-            .faces()
-            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
-            .collect();
-        names.sort();
-        names.dedup();
-        Ok(names)
+        Ok(font_file(path).families)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// A font file the settings screen lists: no families if the file is gone
+/// or holds no font.
+#[derive(serde::Serialize)]
+pub struct FontFile {
+    path: PathBuf,
+    /// Each face's family as Windows falls back to naming it, in English.
+    families: Vec<String>,
+    /// The faces' other localized family names, which GDI also matches.
+    aliases: Vec<String>,
+}
+
+fn font_file(path: PathBuf) -> FontFile {
+    let mut db = fontdb::Database::new();
+    let _ = db.load_font_file(&path);
+    let mut families = Vec::new();
+    let mut aliases = Vec::new();
+    for face in db.faces() {
+        // fontdb lists the English name first when the font has one.
+        let mut names = face.families.iter().map(|(name, _)| name.clone());
+        families.extend(names.next());
+        aliases.extend(names);
+    }
+    families.sort();
+    families.dedup();
+    aliases.sort();
+    aliases.dedup();
+    aliases.retain(|name| !families.contains(name));
+    FontFile {
+        path,
+        families,
+        aliases,
+    }
+}
+
+/// An imported font file's families, for the settings screen to keep.
+#[tauri::command]
+pub async fn read_font_file(path: PathBuf) -> Result<FontFile, String> {
+    tauri::async_runtime::spawn_blocking(move || font_file(path))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+pub struct GameFonts {
+    /// The player's imported files, in the order given.
+    imported: Vec<FontFile>,
+    /// The files the game ships, which every start installs; paths are
+    /// relative to the main program's folder.
+    shipped: Vec<FontFile>,
+}
+
+/// The game's imported and shipped font files, as the next start installs
+/// them.
+#[tauri::command]
+pub async fn game_fonts(
+    app: tauri::AppHandle,
+    id: String,
+    imported: Vec<PathBuf>,
+) -> Result<GameFonts, String> {
+    use tauri::Manager;
+    let (exe, _, _) = app
+        .state::<std::sync::Mutex<crate::library::Library>>()
+        .lock()
+        .unwrap()
+        .launch(&id)
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = exe.parent().unwrap_or(Path::new(""));
+        Ok(GameFonts {
+            imported: imported.into_iter().map(font_file).collect(),
+            shipped: adv_shell::game_fonts(folder)
+                .into_iter()
+                .map(|path| FontFile {
+                    path: path.strip_prefix(folder).unwrap_or(&path).to_path_buf(),
+                    ..font_file(path)
+                })
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The font files in drive C:'s Fonts folder, by name, which every game
+/// installs at its start.
+#[tauri::command]
+pub async fn drive_fonts(app: tauri::AppHandle) -> Result<Vec<FontFile>, String> {
+    let drive = crate::drive::drive(&app).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        adv_shell::prefix_fonts(&drive)
+            .into_iter()
+            .map(|path| FontFile {
+                path: path.file_name().map(PathBuf::from).unwrap_or_default(),
+                ..font_file(path)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -196,6 +335,34 @@ mod tests {
 
         cleanup_rejected_pick(&files, &inbox, true);
         assert!(!inbox.exists());
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn an_imported_font_is_copied_once_per_name_and_content() {
+        let base = std::env::temp_dir().join(format!("hitode-font-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let files = base.join("files");
+        let picked = base.join("picked");
+        std::fs::create_dir_all(&picked).unwrap();
+        let source = picked.join("font.ttf");
+        std::fs::write(&source, b"first").unwrap();
+
+        let copy = keep_copy(&files, &source).unwrap();
+        assert!(copy.starts_with(&files));
+        assert_eq!(copy.file_name(), source.file_name());
+        std::fs::remove_file(&source).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"first");
+
+        std::fs::write(&source, b"first").unwrap();
+        assert_eq!(keep_copy(&files, &source).unwrap(), copy);
+
+        std::fs::write(&source, b"second").unwrap();
+        let other = keep_copy(&files, &source).unwrap();
+        assert_ne!(other, copy);
+        assert_eq!(std::fs::read(&other).unwrap(), b"second");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"first");
 
         std::fs::remove_dir_all(base).unwrap();
     }

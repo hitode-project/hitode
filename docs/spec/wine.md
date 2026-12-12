@@ -765,8 +765,14 @@ Processor counts and affinity MUST describe eight guest cores in one group, inde
 
 ### WINE-SES-5 Regional environment and text
 
-**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each directory once per process.
-DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
+**Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each host directory once per process.
+A session MUST read its installed font files at start, and MUST read a changed file again. DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
+
+Installed font files come in this priority order:
+
+- the player's imported files; a missing one is left out and counted as a diagnostic warning
+- font files in the game's directory and in its subdirectories whose names contain "font"
+- the files in `C:\windows\Fonts`, and those the machine and user `Fonts` registry keys name, where the session's mounts keep them
 **Verification**: Test
 
 - Time zones and `KUSER_SHARED_DATA` bias follow the session locale (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).
@@ -784,7 +790,8 @@ DirectWrite MUST see the session's font files and family replacements in its sys
 
 ### WINE-SES-8 Host font choices
 
-**Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering and follow child processes. Session font resources, substitutions, and smoothing MUST NOT affect later sessions.
+**Rule**: Explicit host font choices MUST override matching font-creation requests without changing caller buffers, including when the requested family is installed. Font files, substitutions, and smoothing MUST apply before rendering, follow child processes, and leave later sessions unaffected. DirectWrite MUST replace a chosen family it lacks with the target GDI uses.
+A choice MUST apply once, so its target is never replaced again. A choice MUST NOT apply when an installed file holding its target also holds the requested family.
 **Verification**: Test
 
 ### WINE-SES-9 Mounted file ownership

@@ -82,6 +82,9 @@ use adv_gpu::resource::{Dimension, ImageDesc, Usage};
 use adv_gpu::{Device, Encoder, Extent, Format, Queue};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+/// Images in an executor swap pool: up to two unlatched commits plus one
+/// deferred frame can stay leased while the next frame draws or reads back.
+pub(super) const SWAP_IMAGES: u32 = 4;
 
 impl Swap {
     pub fn new(size: (u32, u32)) -> Self {
@@ -163,9 +166,7 @@ impl SwapBacking {
                         height: swap.size.1,
                         format: swap_format(),
                         color: None,
-                        // Up to two unlatched commits plus one deferred frame
-                        // can stay leased while the next frame draws or reads back.
-                        count: 4,
+                        count: SWAP_IMAGES,
                         storage: false,
                         label: "executor swap",
                     },

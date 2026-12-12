@@ -67,6 +67,42 @@ pub fn reveal_drive(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// Shows drive C:'s Fonts folder, where the files players put are
+/// installed for every game at its start.
+#[tauri::command]
+pub async fn reveal_fonts_folder(app: AppHandle) -> Result<(), String> {
+    let drive = drive(&app).map_err(|e| e.to_string())?;
+    let windows = drive.join("windows");
+    // Keep the guest's own spelling of an existing folder.
+    let folder = fs::read_dir(&windows)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|entry| entry.file_name().eq_ignore_ascii_case("Fonts"))
+        .map_or_else(|| windows.join("Fonts"), |entry| entry.path());
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "android")]
+    {
+        let relative = folder.strip_prefix(&drive).map_err(|e| e.to_string())?;
+        crate::android::reveal_drive_folder(&app, relative).await
+    }
+    #[cfg(target_os = "ios")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_url(
+                format!("shareddocuments://{}", folder.display()),
+                None::<&str>,
+            )
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        tauri_plugin_opener::open_path(folder, None::<&str>).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryImport {

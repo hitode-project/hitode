@@ -27,6 +27,7 @@ pub use debug::{
     RawDiagnostics, RawThreadSnapshot, current_stack_addresses, decode_fault_insn,
     guest_stack_addresses,
 };
+pub use fonts::{game_fonts, prefix_fonts};
 pub use host::Host;
 pub use installed::Installed;
 pub use probes::TextProbe;
@@ -196,6 +197,8 @@ pub struct Session {
     delivered: u64,
     retired_debug: [u64; 8],
     retired_boundaries: adv_nt::counters::Boundaries,
+    /// The unresolved font families of processes that exited.
+    retired_fonts: std::collections::BTreeSet<String>,
 }
 
 impl Drop for Session {
@@ -595,6 +598,7 @@ fn new_machine(
         &mut machine,
         adv_device::text::Text::with_font_directories(&[]),
         config.locale,
+        Default::default(),
     );
     Ok(machine)
 }
@@ -860,7 +864,7 @@ impl Session {
             &audio,
         )?;
 
-        let mut fonts = host.fonts.prepare(&config, &prefix, options)?;
+        let mut fonts = host.fonts.prepare(&config, &prefix, &drive, options)?;
         let config = process_config;
         let mut machine = new_machine(&config, &drive, clock, &wake, &audio)?;
         machine.ext.insert(prepared.mounts);
@@ -965,6 +969,7 @@ impl Session {
             delivered: 0,
             retired_debug: [0; 8],
             retired_boundaries: Default::default(),
+            retired_fonts: Default::default(),
             shared,
             finished: None,
             idle: BTreeMap::new(),
@@ -1121,6 +1126,7 @@ impl Session {
                             self.retired_boundaries
                                 .merge(&adv_nt::counters::Boundaries::of(&machine.ext));
                             debug::merge_api_diagnostics(machine, &mut self.stub_gaps.borrow_mut());
+                            debug::merge_unresolved_fonts(machine, &mut self.retired_fonts);
                         }
                         self.shared.driver.borrow_mut().parked.clear();
                         self.finished = Some(code);
@@ -1146,6 +1152,7 @@ impl Session {
                         self.retired_boundaries
                             .merge(&adv_nt::counters::Boundaries::of(&retired.ext));
                         debug::merge_api_diagnostics(&retired, &mut self.stub_gaps.borrow_mut());
+                        debug::merge_unresolved_fonts(&retired, &mut self.retired_fonts);
                         drop(retired);
                         self.idle.remove(&id);
                         // Closing the exited process's channels signals waiters in the server.

@@ -125,6 +125,7 @@ fn code_page_table(env: &Env<'_>, data: u32) -> [u8; layout::cptable::SIZE] {
 
 pub(super) fn run(env: &mut Env<'_>, name: &'static str) -> Outcome {
     let (module, name) = name.split_once('!').expect("font body identity");
+    resource::sync(env.ext.get_mut::<Fonts>());
     let args: [u32; 10] = std::array::from_fn(|i| env.arg(i as u32));
     let a = args.as_slice();
     if module == "dwrite.so" {

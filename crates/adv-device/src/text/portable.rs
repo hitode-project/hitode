@@ -114,6 +114,9 @@ struct Resource {
     faces: Vec<ID>,
     bytes: usize,
     enumerable: bool,
+    /// Registered for every process of the session rather than this one.
+    /// A process's own registrations take priority over shared ones.
+    shared: bool,
 }
 struct DirectResource {
     faces: Vec<Arc<Face>>,
@@ -128,6 +131,9 @@ pub(super) struct Backend {
     /// Fonts the Windows installation ships (Tahoma, Marlett, Symbol...).
     /// They fill only families the host lacks; a profile ignores them.
     windows: Option<PathBuf>,
+    /// Font files installed on the guest machine, with their layers. Their
+    /// faces outrank the host's after resources; a profile ignores them.
+    installed: Vec<(PathBuf, u8)>,
     resources: BTreeMap<FontResourceId, Resource>,
     direct_resources: BTreeMap<FontResourceId, DirectResource>,
     /// BCP 47 tag of the guest UI language, which names enumerated families.
@@ -144,6 +150,116 @@ pub(super) struct Backend {
 static SYSTEM_FONTS: OnceLock<Arc<Database>> = OnceLock::new();
 static DIRECTORY_FONTS: Mutex<BTreeMap<PathBuf, Arc<Database>>> = Mutex::new(BTreeMap::new());
 static SYSTEM_WITH_WINDOWS: Mutex<BTreeMap<PathBuf, Arc<Database>>> = Mutex::new(BTreeMap::new());
+/// A file's path with the length and modification time it was read at, so a
+/// file the guest replaces is read again.
+type FileStamp = (PathBuf, u64, u128);
+/// An installed font file's faces, as last read.
+type FileFaces = (FileStamp, Arc<[FaceInfo]>);
+/// The faces of each installed font file, by its last stamp.
+static INSTALLED_FILES: Mutex<BTreeMap<PathBuf, FileFaces>> = Mutex::new(BTreeMap::new());
+/// A discovery database with its installed faces' layers.
+type Layered = (Arc<Database>, BTreeMap<ID, u8>);
+/// What a layered discovery was built from: the Windows directory and the
+/// installed files' stamps and layers.
+type LayeredKey = (Option<PathBuf>, Vec<(FileStamp, u8)>);
+/// System discovery layered with the installed files of the latest sets.
+static SYSTEM_WITH_INSTALLED: Mutex<Vec<(LayeredKey, Layered)>> = Mutex::new(Vec::new());
+const LAYERED_CAPACITY: usize = 4;
+/// Where installed faces rank among a family's sources: after a process's
+/// own resources (0) and the session's (1), each layer in turn, then host
+/// and Windows-layer faces.
+const INSTALLED_TIER: u8 = 2;
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((path.to_owned(), meta.len(), mtime))
+}
+
+/// Whether a parsed face has the tables every measurement reads.
+fn complete(font: &FontRef<'_>) -> bool {
+    font.head().is_ok_and(|head| head.units_per_em() != 0)
+        && font.maxp().is_ok()
+        && font.hmtx().is_ok()
+}
+
+/// The faces of an installed font file, sourced from the file, with its
+/// stamp. A missing file, one over the system file limit or one with an
+/// incomplete face has none, as a guest resource would be refused.
+fn installed_faces(path: &std::path::Path) -> Option<FileFaces> {
+    let stamp = file_stamp(path)?;
+    if stamp.1 > MAX_SYSTEM_FONT_BYTES as u64 {
+        return None;
+    }
+    let mut files = INSTALLED_FILES.lock().ok()?;
+    if let Some((known, faces)) = files.get(path)
+        && *known == stamp
+    {
+        return (!faces.is_empty()).then(|| (stamp, Arc::clone(faces)));
+    }
+    let data: FontBytes = Arc::new(std::fs::read(path).ok()?);
+    let mut probe = Database::new();
+    let ids = probe.load_font_source(Source::Binary(data));
+    let valid = !ids.is_empty()
+        && ids.iter().all(|&id| {
+            probe.with_face_data(id, |data, index| {
+                FontRef::from_index(data, index).is_ok_and(|font| complete(&font))
+            }) == Some(true)
+        });
+    let faces: Arc<[FaceInfo]> = if valid {
+        probe
+            .faces()
+            .cloned()
+            .map(|mut face| {
+                face.source = Source::File(path.to_owned());
+                face
+            })
+            .collect()
+    } else {
+        Arc::new([])
+    };
+    files.insert(path.to_owned(), (stamp.clone(), Arc::clone(&faces)));
+    (!faces.is_empty()).then_some((stamp, faces))
+}
+
+/// Every family name, in each language, of an installed font file's faces.
+pub(super) fn file_families(path: &std::path::Path) -> Vec<String> {
+    installed_faces(path)
+        .into_iter()
+        .flat_map(|(_, faces)| {
+            faces
+                .iter()
+                .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// `host` followed by the installed faces and the Windows faces for
+/// families neither has, and the installed faces' layers. Host faces keep
+/// their order, so fallback for families no layer has stays the host's.
+fn layered(
+    host: &Database,
+    installed: &[(Arc<[FaceInfo]>, u8)],
+    windows: Option<&Database>,
+) -> Layered {
+    let mut database = host.clone();
+    let ids = installed
+        .iter()
+        .flat_map(|(faces, layer)| faces.iter().map(move |face| (face, *layer)))
+        .map(|(face, layer)| (database.push_face_info(face.clone()), layer))
+        .collect();
+    if let Some(windows) = windows {
+        fill_gaps_into(&mut database, windows);
+    }
+    (Arc::new(database), ids)
+}
 
 fn directory_fonts(
     catalogs: &mut BTreeMap<PathBuf, Arc<Database>>,
@@ -163,11 +279,15 @@ fn directory_fonts(
 /// faces keep their IDs and come first, so every family the host has
 /// resolves, falls back and enumerates exactly as without the layer.
 fn fill_gaps(host: &Database, windows: &Database) -> Database {
-    let known: BTreeSet<String> = host
+    let mut database = host.clone();
+    fill_gaps_into(&mut database, windows);
+    database
+}
+fn fill_gaps_into(database: &mut Database, windows: &Database) {
+    let known: BTreeSet<String> = database
         .faces()
         .flat_map(|face| face.families.iter().map(|(name, _)| name.to_lowercase()))
         .collect();
-    let mut database = host.clone();
     for face in windows.faces() {
         if !face
             .families
@@ -177,7 +297,6 @@ fn fill_gaps(host: &Database, windows: &Database) -> Database {
             database.push_face_info(face.clone());
         }
     }
-    database
 }
 
 fn system_fonts() -> Arc<Database> {
@@ -242,6 +361,8 @@ struct Discovery {
     database: Arc<Database>,
     profile: Option<Arc<profile::Loaded>>,
     families: OnceLock<FamilyIndex>,
+    /// Faces of installed font files, with their layers, best first.
+    installed: BTreeMap<ID, u8>,
 }
 
 #[derive(Default)]
@@ -302,6 +423,13 @@ impl Discovery {
             database,
             profile,
             families: OnceLock::new(),
+            installed: BTreeMap::new(),
+        }
+    }
+    fn layered((database, installed): Layered) -> Self {
+        Self {
+            installed,
+            ..Self::new(database, None)
         }
     }
 
@@ -324,6 +452,12 @@ impl Backend {
         self.database = OnceLock::new();
         self.store = Arc::default();
     }
+    pub(super) fn set_installed_fonts(&mut self, files: &[(PathBuf, u8)]) {
+        debug_assert!(self.resources.is_empty());
+        self.installed = files.to_vec();
+        self.database = OnceLock::new();
+        self.store = Arc::default();
+    }
     pub(super) fn with_profile(path: &std::path::Path) -> Result<Self, TextError> {
         let backend = Self {
             profile_path: Some(path.to_owned()),
@@ -341,12 +475,23 @@ impl Backend {
                         .then(|| std::env::var_os("ADV_FONT_PROFILE").map(PathBuf::from))
                         .flatten()
                 });
-                let mut db = Database::new();
-                let profile = if let Some(path) = path {
-                    Some(Arc::new(profile::Loaded::load(&path, &mut db).map_err(
-                        |error| format!("font profile {}: {error}", path.display()),
-                    )?))
-                } else if let Some(directories) = &self.directories {
+                if let Some(path) = path {
+                    let mut db = Database::new();
+                    let profile =
+                        Arc::new(profile::Loaded::load(&path, &mut db).map_err(|error| {
+                            format!("font profile {}: {error}", path.display())
+                        })?);
+                    return Ok(Discovery::new(Arc::new(db), Some(profile)));
+                }
+                let installed: Vec<_> = self
+                    .installed
+                    .iter()
+                    .filter_map(|(path, layer)| {
+                        installed_faces(path)
+                            .map(|(stamp, faces)| ((stamp, *layer), (faces, *layer)))
+                    })
+                    .collect();
+                if let Some(directories) = &self.directories {
                     let mut catalogs = DIRECTORY_FONTS.lock().map_err(|e| e.to_string())?;
                     let mut database = Database::new();
                     for directory in directories {
@@ -354,11 +499,45 @@ impl Backend {
                             database.push_face_info(face.clone());
                         }
                     }
-                    if let Some(windows) = &self.windows {
-                        database = fill_gaps(&database, &directory_fonts(&mut catalogs, windows));
+                    let windows = self
+                        .windows
+                        .as_ref()
+                        .map(|windows| directory_fonts(&mut catalogs, windows));
+                    if !installed.is_empty() {
+                        let faces: Vec<_> = installed.into_iter().map(|(_, faces)| faces).collect();
+                        return Ok(Discovery::layered(layered(
+                            &database,
+                            &faces,
+                            windows.as_deref(),
+                        )));
+                    }
+                    if let Some(windows) = windows {
+                        database = fill_gaps(&database, &windows);
                     }
                     return Ok(Discovery::new(Arc::new(database), None));
-                } else if let Some(windows) = &self.windows {
+                }
+                if !installed.is_empty() {
+                    let (stamps, faces): (Vec<_>, Vec<_>) = installed.into_iter().unzip();
+                    let key = (self.windows.clone(), stamps);
+                    let mut layers = SYSTEM_WITH_INSTALLED.lock().map_err(|e| e.to_string())?;
+                    if let Some((_, found)) = layers.iter().find(|(known, _)| *known == key) {
+                        return Ok(Discovery::layered(found.clone()));
+                    }
+                    let windows = match &self.windows {
+                        Some(windows) => Some(directory_fonts(
+                            &mut *DIRECTORY_FONTS.lock().map_err(|e| e.to_string())?,
+                            windows,
+                        )),
+                        None => None,
+                    };
+                    let found = layered(&system_fonts(), &faces, windows.as_deref());
+                    if layers.len() >= LAYERED_CAPACITY {
+                        layers.remove(0);
+                    }
+                    layers.push((key, found.clone()));
+                    return Ok(Discovery::layered(found));
+                }
+                if let Some(windows) = &self.windows {
                     let fonts = directory_fonts(
                         &mut *DIRECTORY_FONTS.lock().map_err(|e| e.to_string())?,
                         windows,
@@ -369,10 +548,8 @@ impl Backend {
                         .or_insert_with(|| Arc::new(fill_gaps(&system_fonts(), &fonts)))
                         .clone();
                     return Ok(Discovery::new(database, None));
-                } else {
-                    return Ok(Discovery::new(system_fonts(), None));
-                };
-                Ok(Discovery::new(Arc::new(db), profile))
+                }
+                Ok(Discovery::new(system_fonts(), None))
             })
             .as_ref()
             .map_err(|error| TextError::Font(error.clone()))
@@ -383,19 +560,14 @@ impl Backend {
             self.resource_bytes,
         )
     }
-    fn parse_resource_probe(bytes: &[u8]) -> Result<(FontBytes, Database), TextError> {
-        let data: FontBytes = Arc::new(bytes.to_vec());
+    fn parse_resource_probe(data: FontBytes) -> Result<(FontBytes, Database), TextError> {
         let source = Source::Binary(Arc::clone(&data));
         let mut probe = Database::new();
         let probed = probe.load_font_source(source);
         if probed.is_empty()
             || probed.iter().any(|&id| {
                 probe.with_face_data(id, |data, index| {
-                    FontRef::from_index(data, index).is_ok_and(|font| {
-                        font.head().is_ok_and(|head| head.units_per_em() != 0)
-                            && font.maxp().is_ok()
-                            && font.hmtx().is_ok()
-                    })
+                    FontRef::from_index(data, index).is_ok_and(|font| complete(&font))
                 }) != Some(true)
             })
         {
@@ -417,7 +589,7 @@ impl Backend {
             .next_resource
             .checked_add(1)
             .ok_or_else(|| TextError::Font("font resource identity exhausted".into()))?;
-        let (data, probe) = Self::parse_resource_probe(bytes)?;
+        let (data, probe) = Self::parse_resource_probe(Arc::new(bytes.to_vec()))?;
         let faces: Vec<Arc<Face>> = probe
             .faces()
             .cloned()
@@ -462,7 +634,7 @@ impl Backend {
         if bytes.is_empty() || bytes.len() > MAX_FONT_RESOURCE_BYTES {
             return Err(TextError::Font("font resource budget exceeded".into()));
         }
-        let (data, probe) = Self::parse_resource_probe(bytes)?;
+        let (data, probe) = Self::parse_resource_probe(Arc::new(bytes.to_vec()))?;
         let info = probe
             .faces()
             .find(|face| face.index == index)
@@ -517,9 +689,11 @@ impl Backend {
     }
     pub(super) fn add_resource(
         &mut self,
-        bytes: &[u8],
+        data: FontBytes,
         enumerable: bool,
+        shared: bool,
     ) -> Result<(FontResourceId, u32), TextError> {
+        let bytes = data.as_ref().as_ref();
         if bytes.is_empty()
             || self.resources.len() + self.direct_resources.len() >= MAX_FONT_RESOURCES
             || bytes.len() > MAX_FONT_RESOURCE_BYTES.saturating_sub(self.resource_bytes)
@@ -532,7 +706,8 @@ impl Backend {
             .ok_or_else(|| TextError::Font("font resource identity exhausted".into()))?;
         // Parse before changing the live database. fontdb owns the input and
         // enumerates TTC faces; skrifa validates every accepted face's tables.
-        let (_, probe) = Self::parse_resource_probe(bytes)?;
+        let length = bytes.len();
+        let (_, probe) = Self::parse_resource_probe(data)?;
         self.discovery()?;
         let discovery = self.database.get_mut().unwrap().as_mut().unwrap();
         discovery.families.take();
@@ -548,12 +723,13 @@ impl Backend {
             id,
             Resource {
                 faces,
-                bytes: bytes.len(),
+                bytes: length,
                 enumerable,
+                shared,
             },
         );
         self.next_resource = next;
-        self.resource_bytes += bytes.len();
+        self.resource_bytes += length;
         self.store = Arc::default();
         Ok((id, count))
     }
@@ -583,23 +759,38 @@ impl Backend {
         let discovery = self.discovery()?;
         let db = Arc::clone(&discovery.database);
         let profile = discovery.profile.clone();
-        let resources: BTreeSet<_> = self
+        // A process's own resources come first, then the session's, then
+        // installed files of a requested family, then every other face.
+        let resources: BTreeMap<_, u8> = self
             .resources
             .values()
-            .flat_map(|resource| resource.faces.iter().copied())
+            .flat_map(|resource| {
+                let tier = u8::from(resource.shared);
+                resource.faces.iter().map(move |&id| (id, tier))
+            })
             .collect();
+        let tier = |id: &ID| {
+            resources.get(id).copied().unwrap_or_else(|| {
+                discovery
+                    .installed
+                    .get(id)
+                    .map_or(INSTALLED_TIER + 3, |layer| INSTALLED_TIER + layer)
+            })
+        };
         if let Some(profile) = &profile {
             let mut guests = Vec::new();
             if !resources.is_empty() && request.default.is_none() {
                 let name = normalized_name(&request.face);
                 let matches = discovery.matching_faces(&self.store, &name);
                 guests.extend(
-                    db.faces()
-                        .filter(|face| resources.contains(&face.id) && matches.contains(&face.id)),
+                    db.faces().filter(|face| {
+                        resources.contains_key(&face.id) && matches.contains(&face.id)
+                    }),
                 );
             }
             guests.sort_by_key(|face| {
                 (
+                    tier(&face.id),
                     usize::from((face.style != Style::Normal) != request.italic),
                     (i32::from(face.weight.0) - normalized_weight(request)).unsigned_abs(),
                     face.index,
@@ -660,13 +851,16 @@ impl Backend {
         let weight = normalized_weight(request);
         let fixed_pitch = fixed(request);
         candidates.sort_by_cached_key(|face| {
-            let rank = ranks
-                .get(&face.id)
-                .copied()
-                .unwrap_or(names.len() + usize::from(!face.monospaced && fixed_pitch));
+            // Installed faces of other families fall back after every host
+            // face, so they never change the host's fallback.
+            let rank = ranks.get(&face.id).copied().unwrap_or_else(|| {
+                names.len()
+                    + usize::from(!face.monospaced && fixed_pitch)
+                    + 2 * usize::from(discovery.installed.contains_key(&face.id))
+            });
             (
                 rank,
-                !resources.contains(&face.id),
+                tier(&face.id),
                 usize::from((face.style != Style::Normal) != request.italic),
                 (i32::from(face.weight.0) - weight).unsigned_abs(),
             )
@@ -695,9 +889,12 @@ impl Backend {
                                 .unwrap_or(0);
                             replacements::covers_cjk(&font, cp)
                         }))));
-        Font::new(
+        let mut font = Font::new(
             self, request, db, candidates, face, None, cell, duospace, true,
-        )
+        )?;
+        font.unresolved =
+            substitute && replacement.is_none() && !name.is_empty() && !is_bitmap_family(&name);
+        Ok(font)
     }
     pub(super) fn resource_font(
         &self,
@@ -776,6 +973,24 @@ impl Backend {
         // A full enumeration reports each family once, preferring its regular
         // style, as GDI does; extended enumeration does so per character set.
         let mut seen = BTreeMap::new();
+        // Among a family's faces, the one drawing selects is reported: a
+        // process's resources, then the session's, then installed files.
+        let shared: BTreeMap<_, _> = self
+            .resources
+            .values()
+            .flat_map(|resource| {
+                let priority = u8::from(resource.shared);
+                resource.faces.iter().map(move |&id| (id, priority))
+            })
+            .collect();
+        let priority = |id: ID| {
+            shared.get(&id).copied().unwrap_or_else(|| {
+                discovery
+                    .installed
+                    .get(&id)
+                    .map_or(INSTALLED_TIER + 3, |layer| INSTALLED_TIER + layer)
+            })
+        };
         let hidden: BTreeSet<_> = self
             .resources
             .values()
@@ -810,14 +1025,18 @@ impl Backend {
             Some((name, matches)) if matches.is_empty() => substitute(name).into_iter().collect(),
             Some((_, matches)) => {
                 // win32u takes the first full name as the real face name, so
-                // preserve Wine's style order, with regular before bold.
+                // the source selection prefers leads, then Wine's style
+                // order, with regular before bold.
                 let mut faces: Vec<_> = db
                     .faces()
                     .filter(|info| matches.contains(&info.id))
                     .map(|info| (info, None))
                     .collect();
                 faces.sort_by_key(|(info, _)| {
-                    u8::from(info.weight.0 >= 700) + 2 * u8::from(info.style != Style::Normal)
+                    (
+                        priority(info.id),
+                        u8::from(info.weight.0 >= 700) + 2 * u8::from(info.style != Style::Normal),
+                    )
                 });
                 faces
             }
@@ -974,14 +1193,19 @@ impl Backend {
                 if named.is_none() {
                     let key = (font.font.face.to_lowercase(), font.font.encoding);
                     let regular = font.design.as_ref().is_none_or(|design| design.regular);
-                    if let Some(&at) = seen.get(&key) {
+                    let rank = priority(info.id);
+                    if let Some(&(at, known)) = seen.get(&key) {
                         let current: &EnumeratedFont = &output[at];
-                        if regular && !current.design.as_ref().is_none_or(|d| d.regular) {
+                        let current_regular = current.design.as_ref().is_none_or(|d| d.regular);
+                        // Selection takes the best source first, then its
+                        // regular face.
+                        if rank < known || (rank == known && regular && !current_regular) {
                             output[at] = font;
+                            seen.insert(key, (at, rank));
                         }
                         continue;
                     }
-                    seen.insert(key, output.len());
+                    seen.insert(key, (output.len(), rank));
                 }
                 if output.len() >= 8192 {
                     return Err(TextError::Font("font enumeration budget exceeded".into()));
@@ -1688,6 +1912,23 @@ fn is_cjk_encoding(encoding: Encoding) -> bool {
             | Encoding::Johab
     )
 }
+/// The bitmap families every Windows installs as `.fon` files, which no
+/// player supplies.
+fn is_bitmap_family(name: &str) -> bool {
+    matches!(
+        name,
+        "system"
+            | "terminal"
+            | "fixedsys"
+            | "ms sans serif"
+            | "ms serif"
+            | "small fonts"
+            | "courier"
+            | "modern"
+            | "roman"
+            | "script"
+    )
+}
 /// Standard Windows CJK families with a strict 1:2 halfwidth-to-fullwidth grid.
 fn is_fixed_cjk_family(name: &str) -> bool {
     matches!(
@@ -2244,6 +2485,8 @@ pub(super) struct Font {
     duospace: bool,
     full_database_candidates: bool,
     metrics: TextMetrics,
+    /// No face and no catalog replacement provides the requested family.
+    unresolved: bool,
 }
 impl Font {
     #[expect(
@@ -2296,7 +2539,11 @@ impl Font {
             duospace,
             full_database_candidates,
             metrics,
+            unresolved: false,
         })
+    }
+    pub(super) fn unresolved(&self) -> bool {
+        self.unresolved
     }
     pub(super) fn metrics(&self) -> TextMetrics {
         self.metrics.clone()

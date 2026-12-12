@@ -4,6 +4,7 @@
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
+  import { call } from "../lib/bridge";
   import { revealDrive } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -68,6 +69,8 @@
   let dialogOpen = $state(false);
 
   const status = $derived(wineEnv.status);
+  /** Font files in drive C:'s Fonts folder; every game installs them at its start. */
+  let driveFonts = $state(0);
 
   function bytesFor(id: WineCleanupTarget): number {
     if (!status) return 0;
@@ -99,6 +102,9 @@
   onMount(() => {
     let active = true;
     loading = true;
+    void call<unknown[]>("drive_fonts", {}, [])
+      .then((files) => { if (active) driveFonts = files.length; })
+      .catch((error) => { if (active) problem = String(error); });
     void wineEnv.refresh()
       .catch((error) => {
         if (active) problem = String(error);
@@ -144,6 +150,14 @@
       return;
     }
     void revealDrive().catch((error) => {
+      problem = String(error);
+    });
+  }
+
+  function openFonts() {
+    if (busy) return;
+    problem = "";
+    void call<void>("reveal_fonts_folder", {}, undefined).catch((error) => {
       problem = String(error);
     });
   }
@@ -215,6 +229,13 @@
       <div class="summary">
         <strong>{storageSize(status.totalBytes)}</strong>
         <button class="quiet" disabled={busy} onclick={openDriveC}>{t("打开 Windows C 盘")}</button>
+      </div>
+      <div class="fonts">
+        <span class="info">
+          <span class="head"><strong>{t("字体文件夹")}</strong></span>
+          <span class="desc">{t("C:\\windows\\Fonts 中有 {0} 个字体文件，所有游戏启动时都会安装", driveFonts)}</span>
+        </span>
+        <button class="quiet" disabled={busy} onclick={openFonts}>{t("打开")}</button>
       </div>
 
       {#if status.pendingReset.length}
@@ -363,6 +384,13 @@
     background: var(--field);
     color: var(--fg2);
     font-size: 13px;
+  }
+  .fonts {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 4px;
+    border-bottom: 1px solid var(--line);
   }
   .items { border-bottom: 1px solid var(--line); }
   .item {

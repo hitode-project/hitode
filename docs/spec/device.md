@@ -220,12 +220,14 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 
 ### DEV-FONT-1 Font selection
 
-**Rule**: Font services MUST preserve guest-font priority and code-page rules unless the host explicitly selects a replacement family. Host replacements MUST apply consistently to metrics and drawing, with caches kept below observable API entry points and dropped on any change. Cubic outlines requested as quadratic MUST use uniform midpoint quadratics within 1/16 pixel, using at most 16 pieces per cubic.
+**Rule**: Font services MUST preserve guest-font priority and code-page rules unless the host explicitly selects a replacement family. Host replacements MUST match families ignoring case and a vertical `@`, and apply consistently to metrics, drawing and enumeration. Cubic outlines requested as quadratic MUST use uniform midpoint quadratics within 1/16 pixel, using at most 16 pieces per cubic.
 **Verification**: Test
+
+Replacement caches stay below observable API entry points and drop on any change. A vertical face's replacement is the target's vertical face.
 
 ### DEV-FONT-2 Font resource budgets
 
-**Rule**: Guest font resources MUST remain within 64 MiB. System and controlled font files MUST individually remain within 128 MiB, with 128 MiB aggregate budgets for their respective stores. A system font file over its limit MUST be left out of discovery, so fallback never selects it.
+**Rule**: Guest font resources MUST remain within 64 MiB. System, installed and controlled font files MUST individually remain within 128 MiB, with 128 MiB aggregate budgets for their respective stores. A system or installed font file over its limit MUST be left out of discovery, so fallback never selects it.
 **Verification**: Test
 
 ### DEV-FONT-3 Legacy family names
@@ -273,6 +275,20 @@ An automatic substitute for SimHei MUST use regular weight for lighter requests.
 
 **Rule**: Automatic substitutes for fixed-ratio CJK Windows families MUST use half-em average and halfwidth advances, full-em fullwidth advances, and fixed-pitch metrics. Mapped glyph outlines MUST fit horizontally within their target advance before synthetic bold, italic, orientation, and caller transforms, centering narrower glyphs without stretching. Exact matches and explicit host overrides MUST keep their own advances and outlines unchanged.
 **Verification**: Test
+
+### DEV-FONT-12 Installed font files
+
+**Rule**: Faces of installed font files MUST outrank host and Windows-layer faces of a requested family, and resources MUST outrank installed files. A better installed layer MUST outrank a worse one whatever the weight, and enumeration MUST report the face selection draws. Installed faces MUST NOT stand in for other families, and a missing, incomplete or replaced file MUST add no face, or its current faces.
+**Verification**: Test
+
+Among a family's faces, a process's own resources come first, then the session's resources, then installed files, then host faces. Enumeration reports the family through the face that selection takes.
+
+### DEV-FONT-13 Unresolved families
+
+**Rule**: Font services MUST record each realized family that no face or catalog replacement provides, keeping at most 32. They MUST NOT record Windows bitmap families. A session MUST keep the families its exited processes recorded.
+**Verification**: Test
+
+A player can supply only outline fonts, so the bitmap families every Windows installs as `.fon` files stay out. A vertical request records its family without the `@`.
 
 ## Optical media
 
