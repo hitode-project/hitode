@@ -710,6 +710,7 @@ pub fn unmap_view(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         unixlib::forget_image(env, base);
         crate::identity::forget_image(env.ext, base);
+        crate::hotpatch::forget(env.ext.get_or_default(), base);
         Ok(())
     })())
 }
@@ -832,6 +833,7 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
     let memory = env.ext.get_or_default::<Memory>();
     image::map(env.cpu, &mut env.sys.vm, memory, &pe, base)
         .map_err(|error| Error::Unsupported(format!("mapping image: {error}")))?;
+    crate::hotpatch::register(env.cpu, env.ext, base, &file, &pe);
 
     let mut request = MapImageViewRequest {
         mapping,
@@ -1077,6 +1079,7 @@ pub fn unmap_view_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         status::check(reply.header.error)?;
         memory::preserve_view(env, base);
+        crate::hotpatch::forget(env.ext.get_or_default(), base);
         Ok(())
     })())
 }

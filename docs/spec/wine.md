@@ -34,6 +34,13 @@ At i386 startup, static TLS slot zero MUST hold the main image's template if it 
 **Rule**: Every `WINAPI` and `WINAPIV` function of the i386 PE modules MUST start with `mov edi,edi; push ebp; mov ebp,esp`. A hook that copies an export's first five bytes MUST therefore copy whole instructions.
 **Verification**: Test
 
+### WINE-SRC-6 Hot-patch slack
+
+**Rule**: Wine builtin DLLs MUST keep the five `0xcc` bytes before an exported `mov edi,edi` unless the game needs `0x90` there. A process that crashes with slack it read still untouched MUST start a copy of itself with the same parameters before it ends. The copy, its family and later runs of the game MUST map `0x90` slack for those exports.
+**Verification**: Test
+
+Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windows filled it with `0x90`. Some old hooks accept nothing else: they read the slack, refuse it, and the game crashes later. A hook that accepts `0xcc` patches the slack it reads, so a crash after it starts no copy. Nor does a crash that read no slack. The first data read of a page holding untouched slack notes what it reads. A crash is an unhandled exception, or a process ending itself with an error status, and the session continues with the copy. The prefix's `.hitode-hotpatch` keeps the choice ([`hotpatch`](../../crates/adv-nt/src/hotpatch.rs)).
+
 ## Server
 
 ### WINE-SRV-1 In-process server

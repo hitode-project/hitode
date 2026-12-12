@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use adv_runtime::wine::session::{Config, Session, Stop};
+use adv_runtime::wine::session::{Config, Host, Session, SessionOptions, Stop};
 
 #[allow(dead_code)]
 mod wine {
@@ -389,6 +389,86 @@ fn m_system() {
             "debug-wait-timeout",
         ],
     );
+}
+
+// spec: WINE-SRC-6
+#[test]
+fn crashes_from_refused_slack_rerun_with_nop_slack() {
+    const TEST: &str = "crashes_from_refused_slack_rerun_with_nop_slack";
+    if std::env::var_os("ADV_NT_PROBE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("ADV_NT_PROBE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let Some(wine::Wine { dist, probes }) = wine::wine() else {
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("adv-nt-{TEST}-{}", std::process::id()));
+    let game = root.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let exe = game.join("hotpatch.exe");
+    std::fs::copy(probes.join("hotpatch.exe"), &exe).unwrap();
+    let prefix = root.join("session");
+    // Sessions on one prefix share its server.
+    let mut host = Host::default();
+    // How each run stopped within `seconds`, and how many processes it ran.
+    let mut run = |arguments: &str, seconds| {
+        let config = Config {
+            dist: &dist,
+            prefix: &prefix,
+            drive: None,
+            locale: 0x409,
+            fonts: "",
+            exe: Some(&exe),
+            width: 640,
+            height: 480,
+            jit: true,
+            debug: "",
+            stdout: None,
+        };
+        let options = SessionOptions {
+            main_arguments: arguments.into(),
+            ..SessionOptions::default()
+        };
+        let wake = adv_sync::WakeEvent::new().unwrap();
+        let mut session = host.start(&config, wake, &options, |_| Ok(())).unwrap();
+        let stop = session.run(Instant::now() + Duration::from_secs(seconds));
+        (stop, session.processes_spawned)
+    };
+    let chosen = || std::fs::read_to_string(prefix.join(".hitode-hotpatch")).unwrap_or_default();
+
+    // The NOP-only hook refuses INT3 and the process crashes: its copy maps
+    // NOP slack for the two exports it read and left, and nothing else.
+    let (stop, processes) = run("strict", 60);
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+    assert_eq!(processes, 2);
+    let game_path = exe.to_string_lossy();
+    assert_eq!(
+        chosen(),
+        format!("{game_path}\tgdi32.dll!CreateFontA\n{game_path}\tgdi32.dll!TextOutA\n")
+    );
+    // Later runs of the game start with that slack.
+    let (stop, processes) = run("strict", 60);
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
+    assert_eq!(processes, 1);
+    // A crash that read no slack, or only slack its hook patched, goes on
+    // to the AeDebug debugger as before, and chooses nothing.
+    let before = chosen();
+    for arguments in ["plain", "accepting"] {
+        let (stop, _) = run(arguments, 10);
+        assert!(!matches!(stop, Stop::Exited(0)), "{arguments}: {stop:?}");
+        assert_eq!(chosen(), before, "{arguments}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 // spec: WINE-SYS-4, PROC-ISO-1, PROC-HANDLE-1, PROC-CREATE-2, PROC-MEM-1, SRV-SYNC-3, A64-MEM-13

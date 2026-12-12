@@ -11,6 +11,7 @@ mod debug;
 mod files;
 mod fonts;
 mod host;
+mod hotpatch;
 mod installed;
 mod locale;
 mod probes;
@@ -229,6 +230,8 @@ struct Settings {
     jit: bool,
     ntdll: Vec<u8>,
     apisets: Vec<u8>,
+    /// The exports the family maps with NOP hot-patch slack (WINE-SRC-6).
+    hotpatch: adv_nt::hotpatch::Choice,
 }
 
 /// Wine's Unix side, then the graphics fronts and the user driver.
@@ -879,6 +882,8 @@ impl Session {
         machine.ext.insert(milestones.clone());
         machine.ext.get_mut::<SurfaceStore>().milestones = Some(milestones.clone());
         prepare(&mut machine)?;
+        let hotpatch = hotpatch::load(&prefix, prepared.host_image.as_deref());
+        machine.ext.insert(hotpatch.clone());
         // A program's output replaces the game's; its input reads what it is
         // given, or nothing.
         let output = options.program.as_ref().and_then(|program| program.output);
@@ -986,6 +991,7 @@ impl Session {
                 jit: config.jit,
                 ntdll,
                 apisets,
+                hotpatch,
             },
         })
     }
@@ -1106,6 +1112,16 @@ impl Session {
             match result {
                 SliceResult::Complete(RunResult::Exited(code)) => {
                     self.machine.ext.get::<process::Children>().exited();
+                    // A process that crashed for its hot-patch slack hands
+                    // the session to its copy (WINE-SRC-6).
+                    let respawned = adv_nt::hotpatch::respawned(&self.machine.ext);
+                    if respawned
+                        && let Some(exe) = &self.settings.exe
+                        && let Err(error) =
+                            hotpatch::save(&self.settings.prefix, exe, &self.settings.hotpatch)
+                    {
+                        log::warn!("hot-patch slack: {error}");
+                    }
                     if !self.audio.remove_owner(self.machine.sys.pid) {
                         return Stop::Failed("audio command limit".into());
                     }
@@ -1117,7 +1133,7 @@ impl Session {
                         .parked
                         .values()
                         .any(|m| project::view(&m.ext).windows.iter().any(|w| w.visible));
-                    if shown && !visible {
+                    if shown && !visible && !respawned {
                         for machine in self.shared.driver.borrow().parked.values() {
                             let counts = debug::counters(machine);
                             for (total, count) in self.retired_debug.iter_mut().zip(counts) {
@@ -1434,6 +1450,7 @@ impl Session {
                 .set_deferred_presentation(true)?;
             machine.ext.insert(self.milestones.clone());
             machine.ext.get_mut::<SurfaceStore>().milestones = Some(self.milestones.clone());
+            machine.ext.insert(c.hotpatch.clone());
             let mut progress = shared.clone();
             let (connection, registered) = adv_nt::server::Connection::from_socket(
                 child.socket,

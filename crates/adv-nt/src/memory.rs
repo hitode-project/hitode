@@ -863,6 +863,7 @@ fn protect_in(env: &mut Env<'_>, args: &[u32]) -> Result<(), Status> {
     env.cpu
         .protect(start, length, prot)
         .map_err(|_| status::NOT_COMMITTED)?;
+    crate::hotpatch::rehide(env, start, length);
     apply_write_watch(env, start, length)?;
     write(env, old_out, old)?;
     write(env, base_out, start)?;
@@ -1168,6 +1169,24 @@ fn apply_write_watch(env: &mut Env<'_>, start: u32, length: u32) -> Result<(), S
     Ok(())
 }
 
+/// The CPU protection NT gives `page`, as NtProtectVirtualMemory applies it.
+pub(crate) fn cpu_protection(env: &mut Env<'_>, page: u32) -> Option<Prot> {
+    let memory = memory(env);
+    let (base, region) = memory.region_of(page)?;
+    let protection = region.pages[((page - base) / PAGE) as usize]?;
+    let kind = region.kind;
+    let mut prot = memory.prot(protection).ok()?;
+    if kind == Kind::Mapped
+        && matches!(
+            protection & 0xff,
+            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+        )
+    {
+        prot.0 &= !Prot::EXEC.0;
+    }
+    Some(prot)
+}
+
 /// Resolve a first touch to a `PAGE_GUARD` page: clear `PAGE_GUARD`, restore its
 /// underlying protection, and return `true` so the caller raises `STATUS_GUARD_PAGE_VIOLATION`.
 pub fn guard_page_fault(env: &mut Env<'_>, address: u32) -> bool {
@@ -1336,6 +1355,7 @@ pub fn read_virtual(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             return Err(status::ACCESS_VIOLATION.into());
         }
         let mut bytes = vec![0; size as usize];
+        crate::hotpatch::observe(env, source, size);
         if !env.cpu.accessible(source, size, Prot::READ)
             || env.cpu.read(source, &mut bytes).is_err()
         {
@@ -1376,6 +1396,7 @@ pub fn write_virtual(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             return Ok(());
         }
         let mut bytes = vec![0; size as usize];
+        crate::hotpatch::observe(env, source, size);
         if !env.cpu.accessible(source, size, Prot::READ)
             || env.cpu.read(source, &mut bytes).is_err()
         {

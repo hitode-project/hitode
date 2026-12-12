@@ -9,6 +9,7 @@
 
 mod creation;
 pub mod signals;
+pub(crate) use creation::respawn;
 pub use creation::{Child, Children};
 
 use std::collections::HashMap;
@@ -401,6 +402,7 @@ pub fn start_connected<B: Backend>(
         &pe,
         base,
     )?;
+    crate::hotpatch::register(&mut machine.cpu, &mut machine.ext, base, ntdll, &pe);
     let exports = pe
         .exports()?
         .into_iter()
@@ -871,6 +873,16 @@ pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outc
     if desktop && let Some(&Desktop(start)) = env.ext.try_get::<Desktop>() {
         return start(env, Box::new(refuse));
     }
+    // The unhandled exception filter starts the AeDebug debugger. When the
+    // crash restarts the process (WINE-SRC-6), the filter finds none and the
+    // process ends with its exception code instead.
+    let debugger = text(PARAMS_IMAGE)
+        .to_ascii_lowercase()
+        .ends_with("\\winedbg.exe")
+        && text(PARAMS_COMMAND_LINE).contains(" --auto ");
+    if debugger && crate::hotpatch::would_respawn(env) {
+        return refuse(env);
+    }
     creation::create(env, args)
 }
 
@@ -890,6 +902,16 @@ pub fn terminate(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outcome {
     let &[process, exit_code] = args else {
         unreachable!()
     };
+    // A crash ends the process with its exception code. When the crash may
+    // come from a hook that refused INT3 slack, a copy runs (WINE-SRC-6).
+    if process == memory::CURRENT_PROCESS
+        && exit_code >= 0xc000_0000
+        && crate::hotpatch::respawn(env)
+    {
+        return adv_machine::Outcome::host_request(move |env| {
+            terminate(env, &[process, exit_code])
+        });
+    }
     let mut request = TerminateProcessRequest {
         handle: process,
         exit_code: exit_code as i32,

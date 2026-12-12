@@ -133,6 +133,12 @@ pub fn deliver(env: &mut Env<'_>, event: Exception, mut checkpoint: Checkpoint) 
     {
         return Outcome::ResumeExecution(checkpoint);
     }
+    if let Exception::Fault(ref fault) = event
+        && let adv_cpu::backend::FaultKind::Read(address) = fault.kind
+        && crate::hotpatch::hides(env, address)
+    {
+        return crate::hotpatch::read(env, checkpoint, address);
+    }
     let guard_fault = match event {
         Exception::Fault(ref fault) => match fault.kind {
             adv_cpu::backend::FaultKind::Read(address)
@@ -404,8 +410,17 @@ pub fn raise(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             raised.address,
             &raised.information[..count]
         );
+        let code = raised.code;
         env.ext.insert(raised);
         env.ext.insert(checkpoint);
+        if crate::hotpatch::respawn(env) {
+            // Its copy runs instead (WINE-SRC-6): the process ends as if
+            // the unhandled exception filter had ended it.
+            return Outcome::host_request(move |env| {
+                let _ = crate::process::terminate(env, &[0, code]);
+                crate::process::terminate(env, &[crate::memory::CURRENT_PROCESS, code])
+            });
+        }
         return Outcome::Fail(message);
     }
     context::save_debug(env, env.context, &image);

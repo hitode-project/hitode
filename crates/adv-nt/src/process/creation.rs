@@ -152,6 +152,71 @@ fn prepare(env: &mut Env<'_>, args: &[u32]) -> Result<Created, Error> {
             _ => {}
         }
     }
+    let request = Request {
+        process_access,
+        thread_access,
+        process_attr,
+        thread_attr,
+        flags,
+        thread_flags,
+        parent,
+        token,
+    };
+    launch(env, image, params, &request)
+}
+
+/// What NtCreateUserProcess asks of a new process besides its image and
+/// parameters.
+#[derive(Default)]
+struct Request {
+    process_access: u32,
+    thread_access: u32,
+    process_attr: u32,
+    thread_attr: u32,
+    flags: u32,
+    thread_flags: u32,
+    parent: u32,
+    token: u32,
+}
+
+/// Starts a copy of the current process from its own parameters: its image,
+/// command line, directory and environment. The copy inherits no handles.
+pub(crate) fn respawn(env: &mut Env<'_>) -> Result<(), Error> {
+    let children = env.ext.try_get::<Children>().ok_or(status::NOT_SUPPORTED)?;
+    if children.live.get() >= 8 || children.total.get() >= 128 {
+        return Err(status::NO_MEMORY.into());
+    }
+    let params = read_u32(env, env.sys.peb + super::peb::PROCESS_PARAMETERS)?;
+    let image =
+        super::read_unicode_string(env.cpu, params + 0x38).ok_or(status::ACCESS_VIOLATION)?;
+    let request = Request {
+        process_access: 0x001f_ffff,
+        thread_access: 0x001f_ffff,
+        ..Request::default()
+    };
+    let (info, process, thread, ..) = launch(env, image, params, &request)?;
+    for handle in [info, process, thread] {
+        server::close(env, handle)?;
+    }
+    Ok(())
+}
+
+fn launch(
+    env: &mut Env<'_>,
+    mut image: String,
+    params: u32,
+    request: &Request,
+) -> Result<Created, Error> {
+    let &Request {
+        process_access,
+        thread_access,
+        process_attr,
+        thread_attr,
+        flags,
+        thread_flags,
+        parent,
+        token,
+    } = request;
     if !image.starts_with(r"\??\") {
         image = format!(r"\??\{image}");
     }
