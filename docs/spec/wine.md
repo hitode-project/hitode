@@ -31,7 +31,7 @@ At i386 startup, static TLS slot zero MUST hold the main image's template if it 
 
 ### WINE-SRC-5 Hot-patch prologue
 
-**Rule**: Every `WINAPI` and `WINAPIV` function of the i386 PE modules MUST start with `mov edi,edi; push ebp; mov ebp,esp`. A hook that copies an export's first five bytes MUST therefore copy whole instructions.
+**Rule**: Every `WINAPI` and `WINAPIV` function of the i386 PE modules MUST start with `mov edi,edi; push ebp; mov ebp,esp`. A hook that copies an export's first five bytes MUST therefore copy whole instructions. When mapping a Wine builtin DLL, five `0xcc` slack bytes before an exported `mov edi,edi` in executable code MUST become five `0x90` bytes.
 **Verification**: Test
 
 ## Server

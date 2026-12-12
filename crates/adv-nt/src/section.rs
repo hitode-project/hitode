@@ -829,6 +829,7 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
         pe.rebase(target)
             .map_err(|_| status::INVALID_IMAGE_FORMAT)?;
     }
+    normalize_builtin_hotpatch_padding(&file, &mut pe);
     let memory = env.ext.get_or_default::<Memory>();
     image::map(env.cpu, &mut env.sys.vm, memory, &pe, base)
         .map_err(|error| Error::Unsupported(format!("mapping image: {error}")))?;
@@ -905,6 +906,46 @@ fn bind_builtin_bodies(env: &mut Env<'_>, base: u32, pe: &Pe) {
             .redirects
             .insert(entry, (entry + 6, bytes[..length].into()));
         env.sys.direct_bodies.insert(entry, body);
+    }
+}
+
+/// Wine's Clang-built i386 builtin DLLs fill the five-byte hot-patch slack
+/// before `mov edi, edi` exports with `int3` (`0xcc`), whereas Windows x86 and
+/// GCC-built Wine use five `nop` (`0x90`) bytes. Normalize that slack on load
+/// so hookers requiring `90 90 90 90 90` before `8b ff` succeed (WINE-SRC-5).
+pub(crate) fn normalize_builtin_hotpatch_padding(file: &[u8], pe: &mut Pe) {
+    if file.get(0x40..0x51) != Some(b"Wine builtin DLL\0") {
+        return;
+    }
+    let Ok(exports) = pe.exports() else {
+        return;
+    };
+    let exec_ranges: Vec<(u32, u32)> = pe
+        .sections
+        .iter()
+        .filter(|section| section.is_executable())
+        .filter_map(|section| {
+            section
+                .virtual_address
+                .checked_add(section.mem_size())
+                .map(|end| (section.virtual_address, end))
+        })
+        .collect();
+    for export in exports {
+        let adv_pe::ExportTarget::Rva(rva) = export.target else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (rva.checked_sub(5), rva.checked_add(2)) else {
+            continue;
+        };
+        if !exec_ranges.iter().any(|&(s, e)| start >= s && end <= e) {
+            continue;
+        }
+        let s = start as usize;
+        let e = end as usize;
+        if pe.image.get(s..e) == Some(&[0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x8b, 0xff]) {
+            pe.image[s..s + 5].copy_from_slice(&[0x90; 5]);
+        }
     }
 }
 
@@ -1110,6 +1151,83 @@ mod tests {
             builtin_code(&file, &pe).collect::<Vec<_>>(),
             [(code, 0x2000)]
         );
+    }
+
+    #[test]
+    // spec: WINE-SRC-5
+    fn builtin_hotpatch_int3_padding_normalizes_to_nop() {
+        let mut writer = DllWriter::new("gdi32.dll", 0x1000_0000);
+        // Offset 0..5: int3 slack, 5..12: mov edi,edi; push ebp; mov ebp,esp; pop ebp; ret
+        // Offset 16..21: int3 slack, 21..24: push ebp; mov ebp,esp (non-hotpatch export)
+        // Offset 32..37: mixed slack (90 cc cc cc cc), 37..40: mov edi,edi; ret
+        let mut text = vec![0x00; 48];
+        text[0..5].copy_from_slice(&[0xcc; 5]);
+        text[5..12].copy_from_slice(&[0x8b, 0xff, 0x55, 0x8b, 0xec, 0x5d, 0xc3]);
+        text[16..21].copy_from_slice(&[0xcc; 5]);
+        text[21..24].copy_from_slice(&[0x55, 0x8b, 0xec]);
+        text[32..37].copy_from_slice(&[0x90, 0xcc, 0xcc, 0xcc, 0xcc]);
+        text[37..40].copy_from_slice(&[0x8b, 0xff, 0xc3]);
+        let code = writer
+            .section(
+                ".text",
+                text,
+                0x1000,
+                scn::CNT_CODE | scn::MEM_EXECUTE | scn::MEM_READ,
+            )
+            .unwrap();
+        let data_bytes = vec![0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x8b, 0xff];
+        let data = writer
+            .section(".data", data_bytes, 0x1000, scn::MEM_READ | scn::MEM_WRITE)
+            .unwrap();
+        writer
+            .exports(&[
+                adv_pe::Export {
+                    ordinal: 1,
+                    name: Some("HotpatchApi".into()),
+                    target: adv_pe::ExportTarget::Rva(code + 5),
+                },
+                adv_pe::Export {
+                    ordinal: 2,
+                    name: Some("PlainApi".into()),
+                    target: adv_pe::ExportTarget::Rva(code + 21),
+                },
+                adv_pe::Export {
+                    ordinal: 3,
+                    name: Some("MixedSlackApi".into()),
+                    target: adv_pe::ExportTarget::Rva(code + 37),
+                },
+                adv_pe::Export {
+                    ordinal: 4,
+                    name: Some("DataExport".into()),
+                    target: adv_pe::ExportTarget::Rva(data + 5),
+                },
+            ])
+            .unwrap();
+        let mut file = writer.finish().unwrap();
+
+        // Non-builtin DLLs are left untouched.
+        let mut pe = Pe::parse(&file).unwrap();
+        normalize_builtin_hotpatch_padding(&file, &mut pe);
+        assert_eq!(&pe.image[code as usize..code as usize + 5], &[0xcc; 5]);
+
+        // Wine builtin DLLs normalize only [cc; 5] before exported mov edi, edi in code sections.
+        file[0x40..0x51].copy_from_slice(b"Wine builtin DLL\0");
+        let mut pe = Pe::parse(&file).unwrap();
+        normalize_builtin_hotpatch_padding(&file, &mut pe);
+        assert_eq!(&pe.image[code as usize..code as usize + 5], &[0x90; 5]);
+        assert_eq!(
+            &pe.image[code as usize + 5..code as usize + 7],
+            &[0x8b, 0xff]
+        );
+        assert_eq!(
+            &pe.image[code as usize + 16..code as usize + 21],
+            &[0xcc; 5]
+        );
+        assert_eq!(
+            &pe.image[code as usize + 32..code as usize + 37],
+            &[0x90, 0xcc, 0xcc, 0xcc, 0xcc]
+        );
+        assert_eq!(&pe.image[data as usize..data as usize + 5], &[0xcc; 5]);
     }
 
     #[test]

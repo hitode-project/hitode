@@ -391,7 +391,8 @@ pub fn start_connected<B: Backend>(
 ) -> Result<Process, Error> {
     let time = server::Time::now(&mut machine.sys.clock);
     machine.sys.pid = registered.pid;
-    let pe = Pe::parse(ntdll)?;
+    let mut pe = Pe::parse(ntdll)?;
+    crate::section::normalize_builtin_hotpatch_padding(ntdll, &mut pe);
     let base = pe.image_base;
     let mut memory = Memory::default();
     image::map(
