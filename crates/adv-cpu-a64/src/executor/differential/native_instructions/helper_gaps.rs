@@ -1,5 +1,73 @@
 use super::*;
 
+/// Masked stores within one code line take one permission check and store
+/// whole leading runs of selected words; other masks and placements store
+/// each selected byte and leave the rest untouched.
+// spec: A64-MEM-5, A64-MEM-7
+#[test]
+fn masked_stores_match_the_interpreter_for_runs_placements_and_permissions() {
+    let masks: [[u8; 16]; 7] = [
+        [0x80; 16],
+        [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 0,
+        ],
+        [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        [0xff, 0x80, 0x90, 0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [
+            0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x7f, 0x80, 0, 0, 0, 0, 0, 0x80,
+        ],
+        [0; 16],
+        [
+            0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            0x80, 0x80,
+        ],
+    ];
+    for mmx in [false, true] {
+        let mut p = fixture(|a| {
+            if mmx {
+                a.maskmovq(mm0, mm1).unwrap();
+            } else {
+                a.maskmovdqu(xmm0, xmm1).unwrap();
+            }
+            a.add(edi, 1).unwrap();
+        });
+        for mask in &masks {
+            p.state.xmm[0] = core::array::from_fn(|n| 0x10 + n as u8);
+            p.state.xmm[1] = *mask;
+            p.state.mmx[0] = u64::from_le_bytes(p.state.xmm[0][..8].try_into().unwrap());
+            p.state.mmx[1] = u64::from_le_bytes(mask[..8].try_into().unwrap());
+            p.data[..4096].fill(0xa5);
+            for offset in [0, 16, 40, 48, 49, 60, 4088, 4090] {
+                p.state.regs[7] = DATA + offset;
+                for config in configs() {
+                    for budget in [1, 100] {
+                        check(&p, config, budget, false);
+                    }
+                }
+            }
+            // A page that refuses writes faults as the interpreter does.
+            p.state.regs[7] = DATA + 16;
+            for config in configs() {
+                let mut native = executor(&p, config, false);
+                let mut oracle = executor(&p, config, true);
+                for permissions in [3, 1, 0, 3] {
+                    for cpu in [&mut native, &mut oracle] {
+                        cpu.protect(DATA, 4096, permissions).unwrap();
+                        cpu.state = p.state.clone();
+                    }
+                    assert_eq!(
+                        native.run(p.stop, 100).unwrap(),
+                        oracle.run(p.stop, 100).unwrap()
+                    );
+                    same(&native, &oracle);
+                }
+            }
+        }
+    }
+}
+
 // spec: A64-ISA-5, A64-FLAG-4, A64-MEM-5, A64-MEM-7, A64-VER-1
 #[test]
 fn cmpxchg32_preserves_aliases_flags_and_faults_with_checked_memory() {

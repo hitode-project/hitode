@@ -1640,10 +1640,76 @@ impl Translator<'_> {
         let mask = self.register(simd.src);
         let slow = self.leave_for_event(runtime::Event::CheckedAccess);
         let guest = Reg::new(7);
+        let width = u32::from(simd.width);
+        let (bytes, done) = (self.asm.label(), self.asm.label());
+        let general = self.asm.label();
         self.emit(mov(W, guest, address));
         *self.uses_permissions = true;
+        // Within one code line, and so one page, a single check covers
+        // every byte, selected or not. NZCV holds guest flags.
+        self.emit_all(&[
+            and_imm(W, X16, guest, 63),
+            add_imm(W, X16, X16, width - 1, false),
+        ]);
+        self.asm.tbz(true, X16, 6, general);
+        self.checked_base(guest, true, false, super::X2, slow);
+        self.checked_alias(guest, true, false, slow);
+        self.emit(ldr(X, super::X2, RUNTIME, runtime::ALIAS));
+        // x17 the selected bytes as bits, as `pmovmskb` forms them.
+        self.emit_all(&[
+            movz(X, X6, 0x4081, 0),
+            movk(X, X6, 0x1020, 16),
+            movk(X, X6, 0x0408, 32),
+            movk(X, X6, 0x0002, 48),
+        ]);
+        for lane in 0..width / 8 {
+            self.emit_all(&[
+                vumov(3, X16, mask, lane),
+                and_imm(X, X16, X16, 0x8080808080808080),
+                mul(X, X16, X16, X6),
+                lsr_imm(X, X16, X16, 56),
+            ]);
+            if lane == 0 {
+                self.emit(mov(W, X17, X16));
+            } else {
+                self.emit(orr(W, X17, X17, X16, Shift::Lsl, 8));
+            }
+        }
+        // Leading runs of whole selected words store at once.
+        let runs: &[(u32, &[VMem])] = if width == 16 {
+            &[
+                (0xffff, &[VMem::Q]),
+                (0x0fff, &[VMem::D, VMem::S]),
+                (0x00ff, &[VMem::D]),
+                (0x000f, &[VMem::S]),
+            ]
+        } else {
+            &[(0xff, &[VMem::D]), (0x0f, &[VMem::S])]
+        };
+        for &(bits, parts) in runs {
+            let next = self.asm.label();
+            self.emit(eor_imm(W, X16, X17, u64::from(bits)));
+            self.asm.cbz(W, true, X16, next);
+            let mut offset = 0;
+            for &part in parts {
+                if offset == 0 {
+                    self.site();
+                    self.emit(vstr_reg(part, data, super::X2, guest));
+                } else {
+                    // The word past the first eight bytes: lane 2 of the data.
+                    self.emit_all(&[vumov(2, X6, data, 2), add_imm(W, X16, guest, offset, false)]);
+                    self.site();
+                    self.emit(str_reg(W, X6, super::X2, X16, false));
+                }
+                offset += part.bytes();
+            }
+            self.asm.b(done);
+            self.asm.bind(next);
+        }
+        self.asm.b(bytes);
         // Check every selected byte before any store; unselected bytes are untouched.
-        for lane in 0..u32::from(simd.width) {
+        self.asm.bind(general);
+        for lane in 0..width {
             let skip = self.asm.label();
             self.emit(vumov(0, X6, mask, lane));
             self.asm.tbz(false, X6, 7, skip);
@@ -1654,7 +1720,8 @@ impl Translator<'_> {
             self.asm.bind(skip);
         }
         self.emit(ldr(X, super::X2, RUNTIME, runtime::ALIAS));
-        for lane in 0..u32::from(simd.width) {
+        self.asm.bind(bytes);
+        for lane in 0..width {
             let skip = self.asm.label();
             self.emit(vumov(0, X6, mask, lane));
             self.asm.tbz(false, X6, 7, skip);
@@ -1666,6 +1733,7 @@ impl Translator<'_> {
             self.emit(str_narrow(Narrow::Byte, X6, super::X2, X16));
             self.asm.bind(skip);
         }
+        self.asm.bind(done);
     }
 
     /// Arithmetic, conversions and binary32/64 compares.
