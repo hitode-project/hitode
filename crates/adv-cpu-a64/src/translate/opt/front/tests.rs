@@ -81,6 +81,8 @@ fn params(func: &Func, at: &CpuState, memory: &mut Memory) -> Vec<u128> {
             Source::Eflags => u128::from(at.eflags),
             Source::X87Ip => u128::from(at.x87.ip),
             Source::X87Opcode => u128::from(at.x87.opcode),
+            Source::X87Status => u128::from(at.x87.status),
+            Source::X87C1 => u128::from(at.x87.status >> 9 & 1),
             Source::Xmm(i) => u128::from_le_bytes(at.xmm[i as usize]),
             Source::Mmx(i) => u128::from(at.mmx[i as usize]),
             Source::X87(i) => {
@@ -208,7 +210,9 @@ fn compare(code: &[u8], at: &CpuState, initialize: impl Fn(&mut Memory), fail: b
         Some(x87) => {
             assert_eq!(x87.top, cpu.x87.top() as u8);
             assert_eq!(x87.control, cpu.x87.control);
-            assert_eq!(x87.status, cpu.x87.status & !(0x3800 | 0x200));
+            // Bits other than TOP, C0-C3 and the assumed PE pass through.
+            let kept = !(0x3800 | 0x4700 | 0x20);
+            assert_eq!(cpu.x87.status & kept, at.x87.status & kept);
             if let Some(loc) = &x87.c1 {
                 assert_eq!(
                     eval::locate(loc, &run.values) != 0,

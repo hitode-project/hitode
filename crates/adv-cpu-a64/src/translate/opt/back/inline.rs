@@ -217,6 +217,17 @@ impl Emitter<'_> {
                     self.asm.emit(ldrh(out, CPU, runtime::X87_OPCODE));
                     Host::Register(out)
                 }
+                Source::X87Status => {
+                    let out = self.rd(param);
+                    self.asm.emit(ldrh(out, CPU, runtime::X87_STATUS));
+                    Host::Register(out)
+                }
+                Source::X87C1 => {
+                    let out = self.rd(param);
+                    self.asm
+                        .emit_all(&[ldrh(out, CPU, runtime::X87_STATUS), ubfx(W, out, out, 9, 1)]);
+                    Host::Register(out)
+                }
             };
             self.copy(dst, src, ty);
         }
@@ -809,10 +820,16 @@ impl Emitter<'_> {
         self.asm.emit(strh(S5, CPU, runtime::X87_TAG));
         self.imm(T, u64::from(x87.control));
         self.asm.emit(strh(T, CPU, runtime::X87_CONTROL));
-        self.imm(
-            S5,
-            u64::from(x87.status & !0x3a00 | u16::from(x87.top) << 11),
-        );
+        // The arrival's status bits pass through; TOP and C1 are the form's.
+        self.imm(T, 0x3a00);
+        self.asm.emit_all(&[
+            ldrh(S5, CPU, runtime::X87_STATUS),
+            bic(W, S5, S5, T, Lsl, 0),
+        ]);
+        if x87.top != 0 {
+            self.imm(T, u64::from(x87.top) << 11);
+            self.asm.emit(orr(W, S5, S5, T, Lsl, 0));
+        }
         if let Some(value) = x87.c1 {
             let value = match value {
                 Location::Recipe(Recipe::C1 { op, a, b, single }) => {

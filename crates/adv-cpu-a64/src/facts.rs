@@ -115,8 +115,12 @@ impl Key {
         let mut context = context_mask;
         if assumed.x87 {
             mask |= CONTROL | TOP | TAGS | ES | PE;
-            context_mask |= X87_STATUS_REST;
-            context |= u64::from(status_bits(assumed.status));
+            // Other status bits pass through the form; only an unchecked
+            // denormal load relies on DE already being set.
+            if assumed.denormal {
+                context_mask |= u64::from(status_bits(2));
+                context |= u64::from(status_bits(2));
+            }
         }
         if assumed.mmx {
             mask |= ES;

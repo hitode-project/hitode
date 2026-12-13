@@ -489,7 +489,6 @@ mod tests {
                 valid: 0,
                 control: 0x27f,
                 stack: [None; 8],
-                status: 0x20,
                 c1: Some(Location::Constant(0)),
                 ip: Some(Location::Constant(0)),
                 opcode: Some(Location::Constant(0)),

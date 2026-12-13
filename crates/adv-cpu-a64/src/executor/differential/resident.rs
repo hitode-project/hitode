@@ -208,6 +208,41 @@ fn resident_x87_exits_empty_popped_slots_without_changing_their_bytes() {
     }
 }
 
+// spec: A64-OPT-4 A64-OPT-6
+#[test]
+fn resident_x87_form_passes_arrival_status_bits_through() {
+    // fnstsw reads the arrival's C0, C2, C3 and sticky exceptions.
+    let image = Image::loop_body(|a, head, _| {
+        a.fld(qword_ptr(esi)).unwrap();
+        a.fadd(qword_ptr(esi + 8)).unwrap();
+        a.fstp(qword_ptr(edi)).unwrap();
+        a.fldz().unwrap();
+        a.fstp(st0).unwrap();
+        a.fnstsw(word_ptr(edi + 8)).unwrap();
+        a.add(esi, 16).unwrap();
+        a.add(edi, 16).unwrap();
+        latch(a, head);
+    });
+    let mut state = initial(4);
+    state.x87.control = 0x027f;
+    state.x87.status = 0x20;
+    let mut trial = Trial::new(&image, &state, "x87 status pass-through", &[], |m| {
+        for i in 0..8u32 {
+            m.write(DATA + i * 8, &(f64::from(i) * 1.5 + 0.25).to_le_bytes())
+                .unwrap();
+        }
+    });
+    trial.live.native.as_mut().unwrap().count_resident_entries = true;
+    assert!(trial.try_install_at(state.clone()));
+    // C3, C2, C1, C0, ZE and IE differ from the nomination.
+    for cpu in [&mut trial.live.state, &mut trial.reference.state] {
+        cpu.x87.status = 0x20 | 0x4500 | 0x200 | 0x4 | 0x1;
+    }
+    assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+    let diag = &trial.live.native.as_ref().unwrap().diagnostics;
+    assert!(diag.resident_entries > 0);
+}
+
 struct Trial<'a> {
     live: Executor,
     reference: Executor,
@@ -1578,10 +1613,11 @@ fn phase4_independent_fp_vector_strips_and_serial_prefix_recovery() {
     );
     assert!(trial.try_install_at(d_state.clone()));
     assert_eq!(trial.compare(8192).0, RunOutcome::ReachedStop);
+    // The raised IE passes through the form, so it enters again after iter 7.
     assert_eq!(
         trial.live.native.as_ref().unwrap().vector_strips(),
-        3,
-        "strips 0..2 commit before lane 1 of strip 3 (iter 7) overflows"
+        6,
+        "strips 0..2 commit before lane 1 of strip 3 (iter 7) overflows, then 4..6"
     );
     assert_eq!(
         trial.live.state.x87.status & 1,
@@ -3381,6 +3417,10 @@ fn track_d_resident_x87_extended_admission_and_ssa_validation() {
         a.fsub(qword_ptr(esi + 16)).unwrap();
         a.fadd(qword_ptr(esi + 24)).unwrap();
         a.fstp(qword_ptr(edi)).unwrap();
+        // Leave +0 in the popped register: native forms do not keep the
+        // stale value of an empty x87 register.
+        a.fldz().unwrap();
+        a.fstp(st0).unwrap();
         a.add(esi, 32).unwrap();
         a.add(edi, 8).unwrap();
         latch(a, head);
