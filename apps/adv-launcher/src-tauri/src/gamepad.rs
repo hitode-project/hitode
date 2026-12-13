@@ -807,6 +807,37 @@ pub fn on_pause_or_stop() {
     dispatch_outputs(outputs);
 }
 
+/// A charge at or below this, on battery, warrants a reminder.
+const LOW_BATTERY_PERCENT: u8 = 20;
+
+/// The lowest charge in percent among connected controllers that run on
+/// battery, when it is low enough to remind the player. The pause menu asks
+/// on opening: neither platform reports charge changes to apps, and a
+/// controller drains over hours, so a poll would cost more than it tells.
+#[tauri::command]
+pub async fn gamepad_low_battery(app: AppHandle) -> Option<u8> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let lowest = {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        app.run_on_main_thread(move || {
+            let _ = reply.send(crate::gamepad_apple::lowest_battery());
+        })
+        .ok()?;
+        tauri::async_runtime::spawn_blocking(move || result.recv().ok().flatten())
+            .await
+            .ok()
+            .flatten()
+    };
+    #[cfg(target_os = "android")]
+    let lowest = crate::android::gamepad_lowest_battery(&app).await;
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    let lowest: Option<u8> = {
+        let _ = app;
+        None
+    };
+    lowest.filter(|percent| *percent <= LOW_BATTERY_PERCENT)
+}
+
 #[tauri::command]
 pub fn gamepad_get_state() -> Result<GamepadSnapshot, String> {
     let rt = RUNTIME

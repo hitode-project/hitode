@@ -398,6 +398,26 @@ fn sync_tick_timer(needs_tick: bool) {
     });
 }
 
+/// The lowest charge in percent among attached controllers that are
+/// discharging. Charging, full and unknown batteries are left out.
+pub fn lowest_battery() -> Option<u8> {
+    const GC_DEVICE_BATTERY_STATE_DISCHARGING: isize = 0;
+    HOST.with_borrow(|host| {
+        host.attached
+            .iter()
+            .filter_map(|entry| {
+                let battery: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*entry.controller, battery] };
+                let battery = battery?;
+                let state: isize = unsafe { msg_send![&*battery, batteryState] };
+                let level: f32 = unsafe { msg_send![&*battery, batteryLevel] };
+                (state == GC_DEVICE_BATTERY_STATE_DISCHARGING)
+                    .then(|| (level.clamp(0.0, 1.0) * 100.0).round() as u8)
+            })
+            .min()
+    })
+}
+
 /// Plays one transient on a controller's haptics: firm when `strong`, light
 /// otherwise. Controllers without haptics stay silent.
 pub fn rumble(device_id: &str, strong: bool) {

@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.hardware.BatteryState
 import android.hardware.input.InputManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -35,6 +36,7 @@ import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.Settings
 import java.io.File
+import kotlin.math.roundToInt
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -464,6 +466,24 @@ class MainActivity : TauriActivity() {
             100
         }
         vibrator.vibrate(VibrationEffect.createOneShot(if (strong) 40L else 20L, amplitude))
+    }
+
+    /**
+     * The lowest charge in percent among tracked controllers that are
+     * discharging, or -1 when none reports one. Battery state needs API 31.
+     */
+    fun gamepadLowestBattery(): Int {
+        if (Build.VERSION.SDK_INT < 31) return -1
+        return trackedGamepads.keys.mapNotNull { deviceId ->
+            val battery = InputDevice.getDevice(deviceId)?.batteryState ?: return@mapNotNull null
+            val capacity = battery.capacity
+            if (!battery.isPresent || capacity.isNaN() ||
+                battery.status != BatteryState.STATUS_DISCHARGING
+            ) {
+                return@mapNotNull null
+            }
+            (capacity.coerceIn(0f, 1f) * 100f).roundToInt()
+        }.minOrNull() ?: -1
     }
 
     private fun updateGamepadTick(needed: Boolean) {

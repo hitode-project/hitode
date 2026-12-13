@@ -70,6 +70,8 @@ function loadPreviewSnapshot(): GamepadSnapshot {
 class GamepadStore {
   config = $state<GamepadConfig>(defaultGamepadConfig());
   connectedIds = $state<string[]>([]);
+  /** The lowest low charge among connected controllers, in percent, as of the last {@link checkBattery}. */
+  lowBattery = $state<number | null>(null);
   lastPress = $state<{ deviceId: string; button: GamepadButtonId; seq: number } | null>(null);
   #pressSeq = 0;
 
@@ -95,6 +97,15 @@ class GamepadStore {
     if (!inTauri) return;
     const snap = await call<GamepadSnapshot | null>("gamepad_get_state", {}, null);
     if (snap) this.#apply(snap);
+  }
+
+  /** Asks the host for a low controller charge; the pause menu calls it on opening. */
+  async checkBattery(): Promise<void> {
+    if (!inTauri || this.connectedIds.length === 0) {
+      this.lowBattery = null;
+      return;
+    }
+    this.lowBattery = await call<number | null>("gamepad_low_battery", {}, null);
   }
 
   #apply(snap: GamepadSnapshot): void {

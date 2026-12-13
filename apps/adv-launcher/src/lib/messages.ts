@@ -666,6 +666,7 @@ export const messages: Record<string, [string, string]> = {
   "右扳机 RT": ["RT", "RT"],
   "左摇杆按下": ["Left stick click", "L3"],
   "右摇杆按下": ["Right stick click", "R3"],
+  "手柄电量低": ["Controller battery low", "コントローラーのバッテリー残量低下"],
   "四向键": ["4-way keys", "4方向キー"],
   "左摇杆四向键": ["Left stick 4-way keys", "左スティック 4方向キー"],
   "右摇杆四向键": ["Right stick 4-way keys", "右スティック 4方向キー"],

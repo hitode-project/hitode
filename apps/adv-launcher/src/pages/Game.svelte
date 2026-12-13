@@ -388,6 +388,12 @@
       : undefined,
   );
 
+  // A low controller charge shows on the menu's controller entry. Asked
+  // each time the menu opens: no platform reports charge changes.
+  $effect(() => {
+    if (view === "menu") void gamepad.checkBattery();
+  });
+
   function openMenu(side?: DrawerSide) {
     drawerSide = side ?? preferredSide;
     textBar = false;
@@ -764,6 +770,12 @@
             {/if}
           </div>
 
+          {#snippet lowBattery()}
+            {#if gamepad.lowBattery !== null}
+              <span class="low-battery" title={t("手柄电量低")}>{gamepad.lowBattery}%</span>
+            {/if}
+          {/snippet}
+
           {#snippet discSection()}
             <div class="disc-section">
               <div class="disc-head">
@@ -917,6 +929,7 @@
                 <button class="atile" onclick={() => (view = "gamepad")}>
                   <Icon name="gamepad" size={15} />
                   <span>{t("手柄按键")}</span>
+                  {@render lowBattery()}
                 </button>
               {/if}
               <button class="atile" onclick={openFrameEditor}>
@@ -947,7 +960,7 @@
               {#if gamepad.showInPauseMenu}
                 <button class="qrow" onclick={() => (view = "gamepad")}>
                   <span>{t("手柄按键…")}</span>
-                  <span class="end"><Icon name="gamepad" /></span>
+                  <span class="end">{@render lowBattery()}<Icon name="gamepad" /></span>
                 </button>
               {/if}
               <button class="qrow" onclick={openTextBar}>
@@ -1567,6 +1580,13 @@
     margin-left: auto;
     color: var(--fg3);
     display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .low-battery {
+    color: var(--danger);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
   }
   .disc-section {
     padding: 8px 14px 10px;

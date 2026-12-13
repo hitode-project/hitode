@@ -828,6 +828,30 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeGamepadConnec
     crate::gamepad::on_device_connected(id.into(), name.into(), style);
 }
 
+/// The lowest charge among tracked controllers that are discharging
+/// (`MainActivity.gamepadLowestBattery`, API 31+).
+pub async fn gamepad_lowest_battery(app: &AppHandle) -> Option<u8> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    app.get_webview_window("main")?
+        .with_webview(move |webview| {
+            webview.jni_handle().exec(move |env, activity, _| {
+                let percent = env
+                    .call_method(activity, "gamepadLowestBattery", "()I", &[])
+                    .and_then(|value| value.i())
+                    .unwrap_or_else(|error| {
+                        log::error!("gamepadLowestBattery: {error}");
+                        -1
+                    });
+                let _ = reply.send(u8::try_from(percent).ok());
+            });
+        })
+        .ok()?;
+    tauri::async_runtime::spawn_blocking(move || result.recv().ok().flatten())
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Plays a short rumble on a tracked controller (`MainActivity.gamepadRumble`).
 pub fn gamepad_rumble(app: &AppHandle, device_id: &str, strong: bool) {
     let Some(window) = app.get_webview_window("main") else {
