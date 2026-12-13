@@ -41,6 +41,10 @@ enum Expr {
     Mul(ExprId, ExprId),
     Neg(ExprId),
     SignTrip(ExprId, u32),
+    /// An invariant shifted right or masked: trip counts such as
+    /// `len >> 2` and `len & 3`.
+    Shr(ExprId, u32),
+    And(ExprId, u32),
 }
 
 // An affine sum in the guest's modulo-2^32 address arithmetic. Coefficients
@@ -604,8 +608,11 @@ impl Builder<'_> {
     /// The largest value of a constant plus nonnegative multiples of
     /// bounded variables, if it fits a dword.
     fn bound(&self, form: &Form) -> Option<u32> {
-        let Expr::Constant(mut max) = self.exprs[form.base] else {
-            return None;
+        let mut max = match self.exprs[form.base] {
+            Expr::Constant(max) => max,
+            Expr::Shr(_, n) => u32::MAX >> n,
+            Expr::And(_, mask) => mask,
+            _ => return None,
         };
         for &(var, k) in &form.terms {
             let (Var::Bounded(m), Expr::Constant(k)) = (&self.vars[var], self.exprs[k]) else {
@@ -893,6 +900,23 @@ impl Builder<'_> {
                 };
                 self.bounded(max)
             }
+            Alu::And
+                if a.invariant().is_some() && b.invariant().is_some() && self.rows.is_none() =>
+            {
+                let (x, y) = (a.base, b.base);
+                match (self.exprs[x], self.exprs[y]) {
+                    (Expr::Constant(x), Expr::Constant(y)) => self.imm(x & y),
+                    (_, Expr::Constant(mask)) => {
+                        let id = self.expr(Expr::And(x, mask));
+                        self.form(id)
+                    }
+                    (Expr::Constant(mask), _) => {
+                        let id = self.expr(Expr::And(y, mask));
+                        self.form(id)
+                    }
+                    _ => return None,
+                }
+            }
             Alu::Or if a.invariant().zip(b.invariant()).is_none() => {
                 let max = self.bound(&a)?.checked_add(self.bound(&b)?)?;
                 self.bounded(max)
@@ -1034,12 +1058,28 @@ impl Builder<'_> {
                         let k = self.constant(1u32 << n);
                         Some(self.scale(a, k))
                     }
+                    // Row entries evaluate only the original expressions.
+                    (ShiftKind::Shr, Some(a), Some(n))
+                        if n != 0 && a.invariant().is_some() && self.rows.is_none() =>
+                    {
+                        Some(match self.exprs[a.base] {
+                            Expr::Constant(c) => self.imm(c >> n),
+                            _ => {
+                                let id = self.expr(Expr::Shr(a.base, n));
+                                self.form(id)
+                            }
+                        })
+                    }
                     (ShiftKind::Shr, a, Some(n)) if n != 0 => {
                         let max = a.and_then(|a| self.bound(&a)).unwrap_or(u32::MAX);
                         Some(self.bounded(max >> n))
                     }
                     _ => None,
                 };
+                // A nonzero count sets ZF from the result.
+                if count.is_some_and(|n| n != 0) {
+                    state.test = value.clone().map(Test::Zero);
+                }
                 self.put(state, dst, value, record)?;
             }
             Op::Cdq => {
@@ -1966,6 +2006,8 @@ fn observe_expr(exprs: &[Expr], regs: &[u32; 8], id: ExprId) -> Option<u32> {
             Expr::Mul(a, b) => values[a].zip(values[b]).map(|(a, b)| a.wrapping_mul(b)),
             Expr::Neg(a) => values[a].map(u32::wrapping_neg),
             Expr::SignTrip(a, shift) => values[a].map(|a| sign_trip(a, shift)),
+            Expr::Shr(a, n) => values[a].map(|a| a >> n),
+            Expr::And(a, mask) => values[a].map(|a| a & mask),
         };
         values.push(value);
     }
@@ -2901,6 +2943,8 @@ impl Proof {
                 .wrapping_mul(self.value(b, cpu, scratch, read)?),
             Expr::Neg(a) => self.value(a, cpu, scratch, read)?.wrapping_neg(),
             Expr::SignTrip(a, shift) => sign_trip(self.value(a, cpu, scratch, read)?, shift),
+            Expr::Shr(a, n) => self.value(a, cpu, scratch, read)? >> n,
+            Expr::And(a, mask) => self.value(a, cpu, scratch, read)? & mask,
         };
         scratch.values[id] = Some(value);
         Some(value)
