@@ -3126,10 +3126,31 @@ impl Translator<'_> {
     /// x16, x17, d0 and d1.
     fn x87_fetch(&mut self, r: usize, n: u8, narrow: bool, fail: Label) {
         if let Some(x87) = self.x87_stubs() {
+            // A pending pair loads inline; the stub converts the rest.
+            let (extended, done) = (self.asm.label(), self.asm.label());
+            self.emit_all(&[
+                add_imm(W, X16, X15, r as u32, false),
+                and_imm(W, X16, X16, 7),
+                ldr(W, X17, X5, runtime::X87_PENDING),
+                shiftv(W, Shift::Lsr, X17, X17, X16),
+            ]);
+            self.asm.tbz(false, X17, 0, extended);
+            self.emit_all(&[
+                add_imm(X, X17, X5, runtime::X87_PAIRS, false),
+                add(X, X17, X17, X16, Lsl, 4),
+                vldr(VMem::Q, v(n), X17, 0),
+            ]);
+            if narrow {
+                self.emit_all(&[vumov(3, X16, v(n), 1), lsl_imm(X, X16, X16, 1)]);
+                self.asm.cbz(X, true, X16, fail);
+            }
+            self.asm.b(done);
+            self.asm.bind(extended);
             self.emit_all(&[movz(W, X0, r as u16, 0), movz(W, X2, u16::from(narrow), 0)]);
             self.far_call(x87.fetch);
             self.asm.cbz(W, true, X0, fail);
             self.emit(vmov(true, v(n), V0));
+            self.asm.bind(done);
             return;
         }
         self.x87_slot(r);
@@ -3212,10 +3233,16 @@ impl Translator<'_> {
     /// Stores `model` with status word `status` into `CpuState`; uses x0
     /// to x2, x16, x17, d0 and d1, and x3 for shared cold bodies.
     pub(super) fn x87_publish(&mut self, model: Model, status: Reg) {
+        self.x87_publish_at(model, status, false);
+    }
+
+    /// As `x87_publish`; a `hot` site writes its pairs, tags and pending
+    /// set inline instead of calling a stub for each slot.
+    fn x87_publish_at(&mut self, model: Model, status: Reg, hot: bool) {
         if model.status_recipe != StatusRecipe::Materialized {
             self.emit_materialize_status_recipe(model.status_recipe, status);
         }
-        if let Some(x87) = self.x87_stubs() {
+        if let Some(x87) = self.x87_stubs().filter(|_| !hot) {
             // Each written slot calls the entry of its host register, narrow
             // when its low lane is known zero; empty slots set their tags.
             let mut free = 0u32;
@@ -3291,12 +3318,31 @@ impl Translator<'_> {
         }
     }
 
-    /// The stack, tags and status part, using x3 only as its cold return address.
+    /// The stack, tags and status part, using x3 only as its cold return
+    /// address. With shared stubs the stack is left as pending pairs.
     fn x87_publish_state(&mut self, model: Model, status: Reg) {
+        let pairs = self.x87_stubs().is_some();
+        let mut pending = 0u16;
         for (r, slot) in model.slots.iter().enumerate() {
             if let Slot::Dirty(n) | Slot::Freed(Some(n)) = *slot {
-                self.x87_store_slot(r, n);
+                if pairs {
+                    self.x87_store_pair(r, n, model.narrow & (1 << n) != 0);
+                    pending |= 1 << r;
+                } else {
+                    self.x87_store_slot(r, n);
+                }
             }
+        }
+        if pending != 0 {
+            // Rotate the slots from TOP at entry to physical registers.
+            self.emit_all(&[
+                movz(W, X0, pending | pending << 8, 0),
+                shiftv(W, Shift::Lsl, X0, X0, X15),
+                ubfx(W, X0, X0, 8, 8),
+                ldr(W, X16, X5, runtime::X87_PENDING),
+                orr(W, X16, X16, X0, Lsl, 0),
+                str(W, X16, X5, runtime::X87_PENDING),
+            ]);
         }
         if model
             .slots
@@ -3347,6 +3393,22 @@ impl Translator<'_> {
         ]);
     }
 
+    /// Stores host register `n` as the pair of the register `r` past TOP at
+    /// entry, without marking it pending; uses x16 and x17.
+    fn x87_store_pair(&mut self, r: usize, n: u8, narrow: bool) {
+        self.emit_all(&[
+            add_imm(W, X16, X15, r as u32, false),
+            and_imm(W, X16, X16, 7),
+            add_imm(X, X17, X5, runtime::X87_PAIRS, false),
+            add(X, X17, X17, X16, Lsl, 4),
+        ]);
+        if narrow {
+            self.emit_all(&[vstr(VMem::D, v(n), X17, 0), str(X, Reg::ZR, X17, 8)]);
+        } else {
+            self.emit(vstr(VMem::Q, v(n), X17, 0));
+        }
+    }
+
     /// Stores host register `n` to physical register `r` and its MMX
     /// alias, leaving the tag; uses x0, x1, x16, x17, d0 and d1.
     fn x87_store_slot(&mut self, r: usize, n: u8) {
@@ -3364,7 +3426,7 @@ impl Translator<'_> {
     fn x87_close(&mut self) {
         let model = self.x87.model;
         self.remark(Part::X87Publish);
-        self.x87_publish(model, X13);
+        self.x87_publish_at(model, X13, true);
         self.emit(msr_nzcv(X4));
         let keep_xmm = self.tier1;
         if keep_xmm {

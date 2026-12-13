@@ -55,8 +55,8 @@ pub struct X87Stubs {
     /// Returns `W0 = 0` on success, `1` on failure.
     /// Clobbers: X0, X16, X17, V0, V1, LR.
     pub pair_from_extended: usize,
-    /// Fetch physical register `(W15 + W0) & 7` with `W2 = narrow` into `V0`:
-    /// its pending pair, or its extended value converted.
+    /// Fetch physical register `(W15 + W0) & 7` with `W2 = narrow` into `V0`,
+    /// converting its extended value; callers load a pending pair inline.
     /// Returns `W0 = 0` on success, `1` on failure.
     /// Clobbers: X0, X1, X16, X17, V0, V1, LR.
     pub fetch: usize,
@@ -350,19 +350,10 @@ fn pending_pair(asm: &mut Asm, extended: Label) {
 }
 
 fn emit_fetch(asm: &mut Asm, labels: FromExtended) {
-    let (resident_zero, outside, extended) = (asm.label(), asm.label(), asm.label());
-    asm.emit_all(&[add(W, X16, X15, X0, Lsl, 0), and_imm(W, X16, X16, 7)]);
-    // A pending pair is held as published: its tag already agrees.
-    pending_pair(asm, extended);
-    asm.emit(vldr(VMem::Q, V0, X17, 0));
-    let wide = asm.label();
-    asm.cbz(W, false, X2, wide);
-    asm.emit_all(&[vumov(3, X16, V0, 1), lsl_imm(X, X16, X16, 1)]);
-    asm.cbz(X, true, X16, labels.fail);
-    asm.bind(wide);
-    asm.emit_all(&[movz(W, X0, 0, 0), ret(Reg::LR)]);
-    asm.bind(extended);
+    let (resident_zero, outside) = (asm.label(), asm.label());
     asm.emit_all(&[
+        add(W, X16, X15, X0, Lsl, 0),
+        and_imm(W, X16, X16, 7),
         add_imm(X, X17, X5, runtime::X87_REGS, false),
         add(X, X17, X17, X16, Lsl, 3),
         add(X, X17, X17, X16, Lsl, 1),
