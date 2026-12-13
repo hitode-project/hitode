@@ -3,8 +3,10 @@
 //! A backward liveness pass over the structured body, by register lane. An
 //! instruction stays when it writes a live lane or has an effect beyond its
 //! registers. A branch, loop or switch stays when anything inside it stays;
-//! a loop or switch that stays also keeps its exits. Loops reach a fixed
-//! point, and a loop or switch found to stay restarts the pass with it kept.
+//! a loop or switch that stays also keeps its exits. Liveness follows every
+//! exit, kept or not, so a loop left only through a branch finds what its
+//! exits need. Loops reach a fixed point, and a loop or switch found to stay
+//! restarts the pass with it kept.
 //! Removing a loop can let a run complete that the full program would end
 //! at the execution limit.
 
@@ -185,9 +187,10 @@ impl Pass<'_> {
                         }
                         None => (live.clone(), None, false),
                     };
+                    // Exits inside carry liveness even where the branch goes.
+                    taken.union(&other);
+                    live = taken;
                     (a || r).then(|| {
-                        taken.union(&other);
-                        live = taken;
                         read_sources(test, &mut live);
                         Statement::If {
                             test: test.clone(),
@@ -241,9 +244,9 @@ impl Pass<'_> {
                         });
                     }
                     self.stay(id, inside);
+                    live = entry;
                     inside.then(|| {
                         kept_cases.reverse();
-                        live = entry;
                         read_operand(selector, &mut live);
                         Statement::Switch {
                             selector: selector.clone(),
@@ -346,5 +349,143 @@ impl Pass<'_> {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::ir::interpreter::{self, Inputs, NoTextures, Registers};
+
+    fn operand(register: Register, index: u64, components: Components) -> Operand {
+        Operand {
+            value: OperandValue::Register {
+                register,
+                indices: vec![Index::Direct(index)],
+            },
+            components,
+            modifier: Modifier::None,
+            precision: Precision::Default,
+            non_uniform: false,
+        }
+    }
+
+    fn execute(opcode: Opcode, destinations: Vec<Operand>, sources: Vec<Operand>) -> Instruction {
+        Instruction {
+            opcode,
+            destinations,
+            sources,
+            saturate: false,
+            test_nonzero: true,
+            precise: 0,
+            controls: 0,
+            resource: Default::default(),
+            interface_function: None,
+            flush_inputs: false,
+            flush_outputs: false,
+        }
+    }
+
+    fn immediate(value: u32) -> Operand {
+        Operand {
+            value: OperandValue::Immediate([value; 4]),
+            components: Components::Mask(15),
+            modifier: Modifier::None,
+            precision: Precision::Default,
+            non_uniform: false,
+        }
+    }
+
+    /// `r[n] = v[n]; loop { if r[n].x >= 4 break; r[n].x += 1 } o[n] = r[n]`.
+    fn counting(n: u64) -> Vec<Statement> {
+        let x = |register| operand(register, n, Components::Select(0));
+        let all = |register| operand(register, n, Components::Mask(15));
+        let test = operand(Register::Temp, 2, Components::Select(0));
+        vec![
+            Statement::Execute(execute(
+                Opcode::Mov,
+                vec![all(Register::Temp)],
+                vec![all(Register::Input)],
+            )),
+            Statement::Loop(vec![
+                Statement::Execute(execute(
+                    Opcode::Ige,
+                    vec![operand(Register::Temp, 2, Components::Mask(1))],
+                    vec![x(Register::Temp), immediate(4)],
+                )),
+                Statement::If {
+                    test: execute(Opcode::If, vec![], vec![test]),
+                    accept: vec![Statement::Execute(execute(Opcode::Break, vec![], vec![]))],
+                    reject: None,
+                },
+                Statement::Execute(execute(
+                    Opcode::Iadd,
+                    vec![operand(Register::Temp, n, Components::Mask(1))],
+                    vec![x(Register::Temp), immediate(1)],
+                )),
+            ]),
+            Statement::Execute(execute(
+                Opcode::Mov,
+                vec![all(Register::Output)],
+                vec![all(Register::Temp)],
+            )),
+        ]
+    }
+
+    fn loops(block: &[Statement]) -> usize {
+        block
+            .iter()
+            .map(|s| match s {
+                Statement::Loop(body) => 1 + loops(body),
+                Statement::If { accept, .. } => loops(accept),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    // spec: GFX-REC-4
+    #[test]
+    fn a_loop_left_only_through_a_branch_stays_when_an_output_reads_it() {
+        let mut body = vec![Statement::Declare(Declaration {
+            opcode: Opcode::DclTemps,
+            operand: None,
+            controls: 0,
+            data: vec![3],
+            binding: None,
+            interpolation: None,
+        })];
+        body.extend(counting(0));
+        body.extend(counting(1));
+        let module = Module {
+            stage: Stage::Vertex,
+            model: Model::Sm40,
+            signatures: Signatures::default(),
+            body,
+            feature_flags: 0,
+            statistics: Vec::new(),
+            reflection: None,
+        };
+        let sliced = slice(&module, &[0]);
+        assert_eq!(loops(&sliced.body), 1);
+        let inputs = Inputs {
+            registers: Registers::from([
+                ((Register::Input, 0), [1; 4]),
+                ((Register::Input, 1), [2; 4]),
+            ]),
+        };
+        let run = |m: &Module| {
+            interpreter::run(
+                m,
+                &inputs,
+                &interpreter::Constants::default(),
+                &mut NoTextures,
+            )
+            .unwrap()
+        };
+        let (whole, placed) = (run(&module), run(&sliced));
+        let output = |o: &interpreter::Outputs, n| o.registers.get(&(Register::Output, n)).copied();
+        assert_eq!(output(&placed, 0), Some([4, 1, 1, 1]));
+        assert_eq!(output(&placed, 0), output(&whole, 0));
+        assert_eq!(output(&placed, 1), None);
     }
 }

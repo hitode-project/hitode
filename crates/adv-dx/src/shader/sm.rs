@@ -2362,8 +2362,9 @@ impl Sampler for NoTextures {
 #[derive(Clone, Debug)]
 pub struct Program {
     prepared: ir::interpreter::Prepared,
-    /// Only the statements the position and point size depend on.
-    placement: ir::interpreter::Prepared,
+    /// Only the statements the position and point size depend on, for a
+    /// program that writes either.
+    placement: Option<ir::interpreter::Prepared>,
     inputs: Vec<u32>,
     fields: Vec<Field>,
 }
@@ -2492,7 +2493,10 @@ impl Program {
             .collect();
         Ok(Self {
             prepared: prepare(&lowered.module)?,
-            placement: prepare(&ir::passes::slice(&lowered.module, &placement))?,
+            placement: match placement.is_empty() {
+                true => None,
+                false => Some(prepare(&ir::passes::slice(&lowered.module, &placement))?),
+            },
             inputs: lowered.inputs,
             fields: lowered.fields,
         })
@@ -2528,7 +2532,8 @@ impl Program {
         sampler: &mut dyn Sampler,
         scratch: &mut Scratch,
     ) -> Result<Outputs, Error> {
-        self.execute(&self.placement, input, constants, sampler, scratch)
+        let prepared = self.placement.as_ref().unwrap_or(&self.prepared);
+        self.execute(prepared, input, constants, sampler, scratch)
     }
 
     fn execute<C: ConstantSource + ?Sized>(
