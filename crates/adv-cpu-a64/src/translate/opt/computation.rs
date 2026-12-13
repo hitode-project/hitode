@@ -889,32 +889,37 @@ impl Builder<'_> {
             Alu::Add => self.plus(a, b),
             Alu::Sub => self.minus(a, b),
             Alu::Xor if a == b => self.form(self.zero),
-            // a & b <= min(a, b) and a | b <= a + b for unsigned values.
-            Alu::And
-                if self.bound(&a).or(self.bound(&b)).is_some()
-                    && a.invariant().zip(b.invariant()).is_none() =>
-            {
-                let max = match (self.bound(&a), self.bound(&b)) {
-                    (Some(x), Some(y)) => x.min(y),
-                    (x, y) => x.or(y)?,
+            // Invariant masks stay expressions outside row proofs, whose row
+            // entries evaluate only the original ones; a & b <= min(a, b) and
+            // a | b <= a + b for unsigned values.
+            Alu::And => {
+                let folded = match (a.invariant(), b.invariant()) {
+                    (Some(x), Some(y)) => match (self.exprs[x], self.exprs[y]) {
+                        (Expr::Constant(x), Expr::Constant(y)) => Some(self.imm(x & y)),
+                        (_, Expr::Constant(mask)) | (Expr::Constant(mask), _)
+                            if self.rows.is_none() =>
+                        {
+                            let value = if matches!(self.exprs[y], Expr::Constant(_)) {
+                                x
+                            } else {
+                                y
+                            };
+                            let id = self.expr(Expr::And(value, mask));
+                            Some(self.form(id))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
                 };
-                self.bounded(max)
-            }
-            Alu::And
-                if a.invariant().is_some() && b.invariant().is_some() && self.rows.is_none() =>
-            {
-                let (x, y) = (a.base, b.base);
-                match (self.exprs[x], self.exprs[y]) {
-                    (Expr::Constant(x), Expr::Constant(y)) => self.imm(x & y),
-                    (_, Expr::Constant(mask)) => {
-                        let id = self.expr(Expr::And(x, mask));
-                        self.form(id)
+                match folded {
+                    Some(value) => value,
+                    None => {
+                        let max = match (self.bound(&a), self.bound(&b)) {
+                            (Some(x), Some(y)) => x.min(y),
+                            (x, y) => x.or(y)?,
+                        };
+                        self.bounded(max)
                     }
-                    (Expr::Constant(mask), _) => {
-                        let id = self.expr(Expr::And(y, mask));
-                        self.form(id)
-                    }
-                    _ => return None,
                 }
             }
             Alu::Or if a.invariant().zip(b.invariant()).is_none() => {
@@ -928,7 +933,6 @@ impl Builder<'_> {
                     return None;
                 };
                 self.imm(match op {
-                    Alu::And => a & b,
                     Alu::Or => a | b,
                     Alu::Xor => a ^ b,
                     _ => return None,
@@ -3361,6 +3365,35 @@ pub(crate) mod tests {
                 .is_none_or(|proof| proof.evaluate(&cpu, &mut scratch, read).is_none()),
             "a sign-extended index is unbounded"
         );
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn bounds_a_masked_invariant_masked_again() {
+        let proof = Proof::build(&trace(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.mov(ebx, edx).unwrap();
+            a.and(ebx, 7).unwrap();
+            a.and(ebx, esi).unwrap();
+            a.mov(byte_ptr(ecx + ebx), al).unwrap();
+            a.add(ecx, 1).unwrap();
+            a.sub(dword_ptr(esp + 8), 1).unwrap();
+            a.jne(top).unwrap();
+            a.int3().unwrap();
+        }))
+        .expect("masked offset proof");
+        let mut cpu = CpuState::default();
+        cpu.regs[1] = OUTPUT;
+        cpu.regs[2] = 0x1234_5677;
+        cpu.regs[4] = FRAME;
+        cpu.regs[6] = u32::MAX;
+        let mut scratch = Evaluation::default();
+        let ranges = proof
+            .evaluate(&cpu, &mut scratch, |addr| (addr == FRAME + 8).then_some(3))
+            .unwrap();
+        // Three bytes at offsets of at most seven.
+        assert!(ranges.contains(&range(OUTPUT, 3 + 7, true)));
     }
 
     // spec: A64-TR-9
