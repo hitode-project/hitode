@@ -613,21 +613,32 @@ pub fn on_device_connected(id: String, name: String, style: GamepadStyle) {
     emit_state(&snapshot);
 }
 
-/// Unregisters a disconnected controller and releases any held outputs it owned.
+/// Unregisters a disconnected controller and releases any held outputs it
+/// owned. Losing the last controller during play opens the pause menu, as a
+/// console does, so the game does not run on with nobody able to steer it.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 pub fn on_device_disconnected(id: &str) {
     let Some(mutex) = RUNTIME.get() else {
         return;
     };
-    let (outputs, snapshot) = {
+    let (outputs, snapshot, lost_last) = {
         let mut rt = mutex.lock().unwrap();
+        let was_connected = rt.connected.iter().any(|x| x == id);
         rt.connected.retain(|x| x != id);
         rt.start_select.remove(id);
         let outputs = rt.engine.disconnect_device(id);
-        (outputs, rt.snapshot())
+        let lost_last = was_connected && rt.connected.is_empty();
+        (outputs, rt.snapshot(), lost_last)
     };
     dispatch_outputs(outputs);
     emit_state(&snapshot);
+    if lost_last
+        && let (Some(_), false) = crate::game::gamepad_game_state()
+        && let Some(app) = APP.get()
+    {
+        crate::game::wake_overlay_for_gamepad();
+        let _ = app.emit("gamepad_lost", ());
+    }
 }
 
 /// Handles a physical button transition on the host main/UI thread.

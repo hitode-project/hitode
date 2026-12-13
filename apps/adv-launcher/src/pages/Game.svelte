@@ -507,6 +507,10 @@
         savePrefs();
       }
     });
+    // Losing the last controller mid-play pauses, unless something is open.
+    const stopGamepadLost = onHostEvent("gamepad_lost", () => {
+      if (view === "closed" && !textBar && !editingKeys && !editingFrame) openMenu();
+    });
     // A three-finger tap on the game asks for the keyboard.
     const stopKeyboard = onHostEvent("game_keyboard", () => openTextBar());
     const stopDialogs = onHostEvent<GuestDialogSet>("game_dialogs", (value) => (dialogSet = value));
@@ -529,6 +533,7 @@
       if (titleBar) void call("set_title_bar", { title: null }, null).catch(() => {});
       stopPause();
       stopGamepadSys();
+      stopGamepadLost();
       stopKeyboard();
       stopDialogs();
       stopMenu();
