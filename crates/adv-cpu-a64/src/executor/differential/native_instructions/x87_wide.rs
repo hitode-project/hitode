@@ -131,6 +131,67 @@ fn x87_arithmetic_and_compares_take_full_significands_under_every_control() {
     }
 }
 
+// spec: A64F-FP-3
+#[test]
+fn memory_quotients_report_inexact_results_whose_residual_underflows() {
+    // The residual of this quotient lies below the least subnormal: PE and
+    // C1 must still see the inexact, upward rounding.
+    let divisor = (1.0 + 3.0 * 2f64.powi(-28)) * 2f64.powi(-600);
+    let dividend = 1.75 * f64::MIN_POSITIVE;
+    let mut program = fixture(|a| {
+        a.fld(qword_ptr(ebx)).unwrap();
+        a.fdivr(qword_ptr(ebx + 8)).unwrap();
+        a.fnstsw(ax).unwrap();
+        a.fstp(qword_ptr(ebx + 16)).unwrap();
+    });
+    program.data[..8].copy_from_slice(&divisor.to_le_bytes());
+    program.data[8..16].copy_from_slice(&dividend.to_le_bytes());
+    for sticky in [0, 0x20] {
+        program.state.x87.status = sticky;
+        program.state.x87.set_control(0x027f);
+        let config = (Features::default(), false, Checks::Adaptive);
+        let mut native = executor(&program, config, false);
+        let mut oracle = executor(&program, config, true);
+        assert_eq!(
+            native.run(program.stop, 100).unwrap(),
+            oracle.run(program.stop, 100).unwrap()
+        );
+        same(&native, &oracle);
+    }
+}
+
+// spec: A64F-FP-7
+#[test]
+fn fxrstor_replaces_the_pairs_an_x87_run_left_pending() {
+    let mut program = fixture(|a| {
+        a.fld1().unwrap();
+        a.fld(qword_ptr(ebx)).unwrap();
+        a.fmul_2(st0, st1).unwrap();
+        a.fxrstor(ptr(ebx + 0x100)).unwrap();
+        a.fstp(qword_ptr(ebx + 8)).unwrap();
+    });
+    program.data[..8].copy_from_slice(&1.5f64.to_le_bytes());
+    // FCW, FSW with TOP 0, physical register 0 valid, MXCSR, and ST0 = 3.0.
+    let area = &mut program.data[0x100..0x300];
+    area[..2].copy_from_slice(&0x027fu16.to_le_bytes());
+    area[4] = 1;
+    area[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    area[32..40].copy_from_slice(&(3u64 << 62).to_le_bytes());
+    area[40..42].copy_from_slice(&0x4000u16.to_le_bytes());
+    let config = (Features::default(), false, Checks::Adaptive);
+    let mut native = executor(&program, config, false);
+    let mut oracle = executor(&program, config, true);
+    assert_eq!(
+        native.run(program.stop, 100).unwrap(),
+        oracle.run(program.stop, 100).unwrap()
+    );
+    same(&native, &oracle);
+    assert_eq!(
+        native.memory().read(DATA + 8, 8).unwrap(),
+        3f64.to_le_bytes()
+    );
+}
+
 // spec: A64-MEM-7
 #[test]
 fn checked_x87_accesses_complete_and_refuse_without_instruction_helpers() {

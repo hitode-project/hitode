@@ -227,8 +227,16 @@ pub(in super::super) fn entry_facts(trace: &Trace) -> u64 {
         ) {
             mask |= facts::CONTROL;
         }
-        if matches!(x.fast, Fast::Arith { .. } | Fast::Store { .. })
-            && trace.insts.get(index + 1).is_some_and(|next| {
+        // As `pe_candidate`: arithmetic and binary32 stores defer C1, other
+        // stores need it dead before the next instruction.
+        let pe = match x.fast {
+            Fast::Arith { .. }
+            | Fast::Store {
+                width: 4,
+                integer: false,
+                ..
+            } => true,
+            Fast::Store { .. } => trace.insts.get(index + 1).is_some_and(|next| {
                 matches!(
                     next.op,
                     Op::X87(X87 {
@@ -248,38 +256,10 @@ pub(in super::super) fn entry_facts(trace: &Trace) -> u64 {
                         ..
                     })
                 )
-            })
-        {
-            mask |= facts::PE;
-        }
-        // Lazy C1Round also benefits from `facts::PE` when a register-register
-        // arithmetic op is followed later in the trace by another C1 writer.
-        if matches!(
-            x.fast,
-            Fast::Arith {
-                source: Source::St(_),
-                ..
-            }
-        ) && trace.insts[index + 1..].iter().any(|later| {
-            matches!(
-                later.op,
-                Op::X87(X87 {
-                    fast: Fast::Arith { .. }
-                        | Fast::Load(_)
-                        | Fast::Store { .. }
-                        | Fast::StoreSt { .. }
-                        | Fast::Exchange(_)
-                        | Fast::Negate
-                        | Fast::Absolute
-                        | Fast::Constant(_),
-                    ..
-                }) | Op::X87(X87 {
-                    fast: Fast::Compare { .. },
-                    flag_compare: None,
-                    ..
-                })
-            )
-        }) {
+            }),
+            _ => false,
+        };
+        if pe {
             mask |= facts::PE;
         }
         match x.fast {

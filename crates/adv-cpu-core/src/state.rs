@@ -112,12 +112,9 @@ impl X87Pairs {
         let mut sum = mh << 64;
         if lo << 1 != 0 {
             let (ml, el) = parts(lo);
-            let shift = el - base;
-            sum += if shift >= 0 {
-                ml << shift
-            } else {
-                ml >> -shift
-            };
+            // A pair holds an extended value: the low lane's last bit is at
+            // most 63 bits below the high lane's first.
+            sum += ml << (el - base);
         }
         let magnitude = sum.unsigned_abs();
         let top = 127 - magnitude.leading_zeros() as i32;
@@ -293,6 +290,13 @@ impl CpuState {
         } else {
             self.mmx[n]
         }
+    }
+    /// Replaces the whole x87 state: pending pairs and MMX writes give way.
+    pub fn replace_x87(&mut self, x87: &X87State) {
+        self.x87.clone_from(x87);
+        self.mmx_mode = 0;
+        self.x87_pairs.pending = 0;
+        self.mmx = self.x87.regs.map(X87Register::significand);
     }
     /// Refresh the native MMX cache after restoring or editing canonical x87 state.
     pub fn refresh_mmx(&mut self) {

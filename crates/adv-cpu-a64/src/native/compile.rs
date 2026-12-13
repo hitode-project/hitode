@@ -120,6 +120,8 @@ pub(crate) fn translate<'r>(
     work.unit
         .build(memory, eip, stops, host, redirect, !work.cold);
     work.unit.prepare_regions(memory, admit);
+    // As the owner, which keys a unit only by the facts it reads.
+    let pe = pe && work.unit.fact_mask() & crate::facts::PE != 0;
     jit::lower_unit(
         &mut work.code,
         &work.unit,

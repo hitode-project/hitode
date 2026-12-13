@@ -750,7 +750,8 @@ impl Translator<'_> {
         let s = match source {
             Source::St(i) => self.operand(i),
             source => {
-                self.memory_operand(source, V1, None, bail);
+                // In the range of the values a run holds, so that error terms stay exact.
+                self.memory_bounded(source, V1, (LOW, SPAN), false, bail);
                 let f32_exact = matches!(source, Source::F32 | Source::I16);
                 Operand {
                     high: V1,

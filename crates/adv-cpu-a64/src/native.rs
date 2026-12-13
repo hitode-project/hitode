@@ -438,9 +438,9 @@ unsafe extern "C" fn value(runtime: *mut Runtime, index: u32) -> u32 {
         && !x87.restore_fx
     {
         // SAFETY: generated code publishes the x87 sub-state before calling,
-        // leaving the pairs of x87 runs pending.
+        // leaving the pairs of x87 runs and MMX writes pending.
         let cpu = unsafe { &mut *runtime.cpu };
-        cpu.commit_pairs();
+        cpu.commit_mmx();
         runtime.value_frame.x87.clone_from(&cpu.x87);
     }
     match operation.evaluate(&mut runtime.value_frame) {
@@ -451,8 +451,8 @@ unsafe extern "C" fn value(runtime: *mut Runtime, index: u32) -> u32 {
                 }
                 // SAFETY: the run owns the CPU through its value call.
                 let cpu = unsafe { &mut *runtime.cpu };
-                cpu.x87.clone_from(&runtime.value_frame.x87);
-                cpu.refresh_mmx();
+                // The result replaces pairs and MMX writes the call left pending.
+                cpu.replace_x87(&runtime.value_frame.x87);
                 if x87.restore_fx {
                     cpu.xmm = runtime.value_frame.xmm;
                     cpu.mxcsr = runtime.value_frame.mxcsr;
