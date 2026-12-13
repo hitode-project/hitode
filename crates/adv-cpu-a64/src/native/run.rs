@@ -1363,7 +1363,9 @@ impl Native {
     }
 
     fn restore_resident_retry(&mut self, eip: u32) {
-        let period = self.plans.resident(eip).unwrap().retry_period();
+        let head = self.plans.resident_mut(eip).unwrap();
+        head.reject_append();
+        let period = head.retry_period();
         self.code.publish_resident(eip, period);
         self.code.sync();
     }

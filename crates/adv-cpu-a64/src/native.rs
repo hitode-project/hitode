@@ -2969,6 +2969,8 @@ mod tests {
             native.code.cache.word(version.miss),
             store::branch(version.miss, version.retry)
         );
+        // Each rejection doubled the period the tail counts down.
+        assert!(version.slot.retry.get() > plan::MISSES);
 
         let before = native.diagnostics.resident_entries;
         for _ in 0..32 {
