@@ -887,6 +887,7 @@ impl Engine for Cpu {
     }
 
     fn report_fields(&self) -> String {
+        crate::jit_map::flush();
         let stats = &self.inner.stats;
         let forms = |which| {
             self.inner
