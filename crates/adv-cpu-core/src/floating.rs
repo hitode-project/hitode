@@ -308,6 +308,7 @@ enum Snapshot {
         eax: u32,
         flags: u32,
         mmx_mode: u32,
+        pairs: crate::X87Pairs,
     },
     Full(CpuState),
 }
@@ -320,6 +321,7 @@ impl Snapshot {
                 eax: state.regs[0],
                 flags: state.eflags,
                 mmx_mode: state.mmx_mode,
+                pairs: state.x87_pairs,
             }
         } else {
             Self::Full(state.clone())
@@ -333,11 +335,13 @@ impl Snapshot {
                 eax,
                 flags,
                 mmx_mode,
+                pairs,
             } => {
                 state.x87 = floating;
                 state.regs[0] = eax;
                 state.eflags = flags;
                 state.mmx_mode = mmx_mode;
+                state.x87_pairs = pairs;
             }
             Self::Full(original) => *state = original,
         }
@@ -595,6 +599,7 @@ fn reg_index(r: R) -> Option<usize> {
 pub unsafe extern "C" fn x87_leaf(state: *mut CpuState, code: u32, pc: u32, opcode: u32) -> u32 {
     // SAFETY: the translated run owns this CPU image for the call.
     let state = unsafe { &mut *state };
+    state.commit_pairs();
     let before = state.x87.clone();
     let mut instruction = Instruction::default();
     instruction.set_code(iced_x86::Code::try_from(code as usize).unwrap());

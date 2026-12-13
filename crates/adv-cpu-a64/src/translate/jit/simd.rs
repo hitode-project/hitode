@@ -401,6 +401,11 @@ impl Translator<'_> {
         // A register it also writes is only published once written.
         let (reads, writes) = simd.footprint();
         let loads = reads as u8 & !self.vector.mmx;
+        if loads & writes as u8 != 0 {
+            // Their MMX cache is read as it stands.
+            self.cpu();
+            self.commit_pairs(loads & writes as u8);
+        }
         self.aliased |= loads & writes as u8;
         for n in 0..8 {
             if loads & !writes as u8 & 1 << n != 0 {
@@ -2901,6 +2906,7 @@ impl Translator<'_> {
     fn mmx_aliased(&mut self, n: u8) {
         self.aliased |= 1 << n;
         self.cpu();
+        self.commit_pairs(1 << n);
         let mut owner_alias = self.tier1;
         #[cfg(native)]
         {
@@ -3187,6 +3193,15 @@ impl Translator<'_> {
             self.emit(add_imm(X, super::X4, super::X3, x87, false));
             self.emit(vstr(VMem::D, v, super::X4, 0));
             self.emit(strh(super::X0, super::X4, 8));
+        }
+        if dirty & 0xff != 0 && self.x87_stubs().is_some() {
+            // The MMX value replaces any pair an x87 run left pending.
+            self.emit_all(&[
+                movz(W, super::X4, dirty & 0xff, 0),
+                ldr(W, super::X0, super::X3, runtime::X87_PENDING),
+                bic(W, super::X0, super::X0, super::X4, Shift::Lsl, 0),
+                str(W, super::X0, super::X3, runtime::X87_PENDING),
+            ]);
         }
         if dirty >> 8 != 0 {
             self.emit(add_imm(X, super::X4, super::X3, runtime::XMM, false));

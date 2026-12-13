@@ -1864,3 +1864,29 @@ fn approximate_instructions_match_interpreter_across_all_buckets_and_edge_cases(
         }
     }
 }
+
+// spec: A64F-FP-7
+#[test]
+fn mmx_reads_pairs_x87_runs_leave_pending() {
+    // The run leaves R6 dirty and R5 freed as pending pairs; MMX then reads
+    // R6 as a written operand and R5 as a source.
+    let mut p = fixture(|a| {
+        a.fld1().unwrap();
+        a.fld1().unwrap();
+        a.faddp(st1, st0).unwrap();
+        a.nop().unwrap();
+        a.paddw(mm6, mm5).unwrap();
+        a.paddw(mm2, mm7).unwrap();
+        a.emms().unwrap();
+    });
+    p.state.x87.push(adv_cpu_core::X87Register::from_parts(
+        0xc000000000000000,
+        0x3fff,
+    ));
+    p.state.refresh_mmx();
+    for config in rotated(&mut 0, 4) {
+        for budget in [1, 2, 3, 4, 5, 100] {
+            check(&p, config, budget, false);
+        }
+    }
+}

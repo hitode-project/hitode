@@ -46,16 +46,29 @@ impl Emitter<'_> {
         delay_frames: bool,
     ) {
         self.asm.emit(ldr(X, CPU, RT, CPU_PTR));
-        key.guard_mmx(
-            &mut self.asm,
-            CPU,
-            true,
-            if self.resident {
-                self.mmx_miss.unwrap_or(miss)
-            } else {
-                cold
-            },
-        );
+        let mmx_miss = if self.resident {
+            self.mmx_miss.unwrap_or(miss)
+        } else {
+            cold
+        };
+        key.guard_mmx(&mut self.asm, CPU, true, mmx_miss);
+        // MMX registers a form reads or writes hold no pending x87 pair.
+        let mmx = entry.iter().fold(0u32, |mask, &source| match source {
+            Source::Mmx(i) => mask | 1 << i,
+            _ => mask,
+        }) | self.func.records.iter().fold(0, |mask, record| {
+            (0..8).fold(mask, |mask, i| {
+                mask | u32::from(record.mmx[i].is_some()) << i
+            })
+        });
+        if mmx != 0 {
+            self.imm(U, u64::from(mmx));
+            self.asm.emit_all(&[
+                ldr(W, T, CPU, runtime::X87_PENDING),
+                and(W, T, T, U, Lsl, 0),
+            ]);
+            self.asm.cbz(W, true, T, mmx_miss);
+        }
         self.asm.emit(ldr(W, T, RT, REP_PENDING));
         self.asm.cbz(W, true, T, cold);
         if self.has_afp && (key.mxcsr_bits().1 & 0x3f != 0 || entry.contains(&Source::Mxcsr)) {
@@ -816,6 +829,18 @@ impl Emitter<'_> {
                 self.binary80(i as u32, value);
                 self.asm.emit(bfi(W, S5, U, 2 * i as u32, 2));
             }
+        }
+        let written = (0..8).fold(0u32, |mask, i| {
+            mask | u32::from(x87.valid >> i & 1 != 0 && x87.stack[i].is_some()) << i
+        });
+        if written != 0 {
+            // The form's values replace pairs pending at its entry.
+            self.imm(U, u64::from(written));
+            self.asm.emit_all(&[
+                ldr(W, T, CPU, runtime::X87_PENDING),
+                bic(W, T, T, U, Lsl, 0),
+                str(W, T, CPU, runtime::X87_PENDING),
+            ]);
         }
         self.asm.emit(strh(S5, CPU, runtime::X87_TAG));
         self.imm(T, u64::from(x87.control));

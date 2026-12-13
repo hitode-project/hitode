@@ -478,6 +478,8 @@ pub(crate) fn materialize(
     cpu: &mut adv_cpu_core::CpuState,
     mut frame: impl FnMut(i32, &[u8]),
 ) -> (u32, u32) {
+    // The record's registers replace the pending pairs the form entered with.
+    cpu.commit_pairs();
     let values = Locations {
         dump,
         spills,

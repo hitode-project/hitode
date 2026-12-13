@@ -220,7 +220,7 @@ fn whole_unit_emission_matches_baseline() {
             "switch" => (48, 0x1b76e4b83d612bcd),
             "loop" => (119, 0x648442f8babf1b84),
             "worker" => (180, 0x39997dede511de73),
-            "resident" => (620, 0x0683f5c5fb293160),
+            "resident" => (620, 0xaf5b1bb47b612f38),
             _ => unreachable!(),
         };
         assert_eq!((words.len(), digest), baseline, "{name}");
@@ -1127,6 +1127,12 @@ impl Harness {
         x87.opcode = read16(offset_of!(X87State, opcode));
         x87.ip = read32(at_x87 + offset_of!(X87State, ip));
         x87.dp = read32(at_x87 + offset_of!(X87State, dp));
+        let at_pairs = offset_of!(CpuState, x87_pairs);
+        let read64 = |at: usize| u64::from_le_bytes(state[at..at + 8].try_into().unwrap());
+        actual.x87_pairs.pairs =
+            std::array::from_fn(|n| [read64(at_pairs + 16 * n), read64(at_pairs + 16 * n + 8)]);
+        actual.x87_pairs.pending = read32(at_pairs + offset_of!(adv_cpu_core::X87Pairs, pending));
+        actual.commit_pairs();
         let exit = Exit::from_raw(self.emu.x(X0) as u32).unwrap();
         let left = self.emu.x(X1);
         (actual, exit, left)

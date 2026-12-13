@@ -437,11 +437,11 @@ unsafe extern "C" fn value(runtime: *mut Runtime, index: u32) -> u32 {
     if let Some(x87) = &x87
         && !x87.restore_fx
     {
-        // SAFETY: generated code publishes the x87 sub-state before calling.
-        runtime
-            .value_frame
-            .x87
-            .clone_from(unsafe { &(*runtime.cpu).x87 });
+        // SAFETY: generated code publishes the x87 sub-state before calling,
+        // leaving the pairs of x87 runs pending.
+        let cpu = unsafe { &mut *runtime.cpu };
+        cpu.commit_pairs();
+        runtime.value_frame.x87.clone_from(&cpu.x87);
     }
     match operation.evaluate(&mut runtime.value_frame) {
         adv_cpu_core::floating::ValueOutcome::Complete => {
@@ -565,6 +565,8 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
     let owner = unsafe { &mut *((*runtime).owner as *mut Owner) };
     let (native, memory) = unsafe { (&mut *owner.native, &mut *owner.memory) };
     let cpu = unsafe { &mut *(*runtime).cpu };
+    // Host calls and probes read and write extended x87 registers.
+    cpu.commit_pairs();
     let pc = site as u32;
     if site >> 62 & 1 != 0 {
         native.diagnostics.probe_calls += 1;

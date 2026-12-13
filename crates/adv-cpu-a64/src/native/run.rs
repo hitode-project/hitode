@@ -207,6 +207,8 @@ impl Native {
         self.runtime.cpu = std::ptr::null_mut();
         self.runtime.owner = 0;
         self.runtime.body.memory = std::ptr::null();
+        // Pairs x87 runs left pending become registers at the executor boundary.
+        cpu.commit_pairs();
         debug_assert_eq!(
             self.runtime.fpsr_owner,
             crate::runtime::FPSR_CLEAN,

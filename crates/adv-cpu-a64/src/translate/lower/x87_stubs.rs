@@ -2,6 +2,9 @@
 //!
 //! Straight-line and cyclic x87 runs emit publication, reload, tag-check,
 //! conversion and value-call sequences on every instruction's cold path.
+//! Publication leaves each register's exact pair pending in `CpuState`;
+//! `commit_pairs` and Rust's `CpuState::commit_mmx` convert pending pairs
+//! before anything else reads the extended registers or MMX aliases.
 //! Placing those sequences once in the process stub block keeps hot paths
 //! unchanged while preventing code-cache blowup in x87-heavy code.
 
@@ -52,7 +55,8 @@ pub struct X87Stubs {
     /// Returns `W0 = 0` on success, `1` on failure.
     /// Clobbers: X0, X16, X17, V0, V1, LR.
     pub pair_from_extended: usize,
-    /// Fetch physical register `(W15 + W0) & 7` with `W2 = narrow` into `V0`.
+    /// Fetch physical register `(W15 + W0) & 7` with `W2 = narrow` into `V0`:
+    /// its pending pair, or its extended value converted.
     /// Returns `W0 = 0` on success, `1` on failure.
     /// Clobbers: X0, X1, X16, X17, V0, V1, LR.
     pub fetch: usize,
@@ -61,10 +65,10 @@ pub struct X87Stubs {
     /// Clobbers: X0, X1, X2, X3, X16, X17, V0, V1, LR.
     pub match_slot: usize,
     /// Publish host register `n` (the index) into the slot `W2 & 7` past
-    /// TOP at entry: its extended value, MMX alias and tag, the tag empty
-    /// when `W2` bit 3 marks the slot freed. The second entry takes a
-    /// register whose low lane is known zero.
-    /// Clobbers: X0, X1, X2, X16, X17, V0, V1.
+    /// TOP at entry: its pending pair and its tag, the tag empty when `W2`
+    /// bit 3 marks the slot freed. The second entry takes a register whose
+    /// low lane is known zero.
+    /// Clobbers: X0, X1, X16, X17, V0.
     pub publish: [[usize; 2]; 8],
     /// Mark empty the slots past TOP at entry whose tag bits `W0` sets.
     /// Clobbers: X0, X16, X17.
@@ -77,6 +81,10 @@ pub struct X87Stubs {
     /// Materialize deferred MMX state using `X5 = CpuState`.
     /// Clobbers: X0, X1, X16, X17, LR.
     pub materialize_mmx: usize,
+    /// Write the pending pairs of `X5 = CpuState` to their extended
+    /// registers and MMX aliases, preserving NZCV.
+    /// Clobbers: X16, X17, LR.
+    pub commit_pairs: usize,
     /// Execute a prepared x87 value call while preserving `V7`, `V16..V31` and
     /// Tier-1 live scalar state.
     /// Inputs: `W1 = helper index`, `W2 = access descriptor` (`0` = None,
@@ -105,6 +113,7 @@ impl X87Stubs {
             free: base + self.free,
             tags: base + self.tags,
             materialize_mmx: base + self.materialize_mmx,
+            commit_pairs: base + self.commit_pairs,
             value_call: base + self.value_call,
         }
     }
@@ -144,6 +153,9 @@ pub(super) fn emit(asm: &mut Asm, fp_boundary: Option<Label>) -> X87Stubs {
     crate::facts::materialize_mmx(asm);
     asm.emit(ret(Reg::LR));
 
+    let commit_pairs = asm.offset();
+    emit_commit_pairs(asm, pair_to_extended_label);
+
     let value_call = asm.offset();
     emit_value_call(asm, fp_boundary);
 
@@ -156,6 +168,7 @@ pub(super) fn emit(asm: &mut Asm, fp_boundary: Option<Label>) -> X87Stubs {
         free,
         tags,
         materialize_mmx,
+        commit_pairs,
         value_call,
     }
 }
@@ -322,11 +335,34 @@ fn emit_pair_from_extended(asm: &mut Asm, labels: FromExtended) {
     asm.emit_all(&[movz(W, X0, 1, 0), ret(Reg::LR)]);
 }
 
-fn emit_fetch(asm: &mut Asm, labels: FromExtended) {
-    let (resident_zero, outside) = (asm.label(), asm.label());
+/// x17 the pair of physical register w16, branching to `extended` unless
+/// it is pending.
+fn pending_pair(asm: &mut Asm, extended: Label) {
     asm.emit_all(&[
-        add(W, X16, X15, X0, Lsl, 0),
-        and_imm(W, X16, X16, 7),
+        ldr(W, X17, X5, runtime::X87_PENDING),
+        shiftv(W, Shift::Lsr, X17, X17, X16),
+    ]);
+    asm.tbz(false, X17, 0, extended);
+    asm.emit_all(&[
+        add_imm(X, X17, X5, runtime::X87_PAIRS, false),
+        add(X, X17, X17, X16, Lsl, 4),
+    ]);
+}
+
+fn emit_fetch(asm: &mut Asm, labels: FromExtended) {
+    let (resident_zero, outside, extended) = (asm.label(), asm.label(), asm.label());
+    asm.emit_all(&[add(W, X16, X15, X0, Lsl, 0), and_imm(W, X16, X16, 7)]);
+    // A pending pair is held as published: its tag already agrees.
+    pending_pair(asm, extended);
+    asm.emit(vldr(VMem::Q, V0, X17, 0));
+    let wide = asm.label();
+    asm.cbz(W, false, X2, wide);
+    asm.emit_all(&[vumov(3, X16, V0, 1), lsl_imm(X, X16, X16, 1)]);
+    asm.cbz(X, true, X16, labels.fail);
+    asm.bind(wide);
+    asm.emit_all(&[movz(W, X0, 0, 0), ret(Reg::LR)]);
+    asm.bind(extended);
+    asm.emit_all(&[
         add_imm(X, X17, X5, runtime::X87_REGS, false),
         add(X, X17, X17, X16, Lsl, 3),
         add(X, X17, X17, X16, Lsl, 1),
@@ -361,7 +397,23 @@ fn emit_fetch(asm: &mut Asm, labels: FromExtended) {
 }
 
 fn emit_match_slot(asm: &mut Asm, pair_to_extended: Label) {
-    let fail = asm.label();
+    let (fail, extended, same) = (asm.label(), asm.label(), asm.label());
+    asm.emit_all(&[add(W, X16, X15, X2, Lsl, 0), and_imm(W, X16, X16, 7)]);
+    pending_pair(asm, extended);
+    // The same high lane, and low lanes equal or both zeros.
+    asm.emit_all(&[
+        ldp(X, Offset, X2, X3, X17, 0),
+        fmov_from_v(X, X0, V0),
+        cmp(X, X0, X2, Lsl, 0),
+    ]);
+    asm.b_cond(Cond::Ne, fail);
+    asm.emit_all(&[vumov(3, X0, V0, 1), cmp(X, X0, X3, Lsl, 0)]);
+    asm.b_cond(Cond::Eq, same);
+    asm.emit_all(&[orr(X, X0, X0, X3, Lsl, 0), lsl_imm(X, X0, X0, 1)]);
+    asm.cbz(X, true, X0, fail);
+    asm.bind(same);
+    asm.emit_all(&[movz(W, X0, 0, 0), ret(Reg::LR)]);
+    asm.bind(extended);
     asm.emit(stp(X, Pre, X2, Reg::LR, SP, -16));
     asm.bl(pair_to_extended);
     asm.emit_all(&[
@@ -383,63 +435,44 @@ fn emit_match_slot(asm: &mut Asm, pair_to_extended: Label) {
     asm.emit_all(&[movz(W, X0, 1, 0), ret(Reg::LR)]);
 }
 
-/// The entries of `X87Stubs::publish`: each moves its register into V0, or
-/// for a narrow one its high lane into X16, and joins the shared
-/// conversion, store and tag update.
+/// The entries of `X87Stubs::publish`: each moves its register into V0,
+/// a narrow one with its low lane zero, and joins the shared store and
+/// tag update.
 fn emit_publish(asm: &mut Asm) -> [[usize; 2]; 8] {
-    let (wide, narrow, store) = (asm.label(), asm.label(), asm.label());
+    let store = asm.label();
     let mut entries = [[0; 2]; 8];
     for (n, entry) in entries.iter_mut().enumerate() {
         let register = VReg::new(24 + n as u8);
         entry[0] = asm.offset();
         asm.emit(vmov(true, V0, register));
-        asm.b(wide);
+        asm.b(store);
         entry[1] = asm.offset();
-        asm.emit(fmov_from_v(X, X16, register));
-        asm.b(narrow);
+        asm.emit_all(&[fmov_from_v(X, X16, register), fmov_to_v(X, V0, X16)]);
+        asm.b(store);
     }
-    asm.bind(wide);
-    emit_pair_to_extended_body(asm, |asm| asm.b(store));
-    // A narrow pair is its high lane: a zero, a normal or an infinity.
-    asm.bind(narrow);
-    let (zero, infinity) = (asm.label(), asm.label());
-    asm.emit(lsl_imm(X, X17, X16, 1));
-    asm.cbz(X, false, X17, zero);
-    asm.emit_all(&[ubfx(X, X17, X16, 52, 11), cmp_imm(W, X17, 2047, false)]);
-    asm.b_cond(Cond::Eq, infinity);
-    asm.emit_all(&[
-        lsl_imm(X, X0, X16, 11),
-        orr_imm(X, X0, X0, 1 << 63),
-        add_imm(W, X1, X17, 15360 >> 12, true),
-        add_imm(W, X1, X1, 15360 & 0xfff, false),
-        lsr_imm(X, X17, X16, 63),
-        orr(W, X1, X1, X17, Lsl, 15),
-    ]);
-    asm.b(store);
-    asm.bind(infinity);
-    extended_infinity(asm);
-    asm.b(store);
-    asm.bind(zero);
-    extended_zero(asm);
-    // Store the value and its MMX alias into the physical register, then
-    // its tag: empty when freed, else 1 for a zero, 2 for an infinity.
+    // Store the pair into the physical register's shadow and mark it
+    // pending, then its tag: empty when freed, else 1 for a zero, 2 for an
+    // infinity.
     asm.bind(store);
     let tagged = asm.label();
     asm.emit_all(&[
         add(W, X16, X15, X2, Lsl, 0),
         and_imm(W, X16, X16, 7),
-        add_imm(X, X17, X5, runtime::X87_REGS, false),
-        add(X, X17, X17, X16, Lsl, 3),
-        add(X, X17, X17, X16, Lsl, 1),
-        str(X, X0, X17, 0),
-        strh(X1, X17, 8),
-        add(X, X17, X5, X16, Lsl, 3),
-        str(X, X0, X17, runtime::MMX),
-        cmp_imm(X, X0, 0, false),
+        add_imm(X, X17, X5, runtime::X87_PAIRS, false),
+        add(X, X17, X17, X16, Lsl, 4),
+        vstr(VMem::Q, V0, X17, 0),
+        movz(W, X0, 1, 0),
+        shiftv(W, Shift::Lsl, X0, X0, X16),
+        ldr(W, X17, X5, runtime::X87_PENDING),
+        orr(W, X17, X17, X0, Lsl, 0),
+        str(W, X17, X5, runtime::X87_PENDING),
+        fmov_from_v(X, X1, V0),
+        lsl_imm(X, X1, X1, 1),
+        cmp_imm(X, X1, 0, false),
         cset(W, X0, Cond::Eq),
-        and_imm(W, X1, X1, 0x7fff),
-        add_imm(W, X1, X1, 1, false),
-        lsr_imm(W, X1, X1, 15),
+        movz(X, X17, 0xffe0, 48),
+        cmp(X, X1, X17, Lsl, 0),
+        cset(W, X1, Cond::Eq),
         orr(W, X0, X0, X1, Lsl, 1),
     ]);
     asm.tbz(false, X2, 3, tagged);
@@ -459,6 +492,51 @@ fn emit_publish(asm: &mut Asm) -> [[usize; 2]; 8] {
     entries
 }
 
+/// Converts each pending pair with the `pair_to_extended` stub, storing the
+/// register and its MMX alias, and clears the pending set. Guest NZCV may
+/// be live at the call, so the stub keeps it.
+fn emit_commit_pairs(asm: &mut Asm, pair_to_extended: Label) {
+    let (head, next) = (asm.label(), asm.label());
+    asm.emit_all(&[
+        stp(X, Pre, X0, X1, SP, -80),
+        stp(X, Offset, X2, X3, SP, 16),
+        stp_v(VSize::Q, Offset, V0, V1, SP, 32),
+        mrs_nzcv(X16),
+        stp(X, Offset, Reg::LR, X16, SP, 64),
+        ldr(W, X2, X5, runtime::X87_PENDING),
+        movz(W, X3, 0, 0),
+    ]);
+    asm.bind(head);
+    asm.tbz(false, X2, 0, next);
+    asm.emit_all(&[
+        add_imm(X, X17, X5, runtime::X87_PAIRS, false),
+        add(X, X17, X17, X3, Lsl, 4),
+        vldr(VMem::Q, V0, X17, 0),
+    ]);
+    asm.bl(pair_to_extended);
+    asm.emit_all(&[
+        add_imm(X, X17, X5, runtime::X87_REGS, false),
+        add(X, X17, X17, X3, Lsl, 3),
+        add(X, X17, X17, X3, Lsl, 1),
+        str(X, X0, X17, 0),
+        strh(X1, X17, 8),
+        add(X, X17, X5, X3, Lsl, 3),
+        str(X, X0, X17, runtime::MMX),
+    ]);
+    asm.bind(next);
+    asm.emit_all(&[lsr_imm(W, X2, X2, 1), add_imm(W, X3, X3, 1, false)]);
+    asm.cbz(W, true, X2, head);
+    asm.emit_all(&[
+        str(W, Reg::ZR, X5, runtime::X87_PENDING),
+        ldp(X, Offset, Reg::LR, X16, SP, 64),
+        msr_nzcv(X16),
+        ldp_v(VSize::Q, Offset, V0, V1, SP, 32),
+        ldp(X, Offset, X2, X3, SP, 16),
+        ldp(X, Post, X0, X1, SP, 80),
+        ret(Reg::LR),
+    ]);
+}
+
 /// Rotates the tag bits in W0 from TOP at entry to physical registers and
 /// marks those registers empty.
 fn emit_free(asm: &mut Asm) {
@@ -475,6 +553,15 @@ fn emit_free(asm: &mut Asm) {
     ]);
 }
 
+/// Branches to `to` when physical register w16 holds a pending pair.
+fn skip_pending(asm: &mut Asm, to: Label) {
+    asm.emit_all(&[
+        ldr(W, X17, X5, runtime::X87_PENDING),
+        shiftv(W, Shift::Lsr, X17, X17, X16),
+    ]);
+    asm.tbz(true, X17, 0, to);
+}
+
 fn emit_tags(asm: &mut Asm) {
     let (loop_head, next, special, fail) = (asm.label(), asm.label(), asm.label(), asm.label());
     asm.emit_all(&[mov(W, X2, X16), mov(W, X1, X0), movz(W, X0, 0, 0)]);
@@ -483,10 +570,11 @@ fn emit_tags(asm: &mut Asm) {
     asm.emit_all(&[lsl_imm(W, X17, X0, 1), shiftv(W, Shift::Lsr, X17, X2, X17)]);
     asm.tbz(true, X17, 1, special);
     asm.tbz(false, X17, 0, next);
-    // Tag 1 (zero) must hold an exact zero payload so publication preserves it.
+    // Tag 1 (zero) must hold an exact zero payload so publication preserves
+    // it. A pending pair was tagged when it was published.
+    asm.emit_all(&[add(W, X16, X15, X0, Lsl, 0), and_imm(W, X16, X16, 7)]);
+    skip_pending(asm, next);
     asm.emit_all(&[
-        add(W, X16, X15, X0, Lsl, 0),
-        and_imm(W, X16, X16, 7),
         add_imm(X, X17, X5, runtime::X87_REGS, false),
         add(X, X17, X17, X16, Lsl, 3),
         add(X, X17, X17, X16, Lsl, 1),
@@ -502,9 +590,9 @@ fn emit_tags(asm: &mut Asm) {
     // Tag 2 (special) is taken for an infinity, tag 3 (empty) never.
     asm.bind(special);
     asm.tbz(true, X17, 0, fail);
+    asm.emit_all(&[add(W, X16, X15, X0, Lsl, 0), and_imm(W, X16, X16, 7)]);
+    skip_pending(asm, next);
     asm.emit_all(&[
-        add(W, X16, X15, X0, Lsl, 0),
-        and_imm(W, X16, X16, 7),
         add_imm(X, X17, X5, runtime::X87_REGS, false),
         add(X, X17, X17, X16, Lsl, 3),
         add(X, X17, X17, X16, Lsl, 1),

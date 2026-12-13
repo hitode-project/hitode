@@ -364,6 +364,7 @@ impl Translator<'_> {
 
     /// Load canonical state for an instruction outside the cache.
     fn x87_state(&mut self, waits: bool, slow: Label) {
+        self.commit_pairs(0xff);
         if self.tier1 && (self.index != 0 || self.facts.mmx() != Some(0)) {
             self.materialize_mmx();
         }

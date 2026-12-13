@@ -255,7 +255,11 @@ fn run(
     };
     let cpu = context.cpu_mut();
     cpu.settle_flags();
-    if code.optimized.as_deref().is_none_or(|o| o.assumed.mmx) || cpu.mmx_mode != 0 {
+    // Computation code reads extended registers, never pending pairs.
+    if code.optimized.as_deref().is_none_or(|o| o.assumed.mmx)
+        || cpu.mmx_mode != 0
+        || cpu.x87_pairs.pending != 0
+    {
         cpu.refresh_mmx();
     }
     let optimized = admit(code, cpu, entry.alias, &mut scratch.params);
