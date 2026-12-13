@@ -85,6 +85,9 @@ pub(super) enum StatusRecipe {
         b: u8,
         r: u8,
     },
+    /// C1 is whether storing narrow `v(reg)` as a binary32 rounded to
+    /// nearest grew its magnitude, with `PE` already set.
+    C1Store { reg: u8 },
     /// C0, C1 (= 0), C2, C3 are the ordered compare result of `v(a)` vs `v(b)`.
     Compare {
         a: u8,
@@ -101,6 +104,7 @@ impl StatusRecipe {
         match self {
             Self::Materialized | Self::C1Zero => 0,
             Self::C1Round { a, b, r, .. } => (1 << a) | (1 << b) | (1 << r),
+            Self::C1Store { reg } => 1 << reg,
             Self::Compare { a, b, .. } => (1 << a) | (1 << b),
         }
     }
@@ -2016,19 +2020,21 @@ impl Translator<'_> {
         unreachable!()
     }
 
+    /// Whether the instruction at `index` drops its inexact tracking when an
+    /// entry guard proves PE: native arithmetic and binary32 stores defer
+    /// C1 as a recipe, other stores need it dead.
     fn pe_candidate(&self, index: usize, fast: Fast, slots: [Known; 8], delta: u8) -> bool {
         self.facts.pe()
-            && (matches!(fast, Fast::Store { .. }) && self.c1_dead_after(index, slots, delta)
-                || matches!(fast, Fast::Arith { .. })
-                    && self.pair_precision()
-                    && (self.c1_dead_after(index, slots, delta)
-                        || matches!(
-                            fast,
-                            Fast::Arith {
-                                source: Source::St(_),
-                                ..
-                            }
-                        )))
+            && match fast {
+                Fast::Arith { .. } => self.pair_precision(),
+                Fast::Store {
+                    width: 4,
+                    integer: false,
+                    ..
+                } => true,
+                Fast::Store { .. } => self.c1_dead_after(index, slots, delta),
+                _ => false,
+            }
     }
 
     /// Whether the C1 that the instruction at `index` computes is dead:
@@ -3107,6 +3113,13 @@ impl Translator<'_> {
             .expect("the plan leaves a register free")
     }
 
+    /// A host register no slot or `taken` refers to, now or before the
+    /// instruction, if one is left.
+    pub(super) fn x87_spare(&self, taken: u8) -> Option<u8> {
+        let busy = self.x87.model.used() | self.x87.reserved | taken;
+        (0..8).find(|n| busy & (1 << n) == 0)
+    }
+
     /// Brings ST(i) into a host register.
     fn x87_materialize(&mut self, i: u8, fail: Label) {
         if self.x87.model.get(i) != Slot::Entry {
@@ -3829,7 +3842,9 @@ impl Translator<'_> {
             StatusRecipe::C1Zero => {
                 self.asm.tbz(true, X13, 9, state_miss);
             }
-            StatusRecipe::C1Round { .. } | StatusRecipe::Compare { .. } => {
+            StatusRecipe::C1Round { .. }
+            | StatusRecipe::C1Store { .. }
+            | StatusRecipe::Compare { .. } => {
                 self.asm.b(state_miss);
             }
         }

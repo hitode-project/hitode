@@ -83,6 +83,8 @@ pub(in super::super) struct Generic {
     dest: u8,
     source: Option<u8>,
     to: u8,
+    /// Whether the run takes C1 from a recipe after the join.
+    deferred: bool,
     /// Whether the run takes the result as narrow.
     narrow: bool,
     /// Whether the run takes the result as 24-bit single-exact.
@@ -208,6 +210,17 @@ impl Translator<'_> {
                     lsr_imm(X, X17, X17, 63),
                     and(W, X17, X17, X0, Lsl, 0),
                     bfi(W, status, X17, 9, 1),
+                ]);
+            }
+            StatusRecipe::C1Store { reg } => {
+                self.emit_all(&[
+                    unary(Unary::Narrow, V2, v(reg)),
+                    unary(Unary::Widen, V2, V2),
+                    unary(Unary::Fabs, V2, V2),
+                    unary(Unary::Fabs, V3, v(reg)),
+                    fcmp(V2, V3),
+                    cset(W, X16, Cond::Gt),
+                    bfi(W, status, X16, 9, 1),
                 ]);
             }
             StatusRecipe::Compare {
@@ -513,6 +526,9 @@ impl Translator<'_> {
             }
             return;
         }
+        // With PE proven, a narrow binary32 store leaves C1 to a recipe.
+        let defer = !skip && self.x87.pe && width == 4 && !integer && self.x87_narrow(n);
+        let skip = skip || defer;
         if skip && (width != 8 || integer || !self.x87_narrow(n)) {
             // Even sticky PE must be masked; for floats the fast result
             // also needs round-to-nearest when the store can lose bits.
@@ -570,7 +586,11 @@ impl Translator<'_> {
             if !skip {
                 self.store_flags(bail);
             }
-            self.x87.model.status_recipe = StatusRecipe::Materialized;
+            self.x87.model.status_recipe = if defer {
+                StatusRecipe::C1Store { reg: n }
+            } else {
+                StatusRecipe::Materialized
+            };
         }
         self.x87_store_access(width);
         if pop {
@@ -742,9 +762,26 @@ impl Translator<'_> {
             }
         };
         let to = self.x87_alloc();
+        let precision = self.facts.control().and_then(precision);
+        // A deferred C1 recomputes from its operands: a memory operand
+        // moves to a free host register the recipe then holds.
+        let s = match self.x87_spare(1 << to) {
+            Some(n)
+                if s.reg.is_none()
+                    && self.x87.pe
+                    && matches!(precision, Some(Precision::Single | Precision::Double)) =>
+            {
+                self.emit(vmov(true, v(n), s.high));
+                Operand {
+                    high: v(n),
+                    reg: Some(n),
+                    ..s
+                }
+            }
+            _ => s,
+        };
         let (label, join) = (self.asm.label(), self.asm.label());
         let (a, b) = if reverse { (s, d) } else { (d, s) };
-        let precision = self.facts.control().and_then(precision);
         let f32_normal = match precision {
             Some(Precision::Single) => self.pair_double(op, a, b, to, label, c1_dead, true),
             Some(Precision::Double) => self.pair_double(op, a, b, to, label, c1_dead, false),
@@ -760,6 +797,8 @@ impl Translator<'_> {
             }
         };
         self.asm.bind(join);
+        let deferred =
+            matches!(self.x87.model.status_recipe, StatusRecipe::C1Round { r, .. } if r == to);
         let narrow = matches!(precision, Some(Precision::Single | Precision::Double));
         let single_exact = precision == Some(Precision::Single);
         self.x87_set(dest, to, narrow, single_exact, f32_normal);
@@ -774,6 +813,7 @@ impl Translator<'_> {
             dest: d.reg.expect("the destination is a register"),
             source: s.reg,
             to,
+            deferred,
             narrow,
             single_exact,
             f32_normal,
@@ -809,7 +849,6 @@ impl Translator<'_> {
         let skip = c1_dead && self.x87.pe;
         let can_defer_c1 = !skip
             && self.x87.pe
-            && self.x87.control_stable
             && a.reg.is_some()
             && b.reg.is_some()
             && a.narrow
@@ -1303,6 +1342,10 @@ impl Translator<'_> {
         self.emit(ldrh(X8, X5, runtime::X87_CONTROL));
         if !self.x87.control_stable {
             self.pair_control();
+            if g.deferred {
+                // The recipe assumes the precision of the fact's control word.
+                self.x87_require_bit(X8, 16, bail);
+            }
         }
         self.asm.b(g.join);
     }
