@@ -65,7 +65,8 @@ pub struct X87Stubs {
     /// Preserves X3..X15 (including X5, X7, X8, X15), X19..X29 and V7..V31.
     /// Clobbers: X0, X1, X2, X16, X17, V0, V1, LR.
     pub publish: usize,
-    /// Check zero-tag payloads for `need.value` in `W0` with rotated tags in `W16`.
+    /// Check zero- and special-tag payloads (zeros and infinities) for
+    /// `need.value` in `W0` with rotated tags in `W16`.
     /// Returns `W0 = 0` on success (preserving `W16`), `1` on failure.
     /// Clobbers: X0, X1, X2, X17, LR (and X16 on failure).
     pub tags: usize,
@@ -103,24 +104,17 @@ pub(super) fn emit(asm: &mut Asm, fp_boundary: Option<Label>) -> X87Stubs {
     let pair_to_extended = asm.offset();
     emit_pair_to_extended(asm);
 
-    let pair_from_extended_nonzero = asm.label();
-    let pair_from_extended_zero = asm.label();
-    let pair_from_extended_fail = asm.label();
+    let from_extended = FromExtended {
+        ranged: asm.label(),
+        outside: asm.label(),
+        zero: asm.label(),
+        fail: asm.label(),
+    };
     let pair_from_extended = asm.offset();
-    emit_pair_from_extended(
-        asm,
-        pair_from_extended_nonzero,
-        pair_from_extended_zero,
-        pair_from_extended_fail,
-    );
+    emit_pair_from_extended(asm, from_extended);
 
     let fetch = asm.offset();
-    emit_fetch(
-        asm,
-        pair_from_extended_nonzero,
-        pair_from_extended_zero,
-        pair_from_extended_fail,
-    );
+    emit_fetch(asm, from_extended);
 
     let match_slot = asm.offset();
     emit_match_slot(asm, pair_to_extended_label);
@@ -151,13 +145,14 @@ pub(super) fn emit(asm: &mut Asm, fp_boundary: Option<Label>) -> X87Stubs {
 }
 
 fn emit_pair_to_extended(asm: &mut Asm) {
-    let (zero, case_a, sign) = (asm.label(), asm.label(), asm.label());
+    let (zero, infinity, case_a, sign) = (asm.label(), asm.label(), asm.label(), asm.label());
     asm.emit_all(&[fmov_from_v(X, X16, V0), lsl_imm(X, X17, X16, 1)]);
     asm.cbz(X, false, X17, zero);
+    asm.emit_all(&[ubfx(X, X17, X16, 52, 11), cmp_imm(W, X17, 2047, false)]);
+    asm.b_cond(Cond::Eq, infinity);
     // Extract the low lane into V1 before overwriting V0 with the scale.
     asm.emit_all(&[
         dup_high(V1, V0),
-        ubfx(X, X17, X16, 52, 11),
         movz(W, X1, 2110, 0),
         sub(W, X1, X1, X17, Lsl, 0),
         lsl_imm(X, X1, X1, 52),
@@ -188,6 +183,14 @@ fn emit_pair_to_extended(asm: &mut Asm) {
         orr(W, X1, X1, X17, Lsl, 15),
         ret(Reg::LR),
     ]);
+    asm.bind(infinity);
+    asm.emit_all(&[
+        movz(X, X0, 0x8000, 48),
+        movz(W, X1, 0x7fff, 0),
+        lsr_imm(X, X17, X16, 63),
+        orr(W, X1, X1, X17, Lsl, 15),
+        ret(Reg::LR),
+    ]);
     asm.bind(zero);
     asm.emit_all(&[
         movz(X, X0, 0, 0),
@@ -197,9 +200,20 @@ fn emit_pair_to_extended(asm: &mut Asm) {
     ]);
 }
 
-fn emit_pair_from_extended(asm: &mut Asm, nonzero: Label, zero: Label, fail: Label) {
-    asm.cbz(X, false, X0, zero);
-    asm.bind(nonzero);
+/// Labels inside the `pair_from_extended` stub that `fetch` enters.
+#[derive(Clone, Copy)]
+struct FromExtended {
+    /// Past the range check, with w17 the exponent less the lowest held.
+    ranged: Label,
+    /// An exponent outside the range: only an infinity passes.
+    outside: Label,
+    zero: Label,
+    fail: Label,
+}
+
+/// x17 the exponent of `x0:x1` less the lowest a run holds, branching to
+/// `fail` for an unnormal and to `outside` beyond the span.
+fn range_check(asm: &mut Asm, fail: Label, outside: Label) {
     asm.emit(and_imm(W, X17, X1, 0x7fff));
     asm.emit(tst_imm(X, X0, 1 << 63));
     asm.b_cond(Cond::Eq, fail);
@@ -209,7 +223,19 @@ fn emit_pair_from_extended(asm: &mut Asm, nonzero: Label, zero: Label, fail: Lab
         sub_imm(W, X17, X17, below & 0xfff, false),
         cmp_imm(W, X17, SPAN, false),
     ]);
-    asm.b_cond(Cond::Hi, fail);
+    asm.b_cond(Cond::Hi, outside);
+}
+
+fn emit_pair_from_extended(asm: &mut Asm, labels: FromExtended) {
+    let FromExtended {
+        ranged,
+        outside,
+        zero,
+        fail,
+    } = labels;
+    asm.cbz(X, false, X0, zero);
+    range_check(asm, fail, outside);
+    asm.bind(ranged);
     asm.emit_all(&[
         add_imm(W, X17, X17, LOW - 63, false),
         lsl_imm(X, X17, X17, 52),
@@ -239,6 +265,21 @@ fn emit_pair_from_extended(asm: &mut Asm, nonzero: Label, zero: Label, fail: Lab
         movz(W, X0, 0, 0),
         ret(Reg::LR),
     ]);
+    // Only an infinity lies outside: the largest exponent, no fraction.
+    asm.bind(outside);
+    asm.emit_all(&[and_imm(W, X17, X1, 0x7fff), eor_imm(W, X17, X17, 0x7fff)]);
+    asm.cbz(W, true, X17, fail);
+    asm.emit(lsl_imm(X, X16, X0, 1));
+    asm.cbz(X, true, X16, fail);
+    asm.emit_all(&[
+        lsr_imm(W, X16, X1, 15),
+        lsl_imm(X, X16, X16, 63),
+        movz(X, X17, 0x7ff0, 48),
+        orr(X, X16, X16, X17, Lsl, 0),
+        fmov_to_v(X, V0, X16),
+        movz(W, X0, 0, 0),
+        ret(Reg::LR),
+    ]);
     asm.bind(zero);
     asm.emit(and_imm(W, X17, X1, 0x7fff));
     asm.cbz(W, true, X17, fail);
@@ -253,7 +294,8 @@ fn emit_pair_from_extended(asm: &mut Asm, nonzero: Label, zero: Label, fail: Lab
     asm.emit_all(&[movz(W, X0, 1, 0), ret(Reg::LR)]);
 }
 
-fn emit_fetch(asm: &mut Asm, nonzero: Label, zero: Label, fail: Label) {
+fn emit_fetch(asm: &mut Asm, labels: FromExtended) {
+    let (resident_zero, outside) = (asm.label(), asm.label());
     asm.emit_all(&[
         add(W, X16, X15, X0, Lsl, 0),
         and_imm(W, X16, X16, 7),
@@ -263,16 +305,31 @@ fn emit_fetch(asm: &mut Asm, nonzero: Label, zero: Label, fail: Label) {
         ldr(X, X0, X17, 0),
         ldrh(X1, X17, 8),
     ]);
-    asm.cbz(X, true, X0, nonzero);
+    asm.cbz(X, false, X0, resident_zero);
+    range_check(asm, labels.fail, outside);
+    asm.b(labels.ranged);
+    // Publication would retag an infinity special, so it must be already;
+    // w16 still holds the physical register.
+    asm.bind(outside);
+    asm.emit_all(&[
+        lsl_imm(W, X16, X16, 1),
+        ldrh(X17, X5, runtime::X87_TAG),
+        shiftv(W, Shift::Lsr, X17, X17, X16),
+        and_imm(W, X17, X17, 3),
+        eor_imm(W, X17, X17, 2),
+    ]);
+    asm.cbz(W, true, X17, labels.fail);
+    asm.b(labels.outside);
     // A resident zero can become dirty at a merge. Keep a canonical normal tag
     // with a zero payload on the fallback path instead.
+    asm.bind(resident_zero);
     asm.emit_all(&[
         lsl_imm(W, X16, X16, 1),
         ldrh(X17, X5, runtime::X87_TAG),
         shiftv(W, Shift::Lsr, X17, X17, X16),
     ]);
-    asm.tbz(false, X17, 0, fail);
-    asm.b(zero);
+    asm.tbz(false, X17, 0, labels.fail);
+    asm.b(labels.zero);
 }
 
 fn emit_match_slot(asm: &mut Asm, pair_to_extended: Label) {
@@ -360,10 +417,15 @@ fn emit_publish(asm: &mut Asm, pair_to_extended: Label) {
     ]);
     // Bit 4 of X6 is 1 for Freed(Some), 0 for Dirty.
     asm.tbz(true, X6, 4, freed_tag);
+    // Tag 1 for a zero, 2 for an infinity, the largest exponent.
     asm.emit_all(&[
         bic(W, X8, X8, X17, Lsl, 0),
         cmp_imm(X, X0, 0, false),
         cset(W, X0, Cond::Eq),
+        and_imm(W, X1, X1, 0x7fff),
+        add_imm(W, X1, X1, 1, false),
+        lsr_imm(W, X1, X1, 15),
+        orr(W, X0, X0, X1, Lsl, 1),
         shiftv(W, Shift::Lsl, X0, X0, X16),
         orr(W, X8, X8, X0, Lsl, 0),
     ]);
@@ -410,12 +472,12 @@ fn emit_publish(asm: &mut Asm, pair_to_extended: Label) {
 }
 
 fn emit_tags(asm: &mut Asm) {
-    let (loop_head, next, fail) = (asm.label(), asm.label(), asm.label());
+    let (loop_head, next, special, fail) = (asm.label(), asm.label(), asm.label(), asm.label());
     asm.emit_all(&[mov(W, X2, X16), mov(W, X1, X0), movz(W, X0, 0, 0)]);
     asm.bind(loop_head);
     asm.tbz(false, X1, 0, next);
     asm.emit_all(&[lsl_imm(W, X17, X0, 1), shiftv(W, Shift::Lsr, X17, X2, X17)]);
-    asm.tbz(true, X17, 1, fail);
+    asm.tbz(true, X17, 1, special);
     asm.tbz(false, X17, 0, next);
     // Tag 1 (zero) must hold an exact zero payload so publication preserves it.
     asm.emit_all(&[
@@ -433,6 +495,26 @@ fn emit_tags(asm: &mut Asm) {
     asm.emit_all(&[lsr_imm(W, X1, X1, 1), add_imm(W, X0, X0, 1, false)]);
     asm.cbz(W, true, X1, loop_head);
     asm.emit_all(&[mov(W, X16, X2), movz(W, X0, 0, 0), ret(Reg::LR)]);
+    // Tag 2 (special) is taken for an infinity, tag 3 (empty) never.
+    asm.bind(special);
+    asm.tbz(true, X17, 0, fail);
+    asm.emit_all(&[
+        add(W, X16, X15, X0, Lsl, 0),
+        and_imm(W, X16, X16, 7),
+        add_imm(X, X17, X5, runtime::X87_REGS, false),
+        add(X, X17, X17, X16, Lsl, 3),
+        add(X, X17, X17, X16, Lsl, 1),
+        ldr(X, X16, X17, 0),
+        eor_imm(X, X16, X16, 1 << 63),
+    ]);
+    asm.cbz(X, true, X16, fail);
+    asm.emit_all(&[
+        ldrh(X16, X17, 8),
+        and_imm(W, X16, X16, 0x7fff),
+        eor_imm(W, X16, X16, 0x7fff),
+    ]);
+    asm.cbz(W, true, X16, fail);
+    asm.b(next);
     asm.bind(fail);
     asm.emit_all(&[movz(W, X0, 1, 0), ret(Reg::LR)]);
 }

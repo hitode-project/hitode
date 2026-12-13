@@ -1703,6 +1703,103 @@ fn straight_line_x87_infinity_chains_without_value_dispatch() {
     let native = actual.native.as_ref().unwrap();
     assert_eq!(native.diagnostics.interprets, 0);
     assert_eq!(native.diagnostics.x87_value_dispatches, 0);
+    for pc in CODE..program.stop {
+        assert_eq!(native.value_calls_at(pc), 0, "value call at {pc:#x}");
+    }
+}
+
+/// Infinity sentinels loaded, compared and stored inside a loop stay in the
+/// run: no instruction takes the value path.
+// spec: A64F-FP-2 A64F-FP-7
+#[test]
+fn x87_infinity_sentinel_loop_runs_without_value_calls() {
+    for sentinel in [f32::INFINITY, f32::NEG_INFINITY] {
+        let mut p = fixture(|a| {
+            let mut top = a.create_label();
+            let mut skip = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.fld(dword_ptr(ebx + 4)).unwrap();
+            a.fld(dword_ptr(ebx)).unwrap();
+            a.fld(st0).unwrap();
+            a.fucomp(st0, st2).unwrap();
+            a.fnstsw(ax).unwrap();
+            a.fstp(dword_ptr(ebx + 24)).unwrap();
+            a.test(ah, 0x44).unwrap();
+            a.jnp(skip).unwrap();
+            a.fld(dword_ptr(ebx + 8)).unwrap();
+            a.fucompp().unwrap();
+            a.fnstsw(ax).unwrap();
+            a.fld(dword_ptr(ebx)).unwrap();
+            a.fchs().unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.fstp(dword_ptr(ebx + 20)).unwrap();
+            a.dec(ecx).unwrap();
+            a.jnz(top).unwrap();
+        });
+        p.state.regs[1] = 2000;
+        p.state.x87.control = 0x027f;
+        p.state.x87.status = 0x0023;
+        for (n, v) in [sentinel, 2.25, -0.75].iter().enumerate() {
+            p.data[n * 4..n * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let config = (Features::default(), false, Checks::Adaptive);
+        let mut native = executor(&p, config, false);
+        let mut oracle = executor(&p, config, true);
+        assert_eq!(
+            native.run(p.stop, 1_000_000).unwrap(),
+            oracle.run(p.stop, 1_000_000).unwrap()
+        );
+        same(&native, &oracle);
+        let engine = native.native.as_ref().unwrap();
+        for pc in CODE..p.stop {
+            assert_eq!(engine.value_calls_at(pc), 0, "value call at {pc:#x}");
+        }
+        assert_eq!(engine.diagnostics.x87_value_dispatches, 0);
+    }
+}
+
+/// A run reads an infinity left on the stack, with its special tag, without
+/// the value path, and publishes the tag back unchanged.
+// spec: A64F-FP-7
+#[test]
+fn x87_run_fetches_entry_infinity_with_special_tag() {
+    let mut p = fixture(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.fld(dword_ptr(ebx + 4)).unwrap();
+        a.fucomp(st0, st1).unwrap();
+        a.fnstsw(ax).unwrap();
+        a.fld(st0).unwrap();
+        a.fstp(dword_ptr(ebx + 8)).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(top).unwrap();
+        a.fld(st0).unwrap();
+        a.fadd_2(st0, st0).unwrap();
+        a.fstp(st1).unwrap();
+    });
+    p.state.regs[1] = 500;
+    p.state.x87.control = 0x027f;
+    // TOP 7 holds +infinity, tagged special; slot 6 is empty.
+    p.state.x87.status = 0x3823;
+    p.state.x87.regs[7] = X87Register::from_parts(0x8000_0000_0000_0000, 0x7fff);
+    p.state.x87.tag = 0xbfff;
+    p.data[4..8].copy_from_slice(&1.5f32.to_le_bytes());
+    let config = (Features::default(), false, Checks::Adaptive);
+    let mut native = executor(&p, config, false);
+    let mut oracle = executor(&p, config, true);
+    assert_eq!(
+        native.run(p.stop, 1_000_000).unwrap(),
+        oracle.run(p.stop, 1_000_000).unwrap()
+    );
+    same(&native, &oracle);
+    assert_eq!(native.state.x87.tag, 0xbfff);
+    let engine = native.native.as_ref().unwrap();
+    let loop_end = (CODE..p.stop)
+        .find(|&pc| engine.value_calls_at(pc) != 0)
+        .unwrap_or(p.stop);
+    // Only the trailing addition of infinities may take the value path.
+    let fadd = p.stop - 6;
+    assert!(loop_end >= fadd, "value call at {loop_end:#x}");
 }
 
 // spec: A64A-ROLE-5

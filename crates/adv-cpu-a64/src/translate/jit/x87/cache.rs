@@ -39,7 +39,7 @@ use super::super::{
     Cold as UnitCold, RUNTIME, State, Translator, X0, X1, X2, X3, X13, X14, X15, X16, X17,
 };
 use super::pair::Generic;
-use super::{V0, X4, X5, X6, X7, X8, X87};
+use super::{V0, V1, X4, X5, X6, X7, X8, X87};
 use crate::runtime::Exit;
 use crate::translate::front::decode::{Alu, Mem, Narrow8or16, Op, Part as OperandPart, Src};
 use crate::translate::front::forms::{Loc, SimdKind as Kind};
@@ -575,6 +575,15 @@ pub(in super::super) enum Cold {
         done: Label,
         fail: Label,
         value: u8,
+    },
+    /// A binary32 store whose sticky double in d0 left the normal range:
+    /// an infinity narrows exactly, anything else fails. w16 holds its
+    /// exponent less that of the least binary32 normal.
+    StoreInfinity {
+        label: Label,
+        done: Label,
+        fail: Label,
+        track: bool,
     },
     Entry {
         index: usize,
@@ -2745,7 +2754,7 @@ impl Translator<'_> {
                     || (0..8).any(|slot| {
                         let bit = 1 << slot;
                         need.empty & bit != 0 && self.facts.tag(slot) != Some(3)
-                            || need.value & bit != 0 && !matches!(self.facts.tag(slot), Some(0 | 1))
+                            || need.value & bit != 0 && !matches!(self.facts.tag(slot), Some(0..=2))
                     })
             })
         {
@@ -3125,7 +3134,7 @@ impl Translator<'_> {
         }
         self.x87_slot(r);
         self.emit_all(&[ldr(X, X0, X17, 0), ldrh(X1, X17, 8)]);
-        let (zero, done) = self.pair_from_extended(X0, X1, n, narrow, fail);
+        let (zero, done) = self.pair_from_extended(X0, X1, n, narrow, Some(r), fail);
         self.asm.bind(zero);
         // A resident zero can become dirty at a merge. Keep a canonical
         // normal tag with a zero payload on the interpreter path instead.
@@ -3303,11 +3312,16 @@ impl Translator<'_> {
                 let r = r as u32;
                 match *slot {
                     Slot::Freed(_) => self.emit(orr_imm(W, X0, X0, 3 << (2 * r))),
+                    // Tag 1 for a zero, 2 for an infinity.
                     Slot::Dirty(n) => self.emit_all(&[
                         fmov_from_v(X, X2, v(n)),
                         lsl_imm(X, X2, X2, 1),
                         cmp_imm(X, X2, 0, false),
+                        cset(W, X17, Cond::Eq),
+                        movz(X, X16, 0xffe0, 48),
+                        cmp(X, X2, X16, Lsl, 0),
                         cset(W, X2, Cond::Eq),
+                        orr(W, X2, X17, X2, Lsl, 1),
                         bfi(W, X0, X2, 2 * r, 2),
                     ]),
                     _ => {}
@@ -3504,6 +3518,24 @@ impl Translator<'_> {
                 );
                 return;
             }
+            Cold::StoreInfinity {
+                label,
+                done,
+                fail,
+                track,
+            } => {
+                self.asm.bind(label);
+                self.emit(cmp_imm(W, X16, 2047 - (1023 - 126), false));
+                self.asm.b_cond(Cond::Ne, fail);
+                self.emit_all(&[fmov_from_v(X, X16, V0), tst_imm(X, X16, (1 << 52) - 1)]);
+                self.asm.b_cond(Cond::Ne, fail);
+                self.emit_all(&[unary(Unary::Narrow, V1, V0), fmov_from_v(W, X2, V1)]);
+                if track {
+                    self.emit_all(&[movz(W, X3, 0, 0), movz(W, X7, 0, 0)]);
+                }
+                self.asm.b(done);
+                return;
+            }
             Cold::Tags {
                 label,
                 done,
@@ -3519,21 +3551,31 @@ impl Translator<'_> {
                     return;
                 }
                 // Merges can make a read entry value dirty. A zero tag then
-                // requires a zero payload, so publication preserves its tag.
-                let mask = (0..8)
-                    .filter(|r| value & (1 << r) != 0)
-                    .fold(0, |mask, r| mask | 2 << (2 * r));
-                self.mov_imm(X17, mask);
-                self.emit(and(W, X17, X17, X16, Lsl, 0));
-                self.asm.cbz(W, true, X17, fail);
+                // requires a zero payload, and a special tag an infinity, so
+                // publication preserves its tag; an empty one fails.
                 self.emit(mov(W, X2, X16));
                 for r in (0..8).filter(|r| value & (1 << r) != 0) {
-                    let normal = self.asm.label();
-                    self.asm.tbz(false, X2, 2 * r as u32, normal);
+                    let (normal, special) = (self.asm.label(), self.asm.label());
+                    let bit = 2 * r as u32;
+                    self.asm.tbz(true, X2, bit + 1, special);
+                    self.asm.tbz(false, X2, bit, normal);
                     self.x87_slot(r);
                     self.emit(ldr(X, X0, X17, 0));
                     self.asm.cbz(X, true, X0, fail);
                     self.emit_all(&[ldrh(X0, X17, 8), and_imm(W, X0, X0, 0x7fff)]);
+                    self.asm.cbz(W, true, X0, fail);
+                    self.asm.b(normal);
+                    self.asm.bind(special);
+                    self.emit(ubfx(W, X0, X2, bit, 1));
+                    self.asm.cbz(W, true, X0, fail);
+                    self.x87_slot(r);
+                    self.emit_all(&[ldr(X, X0, X17, 0), eor_imm(X, X0, X0, 1 << 63)]);
+                    self.asm.cbz(X, true, X0, fail);
+                    self.emit_all(&[
+                        ldrh(X0, X17, 8),
+                        and_imm(W, X0, X0, 0x7fff),
+                        eor_imm(W, X0, X0, 0x7fff),
+                    ]);
                     self.asm.cbz(W, true, X0, fail);
                     self.asm.bind(normal);
                 }
