@@ -30,6 +30,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.Settings
@@ -439,6 +440,30 @@ class MainActivity : TauriActivity() {
         val removed = trackedGamepads.remove(deviceId) ?: return
         nativeGamepadDisconnected(removed.stableId)
         if (trackedGamepads.isEmpty()) stopGamepadTick()
+    }
+
+    /**
+     * Plays a short rumble on a tracked controller: firm when [strong], light
+     * otherwise. Called by the launcher when a latching button turns on or off.
+     */
+    fun gamepadRumble(stableId: String, strong: Boolean) {
+        val deviceId = trackedGamepads.entries.firstOrNull { it.value.stableId == stableId }?.key ?: return
+        val device = InputDevice.getDevice(deviceId) ?: return
+        val vibrator = if (Build.VERSION.SDK_INT >= 31) {
+            device.vibratorManager.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            device.vibrator
+        }
+        if (!vibrator.hasVibrator()) return
+        val amplitude = if (!vibrator.hasAmplitudeControl()) {
+            VibrationEffect.DEFAULT_AMPLITUDE
+        } else if (strong) {
+            220
+        } else {
+            100
+        }
+        vibrator.vibrate(VibrationEffect.createOneShot(if (strong) 40L else 20L, amplitude))
     }
 
     private fun updateGamepadTick(needed: Boolean) {

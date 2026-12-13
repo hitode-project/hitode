@@ -320,11 +320,27 @@ pub struct DeviceConfig {
 /// Output emitted by [`GamepadEngine`] for the host to dispatch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GamepadOutput {
-    Key { vk: u32, down: bool },
-    MouseButton { button: u8, down: bool },
-    MouseMove { dx: f32, dy: f32 },
-    Wheel { notches: i32 },
+    Key {
+        vk: u32,
+        down: bool,
+    },
+    MouseButton {
+        button: u8,
+        down: bool,
+    },
+    MouseMove {
+        dx: f32,
+        dy: f32,
+    },
+    Wheel {
+        notches: i32,
+    },
     System(SystemAction),
+    /// A latching button turned its hold on or off. The host answers with a
+    /// rumble on the controller that pressed it; the game sees nothing.
+    Latched {
+        on: bool,
+    },
 }
 
 const STICK_DEADZONE: f32 = 0.20;
@@ -525,6 +541,7 @@ impl GamepadEngine {
                             }
                             self.acquire(held, &mut out);
                         }
+                        out.push(GamepadOutput::Latched { on: !was_latched });
                     } else {
                         state.latched.remove(&button);
                         let prev = state.button_holds.insert(button, held);
@@ -550,6 +567,7 @@ impl GamepadEngine {
                             }
                             self.acquire(held, &mut out);
                         }
+                        out.push(GamepadOutput::Latched { on: !was_latched });
                     } else {
                         state.latched.remove(&button);
                         let prev = state.button_holds.insert(button, held);
@@ -882,10 +900,13 @@ mod tests {
         // R1 Ctrl latch: press holds, release stays held, second press releases.
         assert_eq!(
             engine.on_button("p1", GamepadButton::R1, true, &cfg),
-            vec![GamepadOutput::Key {
-                vk: 0x11,
-                down: true
-            }]
+            vec![
+                GamepadOutput::Key {
+                    vk: 0x11,
+                    down: true
+                },
+                GamepadOutput::Latched { on: true }
+            ]
         );
         assert!(
             engine
@@ -894,10 +915,13 @@ mod tests {
         );
         assert_eq!(
             engine.on_button("p1", GamepadButton::R1, true, &cfg),
-            vec![GamepadOutput::Key {
-                vk: 0x11,
-                down: false
-            }]
+            vec![
+                GamepadOutput::Key {
+                    vk: 0x11,
+                    down: false
+                },
+                GamepadOutput::Latched { on: false }
+            ]
         );
         assert!(
             engine

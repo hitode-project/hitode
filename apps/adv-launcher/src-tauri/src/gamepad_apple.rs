@@ -3,11 +3,13 @@
 //! Listens to `GCControllerDidConnectNotification` / `Disconnect` and attaches
 //! `valueChangedHandler` on each `GCExtendedGamepad`. A 60 Hz `NSTimer` runs
 //! only while an analog stick mapped to cursor or wheel is actively deflected.
+//! [`rumble`] plays a short transient through the controller's own haptics
+//! (`GCDeviceHaptics` and Core Haptics) on controllers that have them.
 
 use crate::gamepad;
 use adv_shell::gamepad::{GamepadButton, GamepadStyle};
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_foundation::{
@@ -18,15 +20,26 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 
 #[link(name = "GameController", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    static GCHapticsLocalityDefault: &'static NSString;
+}
+
+#[link(name = "CoreHaptics", kind = "framework")]
+unsafe extern "C" {
+    static CHHapticEventTypeHapticTransient: &'static NSString;
+    static CHHapticEventParameterIDHapticIntensity: &'static NSString;
+    static CHHapticEventParameterIDHapticSharpness: &'static NSString;
+}
 
 struct Attached {
     ptr: usize,
     id: String,
-    #[allow(dead_code)]
     controller: Retained<AnyObject>,
     buttons: [bool; 17],
     sticks: [f32; 4],
+    /// The controller's `CHHapticEngine`, made on the first rumble. It shuts
+    /// itself down when idle and restarts when a player starts.
+    haptics: Option<Retained<AnyObject>>,
 }
 
 #[derive(Default)]
@@ -189,6 +202,7 @@ fn attach_controller(controller: Retained<AnyObject>) {
             controller: controller.clone(),
             buttons: [false; 17],
             sticks: [0.0; 4],
+            haptics: None,
         });
     });
 
@@ -382,4 +396,78 @@ fn sync_tick_timer(needs_tick: bool) {
             timer.invalidate();
         }
     });
+}
+
+/// Plays one transient on a controller's haptics: firm when `strong`, light
+/// otherwise. Controllers without haptics stay silent.
+pub fn rumble(device_id: &str, strong: bool) {
+    let engine = HOST.with_borrow_mut(|host| {
+        let entry = host.attached.iter_mut().find(|a| a.id == device_id)?;
+        if entry.haptics.is_none() {
+            entry.haptics = make_haptic_engine(&entry.controller);
+        }
+        entry.haptics.clone()
+    });
+    if let Some(engine) = engine {
+        play_transient(&engine, if strong { 0.9 } else { 0.45 });
+    }
+}
+
+fn make_haptic_engine(controller: &AnyObject) -> Option<Retained<AnyObject>> {
+    let haptics: Option<Retained<AnyObject>> = unsafe { msg_send![controller, haptics] };
+    let haptics = haptics?;
+    let engine: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*haptics, createEngineWithLocality: GCHapticsLocalityDefault] };
+    let engine = engine?;
+    let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+    let started: Bool = unsafe {
+        let _: () = msg_send![&*engine, setAutoShutdownEnabled: Bool::YES];
+        msg_send![&*engine, startAndReturnError: no_error]
+    };
+    started.as_bool().then_some(engine)
+}
+
+fn play_transient(engine: &AnyObject, intensity: f32) {
+    let (Some(parameter), Some(event), Some(pattern)) = (
+        AnyClass::get(c"CHHapticEventParameter"),
+        AnyClass::get(c"CHHapticEvent"),
+        AnyClass::get(c"CHHapticPattern"),
+    ) else {
+        return;
+    };
+    let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+    unsafe {
+        let make_parameter = |id: &NSString, value: f32| -> Retained<AnyObject> {
+            let alloc: Allocated<AnyObject> = msg_send![parameter, alloc];
+            msg_send![alloc, initWithParameterID: id, value: value]
+        };
+        let parameters = NSArray::from_retained_slice(&[
+            make_parameter(CHHapticEventParameterIDHapticIntensity, intensity),
+            make_parameter(CHHapticEventParameterIDHapticSharpness, 0.6),
+        ]);
+        let alloc: Allocated<AnyObject> = msg_send![event, alloc];
+        let transient: Retained<AnyObject> = msg_send![
+            alloc,
+            initWithEventType: CHHapticEventTypeHapticTransient,
+            parameters: &*parameters,
+            relativeTime: 0.0f64
+        ];
+        let events = NSArray::from_retained_slice(&[transient]);
+        let no_curves = NSArray::<AnyObject>::new();
+        let alloc: Allocated<AnyObject> = msg_send![pattern, alloc];
+        let pattern: Option<Retained<AnyObject>> = msg_send![
+            alloc,
+            initWithEvents: &*events,
+            parameters: &*no_curves,
+            error: no_error
+        ];
+        let Some(pattern) = pattern else {
+            return;
+        };
+        let player: Option<Retained<AnyObject>> =
+            msg_send![engine, createPlayerWithPattern: &*pattern, error: no_error];
+        if let Some(player) = player {
+            let _: Bool = msg_send![&*player, startAtTime: 0.0f64, error: no_error];
+        }
+    }
 }

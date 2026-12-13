@@ -626,7 +626,7 @@ pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput)
             }
             GamepadOutput::Wheel { notches } => session.synthetic_wheel(notches),
             GamepadOutput::MouseMove { dx, dy } => session.synthetic_cursor_delta(dx, dy),
-            GamepadOutput::System(_) => {}
+            GamepadOutput::System(_) | GamepadOutput::Latched { .. } => {}
         }
     });
 }

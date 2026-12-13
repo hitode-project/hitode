@@ -554,6 +554,30 @@ fn emit_state(snapshot: &GamepadSnapshot) {
     }
 }
 
+/// Dispatches what one controller's input produced: latch toggles rumble on
+/// that controller, everything else goes on as [`dispatch_outputs`].
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn dispatch_from(device_id: &str, outputs: Vec<GamepadOutput>) {
+    for output in &outputs {
+        if let GamepadOutput::Latched { on } = output {
+            rumble(device_id, *on);
+        }
+    }
+    dispatch_outputs(outputs);
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn rumble(device_id: &str, strong: bool) {
+    crate::gamepad_apple::rumble(device_id, strong);
+}
+
+#[cfg(target_os = "android")]
+fn rumble(device_id: &str, strong: bool) {
+    if let Some(app) = APP.get() {
+        crate::android::gamepad_rumble(app, device_id, strong);
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 fn dispatch_outputs(outputs: Vec<GamepadOutput>) {
     for output in outputs {
@@ -707,7 +731,7 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
             rt.engine.on_button(device_id, button, down, &cfg)
         }
     };
-    dispatch_outputs(outputs);
+    dispatch_from(device_id, outputs);
 }
 
 /// Handles a stick axis update (`x`: +right, `y`: +down). Returns whether the
@@ -736,7 +760,7 @@ pub fn on_stick(device_id: &str, right_stick: bool, x: f32, y: f32) -> bool {
         }
         (outputs, needs_tick)
     };
-    dispatch_outputs(outputs);
+    dispatch_from(device_id, outputs);
     needs_tick
 }
 

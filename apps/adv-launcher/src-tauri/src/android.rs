@@ -828,6 +828,29 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeGamepadConnec
     crate::gamepad::on_device_connected(id.into(), name.into(), style);
 }
 
+/// Plays a short rumble on a tracked controller (`MainActivity.gamepadRumble`).
+pub fn gamepad_rumble(app: &AppHandle, device_id: &str, strong: bool) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let device_id = device_id.to_string();
+    let _ = window.with_webview(move |webview| {
+        webview.jni_handle().exec(move |env, activity, _| {
+            let Ok(id) = env.new_string(&device_id) else {
+                return;
+            };
+            if let Err(error) = env.call_method(
+                activity,
+                "gamepadRumble",
+                "(Ljava/lang/String;Z)V",
+                &[JValue::Object(&id), JValue::Bool(strong.into())],
+            ) {
+                log::error!("gamepadRumble: {error}");
+            }
+        });
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeGamepadDisconnected(
     mut env: JNIEnv<'_>,
