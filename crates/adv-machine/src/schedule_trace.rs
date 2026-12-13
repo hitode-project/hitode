@@ -11,29 +11,50 @@
 //! Lease-to-collect includes queueing and completion delivery, not worker CPU time.
 //! frame: completed guest-frame serial (not a shell observation or scanout),
 //! owner work ns, frame period ns. frame_host (macOS, after each frame): the
-//! owner thread's retired host instructions and cycles since it started, 0.
-//! Their per-frame deltas do not depend on host load, core type or frequency.
+//! owner thread's retired host instructions and cycles since it started, and
+//! its cycles on the fastest cores. Instruction deltas do not depend on host
+//! load or core type; cycle deltas compare only within one core type.
 //! poll_idle: guest µs to the round's deadline (u64::MAX for none), 1 if every ready context
 //! settled (PROC-CLOCK-5) else 0 (quiet round). host_wait (stamped at its end):
 //! requested ns, waited ns, 1 if signaled. input: message, wparam, lparam.
 use std::io::{self, Write};
 use std::time::Instant;
 
-/// The calling thread's retired instructions and cycles.
+/// The calling thread's retired instructions, cycles and cycles on the
+/// fastest cores.
 #[cfg(target_os = "macos")]
-fn thread_counts() -> Option<(u64, u64)> {
+fn thread_counts() -> Option<[u64; 3]> {
     unsafe extern "C" {
-        // libsystem_kernel; kind 1 fills instructions then cycles.
-        fn thread_selfcounts(kind: i32, counts: *mut u64, size: usize) -> i32;
+        fn pthread_threadid_np(thread: *mut std::ffi::c_void, id: *mut u64) -> i32;
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u64, size: i32) -> i32;
     }
-    let mut counts = [0u64; 2];
-    // SAFETY: the buffer holds the two counters kind 1 writes.
-    (unsafe { thread_selfcounts(1, counts.as_mut_ptr(), size_of_val(&counts)) } == 0)
-        .then_some((counts[0], counts[1]))
+    // PROC_PIDTHREADCOUNTS: a u16 level count, then for each performance level,
+    // fastest first, instructions, cycles, user time, system time and energy.
+    let mut words = [0u64; 1 + 5 * 4];
+    let mut id = 0;
+    // SAFETY: a null thread names the caller; the buffer is writable for its size.
+    let written = unsafe {
+        pthread_threadid_np(std::ptr::null_mut(), &mut id);
+        proc_pidinfo(
+            std::process::id() as i32,
+            34,
+            id,
+            words.as_mut_ptr(),
+            size_of_val(&words) as i32,
+        )
+    };
+    let levels = (words[0] & 0xffff).min(4) as usize;
+    (written > 0 && levels > 0).then(|| {
+        let level = |n: usize| (words[1 + 5 * n], words[2 + 5 * n]);
+        let (instructions, cycles) = (0..levels)
+            .map(level)
+            .fold((0, 0), |(i, c), (li, lc)| (i + li, c + lc));
+        [instructions, cycles, level(0).1]
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn thread_counts() -> Option<(u64, u64)> {
+fn thread_counts() -> Option<[u64; 3]> {
     None
 }
 
@@ -63,8 +84,10 @@ impl ScheduleTrace {
 
     /// Records the calling thread's retired instructions and cycles.
     pub fn host_counts(&mut self, context: u32) {
-        if let Some((instructions, cycles)) = self.sink.is_some().then(thread_counts).flatten() {
-            self.event("frame_host", context, instructions, cycles, 0);
+        if let Some([instructions, cycles, fastest]) =
+            self.sink.is_some().then(thread_counts).flatten()
+        {
+            self.event("frame_host", context, instructions, cycles, fastest);
         }
     }
 
@@ -113,10 +136,11 @@ impl ScheduleTrace {
 mod tests {
     #[test]
     fn thread_counts_grow_with_work() {
-        let (instructions, cycles) = super::thread_counts().unwrap();
+        let [instructions, cycles, fastest] = super::thread_counts().unwrap();
         let sum = (0..100_000u64).fold(0u64, |a, n| std::hint::black_box(a ^ n));
         std::hint::black_box(sum);
-        let (later, later_cycles) = super::thread_counts().unwrap();
+        let [later, later_cycles, later_fastest] = super::thread_counts().unwrap();
         assert!(later - instructions >= 100_000 && later_cycles > cycles);
+        assert!(fastest <= cycles && later_fastest <= later_cycles);
     }
 }
