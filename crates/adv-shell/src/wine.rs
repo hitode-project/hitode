@@ -1122,10 +1122,15 @@ fn drive(
         worker.is_none(),
         session.audio_stream(),
     ));
+    // The guest produces the next interactive frame on this thread, in
+    // headless runs too (HOST-SES-13).
+    #[cfg_attr(
+        not(any(target_vendor = "apple", target_os = "android")),
+        allow(unused_variables)
+    )]
+    let execution_thread = adv_sync::interactive::enter(adv_sync::interactive::Role::Execution);
     #[cfg(target_os = "android")]
-    let perf_hint = Arc::new(super::performance_hint::PerformanceHint::start(
-        adv_device::gpu::current_owner_tid(),
-    ));
+    let perf_hint = Arc::new(super::performance_hint::PerformanceHint::start());
     #[cfg(target_os = "android")]
     {
         let observer = perf_hint.clone();
@@ -1135,14 +1140,16 @@ fn drive(
             .set_frame_observer(Some(Arc::new(move |work| {
                 observer.on_frame(Instant::now(), work);
             })));
-        metrics.performance.execution_scheduling = Some(super::configure_execution_thread(
+        metrics.performance.execution_scheduling = Some(super::execution_scheduling(
+            execution_thread.applied(),
             perf_hint.is_active(),
             perf_hint.thread_count(),
         ));
     }
-    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-    if worker.is_some() {
-        metrics.performance.execution_scheduling = Some(super::configure_execution_thread());
+    #[cfg(target_vendor = "apple")]
+    {
+        metrics.performance.execution_scheduling =
+            Some(super::execution_scheduling(execution_thread.applied()));
     }
     metrics.since = started;
     let mut control = options
@@ -1516,7 +1523,7 @@ fn drive(
             #[cfg(target_os = "android")]
             {
                 perf_hint.set_paused(false);
-                perf_hint.attach_owner_tid(adv_device::gpu::current_owner_tid());
+                perf_hint.refresh_threads();
             }
             metrics.audio.set_suspended(suspension.sleeping);
             metrics.audio.update();

@@ -108,30 +108,17 @@ impl Drop for Owner {
             .expect("GPU owner panicked");
     }
 }
-fn high_priority() -> adv_gpu::Result<()> {
-    #[cfg(target_os = "android")]
-    unsafe {
-        // PRIORITY_DISPLAY, matching HWUI; leave core placement to the scheduler.
-        if libc::setpriority(libc::PRIO_PROCESS, 0, -4) != 0 {
-            return Err(adv_gpu::Error::Unavailable(format!(
-                "GPU owner priority: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+fn high_priority() -> adv_gpu::Result<adv_sync::interactive::Interactive> {
+    // PRIORITY_DISPLAY on Android, matching HWUI (HOST-SES-13).
+    let interactive = adv_sync::interactive::enter(adv_sync::interactive::Role::Display);
+    let applied = interactive.applied();
+    if !applied.ok && cfg!(any(target_os = "android", target_vendor = "apple")) {
+        return Err(adv_gpu::Error::Unavailable(format!(
+            "GPU owner priority: {}",
+            std::io::Error::from_raw_os_error(applied.error)
+        )));
     }
-    #[cfg(target_vendor = "apple")]
-    unsafe {
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
-        }
-        let status = pthread_set_qos_class_self_np(0x21, 0);
-        if status != 0 {
-            return Err(adv_gpu::Error::Unavailable(format!(
-                "GPU owner QoS: {status}"
-            )));
-        }
-    }
-    Ok(())
+    Ok(interactive)
 }
 
 #[derive(Default)]
@@ -183,7 +170,7 @@ pub(super) fn run(
     worker: Option<Arc<super::record::WorkerShared>>,
 ) -> adv_gpu::Result<()> {
     let _exit = OwnerExit(worker.clone());
-    high_priority()?;
+    let _interactive = high_priority()?;
     let mut state = State::new_with_worker(queue, presenter, commands.waker(), worker);
     let wake = commands.waker();
     state.presenter.service(&mut state.queue, Some(&wake));

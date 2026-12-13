@@ -1031,14 +1031,8 @@ impl Pool {
                 .name("guest computation".into())
                 .spawn(move || {
                     // These jobs produce the same interactive frame as the owner.
-                    #[cfg(target_vendor = "apple")]
-                    // SAFETY: sets this thread's own QoS class.
-                    unsafe {
-                        libc::pthread_set_qos_class_self_np(
-                            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-                            0,
-                        );
-                    }
+                    let _interactive =
+                        adv_sync::interactive::enter(adv_sync::interactive::Role::Computation);
                     store::prepare_execution_thread();
                     let mut runtime = Runtime::new(std::ptr::null_mut(), 0);
                     let mut scratch = ExecuteScratch::default();

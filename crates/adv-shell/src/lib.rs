@@ -1718,39 +1718,27 @@ pub fn run_cli() -> std::process::ExitCode {
 }
 
 #[cfg(target_os = "android")]
-fn configure_execution_thread(adpf_session: bool, adpf_threads: usize) -> String {
-    let (result, error, nice, query_error) = unsafe {
-        let tid = libc::gettid();
-        let result = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -2);
-        let error = if result == 0 { 0 } else { *libc::__errno() };
-        *libc::__errno() = 0;
-        let nice = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
-        (result, error, nice, *libc::__errno())
-    };
+fn execution_scheduling(
+    applied: adv_sync::interactive::Applied,
+    adpf_session: bool,
+    adpf_threads: usize,
+) -> String {
+    let requested = adv_sync::interactive::Role::Execution.nice();
     format!(
-        "{{\"requested_nice\": -2, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"query_errno\": {}, \"adpf_session\": {}, \"adpf_threads\": {}}}",
-        if query_error == 0 {
-            nice.to_string()
-        } else {
-            "null".into()
-        },
-        result == 0 && query_error == 0 && nice == -2,
-        error,
-        query_error,
-        adpf_session,
-        adpf_threads
+        "{{\"requested_nice\": {requested}, \"actual_nice\": {}, \"applied\": {}, \"set_errno\": {}, \"adpf_session\": {adpf_session}, \"adpf_threads\": {adpf_threads}}}",
+        applied
+            .nice
+            .map_or_else(|| "null".into(), |nice| nice.to_string()),
+        applied.ok,
+        applied.error,
     )
 }
 
-#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-fn configure_execution_thread() -> String {
-    // The guest produces the next interactive frame on this worker.
-    let error = unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
-    };
+#[cfg(target_vendor = "apple")]
+fn execution_scheduling(applied: adv_sync::interactive::Applied) -> String {
     format!(
-        "{{\"requested_qos\": \"user_interactive\", \"applied\": {}, \"set_errno\": {error}}}",
-        error == 0
+        "{{\"requested_qos\": \"user_interactive\", \"applied\": {}, \"set_errno\": {}}}",
+        applied.ok, applied.error
     )
 }
 

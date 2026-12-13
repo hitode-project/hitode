@@ -176,6 +176,15 @@ Compare verifies each hypothesis pixel by pixel over its domain. A nonzero hypot
 Preparation MUST validate the compressed stream completely before publishing the installation's ready marker.
 **Verification**: Test
 
+### HOST-SES-13 Interactive scheduling
+
+**Rule**: The execution owner, the GPU owner and guest computation workers MUST request user-interactive QoS on Apple hosts, in headless runs too. On Android they MUST use nice −2, −4 and −2.
+Android MUST keep every such live thread in the performance hint session. Compilation workers MUST run below them. Apple bundles MUST declare the games category and Game Mode support.
+**Applies to**: macOS, iOS, Android
+**Verification**: Test — registration and the Apple QoS class; Android priorities also require device review.
+
+Default-class background work can otherwise occupy every performance core and leave the execution owner on an efficiency core.
+
 ### HOST-SES-2 Wakeups
 
 **Rule**: Real input MUST wake guest execution. Repaints and telemetry MUST NOT wake it. The tick deadline MUST be armed only for a pending refresh of a visible view.

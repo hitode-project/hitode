@@ -30,7 +30,7 @@ This spec covers the Android player: its package, its lifecycle and input, and t
 
 ### AND-APP-8 Thread priority
 
-**Rule**: The player MUST NOT pin threads to cores or use real-time priority. The report MUST record the actual nice value of the execution thread and any failure to set it.
+**Rule**: The player MUST NOT pin threads to cores or use real-time priority. The report MUST record the actual nice value of the execution thread and any failure to set it. Interactive threads follow HOST-SES-13.
 **Applies to**: Android
 **Verification**: Review — thread priority depends on the device.
 
