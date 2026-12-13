@@ -1523,7 +1523,13 @@ fn drive(
             #[cfg(target_os = "android")]
             {
                 perf_hint.set_paused(false);
-                perf_hint.refresh_threads();
+                if perf_hint.refresh_threads() {
+                    metrics.performance.execution_scheduling = Some(super::execution_scheduling(
+                        execution_thread.applied(),
+                        perf_hint.is_active(),
+                        perf_hint.thread_count(),
+                    ));
+                }
             }
             metrics.audio.set_suspended(suspension.sleeping);
             metrics.audio.update();

@@ -79,6 +79,13 @@ pub fn threads() -> (u64, Vec<i32>) {
     registry::snapshot()
 }
 
+/// The registry generation, read without the lock, so pollers snapshot only
+/// after a change.
+#[cfg(any(target_os = "android", test))]
+pub fn generation() -> u64 {
+    registry::GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[cfg(target_vendor = "apple")]
 fn apply(_role: Role) -> Applied {
     // SAFETY: sets the calling thread's own QoS class.
@@ -136,6 +143,9 @@ fn current_tid() -> i32 {
 #[cfg(any(target_os = "android", test))]
 mod registry {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) static GENERATION: AtomicU64 = AtomicU64::new(0);
 
     struct Registry {
         generation: u64,
@@ -152,6 +162,7 @@ mod registry {
         if !registry.tids.contains(&tid) {
             registry.tids.push(tid);
             registry.generation += 1;
+            GENERATION.store(registry.generation, Ordering::Release);
         }
     }
 
@@ -160,6 +171,7 @@ mod registry {
         if let Some(at) = registry.tids.iter().position(|&t| t == tid) {
             registry.tids.swap_remove(at);
             registry.generation += 1;
+            GENERATION.store(registry.generation, Ordering::Release);
         }
     }
 
@@ -187,6 +199,7 @@ mod tests {
         let (after, tids) = threads();
         assert!(!tids.contains(&tid));
         assert!(after > before);
+        assert!(generation() >= after);
     }
 
     // spec: HOST-SES-13

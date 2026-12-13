@@ -53,7 +53,7 @@ def summary(deltas):
     return (f"frames {len(deltas)} | instructions/frame mean {total_i / len(deltas) / 1e6:.2f}M "
             f"p50 {pick(instructions, .5) / 1e6:.2f}M p95 {pick(instructions, .95) / 1e6:.2f}M | "
             f"cycles/frame mean {total_c / len(deltas) / 1e6:.2f}M p50 {pick(cycles, .5) / 1e6:.2f}M | "
-            f"IPC {total_i / total_c:.2f}")
+            f"IPC {total_i / total_c if total_c else 0:.2f}")
 
 
 def main():

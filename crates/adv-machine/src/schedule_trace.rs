@@ -43,8 +43,10 @@ fn thread_counts() -> Option<[u64; 3]> {
             size_of_val(&words) as i32,
         )
     };
-    let levels = (words[0] & 0xffff).min(4) as usize;
-    (written > 0 && levels > 0).then(|| {
+    // Only levels the kernel wrote whole.
+    let whole = (written.max(0) as usize / size_of::<u64>()).saturating_sub(1) / 5;
+    let levels = ((words[0] & 0xffff) as usize).min(whole);
+    (levels > 0).then(|| {
         let level = |n: usize| (words[1 + 5 * n], words[2 + 5 * n]);
         let (instructions, cycles) = (0..levels)
             .map(level)

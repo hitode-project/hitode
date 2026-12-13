@@ -407,24 +407,30 @@ mod android {
             self.inner.lock().unwrap().threads
         }
 
-        /// Follows threads that registered or left since the last call. The
-        /// session keeps its threads when `setThreads` is unavailable or fails.
-        pub(crate) fn refresh_threads(&self) {
+        /// Follows threads that registered or left since the last call, and
+        /// reports whether the session's threads changed. The session keeps
+        /// its threads when `setThreads` is unavailable or fails.
+        pub(crate) fn refresh_threads(&self) -> bool {
             let mut guard = self.inner.lock().unwrap();
+            if adv_sync::interactive::generation() == guard.generation {
+                return false;
+            }
             let (generation, tids) = adv_sync::interactive::threads();
             if generation == guard.generation || tids.is_empty() {
-                return;
+                return false;
             }
             let (Some(api), Some(session)) = (&guard.api, guard.session) else {
-                return;
+                return false;
             };
             let Some(set_threads) = api.set_threads else {
-                return;
+                return false;
             };
-            if unsafe { set_threads(session.as_ptr(), tids.as_ptr(), tids.len()) } == 0 {
+            let changed = unsafe { set_threads(session.as_ptr(), tids.as_ptr(), tids.len()) } == 0;
+            if changed {
                 guard.generation = generation;
                 guard.threads = tids.len();
             }
+            changed
         }
 
         pub(crate) fn set_paused(&self, paused: bool) {

@@ -257,7 +257,18 @@ fn files() -> Option<&'static Files> {
                 create("opt", "tsv")?,
             ))
         }) {
-            Ok(files) => Some(Mutex::new(files)),
+            Ok(files) => {
+                unsafe extern "C" {
+                    fn atexit(callback: extern "C" fn()) -> i32;
+                }
+                extern "C" fn flush_at_exit() {
+                    flush();
+                }
+                // SAFETY: the callback only flushes the files this map owns.
+                // Statics are never dropped, so exits without a report flush here.
+                unsafe { atexit(flush_at_exit) };
+                Some(Mutex::new(files))
+            }
             Err(error) => {
                 eprintln!("warning: JIT address map disabled: {error}");
                 None
