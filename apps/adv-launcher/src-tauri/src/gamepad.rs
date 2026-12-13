@@ -124,6 +124,7 @@ impl StoredProfile {
             "cursor" => StickRole::Cursor,
             "dpad" => StickRole::Dpad,
             "wheel" => StickRole::Wheel,
+            "keys" => StickRole::Keys,
             _ => StickRole::Off,
         };
         let dpad_bind = match self.stick_dpad_bind.as_str() {
@@ -173,9 +174,17 @@ pub struct StoredDevice {
     pub default_profile_id: Option<String>,
 }
 
+/// Raised when the built-in profiles change in a way saved configs adopt
+/// (see [`GamepadConfig::adopt_builtin_revisions`]).
+const BUILTIN_REV: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GamepadConfig {
+    /// The built-in profile revision this config has adopted; configs saved
+    /// before revisions existed read as 0.
+    #[serde(default)]
+    pub builtin_rev: u32,
     #[serde(default)]
     pub unlocked: bool,
     #[serde(default = "default_profile_id")]
@@ -197,6 +206,7 @@ fn default_profile_id() -> String {
 impl Default for GamepadConfig {
     fn default() -> Self {
         Self {
+            builtin_rev: BUILTIN_REV,
             unlocked: false,
             global_profile_id: "adv".into(),
             game_profiles: BTreeMap::new(),
@@ -274,6 +284,10 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
     adv.insert("dpadRight".into(), vk(0x27, "→"));
     adv.insert("start".into(), sys("menu", "菜单"));
     adv.insert("select".into(), sys("kbd", "键盘"));
+    adv.insert("lsUp".into(), wheel(1, "滚轮 ↑"));
+    adv.insert("lsDown".into(), wheel(-1, "滚轮 ↓"));
+    adv.insert("lsLeft".into(), mouse("left", "左键"));
+    adv.insert("lsRight".into(), mouse("right", "右键"));
 
     let mut action = BTreeMap::new();
     action.insert("south".into(), vk(0x5a, "Z"));
@@ -312,8 +326,8 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
             id: "adv".into(),
             name: "视觉小说".into(),
             builtin: true,
-            left_stick: "cursor".into(),
-            right_stick: "wheel".into(),
+            left_stick: "keys".into(),
+            right_stick: "cursor".into(),
             stick_dpad_bind: "arrows".into(),
             cursor_speed: 1.0,
             bindings: adv,
@@ -342,7 +356,36 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
 }
 
 impl GamepadConfig {
+    /// Revision 1: the visual novel preset moved from a cursor left stick and
+    /// a wheel right stick to a four-way keys left stick and a cursor right
+    /// stick. A saved preset adopts it only while its sticks still hold the
+    /// old defaults; a user's own stick choice stays.
+    fn adopt_builtin_revisions(&mut self) {
+        if self.builtin_rev < 1
+            && let Some(adv) = self
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == "adv" && p.builtin)
+            && adv.left_stick == "cursor"
+            && adv.right_stick == "wheel"
+        {
+            let base = builtin_profiles()
+                .into_iter()
+                .find(|p| p.id == "adv")
+                .expect("the visual novel preset is built in");
+            adv.left_stick = base.left_stick;
+            adv.right_stick = base.right_stick;
+            for key in ["lsUp", "lsDown", "lsLeft", "lsRight"] {
+                if !adv.bindings.contains_key(key) {
+                    adv.bindings.insert(key.into(), base.bindings[key].clone());
+                }
+            }
+        }
+        self.builtin_rev = BUILTIN_REV;
+    }
+
     fn normalize(&mut self) {
+        self.adopt_builtin_revisions();
         let builtins = builtin_profiles();
         for b in builtins {
             if !self.profiles.iter().any(|p| p.id == b.id) {
@@ -418,18 +461,23 @@ struct Runtime {
 impl Runtime {
     fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("gamepad.json");
-        let mut config = std::fs::read_to_string(&path)
+        let stored = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str::<GamepadConfig>(&s).ok())
-            .unwrap_or_default();
+            .and_then(|s| serde_json::from_str::<GamepadConfig>(&s).ok());
+        let adopt = stored.as_ref().is_some_and(|c| c.builtin_rev < BUILTIN_REV);
+        let mut config = stored.unwrap_or_default();
         config.normalize();
-        Self {
+        let runtime = Self {
             path,
             config,
             connected: Vec::new(),
             engine: GamepadEngine::new(),
             last_tick: None,
+        };
+        if adopt {
+            let _ = runtime.save();
         }
+        runtime
     }
 
     fn save(&self) -> Result<(), String> {
@@ -740,5 +788,57 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: GamepadConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn saved_visual_novel_preset_adopts_the_keys_stick_once() {
+        let mut old = GamepadConfig::default();
+        old.builtin_rev = 0;
+        let adv = old.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+        adv.left_stick = "cursor".into();
+        adv.right_stick = "wheel".into();
+        for key in ["lsUp", "lsDown", "lsLeft", "lsRight"] {
+            adv.bindings.remove(key);
+        }
+        // A config saved before revisions existed has no builtinRev at all.
+        let mut json: serde_json::Value = serde_json::to_value(&old).unwrap();
+        json.as_object_mut().unwrap().remove("builtinRev");
+        let mut cfg: GamepadConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.builtin_rev, 0);
+
+        cfg.normalize();
+        assert_eq!(cfg.builtin_rev, BUILTIN_REV);
+        let resolved = cfg.resolve_device_config("pad", None);
+        assert_eq!(resolved.profile.left_stick, StickRole::Keys);
+        assert_eq!(resolved.profile.right_stick, StickRole::Cursor);
+        assert_eq!(
+            resolved.profile.bindings[&GamepadButton::LsLeft].binding,
+            KeyBinding::Mouse(MouseButton::Left)
+        );
+
+        // Once adopted, a user who goes back to the old sticks keeps them.
+        let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+        adv.left_stick = "cursor".into();
+        adv.right_stick = "wheel".into();
+        cfg.normalize();
+        let resolved = cfg.resolve_device_config("pad", None);
+        assert_eq!(resolved.profile.left_stick, StickRole::Cursor);
+        assert_eq!(resolved.profile.right_stick, StickRole::Wheel);
+    }
+
+    #[test]
+    fn a_customized_visual_novel_stick_is_not_migrated() {
+        let mut cfg = GamepadConfig {
+            builtin_rev: 0,
+            ..Default::default()
+        };
+        let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+        adv.left_stick = "dpad".into();
+        adv.right_stick = "wheel".into();
+        cfg.normalize();
+        let adv = cfg.profiles.iter().find(|p| p.id == "adv").unwrap();
+        assert_eq!(adv.left_stick, "dpad");
+        assert_eq!(adv.right_stick, "wheel");
+        assert_eq!(cfg.builtin_rev, BUILTIN_REV);
     }
 }

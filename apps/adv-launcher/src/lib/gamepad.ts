@@ -16,11 +16,32 @@ export type GamepadButtonId =
   | "dpadLeft"
   | "dpadRight"
   | "start"
-  | "select";
+  | "select"
+  | StickKeyId;
+
+/** Virtual buttons of a stick in the `keys` role. */
+export type StickKeyId =
+  | "lsUp"
+  | "lsDown"
+  | "lsLeft"
+  | "lsRight"
+  | "rsUp"
+  | "rsDown"
+  | "rsLeft"
+  | "rsRight";
 
 export type GamepadStyle = "xbox" | "ps" | "switch";
 export type GlyphOverride = "auto" | GamepadStyle;
-export type StickRole = "cursor" | "dpad" | "wheel" | "off";
+export type StickRole = "cursor" | "dpad" | "wheel" | "keys" | "off";
+
+/** The `keys` role's virtual buttons per stick, in up, down, left, right order. */
+export const STICK_KEYS: Record<"leftStick" | "rightStick", StickKeyId[]> = {
+  leftStick: ["lsUp", "lsDown", "lsLeft", "lsRight"],
+  rightStick: ["rsUp", "rsDown", "rsLeft", "rsRight"],
+};
+
+/** Raised when the built-in profiles change in a way saved configs adopt. */
+export const BUILTIN_REV = 1;
 
 export interface GamepadButtonEntry {
   binding: KeyBinding;
@@ -48,6 +69,8 @@ export interface GamepadDevice {
 }
 
 export interface GamepadConfig {
+  /** The built-in profile revision this config has adopted ([`BUILTIN_REV`]). */
+  builtinRev: number;
   unlocked: boolean;
   globalProfileId: string;
   gameProfiles: Record<string, string>;
@@ -98,6 +121,17 @@ export const CATEGORY_TABS: readonly [KeyCategory, string][] = [
   ["system", "系统"],
 ];
 
+const STICK_KEY_GLYPHS: Record<StickKeyId, ButtonGlyph> = {
+  lsUp: { glyph: "L↑", name: "左摇杆 上", shape: "pill" },
+  lsDown: { glyph: "L↓", name: "左摇杆 下", shape: "pill" },
+  lsLeft: { glyph: "L←", name: "左摇杆 左", shape: "pill" },
+  lsRight: { glyph: "L→", name: "左摇杆 右", shape: "pill" },
+  rsUp: { glyph: "R↑", name: "右摇杆 上", shape: "pill" },
+  rsDown: { glyph: "R↓", name: "右摇杆 下", shape: "pill" },
+  rsLeft: { glyph: "R←", name: "右摇杆 左", shape: "pill" },
+  rsRight: { glyph: "R→", name: "右摇杆 右", shape: "pill" },
+};
+
 export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGlyph>> = {
   xbox: {
     south: { glyph: "A", name: "A 键", shape: "round" },
@@ -116,6 +150,8 @@ export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGl
     dpadRight: { glyph: "→", name: "十字键 右", shape: "pill" },
     start: { glyph: "≡", name: "Menu 键", shape: "pill" },
     select: { glyph: "⧉", name: "View 键", shape: "pill" },
+
+    ...STICK_KEY_GLYPHS,
   },
   ps: {
     south: { glyph: "×", name: "× 键", shape: "round" },
@@ -134,6 +170,8 @@ export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGl
     dpadRight: { glyph: "→", name: "方向键 右", shape: "pill" },
     start: { glyph: "Options", name: "Options 键", shape: "pill" },
     select: { glyph: "Create", name: "Create 键", shape: "pill" },
+
+    ...STICK_KEY_GLYPHS,
   },
   switch: {
     south: { glyph: "B", name: "下方 B 键", shape: "round" },
@@ -152,6 +190,8 @@ export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGl
     dpadRight: { glyph: "→", name: "十字键 右", shape: "pill" },
     start: { glyph: "+", name: "+ 键", shape: "pill" },
     select: { glyph: "−", name: "− 键", shape: "pill" },
+
+    ...STICK_KEY_GLYPHS,
   },
 };
 
@@ -177,8 +217,8 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
       id: "adv",
       name: "视觉小说",
       builtin: true,
-      leftStick: "cursor",
-      rightStick: "wheel",
+      leftStick: "keys",
+      rightStick: "cursor",
       stickDpadBind: "arrows",
       cursorSpeed: 1.0,
       bindings: {
@@ -197,6 +237,10 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
         dpadRight: vk(0x27, "→"),
         start: sys("menu", "菜单"),
         select: sys("kbd", "键盘"),
+        lsUp: wheel(1, "滚轮 ↑"),
+        lsDown: wheel(-1, "滚轮 ↓"),
+        lsLeft: mouse("left", "左键"),
+        lsRight: mouse("right", "右键"),
       },
     },
     {
@@ -254,6 +298,7 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
 
 export function defaultGamepadConfig(): GamepadConfig {
   return {
+    builtinRev: BUILTIN_REV,
     unlocked: false,
     globalProfileId: "adv",
     gameProfiles: {},
@@ -302,7 +347,11 @@ export function isBuiltinModified(profile: GamepadProfile): boolean {
   ) {
     return true;
   }
-  const allButtons = BUTTON_GROUPS.flatMap((g) => g.buttons);
+  const allButtons: GamepadButtonId[] = [
+    ...BUTTON_GROUPS.flatMap((g) => g.buttons),
+    ...STICK_KEYS.leftStick,
+    ...STICK_KEYS.rightStick,
+  ];
   for (const btn of allButtons) {
     const a = profile.bindings[btn];
     const b = base.bindings[btn];
@@ -387,6 +436,26 @@ export function dpadPresetBindings(mode: DpadBind): Record<"dpadUp" | "dpadDown"
   };
 }
 
+/**
+ * Revision 1: the visual novel preset moved from a cursor left stick and a
+ * wheel right stick to a four-way keys left stick and a cursor right stick.
+ * A saved preset adopts it only while its sticks still hold the old defaults.
+ */
+function adoptBuiltinRevisions(rev: number, profiles: GamepadProfile[]): number {
+  if (rev < 1) {
+    const adv = profiles.find((p) => p.id === "adv" && p.builtin);
+    const base = defaultBuiltinProfile("adv")!;
+    if (adv && adv.leftStick === "cursor" && adv.rightStick === "wheel") {
+      adv.leftStick = base.leftStick;
+      adv.rightStick = base.rightStick;
+      for (const key of STICK_KEYS.leftStick) {
+        adv.bindings[key] ??= base.bindings[key]!;
+      }
+    }
+  }
+  return BUILTIN_REV;
+}
+
 export function normalizeGamepadConfig(raw: GamepadConfig): GamepadConfig {
   const profiles: GamepadProfile[] = raw.profiles.map((p) => {
     const bindings: Partial<Record<GamepadButtonId, GamepadButtonEntry>> = {};
@@ -406,6 +475,7 @@ export function normalizeGamepadConfig(raw: GamepadConfig): GamepadConfig {
       bindings,
     };
   });
+  const builtinRev = adoptBuiltinRevisions(Number.isInteger(raw.builtinRev) ? raw.builtinRev : 0, profiles);
   for (const b of builtinGamepadProfiles()) {
     if (!profiles.some((p) => p.id === b.id)) profiles.push(b);
   }
@@ -420,6 +490,7 @@ export function normalizeGamepadConfig(raw: GamepadConfig): GamepadConfig {
     defaultProfileId: d.defaultProfileId && validIds.has(d.defaultProfileId) ? d.defaultProfileId : null,
   }));
   return {
+    builtinRev,
     unlocked: Boolean(raw.unlocked),
     globalProfileId,
     gameProfiles,

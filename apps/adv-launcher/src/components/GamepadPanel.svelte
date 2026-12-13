@@ -9,6 +9,7 @@
     glyphsForDevice,
     isBuiltinModified,
     resolveEffectiveProfileId,
+    STICK_KEYS,
     type GamepadButtonEntry,
     type GamepadButtonId,
     type GlyphOverride,
@@ -175,6 +176,7 @@
     { id: "cursor", label: "光标" },
     { id: "dpad", label: "方向" },
     { id: "wheel", label: "滚轮" },
+    { id: "keys", label: "四向键" },
     { id: "off", label: "关闭" },
   ];
 
@@ -306,6 +308,52 @@
       {/if}
     </div>
   </div>
+  {#each ["leftStick", "rightStick"] as const as side (side)}
+    {#if activeProfile[side] === "keys"}
+      <div class="group-block">
+        <div class="group-head">{t(side === "leftStick" ? "左摇杆四向键" : "右摇杆四向键")}</div>
+        <div class="card">
+          {#each STICK_KEYS[side] as btnId (btnId)}
+            {@render mapRow(btnId)}
+          {/each}
+        </div>
+      </div>
+    {/if}
+  {/each}
+{/snippet}
+
+{#snippet mapRow(btnId: GamepadButtonId)}
+  {@const g = glyphs[btnId]}
+  {@const slot = effectiveButtonSlot(btnId, swap)}
+  {@const entry = activeProfile.bindings[slot]}
+  {@const label = formatBinding(entry)}
+  {@const swapped = swap && (btnId === "south" || btnId === "east")}
+  <button
+    type="button"
+    data-gp-row={btnId}
+    class="map-row"
+    class:flash={flashedButton === btnId}
+    onclick={() => (pickingButton = btnId)}
+  >
+    <span class="map-left">
+      <span class="badge" class:round={g.shape === "round"} class:wide={g.shape === "pill"}>
+        {g.glyph}
+      </span>
+      <span class="btn-name">{t(g.name)}</span>
+      {#if swapped}<span class="sub-tag">{t("已互换")}</span>{/if}
+    </span>
+    <span class="map-right">
+      {#if label}
+        <span class="bind-pill">{label}</span>
+      {:else}
+        <span class="bind-pill empty">{t("未绑定")}</span>
+      {/if}
+      {#if entry?.latch && bindingCanLatch(entry.binding)}
+        <span class="latch-pill">{t("切换")}</span>
+      {/if}
+      <Icon name="chevron-right" size={14} />
+    </span>
+  </button>
 {/snippet}
 
 {#snippet buttonsSection()}
@@ -330,37 +378,7 @@
         </div>
         <div class="card">
           {#each group.buttons as btnId (btnId)}
-            {@const g = glyphs[btnId]}
-            {@const slot = effectiveButtonSlot(btnId, swap)}
-            {@const entry = activeProfile.bindings[slot]}
-            {@const label = formatBinding(entry)}
-            {@const swapped = swap && (btnId === "south" || btnId === "east")}
-            <button
-              type="button"
-              data-gp-row={btnId}
-              class="map-row"
-              class:flash={flashedButton === btnId}
-              onclick={() => (pickingButton = btnId)}
-            >
-              <span class="map-left">
-                <span class="badge" class:round={g.shape === "round"} class:wide={g.shape === "pill"}>
-                  {g.glyph}
-                </span>
-                <span class="btn-name">{t(g.name)}</span>
-                {#if swapped}<span class="sub-tag">{t("已互换")}</span>{/if}
-              </span>
-              <span class="map-right">
-                {#if label}
-                  <span class="bind-pill">{label}</span>
-                {:else}
-                  <span class="bind-pill empty">{t("未绑定")}</span>
-                {/if}
-                {#if entry?.latch && bindingCanLatch(entry.binding)}
-                  <span class="latch-pill">{t("切换")}</span>
-                {/if}
-                <Icon name="chevron-right" size={14} />
-              </span>
-            </button>
+            {@render mapRow(btnId)}
           {/each}
         </div>
       </div>

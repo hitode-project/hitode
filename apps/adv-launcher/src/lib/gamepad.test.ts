@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { KEY_CATALOG } from "./key-layouts.ts";
 import {
+  BUILTIN_REV,
   defaultGamepadConfig,
   dpadPresetBindings,
   effectiveButtonSlot,
@@ -10,6 +11,7 @@ import {
   isBuiltinModified,
   normalizeGamepadConfig,
   resolveEffectiveProfileId,
+  type GamepadConfig,
   type GamepadDevice,
 } from "./gamepad.ts";
 
@@ -80,4 +82,34 @@ test("normalizeGamepadConfig clamps cursor speed and drops dangling profile refe
   assert.equal(normalized.profiles[0]!.cursorSpeed, 2.0);
   assert.equal(normalized.gameProfiles.g1, undefined);
   assert.equal(normalized.devices[0]!.defaultProfileId, null);
+});
+
+test("a saved visual novel preset adopts the four-way keys stick only while it holds the old sticks", () => {
+  const old = defaultGamepadConfig();
+  const adv = old.profiles.find((p) => p.id === "adv")!;
+  adv.leftStick = "cursor";
+  adv.rightStick = "wheel";
+  delete adv.bindings.lsLeft;
+  const legacy = { ...old, builtinRev: undefined } as unknown as GamepadConfig;
+
+  const migrated = normalizeGamepadConfig(legacy);
+  const next = migrated.profiles.find((p) => p.id === "adv")!;
+  assert.equal(migrated.builtinRev, BUILTIN_REV);
+  assert.equal(next.leftStick, "keys");
+  assert.equal(next.rightStick, "cursor");
+  assert.deepEqual(next.bindings.lsLeft?.binding, { kind: "mouse", button: "left", label: "左键" });
+  assert.equal(isBuiltinModified(next), false);
+
+  // Once adopted, choosing the old sticks again sticks.
+  next.leftStick = "cursor";
+  next.rightStick = "wheel";
+  const again = normalizeGamepadConfig(migrated).profiles.find((p) => p.id === "adv")!;
+  assert.equal(again.leftStick, "cursor");
+  assert.equal(isBuiltinModified(again), true);
+});
+
+test("isBuiltinModified sees a changed stick key binding", () => {
+  const adv = defaultGamepadConfig().profiles.find((p) => p.id === "adv")!;
+  adv.bindings.lsDown = { binding: { kind: "vk", vk: 0x0d, label: "Enter" }, latch: false };
+  assert.equal(isBuiltinModified(adv), true);
 });
