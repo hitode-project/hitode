@@ -25,7 +25,7 @@ struct Attached {
     id: String,
     #[allow(dead_code)]
     controller: Retained<AnyObject>,
-    buttons: [bool; 16],
+    buttons: [bool; 17],
     sticks: [f32; 4],
 }
 
@@ -187,7 +187,7 @@ fn attach_controller(controller: Retained<AnyObject>) {
             ptr,
             id: id.clone(),
             controller: controller.clone(),
-            buttons: [false; 16],
+            buttons: [false; 17],
             sticks: [0.0; 4],
         });
     });
@@ -214,6 +214,16 @@ fn attach_controller(controller: Retained<AnyObject>) {
     );
     unsafe {
         let _: () = msg_send![&*extended, setValueChangedHandler: &*handler];
+    }
+    // The Home button opens the launcher menu; without this the system takes
+    // it (Launchpad on macOS, the Game Center overlay on iOS).
+    let home: Option<Retained<AnyObject>> = unsafe { msg_send![&*extended, buttonHome] };
+    if let Some(home) = home {
+        const GC_SYSTEM_GESTURE_STATE_DISABLED: isize = 2;
+        unsafe {
+            let _: () =
+                msg_send![&*home, setPreferredSystemGestureState: GC_SYSTEM_GESTURE_STATE_DISABLED];
+        }
     }
 }
 
@@ -254,7 +264,7 @@ fn axis_value(axis: Option<&AnyObject>) -> f32 {
     unsafe { msg_send![axis, value] }
 }
 
-fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 16], [f32; 4]) {
+fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 17], [f32; 4]) {
     let get = |sel_obj: Option<Retained<AnyObject>>| button_pressed(sel_obj.as_deref());
     let btn_a: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonA] };
     let btn_b: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonB] };
@@ -278,6 +288,7 @@ fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 16], [f32; 4]) {
     };
     let menu: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonMenu] };
     let options: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonOptions] };
+    let home: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonHome] };
 
     let buttons = [
         get(btn_a),
@@ -296,6 +307,7 @@ fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 16], [f32; 4]) {
         right,
         get(menu),
         get(options),
+        get(home),
     ];
 
     let read_stick = |stick: Option<Retained<AnyObject>>| -> (f32, f32) {

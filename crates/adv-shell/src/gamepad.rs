@@ -34,6 +34,8 @@ pub enum GamepadButton {
     DpadRight,
     Start,
     Select,
+    /// Home / Guide / PS. Never bound: the launcher reserves it for its menu.
+    Home,
     LsUp,
     LsDown,
     LsLeft,
@@ -52,7 +54,8 @@ impl GamepadButton {
         [Self::RsUp, Self::RsDown, Self::RsLeft, Self::RsRight],
     ];
 
-    pub const ALL: [Self; 16] = [
+    /// Physical buttons in the index order the platform hosts report.
+    pub const ALL: [Self; 17] = [
         Self::South,
         Self::East,
         Self::West,
@@ -69,6 +72,7 @@ impl GamepadButton {
         Self::DpadRight,
         Self::Start,
         Self::Select,
+        Self::Home,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -89,6 +93,7 @@ impl GamepadButton {
             Self::DpadRight => "dpadRight",
             Self::Start => "start",
             Self::Select => "select",
+            Self::Home => "home",
             Self::LsUp => "lsUp",
             Self::LsDown => "lsDown",
             Self::LsLeft => "lsLeft",

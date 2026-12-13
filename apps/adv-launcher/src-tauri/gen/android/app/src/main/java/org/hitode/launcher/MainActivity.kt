@@ -472,6 +472,8 @@ class MainActivity : TauriActivity() {
         KeyEvent.KEYCODE_DPAD_RIGHT -> 13
         KeyEvent.KEYCODE_BUTTON_START -> 14
         KeyEvent.KEYCODE_BUTTON_SELECT -> 15
+        // Guide / Home / PS: the launcher menu (adv_shell GamepadButton::Home).
+        KeyEvent.KEYCODE_BUTTON_MODE -> 16
         else -> -1
     }
 

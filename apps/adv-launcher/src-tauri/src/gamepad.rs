@@ -9,7 +9,7 @@ use adv_shell::gamepad::{
     GamepadProfile, GamepadStyle, KeyBinding, MouseButton, StickRole, SystemAction,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -456,6 +456,12 @@ struct Runtime {
     connected: Vec<String>,
     engine: GamepadEngine,
     last_tick: Option<Instant>,
+    /// Start and Select held per device, for the menu chord.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
+    start_select: HashMap<String, [bool; 2]>,
 }
 
 impl Runtime {
@@ -473,6 +479,7 @@ impl Runtime {
             connected: Vec::new(),
             engine: GamepadEngine::new(),
             last_tick: None,
+            start_select: HashMap::new(),
         };
         if adopt {
             let _ = runtime.save();
@@ -488,6 +495,41 @@ impl Runtime {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+    }
+
+    /// Whether a button edge toggles the launcher menu whatever the bindings
+    /// say, so a controller can always reach it: Home pressed, or Start and
+    /// Select held together while neither is bound to the menu.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
+    fn menu_shortcut(
+        &mut self,
+        device_id: &str,
+        button: GamepadButton,
+        down: bool,
+        cfg: &DeviceConfig,
+    ) -> bool {
+        if button == GamepadButton::Home {
+            return down;
+        }
+        let index = match button {
+            GamepadButton::Start => 0,
+            GamepadButton::Select => 1,
+            _ => return false,
+        };
+        let held = self.start_select.entry(device_id.to_string()).or_default();
+        held[index] = down;
+        let menu_bound = [GamepadButton::Start, GamepadButton::Select]
+            .iter()
+            .any(|b| {
+                cfg.profile
+                    .bindings
+                    .get(b)
+                    .is_some_and(|e| e.binding == KeyBinding::Sys(SystemAction::Menu))
+            });
+        down && held[1 - index] && !menu_bound
     }
 
     fn snapshot(&self) -> GamepadSnapshot {
@@ -580,6 +622,7 @@ pub fn on_device_disconnected(id: &str) {
     let (outputs, snapshot) = {
         let mut rt = mutex.lock().unwrap();
         rt.connected.retain(|x| x != id);
+        rt.start_select.remove(id);
         let outputs = rt.engine.disconnect_device(id);
         (outputs, rt.snapshot())
     };
@@ -598,6 +641,7 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
 
     if down
         && in_ui
+        && button != GamepadButton::Home
         && let Some(app) = APP.get()
     {
         let _ = app.emit(
@@ -609,14 +653,21 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
         );
     }
 
-    let Some(gid) = game_id else {
-        return;
-    };
-
     let outputs = {
         let mut rt = mutex.lock().unwrap();
-        let cfg = rt.config.resolve_device_config(device_id, Some(&gid));
-        if paused {
+        let cfg = rt
+            .config
+            .resolve_device_config(device_id, game_id.as_deref());
+        // Track Start and Select on every edge, in a game or not, so a key
+        // released outside play cannot complete a later chord.
+        let shortcut = rt.menu_shortcut(device_id, button, down, &cfg);
+        if game_id.is_none() {
+            return;
+        }
+        if shortcut {
+            // The edge goes to the menu alone; the engine never sees it pressed.
+            vec![GamepadOutput::System(SystemAction::Menu)]
+        } else if paused {
             // While paused, only a bound Menu button can toggle back to gameplay.
             if down {
                 let slot = if cfg.swap_confirm_cancel {
@@ -792,8 +843,10 @@ mod tests {
 
     #[test]
     fn saved_visual_novel_preset_adopts_the_keys_stick_once() {
-        let mut old = GamepadConfig::default();
-        old.builtin_rev = 0;
+        let mut old = GamepadConfig {
+            builtin_rev: 0,
+            ..Default::default()
+        };
         let adv = old.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
         adv.left_stick = "cursor".into();
         adv.right_stick = "wheel".into();
@@ -840,5 +893,51 @@ mod tests {
         assert_eq!(adv.left_stick, "dpad");
         assert_eq!(adv.right_stick, "wheel");
         assert_eq!(cfg.builtin_rev, BUILTIN_REV);
+    }
+
+    fn runtime() -> Runtime {
+        Runtime {
+            path: PathBuf::new(),
+            config: GamepadConfig::default(),
+            connected: Vec::new(),
+            engine: GamepadEngine::new(),
+            last_tick: None,
+            start_select: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn home_always_reaches_the_menu() {
+        let mut rt = runtime();
+        let cfg = rt.config.resolve_device_config("pad", None);
+        assert!(rt.menu_shortcut("pad", GamepadButton::Home, true, &cfg));
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Home, false, &cfg));
+        // Home cannot be bound.
+        assert_eq!(GamepadButton::parse("home"), None);
+    }
+
+    #[test]
+    fn start_and_select_reach_the_menu_only_when_neither_is_bound_to_it() {
+        let mut rt = runtime();
+        // The default Start is the menu already: the chord stays out of its way.
+        let cfg = rt.config.resolve_device_config("pad", None);
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Start, true, &cfg));
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Select, true, &cfg));
+        rt.menu_shortcut("pad", GamepadButton::Start, false, &cfg);
+        rt.menu_shortcut("pad", GamepadButton::Select, false, &cfg);
+
+        // Rebinding Start away from the menu leaves the chord as the way in.
+        let adv = rt
+            .config
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "adv")
+            .unwrap();
+        adv.bindings.insert("start".into(), vk(0x1b, "Esc"));
+        let cfg = rt.config.resolve_device_config("pad", None);
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Select, true, &cfg));
+        assert!(rt.menu_shortcut("pad", GamepadButton::Start, true, &cfg));
+        // Another controller's Start does not complete this one's chord.
+        assert!(!rt.menu_shortcut("other", GamepadButton::Select, true, &cfg));
     }
 }
