@@ -136,9 +136,38 @@ impl ScheduleTrace {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    /// Whether this process runs in a virtual machine, which exposes no
+    /// thread counters.
+    fn virtual_machine() -> bool {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                value: *mut i32,
+                size: *mut usize,
+                new: *const std::ffi::c_void,
+                new_size: usize,
+            ) -> i32;
+        }
+        let (mut present, mut size) = (0, size_of::<i32>());
+        // SAFETY: the value buffer is writable for its size.
+        let ok = unsafe {
+            sysctlbyname(
+                c"kern.hv_vmm_present".as_ptr(),
+                &mut present,
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        } == 0;
+        ok && present != 0
+    }
+
     #[test]
     fn thread_counts_grow_with_work() {
-        let [instructions, cycles, fastest] = super::thread_counts().unwrap();
+        let Some([instructions, cycles, fastest]) = super::thread_counts() else {
+            assert!(virtual_machine(), "thread counters missing on hardware");
+            return;
+        };
         let sum = (0..100_000u64).fold(0u64, |a, n| std::hint::black_box(a ^ n));
         std::hint::black_box(sum);
         let [later, later_cycles, later_fastest] = super::thread_counts().unwrap();
