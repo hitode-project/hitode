@@ -1819,7 +1819,12 @@ impl Translator<'_> {
 
     pub(super) fn materialize_mmx(&mut self) {
         if let Some(x87) = self.x87_stubs() {
+            // Deferred MMX state is rare: test it before the call.
+            let skip = self.asm.label();
+            self.emit(ldr(W, X16, X5, crate::runtime::MMX_MODE));
+            self.asm.cbz(W, false, X16, skip);
             self.far_call(x87.materialize_mmx);
+            self.asm.bind(skip);
         } else {
             crate::facts::materialize_mmx(self.asm);
         }
