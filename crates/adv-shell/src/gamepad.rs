@@ -4,6 +4,14 @@
 //! Win32 keyboard, mouse, wheel, and launcher system actions. Supports
 //! multiple simultaneous controllers, per-device confirm/cancel swap, latch
 //! toggles, and demand-only stick ticking (zero wakeups while sticks rest).
+//!
+//! A stick in the `Keys` role acts as four virtual buttons bound like any
+//! physical button. One push presses exactly one of them: the direction is the
+//! dominant axis when the push crosses `KEY_ON` and stays locked until the
+//! stick falls back inside `KEY_OFF`, so a push that arcs sideways never fires
+//! a second direction. A wheel binding there, and the `Wheel` role, turn one
+//! notch at once and repeat only after `REPEAT_DELAY_SECS` of holding, so a
+//! quick flick scrolls exactly one notch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -26,9 +34,24 @@ pub enum GamepadButton {
     DpadRight,
     Start,
     Select,
+    LsUp,
+    LsDown,
+    LsLeft,
+    LsRight,
+    RsUp,
+    RsDown,
+    RsLeft,
+    RsRight,
 }
 
 impl GamepadButton {
+    /// Virtual buttons of a stick in the `Keys` role, `[left, right]` by
+    /// stick, each `[up, down, left, right]`.
+    pub const STICK_KEYS: [[Self; 4]; 2] = [
+        [Self::LsUp, Self::LsDown, Self::LsLeft, Self::LsRight],
+        [Self::RsUp, Self::RsDown, Self::RsLeft, Self::RsRight],
+    ];
+
     pub const ALL: [Self; 16] = [
         Self::South,
         Self::East,
@@ -66,6 +89,14 @@ impl GamepadButton {
             Self::DpadRight => "dpadRight",
             Self::Start => "start",
             Self::Select => "select",
+            Self::LsUp => "lsUp",
+            Self::LsDown => "lsDown",
+            Self::LsLeft => "lsLeft",
+            Self::LsRight => "lsRight",
+            Self::RsUp => "rsUp",
+            Self::RsDown => "rsDown",
+            Self::RsLeft => "rsLeft",
+            Self::RsRight => "rsRight",
         }
     }
 
@@ -87,6 +118,14 @@ impl GamepadButton {
             "dpadRight" => Some(Self::DpadRight),
             "start" => Some(Self::Start),
             "select" => Some(Self::Select),
+            "lsUp" => Some(Self::LsUp),
+            "lsDown" => Some(Self::LsDown),
+            "lsLeft" => Some(Self::LsLeft),
+            "lsRight" => Some(Self::LsRight),
+            "rsUp" => Some(Self::RsUp),
+            "rsDown" => Some(Self::RsDown),
+            "rsLeft" => Some(Self::RsLeft),
+            "rsRight" => Some(Self::RsRight),
             _ => None,
         }
     }
@@ -170,6 +209,8 @@ pub enum StickRole {
     Cursor,
     Dpad,
     Wheel,
+    /// Four virtual buttons ([`GamepadButton::STICK_KEYS`]), one per push.
+    Keys,
     Off,
 }
 
@@ -242,9 +283,21 @@ impl Default for GamepadProfile {
             KeyBinding::Sys(SystemAction::Kbd),
             false,
         );
+        set(GamepadButton::LsUp, KeyBinding::Wheel(1), false);
+        set(GamepadButton::LsDown, KeyBinding::Wheel(-1), false);
+        set(
+            GamepadButton::LsLeft,
+            KeyBinding::Mouse(MouseButton::Left),
+            false,
+        );
+        set(
+            GamepadButton::LsRight,
+            KeyBinding::Mouse(MouseButton::Right),
+            false,
+        );
         Self {
-            left_stick: StickRole::Cursor,
-            right_stick: StickRole::Wheel,
+            left_stick: StickRole::Keys,
+            right_stick: StickRole::Cursor,
             stick_dpad_bind: DpadBind::Arrows,
             cursor_speed: 1.0,
             bindings,
@@ -273,6 +326,12 @@ const STICK_DEADZONE: f32 = 0.20;
 const WHEEL_DEADZONE: f32 = 0.28;
 const DPAD_ON: f32 = 0.45;
 const DPAD_OFF: f32 = 0.30;
+/// Deflection that presses a `Keys` direction.
+const KEY_ON: f32 = 0.50;
+/// Deflection below which a pressed `Keys` direction releases and rearms.
+const KEY_OFF: f32 = 0.30;
+/// Holding time before a held wheel turns more than its first notch.
+const REPEAT_DELAY_SECS: f32 = 0.40;
 /// Canvas pixels per second at full deflection and `cursor_speed == 1.0`.
 const BASE_CURSOR_PX_PER_SEC: f32 = 580.0;
 /// Max scroll notches per second at full stick deflection.
@@ -293,17 +352,47 @@ struct StickState {
     cursor_speed: f32,
     wheel_accum: f32,
     wheel_sign: i8,
+    /// Seconds the current wheel direction (`Wheel` role or a `Keys` wheel
+    /// binding) has been held, for [`REPEAT_DELAY_SECS`].
+    wheel_held: f32,
     /// Currently held dpad keys for [up, down, left, right].
     dpad_held: [Option<u32>; 4],
+    /// The pressed `Keys` direction, an index into [up, down, left, right].
+    key_dir: Option<usize>,
+    /// Notches per repeat when the pressed `Keys` direction is bound to the wheel.
+    key_wheel: i32,
 }
 
 impl StickState {
+    fn magnitude(&self) -> f32 {
+        self.x.hypot(self.y)
+    }
+
     fn needs_tick(&self) -> bool {
         match self.role {
-            Some(StickRole::Cursor) => (self.x * self.x + self.y * self.y).sqrt() > STICK_DEADZONE,
+            Some(StickRole::Cursor) => self.magnitude() > STICK_DEADZONE,
             Some(StickRole::Wheel) => self.y.abs() > WHEEL_DEADZONE,
+            Some(StickRole::Keys) => self.key_dir.is_some() && self.key_wheel != 0,
             _ => false,
         }
+    }
+
+    /// Advances a held wheel by `dt`: nothing until [`REPEAT_DELAY_SECS`],
+    /// then 2 to 12 notches per second by `deflection` past the wheel deadzone.
+    /// Returns whole repeats.
+    fn wheel_repeats(&mut self, deflection: f32, dt: f32) -> i32 {
+        let before = self.wheel_held;
+        self.wheel_held += dt;
+        let active = (self.wheel_held - before.max(REPEAT_DELAY_SECS)).max(0.0);
+        if active <= 0.0 {
+            return 0;
+        }
+        let norm = ((deflection - WHEEL_DEADZONE) / (1.0 - WHEEL_DEADZONE)).clamp(0.0, 1.0);
+        let rate = 2.0 + norm * (MAX_WHEEL_NOTCHES_PER_SEC - 2.0);
+        self.wheel_accum += rate * active;
+        let steps = self.wheel_accum.trunc();
+        self.wheel_accum -= steps;
+        steps as i32
     }
 }
 
@@ -513,7 +602,7 @@ impl GamepadEngine {
         let speed = config.profile.cursor_speed.clamp(0.5, 2.0);
         let dpad_keys = config.profile.stick_dpad_bind.directions();
 
-        let (to_release, to_acquire, wheel_now) = {
+        let (to_release, to_acquire, wheel_now, key_edges) = {
             let state = self.devices.entry(device_id.to_string()).or_default();
             let stick = if right_stick {
                 &mut state.right
@@ -575,16 +664,51 @@ impl GamepadEngine {
                 if sign != stick.wheel_sign {
                     stick.wheel_sign = sign;
                     stick.wheel_accum = 0.0;
+                    stick.wheel_held = 0.0;
                     if sign != 0 {
                         wheel_now = i32::from(sign);
                     }
                 }
             } else {
                 stick.wheel_sign = 0;
-                stick.wheel_accum = 0.0;
             }
 
-            (rel, acq, wheel_now)
+            // One push presses one direction: the dominant axis when the push
+            // crosses KEY_ON, locked until the stick is back inside KEY_OFF.
+            let side = usize::from(right_stick);
+            let mut key_edges = Vec::new();
+            let magnitude = stick.magnitude();
+            match stick.key_dir {
+                Some(dir) if role != StickRole::Keys || magnitude < KEY_OFF => {
+                    stick.key_dir = None;
+                    stick.key_wheel = 0;
+                    key_edges.push((GamepadButton::STICK_KEYS[side][dir], false));
+                }
+                None if role == StickRole::Keys && magnitude > KEY_ON => {
+                    let dir = if y.abs() >= x.abs() {
+                        if y < 0.0 { 0 } else { 1 }
+                    } else if x < 0.0 {
+                        2
+                    } else {
+                        3
+                    };
+                    let button = GamepadButton::STICK_KEYS[side][dir];
+                    stick.key_dir = Some(dir);
+                    stick.key_wheel = match config.profile.bindings.get(&button) {
+                        Some(ButtonEntry {
+                            binding: KeyBinding::Wheel(notches),
+                            ..
+                        }) => *notches,
+                        _ => 0,
+                    };
+                    stick.wheel_accum = 0.0;
+                    stick.wheel_held = 0.0;
+                    key_edges.push((button, true));
+                }
+                _ => {}
+            }
+
+            (rel, acq, wheel_now, key_edges)
         };
 
         for r in to_release {
@@ -595,6 +719,9 @@ impl GamepadEngine {
         }
         if wheel_now != 0 {
             out.push(GamepadOutput::Wheel { notches: wheel_now });
+        }
+        for (button, down) in key_edges {
+            out.extend(self.on_button(device_id, button, down, config));
         }
         out
     }
@@ -635,16 +762,14 @@ impl GamepadEngine {
                     Some(StickRole::Wheel) => {
                         let abs_y = stick.y.abs();
                         if abs_y > WHEEL_DEADZONE {
-                            let norm = ((abs_y - WHEEL_DEADZONE) / (1.0 - WHEEL_DEADZONE)).min(1.0);
-                            let rate = 2.0 + norm * (MAX_WHEEL_NOTCHES_PER_SEC - 2.0);
-                            stick.wheel_accum += rate * dt;
-                            let steps = stick.wheel_accum.trunc() as i32;
-                            if steps > 0 {
-                                stick.wheel_accum -= steps as f32;
-                                let dir = if stick.y < 0.0 { 1 } else { -1 };
-                                total_notches += dir * steps;
-                            }
+                            let steps = stick.wheel_repeats(abs_y, dt);
+                            let dir = if stick.y < 0.0 { 1 } else { -1 };
+                            total_notches += dir * steps;
                         }
+                    }
+                    Some(StickRole::Keys) if stick.key_dir.is_some() && stick.key_wheel != 0 => {
+                        let steps = stick.wheel_repeats(stick.magnitude(), dt);
+                        total_notches += stick.key_wheel * steps;
                     }
                     _ => {}
                 }
@@ -816,6 +941,8 @@ mod tests {
     fn sticks_tick_only_outside_deadzone_and_dpad_has_hysteresis() {
         let mut engine = GamepadEngine::new();
         let mut cfg = DeviceConfig::default();
+        cfg.profile.left_stick = StickRole::Cursor;
+        cfg.profile.right_stick = StickRole::Wheel;
 
         // Rested sticks require zero ticks.
         assert!(engine.on_stick("p1", false, 0.05, -0.08, &cfg).is_empty());
@@ -867,5 +994,104 @@ mod tests {
                 down: false
             }]
         );
+    }
+
+    fn mouse(button: u8, down: bool) -> GamepadOutput {
+        GamepadOutput::MouseButton { button, down }
+    }
+
+    #[test]
+    fn keys_stick_presses_one_direction_per_push() {
+        let mut engine = GamepadEngine::new();
+        let cfg = DeviceConfig::default();
+        assert_eq!(cfg.profile.left_stick, StickRole::Keys);
+
+        // Below KEY_ON nothing happens.
+        assert!(engine.on_stick("p1", false, -0.4, 0.1, &cfg).is_empty());
+        // A push leaning left presses the left direction (left click) only.
+        assert_eq!(
+            engine.on_stick("p1", false, -0.6, 0.45, &cfg),
+            vec![mouse(0, true)]
+        );
+        // Arcing toward down keeps the locked direction: no wheel, no release.
+        assert!(engine.on_stick("p1", false, -0.3, 0.7, &cfg).is_empty());
+        assert!(engine.on_stick("p1", false, 0.0, 0.9, &cfg).is_empty());
+        // Back inside KEY_OFF releases and rearms.
+        assert_eq!(
+            engine.on_stick("p1", false, 0.1, 0.1, &cfg),
+            vec![mouse(0, false)]
+        );
+        // Right presses the right button.
+        assert_eq!(
+            engine.on_stick("p1", false, 0.8, -0.2, &cfg),
+            vec![mouse(1, true)]
+        );
+        assert_eq!(
+            engine.on_stick("p1", false, 0.0, 0.0, &cfg),
+            vec![mouse(1, false)]
+        );
+        assert!(!engine.needs_tick());
+    }
+
+    #[test]
+    fn keys_stick_wheel_turns_once_then_repeats_after_the_delay() {
+        let mut engine = GamepadEngine::new();
+        let cfg = DeviceConfig::default();
+
+        // Down is bound to wheel down: one notch at once.
+        assert_eq!(
+            engine.on_stick("p1", false, 0.0, 1.0, &cfg),
+            vec![GamepadOutput::Wheel { notches: -1 }]
+        );
+        assert!(engine.needs_tick());
+        // A quick flick released within the delay turns no more.
+        for _ in 0..6 {
+            assert!(engine.tick(1.0 / 60.0).is_empty());
+        }
+        assert!(engine.on_stick("p1", false, 0.0, 0.0, &cfg).is_empty());
+        assert!(!engine.needs_tick());
+
+        // Holding past the delay repeats at full deflection (12 per second).
+        engine.on_stick("p1", false, 0.0, 1.0, &cfg);
+        assert!(engine.tick(0.1).is_empty());
+        assert!(engine.tick(0.1).is_empty());
+        assert!(engine.tick(0.1).is_empty());
+        assert!(engine.tick(0.1).is_empty());
+        assert_eq!(engine.tick(0.1), vec![GamepadOutput::Wheel { notches: -1 }]);
+        assert_eq!(engine.tick(0.1), vec![GamepadOutput::Wheel { notches: -1 }]);
+    }
+
+    #[test]
+    fn wheel_role_flick_turns_exactly_one_notch() {
+        let mut engine = GamepadEngine::new();
+        let mut cfg = DeviceConfig::default();
+        cfg.profile.right_stick = StickRole::Wheel;
+
+        assert_eq!(
+            engine.on_stick("p1", true, 0.0, 1.0, &cfg),
+            vec![GamepadOutput::Wheel { notches: -1 }]
+        );
+        // 150 ms at full deflection used to add a second notch at 83 ms.
+        for _ in 0..9 {
+            assert!(engine.tick(1.0 / 60.0).is_empty());
+        }
+        assert!(engine.on_stick("p1", true, 0.0, 0.0, &cfg).is_empty());
+        assert!(!engine.needs_tick());
+    }
+
+    #[test]
+    fn leaving_the_keys_role_releases_the_held_direction() {
+        let mut engine = GamepadEngine::new();
+        let mut cfg = DeviceConfig::default();
+        assert_eq!(
+            engine.on_stick("p1", false, -1.0, 0.0, &cfg),
+            vec![mouse(0, true)]
+        );
+        cfg.profile.left_stick = StickRole::Cursor;
+        assert_eq!(
+            engine.on_stick("p1", false, -1.0, 0.0, &cfg),
+            vec![mouse(0, false)]
+        );
+        assert_eq!(engine.disconnect_device("p1"), vec![]);
     }
 }
