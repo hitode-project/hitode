@@ -4,23 +4,26 @@
 //! A host register holds a zero or a normal extended value `x` as its
 //! high lane `h`, `x` rounded to 53 bits, and its low lane `l = x - h`,
 //! exactly; zeros keep `l` zero. The exponent of `x` is within -959 and
-//! 1022, so both lanes are normal doubles. A value whose low lane is known
+//! 1022, so both lanes are normal doubles. An infinity is held as `h = ±∞`
+//! with `l` zero: loads, copies, comparisons, sign changes, stores and
+//! publication keep it native, while arithmetic whose result guard sees it
+//! leaves for the integer path, which bails. A value whose low lane is known
 //! to be zero at translation time is narrow.
 //!
-//! Arithmetic runs natively under the control word the guest had when the
-//! unit was translated, if it masks precision (`PM`, bit 5), rounds to nearest
-//! and has precision 24, 53 or 64; a run checks the control word is still that
-//! one. Fast paths hold only finite zeros/normals well inside x87's extended
-//! exponent range and bail to generic/interpreter for IE/DE/ZE/OE/UE. Precision
-//! 53 takes narrow operands and rounds once in binary64. Precision 24 also needs
-//! single-exact operands, then rounds that double's significand to 24 bits in
-//! integers, keeping the extended exponent range; binary64 is wide enough that
-//! the second rounding is innocuous for these operations. Precision 64
-//! approximates the exact result as `H + t` from fused and error-free
-//! operations, rounds `t` to the 64-bit grid of `H` with a magic constant, and
-//! leaves for the integer path unless the error bound keeps that rounding and
-//! the inexact flag certain. The integer path also takes every other case, in
-//! cold code, through the extended encoding.
+//! Arithmetic runs natively under the control word the guest had when the unit
+//! was translated, if it masks precision (`PM`, bit 5), rounds to nearest and
+//! has precision 24, 53 or 64; a run checks the control word is still that one.
+//! Fast paths hold only finite zeros/normals well inside x87's extended
+//! exponent range, or infinities, and bail to generic/interpreter for
+//! IE/DE/ZE/OE/UE. Precision 53 takes narrow operands and rounds once in
+//! binary64. Precision 24 also needs single-exact operands, then rounds that
+//! double's significand to 24 bits in integers, keeping the extended exponent
+//! range; binary64 is wide enough that the second rounding is innocuous for
+//! these operations. Precision 64 approximates the exact result as `H + t` from
+//! fused and error-free operations, rounds `t` to the 64-bit grid of `H` with a
+//! magic constant, and leaves for the integer path unless the error bound keeps
+//! that rounding and the inexact flag certain. The integer path also takes
+//! every other case, in cold code, through the extended encoding.
 
 use adv_cpu_core::floating::fast::{Fast, Op as Arith, PE, SINGLE_TAIL, Source};
 
@@ -32,7 +35,7 @@ use crate::runtime;
 
 use super::super::{Translator, X0, X1, X2, X3, X5, X13, X16, X17};
 use super::cache::StatusRecipe;
-use super::{C0, C1, C2, C3, V0, V1, V2, V3, V4, V5, X7, X8, X87};
+use super::{C0, C1, C2, C3, V0, V1, V2, V3, V4, V5, X7, X8, X15, X87};
 
 const V6: VReg = VReg::new(6);
 /// The lowest and the span of biased binary64 exponents a run holds.
@@ -80,6 +83,8 @@ pub(in super::super) struct Generic {
     dest: u8,
     source: Option<u8>,
     to: u8,
+    /// Whether the run takes C1 from a recipe after the join.
+    deferred: bool,
     /// Whether the run takes the result as narrow.
     narrow: bool,
     /// Whether the run takes the result as 24-bit single-exact.
@@ -89,6 +94,9 @@ pub(in super::super) struct Generic {
 }
 
 /// An operand: its high lane, and statically tracked exactness facts.
+/// `f32_normal` also holds for binary32 infinities: narrowing one is exact
+/// and raises nothing, and single-precision arithmetic on one fails its
+/// result guard.
 #[derive(Clone, Copy)]
 struct Operand {
     high: VReg,
@@ -204,6 +212,17 @@ impl Translator<'_> {
                     bfi(W, status, X17, 9, 1),
                 ]);
             }
+            StatusRecipe::C1Store { reg } => {
+                self.emit_all(&[
+                    unary(Unary::Narrow, V2, v(reg)),
+                    unary(Unary::Widen, V2, V2),
+                    unary(Unary::Fabs, V2, V2),
+                    unary(Unary::Fabs, V3, v(reg)),
+                    fcmp(V2, V3),
+                    cset(W, X16, Cond::Gt),
+                    bfi(W, status, X16, 9, 1),
+                ]);
+            }
             StatusRecipe::Compare {
                 a,
                 b,
@@ -259,7 +278,7 @@ impl Translator<'_> {
             Fast::Load80 => {
                 let to = self.x87_alloc();
                 self.pair_m80(false, bail);
-                let (zero, done) = self.pair_from_extended(X0, X1, to, false, bail);
+                let (zero, done) = self.pair_from_extended(X0, X1, to, false, None, bail);
                 self.asm.bind(zero);
                 self.pair_zero(X1, to, bail);
                 self.asm.bind(done);
@@ -290,7 +309,7 @@ impl Translator<'_> {
             }
             Fast::Load(source) => {
                 let to = self.x87_alloc();
-                self.memory_bounded(source, v(to), (LOW, SPAN), bail);
+                self.memory_bounded(source, v(to), (LOW, SPAN), true, bail);
                 self.x87.model.push();
                 let f32_exact = matches!(source, Source::F32 | Source::I16);
                 self.x87_set(0, to, true, f32_exact, f32_exact);
@@ -341,10 +360,10 @@ impl Translator<'_> {
                 let from = self.x87.model.reg(0);
                 let to = self.x87_alloc();
                 if x.fast == Fast::Negate {
-                    // Pair slots hold only finite zeros and normals (exponents in
-                    // [64..2045]; `pair_from_extended` and `memory_operand` reject
-                    // NaNs), so `fneg v.2d` matches x86 `fchs` even under FPCR.AH=1.
-                    // Switch to bitwise EOR if NaNs are ever admitted to pair slots.
+                    // Pair slots hold only zeros, normals (exponents in [64..2045])
+                    // and infinities; `pair_from_extended` and `memory_bounded`
+                    // reject NaNs, so `fneg v.2d` matches x86 `fchs` even under
+                    // FPCR.AH=1. Switch to bitwise EOR if NaNs are ever admitted.
                     self.emit(vfneg2d(v(to), v(from)));
                 } else {
                     // Both lanes take the sign of the high one off.
@@ -507,6 +526,9 @@ impl Translator<'_> {
             }
             return;
         }
+        // With PE proven, a narrow binary32 store leaves C1 to a recipe.
+        let defer = !skip && self.x87.pe && width == 4 && !integer && self.x87_narrow(n);
+        let skip = skip || defer;
         if skip && (width != 8 || integer || !self.x87_narrow(n)) {
             // Even sticky PE must be masked; for floats the fast result
             // also needs round-to-nearest when the store can lose bits.
@@ -560,11 +582,15 @@ impl Translator<'_> {
                     fmov_to_v(X, V0, X16),
                 ]);
             }
-            self.store_sticky(width, integer, bail, !skip, sticky);
+            self.store_sticky(width, integer, bail, !skip, sticky, true);
             if !skip {
                 self.store_flags(bail);
             }
-            self.x87.model.status_recipe = StatusRecipe::Materialized;
+            self.x87.model.status_recipe = if defer {
+                StatusRecipe::C1Store { reg: n }
+            } else {
+                StatusRecipe::Materialized
+            };
         }
         self.x87_store_access(width);
         if pop {
@@ -590,7 +616,7 @@ impl Translator<'_> {
             }
             return;
         }
-        self.memory_operand(source, V1, None, bail);
+        self.memory_bounded(source, V1, (1, 2045), true, bail);
         let b = Operand {
             high: V1,
             reg: None,
@@ -627,8 +653,7 @@ impl Translator<'_> {
 
     /// Native `fcomi`/`fucomi`/`fcomip`/`fucomip` inside an x87 run (A64-FLAG-6).
     ///
-    /// Resident pair slots hold only finite zeros and normals, so comparisons
-    /// are always ordered, clear `OF`/`SF`/`AF`/`PF`, and preserve `SW.C1`.
+    /// Resident pair slots hold no NaNs, so comparisons are always ordered, clear `OF`/`SF`/`AF`/`PF`, and preserve `SW.C1`.
     fn pair_fcomi(&mut self, source: Source, pops: u8, can_keep_nzcv: bool) {
         let Source::St(i) = source else {
             unreachable!("fcomi only compares registers");
@@ -725,7 +750,8 @@ impl Translator<'_> {
         let s = match source {
             Source::St(i) => self.operand(i),
             source => {
-                self.memory_operand(source, V1, None, bail);
+                // In the range of the values a run holds, so that error terms stay exact.
+                self.memory_bounded(source, V1, (LOW, SPAN), false, bail);
                 let f32_exact = matches!(source, Source::F32 | Source::I16);
                 Operand {
                     high: V1,
@@ -737,9 +763,26 @@ impl Translator<'_> {
             }
         };
         let to = self.x87_alloc();
+        let precision = self.facts.control().and_then(precision);
+        // A deferred C1 recomputes from its operands: a memory operand
+        // moves to a free host register the recipe then holds.
+        let s = match self.x87_spare(1 << to) {
+            Some(n)
+                if s.reg.is_none()
+                    && self.x87.pe
+                    && matches!(precision, Some(Precision::Single | Precision::Double)) =>
+            {
+                self.emit(vmov(true, v(n), s.high));
+                Operand {
+                    high: v(n),
+                    reg: Some(n),
+                    ..s
+                }
+            }
+            _ => s,
+        };
         let (label, join) = (self.asm.label(), self.asm.label());
         let (a, b) = if reverse { (s, d) } else { (d, s) };
-        let precision = self.facts.control().and_then(precision);
         let f32_normal = match precision {
             Some(Precision::Single) => self.pair_double(op, a, b, to, label, c1_dead, true),
             Some(Precision::Double) => self.pair_double(op, a, b, to, label, c1_dead, false),
@@ -755,6 +798,8 @@ impl Translator<'_> {
             }
         };
         self.asm.bind(join);
+        let deferred =
+            matches!(self.x87.model.status_recipe, StatusRecipe::C1Round { r, .. } if r == to);
         let narrow = matches!(precision, Some(Precision::Single | Precision::Double));
         let single_exact = precision == Some(Precision::Single);
         self.x87_set(dest, to, narrow, single_exact, f32_normal);
@@ -769,6 +814,7 @@ impl Translator<'_> {
             dest: d.reg.expect("the destination is a register"),
             source: s.reg,
             to,
+            deferred,
             narrow,
             single_exact,
             f32_normal,
@@ -804,7 +850,6 @@ impl Translator<'_> {
         let skip = c1_dead && self.x87.pe;
         let can_defer_c1 = !skip
             && self.x87.pe
-            && self.x87.control_stable
             && a.reg.is_some()
             && b.reg.is_some()
             && a.narrow
@@ -1041,8 +1086,17 @@ impl Translator<'_> {
                 self.asm.bind(ok);
             }
             Arith::Div => {
+                // A zero over an infinity is exact too, but deferred C1
+                // recomputes its error as zero times infinity.
                 self.emit(fcmp_zero(a.high));
                 self.asm.b_cond(Cond::Ne, generic);
+                self.emit_all(&[
+                    fmov_from_v(X, X16, b.high),
+                    lsl_imm(X, X16, X16, 1),
+                    movz(X, X17, 0xffe0, 48),
+                    cmp(X, X16, X17, Lsl, 0),
+                ]);
+                self.asm.b_cond(Cond::Eq, generic);
             }
         }
     }
@@ -1247,6 +1301,11 @@ impl Translator<'_> {
             None => self.extended(V1, X2, X3),
         }
         self.pair_to_extended(g.dest, X0, X1);
+        // The integer path takes no infinities.
+        for sexp in [X1, X3] {
+            self.emit_all(&[and_imm(W, X16, sexp, 0x7fff), eor_imm(W, X16, X16, 0x7fff)]);
+            self.asm.cbz(W, false, X16, bail);
+        }
         let known = self
             .x87
             .control_stable
@@ -1276,7 +1335,7 @@ impl Translator<'_> {
             self.asm.cbz(W, true, X0, bail);
             self.emit(vmov(true, v(g.to), V0));
         } else {
-            let (zero, done) = self.pair_from_extended(X0, X1, g.to, g.narrow, bail);
+            let (zero, done) = self.pair_from_extended(X0, X1, g.to, g.narrow, None, bail);
             self.asm.bind(zero);
             self.pair_zero(X1, g.to, bail);
             self.asm.bind(done);
@@ -1284,6 +1343,10 @@ impl Translator<'_> {
         self.emit(ldrh(X8, X5, runtime::X87_CONTROL));
         if !self.x87.control_stable {
             self.pair_control();
+            if g.deferred {
+                // The recipe assumes the precision of the fact's control word.
+                self.x87_require_bit(X8, 16, bail);
+            }
         }
         self.asm.b(g.join);
     }
@@ -1302,7 +1365,8 @@ impl Translator<'_> {
             }
             return;
         }
-        let (zero, case_a, sign, done) = (
+        let (zero, infinity, case_a, sign, done) = (
+            self.asm.label(),
             self.asm.label(),
             self.asm.label(),
             self.asm.label(),
@@ -1310,9 +1374,11 @@ impl Translator<'_> {
         );
         self.emit_all(&[fmov_from_v(X, X16, v(n)), lsl_imm(X, X17, X16, 1)]);
         self.asm.cbz(X, false, X17, zero);
+        self.emit(ubfx(X, X17, X16, 52, 11));
+        self.emit(cmp_imm(W, X17, 2047, false));
+        self.asm.b_cond(Cond::Eq, infinity);
         // l * 2^(64 - e) in `sig` is an integer, negated for a negative h.
         self.emit_all(&[
-            ubfx(X, X17, X16, 52, 11),
             movz(W, sexp, 2110, 0),
             sub(W, sexp, sexp, X17, Lsl, 0),
             lsl_imm(X, sexp, sexp, 52),
@@ -1344,6 +1410,14 @@ impl Translator<'_> {
         self.asm.bind(sign);
         self.emit_all(&[lsr_imm(X, X17, X16, 63), orr(W, sexp, sexp, X17, Lsl, 15)]);
         self.asm.b(done);
+        self.asm.bind(infinity);
+        self.emit_all(&[
+            movz(X, sig, 0x8000, 48),
+            movz(W, sexp, 0x7fff, 0),
+            lsr_imm(X, X17, X16, 63),
+            orr(W, sexp, sexp, X17, Lsl, 15),
+        ]);
+        self.asm.b(done);
         self.asm.bind(zero);
         self.emit_all(&[
             movz(X, sig, 0, 0),
@@ -1353,8 +1427,10 @@ impl Translator<'_> {
         self.asm.bind(done);
     }
 
-    /// Host register `n` = the extended value in `sig` and `sexp`,
-    /// branching to `fail` unless a run may hold it, or when `narrow` and
+    /// Host register `n` = the extended value in `sig` and `sexp`, an
+    /// infinity included, branching to `fail` unless a run may hold it, or
+    /// when the value comes from the register `entry` past TOP at entry, an
+    /// infinity whose tag is not special, or when `narrow` and
     /// its low lane would not be zero; uses x16, x17, d0 and d1.
     /// Converts a nonzero value, leaving the zero and completion labels
     /// for the caller to bind around `pair_zero` and any zero-tag checks.
@@ -1364,9 +1440,10 @@ impl Translator<'_> {
         sexp: Reg,
         n: u8,
         narrow: bool,
+        entry: Option<usize>,
         fail: Label,
     ) -> (Label, Label) {
-        let (zero, done) = (self.asm.label(), self.asm.label());
+        let (zero, outside, done) = (self.asm.label(), self.asm.label(), self.asm.label());
         self.emit(and_imm(W, X17, sexp, 0x7fff));
         self.asm.cbz(X, false, sig, zero);
         // Callers fail to cold code, beyond tbz reach.
@@ -1379,7 +1456,7 @@ impl Translator<'_> {
             sub_imm(W, X17, X17, below & 0xfff, false),
             cmp_imm(W, X17, SPAN, false),
         ]);
-        self.asm.b_cond(Cond::Hi, fail);
+        self.asm.b_cond(Cond::Hi, outside);
         self.emit_all(&[
             add_imm(W, X17, X17, LOW - 63, false),
             lsl_imm(X, X17, X17, 52),
@@ -1403,6 +1480,33 @@ impl Translator<'_> {
             scvtf(X, V1, X16),
             dfloat(Float::Fmul, V1, V1, V0),
             vins(3, v(n), 1, V1, 0),
+        ]);
+        self.asm.b(done);
+        // Only an infinity lies outside: the largest exponent, no fraction.
+        self.asm.bind(outside);
+        self.emit_all(&[and_imm(W, X17, sexp, 0x7fff), eor_imm(W, X17, X17, 0x7fff)]);
+        self.asm.cbz(W, true, X17, fail);
+        self.emit(lsl_imm(X, X16, sig, 1));
+        self.asm.cbz(X, true, X16, fail);
+        if let Some(r) = entry {
+            // Publication would retag it special, so it must be already.
+            self.emit_all(&[
+                add_imm(W, X16, X15, r as u32, false),
+                and_imm(W, X16, X16, 7),
+                lsl_imm(W, X16, X16, 1),
+                ldrh(X17, X5, runtime::X87_TAG),
+                shiftv(W, Shift::Lsr, X17, X17, X16),
+                and_imm(W, X17, X17, 3),
+                eor_imm(W, X17, X17, 2),
+            ]);
+            self.asm.cbz(W, true, X17, fail);
+        }
+        self.emit_all(&[
+            lsr_imm(W, X16, sexp, 15),
+            lsl_imm(X, X16, X16, 63),
+            movz(X, X17, 0x7ff0, 48),
+            orr(X, X16, X16, X17, Lsl, 0),
+            fmov_to_v(X, v(n), X16),
         ]);
         self.asm.b(done);
         (zero, done)

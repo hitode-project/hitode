@@ -14,16 +14,16 @@ impl Front<'_> {
             self.update_mmx_meta(true, None);
             return Ok(());
         }
-        // Frame cells are at most eight bytes, and an aligned access must
-        // not fault where the guest's would: its address is a constant.
+        // An aligned access off its alignment faults where the ordinary
+        // path runs it; a constant address needs no test.
         let constant = !s.mem.fs
             && s.mem.base.is_none()
             && s.mem.index.is_none()
             && s.mem.disp.is_multiple_of(16);
-        if s.memory()
-            && (s.aligned && !constant || s.width == 16 && self.frame_offset(s.mem).is_some())
-        {
-            return Err(Reject::Unsupported(self.index));
+        if s.memory() && s.aligned && !constant {
+            let addr = self.address(s.mem)?;
+            let pc = self.unit.trace.insts[self.index].pc;
+            self.func.push(self.block, Op::Aligned { addr, pc });
         }
         if s.kind == Kind::StoreControl {
             let live = *self.mxcsr.get_or_insert_with(|| {

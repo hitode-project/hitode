@@ -39,7 +39,7 @@ use super::super::{
     Cold as UnitCold, RUNTIME, State, Translator, X0, X1, X2, X3, X13, X14, X15, X16, X17,
 };
 use super::pair::Generic;
-use super::{V0, X4, X5, X6, X7, X8, X87};
+use super::{V0, V1, X4, X5, X6, X7, X8, X87};
 use crate::runtime::Exit;
 use crate::translate::front::decode::{Alu, Mem, Narrow8or16, Op, Part as OperandPart, Src};
 use crate::translate::front::forms::{Loc, SimdKind as Kind};
@@ -85,6 +85,9 @@ pub(super) enum StatusRecipe {
         b: u8,
         r: u8,
     },
+    /// C1 is whether storing narrow `v(reg)` as a binary32 rounded to
+    /// nearest grew its magnitude, with `PE` already set.
+    C1Store { reg: u8 },
     /// C0, C1 (= 0), C2, C3 are the ordered compare result of `v(a)` vs `v(b)`.
     Compare {
         a: u8,
@@ -101,6 +104,7 @@ impl StatusRecipe {
         match self {
             Self::Materialized | Self::C1Zero => 0,
             Self::C1Round { a, b, r, .. } => (1 << a) | (1 << b) | (1 << r),
+            Self::C1Store { reg } => 1 << reg,
             Self::Compare { a, b, .. } => (1 << a) | (1 << b),
         }
     }
@@ -223,8 +227,16 @@ pub(in super::super) fn entry_facts(trace: &Trace) -> u64 {
         ) {
             mask |= facts::CONTROL;
         }
-        if matches!(x.fast, Fast::Arith { .. } | Fast::Store { .. })
-            && trace.insts.get(index + 1).is_some_and(|next| {
+        // As `pe_candidate`: arithmetic and binary32 stores defer C1, other
+        // stores need it dead before the next instruction.
+        let pe = match x.fast {
+            Fast::Arith { .. }
+            | Fast::Store {
+                width: 4,
+                integer: false,
+                ..
+            } => true,
+            Fast::Store { .. } => trace.insts.get(index + 1).is_some_and(|next| {
                 matches!(
                     next.op,
                     Op::X87(X87 {
@@ -244,38 +256,10 @@ pub(in super::super) fn entry_facts(trace: &Trace) -> u64 {
                         ..
                     })
                 )
-            })
-        {
-            mask |= facts::PE;
-        }
-        // Lazy C1Round also benefits from `facts::PE` when a register-register
-        // arithmetic op is followed later in the trace by another C1 writer.
-        if matches!(
-            x.fast,
-            Fast::Arith {
-                source: Source::St(_),
-                ..
-            }
-        ) && trace.insts[index + 1..].iter().any(|later| {
-            matches!(
-                later.op,
-                Op::X87(X87 {
-                    fast: Fast::Arith { .. }
-                        | Fast::Load(_)
-                        | Fast::Store { .. }
-                        | Fast::StoreSt { .. }
-                        | Fast::Exchange(_)
-                        | Fast::Negate
-                        | Fast::Absolute
-                        | Fast::Constant(_),
-                    ..
-                }) | Op::X87(X87 {
-                    fast: Fast::Compare { .. },
-                    flag_compare: None,
-                    ..
-                })
-            )
-        }) {
+            }),
+            _ => false,
+        };
+        if pe {
             mask |= facts::PE;
         }
         match x.fast {
@@ -575,6 +559,15 @@ pub(in super::super) enum Cold {
         done: Label,
         fail: Label,
         value: u8,
+    },
+    /// A binary32 store whose sticky double in d0 left the normal range:
+    /// an infinity narrows exactly, anything else fails. w16 holds its
+    /// exponent less that of the least binary32 normal.
+    StoreInfinity {
+        label: Label,
+        done: Label,
+        fail: Label,
+        track: bool,
     },
     Entry {
         index: usize,
@@ -2007,19 +2000,21 @@ impl Translator<'_> {
         unreachable!()
     }
 
+    /// Whether the instruction at `index` drops its inexact tracking when an
+    /// entry guard proves PE: native arithmetic and binary32 stores defer
+    /// C1 as a recipe, other stores need it dead.
     fn pe_candidate(&self, index: usize, fast: Fast, slots: [Known; 8], delta: u8) -> bool {
         self.facts.pe()
-            && (matches!(fast, Fast::Store { .. }) && self.c1_dead_after(index, slots, delta)
-                || matches!(fast, Fast::Arith { .. })
-                    && self.pair_precision()
-                    && (self.c1_dead_after(index, slots, delta)
-                        || matches!(
-                            fast,
-                            Fast::Arith {
-                                source: Source::St(_),
-                                ..
-                            }
-                        )))
+            && match fast {
+                Fast::Arith { .. } => self.pair_precision(),
+                Fast::Store {
+                    width: 4,
+                    integer: false,
+                    ..
+                } => true,
+                Fast::Store { .. } => self.c1_dead_after(index, slots, delta),
+                _ => false,
+            }
     }
 
     /// Whether the C1 that the instruction at `index` computes is dead:
@@ -2745,7 +2740,7 @@ impl Translator<'_> {
                     || (0..8).any(|slot| {
                         let bit = 1 << slot;
                         need.empty & bit != 0 && self.facts.tag(slot) != Some(3)
-                            || need.value & bit != 0 && !matches!(self.facts.tag(slot), Some(0 | 1))
+                            || need.value & bit != 0 && !matches!(self.facts.tag(slot), Some(0..=2))
                     })
             })
         {
@@ -3098,6 +3093,13 @@ impl Translator<'_> {
             .expect("the plan leaves a register free")
     }
 
+    /// A host register no slot or `taken` refers to, now or before the
+    /// instruction, if one is left.
+    pub(super) fn x87_spare(&self, taken: u8) -> Option<u8> {
+        let busy = self.x87.model.used() | self.x87.reserved | taken;
+        (0..8).find(|n| busy & (1 << n) == 0)
+    }
+
     /// Brings ST(i) into a host register.
     fn x87_materialize(&mut self, i: u8, fail: Label) {
         if self.x87.model.get(i) != Slot::Entry {
@@ -3117,15 +3119,36 @@ impl Translator<'_> {
     /// x16, x17, d0 and d1.
     fn x87_fetch(&mut self, r: usize, n: u8, narrow: bool, fail: Label) {
         if let Some(x87) = self.x87_stubs() {
+            // A pending pair loads inline; the stub converts the rest.
+            let (extended, done) = (self.asm.label(), self.asm.label());
+            self.emit_all(&[
+                add_imm(W, X16, X15, r as u32, false),
+                and_imm(W, X16, X16, 7),
+                ldr(W, X17, X5, runtime::X87_PENDING),
+                shiftv(W, Shift::Lsr, X17, X17, X16),
+            ]);
+            self.asm.tbz(false, X17, 0, extended);
+            self.emit_all(&[
+                add_imm(X, X17, X5, runtime::X87_PAIRS, false),
+                add(X, X17, X17, X16, Lsl, 4),
+                vldr(VMem::Q, v(n), X17, 0),
+            ]);
+            if narrow {
+                self.emit_all(&[vumov(3, X16, v(n), 1), lsl_imm(X, X16, X16, 1)]);
+                self.asm.cbz(X, true, X16, fail);
+            }
+            self.asm.b(done);
+            self.asm.bind(extended);
             self.emit_all(&[movz(W, X0, r as u16, 0), movz(W, X2, u16::from(narrow), 0)]);
             self.far_call(x87.fetch);
             self.asm.cbz(W, true, X0, fail);
             self.emit(vmov(true, v(n), V0));
+            self.asm.bind(done);
             return;
         }
         self.x87_slot(r);
         self.emit_all(&[ldr(X, X0, X17, 0), ldrh(X1, X17, 8)]);
-        let (zero, done) = self.pair_from_extended(X0, X1, n, narrow, fail);
+        let (zero, done) = self.pair_from_extended(X0, X1, n, narrow, Some(r), fail);
         self.asm.bind(zero);
         // A resident zero can become dirty at a merge. Keep a canonical
         // normal tag with a zero payload on the interpreter path instead.
@@ -3203,36 +3226,44 @@ impl Translator<'_> {
     /// Stores `model` with status word `status` into `CpuState`; uses x0
     /// to x2, x16, x17, d0 and d1, and x3 for shared cold bodies.
     pub(super) fn x87_publish(&mut self, model: Model, status: Reg) {
+        self.x87_publish_at(model, status, false);
+    }
+
+    /// As `x87_publish`; a `hot` site writes its pairs, tags and pending
+    /// set inline instead of calling a stub for each slot.
+    fn x87_publish_at(&mut self, model: Model, status: Reg, hot: bool) {
         if model.status_recipe != StatusRecipe::Materialized {
             self.emit_materialize_status_recipe(model.status_recipe, status);
         }
-        if let Some(x87) = self.x87_stubs() {
-            let mut desc = u64::from(model.delta) << 40;
-            let mut modified = false;
+        if let Some(x87) = self.x87_stubs().filter(|_| !hot) {
+            // Each written slot calls the entry of its host register, narrow
+            // when its low lane is known zero; empty slots set their tags.
+            let mut free = 0u32;
             for (r, slot) in model.slots.iter().enumerate() {
-                let bits = match *slot {
-                    Slot::Entry | Slot::Clean(_) => 0u64,
-                    Slot::Dirty(n) => {
-                        modified = true;
-                        (1 << 3) | u64::from(n)
-                    }
-                    Slot::Freed(Some(n)) => {
-                        modified = true;
-                        (2 << 3) | u64::from(n)
-                    }
+                let (n, freed) = match *slot {
+                    Slot::Entry | Slot::Clean(_) => continue,
+                    Slot::Dirty(n) => (n, 0),
+                    Slot::Freed(Some(n)) => (n, 8),
                     Slot::Freed(None) => {
-                        modified = true;
-                        3 << 3
+                        free |= 3 << (2 * r);
+                        continue;
                     }
                 };
-                desc |= bits << (5 * r);
+                let narrow = model.narrow & (1 << n) != 0;
+                self.emit(movz(W, X2, r as u16 | freed, 0));
+                self.far_call(x87.publish[usize::from(n)][usize::from(narrow)]);
             }
-            if modified {
-                desc |= 1 << 43;
+            if free != 0 {
+                self.emit(movz(W, X0, free as u16, 0));
+                self.far_call(x87.free);
             }
-            self.mov_u64(X0, desc);
-            self.emit(mov(W, X1, status));
-            self.far_call(x87.publish);
+            self.emit_all(&[
+                add_imm(W, X16, X15, u32::from(model.delta), false),
+                and_imm(W, X16, X16, 7),
+                mov(W, X17, status),
+                bfi(W, X17, X16, 11, 3),
+                strh(X17, X5, runtime::X87_STATUS),
+            ]);
         } else if model.shared {
             let state = Model {
                 ip: None,
@@ -3280,12 +3311,31 @@ impl Translator<'_> {
         }
     }
 
-    /// The stack, tags and status part, using x3 only as its cold return address.
+    /// The stack, tags and status part, using x3 only as its cold return
+    /// address. With shared stubs the stack is left as pending pairs.
     fn x87_publish_state(&mut self, model: Model, status: Reg) {
+        let pairs = self.x87_stubs().is_some();
+        let mut pending = 0u16;
         for (r, slot) in model.slots.iter().enumerate() {
             if let Slot::Dirty(n) | Slot::Freed(Some(n)) = *slot {
-                self.x87_store_slot(r, n);
+                if pairs {
+                    self.x87_store_pair(r, n, model.narrow & (1 << n) != 0);
+                    pending |= 1 << r;
+                } else {
+                    self.x87_store_slot(r, n);
+                }
             }
+        }
+        if pending != 0 {
+            // Rotate the slots from TOP at entry to physical registers.
+            self.emit_all(&[
+                movz(W, X0, pending | pending << 8, 0),
+                shiftv(W, Shift::Lsl, X0, X0, X15),
+                ubfx(W, X0, X0, 8, 8),
+                ldr(W, X16, X5, runtime::X87_PENDING),
+                orr(W, X16, X16, X0, Lsl, 0),
+                str(W, X16, X5, runtime::X87_PENDING),
+            ]);
         }
         if model
             .slots
@@ -3303,11 +3353,16 @@ impl Translator<'_> {
                 let r = r as u32;
                 match *slot {
                     Slot::Freed(_) => self.emit(orr_imm(W, X0, X0, 3 << (2 * r))),
+                    // Tag 1 for a zero, 2 for an infinity.
                     Slot::Dirty(n) => self.emit_all(&[
                         fmov_from_v(X, X2, v(n)),
                         lsl_imm(X, X2, X2, 1),
                         cmp_imm(X, X2, 0, false),
+                        cset(W, X17, Cond::Eq),
+                        movz(X, X16, 0xffe0, 48),
+                        cmp(X, X2, X16, Lsl, 0),
                         cset(W, X2, Cond::Eq),
+                        orr(W, X2, X17, X2, Lsl, 1),
                         bfi(W, X0, X2, 2 * r, 2),
                     ]),
                     _ => {}
@@ -3331,6 +3386,22 @@ impl Translator<'_> {
         ]);
     }
 
+    /// Stores host register `n` as the pair of the register `r` past TOP at
+    /// entry, without marking it pending; uses x16 and x17.
+    fn x87_store_pair(&mut self, r: usize, n: u8, narrow: bool) {
+        self.emit_all(&[
+            add_imm(W, X16, X15, r as u32, false),
+            and_imm(W, X16, X16, 7),
+            add_imm(X, X17, X5, runtime::X87_PAIRS, false),
+            add(X, X17, X17, X16, Lsl, 4),
+        ]);
+        if narrow {
+            self.emit_all(&[vstr(VMem::D, v(n), X17, 0), str(X, Reg::ZR, X17, 8)]);
+        } else {
+            self.emit(vstr(VMem::Q, v(n), X17, 0));
+        }
+    }
+
     /// Stores host register `n` to physical register `r` and its MMX
     /// alias, leaving the tag; uses x0, x1, x16, x17, d0 and d1.
     fn x87_store_slot(&mut self, r: usize, n: u8) {
@@ -3348,7 +3419,7 @@ impl Translator<'_> {
     fn x87_close(&mut self) {
         let model = self.x87.model;
         self.remark(Part::X87Publish);
-        self.x87_publish(model, X13);
+        self.x87_publish_at(model, X13, true);
         self.emit(msr_nzcv(X4));
         let keep_xmm = self.tier1;
         if keep_xmm {
@@ -3504,6 +3575,24 @@ impl Translator<'_> {
                 );
                 return;
             }
+            Cold::StoreInfinity {
+                label,
+                done,
+                fail,
+                track,
+            } => {
+                self.asm.bind(label);
+                self.emit(cmp_imm(W, X16, 2047 - (1023 - 126), false));
+                self.asm.b_cond(Cond::Ne, fail);
+                self.emit_all(&[fmov_from_v(X, X16, V0), tst_imm(X, X16, (1 << 52) - 1)]);
+                self.asm.b_cond(Cond::Ne, fail);
+                self.emit_all(&[unary(Unary::Narrow, V1, V0), fmov_from_v(W, X2, V1)]);
+                if track {
+                    self.emit_all(&[movz(W, X3, 0, 0), movz(W, X7, 0, 0)]);
+                }
+                self.asm.b(done);
+                return;
+            }
             Cold::Tags {
                 label,
                 done,
@@ -3519,21 +3608,31 @@ impl Translator<'_> {
                     return;
                 }
                 // Merges can make a read entry value dirty. A zero tag then
-                // requires a zero payload, so publication preserves its tag.
-                let mask = (0..8)
-                    .filter(|r| value & (1 << r) != 0)
-                    .fold(0, |mask, r| mask | 2 << (2 * r));
-                self.mov_imm(X17, mask);
-                self.emit(and(W, X17, X17, X16, Lsl, 0));
-                self.asm.cbz(W, true, X17, fail);
+                // requires a zero payload, and a special tag an infinity, so
+                // publication preserves its tag; an empty one fails.
                 self.emit(mov(W, X2, X16));
                 for r in (0..8).filter(|r| value & (1 << r) != 0) {
-                    let normal = self.asm.label();
-                    self.asm.tbz(false, X2, 2 * r as u32, normal);
+                    let (normal, special) = (self.asm.label(), self.asm.label());
+                    let bit = 2 * r as u32;
+                    self.asm.tbz(true, X2, bit + 1, special);
+                    self.asm.tbz(false, X2, bit, normal);
                     self.x87_slot(r);
                     self.emit(ldr(X, X0, X17, 0));
                     self.asm.cbz(X, true, X0, fail);
                     self.emit_all(&[ldrh(X0, X17, 8), and_imm(W, X0, X0, 0x7fff)]);
+                    self.asm.cbz(W, true, X0, fail);
+                    self.asm.b(normal);
+                    self.asm.bind(special);
+                    self.emit(ubfx(W, X0, X2, bit, 1));
+                    self.asm.cbz(W, true, X0, fail);
+                    self.x87_slot(r);
+                    self.emit_all(&[ldr(X, X0, X17, 0), eor_imm(X, X0, X0, 1 << 63)]);
+                    self.asm.cbz(X, true, X0, fail);
+                    self.emit_all(&[
+                        ldrh(X0, X17, 8),
+                        and_imm(W, X0, X0, 0x7fff),
+                        eor_imm(W, X0, X0, 0x7fff),
+                    ]);
                     self.asm.cbz(W, true, X0, fail);
                     self.asm.bind(normal);
                 }
@@ -3723,7 +3822,9 @@ impl Translator<'_> {
             StatusRecipe::C1Zero => {
                 self.asm.tbz(true, X13, 9, state_miss);
             }
-            StatusRecipe::C1Round { .. } | StatusRecipe::Compare { .. } => {
+            StatusRecipe::C1Round { .. }
+            | StatusRecipe::C1Store { .. }
+            | StatusRecipe::Compare { .. } => {
                 self.asm.b(state_miss);
             }
         }

@@ -115,8 +115,12 @@ impl Key {
         let mut context = context_mask;
         if assumed.x87 {
             mask |= CONTROL | TOP | TAGS | ES | PE;
-            context_mask |= X87_STATUS_REST;
-            context |= u64::from(status_bits(assumed.status));
+            // Other status bits pass through the form; only an unchecked
+            // denormal load relies on DE already being set.
+            if assumed.denormal {
+                context_mask |= u64::from(status_bits(2));
+                context |= u64::from(status_bits(2));
+            }
         }
         if assumed.mmx {
             mask |= ES;
@@ -184,10 +188,11 @@ impl Key {
             ((self.extra_mask & EXTRA_X87_EXACT_F32) >> EXTRA_X87_EXACT_F32_SHIFT) as u8;
         context & (self.context_mask & ((1 << X87_EXACT_SHIFT) - 1))
             == self.context & ((1 << X87_EXACT_SHIFT) - 1)
-            && (0..8).all(|slot| exact & (1 << slot) == 0 || binary64(cpu.x87.regs[slot]).is_some())
+            && (0..8)
+                .all(|slot| exact & (1 << slot) == 0 || binary64(cpu.x87_register(slot)).is_some())
             && (0..8).all(|slot| {
                 exact_f32 & (1 << slot) == 0
-                    || binary64(cpu.x87.regs[slot]).is_some_and(|bits| {
+                    || binary64(cpu.x87_register(slot)).is_some_and(|bits| {
                         let d = f64::from_bits(bits);
                         f64::from(d as f32).to_bits() == bits
                     })
@@ -546,12 +551,26 @@ pub(crate) fn binary64(reg: adv_cpu_core::state::X87Register) -> Option<u64> {
     (m & ((1 << shift) - 1) == 0).then_some(sign | m >> shift)
 }
 
-/// Converts the physical x87 input to binary64 bits in T.
+/// Converts the physical x87 input to binary64 bits in T: a pending pair's
+/// high lane when its low lane is zero.
 pub(crate) fn guard_binary64(asm: &mut Asm, i: u8, miss: Label) {
     let zero = asm.label();
     let special = asm.label();
     let tiny = asm.label();
     let done = asm.label();
+    let extended = asm.label();
+    let converted = asm.label();
+    asm.emit(ldr(W, X2, X0, runtime::X87_PENDING));
+    asm.tbz(false, X2, u32::from(i), extended);
+    asm.emit_all(&[
+        add_imm(X, X4, X0, runtime::X87_PAIRS + 16 * u32::from(i), false),
+        ldr(X, T, X4, 0),
+        ldr(X, X3, X4, 8),
+        lsl_imm(X, X3, X3, 1),
+    ]);
+    asm.cbz(X, true, X3, miss);
+    asm.b(converted);
+    asm.bind(extended);
     asm.emit_all(&[
         add_imm(X, X4, X0, runtime::X87_REGS, false),
         ldur(X, T, X4, 10 * i32::from(i)),
@@ -601,6 +620,7 @@ pub(crate) fn guard_binary64(asm: &mut Asm, i: u8, miss: Label) {
     asm.cbz(W, true, X3, miss);
     asm.bind(done);
     asm.emit_all(&[ubfx(W, X2, X2, 15, 1), orr(X, T, T, X2, Lsl, 63)]);
+    asm.bind(converted);
 }
 
 const PAGE_SHIFT: u32 = adv_cpu_core::memory::PAGE_SIZE.trailing_zeros();

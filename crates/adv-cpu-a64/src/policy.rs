@@ -42,6 +42,9 @@ pub(crate) mod resident {
     pub const VERSIONS: usize = 3;
     #[cfg(native)]
     pub const MISSES: u32 = 4;
+    /// Rejected appends double the retry period at most this many times.
+    #[cfg(native)]
+    pub const MAX_RETRY_DOUBLINGS: u32 = 24;
     #[cfg(native)]
     pub const DOMAIN_MISS_SAMPLE: u32 = 4;
     #[cfg(native)]

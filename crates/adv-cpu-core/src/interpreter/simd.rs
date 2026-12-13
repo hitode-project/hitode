@@ -141,7 +141,9 @@ impl Plan {
             Location::Xmm(n) => {
                 bytes[..width as usize].copy_from_slice(&state.xmm[n as usize][..width as usize])
             }
-            Location::Mmx(n) => bytes[..8].copy_from_slice(&state.mmx[n as usize].to_le_bytes()),
+            Location::Mmx(n) => {
+                bytes[..8].copy_from_slice(&state.mmx_register(n as usize).to_le_bytes())
+            }
             Location::Gpr(n) => bytes[..4].copy_from_slice(&state.regs[n as usize].to_le_bytes()),
             Location::Immediate(n) => bytes[0] = n,
             Location::Memory => {

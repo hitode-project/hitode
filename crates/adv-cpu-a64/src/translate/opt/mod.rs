@@ -96,7 +96,7 @@ pub(crate) fn admit_into(
     let esp = cpu.regs[4];
     let holds = (!assumed.x87
         || x87.control == assumed.control
-            && x87.status & !0x3800 == assumed.status
+            && (x87.status ^ assumed.status) & (0xa0 | if assumed.denormal { 2 } else { 0 }) == 0
             && x87.top() as u8 == assumed.top
             && x87.tag == assumed.tags)
         && (!assumed.mmx || x87.status & 0x80 == 0)
@@ -112,15 +112,17 @@ pub(crate) fn admit_into(
             Source::Mxcsr => u128::from(cpu.mxcsr),
             Source::Eflags => u128::from(cpu.eflags),
             Source::Xmm(i) => u128::from_le_bytes(cpu.xmm[usize::from(i)]),
-            Source::Mmx(i) => u128::from(cpu.mmx[usize::from(i)]),
+            Source::Mmx(i) => u128::from(cpu.mmx_register(usize::from(i))),
             Source::X87(i) => {
-                let Some(value) = crate::facts::binary64(x87.regs[usize::from(i)]) else {
+                let Some(value) = crate::facts::binary64(cpu.x87_register(usize::from(i))) else {
                     return false;
                 };
                 u128::from(value)
             }
             Source::X87Ip => u128::from(x87.ip),
             Source::X87Opcode => u128::from(x87.opcode),
+            Source::X87Status => u128::from(x87.status),
+            Source::X87C1 => u128::from(x87.status >> 9 & 1),
             Source::Frame { offset, width } => {
                 u128::from(frame(esp.wrapping_add_signed(offset), width))
             }

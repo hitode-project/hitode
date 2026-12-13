@@ -139,6 +139,8 @@ struct Front<'a> {
     bias: i32,
     fs_base: Option<Value>,
     mxcsr: Option<Value>,
+    /// The entry x87 status word, when the form runs x87 instructions.
+    x87_status: Option<Value>,
     state: State,
     loads: BTreeMap<Value, usize>,
     stores: BTreeMap<RecordId, usize>,
@@ -523,14 +525,20 @@ fn build_trace(
         x87[usize::from(i)] = Some(func.param(entry_block, source.ty()));
         entry_sources.push(source);
     }
-    // The last instruction pointer and opcode vary from job to job.
+    // The last instruction pointer and opcode vary from job to job, and so
+    // do the status bits a form does not assume: C1, C0-C3 and the sticky
+    // exceptions other than PE.
     let metadata = assumed.x87.then(|| {
-        entry_sources.extend([Source::X87Ip, Source::X87Opcode]);
-        [
-            func.param(entry_block, Type::I32),
-            func.param(entry_block, Type::I32),
-        ]
+        entry_sources.extend([
+            Source::X87Ip,
+            Source::X87Opcode,
+            Source::X87Status,
+            Source::X87C1,
+        ]);
+        [(); 4].map(|()| func.param(entry_block, Type::I32))
     });
+    let x87_status = metadata.map(|[_, _, status, _]| status);
+    let entry_c1 = metadata.map(|[_, _, _, c1]| c1);
     // Frame loads and commits address entry ESP plus the lowest cell
     // offset, so that their immediate offsets are small and non-negative.
     let bias = cells.keys().next().copied().unwrap_or(0);
@@ -582,16 +590,17 @@ fn build_trace(
         x87,
         top: assumed.top,
         control: assumed.control,
-        c1: Some(Location::Constant(u64::from(at.x87.status & 0x200 != 0))),
+        c1: Some(entry_c1.map_or(Location::Constant(0), Location::At)),
         x87_cc: None,
         x87_last_cmp: None,
         ax_x87_cmp: None,
-        ip: metadata.map_or(Location::Constant(u64::from(at.x87.ip)), |[ip, _]| {
+        ip: metadata.map_or(Location::Constant(u64::from(at.x87.ip)), |[ip, _, _, _]| {
             Location::At(ip)
         }),
-        opcode: metadata.map_or(Location::Constant(u64::from(at.x87.opcode)), |[_, op]| {
-            Location::At(op)
-        }),
+        opcode: metadata.map_or(
+            Location::Constant(u64::from(at.x87.opcode)),
+            |[_, op, _, _]| Location::At(op),
+        ),
         floats: BTreeMap::new(),
         dirty: Default::default(),
         frame: entry_frame,
@@ -711,6 +720,7 @@ fn build_trace(
         bias,
         fs_base: None,
         mxcsr: None,
+        x87_status,
         state: entry_state,
         loads: BTreeMap::new(),
         stores: BTreeMap::new(),
@@ -962,6 +972,11 @@ impl Front<'_> {
             .collect()
     }
     fn read(&mut self, mem: Mem, width: u8, ty: Type) -> Result<Value, Reject> {
+        if width == 16 && self.frame_offset(mem).is_some() {
+            let low = self.read(mem, 8, Type::V128)?;
+            let high = self.read(half(mem), 8, Type::V128)?;
+            return Ok(self.value(Op::Vec(VecOp::Insert64(true, false), low, high)));
+        }
         if let Some(offset) = self.frame_offset(mem) {
             if let Some(bits) = self.models[self.index].load(mem, width, &self.offsets[self.index])
             {
@@ -1046,6 +1061,24 @@ impl Front<'_> {
                 let addr = self.address(mem)?;
                 self.pending_store = Some((width, addr, value));
             }
+            if width == 16 {
+                let low = self.bits(Type::I64, value);
+                let high = self.value(Op::Vec(VecOp::Insert64(false, true), value, value));
+                let high = self.bits(Type::I64, high);
+                self.write_cells(offset, 8, low);
+                self.write_cells(offset + 8, 8, high);
+            } else {
+                self.write_cells(offset, width, value);
+            }
+        } else {
+            let addr = self.address(mem)?;
+            self.pending_store = Some((width, addr, value));
+        }
+        Ok(())
+    }
+    /// Hold `value` as the frame bytes at `offset`, at most eight wide.
+    fn write_cells(&mut self, offset: i32, width: u8, value: Value) {
+        {
             let integer = if width > 4 { Type::I64 } else { Type::I32 };
             self.state
                 .floats
@@ -1056,7 +1089,7 @@ impl Front<'_> {
                 if !self.write_through {
                     self.state.dirty.extend(offset..offset + 8);
                 }
-                return Ok(());
+                return;
             }
             let value = self.bits(integer, value);
             for (start, w) in cells {
@@ -1076,11 +1109,7 @@ impl Front<'_> {
                     self.state.dirty.extend(start..start + i32::from(w));
                 }
             }
-        } else {
-            let addr = self.address(mem)?;
-            self.pending_store = Some((width, addr, value));
         }
-        Ok(())
     }
     /// The record of a region start, holding the components `at` keeps live
     /// that the form may have changed.
@@ -1118,7 +1147,6 @@ impl Front<'_> {
                     .fold(0, |mask, (i, v)| mask | (u8::from(v.is_some()) << i)),
                 control: self.state.control,
                 stack: self.state.x87.map(|v| v.map(Location::At)),
-                status: self.at.x87.status & !(0x3800 | 0x200),
                 c1: self.state.c1,
                 ip: Some(self.state.ip),
                 opcode: Some(self.state.opcode),
@@ -1220,6 +1248,14 @@ impl Front<'_> {
     }
 }
 
+/// The upper half of a 16-byte access.
+fn half(mem: Mem) -> Mem {
+    Mem {
+        disp: mem.disp.wrapping_add(8),
+        ..mem
+    }
+}
+
 fn frame_offset(mem: Mem, offsets: &[Option<i32>; 8]) -> Option<i32> {
     if mem.fs || mem.address_bits != 32 || mem.index.is_some() {
         return None;
@@ -1264,6 +1300,10 @@ fn layout(unit: &Unit, esp_low: u8, ebp: Option<i32>, resident: bool) -> Result<
                 if let Some(end) = start.checked_add(i32::from(width)) {
                     frame.extend(start..end);
                     cuts.extend([start, end]);
+                    // Cells are at most eight bytes: a vector splits in halves.
+                    if width == 16 {
+                        cuts.insert(start + 8);
+                    }
                 } else {
                     outside_layout = true;
                 }

@@ -255,7 +255,11 @@ fn run(
     };
     let cpu = context.cpu_mut();
     cpu.settle_flags();
-    if code.optimized.as_deref().is_none_or(|o| o.assumed.mmx) || cpu.mmx_mode != 0 {
+    // Computation code reads extended registers, never pending pairs.
+    if code.optimized.as_deref().is_none_or(|o| o.assumed.mmx)
+        || cpu.mmx_mode != 0
+        || cpu.x87_pairs.pending != 0
+    {
         cpu.refresh_mmx();
     }
     let optimized = admit(code, cpu, entry.alias, &mut scratch.params);
@@ -1031,14 +1035,8 @@ impl Pool {
                 .name("guest computation".into())
                 .spawn(move || {
                     // These jobs produce the same interactive frame as the owner.
-                    #[cfg(target_vendor = "apple")]
-                    // SAFETY: sets this thread's own QoS class.
-                    unsafe {
-                        libc::pthread_set_qos_class_self_np(
-                            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-                            0,
-                        );
-                    }
+                    let _interactive =
+                        adv_sync::interactive::enter(adv_sync::interactive::Role::Computation);
                     store::prepare_execution_thread();
                     let mut runtime = Runtime::new(std::ptr::null_mut(), 0);
                     let mut scratch = ExecuteScratch::default();
@@ -4013,6 +4011,165 @@ mod tests {
         assert_eq!(cpu.x87.regs[1].sign_exponent(), 0xffff);
         assert_eq!(cpu.x87.regs[6].sign_exponent(), 0x3fff);
         assert_eq!(cpu.x87.regs[7].sign_exponent(), 0x3fff);
+    }
+
+    // spec: A64-OPT-1 A64-TR-9
+    #[test]
+    fn an_admitted_masked_store_loop_splits_and_matches_serial() {
+        let _pool = exclusive_pool();
+        if Pool::get().is_none_or(|pool| pool.limit < 2) {
+            return;
+        }
+        // head: the first twelve bytes of dst[i] = src[i] + xmm6, per dword.
+        let mut a = CodeAssembler::new(32).unwrap();
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.movups(xmm0, xmmword_ptr(esi)).unwrap();
+        a.paddd(xmm0, xmm6).unwrap();
+        a.maskmovdqu(xmm0, xmm7).unwrap();
+        a.add(esi, 16).unwrap();
+        a.add(edi, 16).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(head).unwrap();
+        a.int3().unwrap();
+        let stop = CODE + a.assemble(u64::from(CODE)).unwrap().len() as u32 - 1;
+        let (mut executor, mut native) = fixture(&mut a);
+        let count = N;
+        let len = count as usize * 16;
+        let memory = executor.memory_mut();
+        memory.map(SRC, len, READ | WRITE).unwrap();
+        memory.map(DST, len, READ | WRITE).unwrap();
+        let src: Vec<u8> = (0..count * 4)
+            .flat_map(|i| (i.wrapping_mul(0x1357_2461)).to_le_bytes())
+            .collect();
+        let dst: Vec<u8> = (0..count * 4)
+            .flat_map(|i| (i ^ 0x2468_1357).to_le_bytes())
+            .collect();
+        memory.write(SRC, &src).unwrap();
+        let expected: Vec<u8> = src
+            .chunks(4)
+            .zip(dst.chunks(4))
+            .enumerate()
+            .flat_map(|(i, (s, d))| {
+                if i % 4 == 3 {
+                    d.to_vec()
+                } else {
+                    let s = u32::from_le_bytes(s.try_into().unwrap());
+                    s.wrapping_add(0x0101_0101).to_le_bytes().to_vec()
+                }
+            })
+            .collect();
+        executor.state.eip = CODE;
+        executor.state.regs[1] = count;
+        executor.state.regs[6] = SRC;
+        executor.state.regs[7] = DST;
+        executor.state.mxcsr = 0x1f80;
+        executor.state.x87.control = 0x27f;
+        executor.state.xmm[6] = [1; 16];
+        executor.state.xmm[7] = std::array::from_fn(|n| if n < 12 { 0x80 } else { 0x7f });
+        let start = Some(executor.save_context().unwrap());
+        let reset = |memory: &mut Memory| memory.write(DST, &dst).unwrap();
+        let (retired, _) = whole_then_split(
+            &mut executor,
+            &mut native,
+            &start,
+            stop,
+            reset,
+            &[(DST, len)],
+        );
+        assert_eq!(retired, u64::from(count) * 7);
+        assert_eq!(executor.memory().read(DST, len).unwrap(), expected);
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn copy_loops_counted_by_shifted_and_masked_lengths_split_and_match_serial() {
+        let _pool = exclusive_pool();
+        if Pool::get().is_none_or(|pool| pool.limit < 2) {
+            return;
+        }
+        const FROM: u32 = 0x1000_0000;
+        const TO: u32 = 0x3000_0000;
+        const LEN: u32 = 0x17;
+        const STRIDE: u32 = 0x20;
+        // Each row copies LEN bytes: LEN >> 2 dwords, guarded against zero,
+        // then LEN & 3 bytes, as inlined copies do.
+        let mut a = CodeAssembler::new(32).unwrap();
+        let (mut head, mut words, mut bytes, mut tail, mut next) = (
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+            a.create_label(),
+        );
+        a.set_label(&mut head).unwrap();
+        a.mov(ecx, dword_ptr(ebx)).unwrap();
+        a.mov(eax, ecx).unwrap();
+        a.xor(edx, edx).unwrap();
+        a.shr(ecx, 2).unwrap();
+        a.je(tail).unwrap();
+        a.set_label(&mut words).unwrap();
+        a.movss(xmm0, dword_ptr(esi + edx)).unwrap();
+        a.movss(dword_ptr(edi + edx), xmm0).unwrap();
+        a.add(edx, 4).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(words).unwrap();
+        a.set_label(&mut tail).unwrap();
+        a.and(eax, 3).unwrap();
+        a.je(next).unwrap();
+        a.set_label(&mut bytes).unwrap();
+        a.mov(cl, byte_ptr(esi + edx)).unwrap();
+        a.mov(byte_ptr(edi + edx), cl).unwrap();
+        a.inc(edx).unwrap();
+        a.dec(eax).unwrap();
+        a.jne(bytes).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(esi, STRIDE).unwrap();
+        a.add(edi, STRIDE).unwrap();
+        a.dec(ebp).unwrap();
+        a.jne(head).unwrap();
+        a.int3().unwrap();
+        let stop = CODE + a.assemble(u64::from(CODE)).unwrap().len() as u32 - 1;
+        let (mut executor, mut native) = fixture(&mut a);
+        let len = N as usize * STRIDE as usize;
+        let rows = N;
+        let memory = executor.memory_mut();
+        memory.map(FROM, len, READ | WRITE).unwrap();
+        memory.map(TO, len, READ | WRITE).unwrap();
+        memory.map(INPUT, 0x4000, READ | WRITE).unwrap();
+        memory.write(INPUT, &LEN.to_le_bytes()).unwrap();
+        let src: Vec<u8> = (0..len as u32)
+            .map(|i| (i.wrapping_mul(37) >> 3) as u8)
+            .collect();
+        let dst = vec![0xa5u8; len];
+        memory.write(FROM, &src).unwrap();
+        let expected: Vec<u8> = (0..len)
+            .map(|i| {
+                if (i as u32 % STRIDE) < LEN {
+                    src[i]
+                } else {
+                    0xa5
+                }
+            })
+            .collect();
+        executor.state.eip = CODE;
+        executor.state.regs[3] = INPUT;
+        executor.state.regs[5] = rows;
+        executor.state.regs[6] = FROM;
+        executor.state.regs[7] = TO;
+        executor.state.mxcsr = 0x1f80;
+        executor.state.x87.control = 0x27f;
+        let start = Some(executor.save_context().unwrap());
+        let reset = |memory: &mut Memory| memory.write(TO, &dst).unwrap();
+        whole_then_split(
+            &mut executor,
+            &mut native,
+            &start,
+            stop,
+            reset,
+            &[(TO, len)],
+        );
+        assert_eq!(executor.memory().read(TO, len).unwrap(), expected);
     }
 
     // spec: A64-OPT-1 A64-TR-9 A64F-FP-4

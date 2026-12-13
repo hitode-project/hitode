@@ -1915,6 +1915,7 @@ impl FaultCapture {
     pub(super) fn recover(&self, cpu: &mut CpuState, site: Site) {
         let registers = self.registers.get();
         recover(cpu, site, registers.temps);
+        cpu.commit_pairs();
         for (n, bytes) in registers.simd.into_iter().enumerate() {
             if site.simd_dirty & (1 << n) == 0 {
                 continue;

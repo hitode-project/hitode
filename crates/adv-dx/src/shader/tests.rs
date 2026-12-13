@@ -796,3 +796,91 @@ fn pixel_swizzles_depth_and_coissued_cnd() {
     let out = run(&s, &Inputs::default(), &constants, &mut NoTextures).unwrap();
     assert_eq!(out.colors[0], [0.5; 4]);
 }
+
+fn loops(block: &[ir::Statement]) -> usize {
+    block
+        .iter()
+        .map(|statement| match statement {
+            ir::Statement::Loop(body) => 1 + loops(body),
+            ir::Statement::If { accept, reject, .. } => {
+                loops(accept) + reject.as_deref().map_or(0, loops)
+            }
+            ir::Statement::Switch { cases, .. } => cases.iter().map(|c| loops(&c.body)).sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Runs `s` whole and placed with each boolean constant setting, returning
+/// the loops left in the position slice.
+fn placed(s: &Shader, constants: &mut Constants, inputs: &Inputs) -> usize {
+    let program = Program::new(s).unwrap();
+    for b in [0, 1] {
+        constants.b[0] = [b; 4];
+        let mut scratch = Scratch::default();
+        let whole = program
+            .run_in(inputs, &*constants, &mut NoTextures, &mut scratch)
+            .unwrap();
+        let place = program
+            .place_in(inputs, &*constants, &mut NoTextures, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            place.position.map(f32::to_bits),
+            whole.position.map(f32::to_bits)
+        );
+        assert_eq!(place.colors, [[0.0; 4]; 2]);
+    }
+    let module = &lower(s).unwrap().module;
+    assert_eq!(loops(&module.body), 2);
+    loops(&ir::passes::slice(module, &[0]).body)
+}
+
+#[test]
+// spec: GFX-REC-4
+fn placement_keeps_only_what_the_position_reads() {
+    let mut body = instruction(Opcode::Defi, &[dst(7, 0), 3, 1, 2, 0]);
+    body.extend(instruction(Opcode::Dcl, &[0x80000000, dst(1, 0)]));
+    // A loop and a break decide the position; a lighting loop only colors.
+    body.extend(instruction(Opcode::Mov, &[dst(0, 0), src(1, 0)]));
+    body.extend(instruction(Opcode::Loop, &[src(15, 0), src(7, 0)]));
+    body.extend(instruction(Opcode::If, &[src(14, 0)]));
+    body.extend(instruction(Opcode::Break, &[]));
+    body.extend(instruction(Opcode::EndIf, &[]));
+    body.extend(instruction(Opcode::Add, &[dst(0, 0), src(0, 0), src(2, 1)]));
+    body.extend(instruction(Opcode::EndLoop, &[]));
+    body.extend(instruction(
+        Opcode::M4x4,
+        &[dst(4, 0), src(0, 0), src(2, 4)],
+    ));
+    body.extend(instruction(Opcode::Mov, &[dst(0, 1), src(2, 2)]));
+    body.extend(instruction(Opcode::Rep, &[src(7, 0)]));
+    body.extend(instruction(
+        Opcode::Mad,
+        &[dst(0, 1), src(0, 1), src(2, 3), src(0, 0)],
+    ));
+    body.extend(instruction(Opcode::EndRep, &[]));
+    body.extend(instruction(Opcode::Mov, &[dst(5, 0), src(0, 1)]));
+    let s = shader(Stage::Vertex, 2, 0, &body);
+    validate(&s);
+    let mut constants = Constants::default();
+    constants.f[1] = [0.5, 1.0, 1.5, 2.0];
+    constants.f[2] = [0.25; 4];
+    constants.f[3] = [0.5; 4];
+    for row in 0..4 {
+        constants.f[4 + row] = std::array::from_fn(|n| (row * 4 + n) as f32 * 0.125);
+    }
+    let mut inputs = Inputs::default();
+    inputs.v[0] = [1.0, -2.0, 3.0, 1.0];
+    assert_eq!(placed(&s, &mut constants, &inputs), 1);
+
+    // A subroutine may write the position, so the slice keeps everything.
+    let at = body.len();
+    body.splice(at - 3..at - 3, instruction(Opcode::Call, &[src(18, 0)]));
+    body.extend(instruction(Opcode::Ret, &[]));
+    body.extend(instruction(Opcode::Label, &[src(18, 0)]));
+    body.extend(instruction(Opcode::Add, &[dst(4, 0), src(4, 0), src(2, 1)]));
+    body.extend(instruction(Opcode::Ret, &[]));
+    let s = shader(Stage::Vertex, 2, 0, &body);
+    validate(&s);
+    assert_eq!(placed(&s, &mut constants, &inputs), 2);
+}

@@ -114,7 +114,7 @@ pub(in crate::native) struct JobForm {
     pub lowered: back::Lowered,
 }
 
-fn computation_proof(trace: &Trace) -> Option<Proof> {
+fn computation_proof(trace: &Trace, eip: u32) -> Option<Proof> {
     if trace.insts.iter().any(|inst| {
         inst.mode == Mode::Real
             || inst.locked.is_some()
@@ -133,8 +133,21 @@ fn computation_proof(trace: &Trace) -> Option<Proof> {
     }) {
         return None;
     }
-    let mut proof = Proof::build(trace).ok()?;
+    let mut proof = Proof::build(trace)
+        .inspect_err(|refusal| {
+            let inst = trace.insts.get(refusal.at);
+            let (pc, op) = inst.map_or((0, None), |inst| (inst.pc, Some(&inst.op)));
+            crate::jit_map::optimized(
+                eip,
+                format_args!("computation refused\t{}\t{pc}\t{op:?}", refusal.why),
+            );
+        })
+        .ok()?;
     specialize_split(&mut proof, trace);
+    crate::jit_map::optimized(
+        eip,
+        format_args!("computation proved\tsplits={}", proof.splits()),
+    );
     Some(proof)
 }
 
@@ -178,7 +191,7 @@ fn compile(
         Arc::make_mut(&mut unit).materialize_summaries(summaries);
     }
     let proof = if task == Task::Discover {
-        proof.or_else(|| computation_proof(&unit.trace))
+        proof.or_else(|| computation_proof(&unit.trace, eip))
     } else {
         proof
     };

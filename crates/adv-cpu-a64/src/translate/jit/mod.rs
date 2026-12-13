@@ -1795,9 +1795,36 @@ impl Translator<'_> {
         (!self.computation).then_some(self.stubs.x87).flatten()
     }
 
+    /// Before generated code reads the extended registers or MMX aliases of
+    /// `mask`: converts pending pairs, as x87 runs leave them; uses x16 and
+    /// x17 with x5 the CPU state.
+    pub(super) fn commit_pairs(&mut self, mask: u8) {
+        let Some(x87) = self.x87_stubs() else {
+            return;
+        };
+        let (commit, skip) = (self.asm.label(), self.asm.label());
+        self.emit(ldr(W, X16, X5, crate::runtime::X87_PENDING));
+        if mask == 0xff {
+            self.asm.cbz(W, false, X16, skip);
+        } else {
+            for bit in (0..8).filter(|bit| mask & (1 << bit) != 0) {
+                self.asm.tbz(true, X16, bit, commit);
+            }
+            self.asm.b(skip);
+        }
+        self.asm.bind(commit);
+        self.far_call(x87.commit_pairs);
+        self.asm.bind(skip);
+    }
+
     pub(super) fn materialize_mmx(&mut self) {
         if let Some(x87) = self.x87_stubs() {
+            // Deferred MMX state is rare: test it before the call.
+            let skip = self.asm.label();
+            self.emit(ldr(W, X16, X5, crate::runtime::MMX_MODE));
+            self.asm.cbz(W, false, X16, skip);
             self.far_call(x87.materialize_mmx);
+            self.asm.bind(skip);
         } else {
             crate::facts::materialize_mmx(self.asm);
         }

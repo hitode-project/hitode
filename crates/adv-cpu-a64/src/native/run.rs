@@ -207,6 +207,8 @@ impl Native {
         self.runtime.cpu = std::ptr::null_mut();
         self.runtime.owner = 0;
         self.runtime.body.memory = std::ptr::null();
+        // Pairs x87 runs left pending become registers at the executor boundary.
+        cpu.commit_pairs();
         debug_assert_eq!(
             self.runtime.fpsr_owner,
             crate::runtime::FPSR_CLEAN,
@@ -1363,7 +1365,9 @@ impl Native {
     }
 
     fn restore_resident_retry(&mut self, eip: u32) {
-        let period = self.plans.resident(eip).unwrap().retry_period();
+        let head = self.plans.resident_mut(eip).unwrap();
+        head.reject_append();
+        let period = head.retry_period();
         self.code.publish_resident(eip, period);
         self.code.sync();
     }

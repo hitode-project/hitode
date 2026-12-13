@@ -98,11 +98,9 @@ impl CpuState {
         self.regs = state.regs;
         self.eip = state.eip;
         self.eflags = state.eflags;
-        self.x87 = state.x87.clone();
+        self.replace_x87(&state.x87);
         self.xmm = state.xmm;
         self.mxcsr = state.mxcsr;
-        self.mmx_mode = 0;
-        self.mmx = self.x87.regs.map(crate::X87Register::significand);
         Ok(())
     }
 }

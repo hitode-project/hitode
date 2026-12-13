@@ -2362,6 +2362,9 @@ impl Sampler for NoTextures {
 #[derive(Clone, Debug)]
 pub struct Program {
     prepared: ir::interpreter::Prepared,
+    /// Only the statements the position and point size depend on, for a
+    /// program that writes either.
+    placement: Option<ir::interpreter::Prepared>,
     inputs: Vec<u32>,
     fields: Vec<Field>,
 }
@@ -2477,11 +2480,23 @@ impl Program {
             .count()
             .max(1);
         let expansion = statements(&lowered.module.body).div_ceil(guest).max(1);
-        let prepared = ir::interpreter::Prepared::new(&lowered.module)
-            .map_err(|e| Error::new(0, format!("lowered shader: {e}")))?
-            .with_fuel(MAX_EXECUTION_STEPS * expansion);
+        let prepare = |module: &ir::Module| {
+            ir::interpreter::Prepared::new(module)
+                .map(|p| p.with_fuel(MAX_EXECUTION_STEPS * expansion))
+                .map_err(|e| Error::new(0, format!("lowered shader: {e}")))
+        };
+        let placement: Vec<u32> = lowered
+            .fields
+            .iter()
+            .filter(|f| matches!(f.target, Target::Position | Target::PointSize))
+            .map(|f| f.register)
+            .collect();
         Ok(Self {
-            prepared,
+            prepared: prepare(&lowered.module)?,
+            placement: match placement.is_empty() {
+                true => None,
+                false => Some(prepare(&ir::passes::slice(&lowered.module, &placement))?),
+            },
             inputs: lowered.inputs,
             fields: lowered.fields,
         })
@@ -2500,6 +2515,30 @@ impl Program {
     /// [`Program::run`] with storage kept in `scratch` between invocations.
     pub fn run_in<C: ConstantSource + ?Sized>(
         &self,
+        input: &Inputs,
+        constants: &C,
+        sampler: &mut dyn Sampler,
+        scratch: &mut Scratch,
+    ) -> Result<Outputs, Error> {
+        self.execute(&self.prepared, input, constants, sampler, scratch)
+    }
+
+    /// [`Program::run_in`] computing only the position and point size; other
+    /// outputs keep their defaults.
+    pub fn place_in<C: ConstantSource + ?Sized>(
+        &self,
+        input: &Inputs,
+        constants: &C,
+        sampler: &mut dyn Sampler,
+        scratch: &mut Scratch,
+    ) -> Result<Outputs, Error> {
+        let prepared = self.placement.as_ref().unwrap_or(&self.prepared);
+        self.execute(prepared, input, constants, sampler, scratch)
+    }
+
+    fn execute<C: ConstantSource + ?Sized>(
+        &self,
+        prepared: &ir::interpreter::Prepared,
         input: &Inputs,
         constants: &C,
         sampler: &mut dyn Sampler,
@@ -2525,8 +2564,7 @@ impl Program {
             sampler,
             error: None,
         };
-        let result = self
-            .prepared
+        let result = prepared
             .run_in(registers, &Buffers(constants), &mut textures, machine)
             .map_err(|e| Error::new(0, textures.error.take().unwrap_or_else(|| e.to_string())))?;
         let read = |register: u32| {

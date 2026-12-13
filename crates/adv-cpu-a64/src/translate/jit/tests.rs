@@ -220,7 +220,7 @@ fn whole_unit_emission_matches_baseline() {
             "switch" => (48, 0x1b76e4b83d612bcd),
             "loop" => (119, 0x648442f8babf1b84),
             "worker" => (180, 0x39997dede511de73),
-            "resident" => (620, 0x0683f5c5fb293160),
+            "resident" => (620, 0xaf5b1bb47b612f38),
             _ => unreachable!(),
         };
         assert_eq!((words.len(), digest), baseline, "{name}");
@@ -1127,6 +1127,12 @@ impl Harness {
         x87.opcode = read16(offset_of!(X87State, opcode));
         x87.ip = read32(at_x87 + offset_of!(X87State, ip));
         x87.dp = read32(at_x87 + offset_of!(X87State, dp));
+        let at_pairs = offset_of!(CpuState, x87_pairs);
+        let read64 = |at: usize| u64::from_le_bytes(state[at..at + 8].try_into().unwrap());
+        actual.x87_pairs.pairs =
+            std::array::from_fn(|n| [read64(at_pairs + 16 * n), read64(at_pairs + 16 * n + 8)]);
+        actual.x87_pairs.pending = read32(at_pairs + offset_of!(adv_cpu_core::X87Pairs, pending));
+        actual.commit_pairs();
         let exit = Exit::from_raw(self.emu.x(X0) as u32).unwrap();
         let left = self.emu.x(X1);
         (actual, exit, left)
@@ -2311,6 +2317,103 @@ fn double_fraction_loops_stay_in_one_run_across_calls_sse_and_truncation() {
     let hot = marks.iter().take_while(|m| m.part != Part::Cold);
     assert_eq!(hot.clone().filter(|m| m.part == Part::X87Entry).count(), 1);
     assert!(!hot.clone().any(|m| m.part == Part::X87Publish));
+}
+
+/// With sticky PE, compiler-shaped float code defers C1 past memory
+/// operands and binary32 stores: FNSTSW and the final status still read
+/// the exact C1, and the hot path computes no rounding-error terms.
+// spec: A64F-FP-3, A64F-FP-7
+#[test]
+fn sticky_pe_defers_c1_across_memory_operands_and_single_stores() {
+    let code = bytes(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.fld(dword_ptr(ebx)).unwrap();
+        a.fmul(dword_ptr(ebx + 4)).unwrap();
+        a.fadd(dword_ptr(ebx + 8)).unwrap();
+        a.fst(dword_ptr(ebx + 12)).unwrap();
+        a.fmul(qword_ptr(ebx + 16)).unwrap();
+        a.fstp(dword_ptr(ebx + 24)).unwrap();
+        a.fnstsw(ax).unwrap();
+        a.mov(dword_ptr(ebx + 28), eax).unwrap();
+        a.fld(dword_ptr(ebx + 4)).unwrap();
+        a.fdivr(dword_ptr(ebx + 8)).unwrap();
+        a.fsub(dword_ptr(ebx)).unwrap();
+        a.fstp(dword_ptr(ebx + 32)).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(top).unwrap();
+    });
+    let mut h = Harness::new();
+    for (x, y, z, w) in [
+        (0.1f32, 3.3f32, 1.7f32, 0.3f64),
+        (-0.7, 1.1, 2.9, -1.3),
+        (1.0, 3.0, -7.0, 0.1),
+        (0.0, 5.0, 0.5, 2.0),
+    ] {
+        // Precision 24 keeps the m64 operand single-exact so that it stays native.
+        for (control, w) in [(0x027f, w), (0x007f, f64::from(w as f32))] {
+            let mut data = vec![0; 40];
+            data[..4].copy_from_slice(&x.to_le_bytes());
+            data[4..8].copy_from_slice(&y.to_le_bytes());
+            data[8..12].copy_from_slice(&z.to_le_bytes());
+            data[16..24].copy_from_slice(&w.to_le_bytes());
+            double_loop(&mut h, &code, &data, control);
+        }
+    }
+    // The hot path of a Tier-1 unit under PC=53, with and without PE.
+    let hot = |pe: bool| {
+        let mut mem = memory(&code, &[]);
+        let mut work = Workspace::default();
+        let at = HOST_CODE as usize;
+        translate(
+            &mut work,
+            &mut mem,
+            CODE,
+            &[CODE + code.len() as u32],
+            &|_| false,
+            0,
+            Features::default(),
+            at,
+            Stubs {
+                call: at,
+                exit: at,
+                dispatch: at,
+                lookup: at,
+                lookup_slow: at,
+                ret_miss: at,
+                access: at,
+                fault: at,
+                opt_exit: at,
+                x87: None,
+            },
+            &|_, _| None,
+            &|_| None,
+            &|_, _| Vec::new(),
+            0x027f,
+            pe,
+        );
+        let end = work
+            .marks()
+            .iter()
+            .find(|m| m.part == Part::Cold)
+            .map_or(work.words().len(), |m| m.offset as usize / 4);
+        work.words()[..end].to_vec()
+    };
+    // Product and quotient errors are FMSUB/FNMSUB; TwoSum adds FSUBs beyond
+    // the guest's one.
+    let fused = |w: &&u32| matches!(**w & 0xffe0_8000, 0x1f40_8000 | 0x1f60_8000);
+    let fsub = |w: &&u32| **w & 0xffe0_fc00 == 0x1e60_3800;
+    let (tracked, sticky) = (hot(false), hot(true));
+    assert!(tracked.iter().filter(fused).count() > 0);
+    assert!(tracked.iter().filter(fsub).count() > 1);
+    assert_eq!(sticky.iter().filter(fused).count(), 0);
+    assert_eq!(sticky.iter().filter(fsub).count(), 1);
+    assert!(
+        sticky.len() + 40 < tracked.len(),
+        "sticky PE {} vs tracked {}",
+        sticky.len(),
+        tracked.len()
+    );
 }
 
 // spec: A64F-FP-5, A64-REG-5
@@ -3556,7 +3659,6 @@ pub(in crate::translate) mod opt_back {
                 valid: 0,
                 control: 0x027f,
                 stack: [None; 8],
-                status: 0x20,
                 c1: Some(Location::Constant(0)),
                 ip: Some(Location::Constant(0x1234)),
                 opcode: Some(Location::Constant(0x321)),
@@ -4010,10 +4112,8 @@ pub(in crate::translate) mod opt_back {
                 assert_eq!(got.cpu.x87.physical_tag(i), 3);
             }
         }
-        assert_eq!(
-            got.cpu.x87.status & !((7 << 11) | (1 << 9)),
-            x87.status & !((7 << 11) | (1 << 9))
-        );
+        // The harness enters with a clear status word, which passes through.
+        assert_eq!(got.cpu.x87.status & !((7 << 11) | (1 << 9) | 0x4500), 0);
         if let Some(l) = x87.ip {
             assert_eq!(got.cpu.x87.ip, locate(l) as u32);
         }

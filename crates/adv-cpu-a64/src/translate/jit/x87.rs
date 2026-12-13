@@ -364,6 +364,7 @@ impl Translator<'_> {
 
     /// Load canonical state for an instruction outside the cache.
     fn x87_state(&mut self, waits: bool, slow: Label) {
+        self.commit_pairs(0xff);
         if self.tier1 && (self.index != 0 || self.facts.mmx() != Some(0)) {
             self.materialize_mmx();
         }
@@ -705,7 +706,7 @@ impl Translator<'_> {
         self.ordinary(X0, X1, slow);
         if integer || width == 4 {
             self.double(X0, X1, V0, Take::Sticky(X3), slow);
-            self.store_sticky(width, integer, slow, true, true);
+            self.store_sticky(width, integer, slow, true, true, false);
         } else {
             // Round the significand to 53 bits, nearest even, in integers.
             let zero = self.asm.label();
@@ -795,8 +796,18 @@ impl Translator<'_> {
 
     /// The bits of an integer or binary32 store in x2 from the value's
     /// sticky double in d0 (w3 whether it lost bits), w3 whether they are
-    /// inexact and w7 whether rounding grew the magnitude.
-    fn store_sticky(&mut self, width: u8, integer: bool, slow: Label, track: bool, sticky: bool) {
+    /// inexact and w7 whether rounding grew the magnitude. With `infinity`,
+    /// d0 is never a NaN, and a binary32 store takes an infinity in cold code.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn store_sticky(
+        &mut self,
+        width: u8,
+        integer: bool,
+        slow: Label,
+        track: bool,
+        sticky: bool,
+        infinity: bool,
+    ) {
         if integer {
             let frintts_chop = self.features.frintts && self.x87_store_rounding() == Some(3);
             if width == 8 {
@@ -822,14 +833,15 @@ impl Translator<'_> {
             self.round_integer(width, V0, slow, track);
         } else {
             // A normal input and output: no underflow or overflow.
-            let zero = self.asm.label();
+            let (zero, outside) = (self.asm.label(), self.asm.label());
             self.emit_all(&[fmov_from_v(X, X16, V0), ubfx(X, X16, X16, 52, 11)]);
             self.asm.cbz(W, false, X16, zero);
             self.emit_all(&[
                 sub_imm(W, X16, X16, 1023 - 126, false),
                 cmp_imm(W, X16, 253, false),
             ]);
-            self.asm.b_cond(Cond::Hi, slow);
+            self.asm
+                .b_cond(Cond::Hi, if infinity { outside } else { slow });
             self.asm.bind(zero);
             self.emit_all(&[unary(Unary::Narrow, V1, V0), fmov_from_v(W, X2, V1)]);
             if track {
@@ -839,6 +851,16 @@ impl Translator<'_> {
             }
             self.emit_all(&[ubfx(W, X16, X2, 23, 8), cmp_imm(W, X16, 0xff, false)]);
             self.asm.b_cond(Cond::Eq, slow);
+            if infinity {
+                let done = self.asm.label();
+                self.asm.bind(done);
+                self.push_cold(super::Cold::X87(Cold::StoreInfinity {
+                    label: outside,
+                    done,
+                    fail: slow,
+                    track,
+                }));
+            }
         }
     }
 
@@ -1788,12 +1810,20 @@ impl Translator<'_> {
             Some(range) => (1023 - range, 2 * range),
             None => (1, 2045),
         };
-        self.memory_bounded(source, d, bounds, slow);
+        self.memory_bounded(source, d, bounds, false, slow);
     }
 
     /// `memory_operand` with a binary64 operand's biased exponent minus
-    /// `bounds.0` at most `bounds.1`, unless it is a zero.
-    fn memory_bounded(&mut self, source: Source, d: VReg, bounds: (u32, u32), slow: Label) {
+    /// `bounds.0` at most `bounds.1`, unless it is a zero, or with
+    /// `infinity` an infinity, whose low lane the widening leaves zero.
+    pub(super) fn memory_bounded(
+        &mut self,
+        source: Source,
+        d: VReg,
+        bounds: (u32, u32),
+        infinity: bool,
+        slow: Label,
+    ) {
         self.x87_accessing();
         match source {
             Source::F32 | Source::F64 => {
@@ -1819,7 +1849,13 @@ impl Translator<'_> {
                     sub_imm(W, X17, X17, 1, false),
                     cmp_imm(W, X17, 253, false),
                 ]);
-                self.asm.b_cond(Cond::Hi, slow);
+                if infinity {
+                    self.asm.b_cond(Cond::Ls, ok);
+                    self.emit_all(&[movz(W, X17, 0xff00, 16), cmp(W, X17, X16, Lsl, 1)]);
+                    self.asm.b_cond(Cond::Ne, slow);
+                } else {
+                    self.asm.b_cond(Cond::Hi, slow);
+                }
                 self.asm.bind(ok);
                 // Every single-precision normal is within any range used.
                 self.emit(unary(Unary::Widen, d, d));
@@ -1834,7 +1870,13 @@ impl Translator<'_> {
                     sub_imm(W, X17, X17, low, false),
                     cmp_imm(W, X17, span, false),
                 ]);
-                self.asm.b_cond(Cond::Hi, slow);
+                if infinity {
+                    self.asm.b_cond(Cond::Ls, ok);
+                    self.emit_all(&[movz(X, X17, 0xffe0, 48), cmp(X, X17, X16, Lsl, 1)]);
+                    self.asm.b_cond(Cond::Ne, slow);
+                } else {
+                    self.asm.b_cond(Cond::Hi, slow);
+                }
                 self.asm.bind(ok);
             }
             Source::I16 | Source::I32 => self.emit(scvtf(W, d, X16)),

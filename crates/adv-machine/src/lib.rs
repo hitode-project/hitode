@@ -1166,6 +1166,7 @@ impl Sys {
             work,
             self.load.period_ns(),
         );
+        self.schedule_trace.host_counts(self.current);
     }
 
     pub fn reset_event(&mut self, h: Handle) -> bool {

@@ -27,7 +27,7 @@ use super::store::{self, Tier1Chain};
 use crate::facts::Key;
 use crate::policy::proved::{ROW_PROBE_WORDS, RowPrice};
 pub(super) use crate::policy::resident::{
-    CHECKED_FAULTS, HOT, MISSES, PROBATION, PROBES, SAMPLE, VERSIONS,
+    CHECKED_FAULTS, HOT, MAX_RETRY_DOUBLINGS, MISSES, PROBATION, PROBES, SAMPLE, VERSIONS,
 };
 use crate::policy::tier1::{CHAIN_LEN, CHECK_AFTER};
 use crate::policy::worker::RESPECIALIZE;
@@ -770,6 +770,9 @@ pub(super) struct ResidentPlan {
     row_history: Vec<RowLedger>,
     /// Remaining baseline arrivals before a validation-declined site re-probes.
     reprobe_after: Cell<u32>,
+    /// Appends rejected since discovery: each doubles the retry period, so
+    /// one context missing forever costs a logarithmic number of builds.
+    rejected_appends: u32,
 }
 
 #[derive(Default)]
@@ -805,6 +808,7 @@ impl ResidentPlan {
             row: RowLedger::default(),
             row_history: Vec::new(),
             reprobe_after: Cell::new(0),
+            rejected_appends: 0,
         }
     }
 
@@ -1018,7 +1022,11 @@ impl ResidentPlan {
     pub(super) fn retry_period(&self) -> Option<u32> {
         (1..VERSIONS)
             .contains(&self.probation.len())
-            .then_some(MISSES)
+            .then_some(MISSES << self.rejected_appends)
+    }
+
+    pub(super) fn reject_append(&mut self) {
+        self.rejected_appends = (self.rejected_appends + 1).min(MAX_RETRY_DOUBLINGS);
     }
 
     pub(super) fn decline_with(&mut self, reason: Decline) -> bool {

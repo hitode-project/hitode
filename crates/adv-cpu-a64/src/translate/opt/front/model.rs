@@ -79,7 +79,8 @@ pub(super) fn analyze(
         top: at.x87.top() as u8,
         valid: (0..8).fold(0, |v, i| v | (u8::from(at.x87.physical_tag(i) != 3) << i)),
         control: Some(at.x87.control),
-        c1: C1::Constant(at.x87.status & 0x200 != 0),
+        // C1 arrives as an entry value, like the rest of the status word.
+        c1: C1::Value,
         has_cc: false,
         floats: Default::default(),
         stored: Default::default(),

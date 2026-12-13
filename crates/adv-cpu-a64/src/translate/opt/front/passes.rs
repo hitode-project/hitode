@@ -173,6 +173,7 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
         | Op::PlainPage { addr: a, .. }
         | Op::PageCross { addr: a, .. }
         | Op::Host(a)
+        | Op::Aligned { addr: a, .. }
         | Op::FrameLoad { base: a, .. }
         | Op::X87Load { bits: a, .. }
         | Op::Test { flags: a, .. } => f(a),

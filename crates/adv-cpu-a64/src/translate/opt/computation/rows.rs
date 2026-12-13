@@ -618,7 +618,9 @@ fn mark_expression(exprs: &[Expr], used: &mut [bool], id: ExprId) {
             mark_expression(exprs, used, a);
             mark_expression(exprs, used, b);
         }
-        Expr::Neg(a) | Expr::Word(a) | Expr::SignTrip(a, _) => mark_expression(exprs, used, a),
+        Expr::Neg(a) | Expr::Word(a) | Expr::SignTrip(a, _) | Expr::Shr(a, _) | Expr::And(a, _) => {
+            mark_expression(exprs, used, a)
+        }
         Expr::Constant(_) | Expr::Register(_) => {}
     }
 }
@@ -814,6 +816,7 @@ impl RangeEmitter<'_> {
                     mul(W, dst, A, B)
                 });
             }
+            Expr::Shr(..) | Expr::And(..) => unreachable!("row proofs bound shifts and masks"),
             Expr::SignTrip(first, shift) => {
                 self.expression(first, TEMP);
                 self.asm.emit_all(&[

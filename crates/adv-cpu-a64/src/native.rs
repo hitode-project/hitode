@@ -437,11 +437,11 @@ unsafe extern "C" fn value(runtime: *mut Runtime, index: u32) -> u32 {
     if let Some(x87) = &x87
         && !x87.restore_fx
     {
-        // SAFETY: generated code publishes the x87 sub-state before calling.
-        runtime
-            .value_frame
-            .x87
-            .clone_from(unsafe { &(*runtime.cpu).x87 });
+        // SAFETY: generated code publishes the x87 sub-state before calling,
+        // leaving the pairs of x87 runs and MMX writes pending.
+        let cpu = unsafe { &mut *runtime.cpu };
+        cpu.commit_mmx();
+        runtime.value_frame.x87.clone_from(&cpu.x87);
     }
     match operation.evaluate(&mut runtime.value_frame) {
         adv_cpu_core::floating::ValueOutcome::Complete => {
@@ -451,8 +451,8 @@ unsafe extern "C" fn value(runtime: *mut Runtime, index: u32) -> u32 {
                 }
                 // SAFETY: the run owns the CPU through its value call.
                 let cpu = unsafe { &mut *runtime.cpu };
-                cpu.x87.clone_from(&runtime.value_frame.x87);
-                cpu.refresh_mmx();
+                // The result replaces pairs and MMX writes the call left pending.
+                cpu.replace_x87(&runtime.value_frame.x87);
                 if x87.restore_fx {
                     cpu.xmm = runtime.value_frame.xmm;
                     cpu.mxcsr = runtime.value_frame.mxcsr;
@@ -565,6 +565,8 @@ unsafe extern "C" fn call(runtime: *mut Runtime, site: u64, _countdown: u64) -> 
     let owner = unsafe { &mut *((*runtime).owner as *mut Owner) };
     let (native, memory) = unsafe { (&mut *owner.native, &mut *owner.memory) };
     let cpu = unsafe { &mut *(*runtime).cpu };
+    // Host calls and probes read and write extended x87 registers.
+    cpu.commit_pairs();
     let pc = site as u32;
     if site >> 62 & 1 != 0 {
         native.diagnostics.probe_calls += 1;
@@ -1047,7 +1049,8 @@ fn record_stubs(base: usize, stubs: &stubs::Stubs, access_entry: usize) {
             (stubs.x87.pair_from_extended, "x87_pair_from_extended"),
             (stubs.x87.fetch, "x87_fetch"),
             (stubs.x87.match_slot, "x87_match_slot"),
-            (stubs.x87.publish, "x87_publish"),
+            (stubs.x87.publish[0][0], "x87_publish"),
+            (stubs.x87.free, "x87_free"),
             (stubs.x87.tags, "x87_tags"),
             (stubs.x87.materialize_mmx, "materialize_mmx"),
             (stubs.x87.value_call, "x87_value_call"),
@@ -2758,6 +2761,21 @@ mod tests {
         repeated_optional_cold_site((&[0xf7, 0xf6], 0), ResidentCold::Division, false, |_, _| {});
     }
 
+    // spec: A64-OPT-6, A64-OPT-9
+    #[test]
+    fn repeated_misaligned_access_cuts_before_the_instruction() {
+        // movaps xmm0,[esi] off its alignment.
+        repeated_optional_cold_site(
+            (&[0x0f, 0x28, 0x06], 0),
+            ResidentCold::Alignment,
+            false,
+            |memory, state| {
+                memory.map(DATA, 0x4000, READ | WRITE).unwrap();
+                state.regs[6] = DATA + 8;
+            },
+        );
+    }
+
     // spec: A64-MEM-7, A64-OPT-9
     #[test]
     fn repeated_blocked_access_on_every_iteration_declines_the_head() {
@@ -2953,6 +2971,8 @@ mod tests {
             native.code.cache.word(version.miss),
             store::branch(version.miss, version.retry)
         );
+        // Each rejection doubled the period the tail counts down.
+        assert!(version.slot.retry.get() > plan::MISSES);
 
         let before = native.diagnostics.resident_entries;
         for _ in 0..32 {

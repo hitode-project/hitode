@@ -46,16 +46,29 @@ impl Emitter<'_> {
         delay_frames: bool,
     ) {
         self.asm.emit(ldr(X, CPU, RT, CPU_PTR));
-        key.guard_mmx(
-            &mut self.asm,
-            CPU,
-            true,
-            if self.resident {
-                self.mmx_miss.unwrap_or(miss)
-            } else {
-                cold
-            },
-        );
+        let mmx_miss = if self.resident {
+            self.mmx_miss.unwrap_or(miss)
+        } else {
+            cold
+        };
+        key.guard_mmx(&mut self.asm, CPU, true, mmx_miss);
+        // MMX registers a form reads or writes hold no pending x87 pair.
+        let mmx = entry.iter().fold(0u32, |mask, &source| match source {
+            Source::Mmx(i) => mask | 1 << i,
+            _ => mask,
+        }) | self.func.records.iter().fold(0, |mask, record| {
+            (0..8).fold(mask, |mask, i| {
+                mask | u32::from(record.mmx[i].is_some()) << i
+            })
+        });
+        if mmx != 0 {
+            self.imm(U, u64::from(mmx));
+            self.asm.emit_all(&[
+                ldr(W, T, CPU, runtime::X87_PENDING),
+                and(W, T, T, U, Lsl, 0),
+            ]);
+            self.asm.cbz(W, true, T, mmx_miss);
+        }
         self.asm.emit(ldr(W, T, RT, REP_PENDING));
         self.asm.cbz(W, true, T, cold);
         if self.has_afp && (key.mxcsr_bits().1 & 0x3f != 0 || entry.contains(&Source::Mxcsr)) {
@@ -215,6 +228,17 @@ impl Emitter<'_> {
                 Source::X87Opcode => {
                     let out = self.rd(param);
                     self.asm.emit(ldrh(out, CPU, runtime::X87_OPCODE));
+                    Host::Register(out)
+                }
+                Source::X87Status => {
+                    let out = self.rd(param);
+                    self.asm.emit(ldrh(out, CPU, runtime::X87_STATUS));
+                    Host::Register(out)
+                }
+                Source::X87C1 => {
+                    let out = self.rd(param);
+                    self.asm
+                        .emit_all(&[ldrh(out, CPU, runtime::X87_STATUS), ubfx(W, out, out, 9, 1)]);
                     Host::Register(out)
                 }
             };
@@ -806,13 +830,31 @@ impl Emitter<'_> {
                 self.asm.emit(bfi(W, S5, U, 2 * i as u32, 2));
             }
         }
+        let written = (0..8).fold(0u32, |mask, i| {
+            mask | u32::from(x87.valid >> i & 1 != 0 && x87.stack[i].is_some()) << i
+        });
+        if written != 0 {
+            // The form's values replace pairs pending at its entry.
+            self.imm(U, u64::from(written));
+            self.asm.emit_all(&[
+                ldr(W, T, CPU, runtime::X87_PENDING),
+                bic(W, T, T, U, Lsl, 0),
+                str(W, T, CPU, runtime::X87_PENDING),
+            ]);
+        }
         self.asm.emit(strh(S5, CPU, runtime::X87_TAG));
         self.imm(T, u64::from(x87.control));
         self.asm.emit(strh(T, CPU, runtime::X87_CONTROL));
-        self.imm(
-            S5,
-            u64::from(x87.status & !0x3a00 | u16::from(x87.top) << 11),
-        );
+        // The arrival's status bits pass through; TOP and C1 are the form's.
+        self.imm(T, 0x3a00);
+        self.asm.emit_all(&[
+            ldrh(S5, CPU, runtime::X87_STATUS),
+            bic(W, S5, S5, T, Lsl, 0),
+        ]);
+        if x87.top != 0 {
+            self.imm(T, u64::from(x87.top) << 11);
+            self.asm.emit(orr(W, S5, S5, T, Lsl, 0));
+        }
         if let Some(value) = x87.c1 {
             let value = match value {
                 Location::Recipe(Recipe::C1 { op, a, b, single }) => {

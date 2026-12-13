@@ -448,16 +448,13 @@ impl Front<'_> {
             }
             Fast::StoreStatus => {
                 metadata = false;
-                let base_bits =
-                    (u32::from(self.at.x87.status) & !0x7f00) | (u32::from(self.state.top) << 11);
-                let cc = match self.state.x87_cc {
-                    Some(v) => {
-                        let mask = self.imm(0x4500);
-                        self.int(IntOp::And, v, mask)
-                    }
-                    None => self.imm(u32::from(self.at.x87.status & 0x4500)),
-                };
-                let base = self.imm(base_bits);
+                // The entry word supplies the bits other than TOP, C0-C3.
+                let entry = self.x87_status.ok_or(Reject::Unsupported(self.index))?;
+                let kept = self.imm(0x80ff);
+                let kept = self.int(IntOp::And, entry, kept);
+                let top = self.imm(u32::from(self.state.top) << 11);
+                let base = self.int(IntOp::Or, kept, top);
+                let cc = self.entry_or_current_cc(entry);
                 let mut status = self.int(IntOp::Or, base, cc);
                 if let Some(c1_loc) = self.state.c1 {
                     let c1_raw = self.c1_value(c1_loc);
@@ -581,14 +578,16 @@ impl Front<'_> {
         }
     }
 
+    /// C3|C2|C0 (`0x4500`): the last compare's, or the entry word's.
+    fn entry_or_current_cc(&mut self, entry: Value) -> Value {
+        let mask = self.imm(0x4500);
+        let cc = self.state.x87_cc.unwrap_or(entry);
+        self.int(IntOp::And, cc, mask)
+    }
+
     fn pack_status_value(&mut self, c1_loc: Location<Value>) -> Value {
-        let cc = match self.state.x87_cc {
-            Some(v) => {
-                let mask = self.imm(0x4500);
-                self.int(IntOp::And, v, mask)
-            }
-            None => self.imm(u32::from(self.at.x87.status & 0x4500)),
-        };
+        let entry = self.x87_status.expect("x87 forms take the entry status");
+        let cc = self.entry_or_current_cc(entry);
         let c1_raw = self.c1_value(c1_loc);
         let one = self.imm(1);
         let c1_bit = self.int(IntOp::And, c1_raw, one);

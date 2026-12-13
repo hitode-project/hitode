@@ -1,5 +1,6 @@
-//! Android Dynamic Performance Framework (ADPF) hint session for the guest
-//! execution and GPU owner threads.
+//! Android Dynamic Performance Framework (ADPF) hint session for the threads
+//! that produce the interactive frame: the guest execution owner, the GPU owner
+//! and guest computation workers, as `adv_sync::interactive` registers them.
 //!
 //! Reports each completed frame's real non-idle owner work duration once at the
 //! `Sys::complete_frame` boundary against a 60 Hz interactive target, without
@@ -268,8 +269,9 @@ mod android {
         api: Option<Api>,
         session: Option<NonNull<APerformanceHintSession>>,
         work_duration: Option<NonNull<AWorkDuration>>,
-        exec_tid: i32,
-        owner_tid: Option<i32>,
+        /// The registry generation and thread count the session holds.
+        generation: u64,
+        threads: usize,
         policy: HintPolicy,
     }
 
@@ -348,27 +350,20 @@ mod android {
     }
 
     impl PerformanceHint {
-        pub(crate) fn start(owner_tid: Option<i32>) -> Self {
-            let exec_tid = unsafe { libc::gettid() as i32 };
+        /// Opens a session over the registered interactive threads.
+        pub(crate) fn start() -> Self {
+            let (generation, tids) = adv_sync::interactive::threads();
             let Some(api) = Api::load() else {
-                return Self::inactive(exec_tid);
+                return Self::inactive();
             };
             let manager = unsafe { (api.get_manager)() };
-            if manager.is_null() {
-                return Self::inactive(exec_tid);
+            if manager.is_null() || tids.is_empty() {
+                return Self::inactive();
             }
-            let mut tids = [exec_tid, 0];
-            let count = match owner_tid.filter(|&t| t > 0 && t != exec_tid) {
-                Some(t) => {
-                    tids[1] = t;
-                    2
-                }
-                None => 1,
-            };
             let session =
-                unsafe { (api.create_session)(manager, tids.as_ptr(), count, TARGET_WORK_NS) };
+                unsafe { (api.create_session)(manager, tids.as_ptr(), tids.len(), TARGET_WORK_NS) };
             let Some(session) = NonNull::new(session) else {
-                return Self::inactive(exec_tid);
+                return Self::inactive();
             };
             if let Some(set_power) = api.set_prefer_power {
                 unsafe {
@@ -384,21 +379,21 @@ mod android {
                     api: Some(api),
                     session: Some(session),
                     work_duration,
-                    exec_tid,
-                    owner_tid: (count == 2).then_some(tids[1]),
+                    generation,
+                    threads: tids.len(),
                     policy: HintPolicy::new(),
                 }),
             }
         }
 
-        fn inactive(exec_tid: i32) -> Self {
+        fn inactive() -> Self {
             Self {
                 inner: Mutex::new(Inner {
                     api: None,
                     session: None,
                     work_duration: None,
-                    exec_tid,
-                    owner_tid: None,
+                    generation: 0,
+                    threads: 0,
                     policy: HintPolicy::new(),
                 }),
             }
@@ -409,34 +404,33 @@ mod android {
         }
 
         pub(crate) fn thread_count(&self) -> usize {
-            let guard = self.inner.lock().unwrap();
-            if guard.session.is_none() {
-                0
-            } else if guard.owner_tid.is_some() {
-                2
-            } else {
-                1
-            }
+            self.inner.lock().unwrap().threads
         }
 
-        pub(crate) fn attach_owner_tid(&self, owner_tid: Option<i32>) {
+        /// Follows threads that registered or left since the last call, and
+        /// reports whether the session's threads changed. The session keeps
+        /// its threads when `setThreads` is unavailable or fails.
+        pub(crate) fn refresh_threads(&self) -> bool {
             let mut guard = self.inner.lock().unwrap();
-            if guard.owner_tid.is_some() {
-                return;
+            if adv_sync::interactive::generation() == guard.generation {
+                return false;
             }
-            let Some(tid) = owner_tid.filter(|&t| t > 0 && t != guard.exec_tid) else {
-                return;
-            };
+            let (generation, tids) = adv_sync::interactive::threads();
+            if generation == guard.generation || tids.is_empty() {
+                return false;
+            }
             let (Some(api), Some(session)) = (&guard.api, guard.session) else {
-                return;
+                return false;
             };
             let Some(set_threads) = api.set_threads else {
-                return;
+                return false;
             };
-            let tids = [guard.exec_tid as libc::pid_t, tid as libc::pid_t];
-            if unsafe { set_threads(session.as_ptr(), tids.as_ptr(), tids.len()) } == 0 {
-                guard.owner_tid = Some(tid);
+            let changed = unsafe { set_threads(session.as_ptr(), tids.as_ptr(), tids.len()) } == 0;
+            if changed {
+                guard.generation = generation;
+                guard.threads = tids.len();
             }
+            changed
         }
 
         pub(crate) fn set_paused(&self, paused: bool) {

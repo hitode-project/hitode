@@ -1098,7 +1098,9 @@ fn emit<'a>(
             }
             e.cur_block_idx = b;
             e.cur_inst_idx = i;
-            e.guest_eip = if op.region_guard().is_some() {
+            e.guest_eip = if let Op::Aligned { pc, .. } = op {
+                pc
+            } else if op.region_guard().is_some() {
                 data.insts[i + 1..]
                     .iter()
                     .take(2)
@@ -2550,6 +2552,13 @@ impl<'a> Emitter<'a> {
             Op::PlainPage { addr, bytes, write } => self.plain_page(addr, bytes, write),
             Op::DomainGuard { kind, ordinal } => self.domain_guard(kind, ordinal),
             Op::PageCross { record, .. } => self.page_cross = Some(record),
+            Op::Aligned { addr, .. } => {
+                let fail = self.failure(self.region, ResidentCold::Alignment);
+                let address = self.gp(addr, T);
+                // NZCV may hold a flags value.
+                self.asm.emit(and_imm(W, T, address, 15));
+                self.asm.cbz(W, true, T, fail);
+            }
             Op::FrameDisjoint {
                 addr,
                 width,

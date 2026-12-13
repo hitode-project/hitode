@@ -1,7 +1,10 @@
 //! Semantic lowering shared by shader execution and emission.
 
 mod interface_members;
+mod slice;
 pub(crate) mod variant;
+
+pub(crate) use slice::slice;
 
 use super::*;
 use crate::shader::analysis::{Reflection, analyze};

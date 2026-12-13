@@ -81,6 +81,8 @@ fn params(func: &Func, at: &CpuState, memory: &mut Memory) -> Vec<u128> {
             Source::Eflags => u128::from(at.eflags),
             Source::X87Ip => u128::from(at.x87.ip),
             Source::X87Opcode => u128::from(at.x87.opcode),
+            Source::X87Status => u128::from(at.x87.status),
+            Source::X87C1 => u128::from(at.x87.status >> 9 & 1),
             Source::Xmm(i) => u128::from_le_bytes(at.xmm[i as usize]),
             Source::Mmx(i) => u128::from(at.mmx[i as usize]),
             Source::X87(i) => {
@@ -208,7 +210,9 @@ fn compare(code: &[u8], at: &CpuState, initialize: impl Fn(&mut Memory), fail: b
         Some(x87) => {
             assert_eq!(x87.top, cpu.x87.top() as u8);
             assert_eq!(x87.control, cpu.x87.control);
-            assert_eq!(x87.status, cpu.x87.status & !(0x3800 | 0x200));
+            // Bits other than TOP, C0-C3 and the assumed PE pass through.
+            let kept = !(0x3800 | 0x4700 | 0x20);
+            assert_eq!(cpu.x87.status & kept, at.x87.status & kept);
             if let Some(loc) = &x87.c1 {
                 assert_eq!(
                     eval::locate(loc, &run.values) != 0,
@@ -897,6 +901,76 @@ fn a_load_failure_after_a_store_keeps_rounding_metadata() {
     );
 }
 
+// spec: A64-OPT-6
+#[test]
+fn aligned_accesses_at_varying_addresses_test_their_alignment() {
+    // A table of 16-byte entries indexed by loaded words, as skinning
+    // loops read matrices.
+    let code = assemble(|a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.shl(eax, 4).unwrap();
+        a.movaps(xmm0, xmmword_ptr(ebx + eax)).unwrap();
+        a.addps(xmm0, xmm0).unwrap();
+        a.movups(xmmword_ptr(edi), xmm0).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 16).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(head).unwrap();
+        a.nop().unwrap();
+    });
+    let initialize = |m: &mut Memory| {
+        m.write(DATA, &[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+            .unwrap();
+        let table: Vec<u8> = (0..64u32)
+            .flat_map(|n| (1.0f32 + n as f32).to_le_bytes())
+            .collect();
+        m.write(DATA + 0x200, &table).unwrap();
+    };
+    let mut at = initial();
+    at.regs[3] = DATA + 0x200;
+    let built = differential(&code, &at, initialize);
+    assert_eq!(count(&built, |op| matches!(op, Op::Aligned { .. })), 1);
+    // Off its alignment the form leaves before the access, which faults
+    // on the ordinary path.
+    at.regs[3] = DATA + 0x208;
+    compare(&code, &at, initialize, true);
+}
+
+// spec: A64-OPT-2
+#[test]
+fn vectors_in_frame_slots_split_into_eight_byte_cells() {
+    // A mask kept on the stack, as skinning loops keep theirs, and a
+    // vector stored to a slot whose dwords read back on their own.
+    let code = assemble(|a| {
+        row(a, |a| {
+            a.movaps(xmm7, xmmword_ptr(esp + 0x10)).unwrap();
+            a.movups(xmm0, xmmword_ptr(esi)).unwrap();
+            a.andps(xmm0, xmm7).unwrap();
+            a.movups(xmmword_ptr(esp + 0x20), xmm0).unwrap();
+            a.mov(eax, dword_ptr(esp + 0x2c)).unwrap();
+            a.add(eax, dword_ptr(esp + 0x24)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.movups(xmm1, xmmword_ptr(esp + 0x20)).unwrap();
+            a.movups(xmmword_ptr(edi + 4), xmm1).unwrap();
+        })
+    });
+    let built = differential(&code, &initial(), |m| {
+        let data: Vec<u8> = (0..64u8).map(|n| n.wrapping_mul(37) | 1).collect();
+        m.write(DATA, &data).unwrap();
+        let mask: Vec<u8> = (0..16u8)
+            .map(|n| if n % 3 == 0 { 0 } else { 0xf7 })
+            .collect();
+        m.write(FRAME + 0x10, &mask).unwrap();
+    });
+    // Only the row's vector comes from memory each iteration.
+    assert_eq!(
+        count(&built, |op| matches!(op, Op::Load { width: 16, .. })),
+        1
+    );
+}
+
 // spec: A64-OPT-3
 #[test]
 fn nested_inline_frames_restore_the_callers_base_pointer() {
@@ -978,7 +1052,8 @@ fn rejects_unproved_modes_escaping_frames_and_unsupported_forms() {
     assert!(matches!(rejected(&control, &initial()), Reject::Mode(_)));
     let sse = assemble(|a| {
         row(a, |a| {
-            a.movapd(xmm0, xmmword_ptr(esi)).unwrap();
+            a.movq(xmm0, qword_ptr(esi)).unwrap();
+            a.cmpps(xmm0, xmm1, 0).unwrap();
             a.movq(qword_ptr(edi), xmm0).unwrap();
         })
     });
@@ -1356,7 +1431,7 @@ fn a_refused_instruction_on_a_cold_path_leaves_there() {
         });
         a.jmp(done).unwrap();
         a.set_label(&mut cold).unwrap();
-        a.movapd(xmm0, xmmword_ptr(esi)).unwrap();
+        a.cmpps(xmm0, xmm1, 0).unwrap();
         a.jmp(back).unwrap();
         a.set_label(&mut done).unwrap();
         a.nop().unwrap();

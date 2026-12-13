@@ -841,7 +841,6 @@ fn opt_fp_unary_neg_and_abs_flip_nan_sign_under_ah1() {
                     None,
                     None,
                 ],
-                status: 0x20,
                 c1: Some(Location::Constant(0)),
                 ip: Some(Location::Constant(0x1000)),
                 opcode: Some(Location::Constant(0)),

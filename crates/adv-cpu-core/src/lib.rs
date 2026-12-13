@@ -65,7 +65,7 @@ pub mod spin;
 pub use engine::{Engine, EngineCounters, EngineOptions, ProfileSample};
 pub use host_features::HostFeatures;
 pub use memory::{EXEC, Memory, PAGE_SIZE, READ, WRITE};
-pub use state::{IndirectBranch, IndirectBranchKind, X87Register, X87State};
+pub use state::{IndirectBranch, IndirectBranchKind, X87Pairs, X87Register, X87State};
 pub use timestamp::TSC_FREQ;
 pub use trap::ExecutionTrap;
 #[cfg(unix)]
@@ -89,12 +89,15 @@ pub struct CpuState {
     pub xmm: [[u8; 16]; 8],
     /// Native MMX cache of physical x87 significands. Pending writes are described
     /// by mmx_mode and materialized into x87 at executor/context boundaries.
+    /// Registers with a pending pair in `x87_pairs` have stale entries.
     pub mmx: [u64; 8],
     /// Deferred MMX entry (bit 0), EMMS (bit 1), tracked writes (bit 2),
     /// and written physical slots (bits 8–15).
     pub mmx_mode: u32,
     /// Canonical x87 state. Registers are physical R0–R7, independent of TOP.
     pub x87: X87State,
+    /// Pairs native x87 runs left pending in place of `x87.regs` entries.
+    pub x87_pairs: X87Pairs,
     /// Guest SSE control/status, including rounding, DAZ and FTZ.
     pub mxcsr: u32,
     pub segments: SegmentState,
@@ -168,6 +171,7 @@ impl Default for CpuState {
             mmx: [0; 8],
             mmx_mode: 0,
             x87: X87State::default(),
+            x87_pairs: X87Pairs::default(),
             mxcsr: 0x1f80,
             segments: SegmentState::default(),
             rep: None,

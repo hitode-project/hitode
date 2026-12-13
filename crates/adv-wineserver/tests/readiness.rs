@@ -128,8 +128,11 @@ fn readiness_wakes_and_remains_reported_until_drained() {
         let mut byte = [0];
         std::io::Read::read_exact(&mut reader, &mut byte).unwrap();
         assert_eq!(query(), 0);
+        // The level queries above may wake the watcher once more after the
+        // drain; that late hint clears on the next empty query.
+        while receiver.recv_timeout(Duration::from_millis(50)).is_ok() {}
+        assert_eq!(query(), 0);
         assert_eq!(hitode_server_ready(), 0);
-        while receiver.try_recv().is_ok() {}
         std::io::Write::write_all(&mut writer, b"y").unwrap();
         receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_ne!(hitode_server_ready(), 0);

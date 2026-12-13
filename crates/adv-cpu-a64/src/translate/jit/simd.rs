@@ -401,6 +401,11 @@ impl Translator<'_> {
         // A register it also writes is only published once written.
         let (reads, writes) = simd.footprint();
         let loads = reads as u8 & !self.vector.mmx;
+        if loads & writes as u8 != 0 {
+            // Their MMX cache is read as it stands.
+            self.cpu();
+            self.commit_pairs(loads & writes as u8);
+        }
         self.aliased |= loads & writes as u8;
         for n in 0..8 {
             if loads & !writes as u8 & 1 << n != 0 {
@@ -1638,12 +1643,35 @@ impl Translator<'_> {
         self.canonicalize();
         let data = self.register(simd.dst);
         let mask = self.register(simd.src);
-        let slow = self.leave_for_event(runtime::Event::CheckedAccess);
         let guest = Reg::new(7);
+        let width = u32::from(simd.width);
+        let (bytes, done) = (self.asm.label(), self.asm.label());
+        let general = self.asm.label();
         self.emit(mov(W, guest, address));
+        if self.computation {
+            // Admission proved every byte writable in the worker's alias.
+            self.emit(mov(X, super::X2, self.data_view()));
+            self.mask_store(data, mask, width, guest, bytes, done);
+            self.asm.bind(done);
+            return;
+        }
+        let slow = self.leave_for_event(runtime::Event::CheckedAccess);
         *self.uses_permissions = true;
+        // Within one code line, and so one page, a single check covers
+        // every byte, selected or not. NZCV holds guest flags.
+        self.emit_all(&[
+            and_imm(W, X16, guest, 63),
+            add_imm(W, X16, X16, width - 1, false),
+        ]);
+        self.asm.tbz(true, X16, 6, general);
+        self.checked_base(guest, true, false, super::X2, slow);
+        self.checked_alias(guest, true, false, slow);
+        self.emit(ldr(X, super::X2, RUNTIME, runtime::ALIAS));
+        self.mask_store(data, mask, width, guest, bytes, done);
+        self.asm.b(done);
         // Check every selected byte before any store; unselected bytes are untouched.
-        for lane in 0..u32::from(simd.width) {
+        self.asm.bind(general);
+        for lane in 0..width {
             let skip = self.asm.label();
             self.emit(vumov(0, X6, mask, lane));
             self.asm.tbz(false, X6, 7, skip);
@@ -1654,7 +1682,75 @@ impl Translator<'_> {
             self.asm.bind(skip);
         }
         self.emit(ldr(X, super::X2, RUNTIME, runtime::ALIAS));
-        for lane in 0..u32::from(simd.width) {
+        self.asm.b(bytes);
+        self.asm.bind(done);
+    }
+
+    /// Stores the bytes of `data` that `mask` selects at guest `guest`
+    /// through the view in x2: leading runs of whole words at once, branching
+    /// to `done`, and other masks byte by byte from `bytes`, falling through.
+    fn mask_store(
+        &mut self,
+        data: VReg,
+        mask: VReg,
+        width: u32,
+        guest: Reg,
+        bytes: Label,
+        done: Label,
+    ) {
+        // x17 the selected bytes as bits, as `pmovmskb` forms them.
+        self.emit_all(&[
+            movz(X, X6, 0x4081, 0),
+            movk(X, X6, 0x1020, 16),
+            movk(X, X6, 0x0408, 32),
+            movk(X, X6, 0x0002, 48),
+        ]);
+        for lane in 0..width / 8 {
+            self.emit_all(&[
+                vumov(3, X16, mask, lane),
+                and_imm(X, X16, X16, 0x8080808080808080),
+                mul(X, X16, X16, X6),
+                lsr_imm(X, X16, X16, 56),
+            ]);
+            if lane == 0 {
+                self.emit(mov(W, X17, X16));
+            } else {
+                self.emit(orr(W, X17, X17, X16, Shift::Lsl, 8));
+            }
+        }
+        // Leading runs of whole selected words store at once.
+        let runs: &[(u32, &[VMem])] = if width == 16 {
+            &[
+                (0xffff, &[VMem::Q]),
+                (0x0fff, &[VMem::D, VMem::S]),
+                (0x00ff, &[VMem::D]),
+                (0x000f, &[VMem::S]),
+            ]
+        } else {
+            &[(0xff, &[VMem::D]), (0x0f, &[VMem::S])]
+        };
+        for &(bits, parts) in runs {
+            let next = self.asm.label();
+            self.emit(eor_imm(W, X16, X17, u64::from(bits)));
+            self.asm.cbz(W, true, X16, next);
+            let mut offset = 0;
+            for &part in parts {
+                if offset == 0 {
+                    self.site();
+                    self.emit(vstr_reg(part, data, super::X2, guest));
+                } else {
+                    // The word past the first eight bytes: lane 2 of the data.
+                    self.emit_all(&[vumov(2, X6, data, 2), add_imm(W, X16, guest, offset, false)]);
+                    self.site();
+                    self.emit(str_reg(W, X6, super::X2, X16, false));
+                }
+                offset += part.bytes();
+            }
+            self.asm.b(done);
+            self.asm.bind(next);
+        }
+        self.asm.bind(bytes);
+        for lane in 0..width {
             let skip = self.asm.label();
             self.emit(vumov(0, X6, mask, lane));
             self.asm.tbz(false, X6, 7, skip);
@@ -2810,6 +2906,7 @@ impl Translator<'_> {
     fn mmx_aliased(&mut self, n: u8) {
         self.aliased |= 1 << n;
         self.cpu();
+        self.commit_pairs(1 << n);
         let mut owner_alias = self.tier1;
         #[cfg(native)]
         {
@@ -3096,6 +3193,15 @@ impl Translator<'_> {
             self.emit(add_imm(X, super::X4, super::X3, x87, false));
             self.emit(vstr(VMem::D, v, super::X4, 0));
             self.emit(strh(super::X0, super::X4, 8));
+        }
+        if dirty & 0xff != 0 && self.x87_stubs().is_some() {
+            // The MMX value replaces any pair an x87 run left pending.
+            self.emit_all(&[
+                movz(W, super::X4, dirty & 0xff, 0),
+                ldr(W, super::X0, super::X3, runtime::X87_PENDING),
+                bic(W, super::X0, super::X0, super::X4, Shift::Lsl, 0),
+                str(W, super::X0, super::X3, runtime::X87_PENDING),
+            ]);
         }
         if dirty >> 8 != 0 {
             self.emit(add_imm(X, super::X4, super::X3, runtime::XMM, false));

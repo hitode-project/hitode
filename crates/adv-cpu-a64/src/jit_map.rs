@@ -5,6 +5,8 @@
 //! `insn-{pid}.tsv` rows with the guest instruction and [`Part`] of every
 //! stretch of a unit; and `code-{pid}.bin`, the units' code as placed (before
 //! links are patched), concatenated in `jit-{pid}.tsv` row order.
+//! Rows are buffered, so writing them costs the translating thread no
+//! system call per unit; each run report flushes them.
 //! `opt-{pid}.tsv` follows each hot loop from its promotion to the stage
 //! that refused it or to its installed optimized form, and records resident
 //! cold exits at powers of two and probation demotions. Resident forms count
@@ -16,7 +18,7 @@
 #![cfg_attr(not(native), allow(dead_code))]
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -231,7 +233,12 @@ pub(crate) fn record(
     let _ = files.2.write_all(&code);
 }
 
-type Files = Mutex<(File, File, File, File)>;
+type Files = Mutex<(
+    BufWriter<File>,
+    BufWriter<File>,
+    BufWriter<File>,
+    BufWriter<File>,
+)>;
 
 fn files() -> Option<&'static Files> {
     static MAP: OnceLock<Option<Files>> = OnceLock::new();
@@ -240,6 +247,7 @@ fn files() -> Option<&'static Files> {
         let pid = std::process::id();
         let create = |name: &str, extension: &str| {
             File::create(directory.join(format!("{name}-{pid}.{extension}")))
+                .map(|file| BufWriter::with_capacity(1 << 20, file))
         };
         match std::fs::create_dir_all(&directory).and_then(|_| {
             Ok((
@@ -249,7 +257,18 @@ fn files() -> Option<&'static Files> {
                 create("opt", "tsv")?,
             ))
         }) {
-            Ok(files) => Some(Mutex::new(files)),
+            Ok(files) => {
+                unsafe extern "C" {
+                    fn atexit(callback: extern "C" fn()) -> i32;
+                }
+                extern "C" fn flush_at_exit() {
+                    flush();
+                }
+                // SAFETY: the callback only flushes the files this map owns.
+                // Statics are never dropped, so exits without a report flush here.
+                unsafe { atexit(flush_at_exit) };
+                Some(Mutex::new(files))
+            }
             Err(error) => {
                 eprintln!("warning: JIT address map disabled: {error}");
                 None
@@ -261,6 +280,17 @@ fn files() -> Option<&'static Files> {
 
 pub(crate) fn enabled() -> bool {
     files().is_some()
+}
+
+/// Writes the buffered rows out, so the files are whole up to now.
+pub(crate) fn flush() {
+    if let Some(files) = files() {
+        let mut files = files.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _ = files.0.flush();
+        let _ = files.1.flush();
+        let _ = files.2.flush();
+        let _ = files.3.flush();
+    }
 }
 
 /// An `opt-{pid}.tsv` row: Unix ns, computation entry, then `outcome`: the

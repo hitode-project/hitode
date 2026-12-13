@@ -60,6 +60,70 @@ impl X87Register {
     }
 }
 
+/// Exact binary64 pairs that native x87 runs publish in place of the
+/// extended encoding. A pending register's pair is its value: its `regs`
+/// entry and MMX alias are stale until `CpuState::commit_mmx`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct X87Pairs {
+    /// Physical registers R0–R7: the high lane's bits, then the low lane's.
+    pub pairs: [[u64; 2]; 8],
+    /// Physical registers whose pair is pending.
+    pub pending: u32,
+}
+
+impl PartialEq for X87Pairs {
+    /// Only pending pairs are state.
+    fn eq(&self, other: &Self) -> bool {
+        self.pending == other.pending
+            && (0..8).all(|n| self.pending & (1 << n) == 0 || self.pairs[n] == other.pairs[n])
+    }
+}
+
+impl Eq for X87Pairs {}
+
+impl X87Pairs {
+    /// The extended encoding of the exact sum of a pair: a signed zero, an
+    /// infinity in the high lane, or a normal value whose low lane is at
+    /// most half an ulp of the high lane and fits a 64-bit significand.
+    pub fn extended(pair: [u64; 2]) -> X87Register {
+        let [hi, lo] = pair;
+        let sign = ((hi >> 63) as u16) << 15;
+        if hi << 1 == 0 {
+            return X87Register::from_parts(0, sign);
+        }
+        if (hi >> 52) & 0x7ff == 0x7ff {
+            return X87Register::from_parts(1 << 63, sign | 0x7fff);
+        }
+        // Each lane as a signed integer times a power of two.
+        let parts = |bits: u64| -> (i128, i32) {
+            let exponent = ((bits >> 52) & 0x7ff) as i32;
+            let fraction = bits & ((1 << 52) - 1);
+            let (m, e) = if exponent == 0 {
+                (fraction, -1074)
+            } else {
+                (fraction | 1 << 52, exponent - 1075)
+            };
+            let m = i128::from(m);
+            (if bits >> 63 != 0 { -m } else { m }, e)
+        };
+        let (mh, eh) = parts(hi);
+        let base = eh - 64;
+        let mut sum = mh << 64;
+        if lo << 1 != 0 {
+            let (ml, el) = parts(lo);
+            // A pair holds an extended value: the low lane's last bit is at
+            // most 63 bits below the high lane's first.
+            sum += ml << (el - base);
+        }
+        let magnitude = sum.unsigned_abs();
+        let top = 127 - magnitude.leading_zeros() as i32;
+        let significand = (magnitude >> (top - 63)) as u64;
+        let exponent = (base + top + 16383) as u16;
+        X87Register::from_parts(significand, sign | exponent)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct X87State {
@@ -181,6 +245,7 @@ impl CpuState {
     /// Materialize deferred native MMX changes at an executor/context boundary.
     /// Integer/SSE native region dispatch does not copy any floating registers.
     pub fn commit_mmx(&mut self) {
+        self.commit_pairs();
         let mode = self.mmx_mode;
         if mode & 1 != 0 {
             let written = (mode >> 8) & 0xff;
@@ -198,9 +263,89 @@ impl CpuState {
         }
         self.mmx_mode = 0;
     }
+    /// Write pending x87 pairs to their registers and MMX aliases.
+    pub fn commit_pairs(&mut self) {
+        let mut pending = self.x87_pairs.pending;
+        while pending != 0 {
+            let n = pending.trailing_zeros() as usize;
+            let value = X87Pairs::extended(self.x87_pairs.pairs[n]);
+            self.x87.regs[n] = value;
+            self.mmx[n] = value.significand();
+            pending &= pending - 1;
+        }
+        self.x87_pairs.pending = 0;
+    }
+    /// Physical register `n` as it stands, pending pair included.
+    pub fn x87_register(&self, n: usize) -> X87Register {
+        if self.x87_pairs.pending & (1 << n) != 0 {
+            X87Pairs::extended(self.x87_pairs.pairs[n])
+        } else {
+            self.x87.regs[n]
+        }
+    }
+    /// MMX register `n` as it stands, pending pair included.
+    pub fn mmx_register(&self, n: usize) -> u64 {
+        if self.x87_pairs.pending & (1 << n) != 0 {
+            X87Pairs::extended(self.x87_pairs.pairs[n]).significand()
+        } else {
+            self.mmx[n]
+        }
+    }
+    /// Replaces the whole x87 state: pending pairs and MMX writes give way.
+    pub fn replace_x87(&mut self, x87: &X87State) {
+        self.x87.clone_from(x87);
+        self.mmx_mode = 0;
+        self.x87_pairs.pending = 0;
+        self.mmx = self.x87.regs.map(X87Register::significand);
+    }
     /// Refresh the native MMX cache after restoring or editing canonical x87 state.
     pub fn refresh_mmx(&mut self) {
         self.commit_mmx();
         self.mmx = self.x87.regs.map(X87Register::significand);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{X87Pairs, X87Register};
+    use crate::CpuState;
+
+    #[test]
+    fn pairs_convert_to_their_exact_extended_sum() {
+        let bits = f64::to_bits;
+        let cases = [
+            ([bits(1.0), 0], X87Register::from_parts(1 << 63, 0x3fff)),
+            ([bits(-0.0), 0], X87Register::from_parts(0, 0x8000)),
+            (
+                [bits(f64::NEG_INFINITY), 0],
+                X87Register::from_parts(1 << 63, 0xffff),
+            ),
+            // The low lane fills the significand's last eleven bits.
+            (
+                [bits(1.0), bits(2f64.powi(-60))],
+                X87Register::from_parts(1 << 63 | 1 << 3, 0x3fff),
+            ),
+            // Below a power of two the exponent drops.
+            (
+                [bits(-1.0), bits(2f64.powi(-64))],
+                X87Register::from_parts(u64::MAX, 0xbffe),
+            ),
+        ];
+        for (pair, expected) in cases {
+            assert_eq!(X87Pairs::extended(pair), expected, "{pair:x?}");
+        }
+    }
+
+    #[test]
+    fn commit_writes_pending_pairs_and_their_mmx_aliases() {
+        let mut cpu = CpuState::default();
+        cpu.x87_pairs.pairs[3] = [f64::to_bits(2.5), 0];
+        cpu.x87_pairs.pending = 1 << 3;
+        let value = X87Register::from_parts(0xa000_0000_0000_0000, 0x4000);
+        assert_eq!(cpu.x87_register(3), value);
+        assert_eq!(cpu.mmx_register(3), value.significand());
+        cpu.commit_mmx();
+        assert_eq!((cpu.x87.regs[3], cpu.mmx[3]), (value, value.significand()));
+        assert_eq!(cpu.x87_pairs.pending, 0);
     }
 }

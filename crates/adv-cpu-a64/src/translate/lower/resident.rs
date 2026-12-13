@@ -11,6 +11,7 @@ pub(crate) enum ResidentCold {
     PageCross,
     FrameDisjoint,
     Division,
+    Alignment,
 }
 
 #[cfg(native)]
@@ -23,6 +24,7 @@ impl ResidentCold {
             n if n == ResidentCold::PageCross as u64 => ResidentCold::PageCross,
             n if n == ResidentCold::FrameDisjoint as u64 => ResidentCold::FrameDisjoint,
             n if n == ResidentCold::Division as u64 => ResidentCold::Division,
+            n if n == ResidentCold::Alignment as u64 => ResidentCold::Alignment,
             _ => unreachable!("resident cold reason"),
         };
         Some((detail as u32, reason))

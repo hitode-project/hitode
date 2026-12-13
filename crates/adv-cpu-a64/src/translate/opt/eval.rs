@@ -1090,6 +1090,12 @@ fn step(
         }
         // The host address of guest memory is the guest address itself.
         Op::Host(addr) => get(addr) & 0xffff_ffff,
+        Op::Aligned { addr, .. } => {
+            if get(addr) & 15 != 0 {
+                return None;
+            }
+            0
+        }
         Op::FrameLoad { ty, base, offset } => {
             let mut bytes = [0u8; 16];
             let width = if ty == Type::I32 { 4 } else { 8 };

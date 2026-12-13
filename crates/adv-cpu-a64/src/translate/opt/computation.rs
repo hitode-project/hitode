@@ -41,6 +41,10 @@ enum Expr {
     Mul(ExprId, ExprId),
     Neg(ExprId),
     SignTrip(ExprId, u32),
+    /// An invariant shifted right or masked: trip counts such as
+    /// `len >> 2` and `len & 3`.
+    Shr(ExprId, u32),
+    And(ExprId, u32),
 }
 
 // An affine sum in the guest's modulo-2^32 address arithmetic. Coefficients
@@ -604,8 +608,11 @@ impl Builder<'_> {
     /// The largest value of a constant plus nonnegative multiples of
     /// bounded variables, if it fits a dword.
     fn bound(&self, form: &Form) -> Option<u32> {
-        let Expr::Constant(mut max) = self.exprs[form.base] else {
-            return None;
+        let mut max = match self.exprs[form.base] {
+            Expr::Constant(max) => max,
+            Expr::Shr(_, n) => u32::MAX >> n,
+            Expr::And(_, mask) => mask,
+            _ => return None,
         };
         for &(var, k) in &form.terms {
             let (Var::Bounded(m), Expr::Constant(k)) = (&self.vars[var], self.exprs[k]) else {
@@ -882,16 +889,38 @@ impl Builder<'_> {
             Alu::Add => self.plus(a, b),
             Alu::Sub => self.minus(a, b),
             Alu::Xor if a == b => self.form(self.zero),
-            // a & b <= min(a, b) and a | b <= a + b for unsigned values.
-            Alu::And
-                if self.bound(&a).or(self.bound(&b)).is_some()
-                    && a.invariant().zip(b.invariant()).is_none() =>
-            {
-                let max = match (self.bound(&a), self.bound(&b)) {
-                    (Some(x), Some(y)) => x.min(y),
-                    (x, y) => x.or(y)?,
+            // Invariant masks stay expressions outside row proofs, whose row
+            // entries evaluate only the original ones; a & b <= min(a, b) and
+            // a | b <= a + b for unsigned values.
+            Alu::And => {
+                let folded = match (a.invariant(), b.invariant()) {
+                    (Some(x), Some(y)) => match (self.exprs[x], self.exprs[y]) {
+                        (Expr::Constant(x), Expr::Constant(y)) => Some(self.imm(x & y)),
+                        (_, Expr::Constant(mask)) | (Expr::Constant(mask), _)
+                            if self.rows.is_none() =>
+                        {
+                            let value = if matches!(self.exprs[y], Expr::Constant(_)) {
+                                x
+                            } else {
+                                y
+                            };
+                            let id = self.expr(Expr::And(value, mask));
+                            Some(self.form(id))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
                 };
-                self.bounded(max)
+                match folded {
+                    Some(value) => value,
+                    None => {
+                        let max = match (self.bound(&a), self.bound(&b)) {
+                            (Some(x), Some(y)) => x.min(y),
+                            (x, y) => x.or(y)?,
+                        };
+                        self.bounded(max)
+                    }
+                }
             }
             Alu::Or if a.invariant().zip(b.invariant()).is_none() => {
                 let max = self.bound(&a)?.checked_add(self.bound(&b)?)?;
@@ -904,7 +933,6 @@ impl Builder<'_> {
                     return None;
                 };
                 self.imm(match op {
-                    Alu::And => a & b,
                     Alu::Or => a | b,
                     Alu::Xor => a ^ b,
                     _ => return None,
@@ -1034,12 +1062,28 @@ impl Builder<'_> {
                         let k = self.constant(1u32 << n);
                         Some(self.scale(a, k))
                     }
+                    // Row entries evaluate only the original expressions.
+                    (ShiftKind::Shr, Some(a), Some(n))
+                        if n != 0 && a.invariant().is_some() && self.rows.is_none() =>
+                    {
+                        Some(match self.exprs[a.base] {
+                            Expr::Constant(c) => self.imm(c >> n),
+                            _ => {
+                                let id = self.expr(Expr::Shr(a.base, n));
+                                self.form(id)
+                            }
+                        })
+                    }
                     (ShiftKind::Shr, a, Some(n)) if n != 0 => {
                         let max = a.and_then(|a| self.bound(&a)).unwrap_or(u32::MAX);
                         Some(self.bounded(max >> n))
                     }
                     _ => None,
                 };
+                // A nonzero count sets ZF from the result.
+                if count.is_some_and(|n| n != 0) {
+                    state.test = value.clone().map(Test::Zero);
+                }
                 self.put(state, dst, value, record)?;
             }
             Op::Cdq => {
@@ -1171,7 +1215,17 @@ impl Builder<'_> {
                 let addr = self.address(state, mem)?;
                 self.read(state, addr, 8, record);
             }
-            Op::Simd(s) if s.kind != Kind::MaskMove => {
+            // A masked store writes some of its bytes: taking all of them
+            // keeps every disjointness check conservative. Frames keep
+            // their slots exact.
+            Op::Simd(s) if s.kind == Kind::MaskMove => {
+                let addr = self.address(state, s.mem)?;
+                if self.frame_offset(&addr).is_some() {
+                    return None;
+                }
+                self.write(state, addr, s.width, None, record);
+            }
+            Op::Simd(s) => {
                 if s.memory() {
                     let addr = self.address(state, s.mem)?;
                     if s.aligned && self.rows.is_some() {
@@ -1956,6 +2010,8 @@ fn observe_expr(exprs: &[Expr], regs: &[u32; 8], id: ExprId) -> Option<u32> {
             Expr::Mul(a, b) => values[a].zip(values[b]).map(|(a, b)| a.wrapping_mul(b)),
             Expr::Neg(a) => values[a].map(u32::wrapping_neg),
             Expr::SignTrip(a, shift) => values[a].map(|a| sign_trip(a, shift)),
+            Expr::Shr(a, n) => values[a].map(|a| a >> n),
+            Expr::And(a, mask) => values[a].map(|a| a & mask),
         };
         values.push(value);
     }
@@ -2891,6 +2947,8 @@ impl Proof {
                 .wrapping_mul(self.value(b, cpu, scratch, read)?),
             Expr::Neg(a) => self.value(a, cpu, scratch, read)?.wrapping_neg(),
             Expr::SignTrip(a, shift) => sign_trip(self.value(a, cpu, scratch, read)?, shift),
+            Expr::Shr(a, n) => self.value(a, cpu, scratch, read)? >> n,
+            Expr::And(a, mask) => self.value(a, cpu, scratch, read)? & mask,
         };
         scratch.values[id] = Some(value);
         Some(value)
@@ -3307,6 +3365,35 @@ pub(crate) mod tests {
                 .is_none_or(|proof| proof.evaluate(&cpu, &mut scratch, read).is_none()),
             "a sign-extended index is unbounded"
         );
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn bounds_a_masked_invariant_masked_again() {
+        let proof = Proof::build(&trace(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.mov(ebx, edx).unwrap();
+            a.and(ebx, 7).unwrap();
+            a.and(ebx, esi).unwrap();
+            a.mov(byte_ptr(ecx + ebx), al).unwrap();
+            a.add(ecx, 1).unwrap();
+            a.sub(dword_ptr(esp + 8), 1).unwrap();
+            a.jne(top).unwrap();
+            a.int3().unwrap();
+        }))
+        .expect("masked offset proof");
+        let mut cpu = CpuState::default();
+        cpu.regs[1] = OUTPUT;
+        cpu.regs[2] = 0x1234_5677;
+        cpu.regs[4] = FRAME;
+        cpu.regs[6] = u32::MAX;
+        let mut scratch = Evaluation::default();
+        let ranges = proof
+            .evaluate(&cpu, &mut scratch, |addr| (addr == FRAME + 8).then_some(3))
+            .unwrap();
+        // Three bytes at offsets of at most seven.
+        assert!(ranges.contains(&range(OUTPUT, 3 + 7, true)));
     }
 
     // spec: A64-TR-9

@@ -283,7 +283,10 @@ fn typed(func: &Func, op: &Op) -> bool {
         | Op::SseSqrt { a, .. }
         | Op::SseConvert { a, .. } => is(a, Type::V128),
         Op::FpValidate { values, .. } => values.into_iter().flatten().all(|v| is(v, Type::F64)),
-        Op::Load { addr, .. } | Op::Store { addr, .. } | Op::Host(addr) => is(addr, Type::I32),
+        Op::Load { addr, .. }
+        | Op::Store { addr, .. }
+        | Op::Host(addr)
+        | Op::Aligned { addr, .. } => is(addr, Type::I32),
         Op::FrameLoad { ty, base, .. } => (int_ty(ty) || ty == Type::F64) && is(base, Type::I64),
         Op::FrameStore { base, value, .. } => {
             (int(value) || is(value, Type::F64)) && is(base, Type::I64)
@@ -486,7 +489,6 @@ mod tests {
                 valid: 0,
                 control: 0x27f,
                 stack: [None; 8],
-                status: 0x20,
                 c1: Some(Location::Constant(0)),
                 ip: Some(Location::Constant(0)),
                 opcode: Some(Location::Constant(0)),
