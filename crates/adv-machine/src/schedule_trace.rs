@@ -10,12 +10,32 @@
 //! compute_round: offered contexts, scope wall ns, admitted contexts.
 //! Lease-to-collect includes queueing and completion delivery, not worker CPU time.
 //! frame: completed guest-frame serial (not a shell observation or scanout),
-//! owner work ns, frame period ns.
+//! owner work ns, frame period ns. frame_host (macOS, after each frame): the
+//! owner thread's retired host instructions and cycles since it started, 0.
+//! Their per-frame deltas do not depend on host load, core type or frequency.
 //! poll_idle: guest µs to the round's deadline (u64::MAX for none), 1 if every ready context
 //! settled (PROC-CLOCK-5) else 0 (quiet round). host_wait (stamped at its end):
 //! requested ns, waited ns, 1 if signaled. input: message, wparam, lparam.
 use std::io::{self, Write};
 use std::time::Instant;
+
+/// The calling thread's retired instructions and cycles.
+#[cfg(target_os = "macos")]
+fn thread_counts() -> Option<(u64, u64)> {
+    unsafe extern "C" {
+        // libsystem_kernel; kind 1 fills instructions then cycles.
+        fn thread_selfcounts(kind: i32, counts: *mut u64, size: usize) -> i32;
+    }
+    let mut counts = [0u64; 2];
+    // SAFETY: the buffer holds the two counters kind 1 writes.
+    (unsafe { thread_selfcounts(1, counts.as_mut_ptr(), size_of_val(&counts)) } == 0)
+        .then_some((counts[0], counts[1]))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn thread_counts() -> Option<(u64, u64)> {
+    None
+}
 
 #[derive(Default)]
 pub struct ScheduleTrace {
@@ -39,6 +59,13 @@ impl ScheduleTrace {
 
     pub fn enabled(&self) -> bool {
         self.sink.is_some()
+    }
+
+    /// Records the calling thread's retired instructions and cycles.
+    pub fn host_counts(&mut self, context: u32) {
+        if let Some((instructions, cycles)) = self.sink.is_some().then(thread_counts).flatten() {
+            self.event("frame_host", context, instructions, cycles, 0);
+        }
     }
 
     pub fn event(&mut self, kind: &str, context: u32, a: u64, b: u64, c: u64) {
@@ -79,5 +106,17 @@ impl ScheduleTrace {
             sink.flush()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn thread_counts_grow_with_work() {
+        let (instructions, cycles) = super::thread_counts().unwrap();
+        let sum = (0..100_000u64).fold(0u64, |a, n| std::hint::black_box(a ^ n));
+        std::hint::black_box(sum);
+        let (later, later_cycles) = super::thread_counts().unwrap();
+        assert!(later - instructions >= 100_000 && later_cycles > cycles);
     }
 }

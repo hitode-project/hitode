@@ -56,6 +56,7 @@ Authored fixtures and generators for one area:
 |---|---|---|
 | Uneven animation intervals, slow Ctrl skip, long first start | `play_session.py --wine <dist> --binary <runner> --exe <exe> --schedule <schedule> --output <run> --frame-budget` | Summarizes presentation runs, load boundaries and Ctrl commits per second. `--frame-budget` reads the clock twice per host call, so leave it off when timing startup. |
 | Slow, stuttering or slow skipping in a game | The attribution workflow below | |
+| Comparing two builds on a busy machine | `frame_host.py <schedule> --from-s A --to-s B --one-period` on a `--schedule-profile` trace (macOS) | Owner-thread host instructions per guest frame do not depend on load, core type or frequency. Compare instructions, not time. |
 | Heap allocation cost | `heap_service` example in `adv-os` | `large` and `metadata` select other workloads. |
 | Slow D3D9 system memory texture upload | `benchmark_update_texture` in `adv-dx`, run with `--ignored` | Semantic tests sit beside it. |
 | Wait precision | `wait_precision` example in `adv-sync` | `--no-time-skip` checks the Ctrl policy. |
