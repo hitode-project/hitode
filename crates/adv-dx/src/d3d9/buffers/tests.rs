@@ -286,6 +286,15 @@ fn index_decode_preserves_signed_base_and_observes_guest_writes_without_reusing_
     assert!(decode_indices(&env, 0x550000, 101, 3, 1, 2, -1).is_err());
     assert!(decode_indices(&env, 0x550000, 101, 3, 1, 3, -4).is_err());
     assert!(decode_indices(&env, 0xffff_fffe, 102, 3, 0, 4, 0).is_err());
+    let wide: Vec<u8> = [5u32, 0x10, 7]
+        .iter()
+        .flat_map(|n| n.to_le_bytes())
+        .collect();
+    env.cpu.write(0x550100, &wide).unwrap();
+    assert_eq!(
+        decode_indices(&env, 0x550100, 102, 3, 5, 12, 2).unwrap(),
+        [7, 18, 9]
+    );
 }
 
 #[test]

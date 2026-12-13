@@ -778,13 +778,14 @@ fn decode_indices(
         .checked_add(vertices)
         .filter(|_| vertices > 0)
         .ok_or(INVALID)?;
+    let mut raw = vec![0; bytes as usize];
+    env.cpu.read(data, &mut raw).map_err(|_| INVALID)?;
     let mut indices = Vec::with_capacity(count as usize);
-    for ordinal in 0..count {
-        let at = data + ordinal * width;
-        let index = if width == 2 {
-            u32::from(env.cpu.read_u16(at).map_err(|_| INVALID)?)
-        } else {
-            env.cpu.read_u32(at).map_err(|_| INVALID)?
+    for word in raw.chunks_exact(width as usize) {
+        let index = match *word {
+            [a, b] => u32::from(u16::from_le_bytes([a, b])),
+            [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
+            _ => unreachable!("index widths are two or four bytes"),
         };
         if index < minimum || index >= end || index > 0x000f_ffff {
             return Err(INVALID);
