@@ -394,6 +394,29 @@ async fn call_activity(
         .map_err(|e| e.to_string())?
 }
 
+/// Whether the device is a Samsung, whose Bluetooth S Pen can send air
+/// actions: the pause menu offers them only there.
+pub(crate) fn is_samsung() -> bool {
+    let activity = ACTIVITY.lock().unwrap();
+    let Some((vm, activity)) = activity.as_ref() else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    match env
+        .call_method(activity, "isSamsung", "()Z", &[])
+        .and_then(|v| v.z())
+    {
+        Ok(samsung) => samsung,
+        Err(error) => {
+            log::error!("isSamsung: {error}");
+            clear_jni_exception(&mut env, "isSamsung");
+            false
+        }
+    }
+}
+
 /// Shows the trackpad cursor at a point of the game surface, in pixels, or
 /// hides it. Runs on the UI thread, which the JVM already attached.
 pub(crate) fn set_cursor(point: Option<(f32, f32)>, style: adv_shell::mobile::CursorStyle) {
@@ -707,6 +730,40 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativePen(
     buttons: jint,
 ) {
     crate::game::pen(action, x, y, eraser != 0, buttons);
+}
+
+/// A Bluetooth S Pen air action (AND-APP-14), in the order of
+/// `res/xml/spen_remote_actions.xml`: click, double click, swipe up, down,
+/// left and right, then a clockwise and a counterclockwise circle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeSpenAction(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    action: jint,
+) {
+    const KINDS: [&str; 8] = [
+        "air-click",
+        "air-double",
+        "air-up",
+        "air-down",
+        "air-left",
+        "air-right",
+        "air-cw",
+        "air-ccw",
+    ];
+    let (Some(app), Some(kind)) = (
+        APP.get(),
+        usize::try_from(action).ok().and_then(|i| KINDS.get(i)),
+    ) else {
+        return;
+    };
+    // A click lets go of a locked skip and goes no further, as a touch does.
+    if *kind == "air-click" && crate::ctrl_lock::take() {
+        crate::game::lock_ctrl(false);
+        crate::ctrl_lock::unlocked(app);
+        return;
+    }
+    crate::mobile_view::pen_shortcut(app, kind);
 }
 
 #[unsafe(no_mangle)]

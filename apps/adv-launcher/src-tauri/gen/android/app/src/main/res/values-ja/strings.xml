@@ -1,0 +1,10 @@
+<resources>
+    <string name="spen_air_click">クリックのショートカット</string>
+    <string name="spen_air_double_click">ダブルクリックのショートカット</string>
+    <string name="spen_air_swipe_up">上スワイプのショートカット</string>
+    <string name="spen_air_swipe_down">下スワイプのショートカット</string>
+    <string name="spen_air_swipe_left">左スワイプのショートカット</string>
+    <string name="spen_air_swipe_right">右スワイプのショートカット</string>
+    <string name="spen_air_circle_cw">時計回りのショートカット</string>
+    <string name="spen_air_circle_ccw">反時計回りのショートカット</string>
+</resources>

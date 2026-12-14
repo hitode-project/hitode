@@ -1,0 +1,10 @@
+<resources>
+    <string name="spen_air_click">单击快捷键</string>
+    <string name="spen_air_double_click">双击快捷键</string>
+    <string name="spen_air_swipe_up">上挥快捷键</string>
+    <string name="spen_air_swipe_down">下挥快捷键</string>
+    <string name="spen_air_swipe_left">左挥快捷键</string>
+    <string name="spen_air_swipe_right">右挥快捷键</string>
+    <string name="spen_air_circle_cw">顺时针画圈快捷键</string>
+    <string name="spen_air_circle_ccw">逆时针画圈快捷键</string>
+</resources>

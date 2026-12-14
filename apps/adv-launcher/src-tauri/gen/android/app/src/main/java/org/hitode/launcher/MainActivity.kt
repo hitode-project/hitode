@@ -20,6 +20,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
@@ -53,6 +54,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+
+/** The air actions res/xml/spen_remote_actions.xml declares, on KEYCODE_BUTTON_1 onwards. */
+private const val SPEN_AIR_ACTIONS = 8
 
 @Keep
 class MainActivity : TauriActivity() {
@@ -535,8 +539,21 @@ class MainActivity : TauriActivity() {
                 return true
             }
         }
+        // AND-APP-14: a Bluetooth S Pen air action arrives as the trigger key
+        // res/xml/spen_remote_actions.xml names, from no controller.
+        val air = event.keyCode - KeyEvent.KEYCODE_BUTTON_1
+        if (air in 0 until SPEN_AIR_ACTIONS) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                Log.i("hitode", "S Pen air action $air from device ${event.deviceId} source ${event.source}")
+                nativeSpenAction(air)
+            }
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
+
+    /** The device is a Samsung, whose Bluetooth S Pen can send air actions. */
+    fun isSamsung(): Boolean = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val tracked = trackedGamepads[event.deviceId]
@@ -1118,6 +1135,7 @@ class MainActivity : TauriActivity() {
     external fun nativeTouch(pointer: Int, action: Int, x: Float, y: Float, radius: Float)
     external fun nativePen(action: Int, x: Float, y: Float, eraser: Boolean, buttons: Int)
     external fun nativeFocusLost()
+    external fun nativeSpenAction(action: Int)
     external fun nativePause()
     external fun nativeBack(edge: Int)
     external fun nativeResume()

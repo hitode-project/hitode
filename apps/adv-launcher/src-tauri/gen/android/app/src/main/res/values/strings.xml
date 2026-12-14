@@ -1,4 +1,13 @@
 <resources>
     <string name="app_name">"Hitode"</string>
     <string name="main_activity_title">"Hitode"</string>
+    <!-- S Pen air action names in Samsung's settings; Hitode's pause menu binds them. -->
+    <string name="spen_air_click">Click shortcut</string>
+    <string name="spen_air_double_click">Double-click shortcut</string>
+    <string name="spen_air_swipe_up">Swipe-up shortcut</string>
+    <string name="spen_air_swipe_down">Swipe-down shortcut</string>
+    <string name="spen_air_swipe_left">Swipe-left shortcut</string>
+    <string name="spen_air_swipe_right">Swipe-right shortcut</string>
+    <string name="spen_air_circle_cw">Clockwise circle shortcut</string>
+    <string name="spen_air_circle_ccw">Counterclockwise circle shortcut</string>
 </resources>

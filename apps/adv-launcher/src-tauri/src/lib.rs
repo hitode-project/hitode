@@ -63,6 +63,8 @@ struct HostInfo {
     version: &'static str,
     /// A native game view is attached under the webview.
     game_view: bool,
+    /// A Samsung device, whose Bluetooth S Pen can send air actions.
+    pen_air_actions: bool,
 }
 
 #[tauri::command]
@@ -75,6 +77,10 @@ fn host_info() -> HostInfo {
             target_os = "android",
             target_os = "ios"
         )),
+        #[cfg(target_os = "android")]
+        pen_air_actions: android::is_samsung(),
+        #[cfg(not(target_os = "android"))]
+        pen_air_actions: false,
     }
 }
 

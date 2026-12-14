@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A Bluetooth S Pen's air actions (AND-APP-14). Samsung's system turns each
+  gesture into its trigger key for the foreground activity; MainActivity
+  reads KEYCODE_BUTTON_1 onwards in this order. The bindings live in the
+  launcher (the pause menu's quick radial page), so the labels name gestures.
+-->
+<remote-actions version="1.2">
+    <action id="org.hitode.launcher.AIR_CLICK" label="@string/spen_air_click" priority="1" trigger_key="BUTTON_1">
+        <preference name="gesture" value="click" />
+    </action>
+    <action id="org.hitode.launcher.AIR_DOUBLE_CLICK" label="@string/spen_air_double_click" priority="2" trigger_key="BUTTON_2">
+        <preference name="gesture" value="double_click" />
+    </action>
+    <action id="org.hitode.launcher.AIR_SWIPE_UP" label="@string/spen_air_swipe_up" priority="3" trigger_key="BUTTON_3">
+        <preference name="gesture" value="swipe_up" />
+    </action>
+    <action id="org.hitode.launcher.AIR_SWIPE_DOWN" label="@string/spen_air_swipe_down" priority="4" trigger_key="BUTTON_4">
+        <preference name="gesture" value="swipe_down" />
+    </action>
+    <action id="org.hitode.launcher.AIR_SWIPE_LEFT" label="@string/spen_air_swipe_left" priority="5" trigger_key="BUTTON_5">
+        <preference name="gesture" value="swipe_left" />
+    </action>
+    <action id="org.hitode.launcher.AIR_SWIPE_RIGHT" label="@string/spen_air_swipe_right" priority="6" trigger_key="BUTTON_6">
+        <preference name="gesture" value="swipe_right" />
+    </action>
+    <action id="org.hitode.launcher.AIR_CIRCLE_CW" label="@string/spen_air_circle_cw" priority="7" trigger_key="BUTTON_7">
+        <preference name="gesture" value="circle_cw" />
+    </action>
+    <action id="org.hitode.launcher.AIR_CIRCLE_CCW" label="@string/spen_air_circle_ccw" priority="8" trigger_key="BUTTON_8">
+        <preference name="gesture" value="circle_ccw" />
+    </action>
+</remote-actions>

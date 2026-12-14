@@ -81,16 +81,31 @@ impl From<Layout> for GameLayout {
     }
 }
 
-/// Apple Pencil's double tap or squeeze, for the overlay to act on.
+/// A pen shortcut for the overlay to act on: Apple Pencil's double tap or
+/// squeeze, or a Bluetooth S Pen air action.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PenShortcut {
-    /// `tap` or `squeeze`.
+    /// `tap`, `squeeze` or an air action such as `air-click`.
     kind: &'static str,
     /// The Pencil hovers at `x`, `y`: points from the frame's top-left.
     hover: bool,
     x: f32,
     y: f32,
+}
+
+/// Sends an S Pen air action to the overlay; the pen never hovers for it.
+#[cfg(target_os = "android")]
+pub fn pen_shortcut(app: &tauri::AppHandle, kind: &'static str) {
+    let _ = app.emit(
+        "pen_shortcut",
+        PenShortcut {
+            kind,
+            hover: false,
+            x: 0.0,
+            y: 0.0,
+        },
+    );
 }
 
 impl PenShortcut {
