@@ -454,10 +454,14 @@ impl GameView {
         for output in out {
             match output {
                 PenOutput::Mouse(gesture) => {
-                    if matches!(gesture, Gesture::Point(..)) && self.gamepad_cursor.replace(false) {
+                    let point = matches!(gesture, Gesture::Point(..));
+                    let had_pad_cursor = point && self.gamepad_cursor.replace(false);
+                    self.gesture(gesture);
+                    // The drawn cursor follows a hovering pen; a pen taking
+                    // over from a controller hides the controller's.
+                    if had_pad_cursor || (point && self.pen_cursor.get().is_some()) {
                         self.show_cursor();
                     }
-                    self.gesture(gesture);
                 }
                 PenOutput::Cursor(style) => {
                     self.pen_cursor.set(style);
