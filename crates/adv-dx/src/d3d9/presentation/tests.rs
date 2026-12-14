@@ -81,7 +81,7 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
         normalize(
             &env,
             D3DPRESENT_PARAMETERS {
-                SwapEffect: 2,
+                SwapEffect: 4,
                 ..parameters()
             },
             0,
@@ -91,8 +91,9 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
     );
 }
 
+// spec: GFX-D3D9-2
 #[test]
-fn profile_can_withhold_copy_but_keeps_discard() {
+fn flip_and_discard_are_supported_without_copy_profile_but_copy_is_profile_gated() {
     let mut machine = super::super::tests::machine();
     let provider = machine.ext.get::<State>().provider;
     install(&mut machine, provider).unwrap();
@@ -100,11 +101,16 @@ fn profile_can_withhold_copy_but_keeps_discard() {
     machine.ext.get_mut::<State>().copy = false;
     let env = env(&mut machine);
     assert_eq!(normalize(&env, parameters(), 0, None), Err(UNAVAILABLE));
-    let discard = D3DPRESENT_PARAMETERS {
-        SwapEffect: 1,
-        ..parameters()
-    };
-    assert_eq!(normalize(&env, discard, 0, None).unwrap().SwapEffect, 1);
+    for effect in [1, 2] {
+        let supported = D3DPRESENT_PARAMETERS {
+            SwapEffect: effect,
+            ..parameters()
+        };
+        assert_eq!(
+            normalize(&env, supported, 0, None).unwrap().SwapEffect,
+            effect
+        );
+    }
     let reason = presentation_unavailable(parameters(), false).unwrap();
     assert!(reason.contains("SwapEffect=0x3 (3)"), "{reason}");
 }
@@ -121,7 +127,7 @@ fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publicat
     )
     .unwrap();
     let input = D3DPRESENT_PARAMETERS {
-        SwapEffect: 2,
+        SwapEffect: 4,
         BackBufferCount: 4,
         MultiSampleType: 2,
         MultiSampleQuality: 3,
@@ -159,7 +165,7 @@ fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publicat
         .1
         .clone();
     for field in [
-        "SwapEffect=0x2 (2)",
+        "SwapEffect=0x4 (4)",
         "BackBufferCount=0x4 (4)",
         "MultiSampleType=0x2 (2)",
         "MultiSampleQuality=0x3 (3)",
@@ -203,6 +209,7 @@ fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publicat
     assert_eq!(output.read(env.cpu).unwrap(), 0);
 }
 
+// spec: GFX-D3D9-2
 #[test]
 fn copy_rectangles_and_dirty_hints_validate_permissions_and_reject_stretch_or_another_window() {
     let mut machine = super::super::tests::machine();
@@ -288,8 +295,28 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_reject_stretch_or_an
         ),
         Err(INVALID)
     );
-    // Windowed presentation of any swap effect copies rectangles; only COPY
-    // takes another window or a dirty region.
+    // Windowed FLIP and DISCARD preserve their back buffers after publishing.
+    for effect in [1, 2] {
+        let flip = D3DPRESENT_PARAMETERS {
+            SwapEffect: effect,
+            ..parameters()
+        };
+        assert_eq!(
+            validate(
+                &mut env,
+                flip,
+                GuestPtr::new(0),
+                GuestPtr::new(0),
+                0x7788,
+                GuestPtr::new(0)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate(&mut env, flip, full, full, 0, GuestPtr::new(region.addr())),
+            Err(INVALID)
+        );
+    }
     let discard = D3DPRESENT_PARAMETERS {
         SwapEffect: 1,
         ..parameters()
@@ -504,6 +531,80 @@ fn install_surfaces(env: &mut Env<'_>) {
         s.serial += 1;
         Ok(s.serial)
     };
+}
+
+// spec: GFX-D3D9-2
+#[test]
+fn flip_create_and_present_preserve_backbuffer_contents() {
+    let mut machine = super::super::tests::machine();
+    let mut env = env(&mut machine);
+    install_surfaces(&mut env);
+    let (factory, _) = object(
+        &mut env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
+    let input = packet(
+        &mut env,
+        D3DPRESENT_PARAMETERS {
+            SwapEffect: 2,
+            ..parameters()
+        },
+    );
+    let output = packet(&mut env, 0u32);
+    assert!(matches!(
+        create_device(
+            &mut env,
+            GuestPtr::new(factory),
+            0,
+            1,
+            Handle(0x7788),
+            0x24,
+            input,
+            output,
+        ),
+        Outcome::Return(0)
+    ));
+    let pointer = output.read(env.cpu).unwrap();
+    assert_eq!(device(&env, pointer).unwrap().parameters.SwapEffect, 2);
+    let surface = device(&env, pointer).unwrap().surface;
+    let target = env.ext.get::<Surfaces>().targets[&surface].clone();
+    let expected = (0..16 * 12)
+        .flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255])
+        .collect::<Vec<_>>();
+    env.ext
+        .get_mut::<State>()
+        .gpu
+        .as_mut()
+        .unwrap()
+        .upload(
+            &target.image,
+            adv_device::surface::Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 12,
+            },
+            64,
+            &expected,
+        )
+        .unwrap();
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            GuestPtr::new(0),
+            GuestPtr::new(0),
+            Handle(0),
+            GuestPtr::new(0),
+        ),
+        Outcome::Return(0)
+    ));
+    assert_eq!(pixels(&mut env, &target.image), expected);
+    let snapshot = env.ext.get::<Surfaces>().frames[0].clone();
+    assert_eq!(frame_pixels(&mut env, &snapshot), expected);
 }
 
 #[test]

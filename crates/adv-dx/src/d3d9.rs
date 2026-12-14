@@ -1038,7 +1038,7 @@ unknown!(
 
 #[win32(d3d9, name = "Direct3DCreate9", level = implement)]
 fn create(env: &mut Env<'_>, version: u32) -> GuestPtr<()> {
-    if !matches!(version, 31 | 32) {
+    if !matches!(version & !0x8000_0000, 31 | 32) {
         return GuestPtr::new(0);
     }
     GuestPtr::new(
@@ -1103,7 +1103,9 @@ fn presentation_unavailable(parameters: D3DPRESENT_PARAMETERS, copy: bool) -> Op
         (
             "SwapEffect",
             parameters.SwapEffect as u32,
-            parameters.SwapEffect == 1 || copy && parameters.SwapEffect == 3,
+            parameters.SwapEffect == 1
+                || parameters.SwapEffect == 2
+                || copy && parameters.SwapEffect == 3,
         ),
         (
             "BackBufferCount",

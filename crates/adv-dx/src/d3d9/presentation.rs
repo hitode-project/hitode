@@ -130,7 +130,7 @@ pub(super) fn validate(
     dirty: GuestPtr<()>,
 ) -> Result<Option<Copy>, u32> {
     if parameters.SwapEffect != 3 {
-        if override_window != 0 || !dirty.is_null() {
+        if !dirty.is_null() {
             return Err(INVALID);
         }
         if source.is_null() && destination.is_null() {

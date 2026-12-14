@@ -228,8 +228,9 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
     assert_eq!(com(env).references(&env.sys.objects, device_id), Some(1));
     (device, device_id, resource, id)
 }
+// spec: GFX-D3D9-1
 #[test]
-fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
+fn native_sdk_versions_create_real_factories_with_one_initial_reference() {
     let mut machine = machine();
     let mut env = Env {
         context: machine.sys.current,
@@ -244,8 +245,12 @@ fn native_sdk_31_and_32_create_real_factories_with_one_initial_reference() {
         (31, true),
         (32, true),
         (33, false),
-        (0x8000001f, false),
-        (0x80000020, false),
+        (0x8000001e, false),
+        (0x8000001f, true),
+        (0x80000020, true),
+        (0x80000021, false),
+        (0x40000020, false),
+        (0xc0000020, false),
         (u32::MAX, false),
     ] {
         let count = env.sys.objects.object_count();

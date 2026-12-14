@@ -11,6 +11,7 @@ const AM_GBF_NOWAIT: u32 = 4;
 pub(crate) struct Allocator {
     pub face: u32,
     samples: Vec<u32>,
+    count: u32,
     pub free: Vec<u32>,
     size: u32,
     alignment: u32,
@@ -35,7 +36,8 @@ pub(crate) struct Sample {
 }
 
 /// Bounds for buffers an upstream filter asks an empty allocator for.
-const MAX_BUFFERS: u32 = 64;
+const MAX_BUFFERS: u32 = 256;
+const MAX_POOL_BYTES: u64 = 512 << 20;
 const MAX_BUFFER_SIZE: u32 = 64 << 20;
 
 /// An allocator with `count` committed buffers of `size` bytes. The caller owns
@@ -53,6 +55,7 @@ pub(crate) fn create_allocator(env: &mut Env<'_>, count: u32, size: u32) -> Resu
         Allocator {
             face: allocator,
             samples: Vec::new(),
+            count,
             free: Vec::new(),
             size,
             alignment: u32::from(count != 0),
@@ -103,12 +106,25 @@ fn add_samples(env: &mut Env<'_>, allocator: u32, count: u32, size: u32) -> Resu
 
 /// A free sample with one reference held by the caller.
 pub(crate) fn take(env: &mut Env<'_>, allocator: u32) -> Option<u32> {
+    take_or_grow(env, allocator).ok().flatten()
+}
+
+fn take_or_grow(env: &mut Env<'_>, allocator: u32) -> Result<Option<u32>, u32> {
+    let Some(a) = state(env).allocators.get(&allocator) else {
+        return Ok(None);
+    };
+    if !a.committed {
+        return Ok(None);
+    }
+    if a.free.is_empty() && a.samples.len() < a.count as usize {
+        let size = a.size;
+        add_samples(env, allocator, 1, size)?;
+    }
     let (sample, empty_wake) = {
-        let a = state(env).allocators.get_mut(&allocator)?;
-        if !a.committed {
-            return None;
-        }
-        let sample = a.free.pop()?;
+        let a = state(env).allocators.get_mut(&allocator).unwrap();
+        let Some(sample) = a.free.pop() else {
+            return Ok(None);
+        };
         let empty_wake = a.free.is_empty().then_some(a.wake);
         (sample, empty_wake)
     };
@@ -125,7 +141,7 @@ pub(crate) fn take(env: &mut Env<'_>, allocator: u32) -> Option<u32> {
     s.sync_point = true;
     s.preroll = false;
     s.discontinuity = false;
-    Some(sample)
+    Ok(Some(sample))
 }
 
 /// Called whenever a host object's external references reach zero.
@@ -198,7 +214,7 @@ fn allocator_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcom
     let a1 = env.arg(1);
     let properties = |env: &mut Env<'_>, output: u32| {
         let a = &state(env).allocators[&this];
-        let raw: Vec<u8> = [a.samples.len() as u32, a.size, a.alignment, a.prefix]
+        let raw: Vec<u8> = [a.count, a.size, a.alignment, a.prefix]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
@@ -208,7 +224,7 @@ fn allocator_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcom
         // Buffers are fixed once they exist; report what does.
         "SetProperties" => {
             let output = env.arg(2);
-            if state(env).allocators[&this].samples.is_empty() {
+            if state(env).allocators[&this].count == 0 {
                 let mut request = [0u8; 16];
                 if env.cpu.read(a1, &mut request).is_err() {
                     return r(E_POINTER);
@@ -219,15 +235,15 @@ fn allocator_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcom
                     || size <= 0
                     || count as u32 > MAX_BUFFERS
                     || size as u32 > MAX_BUFFER_SIZE
+                    || count as u64 * size as u64 > MAX_POOL_BYTES
                 {
                     return r(E_INVALIDARG);
                 }
                 let a = state(env).allocators.get_mut(&this).unwrap();
+                a.count = count as u32;
+                a.size = size as u32;
                 a.alignment = word(8);
                 a.prefix = word(12);
-                if let Err(error) = add_samples(env, this, count as u32, size as u32) {
-                    return r(error);
-                }
             }
             r(if properties(env, output) {
                 S_OK
@@ -257,7 +273,7 @@ fn get_buffer(env: &mut Env<'_>, this: u32, output: u32, flags: u32) -> Outcome 
     let Some((committed, empty_pool, wake)) = state(env)
         .allocators
         .get(&this)
-        .map(|a| (a.committed, a.samples.is_empty(), a.wake))
+        .map(|a| (a.committed, a.count == 0, a.wake))
     else {
         return Outcome::Return(E_UNEXPECTED);
     };
@@ -267,13 +283,17 @@ fn get_buffer(env: &mut Env<'_>, this: u32, output: u32, flags: u32) -> Outcome 
     if empty_pool {
         return Outcome::Return(VFW_E_WRONG_STATE);
     }
-    if let Some(sample) = take(env, this) {
-        return Outcome::Return(if env.cpu.write_u32(output, sample).is_ok() {
-            S_OK
-        } else {
-            release(env, sample);
-            E_POINTER
-        });
+    match take_or_grow(env, this) {
+        Ok(Some(sample)) => {
+            return Outcome::Return(if env.cpu.write_u32(output, sample).is_ok() {
+                S_OK
+            } else {
+                release(env, sample);
+                E_POINTER
+            });
+        }
+        Ok(None) => {}
+        Err(hr) => return Outcome::Return(hr),
     }
     if flags & AM_GBF_NOWAIT != 0 {
         return Outcome::Return(VFW_E_TIMEOUT);

@@ -12,6 +12,10 @@ dist=$(cd "$3" && pwd)
 stripped=$(cd "$4" && pwd)
 # The d3d10-only build updates just those two PE modules in an existing pair.
 modules="winegstreamer.dll kernel32.dll kernelbase.dll dwrite.dll ntdll.dll dinput.dll dinput8.dll d3d10.dll d3d10_1.dll wined3d.dll msadp32.acm"
+# Each XAudio2 version links its own copy of FAudio.
+for version in 0 1 2 3 4 5 6 7 8 9; do
+    modules="$modules xaudio2_$version.dll"
+done
 if [ "${5-}" = d3d10 ]; then
     modules="d3d10.dll d3d10_1.dll"
 fi
