@@ -30,6 +30,8 @@ mod mobile_view;
 pub mod overlay;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod play;
+#[cfg(mobile)]
+mod radial;
 mod redist;
 #[cfg(target_os = "ios")]
 mod remote_pairing;

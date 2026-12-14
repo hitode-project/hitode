@@ -27,8 +27,11 @@ pub enum ViewEvent {
     Layout(crate::mobile::Layout),
     /// A three-finger tap asked for the keyboard.
     Keyboard,
-    /// A long-press drag latched and asks for a light tactile tick.
+    /// A long-press drag latched or the radial opened, and asks for a light
+    /// tactile tick.
     Haptic,
+    /// The fingers summon, aim or dismiss the quick radial.
+    Radial(crate::radial::RadialInput),
     /// Where the host draws the trackpad cursor, in view pixels; None hides
     /// it. iOS draws it in the game view itself.
     Cursor(Option<(f32, f32)>),
@@ -274,10 +277,12 @@ impl GameView {
         let now = self.now();
         let before_deadline = self.gestures.borrow().deadline();
         let before_events = self.events.borrow().len();
-        let gestures = self
-            .gestures
-            .borrow_mut()
-            .update(pointer, action, x, y, now);
+        let frame = self.frame_rectangle().map(|v| v as f32);
+        let gestures = {
+            let mut gestures = self.gestures.borrow_mut();
+            gestures.set_frame(frame);
+            gestures.update(pointer, action, x, y, now)
+        };
         for gesture in gestures {
             self.gesture(gesture);
         }
@@ -417,6 +422,7 @@ impl GameView {
         match gesture {
             Gesture::Keyboard => return self.notify(ViewEvent::Keyboard),
             Gesture::Haptic => return self.notify(ViewEvent::Haptic),
+            Gesture::Radial(input) => return self.notify(ViewEvent::Radial(input)),
             Gesture::Move(dx, dy) if self.mode.get() == TouchMode::Trackpad => {
                 let (sx, sy) = crate::mobile::touch::magnification_in(rectangle, canvas);
                 let (x, y) = self.cursor.get();

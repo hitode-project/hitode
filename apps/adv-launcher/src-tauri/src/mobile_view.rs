@@ -1,7 +1,8 @@
 //! Game view events for the mobile overlay (AND-APP-16): the screen layout
 //! as `game_layout`, three-finger taps as `game_keyboard`, and the guest's
 //! dialogs as `game_dialogs` and menus as `game_menu`, which the overlay
-//! answers with the `game_dialog` and `game_menu` commands.
+//! answers with the `game_dialog` and `game_menu` commands. The quick
+//! radial's gestures go out as `radial` (see [`crate::radial`]).
 use std::collections::HashMap;
 
 use adv_shell::mobile::{Insets, Layout, Rect};
@@ -94,6 +95,9 @@ pub fn listener(
             let _ = window.emit("game_keyboard", ());
         }
         ViewEvent::Haptic => crate::haptics::tick(window.app_handle()),
+        ViewEvent::Radial(input) => {
+            crate::radial::emit(window.app_handle(), input, crate::radial::Source::Touch);
+        }
         ViewEvent::Cursor(point) => cursor(point),
         ViewEvent::Dialogs(set) => {
             let _ = window.emit(

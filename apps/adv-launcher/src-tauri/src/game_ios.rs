@@ -7,7 +7,8 @@ use crate::overlay::OverlayState;
 pub use crate::play::Playback;
 use adv_shell::{
     Session,
-    window::{GameContainer, GameView},
+    radial::RadialInput,
+    window::{GameContainer, GameView, ViewEvent},
 };
 use block2::RcBlock;
 use objc2::{
@@ -467,8 +468,20 @@ pub async fn start_game(
             let mobile = crate::mobile_view::listener(host_window.clone(), |_| {});
             let wake_app = host_window.app_handle().clone();
             view.set_listener(Box::new(move |event| {
+                if event == ViewEvent::Radial(RadialInput::Unprepare) {
+                    // Back to what the overlay last published.
+                    HOST.with(|cell| {
+                        if let Ok(host) = cell.try_borrow()
+                            && let Some(container) = &host.container
+                        {
+                            let state = wake_app.state::<OverlayState>();
+                            container.set_overlay_visible(state.router().input().visible);
+                        }
+                    });
+                }
                 let wake = match &event {
                     adv_shell::window::ViewEvent::Keyboard => true,
+                    adv_shell::window::ViewEvent::Radial(RadialInput::Prepare) => true,
                     adv_shell::window::ViewEvent::Dialogs(set) => {
                         set.dialogs.iter().any(|dialog| dialog.visible)
                     }

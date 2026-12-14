@@ -50,6 +50,7 @@ pub use scaling::Scaling;
 pub mod overlay;
 mod performance;
 mod performance_hint;
+pub mod radial;
 mod record;
 #[cfg(host_view)]
 mod session;
