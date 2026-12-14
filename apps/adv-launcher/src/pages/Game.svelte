@@ -861,6 +861,23 @@
                   </div>
                 </div>
               </div>
+              {#if gamepad.showInPauseMenu}
+                <!-- This game's controller preset; the default follows the controller and Settings. -->
+                <div class="prow">
+                  <span>{t("手柄预设")}</span>
+                  <select
+                    class="pselect"
+                    aria-label={t("手柄预设")}
+                    value={gamepad.config.gameProfiles[gameId] ?? ""}
+                    onchange={(e) => gamepad.setGameProfile(gameId, e.currentTarget.value || null)}
+                  >
+                    <option value="">{t("跟随全局")}</option>
+                    {#each gamepad.config.profiles as p (p.id)}
+                      <option value={p.id}>{p.builtin ? t(p.name) : p.name}</option>
+                    {/each}
+                  </select>
+                </div>
+              {/if}
               {#if phone}
                 <div class="prow">
                   <span>{t("键位方案")}</span>
