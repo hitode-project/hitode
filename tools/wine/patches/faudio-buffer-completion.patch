@@ -1,0 +1,83 @@
+faudio: finish exact buffers on the last mixing pass
+
+A voice can refill from a worker notified by OnBufferEnd. Finish unit-step
+buffers on time, start the successor when decoded, and give the worker a
+wake interval when the client already has three blocks queued.
+
+--- a/libs/faudio/src/FAudio_internal.h
++++ b/libs/faudio/src/FAudio_internal.h
+@@ -462,6 +462,7 @@
+ 
+ 	/* Platform opaque pointer */
+ 	void *platform;
++	uint32_t pendingRefill;
+ };
+ 
+ struct FAudioVoice
+--- a/libs/faudio/src/FAudio_internal.c
++++ b/libs/faudio/src/FAudio_internal.c
+@@ -442,7 +442,9 @@
+ 		voice->src.totalSamples += endRead;
+ 
+ 		/* End-of-buffer behavior */
+-		if (endRead < decoding)
++		if (endRead < decoding ||
++			(endRead == decoding && !buffer->LoopCount &&
++			voice->src.resampleStep == FIXED_ONE && voice->src.curBufferOffset == end))
+ 		{
+ 			if (buffer->LoopCount > 0)
+ 			{
+@@ -525,6 +527,14 @@
+ 					);
+ 				}
+ 
++				/* At unit step no interpolation needs the successor. Leave it
++				 * pending for callbacks and skip the padding decode below. */
++				if (decoded == *toDecode)
++				{
++					voice->src.newBuffer = voice->src.bufferList != NULL;
++					buffer = NULL;
++				}
++
+ 				/* Callbacks */
+ 				if (voice->src.callback != NULL)
+ 				{
+@@ -561,8 +571,14 @@
+ 					FAudio_PlatformLockMutex(voice->src.bufferLock);
+ 					LOG_MUTEX_LOCK(voice->audio, voice->src.bufferLock)
+ 
+-					/* One last chance at redemption */
+-					if (buffer == NULL && voice->src.bufferList != NULL)
++					/* A worker may submit after the end callback returns. */
++					if (!voice->src.bufferList && decoded == *toDecode &&
++						voice->src.callback->OnBufferEnd)
++					{
++						voice->audio->pendingRefill = 1;
++					}
++
++					if (decoded < *toDecode && buffer == NULL && voice->src.bufferList != NULL)
+ 					{
+ 						buffer = &voice->src.bufferList->buffer;
+ 						voice->src.curBufferOffset = buffer->PlayBegin;
+--- a/libs/faudio/src/FAudio_platform_win32.c
++++ b/libs/faudio/src/FAudio_platform_win32.c
+@@ -129,6 +129,7 @@
+ 			args->updateSize * args->format.Format.nBlockAlign
+ 		);
+ 
++		args->audio->pendingRefill = 0;
+ 		if (args->audio->active)
+ 		{
+ 			FAudio_INTERNAL_UpdateEngine(
+@@ -145,6 +146,11 @@
+ 		if (FAILED(hr)) return hr;
+ 
+ 		padding += args->updateSize;
++		/* Leave the next mix for the next wake when padding permits. */
++		if (args->audio->pendingRefill && padding >= 3 * args->updateSize)
++		{
++			break;
++		}
+ 	}
+ 
+ 	return hr;

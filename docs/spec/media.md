@@ -229,6 +229,11 @@ For MPEG-1 audio in a program stream, the splitter MUST derive the audio type fr
 **Rule**: After SetSyncSource(NULL), a running video-only stream MUST present each picture without waiting for its time. GetCurrentPosition MUST report 0 while such a graph runs and the stop once it completes.
 **Verification**: Test
 
+### MEDIA-STREAM-10 Sample pool capacity
+
+**Rule**: Host sample allocators MUST report the configured capacity for supported requests. Externally configured pools MUST allocate buffers on demand and reuse returned samples.
+**Verification**: Test
+
 ## Windows Media decoder wrappers
 
 ### MEDIA-DMO-1 Decoder admission

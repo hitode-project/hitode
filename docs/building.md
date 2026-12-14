@@ -38,8 +38,10 @@ A dynamic media build needs the FFmpeg libraries next to the runner or on the li
 
 Wine 11.0 builds with the patches in `tools/wine/patches`; each one's header
 states the Windows behavior it restores. The Windows media modules run
-in the guest, including the patched `msadp32.acm` driver. The host implements the Unix
-interfaces of winegstreamer and winedmo through FFmpeg; GStreamer and Wine's
+in the guest, including the patched `msadp32.acm` driver and Wine Media reader
+stream-name queries. The XAudio2 modules link FAudio with exact buffer
+completion and refill scheduling for streaming voices. The host implements the Unix interfaces of winegstreamer
+and winedmo through FFmpeg. GStreamer and Wine's
 FFmpeg Unix modules are not needed. Build the host runner with `gpu,media`.
 
 On an i386-capable Linux builder with MinGW and i386 FreeType development files,

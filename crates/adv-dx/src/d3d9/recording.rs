@@ -1248,12 +1248,13 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         .ok_or_else(|| Error::Unavailable("D3D9 GPU is absent".into()))?
         .check()?;
     enter(env, *owner, *token, Reason::Present)?;
+    let flip = presentation::prepare_flip(env, *owner)?;
     let presentation = hash((surface, copy.map(|(_, c)| c.key())));
     let copy_baseline = copy.map(|(_, copy)| (*surface, copy));
     let verify = env.ext.get::<State>().verify_frames;
     let serial = (env.ext.get::<State>().provider.presentation_serial)(env.ext);
     let f = frame(env, *owner);
-    let repeat = f.core.repeated(presentation, serial);
+    let repeat = !flip && f.core.repeated(presentation, serial);
     if repeat && !verify {
         let provider = env.ext.get::<State>().provider;
         let serial = (provider.repeat)(env.ext, *surface)?;
@@ -1276,11 +1277,11 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let size = (image.width(), image.height());
         let (f, counters) = frame_and_counters(env, *owner);
         let plan = f.core.plan(record::Reason::Present { slot, verify });
-        f.rotate = f.core.rotatable(slot);
+        f.rotate = !flip && f.core.rotatable(slot);
         if verify && copy.is_none() {
             f.verify_image = Some(image);
         }
-        let force = f.core.force_present();
+        let force = flip || f.core.force_present();
         let last_copy = f.last_copy;
         f.core.present_damage(
             &plan,
@@ -1294,6 +1295,7 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
                         last_copy.map(|(_, copy)| copy),
                         delta,
                         current
+                            && !flip
                             && delta.is_some()
                             && last_copy.is_some_and(|(old, _)| old == *surface),
                     )
@@ -1336,6 +1338,10 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     }
     let (completion, serial) = frame(env, *owner).presented.take().unwrap();
     finish(env, *owner, *token, presentation, copy_baseline, serial);
+    if flip {
+        frame(env, *owner).baseline = None;
+        presentation::flip(env, *owner, copy.is_some());
+    }
     Ok(completion)
 }
 fn finish(

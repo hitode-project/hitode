@@ -1,7 +1,7 @@
 {
   "dist": {
-    "url": "https://github.com/hitode-project/hitode-wine/releases/download/wine-dist-11.0-10/hitode-wine-11.0-sse.tar.xz",
-    "sha256": "e494edc402100e6058e191f29bc91f9071b3e52817ef84428aad27ce2c7d0960",
+    "url": "https://github.com/hitode-project/hitode-wine/releases/download/wine-dist-11.0-12/hitode-wine-11.0-sse.tar.xz",
+    "sha256": "afaaa3680a1147e34f57e3c0faab628b7c6f8bffed21b73b180068655a34a3dc",
     "directory": "wine11-sse-strip"
   },
   "source": {
