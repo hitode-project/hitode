@@ -3,6 +3,7 @@
   import { device } from "../lib/device.svelte";
   import AndroidStorageSetting from "../components/AndroidStorageSetting.svelte";
   import GamepadSettingRow from "../components/GamepadSettingRow.svelte";
+  import RadialSettingRow from "../components/RadialSettingRow.svelte";
   import GameStorageSetting from "../components/GameStorageSetting.svelte";
   import SaveStorageSetting from "../components/SaveStorageSetting.svelte";
   import SaveSyncSetting from "../components/SaveSyncSetting.svelte";
@@ -78,6 +79,7 @@
         <JitRow />
       {/if}
       <GamepadSettingRow />
+      <RadialSettingRow />
       {#if device.gameView || preview}
         <div class="row">
           <span class="t">{t("缩放")}</span>

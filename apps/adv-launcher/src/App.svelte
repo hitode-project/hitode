@@ -19,6 +19,7 @@
   import { updates } from "./lib/updates.svelte";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
+  import QuickControls from "./pages/QuickControls.svelte";
   import GameSaves from "./pages/GameSaves.svelte";
   import GameStorage from "./pages/GameStorage.svelte";
   import GameRun from "./pages/GameRun.svelte";
@@ -160,6 +161,8 @@
         {#if phonePage}<PhoneSettings />{:else}<Settings />{/if}
       {:else if route.name === "gamepad"}
         <Gamepad />
+      {:else if route.name === "radial"}
+        <QuickControls />
       {:else if route.name === "game-storage" || route.name === "game-files"}
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
       {:else if route.name === "save-storage"}

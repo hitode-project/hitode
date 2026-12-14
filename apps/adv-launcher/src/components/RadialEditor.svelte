@@ -24,12 +24,14 @@
    * Below it are the pen shortcuts this device has: Apple Pencil's double
    * tap and squeeze on iOS, a Bluetooth S Pen's air actions on a Samsung.
    * They pick from the same keys plus the radial itself, in the same scope.
+   * Settings shows it without a game, for the shared radial and shortcuts.
    */
   let {
     gameId,
     onpickingchange,
   }: {
-    gameId: string;
+    /** The running game; Settings leaves it out and edits only the shared set. */
+    gameId?: string;
     onpickingchange?: (picking: boolean) => void;
   } = $props();
 
@@ -37,7 +39,7 @@
   const NAMES = ["上", "右上", "右", "右下", "下", "左下", "左", "左上"];
 
   // svelte-ignore state_referenced_locally
-  let scope = $state<"game" | "global">(gameHasOwnShortcuts(gameId) ? "game" : "global");
+  let scope = $state<"game" | "global">(gameId && gameHasOwnShortcuts(gameId) ? "game" : "global");
   let picking = $state<number | null>(null);
   let penPicking = $state<PenShortcutKind | null>(null);
   interface PenRow {
@@ -69,12 +71,12 @@
       },
     ].filter((group) => group !== false),
   );
-  const pens = $derived(penShortcuts(scope === "game" ? gameId : null));
+  const pens = $derived(penShortcuts(scope === "game" && gameId ? gameId : null));
   const penRow = $derived([...PENCIL_ROWS, ...AIR_ROWS].find((row) => row.kind === penPicking));
 
-  const own = $derived(gameHasOwnShortcuts(gameId));
-  const slots = $derived(scope === "game" ? radialSlots(gameId) : sharedRadialSlots());
-  const target = $derived(scope === "game" ? gameId : null);
+  const own = $derived(gameId ? gameHasOwnShortcuts(gameId) : false);
+  const slots = $derived(scope === "game" && gameId ? radialSlots(gameId) : sharedRadialSlots());
+  const target = $derived(scope === "game" && gameId ? gameId : null);
 
   $effect(() => {
     onpickingchange?.(picking !== null || penPicking !== null);
@@ -159,6 +161,7 @@
   />
 {:else}
   <div class="radial-editor">
+    {#if gameId}
     <div class="scope-bar">
       <div class="seg" role="radiogroup" aria-label={t("作用域")}>
         <button type="button" role="radio" aria-checked={scope === "game"} class:on={scope === "game"} onclick={() => (scope = "game")}>
@@ -174,6 +177,7 @@
         </button>
       {/if}
     </div>
+    {/if}
 
     <div class="ring" role="group" aria-label={t("快捷轮盘")}>
       {#each slots as slot, i (i)}
