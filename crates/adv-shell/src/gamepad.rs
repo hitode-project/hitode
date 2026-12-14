@@ -1,7 +1,9 @@
 //! Platform-neutral external gamepad mapping state machine.
 //!
 //! Translates physical-position controller buttons and analog sticks into
-//! Win32 keyboard, mouse, wheel, and launcher system actions. Supports
+//! Win32 keyboard, mouse, wheel, and launcher system actions during gameplay
+//! ([`GamepadEngine`]), and into fixed UI navigation events while a launcher
+//! screen, pause menu, or overlay owns input ([`GamepadNavEngine`]). Supports
 //! multiple simultaneous controllers, per-device confirm/cancel swap, latch
 //! toggles, and demand-only stick ticking (zero wakeups while sticks rest).
 //!
@@ -955,6 +957,284 @@ impl GamepadEngine {
     }
 }
 
+/// Fixed UI navigation action emitted while a launcher screen, pause menu, or
+/// overlay owns input. Confirm and cancel already reflect the device's
+/// `swap_confirm_cancel` setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GamepadNavAction {
+    Up,
+    Down,
+    Left,
+    Right,
+    Confirm,
+    Cancel,
+    More,
+    Prev,
+    Next,
+}
+
+impl GamepadNavAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Confirm => "confirm",
+            Self::Cancel => "cancel",
+            Self::More => "more",
+            Self::Prev => "prev",
+            Self::Next => "next",
+        }
+    }
+
+    fn axis(self, x: f32, y: f32) -> f32 {
+        match self {
+            Self::Up => -y,
+            Self::Down => y,
+            Self::Left => -x,
+            Self::Right => x,
+            _ => 0.0,
+        }
+    }
+
+    fn from_stick(x: f32, y: f32) -> Self {
+        if y.abs() >= x.abs() {
+            if y < 0.0 { Self::Up } else { Self::Down }
+        } else if x < 0.0 {
+            Self::Left
+        } else {
+            Self::Right
+        }
+    }
+}
+
+/// UI navigation event produced by [`GamepadNavEngine`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GamepadNavEvent {
+    Button {
+        action: GamepadNavAction,
+        down: bool,
+    },
+    /// Normalized right-stick scroll vector past the deadzone, or `(0, 0)`
+    /// once the stick returns to rest.
+    Scroll { x: f32, y: f32 },
+}
+
+#[derive(Default)]
+struct NavDeviceState {
+    buttons: HashMap<GamepadButton, GamepadNavAction>,
+    left_dir: Option<GamepadNavAction>,
+    scrolling: bool,
+}
+
+impl NavDeviceState {
+    fn is_held(&self, action: GamepadNavAction) -> bool {
+        self.left_dir == Some(action) || self.buttons.values().any(|&a| a == action)
+    }
+}
+
+/// Multi-controller UI navigation state machine.
+///
+/// Maps fixed controller inputs (D-pad / left stick, confirm, cancel, Y for
+/// more actions, L1/R1 for page/tab switching, right stick for scrolling)
+/// while the launcher UI owns input, tracking per-device holds so releases
+/// never leak across gameplay/UI transitions or disconnects.
+#[derive(Default)]
+pub struct GamepadNavEngine {
+    devices: HashMap<String, NavDeviceState>,
+}
+
+impl GamepadNavEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn map_button(button: GamepadButton, swap_confirm_cancel: bool) -> Option<GamepadNavAction> {
+        match button {
+            GamepadButton::DpadUp => Some(GamepadNavAction::Up),
+            GamepadButton::DpadDown => Some(GamepadNavAction::Down),
+            GamepadButton::DpadLeft => Some(GamepadNavAction::Left),
+            GamepadButton::DpadRight => Some(GamepadNavAction::Right),
+            GamepadButton::South => Some(if swap_confirm_cancel {
+                GamepadNavAction::Cancel
+            } else {
+                GamepadNavAction::Confirm
+            }),
+            GamepadButton::East => Some(if swap_confirm_cancel {
+                GamepadNavAction::Confirm
+            } else {
+                GamepadNavAction::Cancel
+            }),
+            GamepadButton::North => Some(GamepadNavAction::More),
+            GamepadButton::L1 => Some(GamepadNavAction::Prev),
+            GamepadButton::R1 => Some(GamepadNavAction::Next),
+            _ => None,
+        }
+    }
+
+    /// Processes a physical button press or release in UI mode.
+    pub fn on_button(
+        &mut self,
+        device_id: &str,
+        button: GamepadButton,
+        down: bool,
+        swap_confirm_cancel: bool,
+    ) -> Option<GamepadNavEvent> {
+        if down {
+            let action = Self::map_button(button, swap_confirm_cancel)?;
+            let state = self.devices.entry(device_id.to_string()).or_default();
+            if state.buttons.contains_key(&button) {
+                return None;
+            }
+            let already = state.is_held(action);
+            state.buttons.insert(button, action);
+            (!already).then_some(GamepadNavEvent::Button { action, down: true })
+        } else {
+            let state = self.devices.get_mut(device_id)?;
+            let action = state.buttons.remove(&button)?;
+            (!state.is_held(action)).then_some(GamepadNavEvent::Button {
+                action,
+                down: false,
+            })
+        }
+    }
+
+    /// Processes a stick update in UI mode (`x`: +right, `y`: +down).
+    /// Left stick drives 4-way focus movement with hysteresis; right stick
+    /// emits normalized scroll vectors and `(0, 0)` on return to center.
+    pub fn on_stick(
+        &mut self,
+        device_id: &str,
+        right_stick: bool,
+        x: f32,
+        y: f32,
+    ) -> Vec<GamepadNavEvent> {
+        let mut out = Vec::new();
+        let x = if x.is_finite() {
+            x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let y = if y.is_finite() {
+            y.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let mag = x.hypot(y);
+
+        if right_stick {
+            if mag > STICK_DEADZONE {
+                let state = self.devices.entry(device_id.to_string()).or_default();
+                let norm = ((mag - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).min(1.0);
+                state.scrolling = true;
+                out.push(GamepadNavEvent::Scroll {
+                    x: (x / mag) * norm,
+                    y: (y / mag) * norm,
+                });
+            } else if let Some(state) = self.devices.get_mut(device_id)
+                && state.scrolling
+            {
+                state.scrolling = false;
+                out.push(GamepadNavEvent::Scroll { x: 0.0, y: 0.0 });
+            }
+            return out;
+        }
+
+        let cur = self.devices.get(device_id).and_then(|s| s.left_dir);
+        match cur {
+            Some(dir) if mag < KEY_OFF => {
+                if let Some(state) = self.devices.get_mut(device_id) {
+                    state.left_dir = None;
+                    if !state.is_held(dir) {
+                        out.push(GamepadNavEvent::Button {
+                            action: dir,
+                            down: false,
+                        });
+                    }
+                }
+            }
+            Some(dir) if dir.axis(x, y) < KEY_OFF => {
+                let next = GamepadNavAction::from_stick(x, y);
+                if next != dir && next.axis(x, y) > KEY_ON {
+                    let state = self.devices.entry(device_id.to_string()).or_default();
+                    state.left_dir = None;
+                    if !state.is_held(dir) {
+                        out.push(GamepadNavEvent::Button {
+                            action: dir,
+                            down: false,
+                        });
+                    }
+                    let already = state.is_held(next);
+                    state.left_dir = Some(next);
+                    if !already {
+                        out.push(GamepadNavEvent::Button {
+                            action: next,
+                            down: true,
+                        });
+                    }
+                }
+            }
+            None if mag > KEY_ON => {
+                let next = GamepadNavAction::from_stick(x, y);
+                let state = self.devices.entry(device_id.to_string()).or_default();
+                let already = state.is_held(next);
+                state.left_dir = Some(next);
+                if !already {
+                    out.push(GamepadNavEvent::Button {
+                        action: next,
+                        down: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Releases every held UI navigation action and scroll state for a device.
+    pub fn disconnect_device(&mut self, device_id: &str) -> Vec<GamepadNavEvent> {
+        let mut out = Vec::new();
+        let Some(dev) = self.devices.remove(device_id) else {
+            return out;
+        };
+        let mut released = HashSet::new();
+        for action in dev.buttons.into_values() {
+            if released.insert(action) {
+                out.push(GamepadNavEvent::Button {
+                    action,
+                    down: false,
+                });
+            }
+        }
+        if let Some(dir) = dev.left_dir
+            && released.insert(dir)
+        {
+            out.push(GamepadNavEvent::Button {
+                action: dir,
+                down: false,
+            });
+        }
+        if dev.scrolling {
+            out.push(GamepadNavEvent::Scroll { x: 0.0, y: 0.0 });
+        }
+        out
+    }
+
+    /// Releases every device's UI navigation state (when returning to gameplay).
+    pub fn reset_all(&mut self) -> Vec<(String, Vec<GamepadNavEvent>)> {
+        let ids: Vec<String> = self.devices.keys().cloned().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let events = self.disconnect_device(&id);
+            if !events.is_empty() {
+                out.push((id, events));
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,5 +1653,122 @@ mod tests {
             engine.disconnect_device("p1"),
             vec![radial(RadialInput::Cancel)]
         );
+    }
+
+    #[test]
+    fn ui_nav_maps_fixed_buttons_and_swaps_confirm_cancel_per_device() {
+        let mut nav = GamepadNavEngine::new();
+        // Xbox-style: South confirms, East cancels.
+        assert_eq!(
+            nav.on_button("xbox", GamepadButton::South, true, false),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::Confirm,
+                down: true,
+            })
+        );
+        assert_eq!(
+            nav.on_button("xbox", GamepadButton::South, false, false),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::Confirm,
+                down: false,
+            })
+        );
+        assert_eq!(
+            nav.on_button("xbox", GamepadButton::East, true, false),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::Cancel,
+                down: true,
+            })
+        );
+        // Switch-style: East confirms, South cancels.
+        assert_eq!(
+            nav.on_button("switch", GamepadButton::East, true, true),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::Confirm,
+                down: true,
+            })
+        );
+        assert_eq!(
+            nav.on_button("switch", GamepadButton::South, true, true),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::Cancel,
+                down: true,
+            })
+        );
+        // North -> More, L1/R1 -> Prev/Next.
+        assert_eq!(
+            nav.on_button("xbox", GamepadButton::North, true, false),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::More,
+                down: true,
+            })
+        );
+        assert_eq!(
+            nav.on_button("xbox", GamepadButton::L1, true, false),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::Prev,
+                down: true,
+            })
+        );
+        assert_eq!(
+            nav.on_button("xbox", GamepadButton::R1, true, false),
+            Some(GamepadNavEvent::Button {
+                action: GamepadNavAction::Next,
+                down: true,
+            })
+        );
+        // Releasing a button that was never pressed in UI mode emits nothing.
+        assert_eq!(
+            nav.on_button("xbox", GamepadButton::DpadUp, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn ui_nav_left_stick_hysteresis_and_right_stick_scroll_reset_on_disconnect() {
+        let mut nav = GamepadNavEngine::new();
+        // Below KEY_ON emits nothing.
+        assert!(nav.on_stick("p1", false, 0.0, 0.4).is_empty());
+        // Push down crosses KEY_ON.
+        assert_eq!(
+            nav.on_stick("p1", false, 0.2, 0.7),
+            vec![GamepadNavEvent::Button {
+                action: GamepadNavAction::Down,
+                down: true,
+            }]
+        );
+        // Diagonal hold keeps Down locked.
+        assert!(nav.on_stick("p1", false, 0.55, 0.5).is_empty());
+        // Rolling cleanly to right releases Down and presses Right.
+        assert_eq!(
+            nav.on_stick("p1", false, 0.8, 0.1),
+            vec![
+                GamepadNavEvent::Button {
+                    action: GamepadNavAction::Down,
+                    down: false,
+                },
+                GamepadNavEvent::Button {
+                    action: GamepadNavAction::Right,
+                    down: true,
+                },
+            ]
+        );
+        // Right stick outside deadzone emits normalized scroll; inside stops it.
+        let scroll = nav.on_stick("p1", true, 0.0, 1.0);
+        assert_eq!(scroll, vec![GamepadNavEvent::Scroll { x: 0.0, y: 1.0 }]);
+        assert_eq!(
+            nav.on_stick("p1", true, 0.0, 0.05),
+            vec![GamepadNavEvent::Scroll { x: 0.0, y: 0.0 }]
+        );
+        assert!(nav.on_stick("p1", true, 0.0, 0.0).is_empty());
+
+        // Disconnecting releases held stick direction and any active scroll.
+        nav.on_stick("p1", true, 0.0, -0.8);
+        let cleaned = nav.disconnect_device("p1");
+        assert!(cleaned.contains(&GamepadNavEvent::Button {
+            action: GamepadNavAction::Right,
+            down: false,
+        }));
+        assert!(cleaned.contains(&GamepadNavEvent::Scroll { x: 0.0, y: 0.0 }));
     }
 }

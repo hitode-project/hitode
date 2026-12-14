@@ -1,12 +1,15 @@
 //! External gamepad configuration persistence, device registry, and runtime dispatch.
 //!
 //! Stores user preferences in `<app_data_dir>/gamepad.json` and drives
-//! [`adv_shell::gamepad::GamepadEngine`] from native controller callbacks
+//! [`adv_shell::gamepad::GamepadEngine`] during gameplay and
+//! [`adv_shell::gamepad::GamepadNavEngine`] while a launcher screen, pause
+//! menu, or overlay owns input, from native controller callbacks
 //! (GameController on macOS/iOS, InputManager/MainActivity on Android).
 
 use adv_shell::gamepad::{
-    ButtonEntry, DeviceConfig, DpadBind, GamepadButton, GamepadEngine, GamepadOutput,
-    GamepadProfile, GamepadStyle, KeyBinding, MouseButton, StickRole, SystemAction,
+    ButtonEntry, DeviceConfig, DpadBind, GamepadButton, GamepadEngine, GamepadNavEngine,
+    GamepadNavEvent, GamepadOutput, GamepadProfile, GamepadStyle, KeyBinding, MouseButton,
+    StickRole, SystemAction,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -479,11 +482,34 @@ struct GamepadPressEvent {
     button: &'static str,
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum GamepadNavPayload {
+    Button {
+        #[serde(rename = "deviceId")]
+        device_id: String,
+        action: &'static str,
+        down: bool,
+    },
+    Scroll {
+        #[serde(rename = "deviceId")]
+        device_id: String,
+        x: f32,
+        y: f32,
+    },
+}
+
 struct Runtime {
     path: PathBuf,
     config: GamepadConfig,
     connected: Vec<String>,
     engine: GamepadEngine,
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
+    nav: GamepadNavEngine,
     last_tick: Option<Instant>,
     /// Start and Select held per device, for the menu chord.
     #[cfg_attr(
@@ -507,6 +533,7 @@ impl Runtime {
             config,
             connected: Vec::new(),
             engine: GamepadEngine::new(),
+            nav: GamepadNavEngine::new(),
             last_tick: None,
             start_select: HashMap::new(),
         };
@@ -573,8 +600,75 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 
 pub fn init(app: AppHandle, data_dir: &Path) {
-    let _ = APP.set(app);
+    let _ = APP.set(app.clone());
     let _ = RUNTIME.set(Mutex::new(Runtime::load(data_dir)));
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tauri::Manager;
+        let prev = Arc::new(AtomicBool::new(true));
+        let handle = app.clone();
+        app.state::<crate::overlay::OverlayState>()
+            .on_change(move |input, _| {
+                let claims = input.modal || input.wants_keyboard;
+                if prev.swap(claims, Ordering::AcqRel) == claims {
+                    return;
+                }
+                if claims {
+                    let _ = handle.run_on_main_thread(on_pause_or_stop);
+                } else {
+                    reset_nav();
+                }
+            });
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn overlay_claims_input() -> bool {
+    use tauri::Manager;
+    APP.get().is_some_and(|app| {
+        let state = app.state::<crate::overlay::OverlayState>();
+        let router = state.router();
+        let input = router.input();
+        input.modal || input.wants_keyboard
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn emit_nav(device_id: &str, events: impl IntoIterator<Item = GamepadNavEvent>) {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    for event in events {
+        let payload = match event {
+            GamepadNavEvent::Button { action, down } => GamepadNavPayload::Button {
+                device_id: device_id.to_string(),
+                action: action.as_str(),
+                down,
+            },
+            GamepadNavEvent::Scroll { x, y } => GamepadNavPayload::Scroll {
+                device_id: device_id.to_string(),
+                x,
+                y,
+            },
+        };
+        let _ = app.emit("gamepad_nav", payload);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn reset_nav() {
+    let Some(mutex) = RUNTIME.get() else {
+        return;
+    };
+    let released = {
+        let mut rt = mutex.lock().unwrap();
+        rt.nav.reset_all()
+    };
+    for (id, events) in released {
+        emit_nav(&id, events);
+    }
 }
 
 fn emit_state(snapshot: &GamepadSnapshot) {
@@ -687,16 +781,18 @@ pub fn on_device_disconnected(id: &str) {
     let Some(mutex) = RUNTIME.get() else {
         return;
     };
-    let (outputs, snapshot, lost_last) = {
+    let (outputs, nav_events, snapshot, lost_last) = {
         let mut rt = mutex.lock().unwrap();
         let was_connected = rt.connected.iter().any(|x| x == id);
         rt.connected.retain(|x| x != id);
         rt.start_select.remove(id);
         let outputs = rt.engine.disconnect_device(id);
+        let nav_events = rt.nav.disconnect_device(id);
         let lost_last = was_connected && rt.connected.is_empty();
-        (outputs, rt.snapshot(), lost_last)
+        (outputs, nav_events, rt.snapshot(), lost_last)
     };
     dispatch_outputs(outputs);
+    emit_nav(id, nav_events);
     emit_state(&snapshot);
     if lost_last
         && let (Some(_), false) = crate::game::gamepad_game_state()
@@ -714,7 +810,7 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
         return;
     };
     let (game_id, paused) = crate::game::gamepad_game_state();
-    let in_ui = game_id.is_none() || paused;
+    let in_ui = game_id.is_none() || paused || overlay_claims_input();
 
     // The share button takes a screenshot of the game, paused or not.
     if button == GamepadButton::Share {
@@ -738,7 +834,7 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
         );
     }
 
-    let outputs = {
+    let (outputs, nav_events, nav_resets) = {
         let mut rt = mutex.lock().unwrap();
         let cfg = rt
             .config
@@ -746,34 +842,11 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
         // Track Start and Select on every edge, in a game or not, so a key
         // released outside play cannot complete a later chord.
         let shortcut = rt.menu_shortcut(device_id, button, down, &cfg);
-        if game_id.is_none() {
-            return;
-        }
-        // The confirm button or R1 lets go of the overlay's locked Ctrl and
-        // goes no further, as a touch does.
-        let confirm = if cfg.swap_confirm_cancel {
-            GamepadButton::East
-        } else {
-            GamepadButton::South
-        };
-        if down
-            && !paused
-            && (button == confirm || button == GamepadButton::R1)
-            && crate::ctrl_lock::take()
-        {
-            drop(rt);
-            crate::game::lock_ctrl(false);
-            if let Some(app) = APP.get() {
-                crate::ctrl_lock::unlocked(app);
-            }
-            return;
-        }
-        if shortcut {
-            // The edge goes to the menu alone; the engine never sees it pressed.
-            vec![GamepadOutput::System(SystemAction::Menu)]
-        } else if paused {
-            // While paused, only a bound Menu button can toggle back to gameplay.
-            if down {
+        if in_ui {
+            let mut outputs = rt.engine.reset_all();
+            rt.last_tick = None;
+            let mut nav_events = Vec::new();
+            let bound_menu = paused && down && {
                 let slot = if cfg.swap_confirm_cancel {
                     match button {
                         GamepadButton::South => GamepadButton::East,
@@ -783,23 +856,58 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
                 } else {
                     button
                 };
-                if cfg
-                    .profile
+                cfg.profile
                     .bindings
                     .get(&slot)
                     .is_some_and(|e| e.binding == KeyBinding::Sys(SystemAction::Menu))
-                {
-                    vec![GamepadOutput::System(SystemAction::Menu)]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
+            };
+            if game_id.is_some()
+                && (shortcut || (down && button == GamepadButton::Start) || bound_menu)
+            {
+                outputs.push(GamepadOutput::System(SystemAction::Menu));
+            } else if let Some(ev) =
+                rt.nav
+                    .on_button(device_id, button, down, cfg.swap_confirm_cancel)
+            {
+                nav_events.push(ev);
             }
+            (outputs, nav_events, Vec::new())
         } else {
-            rt.engine.on_button(device_id, button, down, &cfg)
+            let nav_resets = rt.nav.reset_all();
+            // The confirm button or R1 lets go of the overlay's locked Ctrl and
+            // goes no further, as a touch does.
+            let confirm = if cfg.swap_confirm_cancel {
+                GamepadButton::East
+            } else {
+                GamepadButton::South
+            };
+            if down
+                && (button == confirm || button == GamepadButton::R1)
+                && crate::ctrl_lock::take()
+            {
+                drop(rt);
+                for (id, events) in nav_resets {
+                    emit_nav(&id, events);
+                }
+                crate::game::lock_ctrl(false);
+                if let Some(app) = APP.get() {
+                    crate::ctrl_lock::unlocked(app);
+                }
+                return;
+            }
+            let outputs = if shortcut {
+                // The edge goes to the menu alone; the engine never sees it pressed.
+                vec![GamepadOutput::System(SystemAction::Menu)]
+            } else {
+                rt.engine.on_button(device_id, button, down, &cfg)
+            };
+            (outputs, Vec::new(), nav_resets)
         }
     };
+    for (id, events) in nav_resets {
+        emit_nav(&id, events);
+    }
+    emit_nav(device_id, nav_events);
     dispatch_from(device_id, outputs);
 }
 
@@ -811,14 +919,25 @@ pub fn on_stick(device_id: &str, right_stick: bool, x: f32, y: f32) -> bool {
         return false;
     };
     let (game_id, paused) = crate::game::gamepad_game_state();
+    let in_ui = game_id.is_none() || paused || overlay_claims_input();
+    if in_ui {
+        let (outputs, nav_events) = {
+            let mut rt = mutex.lock().unwrap();
+            let outputs = rt.engine.reset_all();
+            rt.last_tick = None;
+            let nav_events = rt.nav.on_stick(device_id, right_stick, x, y);
+            (outputs, nav_events)
+        };
+        dispatch_outputs(outputs);
+        emit_nav(device_id, nav_events);
+        return false;
+    }
     let Some(gid) = game_id else {
         return false;
     };
-    if paused {
-        return false;
-    }
-    let (outputs, needs_tick) = {
+    let (outputs, nav_resets, needs_tick) = {
         let mut rt = mutex.lock().unwrap();
+        let nav_resets = rt.nav.reset_all();
         let cfg = rt.config.resolve_device_config(device_id, Some(&gid));
         let outputs = rt.engine.on_stick(device_id, right_stick, x, y, &cfg);
         let needs_tick = rt.engine.needs_tick();
@@ -827,8 +946,11 @@ pub fn on_stick(device_id: &str, right_stick: bool, x: f32, y: f32) -> bool {
         } else if !needs_tick {
             rt.last_tick = None;
         }
-        (outputs, needs_tick)
+        (outputs, nav_resets, needs_tick)
     };
+    for (id, events) in nav_resets {
+        emit_nav(&id, events);
+    }
     dispatch_from(device_id, outputs);
     needs_tick
 }
@@ -840,7 +962,7 @@ pub fn on_tick() -> bool {
         return false;
     };
     let (game_id, paused) = crate::game::gamepad_game_state();
-    if game_id.is_none() || paused {
+    if game_id.is_none() || paused || overlay_claims_input() {
         on_pause_or_stop();
         return false;
     }
@@ -1099,6 +1221,7 @@ mod tests {
             config: GamepadConfig::default(),
             connected: Vec::new(),
             engine: GamepadEngine::new(),
+            nav: GamepadNavEngine::new(),
             last_tick: None,
             start_select: HashMap::new(),
         }
