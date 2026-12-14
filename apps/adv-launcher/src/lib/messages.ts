@@ -1200,4 +1200,6 @@ export const messages: Record<string, [string, string]> = {
   "删除此游玩记录？": ["Delete this play record?", "このプレイ記録を削除しますか？"],
   "重新导入…": ["Re-import…", "再インポート…"],
   "{0} 个存档集 · {1}": ["{0} save set(s) · {1}", "{0} 個のセーブセット · {1}"],
+  "确认": ["Confirm", "決定"],
+  "切换标签": ["Switch", "切り替え"],
 };

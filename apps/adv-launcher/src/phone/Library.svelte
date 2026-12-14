@@ -27,6 +27,7 @@
   import type { Codepage } from "../lib/host";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
 
   let { filter }: { filter: LibraryFilter } = $props();
@@ -128,6 +129,21 @@
     return nav.onBack(() => {
       if (current) closeDetail();
       else toggleSearch();
+      return true;
+    });
+  });
+
+  // Controller Y opens the game's manage sheet from the detail page or focused card.
+  $effect(() => {
+    if (manageId || arranging) return;
+    const targetId = current?.id ?? items[0]?.id ?? null;
+    if (!targetId) return;
+    return spatialNav.onMore(() => {
+      const focusedId =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement.closest<HTMLElement>(".card[data-id]")?.dataset.id
+          : undefined;
+      manageId = current?.id ?? focusedId ?? targetId;
       return true;
     });
   });
@@ -312,18 +328,19 @@
 
       <div class="actions" class:tight={Boolean(game.offline || blocked)}>
         {#if blocked}
-          <button class="primary" disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
+          <button class="primary" data-pad-default disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
             <span>{t("去授权")}</span>
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h6v6M12 4l-7.5 7.5"></path></svg>
           </button>
         {:else if game.offline === "missing"}
-          <button class="primary" disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
+          <button class="primary" data-pad-default disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
             <Icon name="folder" size={16} stroke={1.5} />
             <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
           </button>
         {:else}
           <button
             class="primary"
+            data-pad-default
             aria-disabled={game.offline === "disk" ? "true" : undefined}
             onclick={() => game.offline === null && nav.go({ name: "launch", gameId: game.id })}
           >

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import { nav } from "../lib/nav.svelte";
+  import GamepadGlyph from "./GamepadGlyph.svelte";
   import Icon from "./Icon.svelte";
   import {
     KEY_CATALOG,
@@ -9,7 +11,14 @@
     type KeyBinding,
     type KeyCategory,
   } from "../lib/key-layouts";
-  import { CATEGORY_TABS, findKeyCategory, type ButtonGlyph, type GamepadButtonEntry } from "../lib/gamepad";
+  import {
+    CATEGORY_TABS,
+    findKeyCategory,
+    type ButtonGlyph,
+    type GamepadButtonEntry,
+    type GamepadButtonId,
+    type GamepadStyle,
+  } from "../lib/gamepad";
 
   const RADIAL: KeyBinding = { kind: "sys", sys: "radial", label: "快捷轮盘" };
   const FINE: KeyBinding = { kind: "sys", sys: "fine", label: "精细光标" };
@@ -26,6 +35,8 @@
 
   let {
     glyph,
+    glyphStyle = null,
+    glyphButton = null,
     entry,
     inline = false,
     actions = "gamepad",
@@ -36,6 +47,8 @@
     onclose,
   }: {
     glyph: ButtonGlyph;
+    glyphStyle?: GamepadStyle | null;
+    glyphButton?: GamepadButtonId | null;
     entry: GamepadButtonEntry | undefined;
     inline?: boolean;
     /** Which control is being bound, for the launcher actions it can take. */
@@ -69,6 +82,12 @@
     }
   });
 
+  // Back / controller cancel closes the key picker in both inline and modal modes.
+  $effect(() => nav.onBack(() => {
+    onclose();
+    return true;
+  }));
+
   const keys = $derived(catalog[activeTab]);
   const canLatch = $derived(Boolean(entry && bindingCanLatch(entry.binding)));
 
@@ -95,9 +114,13 @@
           <Icon name="chevron-left" size={16} />
         </button>
       {/if}
-      <span class="badge" class:round={glyph.shape === "round"} class:wide={glyph.shape === "pill"}>
-        {glyph.glyph}
-      </span>
+      {#if glyphStyle && glyphButton}
+        <GamepadGlyph style={glyphStyle} button={glyphButton} />
+      {:else}
+        <span class="badge" class:round={glyph.shape === "round"} class:wide={glyph.shape === "pill"}>
+          {glyph.glyph}
+        </span>
+      {/if}
       <span class="title">{t(glyph.name)}</span>
     </div>
     <div class="head-right">
@@ -116,7 +139,7 @@
     </div>
   </div>
 
-  <div class="tabs scroll" role="tablist">
+  <div class="tabs scroll" role="tablist" data-pad-tabs>
     {#each CATEGORY_TABS as [cat, label] (cat)}
       <button
         type="button"

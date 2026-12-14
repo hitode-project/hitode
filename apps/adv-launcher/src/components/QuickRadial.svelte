@@ -4,6 +4,7 @@
   import { t } from "../lib/i18n.svelte";
   import { mouseButtonOf, type KeyBinding, type PenShortcutKind, type RadialSlot } from "../lib/key-layouts";
   import { penShortcuts, radialSlots } from "../lib/key-layouts.svelte";
+  import { nav } from "../lib/nav.svelte";
   import { modal, shown } from "../lib/overlay";
   import { isCtrl, lockCtrl, onCtrlUnlocked } from "../lib/ctrl-lock";
   import {
@@ -347,6 +348,13 @@
   });
   $effect(() => {
     if (paused) untrack(releaseLocks);
+  });
+  $effect(() => {
+    if (phase !== "sticky") return;
+    return nav.onBack(() => {
+      close();
+      return true;
+    });
   });
   // A rotation or a new layout moves the game under the radial.
   $effect(() => {

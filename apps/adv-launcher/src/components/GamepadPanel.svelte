@@ -1,11 +1,11 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
-  import { nav } from "../lib/nav.svelte";
   import { bindingCanLatch, type DpadBind, type KeyBinding } from "../lib/key-layouts";
   import {
     BUTTON_GROUPS,
     effectiveButtonSlot,
+    effectiveGlyphStyle,
     glyphsForDevice,
     isBuiltinModified,
     resolveEffectiveProfileId,
@@ -16,6 +16,8 @@
     type StickRole,
   } from "../lib/gamepad";
   import { gamepad } from "../lib/gamepad.svelte";
+  import { spatialNav } from "../lib/spatial-nav.svelte";
+  import GamepadGlyph from "./GamepadGlyph.svelte";
   import GamepadKeyPicker from "./GamepadKeyPicker.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import Icon from "./Icon.svelte";
@@ -61,6 +63,7 @@
     resolveEffectiveProfileId(gamepad.config, activeDeviceId, effectiveGameId),
   );
   const activeProfile = $derived(gamepad.profileById(activeProfileId));
+  const glyphStyle = $derived(effectiveGlyphStyle(activeDevice));
   const glyphs = $derived(glyphsForDevice(activeDevice));
   const swap = $derived(activeDevice?.swapConfirmCancel ?? false);
   const modified = $derived(isBuiltinModified(activeProfile));
@@ -81,15 +84,6 @@
     onpickingchange?.(pickingButton !== null);
   });
 
-  // Back button dismisses inline key picker before leaving the panel.
-  $effect(() => {
-    if (!pickingButton || !useInlinePicker) return;
-    return nav.onBack(() => {
-      pickingButton = null;
-      return true;
-    });
-  });
-
   // Press-to-locate: pressing a physical button auto-focuses its device & highlights the row.
   let seenPressSeq = 0;
   $effect(() => {
@@ -100,12 +94,14 @@
       selectedDeviceId = press.deviceId;
     }
     if (pickingButton) return;
-    if (compact && subTab !== "buttons") subTab = "buttons";
     flashedButton = press.button;
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => {
       flashedButton = null;
     }, 900);
+    // Avoid hijacking tabs or scroll while navigating the panel with a controller.
+    if (spatialNav.active) return;
+    if (compact && subTab !== "buttons") subTab = "buttons";
     queueMicrotask(() => {
       const el = document.querySelector(`[data-gp-row="${press.button}"]`);
       el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -123,6 +119,9 @@
     if (b.kind === "sys") {
       if (b.sys === "menu") return t("暂停菜单");
       if (b.sys === "hide") return t("显隐控件");
+      if (b.sys === "radial") return t("快捷轮盘");
+      if (b.sys === "fine") return t("精细光标");
+      if (b.sys === "shot") return t("截图");
       return t("文字输入");
     }
     if (b.kind === "wheel" || b.label === "退格") return t(b.label);
@@ -336,9 +335,7 @@
     onclick={() => (pickingButton = btnId)}
   >
     <span class="map-left">
-      <span class="badge" class:round={g.shape === "round"} class:wide={g.shape === "pill"}>
-        {g.glyph}
-      </span>
+      <GamepadGlyph style={glyphStyle} button={btnId} />
       <span class="btn-name">{t(g.name)}</span>
       {#if swapped}<span class="sub-tag">{t("已互换")}</span>{/if}
     </span>
@@ -391,6 +388,8 @@
   <GamepadKeyPicker
     inline
     glyph={glyphs[pickingButton]}
+    {glyphStyle}
+    glyphButton={pickingButton}
     entry={activeProfile.bindings[slot]}
     backLabel={compact ? "返回" : "外接手柄"}
     onpick={handlePickKey}
@@ -546,7 +545,7 @@
     {#if compact}
       <!-- Landscape mobile drawer splits buttons vs sticks to keep 390px height effortless -->
       <div class="subtab-bar">
-        <div class="seg" role="tablist">
+        <div class="seg" role="tablist" data-pad-tabs>
           <button
             type="button"
             role="tab"
@@ -593,6 +592,8 @@
     {@const slot = effectiveButtonSlot(pickingButton, swap)}
     <GamepadKeyPicker
       glyph={glyphs[pickingButton]}
+      {glyphStyle}
+      glyphButton={pickingButton}
       entry={activeProfile.bindings[slot]}
       onpick={handlePickKey}
       onlatch={handleLatch}
@@ -894,28 +895,6 @@
     gap: 6px;
     flex: none;
     color: var(--fg3);
-  }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 11px;
-    font-weight: 600;
-    background: var(--field);
-    border: 1px solid var(--line);
-    color: var(--fg);
-    flex: none;
-  }
-  .badge.round {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-  }
-  .badge.wide {
-    min-width: 36px;
-    height: 24px;
-    padding: 0 7px;
-    border-radius: 7px;
   }
   .bind-pill {
     padding: 3px 8px;

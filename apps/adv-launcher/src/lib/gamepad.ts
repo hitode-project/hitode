@@ -371,6 +371,33 @@ export function glyphsForDevice(device: GamepadDevice | null): Record<GamepadBut
   return GLYPH_STYLES[effectiveGlyphStyle(device)];
 }
 
+export interface NavButtonSet {
+  style: GamepadStyle;
+  confirm: GamepadButtonId;
+  cancel: GamepadButtonId;
+  more: GamepadButtonId;
+  prev: GamepadButtonId;
+  next: GamepadButtonId;
+  menu: GamepadButtonId;
+}
+
+/**
+ * Resolves the glyph family and physical button slots used for UI navigation
+ * hints, matching the Rust UI-mode confirm/cancel swap for `device`.
+ */
+export function navButtonsForDevice(device: GamepadDevice | null): NavButtonSet {
+  const swap = device?.swapConfirmCancel ?? false;
+  return {
+    style: effectiveGlyphStyle(device),
+    confirm: swap ? "east" : "south",
+    cancel: swap ? "south" : "east",
+    more: "north",
+    prev: "l1",
+    next: "r1",
+    menu: "start",
+  };
+}
+
 export function effectiveButtonSlot(button: GamepadButtonId, swapConfirmCancel: boolean): GamepadButtonId {
   if (!swapConfirmCancel) return button;
   if (button === "south") return "east";

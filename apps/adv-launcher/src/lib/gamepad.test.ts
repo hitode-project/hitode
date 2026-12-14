@@ -9,6 +9,7 @@ import {
   findKeyCategory,
   glyphsForDevice,
   isBuiltinModified,
+  navButtonsForDevice,
   normalizeGamepadConfig,
   resolveEffectiveProfileId,
   type GamepadConfig,
@@ -46,6 +47,28 @@ test("confirm/cancel swap and glyph override resolve independently per device", 
   assert.equal(effectiveButtonSlot("south", true), "east");
   assert.equal(effectiveButtonSlot("east", true), "south");
   assert.equal(effectiveButtonSlot("west", true), "west");
+
+  // UI hint buttons resolve style override and confirm/cancel swap together.
+  const navBtns = navButtonsForDevice(dev);
+  assert.equal(navBtns.style, "switch");
+  assert.equal(navBtns.confirm, "east");
+  assert.equal(navBtns.cancel, "south");
+  assert.equal(glyphsForDevice(dev)[navBtns.confirm].glyph, "A");
+  assert.equal(glyphsForDevice(dev)[navBtns.cancel].glyph, "B");
+
+  const psDev: GamepadDevice = {
+    id: "dev-ps",
+    name: "DualSense",
+    detectedStyle: "ps",
+    glyphOverride: "auto",
+    swapConfirmCancel: false,
+    defaultProfileId: null,
+  };
+  const psNav = navButtonsForDevice(psDev);
+  assert.equal(psNav.style, "ps");
+  assert.equal(psNav.confirm, "south");
+  assert.equal(glyphsForDevice(psDev)[psNav.confirm].glyph, "×");
+  assert.equal(glyphsForDevice(psDev)[psNav.cancel].glyph, "○");
 });
 
 test("isBuiltinModified detects binding and stick changes", () => {

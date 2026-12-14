@@ -8,6 +8,7 @@
   import MemoryNotice from "./components/MemoryNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
+  import GamepadHintBar from "./components/GamepadHintBar.svelte";
   import SelectSheet from "./components/SelectSheet.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import { androidStorage } from "./lib/android-access.svelte";
@@ -16,6 +17,7 @@
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { prefs } from "./lib/prefs.svelte";
+  import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
@@ -95,6 +97,7 @@
   });
 
   $effect(() => setGameActive(route.name === "game"));
+  $effect(() => spatialNav.install());
   $effect(() => {
     if (!prefs.autoCheckUpdates || route.name !== "library") return;
     const check = () => {
@@ -128,6 +131,7 @@
 {#key locale()}
 <FolderChoice />
 <SelectSheet />
+<GamepadHintBar />
 {#if route.name === "game"}
   <Game gameId={route.gameId} gameView={device.gameView} phone={device.touch} />
 {:else}

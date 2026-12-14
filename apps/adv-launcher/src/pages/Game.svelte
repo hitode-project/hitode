@@ -35,6 +35,7 @@
     rectToCustom,
   } from "../lib/custom-frame";
   import { gamepad } from "../lib/gamepad.svelte";
+  import { spatialNav } from "../lib/spatial-nav.svelte";
   import GuestDialogs, { type GuestDialogSet } from "../components/GuestDialogs.svelte";
   import GuestMenuSheet, { type GuestMenu } from "../components/GuestMenu.svelte";
   import {
@@ -545,8 +546,11 @@
     }
     const stopPause = onHostEvent("pause", () => togglePause(false));
     const stopGamepadSys = onHostEvent<string>("gamepad_sys", (action) => {
-      if (action === "menu") togglePause(false);
-      else if (action === "kbd") openTextBar();
+      if (action === "menu") {
+        const opening = view === "closed" && !textBar && !editingKeys && !editingFrame && !forceAsk;
+        togglePause(false);
+        if (opening) spatialNav.enterPadMode();
+      } else if (action === "kbd") openTextBar();
       else if (action === "hide") toggleHideControls();
       else if (action === "shot") void takeScreenshot();
     });
@@ -803,7 +807,7 @@
               <div class="sub">{t("本次")} {sessionMinutes} {t("分钟")}</div>
             </div>
             {#if !phone}
-              <button class="primary" onclick={() => (view = "closed")}>{t("继续")}</button>
+              <button class="primary" data-pad-default onclick={() => (view = "closed")}>{t("继续")}</button>
             {/if}
           </div>
 
@@ -1048,7 +1052,7 @@
           {#if phone}
             <div class="foot-bar">
               <button class="foot-exit" onclick={() => (view = "confirm")}>{t("退出游戏")}</button>
-              <button class="primary foot-resume" onclick={() => (view = "closed")}>{t("继续")}</button>
+              <button class="primary foot-resume" data-pad-default onclick={() => (view = "closed")}>{t("继续")}</button>
             </div>
           {:else}
             <div class="group" style="padding-bottom: 10px">
@@ -1131,11 +1135,11 @@
             <div style="flex: 1"></div>
             <div style="display: flex; flex-direction: column; gap: 8px">
               <button class="danger-btn" onclick={leave}>{t("退出")}</button>
-              <button class="secondary" onclick={() => (view = "menu")}>{t("取消")}</button>
+              <button class="secondary" data-pad-default onclick={() => (view = "menu")}>{t("取消")}</button>
             </div>
           {:else}
             <div style="display: flex; gap: 8px; margin-top: 18px">
-              <button class="secondary" style="flex: 1" onclick={() => (view = "menu")}>{t("取消")}</button>
+              <button class="secondary" data-pad-default style="flex: 1" onclick={() => (view = "menu")}>{t("取消")}</button>
               <button class="danger-btn" style="flex: 1" onclick={leave}>{t("退出")}</button>
             </div>
           {/if}
