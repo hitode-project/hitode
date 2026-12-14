@@ -91,7 +91,10 @@ class GameStorage {
     screenshotsBytes: 36 * MB,
   } : null);
 
-  screenshots = $state<ScreenshotFolder[]>([]);
+  screenshots = $state<ScreenshotFolder[]>(preview ? [
+    { gameId: "g1", count: 8, bytes: 24 * MB },
+    { gameId: "g2", count: 4, bytes: 12 * MB },
+  ] : []);
 
   measured = $state(preview);
   #refreshing: Promise<void> | null = null;
@@ -115,6 +118,18 @@ class GameStorage {
     return this.screenshots.filter((folder) => !library.get(folder.gameId));
   }
 
+  get screenshotBytes() {
+    return this.screenshots.reduce((sum, folder) => sum + folder.bytes, 0);
+  }
+
+  get screenshotCount() {
+    return this.screenshots.reduce((sum, folder) => sum + folder.count, 0);
+  }
+
+  get orphanScreenshotBytes() {
+    return this.orphanScreenshots.reduce((sum, folder) => sum + folder.bytes, 0);
+  }
+
   screenshotsOf(gameId: string): ScreenshotFolder | null {
     return this.screenshots.find((folder) => folder.gameId === gameId) ?? null;
   }
@@ -122,7 +137,7 @@ class GameStorage {
   get orphanBytes() {
     return this.orphanFolders.reduce((sum, folder) => sum + folder.bytes, 0)
       + this.orphanFiles.reduce((sum, file) => sum + file.bytes, 0)
-      + this.orphanScreenshots.reduce((sum, folder) => sum + folder.bytes, 0);
+      + this.orphanScreenshotBytes;
   }
 
   #syncPreviewSummary() {
@@ -130,6 +145,7 @@ class GameStorage {
     this.summary = {
       ...this.summary,
       gameFilesBytes: this.total,
+      screenshotsBytes: this.screenshotBytes,
     };
   }
 
@@ -263,14 +279,25 @@ class GameStorage {
     for (const folder of shots) await this.deleteScreenshots(folder.gameId);
   }
 
-  async revealScreenshots(gameId: string) {
-    await call("reveal_screenshots", { gameId }, undefined);
+  async revealScreenshots(gameId?: string | null) {
+    await call("reveal_screenshots", { gameId: gameId ?? null }, undefined);
   }
 
   async deleteScreenshots(gameId: string) {
     if (!preview) await call("delete_screenshots", { gameId }, undefined);
     this.screenshots = this.screenshots.filter((folder) => folder.gameId !== gameId);
-    await this.refreshSummary();
+    if (preview) this.#syncPreviewSummary();
+    else await this.refreshSummary();
+  }
+
+  async deleteOrphanScreenshots() {
+    const shots = [...this.orphanScreenshots];
+    for (const folder of shots) await this.deleteScreenshots(folder.gameId);
+  }
+
+  async deleteAllScreenshots() {
+    const shots = [...this.screenshots];
+    for (const folder of shots) await this.deleteScreenshots(folder.gameId);
   }
 
   async export(folder: GameCopy): Promise<ExportedCopy | null> {

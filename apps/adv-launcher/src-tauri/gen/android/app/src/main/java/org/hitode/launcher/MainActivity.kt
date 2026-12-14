@@ -635,9 +635,11 @@ class MainActivity : TauriActivity() {
         return revealDirectory(uri)
     }
 
-    /** Opens a game's screenshot folder in the system Files app. */
+    /** Opens a game's screenshot folder in the system Files app, or the screenshots root when empty. */
     fun revealScreenshots(relative: String): Boolean {
-        val uri = DocumentsContract.buildDocumentUri(DriveProvider.AUTHORITY, "${DriveProvider.SHOTS}/$relative")
+        val trimmed = relative.trim('/')
+        val docId = if (trimmed.isEmpty()) DriveProvider.SHOTS else "${DriveProvider.SHOTS}/$trimmed"
+        val uri = DocumentsContract.buildDocumentUri(DriveProvider.AUTHORITY, docId)
         return revealDirectory(uri)
     }
 

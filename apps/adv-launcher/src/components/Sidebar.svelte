@@ -17,10 +17,12 @@
   const inSettings = $derived(
     route.name === "settings" ||
       route.name === "game-storage" ||
+      route.name === "screenshot-storage" ||
       route.name === "save-storage" ||
       route.name === "save-sync" ||
       route.name === "wine-env" ||
-      route.name === "gamepad",
+      route.name === "gamepad" ||
+      route.name === "radial",
   );
 </script>
 

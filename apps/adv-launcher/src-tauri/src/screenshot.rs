@@ -141,17 +141,24 @@ pub(crate) async fn delete_screenshots(app: AppHandle, game_id: String) -> Resul
     .await
 }
 
-/// Opens the game's screenshot folder in the system file manager.
+/// Opens a game's screenshot folder, or the screenshots root when `game_id` is omitted.
 #[tauri::command]
-pub(crate) async fn reveal_screenshots(app: AppHandle, game_id: String) -> Result<(), String> {
-    let folder = game_dir(&app, &game_id)?;
+pub(crate) async fn reveal_screenshots(
+    app: AppHandle,
+    game_id: Option<String>,
+) -> Result<(), String> {
+    let target = game_id.as_deref().filter(|id| !id.is_empty());
+    let folder = match target {
+        Some(id) => game_dir(&app, id)?,
+        None => root(&app)?,
+    };
     fs::create_dir_all(&folder).map_err(error)?;
     #[cfg(desktop)]
     return tauri_plugin_opener::open_path(folder, None::<&str>).map_err(error);
     #[cfg(target_os = "android")]
     {
         let _ = folder;
-        crate::android::reveal_screenshots(&app, &game_id).await
+        crate::android::reveal_screenshots(&app, target.unwrap_or("")).await
     }
     #[cfg(target_os = "ios")]
     {

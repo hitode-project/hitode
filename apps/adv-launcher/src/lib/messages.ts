@@ -1202,4 +1202,21 @@ export const messages: Record<string, [string, string]> = {
   "{0} 个存档集 · {1}": ["{0} save set(s) · {1}", "{0} 個のセーブセット · {1}"],
   "确认": ["Confirm", "決定"],
   "切换标签": ["Switch", "切り替え"],
+  "管理截图": ["Manage screenshots", "スクリーンショットを管理"],
+  "截图管理": ["Screenshots", "スクリーンショット管理"],
+  "共 {0} 张截图": ["{0} screenshot(s)", "計 {0} 枚のスクリーンショット"],
+  "这些截图所属的游戏已移出游戏库，可安全释放。": [
+    "Screenshots from games removed from the library can be safely deleted.",
+    "ライブラリから削除されたゲームのスクリーンショットは安全に削除できます。",
+  ],
+  "删除全部截图": ["Delete all screenshots", "すべてのスクリーンショットを削除"],
+  "清理未关联截图": ["Clean unlinked screenshots", "未関連のスクリーンショットを削除"],
+  "将删除未关联游戏的 {0} 张截图，共释放 {1}。": [
+    "{0} unlinked screenshot(s) will be deleted, freeing {1}.",
+    "未関連ゲームのスクリーンショット {0} 枚を削除し、{1} を解放します。",
+  ],
+  "将删除所有游戏的 {0} 张截图，共释放 {1}。": [
+    "All {0} screenshot(s) across every game will be deleted, freeing {1}.",
+    "すべてのゲームのスクリーンショット {0} 枚を削除し、{1} を解放します。",
+  ],
 };

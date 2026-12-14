@@ -34,6 +34,7 @@
   import SaveStorage from "./pages/SaveStorage.svelte";
   import SaveSync from "./pages/SaveSync.svelte";
   import Scan from "./pages/Scan.svelte";
+  import ScreenshotStorage from "./pages/ScreenshotStorage.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
@@ -169,6 +170,8 @@
         <QuickControls />
       {:else if route.name === "game-storage" || route.name === "game-files"}
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
+      {:else if route.name === "screenshot-storage"}
+        <ScreenshotStorage />
       {:else if route.name === "save-storage"}
         <SaveStorage />
       {:else if route.name === "save-sync"}
