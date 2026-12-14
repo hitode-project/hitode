@@ -576,7 +576,10 @@ fn dispatch_from(device_id: &str, outputs: Vec<GamepadOutput>) {
     for output in &outputs {
         match output {
             GamepadOutput::Latched { on } => rumble(device_id, *on),
-            GamepadOutput::Radial(adv_shell::radial::RadialInput::Open) => rumble(device_id, false),
+            GamepadOutput::Radial(adv_shell::radial::RadialInput::Open) => {
+                *RADIAL_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(device_id.into());
+                rumble(device_id, false);
+            }
             _ => {}
         }
     }
@@ -858,6 +861,26 @@ const LOW_BATTERY_PERCENT: u8 = 20;
 /// battery, when it is low enough to remind the player. The pause menu asks
 /// on opening: neither platform reports charge changes to apps, and a
 /// controller drains over hours, so a poll would cost more than it tells.
+/// The controller that last opened the quick radial, which
+/// [`gamepad_radial_tick`] taps.
+static RADIAL_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Taps the controller steering the quick radial as its choice moves to
+/// another slot, as a phone ticks under a finger.
+#[tauri::command]
+pub fn gamepad_radial_tick(app: AppHandle) {
+    let device = RADIAL_DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    if let Some(device) = device {
+        let _ = app.run_on_main_thread(move || rumble(&device, false));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    let _ = (app, device);
+}
+
 #[tauri::command]
 pub async fn gamepad_low_battery(app: AppHandle) -> Option<u8> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]

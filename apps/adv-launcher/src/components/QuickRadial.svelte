@@ -189,7 +189,9 @@
     const next = pickSlot(x, y, filled, deadZone, selected);
     if (next === selected) return;
     selected = next;
-    if (next !== null && source === "touch") haptic();
+    if (next === null) return;
+    if (source === "touch") haptic();
+    else void call("gamepad_radial_tick", {}, null).catch(() => {});
   }
 
   function onRadial(event: RadialEvent) {
