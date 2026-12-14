@@ -8,6 +8,7 @@
     effectiveGlyphStyle,
     glyphsForDevice,
     isBuiltinModified,
+    isStickKey,
     resolveEffectiveProfileId,
     STICK_KEYS,
     type GamepadButtonEntry,
@@ -387,6 +388,7 @@
   {@const slot = effectiveButtonSlot(pickingButton, swap)}
   <GamepadKeyPicker
     inline
+    actions={isStickKey(pickingButton) ? "stick-key" : "gamepad"}
     glyph={glyphs[pickingButton]}
     {glyphStyle}
     glyphButton={pickingButton}
@@ -591,6 +593,7 @@
   {#if pickingButton && !useInlinePicker}
     {@const slot = effectiveButtonSlot(pickingButton, swap)}
     <GamepadKeyPicker
+      actions={isStickKey(pickingButton) ? "stick-key" : "gamepad"}
       glyph={glyphs[pickingButton]}
       {glyphStyle}
       glyphButton={pickingButton}

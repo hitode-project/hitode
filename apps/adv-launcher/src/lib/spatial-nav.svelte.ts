@@ -1,6 +1,7 @@
 import { tick } from "svelte";
 import { inTauri, onHostEvent } from "./bridge";
 import { nav } from "./nav.svelte";
+import { onOverlayInput } from "./overlay";
 import { selectSheet } from "./select-sheet.svelte";
 import {
   findSpatialTarget,
@@ -107,7 +108,7 @@ function findActiveLayer(): HTMLElement {
 function getFocusables(layer: HTMLElement): HTMLElement[] {
   return [...layer.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter((el) => {
     if (!isVisible(el)) return false;
-    if (el.closest(".scrim, .shade")) return false;
+    if (el.matches(".scrim, .shade")) return false;
     return true;
   });
 }
@@ -232,6 +233,7 @@ class SpatialNav {
   #syncQueued = false;
   #moreHandlers: (() => boolean)[] = [];
   #tabHandlers: ((delta: -1 | 1) => boolean)[] = [];
+  #overlayClaims = true;
 
   /** Registers a handler for Y (更多操作); returns cleanup. */
   onMore(handler: () => boolean): () => void {
@@ -268,6 +270,10 @@ class SpatialNav {
     void tick().then(() => {
       if (!this.active) return;
       const layer = findActiveLayer();
+      if (nav.route.name === "game" && layer === document.body) {
+        this.exitPadMode();
+        return;
+      }
       this.#lastLayer = layer;
       const focusables = getFocusables(layer);
       const target = findByFocusKey(focusables, restoredKey) ?? pickDefaultFocus(layer, focusables);
@@ -282,6 +288,13 @@ class SpatialNav {
     this.#installed = true;
 
     const stopHost = inTauri ? onHostEvent<GamepadNavEvent>("gamepad_nav", (ev) => this.handleEvent(ev)) : () => {};
+    const stopOverlay = onOverlayInput((input) => {
+      const claims = input.modal || input.wantsKeyboard;
+      this.#overlayClaims = claims;
+      if (nav.route.name === "game" && !claims && this.active) {
+        this.exitPadMode();
+      }
+    });
     const onCustom = (event: Event) => {
       const detail = (event as CustomEvent<GamepadNavEvent>).detail;
       if (detail) this.handleEvent(detail);
@@ -322,6 +335,7 @@ class SpatialNav {
     return () => {
       this.#installed = false;
       stopHost();
+      stopOverlay();
       nav.setFocusHooks(null);
       window.removeEventListener("hitode:gamepad-nav", onCustom);
       window.removeEventListener("pointerdown", onPointerDown, true);
@@ -412,11 +426,18 @@ class SpatialNav {
 
   #syncLayerFocus(): void {
     const layer = findActiveLayer();
+    if (nav.route.name === "game" && layer === document.body && !this.#overlayClaims) {
+      this.exitPadMode();
+      return;
+    }
     const prev = this.#lastLayer;
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     if (prev && prev !== layer) {
-      if (layer !== document.body && prev.isConnected) {
+      const prevStillOpen =
+        prev.isConnected && isVisible(prev) && (!(prev instanceof HTMLDialogElement) || prev.open);
+      const returningToStacked = this.#layerStack.some((entry) => entry.layer === layer);
+      if (layer !== document.body && prevStillOpen && !returningToStacked) {
         // Opening a new layer over the previous one: remember where focus was.
         const savedEl = active && prev.contains(active) ? active : null;
         this.#layerStack.push({ layer: prev, el: savedEl, key: focusKeyOf(savedEl) });
@@ -453,7 +474,7 @@ class SpatialNav {
     this.hasTabs = this.#tabHandlers.length > 0 || findTabButtons(layer).length >= 2;
     this.hasMore =
       this.#moreHandlers.length > 0 ||
-      Boolean(layer.querySelector<HTMLElement>("[data-pad-more]") && isVisible(layer.querySelector<HTMLElement>("[data-pad-more]")!));
+      [...layer.querySelectorAll<HTMLElement>("[data-pad-more]")].some(isVisible);
   }
 
   #focus(el: HTMLElement | null, smooth = true): void {
@@ -554,12 +575,20 @@ class SpatialNav {
     queueMicrotask(() => {
       if (!this.active) return;
       const next = findActiveLayer();
-      if (next !== prevLayer && next !== document.body && prevLayer.isConnected) {
+      const prevStillOpen =
+        prevLayer.isConnected &&
+        isVisible(prevLayer) &&
+        (!(prevLayer instanceof HTMLDialogElement) || prevLayer.open);
+      const returningToStacked = this.#layerStack.some((entry) => entry.layer === next);
+      if (next !== prevLayer && next !== document.body && prevStillOpen && !returningToStacked) {
         this.#layerStack.push({ layer: prevLayer, el: current, key: savedKey });
         if (this.#layerStack.length > 12) this.#layerStack.shift();
         this.#lastLayer = next;
         this.#focus(pickDefaultFocus(next, getFocusables(next)), false);
-      } else if (next === prevLayer && !current.isConnected) {
+      } else if (next !== prevLayer) {
+        this.#syncLayerFocus();
+        return;
+      } else if (!current.isConnected) {
         // In-place view swap inside the same container (e.g. Game.svelte pause subviews).
         this.#layerStack.push({ layer: prevLayer, el: null, key: savedKey });
         if (this.#layerStack.length > 12) this.#layerStack.shift();
@@ -589,8 +618,8 @@ class SpatialNav {
       if (this.#moreHandlers[i]?.()) return;
     }
     const layer = findActiveLayer();
-    const btn = layer.querySelector<HTMLElement>("[data-pad-more]");
-    if (btn && isVisible(btn)) btn.click();
+    const btn = [...layer.querySelectorAll<HTMLElement>("[data-pad-more]")].find(isVisible);
+    if (btn) btn.click();
   }
 
   #switchTab(delta: -1 | 1): void {

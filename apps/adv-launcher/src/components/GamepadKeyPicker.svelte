@@ -29,6 +29,7 @@
    */
   const EXTRA_ACTIONS = {
     gamepad: [SHOT_BINDING, RADIAL, FINE],
+    "stick-key": [SHOT_BINDING, FINE],
     radial: [SHOT_BINDING],
     pen: [SHOT_BINDING, RADIAL],
   } satisfies Record<string, KeyBinding[]>;

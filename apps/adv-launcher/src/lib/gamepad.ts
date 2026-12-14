@@ -40,6 +40,13 @@ export const STICK_KEYS: Record<"leftStick" | "rightStick", StickKeyId[]> = {
   rightStick: ["rsUp", "rsDown", "rsLeft", "rsRight"],
 };
 
+export function isStickKey(button: GamepadButtonId): button is StickKeyId {
+  return (
+    (STICK_KEYS.leftStick as readonly string[]).includes(button) ||
+    (STICK_KEYS.rightStick as readonly string[]).includes(button)
+  );
+}
+
 /** Raised when the built-in profiles change in a way saved configs adopt. */
 export const BUILTIN_REV = 3;
 

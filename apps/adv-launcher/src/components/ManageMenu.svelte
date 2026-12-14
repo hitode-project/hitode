@@ -114,6 +114,15 @@
     onclose();
     run();
   }
+
+  $effect(() =>
+    nav.onBack(() => {
+      if (removing) return true;
+      if (confirming) confirming = false;
+      else onclose();
+      return true;
+    }),
+  );
 </script>
 
 
