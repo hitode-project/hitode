@@ -57,6 +57,9 @@ pub struct SimOutput {
     scratch: Vec<f32>,
     /// Every sample this output rendered, interleaved, across opens.
     pub captured: Vec<f32>,
+    /// Whether callbacks append to `captured`; off when a test counts what
+    /// the callback itself does.
+    pub capture: bool,
     pub callbacks: u64,
 }
 
@@ -81,6 +84,7 @@ impl SimOutput {
             rendered_frames: 0,
             scratch: vec![0.0; period_frames * usize::from(channels)],
             captured: Vec::new(),
+            capture: true,
             callbacks: 0,
         }
     }
@@ -128,7 +132,9 @@ impl SimOutput {
             Timing::Native { .. } => 0,
         };
         reader.read_with_clock(&mut self.scratch, delay_us, clock);
-        self.captured.extend_from_slice(&self.scratch);
+        if self.capture {
+            self.captured.extend_from_slice(&self.scratch);
+        }
         self.rendered_frames += self.period_frames as u64;
         self.callbacks += 1;
         self.next_callback_us = self.host.now_us() + self.period_us();
