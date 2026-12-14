@@ -683,6 +683,35 @@ pub fn set_game_playback(playback: Playback) -> Result<(), String> {
         Ok(())
     })
 }
+/// Runs `f` on the running game's session, if there is one.
+fn with_session(f: impl FnOnce(&Session)) {
+    HOST.with_borrow(|host| {
+        if let Some(session) = host.as_ref().and_then(|h| h.session.as_ref()) {
+            f(session);
+        }
+    });
+}
+
+/// Presses or releases a key for the overlay, such as a quick radial slot;
+/// the game takes it as it takes a controller's.
+#[tauri::command]
+pub fn game_key(key: u32, down: bool) {
+    with_session(|session| session.synthetic_key(key, down));
+}
+
+/// Presses or releases left (`0`), right (`1`) or middle (`2`) for the overlay.
+#[tauri::command]
+pub fn game_mouse_button(right: Option<bool>, button: Option<u8>, down: bool) {
+    let code = button.unwrap_or(if right.unwrap_or(false) { 1 } else { 0 });
+    with_session(|session| session.synthetic_mouse_button(code, down));
+}
+
+/// Turns the wheel for the overlay, in whole notches.
+#[tauri::command]
+pub fn game_wheel(notches: i32) {
+    with_session(|session| session.synthetic_wheel(notches));
+}
+
 #[tauri::command]
 pub fn game_fps() -> f64 {
     HOST.with_borrow(|host| {
