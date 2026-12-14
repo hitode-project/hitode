@@ -199,16 +199,34 @@ pub fn source_index(sample: f32) -> Option<u32> {
     (value > 0.0).then_some(value as u32)
 }
 
+/// A float sample that carries source frame `index` exactly, for sources
+/// longer than `indexed_pcm16` can number. Exact up to 2^20 frames.
+pub fn indexed_f32(index: u32) -> f32 {
+    index as f32 / 1_048_576.0
+}
+
+/// The source frame index an `indexed_f32` sample carries, or `None` for
+/// silence.
+pub fn f32_index(sample: f32) -> Option<u32> {
+    let value = (sample * 1_048_576.0).round();
+    (value > 0.0).then_some(value as u32)
+}
+
 /// Collapse a decoded channel into `start-end` runs of consecutive source
 /// frames and `silence:N` runs, one per line.
 pub fn runs(samples: &[f32]) -> String {
+    runs_by(samples, source_index)
+}
+
+/// [`runs`] with the sample decoding given.
+pub fn runs_by(samples: &[f32], index: impl Fn(f32) -> Option<u32>) -> String {
     let mut lines = Vec::new();
     let mut at = 0;
     while at < samples.len() {
-        match source_index(samples[at]) {
+        match index(samples[at]) {
             None => {
                 let start = at;
-                while at < samples.len() && source_index(samples[at]).is_none() {
+                while at < samples.len() && index(samples[at]).is_none() {
                     at += 1;
                 }
                 lines.push(format!("silence:{}", at - start));
@@ -216,7 +234,7 @@ pub fn runs(samples: &[f32]) -> String {
             Some(first) => {
                 let mut last = first;
                 at += 1;
-                while at < samples.len() && source_index(samples[at]) == Some(last + 1) {
+                while at < samples.len() && index(samples[at]) == Some(last + 1) {
                     last += 1;
                     at += 1;
                 }
