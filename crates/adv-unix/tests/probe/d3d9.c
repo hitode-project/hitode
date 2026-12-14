@@ -87,6 +87,10 @@ int main(void)
     int drawn, backdrawn = 0, inked = 0, background = 0, other = 0;
     HWND window;
 
+    void (WINAPI *mute)(void) = (void (WINAPI *)(void))GetProcAddress(
+        GetModuleHandleW(L"d3d9.dll"), "DebugSetMute");
+    if (!mute) return 10;
+    mute();
     if (!(d3d = Direct3DCreate9(D3D_SDK_VERSION))) return 2;
     window = CreateWindowExW(0, L"static", L"probe", WS_POPUP | WS_VISIBLE, 0, 0, WIDTH, HEIGHT,
                              NULL, NULL, NULL, NULL);
