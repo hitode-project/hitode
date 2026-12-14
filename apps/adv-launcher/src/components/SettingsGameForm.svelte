@@ -19,7 +19,7 @@
     formatZoom,
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
-  import { canReveal, reveal, revealC } from "../lib/reveal";
+  import { canReveal, reveal, revealC, revealLabel } from "../lib/reveal";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
   import type { Codepage } from "../lib/host";
@@ -283,7 +283,7 @@
         {#if canReveal()}
           <button class="quiet" title={game.path} disabled={game.offline !== null} onclick={() => reveal(game.path)}>
             <Icon name="folder" size={15} />
-            <span>{t("在访达中显示")}</span>
+            <span>{t(revealLabel())}</span>
           </button>
         {:else}
           <button class="quiet" onclick={() => revealFolder(game.path)}>

@@ -28,7 +28,7 @@
   import { androidStorage } from "../lib/android-access.svelte";
   import { nav } from "../lib/nav.svelte";
   import { device } from "../lib/device.svelte";
-  import { canReveal, reveal } from "../lib/reveal";
+  import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import type { Codepage } from "../lib/host";
   import type { Game, LibraryFilter } from "../lib/types";
 
@@ -504,7 +504,7 @@
             {#if canReveal(game.path)}
               <button class="quick-link span-all" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => reveal(game.path)}>
                 <Icon name="folder" size={14} />
-                <span>{t("在访达中显示")}</span>
+                <span>{t(revealLabel())}</span>
               </button>
             {/if}
           </div>

@@ -8,7 +8,7 @@
   import { prefs } from "../lib/prefs.svelte";
   import { PERF_ISSUES } from "../lib/report";
   import { ISSUE_LABELS, ReportForm, SITUATIONS } from "../lib/report-form.svelte";
-  import { canReveal, reveal } from "../lib/reveal";
+  import { canReveal, reveal, revealLabel } from "../lib/reveal";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -193,7 +193,7 @@
         <div class="acts">
           <button class="secondary big" onclick={() => form.copy()}>{form.copied ? t("已复制") : t("复制报告")}</button>
           {#if canReveal() && form.savedPath}
-            <button class="reveal" onclick={() => reveal(form.savedPath)}>{t("在访达中显示")}</button>
+            <button class="reveal" onclick={() => reveal(form.savedPath)}>{t(revealLabel())}</button>
           {/if}
           <button class="primary big" data-autofocus onclick={() => nav.back()} style="min-width: 96px">{t("完成")}</button>
         </div>

@@ -5,6 +5,8 @@ function guessPlatform(): string {
   const ua = navigator.userAgent;
   if (/Android/.test(ua)) return "android";
   if (/iPhone|iPad/.test(ua)) return "ios";
+  // iPadOS's web view says it is a Mac; only an iPad has a touch screen among them.
+  if (/Mac/.test(ua) && navigator.maxTouchPoints > 1) return "ios";
   if (/Mac/.test(ua)) return "macos";
   if (/Windows/.test(ua)) return "windows";
   return "linux";

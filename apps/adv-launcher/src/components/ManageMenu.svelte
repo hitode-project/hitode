@@ -4,7 +4,7 @@
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type GameCopy, type RemovableCopy } from "../lib/game-storage.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { canReveal, reveal } from "../lib/reveal";
+  import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import type { Game } from "../lib/types";
 
   // The "更多操作" menu of the manage screen's detail panel, also used as the
@@ -150,7 +150,7 @@
       {#if canReveal(game.path)}
         <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(() => reveal(game.path))}>
           <span class="ic"><Icon name="folder" size={15} /></span>
-          <span>{t("在访达中显示")}</span>
+          <span>{t(revealLabel())}</span>
         </button>
       {/if}
       <div class="sep" role="separator"></div>

@@ -14,7 +14,7 @@
   import { pauser, runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { canReveal, reveal } from "../lib/reveal";
+  import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import { modal, onOverlayInput, region, shown, type Rect } from "../lib/overlay";
   import { screen, trackScreen, type GameLayout } from "../lib/screen.svelte";
   import { drawerEdgeInset, preferredDrawerSide, type DrawerSide } from "../lib/touch-layout";
@@ -1039,7 +1039,7 @@
               </button>
               <button class="qrow" onclick={openReport}>{t("报告问题…")}</button>
               {#if canReveal() && game}
-                <button class="qrow" disabled={game.offline !== null} onclick={() => game && reveal(game.path)}>{t("在访达中显示")}</button>
+                <button class="qrow" disabled={game.offline !== null} onclick={() => game && reveal(game.path)}>{t(revealLabel())}</button>
               {/if}
             </div>
           {/if}
