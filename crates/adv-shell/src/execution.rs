@@ -133,10 +133,10 @@ impl Execution {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-fn raise_open_file_limit() {
+pub(crate) fn raise_open_file_limit() {
     // The in-process Wine server's three pipes use six descriptors per guest
     // thread. Leave room for the game and the host UI as well.
-    const OPEN_FILES: libc::rlim_t = 1024;
+    const OPEN_FILES: libc::rlim_t = 8192;
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

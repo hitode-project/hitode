@@ -62,8 +62,10 @@ pub const PEB_ADDR: u32 = 0x7ffd_f000;
 /// TEB of execution storage slot `i` is at `TEB_TOP - i * PAGE`, or in
 /// blocks of more pages, [`teb_block_addr`].
 pub const TEB_TOP: u32 = PEB_ADDR - PAGE;
-/// Maximum concurrent slots, for one-page TEBs. Larger blocks fit fewer slots.
-pub const MAX_CONTEXTS: u32 = teb_capacity(1);
+/// Maximum concurrent guest contexts. The reserved TEB area holds the first
+/// [`teb_capacity`] slots; further contexts allocate TEB blocks from the guest
+/// arena.
+pub const MAX_CONTEXTS: u32 = 1_024;
 
 pub const fn teb_capacity(pages: u32) -> u32 {
     (PEB_ADDR - TEB_REGION_START) / (pages * PAGE)

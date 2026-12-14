@@ -985,14 +985,40 @@ mod tests {
         )
         .unwrap();
         machine.sys.teb_pages = TEB_PAGES;
-        for _ in 0..111 {
+        let fixed = adv_machine::layout::teb_capacity(TEB_PAGES) as usize;
+        let limit = adv_machine::layout::MAX_CONTEXTS;
+        for _ in 0..limit {
             machine.spawn("live", PARK_ADDR, &[], 0).unwrap();
         }
-        let last = 110;
-        let teb = machine.sys.contexts[last as usize].teb;
-        assert_eq!(teb, 0x7ff0_1000);
+        assert_eq!(machine.sys.contexts[fixed - 1].teb, 0x7ff0_1000);
+        let overflow = machine.sys.contexts[fixed].teb;
+        assert!(overflow < adv_machine::layout::DYN_END);
+        assert!(machine.sys.vm.region(overflow).is_some());
+        assert!(machine.cpu.read_u32(overflow).is_ok());
+        assert!(machine.cpu.read_u32(overflow + TEB_PAGES * PAGE).is_err());
         machine
             .visit_context(Some(0), |env| {
+                let info = env.sys.vm.alloc(env.cpu, PAGE, Prot::RW).unwrap();
+                let query = [CURRENT_PROCESS, overflow, 0, info, 28, 0];
+                assert!(matches!(
+                    crate::memory::query(env, &query),
+                    Outcome::Return(status::SUCCESS)
+                ));
+                assert_eq!(env.cpu.read_u32(info).unwrap(), overflow);
+                assert_eq!(env.cpu.read_u32(info + 4).unwrap(), overflow);
+                assert_eq!(env.cpu.read_u32(info + 8).unwrap(), PAGE_READWRITE);
+                assert_eq!(env.cpu.read_u32(info + 12).unwrap(), TEB_PAGES * PAGE);
+                assert_eq!(env.cpu.read_u32(info + 16).unwrap(), MEM_COMMIT);
+                assert_eq!(env.cpu.read_u32(info + 20).unwrap(), PAGE_READWRITE);
+                assert_eq!(env.cpu.read_u32(info + 24).unwrap(), Kind::Private as u32);
+                let tail = overflow + TEB_PAGES * PAGE;
+                let tail_query = [CURRENT_PROCESS, tail, 0, info, 28, 0];
+                assert!(matches!(
+                    crate::memory::query(env, &tail_query),
+                    Outcome::Return(status::SUCCESS)
+                ));
+                assert_eq!(env.cpu.read_u32(info + 16).unwrap(), MEM_RESERVE);
+
                 let handle = env.sys.vm.alloc(env.cpu, PAGE, Prot::RW).unwrap();
                 env.cpu.write_u32(handle, u32::MAX).unwrap();
                 let args = [handle, 0, 0, CURRENT_PROCESS, PARK_ADDR, 0, 0, 0, 0, 0, 0];
@@ -1003,9 +1029,41 @@ mod tests {
                 assert_eq!(env.cpu.read_u32(handle).unwrap(), u32::MAX);
             })
             .unwrap();
+        let last = limit - 1;
+        let teb = machine.sys.contexts[last as usize].teb;
         assert!(machine.sys.terminate_context_stopped(last, 0));
         let replacement = machine.spawn("replacement", PARK_ADDR, &[], 0).unwrap();
+        assert_eq!(replacement, limit);
         assert_eq!(machine.sys.contexts[replacement as usize].teb, teb);
+        assert!(machine.sys.terminate_context_stopped(replacement, 0));
+        assert!(machine.sys.terminate_context_stopped(fixed as u32, 0));
+        // Spawning one thread reclaims both retired dynamic TEBs and reuses the higher
+        // reservation, leaving `teb` unmapped so ThreadZeroTlsCell must skip retired contexts.
+        let _reclaimed = machine.spawn("reclaimed", PARK_ADDR, &[], 0).unwrap();
+        assert!(machine.sys.vm.region(teb).is_none());
+        assert!(machine.cpu.read_u32(teb).is_err());
+        machine
+            .visit_context(Some(0), |env| {
+                let slot_index = env.sys.vm.alloc(env.cpu, PAGE, Prot::RW).unwrap();
+                env.cpu.write_u32(slot_index, 3).unwrap();
+                env.cpu
+                    .write_u32(slot_index + 0xe10 + 12, 0x1234_5678)
+                    .unwrap();
+                let live_teb = env.sys.contexts[0].teb;
+                env.cpu
+                    .write_u32(live_teb + 0xe10 + 12, 0xdead_beef)
+                    .unwrap();
+                assert!(matches!(
+                    crate::information::set_thread(env, &[u32::MAX - 1, 8, slot_index, 4]),
+                    Outcome::Return(status::SUCCESS)
+                ));
+                assert_eq!(env.cpu.read_u32(live_teb + 0xe10 + 12).unwrap(), 0);
+                assert_eq!(
+                    env.cpu.read_u32(slot_index + 0xe10 + 12).unwrap(),
+                    0x1234_5678
+                );
+            })
+            .unwrap();
     }
 
     // spec: NT-PROC-2

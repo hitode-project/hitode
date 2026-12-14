@@ -500,6 +500,7 @@ fn display_timings_requested(options: &Options) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
+    crate::execution::raise_open_file_limit();
     let wake = WakeEvent::new().map_err(|e| e.to_string())?;
     let mut background =
         adv_sync::background::Builder::new(wake.clone()).map_err(|e| e.to_string())?;

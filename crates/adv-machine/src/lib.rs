@@ -552,9 +552,9 @@ impl Sys {
         }
         Some(old)
     }
-    /// Whether another context fits in the current TEB layout.
+    /// Whether another context fits in the concurrent context limit.
     pub fn has_context_slot(&self) -> bool {
-        self.wakes.entries().len() < teb_capacity(self.teb_pages) as usize
+        self.wakes.entries().len() < MAX_CONTEXTS as usize && self.objects.can_insert()
     }
 
     /// Create a guest context that will start at `entry(args...)`. Its return ends the thread.
@@ -571,7 +571,7 @@ impl Sys {
             addr: 0,
             len: stack_size,
         })?;
-        let slot = self.wakes.free_slot(teb_capacity(self.teb_pages));
+        let slot = self.wakes.free_slot(MAX_CONTEXTS);
         let Some(slot) = slot.filter(|_| self.objects.can_insert()) else {
             return Err(MemFault {
                 addr: 0,
@@ -582,12 +582,31 @@ impl Sys {
         let base = self.vm.alloc_with_guard(cpu, stack_size, PAGE, Prot::RW)?;
         let (lo, hi) = (base + PAGE, base + PAGE + stack_size);
         let tid = self.next_tid;
-        let teb = teb_block_addr(slot, self.teb_pages);
         let teb_size = self.teb_pages * PAGE;
-        let mut mapped_teb = false;
+        let dynamic_teb = slot >= teb_capacity(self.teb_pages);
+        let teb = if dynamic_teb {
+            let Some(teb) = self.vm.reserve(teb_size) else {
+                let _ = self.vm.free(cpu, base);
+                return Err(MemFault {
+                    addr: 0,
+                    len: teb_size,
+                });
+            };
+            if let Err(error) = cpu.map(teb, teb_size, Prot::RW) {
+                self.vm.release_reservation(teb);
+                let _ = self.vm.free(cpu, base);
+                return Err(error);
+            }
+            teb
+        } else {
+            let teb = teb_block_addr(slot, self.teb_pages);
+            if let Err(error) = cpu.map(teb, teb_size, Prot::RW) {
+                let _ = self.vm.free(cpu, base);
+                return Err(error);
+            }
+            teb
+        };
         let result = (|| {
-            cpu.map(teb, teb_size, Prot::RW)?;
-            mapped_teb = true;
             for (off, v) in [
                 (teb::EXCEPTION_LIST, u32::MAX),
                 (teb::STACK_BASE, hi),
@@ -626,7 +645,9 @@ impl Sys {
         let (sp, tls_directory, tls_blocks, audio_guest) = match result {
             Ok(sp) => sp,
             Err(error) => {
-                if mapped_teb {
+                if dynamic_teb {
+                    let _ = self.vm.free_runs(cpu, teb, [(teb, teb_size)]);
+                } else {
                     let _ = cpu.unmap(teb, teb_size);
                 }
                 let _ = self.vm.free(cpu, base);
@@ -654,6 +675,7 @@ impl Sys {
                 stack: base,
                 tls_directory,
                 tls_blocks,
+                teb_dynamic: dynamic_teb,
             }),
             bootstrap_pending: None,
             frames: Vec::new(),
@@ -737,7 +759,12 @@ impl Sys {
                 self.vm.free(cpu, storage.stack)?;
                 storage.stack = 0;
             }
-            cpu.unmap(context.teb, self.teb_pages * PAGE)?;
+            if storage.teb_dynamic {
+                self.vm
+                    .free_runs(cpu, context.teb, [(context.teb, self.teb_pages * PAGE)])?;
+            } else {
+                cpu.unmap(context.teb, self.teb_pages * PAGE)?;
+            }
             context.storage = None;
             context.initial_registers.clear();
             context.bootstrap_pending = None;

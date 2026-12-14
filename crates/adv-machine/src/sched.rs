@@ -320,6 +320,8 @@ pub(crate) struct ContextStorage {
     pub stack: u32,
     pub tls_directory: u32,
     pub tls_blocks: Vec<(u32, u32)>,
+    /// The TEB block was allocated from the guest arena instead of the reserved TEB area.
+    pub teb_dynamic: bool,
 }
 
 impl Context {
