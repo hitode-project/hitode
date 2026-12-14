@@ -432,8 +432,10 @@ pub fn lowest_battery() -> Option<u8> {
 }
 
 /// Plays one transient on a controller's haptics: firm when `strong`, light
-/// otherwise. Controllers without haptics stay silent.
+/// otherwise. Controllers without haptics stay silent. Restarts or rebuilds
+/// the engine if iOS stopped it while the app was backgrounded.
 pub fn rumble(device_id: &str, strong: bool) {
+    let intensity = if strong { 0.9 } else { 0.45 };
     let engine = HOST.with_borrow_mut(|host| {
         let entry = host.attached.iter_mut().find(|a| a.id == device_id)?;
         if entry.haptics.is_none() {
@@ -441,8 +443,26 @@ pub fn rumble(device_id: &str, strong: bool) {
         }
         entry.haptics.clone()
     });
-    if let Some(engine) = engine {
-        play_transient(&engine, if strong { 0.9 } else { 0.45 });
+    let Some(engine) = engine else {
+        return;
+    };
+    if play_transient(&engine, intensity) {
+        return;
+    }
+    // Backgrounding on iOS stops CHHapticEngine without auto-restarting it on
+    // play; restart once, or recreate the engine if the server reset it.
+    let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+    let restarted: Bool = unsafe { msg_send![&*engine, startAndReturnError: no_error] };
+    if restarted.as_bool() && play_transient(&engine, intensity) {
+        return;
+    }
+    let rebuilt = HOST.with_borrow_mut(|host| {
+        let entry = host.attached.iter_mut().find(|a| a.id == device_id)?;
+        entry.haptics = make_haptic_engine(&entry.controller);
+        entry.haptics.clone()
+    });
+    if let Some(fresh) = rebuilt {
+        let _ = play_transient(&fresh, intensity);
     }
 }
 
@@ -460,13 +480,13 @@ fn make_haptic_engine(controller: &AnyObject) -> Option<Retained<AnyObject>> {
     started.as_bool().then_some(engine)
 }
 
-fn play_transient(engine: &AnyObject, intensity: f32) {
+fn play_transient(engine: &AnyObject, intensity: f32) -> bool {
     let (Some(parameter), Some(event), Some(pattern)) = (
         AnyClass::get(c"CHHapticEventParameter"),
         AnyClass::get(c"CHHapticEvent"),
         AnyClass::get(c"CHHapticPattern"),
     ) else {
-        return;
+        return false;
     };
     let no_error: *mut *mut AnyObject = std::ptr::null_mut();
     unsafe {
@@ -495,12 +515,14 @@ fn play_transient(engine: &AnyObject, intensity: f32) {
             error: no_error
         ];
         let Some(pattern) = pattern else {
-            return;
+            return false;
         };
         let player: Option<Retained<AnyObject>> =
             msg_send![engine, createPlayerWithPattern: &*pattern, error: no_error];
         if let Some(player) = player {
-            let _: Bool = msg_send![&*player, startAtTime: 0.0f64, error: no_error];
+            let started: Bool = msg_send![&*player, startAtTime: 0.0f64, error: no_error];
+            return started.as_bool();
         }
+        false
     }
 }

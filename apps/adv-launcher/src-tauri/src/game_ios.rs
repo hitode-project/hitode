@@ -502,6 +502,7 @@ pub async fn start_game(
                 }
                 let wake = match &event {
                     adv_shell::window::ViewEvent::Keyboard => true,
+                    adv_shell::window::ViewEvent::PenShortcut { .. } => true,
                     adv_shell::window::ViewEvent::Radial(
                         RadialInput::Prepare | RadialInput::OpenAt { .. },
                     ) => true,
@@ -836,9 +837,16 @@ pub async fn game_key(window: WebviewWindow, key: u32, down: bool) -> Result<(),
 /// Locks Ctrl down for the overlay, or lets it go ([`crate::ctrl_lock`]).
 #[tauri::command]
 pub async fn game_lock_ctrl(window: WebviewWindow, locked: bool) -> Result<(), String> {
+    let app = window.app_handle().clone();
     on_ui(window.app_handle(), move || {
-        crate::ctrl_lock::set(locked);
-        lock_ctrl(locked);
+        let allow = !locked || HOST.with_borrow(|host| !host.lifecycle.paused());
+        if allow {
+            crate::ctrl_lock::set(locked);
+            lock_ctrl(locked);
+        } else {
+            crate::ctrl_lock::set(false);
+            crate::ctrl_lock::unlocked(&app);
+        }
         Ok(())
     })
     .await
@@ -907,11 +915,19 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
 }
 
 pub(crate) fn wake_overlay_for_gamepad() {
-    HOST.with_borrow(|host| {
+    HOST.with_borrow_mut(|host| {
         if let Some(container) = &host.container {
+            if let Some(app) = &host.app {
+                host.overlay_change = app.state::<OverlayState>().changes();
+            }
             container.set_overlay_visible(true);
         }
     });
+}
+
+/// Runs `f` on the thread that owns [`HOST`] (UIKit's main thread on iOS).
+pub(crate) fn run_on_host_thread(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
+    let _ = app.run_on_main_thread(f);
 }
 
 pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput) {

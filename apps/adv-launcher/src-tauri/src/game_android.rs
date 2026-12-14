@@ -644,9 +644,16 @@ pub async fn game_key(window: WebviewWindow, key: u32, down: bool) -> Result<(),
 /// Locks Ctrl down for the overlay, or lets it go ([`crate::ctrl_lock`]).
 #[tauri::command]
 pub async fn game_lock_ctrl(window: WebviewWindow, locked: bool) -> Result<(), String> {
+    let app = window.app_handle().clone();
     on_ui(&window, move || {
-        crate::ctrl_lock::set(locked);
-        lock_ctrl(locked);
+        let allow = !locked || HOST.with_borrow(|host| !host.lifecycle.paused());
+        if allow {
+            crate::ctrl_lock::set(locked);
+            lock_ctrl(locked);
+        } else {
+            crate::ctrl_lock::set(false);
+            crate::ctrl_lock::unlocked(&app);
+        }
         Ok(())
     })
     .await
@@ -705,6 +712,15 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
 }
 
 pub(crate) fn wake_overlay_for_gamepad() {}
+
+/// Runs `f` on the Activity UI thread that owns [`HOST`].
+pub(crate) fn run_on_host_thread(app: &tauri::AppHandle, f: impl FnOnce() + Send + 'static) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.with_webview(move |webview| {
+            webview.jni_handle().exec(move |_, _, _| f());
+        });
+    }
+}
 
 pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput) {
     use adv_shell::gamepad::GamepadOutput;

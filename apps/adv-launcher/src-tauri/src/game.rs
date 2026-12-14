@@ -331,6 +331,9 @@ pub async fn start_game(
                             host.exit.take()
                         });
                         crate::gamepad::on_pause_or_stop();
+                        if crate::ctrl_lock::take() {
+                            crate::ctrl_lock::unlocked(finished_window.app_handle());
+                        }
                         crate::play::finished(
                             &finished_window,
                             id,
@@ -478,6 +481,7 @@ pub async fn post_text(window: WebviewWindow, text: String) -> Result<usize, Str
 /// page is open.
 #[tauri::command]
 pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), String> {
+    let app = window.app_handle().clone();
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {
@@ -495,6 +499,10 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
             });
             if paused {
                 crate::gamepad::on_pause_or_stop();
+                if crate::ctrl_lock::take() {
+                    lock_ctrl(false);
+                    crate::ctrl_lock::unlocked(&app);
+                }
             }
             let _ = reply.send(done);
         })
@@ -621,7 +629,12 @@ pub fn window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 tauri::WindowEvent::Focused(true) => {
                     host.focus(window.state::<OverlayState>().router().keyboard());
                 }
-                tauri::WindowEvent::Focused(false) => session.resign_key(),
+                tauri::WindowEvent::Focused(false) => {
+                    session.resign_key();
+                    if crate::ctrl_lock::take() {
+                        crate::ctrl_lock::unlocked(&host.app);
+                    }
+                }
                 // Closing the window while a game runs ends only the game, as
                 // Quit does; the library stays open.
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -769,9 +782,15 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
 pub(crate) fn wake_overlay_for_gamepad() {
     HOST.with_borrow_mut(|host| {
         if let Some(host) = host {
+            host.overlay_change = host.app.state::<OverlayState>().changes();
             host.container.set_overlay_visible(true);
         }
     });
+}
+
+/// Runs `f` on the thread that owns [`HOST`] (AppKit's main thread on macOS).
+pub(crate) fn run_on_host_thread(app: &tauri::AppHandle, f: impl FnOnce() + Send + 'static) {
+    let _ = app.run_on_main_thread(f);
 }
 
 pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput) {

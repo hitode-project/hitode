@@ -37,10 +37,29 @@ fn game_dir(app: &AppHandle, game_id: &str) -> Result<PathBuf, String> {
     Ok(root(app)?.join(game_id))
 }
 
-/// Where a screenshot of `title` taken now goes.
+/// Where a screenshot of `title` taken now goes, adding a numeric suffix when
+/// another shot was already taken in the same second.
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) fn new_path(app: &AppHandle, game_id: &str, title: &str) -> Result<PathBuf, String> {
-    Ok(game_dir(app, game_id)?.join(file_name(title, Local::now())))
+    let dir = game_dir(app, game_id)?;
+    Ok(unique_path(&dir, title, Local::now()))
+}
+
+/// Picks a non-colliding file path in `dir` for a screenshot taken at `at`.
+fn unique_path(dir: &Path, title: &str, at: DateTime<Local>) -> PathBuf {
+    let base = file_name(title, at);
+    let candidate = dir.join(&base);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = base.strip_suffix(".png").unwrap_or(&base);
+    for n in 2u32.. {
+        let next = dir.join(format!("{stem} ({n}).png"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
 }
 
 /// The file name of a screenshot of `title` taken at `at`, safe on every
@@ -184,6 +203,23 @@ mod tests {
         );
         assert_eq!(file_name(" .. ", at), "Hitode 2026-12-14 11.36.05.png");
         assert_eq!(file_name(&"長".repeat(80), at).chars().count(), 60 + 24);
+    }
+
+    #[test]
+    fn rapid_screenshots_in_the_same_second_do_not_overwrite_each_other() {
+        let dir = std::env::temp_dir().join(format!("hitode-shot-uniq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let at = Local.with_ymd_and_hms(2026, 12, 14, 11, 36, 5).unwrap();
+        let first = unique_path(&dir, "Title", at);
+        assert!(first.ends_with("Title 2026-12-14 11.36.05.png"));
+        fs::write(&first, b"1").unwrap();
+        let second = unique_path(&dir, "Title", at);
+        assert!(second.ends_with("Title 2026-12-14 11.36.05 (2).png"));
+        fs::write(&second, b"2").unwrap();
+        let third = unique_path(&dir, "Title", at);
+        assert!(third.ends_with("Title 2026-12-14 11.36.05 (3).png"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     // spec: HOST-SES-14

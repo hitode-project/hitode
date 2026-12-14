@@ -545,7 +545,11 @@ class MainActivity : TauriActivity() {
         // AND-APP-14: a Bluetooth S Pen air action arrives as the trigger key
         // res/xml/spen_remote_actions.xml names, from no controller.
         val air = event.keyCode - KeyEvent.KEYCODE_BUTTON_1
-        if (air in 0 until SPEN_AIR_ACTIONS) {
+        if (tracked == null &&
+            hasSpen() &&
+            (event.device == null || !isRealGamepad(event.device)) &&
+            air in 0 until SPEN_AIR_ACTIONS
+        ) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 Log.i("hitode", "S Pen air action $air from device ${event.deviceId} source ${event.source}")
                 nativeSpenAction(air)

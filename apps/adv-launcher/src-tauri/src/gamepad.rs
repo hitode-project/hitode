@@ -616,7 +616,7 @@ pub fn init(app: AppHandle, data_dir: &Path) {
                     return;
                 }
                 if claims {
-                    let _ = handle.run_on_main_thread(on_pause_or_stop);
+                    crate::game::run_on_host_thread(&handle, on_pause_or_stop);
                 } else {
                     reset_nav();
                 }
@@ -1075,7 +1075,11 @@ pub fn gamepad_save_config(mut config: GamepadConfig) -> Result<GamepadSnapshot,
         (outputs, rt.snapshot())
     };
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-    dispatch_outputs(outputs);
+    if !outputs.is_empty()
+        && let Some(app) = APP.get()
+    {
+        crate::game::run_on_host_thread(app, move || dispatch_outputs(outputs));
+    }
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     let _ = outputs;
     emit_state(&snapshot);
