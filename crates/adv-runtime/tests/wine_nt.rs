@@ -471,7 +471,7 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-// spec: WINE-SYS-4, PROC-ISO-1, PROC-HANDLE-1, PROC-CREATE-2, PROC-MEM-1, SRV-SYNC-3, A64-MEM-13
+// spec: WINE-SYS-4, PROC-ISO-1, PROC-HANDLE-1, PROC-CREATE-2, PROC-CREATE-5, PROC-MEM-1, SRV-SYNC-3, A64-MEM-13
 #[test]
 fn children() {
     let Some((stop, text)) = probe_inspect(
@@ -536,6 +536,12 @@ fn children() {
             "terminate_child",
             "terminated_wait",
             "terminated_exit",
+            "stackless_main",
+            "stackless_main_wait",
+            "stackless_main_exit",
+            "stackless_thread",
+            "stackless_thread_wait",
+            "stackless_thread_exit",
         ],
     );
 }

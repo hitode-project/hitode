@@ -3,6 +3,16 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+static DWORD WINAPI idle(void *argument) { (void)argument; return 0; }
+/* Resumes `thread`, created suspended, with an Esp that leaves no room
+ * for its startup frame. */
+static BOOL resume_without_stack(HANDLE thread) {
+    CONTEXT context={0};
+    context.ContextFlags=CONTEXT_CONTROL;
+    if(!GetThreadContext(thread,&context)) return FALSE;
+    context.Esp=0x1000;
+    return SetThreadContext(thread,&context) && ResumeThread(thread)==1;
+}
 static void check(const char *name, BOOL ok) {
     printf("%s=%s\n",name,ok?"ok":"FAIL"); fflush(stdout);
     if(!ok){printf("error=%lu\n",GetLastError());ExitProcess(1);}
@@ -42,6 +52,12 @@ int main(void) {
         return 42;
     }
     if(strstr(GetCommandLineA(),"--child")) return 37;
+    if(strstr(GetCommandLineA(),"--stackless")) {
+        HANDLE thread=CreateThread(NULL,0,idle,NULL,CREATE_SUSPENDED,NULL);
+        if(!thread || !resume_without_stack(thread)) return 2;
+        WaitForSingleObject(thread,30000);
+        return 38;
+    }
     sections[0]=executable_section((void *)0x33000000,TRUE);
     sections[1]=executable_section((void *)0x33010000,FALSE);
     sections[2]=executable_section((void *)0x33020000,TRUE);
@@ -100,6 +116,18 @@ int main(void) {
     check("terminate_child",TerminateProcess(child.hProcess,41));
     check("terminated_wait",WaitForSingleObject(child.hProcess,30000)==WAIT_OBJECT_0);
     check("terminated_exit",GetExitCodeProcess(child.hProcess,&code)&&code==41);
+    CloseHandle(child.hThread);CloseHandle(child.hProcess);
+    /* spec: PROC-CREATE-5 */
+    snprintf(command,sizeof(command),"\"%s\" --child",exe);
+    check("stackless_main",CreateProcessA(NULL,command,NULL,NULL,FALSE,CREATE_SUSPENDED,NULL,NULL,&startup,&child)
+          &&resume_without_stack(child.hThread));
+    check("stackless_main_wait",WaitForSingleObject(child.hProcess,30000)==WAIT_OBJECT_0);
+    check("stackless_main_exit",GetExitCodeProcess(child.hProcess,&code)&&code==STATUS_ACCESS_VIOLATION);
+    CloseHandle(child.hThread);CloseHandle(child.hProcess);
+    snprintf(command,sizeof(command),"\"%s\" --stackless",exe);
+    check("stackless_thread",CreateProcessA(NULL,command,NULL,NULL,FALSE,0,NULL,NULL,&startup,&child));
+    check("stackless_thread_wait",WaitForSingleObject(child.hProcess,30000)==WAIT_OBJECT_0);
+    check("stackless_thread_exit",GetExitCodeProcess(child.hProcess,&code)&&code==STATUS_ACCESS_VIOLATION);
     CloseHandle(child.hThread);CloseHandle(child.hProcess);
     return 0;
 }

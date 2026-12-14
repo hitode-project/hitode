@@ -3,7 +3,7 @@ use crate::{
     context, protocol, server,
     status::{self, Error},
 };
-use adv_cpu::backend::ArchitecturalState;
+use adv_cpu::backend::{ArchitecturalState, GuestExt};
 use adv_machine::{CtxId, Env, Machine};
 use std::collections::BTreeMap;
 
@@ -14,7 +14,7 @@ pub(crate) const COOKIE: u64 = u64::MAX - 1;
 struct Suspended {
     image: [u8; context::SIZE],
     state: ArchitecturalState,
-    initial: Option<u32>,
+    initial: Option<(u32, u32)>,
     sent: bool,
 }
 #[derive(Default)]
@@ -50,9 +50,16 @@ pub fn suspend(env: &mut Env<'_>) -> Result<(), Error> {
     let initial = (env.sys.set_initial_registers(env.context, &[])
         || env.ext.get::<super::Ntdll>().get("LdrInitializeThunk")
             == Some(env.cpu.reg(adv_cpu::backend::Reg::Eip)))
-    .then(|| env.sys.contexts[env.context as usize].stack_hi - 16 - context::SIZE as u32);
+    .then(|| {
+        let esp = env.cpu.reg(adv_cpu::backend::Reg::Esp);
+        let return_address = env.cpu.read_u32(esp).unwrap_or(0);
+        let at = env.cpu.read_u32(esp + 4).unwrap_or_else(|_| {
+            env.sys.contexts[env.context as usize].stack_hi - 16 - context::SIZE as u32
+        });
+        (at, return_address)
+    });
     let mut image = context::encode(&state);
-    if let Some(at) = initial {
+    if let Some((at, _)) = initial {
         env.cpu
             .read(at, &mut image)
             .map_err(|_| status::ACCESS_VIOLATION)?;
@@ -67,6 +74,74 @@ pub fn suspend(env: &mut Env<'_>) -> Result<(), Error> {
         },
     );
     select(env)
+}
+
+/// Writes the resumed start `CONTEXT` and `LdrInitializeThunk` call frame
+/// below the resumed `CONTEXT`'s `Esp`, as Wine's `call_init_thunk` does.
+/// A parent that wrote below the initial `Esp` and lowered `Esp` via
+/// `SetThreadContext` neither clobbers the init frame nor has its stack
+/// payload overwritten.
+fn place_initial_frame(
+    env: &mut Env<'_>,
+    context: CtxId,
+    image: &[u8; context::SIZE],
+    return_address: u32,
+) -> Result<(), Error> {
+    let esp = u32::from_le_bytes(image[0xc4..0xc8].try_into().unwrap());
+    let at = (esp & !3).wrapping_sub(context::SIZE as u32);
+    let frame = at.wrapping_sub(20);
+    env.cpu
+        .write(at, image)
+        .map_err(|_| status::ACCESS_VIOLATION)?;
+    for (index, value) in [return_address, at, 0, 0, 0].into_iter().enumerate() {
+        env.cpu
+            .write_u32(frame + 4 * index as u32, value)
+            .map_err(|_| status::ACCESS_VIOLATION)?;
+    }
+    env.cpu.set_reg(adv_cpu::backend::Reg::Esp, frame);
+    env.sys.set_start_stack(context, frame);
+    Ok(())
+}
+
+/// Places the startup frame, or ends the process when that write faults.
+/// Windows ends the whole process with `STATUS_ACCESS_VIOLATION` when a
+/// resumed thread's `Esp` leaves no writable room for its startup frame:
+/// no handler can run on that stack either.
+fn resume_initial_frame(
+    env: &mut Env<'_>,
+    context: CtxId,
+    image: &[u8; context::SIZE],
+    return_address: u32,
+) -> Result<(), Error> {
+    match place_initial_frame(env, context, image, return_address) {
+        Err(Error::Status(code)) => end_process(env, code),
+        result => result,
+    }
+}
+
+/// Ends the process with `code` at a scheduling boundary. The server records
+/// `code` for every thread and kills the others; their contexts end where
+/// they stand, as in `process::terminate`.
+fn end_process(env: &mut Env<'_>, code: u32) -> Result<(), Error> {
+    let mut request = protocol::TerminateProcessRequest {
+        handle: 0,
+        exit_code: code as i32,
+        ..Default::default()
+    };
+    let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+    status::check(reply.header.error)?;
+    let live: Vec<_> = env
+        .sys
+        .contexts
+        .iter()
+        .filter(|context| !context.is_done())
+        .map(|context| context.id)
+        .collect();
+    for context in live {
+        server::end_thread(env, context);
+    }
+    env.sys.terminate_process_stopped(code);
+    Ok(())
 }
 
 fn select(env: &mut Env<'_>) -> Result<(), Error> {
@@ -102,10 +177,8 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
             if size >= 64 + 1720 {
                 context::from_server(&reply_data[64..], &mut suspended.image);
             }
-            if let Some(at) = suspended.initial {
-                env.cpu
-                    .write(at, &suspended.image)
-                    .map_err(|_| status::ACCESS_VIOLATION)?;
+            if let Some((_, return_address)) = suspended.initial {
+                resume_initial_frame(env, context, &suspended.image, return_address)?;
             } else {
                 // A signal can interrupt either guest code or a parked host call.
                 // Only register parts the server changed replace that saved state.
@@ -177,4 +250,69 @@ pub fn wake(machine: &mut Machine<adv_cpu::Cpu>) -> Result<bool, String> {
             .map_err(|e| format!("Wine signal wake: {e:?}"))?;
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adv_cpu::{
+        Cpu,
+        backend::{Guest, Reg},
+    };
+    use adv_machine::{Clock, layout::PARK_ADDR};
+
+    // spec: PROC-CREATE-4
+    #[test]
+    fn initial_resume_relocates_init_frame_below_lowered_esp() {
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, true).unwrap(),
+            crate::dispatch::Platform,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let entry = 0x7bc1_37b0;
+        let id = machine.spawn("child", entry, &[], 0x10_000).unwrap();
+        let stack_hi = machine.sys.contexts[id as usize].stack_hi;
+        let initial_esp = stack_hi - 16;
+        let payload_base = initial_esp - 0x480;
+        let payload = [0x5au8; 0x480];
+        let return_address = 0xdead_beef;
+
+        // Simulate a parent writing payload bytes below the initial Esp
+        // (clobbering the original init frame area) and lowering Esp in the
+        // suspended thread's CONTEXT.
+        machine.cpu.write(payload_base, &payload).unwrap();
+        let mut state = machine.cpu.capture_architecture().unwrap();
+        state.eip = payload_base;
+        state.regs[4] = payload_base;
+        let image = context::encode(&state);
+
+        machine
+            .visit_context(Some(id), |env| {
+                place_initial_frame(env, id, &image, return_address)
+            })
+            .unwrap()
+            .unwrap();
+
+        let expected_at = (payload_base & !3) - context::SIZE as u32;
+        let expected_frame = expected_at - 20;
+        machine
+            .visit_context(Some(id), |env| {
+                assert_eq!(env.cpu.reg(Reg::Esp), expected_frame);
+                assert_eq!(env.cpu.read_u32(expected_frame).unwrap(), return_address);
+                assert_eq!(env.cpu.read_u32(expected_frame + 4).unwrap(), expected_at);
+                assert_eq!(env.cpu.read_u32(expected_frame + 8).unwrap(), 0);
+                assert_eq!(env.cpu.read_u32(expected_frame + 12).unwrap(), 0);
+                assert_eq!(env.cpu.read_u32(expected_frame + 16).unwrap(), 0);
+
+                let mut stored_context = [0u8; context::SIZE];
+                env.cpu.read(expected_at, &mut stored_context).unwrap();
+                assert_eq!(stored_context, image);
+
+                let mut stored_payload = [0u8; 0x480];
+                env.cpu.read(payload_base, &mut stored_payload).unwrap();
+                assert_eq!(stored_payload, payload);
+            })
+            .unwrap();
+    }
 }
