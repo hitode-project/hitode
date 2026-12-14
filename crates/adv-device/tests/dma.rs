@@ -1673,3 +1673,97 @@ fn device_pcm_stays_continuous_across_guest_clock_clamp_and_skip() {
     assert_eq!(metrics.missing_output_frames, 0, "{metrics:?}");
     assert!(out.iter().any(|v| v.abs() > 0.1));
 }
+
+// spec: PROC-MACH-6
+#[test]
+fn ring_pcm_and_xaudio2_playing_together_read_without_allocation() {
+    use adv_device::mixer::PcmBlock;
+    use adv_device::sim::{SimHost, SimMemory, SimOutput, Timing, indexed_pcm16};
+    use adv_device::xaudio2::{Buffer, Command, Graph, Send, State, Voice};
+    const RATE: u32 = 48_000;
+    let host = SimHost::new(1_000_000);
+    let control = AudioControl::with_host_time(true, host.time());
+    let mut out = SimOutput::new(
+        control.stream(),
+        host.clone(),
+        RATE,
+        2,
+        480,
+        Timing::Delay { delay_us: 10_000 },
+    );
+    // Capturing would grow the output log inside the counted read.
+    out.capture = false;
+    out.open().unwrap();
+    // A looping ring with notifications, timestamped PCM and an XAudio2
+    // graph with a source voice, all playing at once.
+    let frames = 9_600;
+    let memory = SimMemory::new(frames as usize * 4);
+    memory.write(0, &indexed_pcm16(1, frames, 2));
+    control
+        .add_ring(
+            1,
+            RingConfig {
+                view: memory,
+                bytes: frames * 4,
+                channels: 2,
+                bits: 16,
+                float: false,
+                frequency: 44_100,
+                output_rate: RATE,
+                notifications: vec![(0, 1), (frames * 2, 2)],
+            },
+        )
+        .unwrap();
+    assert!(control.play_ring(1, true, 1));
+    let (mut graph_control, graph) = Graph::new_with_rate(control.output_rate());
+    assert!(control.add_xaudio(3, graph));
+    let state = Arc::new(State::default());
+    let master = Voice::new(2, 2, RATE, u64::MAX, 0, Arc::new(State::default()));
+    let mut source = Voice::new(1, 2, 44_100, 0, 0x100, state.clone());
+    source.sends = vec![Send {
+        voice: 2,
+        channels: 2,
+        matrix: vec![1.0, 0.0, 0.0, 1.0],
+        filter: None,
+        filter_state: vec![[0.0; 2]; 2],
+    }];
+    graph_control.send(0, Command::Create(Box::new(master)));
+    graph_control.send(0, Command::Create(Box::new(source)));
+    let mut pts = 1_000_000;
+    let mut step = 0u32;
+    while step < 200 {
+        // Producer work happens outside the callback, as on the execution
+        // thread: owned PCM, XAudio2 buffers and parameter changes.
+        if step % 5 == 0 {
+            let _ = control.push_pcm(PcmBlock {
+                stream_id: 2,
+                guest_pts_us: pts,
+                sample_rate: 22_050,
+                channels: 1,
+                samples: vec![0.25; 1_102],
+            });
+            pts += 50_000;
+            state.queued.fetch_add(1, Ordering::Release);
+            graph_control.send(
+                0,
+                Command::Submit(
+                    1,
+                    Buffer::new(vec![0.1; 4_410], 0, [0, 2_205], [0, 0, 0], false),
+                ),
+            );
+            graph_control.send(0, Command::Playing(1, true));
+            assert!(control.set_gain(1, if step % 10 == 0 { 0.5 } else { 1.0 }));
+        }
+        control.sync_clock(host.now_us());
+        let _ = control.take_events();
+        let _ = graph_control.events();
+        let next = host.now_us() + 10_000;
+        while out.is_open() && host.now_us() < next {
+            no_alloc(|| out.callback());
+            host.set(host.now_us() + out.period_us());
+        }
+        host.set(next);
+        step += 1;
+    }
+    assert!(out.callbacks >= 200);
+}
