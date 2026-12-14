@@ -657,6 +657,15 @@ pub async fn game_radial_closed(window: WebviewWindow) -> Result<(), String> {
     .await
 }
 
+/// Plays the pen's own haptic for the quick radial: Apple Pencil Pro's on
+/// iOS, the device's own on Android.
+#[tauri::command]
+pub async fn pen_feedback(window: WebviewWindow, completed: bool) -> Result<(), String> {
+    let _ = completed;
+    crate::haptics::tick(window.app_handle());
+    Ok(())
+}
+
 /// The overlay's wheel keys, in whole notches.
 #[tauri::command]
 pub async fn game_wheel(window: WebviewWindow, notches: i32) -> Result<(), String> {

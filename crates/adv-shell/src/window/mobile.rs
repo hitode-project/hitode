@@ -41,6 +41,12 @@ pub enum ViewEvent {
     Radial(crate::radial::RadialInput),
     /// A touch or a pause let go of the overlay's locked Ctrl.
     CtrlUnlocked,
+    /// Apple Pencil was double-tapped or squeezed; `at` is where it hovers,
+    /// in points from the presented frame's top-left, when known.
+    PenShortcut {
+        squeeze: bool,
+        at: Option<(f32, f32)>,
+    },
     /// Where the host draws the trackpad or pen cursor, in view pixels, and
     /// how; None hides it. iOS draws it in the game view itself.
     Cursor(Option<(f32, f32)>, CursorStyle),
@@ -406,6 +412,38 @@ impl GameView {
         self.pen_outputs(out);
     }
 
+    /// Apple Pencil was double-tapped or squeezed, hovering at a point in
+    /// view pixels when the system knows. The mouse moves there first, so a
+    /// right click lands under the Pencil; the overlay decides the action.
+    pub fn pen_shortcut(&self, squeeze: bool, at: Option<(f32, f32)>) {
+        if self.paused.get() {
+            return;
+        }
+        if let Some((x, y)) = at {
+            self.gesture(Gesture::Point(x, y));
+        }
+        let at = at.map(|point| self.frame_points(point));
+        self.notify(ViewEvent::PenShortcut { squeeze, at });
+    }
+
+    /// Plays the pen's own haptic, where it has one (Apple Pencil Pro): a
+    /// light one as a radial choice moves, a firmer one as it completes.
+    pub fn pen_feedback(&self, completed: bool) {
+        #[cfg(target_os = "ios")]
+        if let Some(host) = self.host.borrow().as_ref() {
+            host.pencil_feedback(completed);
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = completed;
+    }
+
+    /// A point in view pixels as points from the presented frame's top-left.
+    fn frame_points(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let [left, top, ..] = self.frame_rectangle();
+        let scale = self.touch_scale.get().max(f32::EPSILON);
+        ((x - left as f32) / scale, (y - top as f32) / scale)
+    }
+
     /// The overlay closed the quick radial.
     pub fn radial_closed(&self) {
         self.pen.borrow_mut().radial_closed();
@@ -428,12 +466,8 @@ impl GameView {
                 PenOutput::Prepare => self.notify(ViewEvent::Radial(RadialInput::Prepare)),
                 PenOutput::Unprepare => self.notify(ViewEvent::Radial(RadialInput::Unprepare)),
                 PenOutput::OpenRadial(x, y) => {
-                    let [left, top, ..] = self.frame_rectangle();
-                    let scale = self.touch_scale.get().max(f32::EPSILON);
-                    self.notify(ViewEvent::Radial(RadialInput::OpenAt {
-                        x: (x - left as f32) / scale,
-                        y: (y - top as f32) / scale,
-                    }));
+                    let (x, y) = self.frame_points((x, y));
+                    self.notify(ViewEvent::Radial(RadialInput::OpenAt { x, y }));
                 }
                 PenOutput::CloseRadial => self.notify(ViewEvent::Radial(RadialInput::Cancel)),
                 PenOutput::Haptic => self.notify(ViewEvent::Haptic),

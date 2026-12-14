@@ -18,9 +18,11 @@ use objc2_foundation::{NSObjectProtocol, NSSet, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 use objc2_ui_kit::UIViewAutoresizing;
 use objc2_ui_kit::{
-    UIColor, UIEvent, UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
-    UIHoverGestureRecognizer, UIPress, UIPressesEvent, UIRectEdge, UIResponder,
-    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
+    UICanvasFeedbackGenerator, UIColor, UIEvent, UIGestureRecognizer, UIGestureRecognizerDelegate,
+    UIGestureRecognizerState, UIHoverGestureRecognizer, UIPencilInteraction,
+    UIPencilInteractionDelegate, UIPencilInteractionPhase, UIPencilInteractionSqueeze,
+    UIPencilInteractionTap, UIPencilPreferredAction, UIPress, UIPressesEvent, UIRectEdge,
+    UIResponder, UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Weak;
@@ -38,6 +40,10 @@ pub struct Ivars {
     cursor_style: Cell<crate::mobile::CursorStyle>,
     /// An Apple Pencil hovers over the view.
     pencil_hover: Cell<bool>,
+    /// Where the Pencil was last seen, in points, for its feedback.
+    pencil_at: Cell<CGPoint>,
+    /// Apple Pencil Pro's haptics (iPadOS 17.5 or later).
+    feedback: RefCell<Option<Retained<UICanvasFeedbackGenerator>>>,
     /// The layout last reported to the game's host.
     reported: RefCell<Option<Layout>>,
 }
@@ -48,6 +54,34 @@ define_class!(
     #[ivars = Ivars]
     pub struct HostView;
     unsafe impl NSObjectProtocol for HostView {}
+    /// Apple Pencil's double tap and squeeze (AND-APP-14), unless the user
+    /// set them to do nothing in Settings.
+    unsafe impl UIPencilInteractionDelegate for HostView {
+        #[unsafe(method(pencilInteractionDidTap:))]
+        fn pencil_interaction_did_tap(&self, _: &UIPencilInteraction) {
+            self.pencil_shortcut(false, None);
+        }
+        #[unsafe(method(pencilInteraction:didReceiveTap:))]
+        fn pencil_interaction_did_receive_tap(
+            &self,
+            _: &UIPencilInteraction,
+            tap: &UIPencilInteractionTap,
+        ) {
+            let at = tap.hoverPose().map(|pose| pose.location());
+            self.pencil_shortcut(false, at);
+        }
+        #[unsafe(method(pencilInteraction:didReceiveSqueeze:))]
+        fn pencil_interaction_did_receive_squeeze(
+            &self,
+            _: &UIPencilInteraction,
+            squeeze: &UIPencilInteractionSqueeze,
+        ) {
+            if squeeze.phase() == UIPencilInteractionPhase::Ended {
+                let at = squeeze.hoverPose().map(|pose| pose.location());
+                self.pencil_shortcut(true, at);
+            }
+        }
+    }
     impl HostView {
         #[unsafe(method(layoutSubviews))]
         fn layout_subviews(&self) {
@@ -105,6 +139,7 @@ define_class!(
             self.ivars().pencil_hover.set(true);
             let scale = self.contentScaleFactor();
             let at = recognizer.locationInView(Some(self));
+            self.ivars().pencil_at.set(at);
             game.pen_hover(
                 (at.x * scale) as f32,
                 (at.y * scale) as f32,
@@ -146,6 +181,8 @@ impl HostView {
             cursor: cursor.clone(),
             cursor_style: Cell::new(crate::mobile::CursorStyle::Arrow),
             pencil_hover: Cell::new(false),
+            pencil_at: Cell::new(CGPoint::new(0.0, 0.0)),
+            feedback: RefCell::new(None),
             reported: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -163,6 +200,13 @@ impl HostView {
             )
         };
         this.addGestureRecognizer(&hover);
+        let pencil = UIPencilInteraction::new(mtm);
+        pencil.setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        this.addInteraction(ProtocolObject::from_ref(&*pencil));
+        if objc2::runtime::AnyClass::get(c"UICanvasFeedbackGenerator").is_some() {
+            *this.ivars().feedback.borrow_mut() =
+                Some(UICanvasFeedbackGenerator::feedbackGeneratorForView(&this));
+        }
         Ok(this)
     }
 
@@ -278,11 +322,52 @@ impl HostView {
             let at = touch.locationInView(Some(self));
             let (x, y) = ((at.x * scale) as f32, (at.y * scale) as f32);
             if touch.r#type() == UITouchType::Pencil {
+                self.ivars().pencil_at.set(at);
                 use crate::mobile::{PenButtons, PenTool};
                 game.pen_touch(action, x, y, PenTool::Tip, PenButtons::default());
             } else {
                 game.touch(pointer, action, x, y, touch.majorRadius() as f32);
             }
+        }
+    }
+    /// Hands a Pencil double tap or squeeze to the game view, with where the
+    /// Pencil hovers, in points, when the system knows.
+    fn pencil_shortcut(&self, squeeze: bool, at: Option<CGPoint>) {
+        let mtm = self.mtm();
+        let preferred = if squeeze {
+            // SAFETY: a class property query on the main thread.
+            let known: bool = unsafe {
+                msg_send![class!(UIPencilInteraction), respondsToSelector: sel!(preferredSqueezeAction)]
+            };
+            known.then(|| UIPencilInteraction::preferredSqueezeAction(mtm))
+        } else {
+            Some(UIPencilInteraction::preferredTapAction(mtm))
+        };
+        if preferred == Some(UIPencilPreferredAction::Ignore) {
+            return;
+        }
+        let Some(game) = self.ivars().game.upgrade() else {
+            return;
+        };
+        if let Some(at) = at {
+            self.ivars().pencil_at.set(at);
+        }
+        let scale = self.contentScaleFactor();
+        let at = at.map(|at| ((at.x * scale) as f32, (at.y * scale) as f32));
+        game.pen_shortcut(squeeze, at);
+    }
+    /// Plays Apple Pencil Pro's haptic where the Pencil was last seen: a
+    /// light one as a choice moves, a firmer one as it completes.
+    pub(crate) fn pencil_feedback(&self, completed: bool) {
+        let feedback = self.ivars().feedback.borrow();
+        let Some(feedback) = feedback.as_ref() else {
+            return;
+        };
+        let at = self.ivars().pencil_at.get();
+        if completed {
+            feedback.pathCompletedAtLocation(at);
+        } else {
+            feedback.alignmentOccurredAtLocation(at);
         }
     }
     /// True when every press was a key the game takes.

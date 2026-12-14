@@ -81,6 +81,30 @@ impl From<Layout> for GameLayout {
     }
 }
 
+/// Apple Pencil's double tap or squeeze, for the overlay to act on.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PenShortcut {
+    /// `tap` or `squeeze`.
+    kind: &'static str,
+    /// The Pencil hovers at `x`, `y`: points from the frame's top-left.
+    hover: bool,
+    x: f32,
+    y: f32,
+}
+
+impl PenShortcut {
+    fn new(squeeze: bool, at: Option<(f32, f32)>) -> Self {
+        let (x, y) = at.unwrap_or_default();
+        Self {
+            kind: if squeeze { "squeeze" } else { "tap" },
+            hover: at.is_some(),
+            x,
+            y,
+        }
+    }
+}
+
 /// Forwards a game view's events to the overlay in `window`; `cursor`
 /// draws the trackpad cursor where the host must.
 pub fn listener(
@@ -96,6 +120,9 @@ pub fn listener(
         }
         ViewEvent::Haptic => crate::haptics::tick(window.app_handle()),
         ViewEvent::CtrlUnlocked => crate::ctrl_lock::unlocked(window.app_handle()),
+        ViewEvent::PenShortcut { squeeze, at } => {
+            let _ = window.emit("pen_shortcut", PenShortcut::new(squeeze, at));
+        }
         ViewEvent::Radial(input) => {
             let source = match input {
                 adv_shell::radial::RadialInput::OpenAt { .. } => crate::radial::Source::Pen,
