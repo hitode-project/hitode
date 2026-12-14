@@ -499,7 +499,8 @@
 
   $effect(() => {
     if (!recallHint) return;
-    const timer = setTimeout(() => (recallHint = false), 2800);
+    // Two lines take longer to read than one.
+    const timer = setTimeout(() => (recallHint = false), 3600);
     return () => clearTimeout(timer);
   });
 
@@ -1212,7 +1213,9 @@
 
   {#if recallHint}
     <div class="recall-hint over fade" role="status" aria-live="polite" {@attach shown}>
-      {t(device.platform === "android" ? "使用返回手势或返回键可打开菜单" : "从屏幕左或右边缘向内滑可打开菜单")}
+      <span>{t(device.platform === "android" ? "使用返回手势或返回键可打开菜单" : "从屏幕左或右边缘向内滑可打开菜单")}</span>
+      <!-- With the controls gone, the radial is the way to their keys. -->
+      <span>{t("双指长按呼出快捷轮盘")}</span>
     </div>
   {/if}
 
@@ -1915,7 +1918,12 @@
     transform: translateX(-50%);
     max-width: calc(100% - 32px);
     padding: 7px 14px;
-    border-radius: 999px;
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    text-align: center;
     background: rgba(20, 20, 22, 0.78);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);

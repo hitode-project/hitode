@@ -679,6 +679,7 @@ export const messages: Record<string, [string, string]> = {
   "左上": ["Up left", "左上"],
   "空": ["Empty", "空き"],
   "双击": ["Double tap", "ダブルタップ"],
+  "双指长按呼出快捷轮盘": ["Hold two fingers to open the quick wheel", "2 本指で長押しするとクイックホイール"],
   "捏一下": ["Squeeze", "スクイーズ"],
   "无": ["None", "なし"],
   "在系统设置里关闭的手势不起作用。": [
