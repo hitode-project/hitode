@@ -716,6 +716,14 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
     let (game_id, paused) = crate::game::gamepad_game_state();
     let in_ui = game_id.is_none() || paused;
 
+    // The share button takes a screenshot of the game, paused or not.
+    if button == GamepadButton::Share {
+        if down && game_id.is_some() {
+            dispatch_from(device_id, vec![GamepadOutput::System(SystemAction::Shot)]);
+        }
+        return;
+    }
+
     if down
         && in_ui
         && button != GamepadButton::Home

@@ -525,6 +525,9 @@ class MainActivity : TauriActivity() {
         KeyEvent.KEYCODE_BUTTON_SELECT -> 15
         // Guide / Home / PS: the launcher menu (adv_shell GamepadButton::Home).
         KeyEvent.KEYCODE_BUTTON_MODE -> 16
+        // Share / Create / Capture where the controller's key layout reports one
+        // (GamepadButton::Share): the launcher's screenshot.
+        KeyEvent.KEYCODE_MEDIA_RECORD -> 17
         else -> -1
     }
 

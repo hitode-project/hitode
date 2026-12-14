@@ -37,6 +37,9 @@ pub enum GamepadButton {
     Select,
     /// Home / Guide / PS. Never bound: the launcher reserves it for its menu.
     Home,
+    /// Share / Create / Capture, where the platform reports one. Never
+    /// bound: the launcher takes a screenshot ([`SystemAction::Shot`]).
+    Share,
     LsUp,
     LsDown,
     LsLeft,
@@ -56,7 +59,7 @@ impl GamepadButton {
     ];
 
     /// Physical buttons in the index order the platform hosts report.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::South,
         Self::East,
         Self::West,
@@ -74,6 +77,7 @@ impl GamepadButton {
         Self::Start,
         Self::Select,
         Self::Home,
+        Self::Share,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -95,6 +99,7 @@ impl GamepadButton {
             Self::Start => "start",
             Self::Select => "select",
             Self::Home => "home",
+            Self::Share => "share",
             Self::LsUp => "lsUp",
             Self::LsDown => "lsDown",
             Self::LsLeft => "lsLeft",
