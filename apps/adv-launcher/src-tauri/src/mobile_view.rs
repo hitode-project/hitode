@@ -95,6 +95,7 @@ pub fn listener(
             let _ = window.emit("game_keyboard", ());
         }
         ViewEvent::Haptic => crate::haptics::tick(window.app_handle()),
+        ViewEvent::CtrlUnlocked => crate::ctrl_lock::unlocked(window.app_handle()),
         ViewEvent::Radial(input) => {
             crate::radial::emit(window.app_handle(), input, crate::radial::Source::Touch);
         }

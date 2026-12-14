@@ -5,6 +5,7 @@
   import { mouseButtonOf, type KeyBinding, type RadialSlot } from "../lib/key-layouts";
   import { radialSlots } from "../lib/key-layouts.svelte";
   import { modal, shown } from "../lib/overlay";
+  import { isCtrl, lockCtrl, onCtrlUnlocked } from "../lib/ctrl-lock";
   import { BASE_DIAMETER, PAD_DEAD_ZONE, pickSlot, radialDiameter, SLOT_COUNT, TOUCH_DEAD_ZONE } from "../lib/radial";
   import type { GameLayout } from "../lib/screen.svelte";
 
@@ -18,7 +19,8 @@
    * Letting go without aiming keeps it open: a tap on a slot, or a flick
    * in its direction anywhere, chooses; a tap elsewhere or a second finger
    * dismisses it. Slots marked to lock press their key until chosen again
-   * or until the pause menu opens.
+   * or until the pause menu opens; a locked Ctrl also lets go at the next
+   * touch on the game (lib/ctrl-lock.ts).
    *
    * Only transform and opacity animate, so the compositor runs it even when
    * the page is busy, and nothing is drawn once it has closed.
@@ -126,7 +128,9 @@
     } else if (slot.latch) {
       const key = lockKey(b);
       const locked = Boolean(locks[key]);
-      edge(b, !locked);
+      // A locked Ctrl lets go at the next touch (ctrl-lock.ts).
+      if (isCtrl(b)) lockCtrl(!locked);
+      else edge(b, !locked);
       if (locked) delete locks[key];
       else locks[key] = true;
     } else {
@@ -142,7 +146,8 @@
         kind === "vk"
           ? { kind: "vk", vk: Number(value), label: "" }
           : { kind: "mouse", button: value as "left" | "middle" | "right", label: "" };
-      edge(binding, false);
+      if (isCtrl(binding)) lockCtrl(false);
+      else edge(binding, false);
     }
     locks = {};
   }
@@ -283,8 +288,10 @@
 
   onMount(() => {
     const stop = onHostEvent<RadialEvent>("radial", onRadial);
+    const stopUnlocked = onCtrlUnlocked(() => delete locks["vk:17"]);
     return () => {
       stop();
+      stopUnlocked();
       clearTimeout(timer);
       releaseLocks();
     };

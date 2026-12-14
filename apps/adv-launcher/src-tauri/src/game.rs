@@ -706,6 +706,17 @@ pub fn game_mouse_button(right: Option<bool>, button: Option<u8>, down: bool) {
     with_session(|session| session.synthetic_mouse_button(code, down));
 }
 
+/// Locks Ctrl down for the overlay, or lets it go ([`crate::ctrl_lock`]).
+#[tauri::command]
+pub fn game_lock_ctrl(locked: bool) {
+    crate::ctrl_lock::set(locked);
+    lock_ctrl(locked);
+}
+
+pub(crate) fn lock_ctrl(locked: bool) {
+    with_session(|session| session.lock_ctrl(locked));
+}
+
 /// Turns the wheel for the overlay, in whole notches.
 #[tauri::command]
 pub fn game_wheel(notches: i32) {

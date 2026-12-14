@@ -7,6 +7,8 @@ pub mod android;
 mod close;
 mod covers;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+mod ctrl_lock;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod distribution;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod drive;
@@ -217,6 +219,7 @@ pub fn run() {
                 library::library_reorder,
                 haptics::haptic_tick,
                 game::game_key,
+                game::game_lock_ctrl,
                 game::game_mouse_button,
                 game::game_wheel,
                 game_storage::list_game_copies,
@@ -423,6 +426,7 @@ pub fn run() {
         game::set_touch_mode,
         game::game_mouse_button,
         game::game_key,
+        game::game_lock_ctrl,
         game::game_frames,
         game::game_presented,
         game::game_dialog,
@@ -556,6 +560,7 @@ pub fn run() {
         game::set_touch_mode,
         game::game_mouse_button,
         game::game_key,
+        game::game_lock_ctrl,
         game::game_frames,
         game::game_presented,
         game::game_dialog,

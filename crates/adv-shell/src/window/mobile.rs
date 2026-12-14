@@ -32,6 +32,8 @@ pub enum ViewEvent {
     Haptic,
     /// The fingers summon, aim or dismiss the quick radial.
     Radial(crate::radial::RadialInput),
+    /// A touch or a pause let go of the overlay's locked Ctrl.
+    CtrlUnlocked,
     /// Where the host draws the trackpad cursor, in view pixels; None hides
     /// it. iOS draws it in the game view itself.
     Cursor(Option<(f32, f32)>),
@@ -94,6 +96,8 @@ pub struct GameView {
     paused: Cell<bool>,
     toggle_control: Cell<bool>,
     control: Cell<bool>,
+    /// The overlay locked Ctrl down ([`GameView::set_ctrl_lock`]).
+    ctrl_lock: RefCell<crate::mobile::CtrlLock>,
     physical_keys: RefCell<std::collections::BTreeSet<i32>>,
     keys: RefCell<Arc<adv_sync::input::KeyState>>,
     pub(crate) frame_clock: Cell<bool>,
@@ -144,6 +148,7 @@ impl GameView {
             paused: Cell::new(false),
             toggle_control: Cell::new(false),
             control: Cell::new(false),
+            ctrl_lock: RefCell::default(),
             physical_keys: RefCell::new(Default::default()),
             keys: RefCell::new(Arc::default()),
             frame_clock: Cell::new(false),
@@ -268,7 +273,7 @@ impl GameView {
         }
     }
     pub fn touch(&self, pointer: i32, action: TouchAction, x: f32, y: f32) {
-        if self.paused.get() {
+        if self.paused.get() || self.swallow(pointer, action) {
             return;
         }
         if self.mode.get() == TouchMode::Direct && self.gamepad_cursor.replace(false) {
@@ -296,6 +301,26 @@ impl GameView {
             self.signal_wake();
         }
     }
+    /// Locks Ctrl down for the overlay, which a visual novel reads as skip,
+    /// or lets it go. The next touch on the game lets it go instead of
+    /// reaching the game, so stopping a skip never clicks (AND-APP-14).
+    pub fn set_ctrl_lock(&self, locked: bool) {
+        if !self.paused.get() && self.ctrl_lock.borrow_mut().set(locked) {
+            self.overlay_key(0x11, locked);
+        }
+    }
+
+    /// Whether the locked Ctrl takes a touch event ([`crate::mobile::CtrlLock`]).
+    fn swallow(&self, pointer: i32, action: TouchAction) -> bool {
+        use crate::mobile::CtrlLockTouch;
+        let touch = self.ctrl_lock.borrow_mut().touch(pointer, action);
+        if touch == CtrlLockTouch::Unlock {
+            self.overlay_key(0x11, false);
+            self.notify(ViewEvent::CtrlUnlocked);
+        }
+        touch != CtrlLockTouch::Pass
+    }
+
     /// View pixels per point, for the gesture distances.
     pub(crate) fn set_touch_scale(&self, scale: f32) {
         self.gestures.borrow_mut().set_scale(scale);
@@ -594,6 +619,9 @@ impl GameView {
         self.push(Event::ForceClose);
     }
     pub(crate) fn clear_control_latch(&self) {
+        if self.ctrl_lock.borrow_mut().clear() {
+            self.notify(ViewEvent::CtrlUnlocked);
+        }
         self.control.set(false);
         self.physical_keys.borrow_mut().clear();
         self.keys.borrow().release_all();

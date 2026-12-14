@@ -724,6 +724,25 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
         if game_id.is_none() {
             return;
         }
+        // The confirm button or R1 lets go of the overlay's locked Ctrl and
+        // goes no further, as a touch does.
+        let confirm = if cfg.swap_confirm_cancel {
+            GamepadButton::East
+        } else {
+            GamepadButton::South
+        };
+        if down
+            && !paused
+            && (button == confirm || button == GamepadButton::R1)
+            && crate::ctrl_lock::take()
+        {
+            drop(rt);
+            crate::game::lock_ctrl(false);
+            if let Some(app) = APP.get() {
+                crate::ctrl_lock::unlocked(app);
+            }
+            return;
+        }
         if shortcut {
             // The edge goes to the menu alone; the engine never sees it pressed.
             vec![GamepadOutput::System(SystemAction::Menu)]

@@ -795,6 +795,26 @@ pub async fn game_key(window: WebviewWindow, key: u32, down: bool) -> Result<(),
     .await
 }
 
+/// Locks Ctrl down for the overlay, or lets it go ([`crate::ctrl_lock`]).
+#[tauri::command]
+pub async fn game_lock_ctrl(window: WebviewWindow, locked: bool) -> Result<(), String> {
+    on_ui(window.app_handle(), move || {
+        crate::ctrl_lock::set(locked);
+        lock_ctrl(locked);
+        Ok(())
+    })
+    .await
+}
+
+/// Lets go of or locks the overlay's Ctrl on the UI thread.
+pub(crate) fn lock_ctrl(locked: bool) {
+    HOST.with_borrow(|host| {
+        if let Some(view) = &host.view {
+            view.set_ctrl_lock(locked);
+        }
+    });
+}
+
 /// The overlay's wheel keys, in whole notches.
 #[tauri::command]
 pub async fn game_wheel(window: WebviewWindow, notches: i32) -> Result<(), String> {

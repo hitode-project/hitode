@@ -602,6 +602,15 @@ impl Session {
     pub fn set_fast_forward_toggle(&self, toggle: bool) {
         self.driver.view.set_fast_forward_toggle(toggle);
     }
+    /// Locks Ctrl down for the overlay, which a visual novel reads as skip,
+    /// or lets it go. On a touch screen the next touch lets it go instead of
+    /// reaching the game (AND-APP-14).
+    pub fn lock_ctrl(&self, locked: bool) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.driver.view.set_ctrl_lock(locked);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.driver.view.overlay_key(0x11, locked);
+    }
     /// Presses or releases a Win32 virtual key from a synthetic source (e.g. gamepad).
     pub fn synthetic_key(&self, code: u32, down: bool) {
         self.driver.view.overlay_key(code, down);

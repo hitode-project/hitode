@@ -81,6 +81,8 @@ Direct mode acts where the finger lands. Predominantly horizontal single-finger 
 
 The quick radial opens with a light haptic tick. The mean travel of the fingers that opened it aims it, in points, and lifting one of them chooses. Extra fingers are ignored. Cancellation, a mode change or a pause dismisses it. Two fingers that lift before 500 ms still click right, and two that move still turn the wheel. The host wakes a hidden overlay before the radial can open. It does so after 300 ms of a two-finger rest, or once a finger lands in the letterbox. It lets the overlay hide again when the gesture becomes something else.
 
+The overlay can lock Ctrl down, which a visual novel reads as skip. The next finger on the game lets it go and reaches the game no further, so stopping a skip never clicks. Fingers that land before that one lifts are ignored as well. A controller's confirm button or R1 also lets go, and that press is not sent. A pause lets go too, and the overlay clears every control that showed the lock.
+
 ### AND-APP-16 Game screen layout
 
 **Rule**: The game view MUST occupy the largest centred area no camera cutout reaches. It MUST report the presented frame, the cutouts, the corner radius and the system gesture edges to the overlay whenever they change. Overlay controls MUST avoid cutouts and rounded corners.
