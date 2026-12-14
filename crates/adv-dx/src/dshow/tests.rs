@@ -1092,6 +1092,63 @@ fn dmo_wrapper_publishes_decoder_pins_once_for_windows_media_decoders() {
     assert_eq!(pins(&mut m), 2);
 }
 
+// spec: MEDIA-STREAM-10
+#[test]
+fn allocator_configures_large_pools_and_grows_on_demand() {
+    let mut m = machine();
+    let allocator = sample::create_allocator(&mut env(&mut m), 0, 0).unwrap();
+    let properties = [200u32, 2 << 20, 1, 0];
+    for (index, value) in properties.into_iter().enumerate() {
+        m.cpu.write_u32(DATA + 4 * index as u32, value).unwrap();
+    }
+    assert_eq!(
+        method(
+            &mut m,
+            "IMemAllocator::SetProperties",
+            &[allocator, DATA, DATA + 16]
+        ),
+        S_OK
+    );
+    for (index, value) in properties.into_iter().enumerate() {
+        assert_eq!(m.cpu.read_u32(DATA + 16 + 4 * index as u32).unwrap(), value);
+    }
+    assert!(m.ext.get::<State>().samples.is_empty());
+    assert_eq!(method(&mut m, "IMemAllocator::Commit", &[allocator]), S_OK);
+    assert_eq!(
+        method(
+            &mut m,
+            "IMemAllocator::GetBuffer",
+            &[allocator, DATA, 0, 0, 0]
+        ),
+        S_OK
+    );
+    let first = m.cpu.read_u32(DATA).unwrap();
+    assert_eq!(
+        method(&mut m, "IMediaSample::GetSize", &[first]),
+        properties[1]
+    );
+    assert_eq!(
+        method(
+            &mut m,
+            "IMemAllocator::GetBuffer",
+            &[allocator, DATA, 0, 0, 4]
+        ),
+        S_OK
+    );
+    assert_ne!(m.cpu.read_u32(DATA).unwrap(), first);
+    assert_eq!(method(&mut m, "IMediaSample::Release", &[first]), 0);
+    assert_eq!(
+        method(
+            &mut m,
+            "IMemAllocator::GetBuffer",
+            &[allocator, DATA, 0, 0, 4]
+        ),
+        S_OK
+    );
+    assert_eq!(m.cpu.read_u32(DATA).unwrap(), first);
+    assert_eq!(m.ext.get::<State>().samples.len(), 2);
+}
+
 #[test]
 fn allocator_get_buffer_blocks_until_release_or_decommit_and_honors_nowait() {
     let mut m = machine();

@@ -1355,7 +1355,7 @@ fn read_front(
     let Some(d) = device(env, this.addr()) else {
         return Outcome::Return(INVALID);
     };
-    let front_surface = d.front.unwrap_or(d.surface);
+    let front_surface = d.front.or(d.flip_front).unwrap_or(d.surface);
     if let Some(back) = d.back_buffer {
         recording::trace::readback(env, back);
     }

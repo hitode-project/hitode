@@ -179,6 +179,20 @@ A Flip of a chain with a recorded target presents. So does a Blt or BltFast of a
 Draw identities change with every CPU write to sampled textures and their mip levels. A frame repeating the previous one skips execution once every chain image holds it. A Flip then also skips the exchange and publication.
 Damage is unknown when a Flip frame does not begin by overwriting its whole target, or writes another chain member. It is also unknown after a CPU write to a surface with damage history or to a chain member.
 
+## Direct3D 9 factory
+
+### GFX-D3D9-1 SDK version and debug flag
+
+**Rule**: `Direct3DCreate9` MUST accept SDK versions 31 and 32, with or without the `D3D_DEBUG_INFO` bit `0x80000000`. It MUST reject all other values.
+**Verification**: Test
+**Basis**: Windows SDK `d3d9.h` defines debug SDK versions as 31 or 32 with bit `0x80000000` set.
+
+### GFX-D3D9-2 Flip presentation
+
+**Rule**: `CreateDevice` MUST accept FLIP and DISCARD for the implemented windowed swap chain, and COPY only when its profile is installed. A successful FLIP `Present` MUST rotate the front and back buffers while preserving back-buffer COM identities. Windowed `Present` MUST accept only the configured window as a destination override, even when both rectangles are null.
+**Verification**: Test
+**Basis**: Microsoft `D3DSWAPEFFECT` enumeration guarantees that FLIP rotates the front/back queue while preserving presented back-buffer contents.
+
 ## Direct3D 8
 
 Direct3D 8 is a dialect of the Direct3D 9 front: the same objects answer the

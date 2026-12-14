@@ -1,4 +1,4 @@
-//! Rectangle and COPY presentation compose rectangles into a device-owned shared front surface.
+//! Window composition and FLIP queue ownership for the implicit swap chain.
 use super::*;
 use adv_device::surface::{Rect, Region};
 
@@ -130,10 +130,13 @@ pub(super) fn validate(
     dirty: GuestPtr<()>,
 ) -> Result<Option<Copy>, u32> {
     if parameters.SwapEffect != 3 {
-        if override_window != 0 || !dirty.is_null() {
+        if !dirty.is_null() {
             return Err(INVALID);
         }
-        if source.is_null() && destination.is_null() {
+        if source.is_null()
+            && destination.is_null()
+            && (override_window == 0 || override_window == parameters.hDeviceWindow)
+        {
             return Ok(None);
         }
     }
@@ -232,6 +235,62 @@ pub(super) fn validate(
     }))
 }
 
+/// Reserve the initial front before publishing. Only a successful Present
+/// advances the queue, including when the GPU suspends and retries a frame.
+pub(super) fn prepare_flip(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        unreachable!()
+    };
+    let p = d.parameters;
+    if p.SwapEffect != 2 {
+        return Ok(false);
+    }
+    if d.flip_front.is_none() {
+        let state = env.ext.get_mut::<State>();
+        let insert = state.provider.insert;
+        let gpu = state.gpu.as_mut().unwrap();
+        let target = gpu
+            .presentation_target(p.BackBufferWidth, p.BackBufferHeight, false)?
+            .with_alpha_mode(targets::alpha_mode(p.BackBufferFormat));
+        gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
+        let front = insert(env.ext, target).map_err(Error::Unavailable)?;
+        let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
+        else {
+            unreachable!()
+        };
+        d.flip_front = Some(front);
+    }
+    Ok(true)
+}
+
+/// Rotate storage through the stable COM surfaces, including the front.
+pub(super) fn flip(env: &mut Env<'_>, owner: Id, composed: bool) {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        unreachable!()
+    };
+    let buffers: smallvec::SmallVec<[_; 3]> = d.all_back_buffers().collect();
+    let mut next = d.flip_front.unwrap();
+    let mut first = next;
+    for id in buffers.into_iter().rev() {
+        let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+            unreachable!()
+        };
+        first = next;
+        next = r.surface.replace(next).unwrap();
+        let pointer = r.pointer;
+        recording::forget(env, owner, Some(id), pointer);
+    }
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
+        unreachable!()
+    };
+    d.surface = first;
+    d.flip_front = Some(next);
+    if !composed {
+        let previous = d.front.take();
+        release(env, previous);
+    }
+}
+
 pub(super) fn execute(
     env: &mut Env<'_>,
     gpu: &mut Gpu,
@@ -240,11 +299,13 @@ pub(super) fn execute(
     copy: Copy,
 ) -> Result<u64, Error> {
     let provider = env.ext.get::<State>().provider;
-    let (old_front, damage) = match com(env).get_identity(&env.sys.objects, device) {
-        Some(Payload::Device(d)) => (d.front, recording::changed(&d.frame)),
+    let (old_front, flip_front, damage) = match com(env).get_identity(&env.sys.objects, device) {
+        Some(Payload::Device(d)) => (d.front, d.flip_front, recording::changed(&d.frame)),
         _ => return Err(Error::Invalid("COPY device no longer exists".into())),
     };
-    let old_target = old_front.and_then(|surface| (provider.target)(env.ext, surface));
+    let old_target = old_front
+        .or(flip_front)
+        .and_then(|surface| (provider.target)(env.ext, surface));
     let source = (provider.target)(env.ext, back_buffer)
         .ok_or_else(|| Error::Invalid("COPY back buffer no longer exists".into()))?;
     let (front, target) = if let (Some(front), Some(target)) = (old_front, old_target.as_ref())

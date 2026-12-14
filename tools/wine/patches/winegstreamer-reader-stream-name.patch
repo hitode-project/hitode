@@ -1,0 +1,26 @@
+winegstreamer: support stream-name queries on reader profiles
+
+The Windows Media SDK specifies a two-call UTF-16 buffer contract for
+IWMStreamConfig::GetStreamName. ASF does not store the original stream
+name, so a reader profile supplies an empty name.
+
+--- a/dlls/winegstreamer/wm_reader.c
++++ b/dlls/winegstreamer/wm_reader.c
+@@ -451,8 +451,15 @@
+ 
+ static HRESULT WINAPI stream_config_GetStreamName(IWMStreamConfig *iface, WCHAR *name, WORD *len)
+ {
+-    FIXME("iface %p, name %p, len %p, stub!\n", iface, name, len);
+-    return E_NOTIMPL;
++    TRACE("iface %p, name %p, len %p.\n", iface, name, len);
++
++    if (!len) return E_INVALIDARG;
++    if (name && !*len) return ASF_E_BUFFERTOOSMALL;
++
++    /* The original stream name is not stored in the ASF header. */
++    if (name) name[0] = 0;
++    *len = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI stream_config_SetStreamName(IWMStreamConfig *iface, const WCHAR *name)
