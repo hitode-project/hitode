@@ -42,6 +42,57 @@ pub enum Timing {
     Native { queued_frames: u32 },
 }
 
+/// What a platform's output delivers: callback sizes and wake-up offsets from
+/// the nominal callback time, each repeated in order, and how it reports
+/// playback time. Offsets never reorder callbacks.
+#[derive(Clone, Debug)]
+pub struct Platform {
+    pub rate: u32,
+    pub frames: &'static [usize],
+    pub jitter_us: &'static [u64],
+    pub timing: Timing,
+}
+
+/// CoreAudio on macOS: fixed 512-frame callbacks with light scheduling jitter.
+pub const MACOS: Platform = Platform {
+    rate: 48_000,
+    frames: &[512],
+    jitter_us: &[0, 300, 100, 500],
+    timing: Timing::Delay { delay_us: 12_000 },
+};
+/// iOS speaker: 1024-frame callbacks.
+pub const IOS: Platform = Platform {
+    rate: 48_000,
+    frames: &[1024],
+    jitter_us: &[0, 900, 200, 1_500],
+    timing: Timing::Delay { delay_us: 20_000 },
+};
+/// iOS on a Bluetooth route: the same callbacks behind a long output latency.
+pub const IOS_BLUETOOTH: Platform = Platform {
+    rate: 48_000,
+    frames: &[1024],
+    jitter_us: &[0, 900, 200, 1_500],
+    timing: Timing::Delay { delay_us: 180_000 },
+};
+/// AAudio low-latency: 192-frame bursts, at times two back to back, with the
+/// device clock reporting consumed frames behind a two-burst FIFO.
+pub const ANDROID: Platform = Platform {
+    rate: 48_000,
+    frames: &[192],
+    jitter_us: &[0, 1_200, 0, 3_900, 0, 500, 2_000, 0],
+    timing: Timing::Native { queued_frames: 384 },
+};
+/// AAudio on a deep-FIFO route (Bluetooth or offload): large callbacks with
+/// 160 ms written but unplayed.
+pub const ANDROID_DEEP_FIFO: Platform = Platform {
+    rate: 48_000,
+    frames: &[960, 960, 1_920],
+    jitter_us: &[0, 4_000, 1_000],
+    timing: Timing::Native {
+        queued_frames: 7_680,
+    },
+};
+
 /// One simulated output stream. Callbacks run only inside `run_until` and
 /// `callback`; between them the device is stalled.
 pub struct SimOutput {
@@ -50,6 +101,9 @@ pub struct SimOutput {
     rate: u32,
     channels: u16,
     period_frames: usize,
+    frames: Vec<usize>,
+    jitter_us: Vec<u64>,
+    sequence: usize,
     timing: Timing,
     reader: Option<DeviceReader>,
     next_callback_us: u64,
@@ -60,6 +114,9 @@ pub struct SimOutput {
     /// Whether callbacks append to `captured`; off when a test counts what
     /// the callback itself does.
     pub capture: bool,
+    /// Where each close cut the capture, in samples, and how many frames
+    /// rendered before it were still in flight and so never heard.
+    cuts: Vec<(usize, usize)>,
     pub callbacks: u64,
 }
 
@@ -78,6 +135,9 @@ impl SimOutput {
             rate,
             channels,
             period_frames,
+            frames: vec![period_frames],
+            jitter_us: vec![0],
+            sequence: 0,
             timing,
             reader: None,
             next_callback_us: 0,
@@ -85,11 +145,48 @@ impl SimOutput {
             scratch: vec![0.0; period_frames * usize::from(channels)],
             captured: Vec::new(),
             capture: true,
+            cuts: Vec::new(),
             callbacks: 0,
         }
     }
+    /// An output with a platform's rate, callback cadence and timing.
+    pub fn on(stream: AudioStream, host: SimHost, platform: &Platform, channels: u16) -> Self {
+        let mut out = Self::new(
+            stream,
+            host,
+            platform.rate,
+            channels,
+            platform.frames[0],
+            platform.timing,
+        );
+        out.set_platform(platform);
+        out
+    }
+    /// Take a platform's cadence and timing, as after a route change; the rate
+    /// changes on the next open.
+    pub fn set_platform(&mut self, platform: &Platform) {
+        self.rate = platform.rate;
+        self.timing = platform.timing;
+        self.period_frames = platform.frames[0];
+        self.frames = platform.frames.to_vec();
+        self.jitter_us = platform.jitter_us.to_vec();
+        let largest = self
+            .frames
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.period_frames);
+        self.scratch = vec![0.0; largest * usize::from(self.channels)];
+    }
     pub fn period_us(&self) -> u64 {
         self.period_frames as u64 * 1_000_000 / u64::from(self.rate)
+    }
+    fn frames_us(&self, frames: usize) -> u64 {
+        frames as u64 * 1_000_000 / u64::from(self.rate)
+    }
+    /// Host time of the next callback while open.
+    pub fn next_callback_us(&self) -> u64 {
+        self.next_callback_us
     }
     pub fn is_open(&self) -> bool {
         self.reader.is_some()
@@ -100,6 +197,7 @@ impl SimOutput {
         self.reader = Some(reader);
         self.next_callback_us = self.host.now_us();
         self.rendered_frames = 0;
+        self.sequence = 0;
         Ok(())
     }
     /// Open with a different format, as a reopened backend may.
@@ -107,11 +205,30 @@ impl SimOutput {
         self.close();
         self.rate = rate;
         self.channels = channels;
-        self.scratch = vec![0.0; self.period_frames * usize::from(channels)];
+        let largest = self
+            .frames
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.period_frames);
+        self.scratch = vec![0.0; largest * usize::from(channels)];
         self.open()
     }
+    /// Stop the stream; frames still in flight are dropped unheard.
     pub fn close(&mut self) {
-        self.reader = None;
+        if self.reader.take().is_none() {
+            return;
+        }
+        let in_flight = match self.timing {
+            Timing::Native { queued_frames } => u64::from(queued_frames),
+            Timing::Delay { delay_us } => {
+                let pending_us =
+                    (self.next_callback_us + delay_us).saturating_sub(self.host.now_us());
+                pending_us * u64::from(self.rate) / 1_000_000
+            }
+        };
+        let frames = in_flight.min(self.rendered_frames) as usize;
+        self.cuts.push((self.captured.len(), frames));
     }
     /// Run one callback at the current host time.
     pub fn callback(&mut self) {
@@ -131,13 +248,20 @@ impl SimOutput {
             Timing::Delay { delay_us } => delay_us,
             Timing::Native { .. } => 0,
         };
-        reader.read_with_clock(&mut self.scratch, delay_us, clock);
+        let frames = self.frames[self.sequence % self.frames.len()];
+        let samples = &mut self.scratch[..frames * usize::from(self.channels)];
+        reader.read_with_clock(samples, delay_us, clock);
         if self.capture {
-            self.captured.extend_from_slice(&self.scratch);
+            self.captured.extend_from_slice(samples);
         }
-        self.rendered_frames += self.period_frames as u64;
+        // The next callback is due one buffer after this one's nominal time,
+        // offset by its own jitter.
+        let jitter = |sequence: usize| self.jitter_us[sequence % self.jitter_us.len()];
+        let nominal = self.host.now_us().saturating_sub(jitter(self.sequence));
+        self.rendered_frames += frames as u64;
         self.callbacks += 1;
-        self.next_callback_us = self.host.now_us() + self.period_us();
+        self.sequence += 1;
+        self.next_callback_us = nominal + self.frames_us(frames) + jitter(self.sequence);
     }
     /// Run every callback due before `until_us`, stepping host time to each
     /// callback, then leave host time at `until_us`.
@@ -147,6 +271,25 @@ impl SimOutput {
             self.callback();
         }
         self.host.set(until_us);
+    }
+    /// What a listener heard on one channel: the capture without the frames
+    /// each close dropped in flight.
+    pub fn heard(&self, channel: usize) -> Vec<f32> {
+        let width = usize::from(self.channels);
+        let mut heard = Vec::new();
+        let mut start = 0;
+        for &(end, dropped) in &self.cuts {
+            let kept = end.saturating_sub(dropped * width).max(start);
+            heard.extend(
+                self.captured[start..kept]
+                    .iter()
+                    .skip(channel)
+                    .step_by(width),
+            );
+            start = end;
+        }
+        heard.extend(self.captured[start..].iter().skip(channel).step_by(width));
+        heard
     }
     /// Captured frames as interleaved samples of one channel.
     pub fn channel(&self, channel: usize) -> Vec<f32> {
