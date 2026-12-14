@@ -18,7 +18,9 @@
    *
    * Letting go without aiming keeps it open: a tap on a slot, or a flick
    * in its direction anywhere, chooses; a tap elsewhere or a second finger
-   * dismisses it. Slots marked to lock press their key until chosen again
+   * dismisses it. A pen opens it just above its tip, kept on screen, and
+   * taps a slot; hovering lights the slot under it. Slots marked to lock
+   * press their key until chosen again
    * or until the pause menu opens; a locked Ctrl also lets go at the next
    * touch on the game (lib/ctrl-lock.ts).
    *
@@ -40,7 +42,7 @@
 
   interface RadialEvent {
     phase: "open" | "aim" | "release" | "cancel";
-    source: "touch" | "pad";
+    source: "touch" | "pad" | "pen";
     x: number;
     y: number;
   }
@@ -58,6 +60,8 @@
   /** True while a transition runs, for will-change. */
   let animating = $state(false);
   let source: RadialEvent["source"] = "touch";
+  /** Where a pen opened the radial, in points from the frame's top-left. */
+  let anchor = $state<{ x: number; y: number } | null>(null);
   /** The aim left the dead zone since the radial opened. */
   let travelled = false;
   let ignoring = false;
@@ -73,7 +77,21 @@
   const game = $derived(layout?.game ?? { x: 0, y: 0, width: vw, height: vh });
   const diameter = $derived(radialDiameter(game.height, layout?.height ?? vh));
   const k = $derived(diameter / BASE_DIAMETER);
-  const center = $derived({ x: game.x + game.width / 2, y: game.y + game.height / 2 });
+  /** The pen's tip on screen, which the radial grows from. */
+  const tip = $derived(anchor && { x: game.x + anchor.x, y: game.y + anchor.y });
+  /**
+   * The middle of the game, or half a radius above a pen's tip, since the
+   * hand holding it is always below; moved whole onto the screen at an edge.
+   */
+  const center = $derived.by(() => {
+    if (!tip) return { x: game.x + game.width / 2, y: game.y + game.height / 2 };
+    const r = diameter / 2;
+    const clamp = (v: number, size: number) => Math.min(Math.max(v, r), Math.max(r, size - r));
+    return { x: clamp(tip.x, vw), y: clamp(tip.y - r / 2, vh) };
+  });
+  const origin = $derived(
+    tip ? `${tip.x - center.x + diameter / 2}px ${tip.y - center.y + diameter / 2}px` : "50% 50%",
+  );
   /** Slot centres from the ring's centre, in points. */
   const offsets = $derived(
     Array.from({ length: SLOT_COUNT }, (_, i) => {
@@ -181,6 +199,9 @@
     animating = false;
     phase = "closed";
     selected = null;
+    // The pen's side button dismisses an open radial; this one is gone.
+    if (anchor) void call("game_radial_closed", {}, null).catch(() => {});
+    anchor = null;
   }
 
   function aim(x: number, y: number) {
@@ -204,7 +225,9 @@
         travelled = false;
         selected = null;
         stickyPointer = null;
-        phase = "aiming";
+        // A pen never aims: the ring waits for its tip.
+        anchor = source === "pen" ? { x: event.x, y: event.y } : null;
+        phase = source === "pen" ? "sticky" : "aiming";
         animating = true;
         return;
       case "aim":
@@ -254,6 +277,11 @@
 
   function stickyMove(event: PointerEvent) {
     const start = stickyPointer;
+    if (!start && event.pointerType === "pen") {
+      // A hovering pen lights the slot under it.
+      selected = slotAt(event.clientX, event.clientY);
+      return;
+    }
     if (!start || event.pointerId !== start.id) return;
     const dx = event.clientX - start.x;
     const dy = event.clientY - start.y;
@@ -323,7 +351,7 @@
   class:chosen={phase === "chosen"}
   class:closing={phase === "closing"}
   class:animating
-  style="--x: {center.x - diameter / 2}px; --y: {center.y - diameter / 2}px; --d: {diameter}px; --k: {k}; --close: {closeMs}ms"
+  style="--x: {center.x - diameter / 2}px; --y: {center.y - diameter / 2}px; --d: {diameter}px; --k: {k}; --close: {closeMs}ms; transform-origin: {origin}"
   aria-hidden={!visible}
   ontransitionend={(event) => {
     if (event.target === event.currentTarget) animating = false;
