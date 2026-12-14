@@ -23,6 +23,7 @@
   import FrameEditor from "../components/FrameEditor.svelte";
   import GamepadPanel from "../components/GamepadPanel.svelte";
   import TouchControls from "../components/TouchControls.svelte";
+  import QuickRadial from "../components/QuickRadial.svelte";
   import {
     clampAspect,
     clampZoom,
@@ -443,6 +444,11 @@
     backHint = fromBack ? (edge ?? drawerSide) : null;
   }
 
+  function toggleHideControls() {
+    prefs.hideControls = !prefs.hideControls;
+    savePrefs();
+  }
+
   function openReport() {
     runs.pauseAfterReport = gameId;
     nav.go({ name: "report", gameId });
@@ -508,10 +514,7 @@
     const stopGamepadSys = onHostEvent<string>("gamepad_sys", (action) => {
       if (action === "menu") togglePause(false);
       else if (action === "kbd") openTextBar();
-      else if (action === "hide") {
-        prefs.hideControls = !prefs.hideControls;
-        savePrefs();
-      }
+      else if (action === "hide") toggleHideControls();
     });
     // Losing the last controller mid-play pauses, unless something is open.
     const stopGamepadLost = onHostEvent("gamepad_lost", () => {
@@ -1098,6 +1101,25 @@
     <button class="float fade" aria-label={t("暂停菜单")} onclick={() => openMenu()} {@attach region}>
       <Icon name="pause" />
     </button>
+  {/if}
+
+  {#if gameView}
+    <QuickRadial
+      {gameId}
+      layout={effectiveLayout}
+      blocked={view !== "closed" ||
+        textBar ||
+        editingKeys ||
+        editingFrame ||
+        loading ||
+        stopping ||
+        dialogSet.dialogs.length > 0 ||
+        Boolean(guestMenu && (menuOpen || guestMenu.popup))}
+      paused={view !== "closed"}
+      onmenu={() => openMenu()}
+      onkeyboard={openTextBar}
+      onhide={toggleHideControls}
+    />
   {/if}
 
   {#if guestMenu && (menuOpen || guestMenu.popup) && view === "closed"}

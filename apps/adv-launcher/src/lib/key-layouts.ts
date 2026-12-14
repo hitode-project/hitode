@@ -56,9 +56,51 @@ export interface KeyProfile {
   items: OverlayItem[];
 }
 
+/** One slot of the quick radial; `latch` locks and unlocks instead of tapping. */
+export interface RadialSlot {
+  binding: KeyBinding;
+  latch: boolean;
+}
+
+/** The quick radial's eight slots, clockwise from up (lib/radial.ts); null is empty. */
+export type RadialSlots = (RadialSlot | null)[];
+
 export interface StoredKeyLayouts {
   profiles: KeyProfile[];
   games: Record<string, string>;
+  /** The quick radial of every game without its own. */
+  radial: RadialSlots;
+  /** Games with a quick radial of their own. */
+  gameRadials: Record<string, RadialSlots>;
+}
+
+/**
+ * The quick radial as shipped: the wheel up, a locking Ctrl to skip, the
+ * pause menu, Esc and showing or hiding the controls. ↗ waits for the
+ * screenshot action.
+ */
+export function defaultRadialSlots(): RadialSlots {
+  return [
+    { binding: { kind: "wheel", notches: 1, label: "滚轮 ↑" }, latch: false },
+    null,
+    { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true },
+    null,
+    { binding: { kind: "sys", sys: "menu", label: "菜单" }, latch: false },
+    null,
+    { binding: { kind: "vk", vk: 0x1b, label: "Esc" }, latch: false },
+    { binding: { kind: "sys", sys: "hide", label: "显隐" }, latch: false },
+  ];
+}
+
+export function normalizeRadialSlots(raw: unknown): RadialSlots | null {
+  if (!Array.isArray(raw)) return null;
+  return Array.from({ length: 8 }, (_, i) => {
+    const entry: unknown = raw[i];
+    if (!entry || typeof entry !== "object") return null;
+    const binding = validBinding((entry as Record<string, unknown>).binding);
+    if (!binding) return null;
+    return { binding, latch: Boolean((entry as Record<string, unknown>).latch) && bindingCanLatch(binding) };
+  });
 }
 
 export const MIN_OPACITY = 0.15;
@@ -449,7 +491,7 @@ function validItem(raw: unknown, fallbackIdx: number): OverlayItem | null {
 export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
   const defaults = defaultProfiles();
   if (!raw || typeof raw !== "object") {
-    return { profiles: defaults, games: {} };
+    return { profiles: defaults, games: {}, radial: defaultRadialSlots(), gameRadials: {} };
   }
   const obj = raw as Record<string, unknown>;
   const profiles: KeyProfile[] = [];
@@ -491,5 +533,17 @@ export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
       }
     }
   }
-  return { profiles, games };
+  const gameRadials: Record<string, RadialSlots> = {};
+  if (obj.gameRadials && typeof obj.gameRadials === "object") {
+    for (const [gameId, slots] of Object.entries(obj.gameRadials as Record<string, unknown>)) {
+      const normalized = normalizeRadialSlots(slots);
+      if (normalized) gameRadials[gameId] = normalized;
+    }
+  }
+  return {
+    profiles,
+    games,
+    radial: normalizeRadialSlots(obj.radial) ?? defaultRadialSlots(),
+    gameRadials,
+  };
 }

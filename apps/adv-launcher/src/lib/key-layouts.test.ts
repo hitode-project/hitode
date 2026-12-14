@@ -7,6 +7,7 @@ import {
   dpadVkMap,
   itemCenter,
   KEY_CATALOG,
+  defaultRadialSlots,
   normalizeStoredKeyLayouts,
   pointToNormalized,
   safeBounds,
@@ -138,4 +139,27 @@ test("scale snapping and stored layout normalization preserve built-in presets",
     // System actions cannot latch even if malformed JSON requested it.
     assert.equal(userItem.latch, false);
   }
+});
+
+test("the quick radial loads its defaults and drops slots it cannot run", () => {
+  const fresh = normalizeStoredKeyLayouts({ profiles: [], games: {} });
+  assert.deepEqual(fresh.radial, defaultRadialSlots());
+  assert.deepEqual(fresh.gameRadials, {});
+
+  const stored = normalizeStoredKeyLayouts({
+    radial: [
+      { binding: { kind: "vk", vk: 0x10, label: "Shift" }, latch: true },
+      { binding: { kind: "sys", sys: "radial", label: "快捷轮盘" }, latch: false },
+      { binding: { kind: "wheel", notches: -1, label: "滚轮 ↓" }, latch: true },
+    ],
+    gameRadials: { g1: [null, { binding: { kind: "sys", sys: "menu", label: "菜单" } }], g2: "junk" },
+  });
+  assert.equal(stored.radial.length, 8);
+  assert.deepEqual(stored.radial[0], { binding: { kind: "vk", vk: 0x10, label: "Shift" }, latch: true });
+  // The radial cannot hold itself, and a wheel turn cannot lock.
+  assert.equal(stored.radial[1], null);
+  assert.equal(stored.radial[2]?.latch, false);
+  assert.equal(stored.radial[7], null);
+  assert.deepEqual(Object.keys(stored.gameRadials), ["g1"]);
+  assert.equal(stored.gameRadials.g1?.[1]?.binding.kind, "sys");
 });

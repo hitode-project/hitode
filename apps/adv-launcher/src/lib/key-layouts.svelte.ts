@@ -1,7 +1,10 @@
 import {
   defaultProfiles,
+  defaultRadialSlots,
   normalizeStoredKeyLayouts,
   type KeyProfile,
+  type RadialSlot,
+  type RadialSlots,
   type StoredKeyLayouts,
 } from "./key-layouts";
 
@@ -14,7 +17,7 @@ function load(): StoredKeyLayouts {
   } catch {
     // Storage may be unavailable; fall back to defaults.
   }
-  return { profiles: defaultProfiles(), games: {} };
+  return { profiles: defaultProfiles(), games: {}, radial: defaultRadialSlots(), gameRadials: {} };
 }
 
 const store = $state<StoredKeyLayouts>(load());
@@ -25,6 +28,28 @@ export function saveKeyLayouts(): void {
   } catch {
     // Not persisted this session.
   }
+}
+
+/** The quick radial a game uses: its own, or the one every game shares. */
+export function radialSlots(gameId: string): RadialSlots {
+  return store.gameRadials[gameId] ?? store.radial;
+}
+
+export function gameHasOwnRadial(gameId: string): boolean {
+  return gameId in store.gameRadials;
+}
+
+/** Gives a game its own radial, starting from the shared one, or drops it. */
+export function setGameOwnRadial(gameId: string, own: boolean): void {
+  if (own) store.gameRadials[gameId] = $state.snapshot(store.radial);
+  else delete store.gameRadials[gameId];
+  saveKeyLayouts();
+}
+
+/** Sets a slot of the radial `gameId` uses, which may be the shared one. */
+export function setRadialSlot(gameId: string, index: number, slot: RadialSlot | null): void {
+  (store.gameRadials[gameId] ?? store.radial)[index] = slot;
+  saveKeyLayouts();
 }
 
 export function keyProfiles(): KeyProfile[] {
