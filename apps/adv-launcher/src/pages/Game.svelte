@@ -24,6 +24,7 @@
   import GamepadPanel from "../components/GamepadPanel.svelte";
   import TouchControls from "../components/TouchControls.svelte";
   import QuickRadial from "../components/QuickRadial.svelte";
+  import RadialEditor from "../components/RadialEditor.svelte";
   import {
     clampAspect,
     clampZoom,
@@ -58,9 +59,10 @@
 
   const game = $derived(library.get(gameId));
 
-  type View = "closed" | "menu" | "gamepad" | "confirm";
+  type View = "closed" | "menu" | "gamepad" | "radial" | "confirm";
   let view = $state<View>(untrack(() => runs.takePauseAfterReport(gameId)) ? "menu" : "closed");
   let gamepadPicking = $state(false);
+  let radialPicking = $state(false);
   let editingKeys = $state(false);
   let editingFrame = $state(false);
   const touchHidden = $derived(
@@ -431,7 +433,7 @@
     else if (editingFrame) editingFrame = false;
     else if (forceAsk) forceAsk = false;
     else if (view === "confirm") view = "menu";
-    else if (view === "gamepad") view = "menu";
+    else if (view === "gamepad" || view === "radial") view = "menu";
     else if (view === "menu") view = "closed";
     else return false;
     return true;
@@ -935,6 +937,10 @@
                   {@render lowBattery()}
                 </button>
               {/if}
+              <button class="atile" onclick={() => (view = "radial")}>
+                <Icon name="radial" size={15} />
+                <span>{t("快捷轮盘")}</span>
+              </button>
               <button class="atile" onclick={openFrameEditor}>
                 <Icon name="frame" size={15} />
                 <span>{t("调整画面比例")}</span>
@@ -966,6 +972,10 @@
                   <span class="end">{@render lowBattery()}<Icon name="gamepad" /></span>
                 </button>
               {/if}
+              <button class="qrow" onclick={() => (view = "radial")}>
+                <span>{t("快捷轮盘…")}</span>
+                <span class="end"><Icon name="radial" /></span>
+              </button>
               <button class="qrow" onclick={openTextBar}>
                 <span>{t("输入文字…")}</span>
                 <span class="end"><Icon name="keyboard" /></span>
@@ -1018,6 +1028,32 @@
               compact={phone}
               onpickingchange={(v) => (gamepadPicking = v)}
             />
+          </div>
+        </div>
+      {:else if view === "radial"}
+        <div
+          class="panel gamepad"
+          class:pop={!phone}
+          class:slide={phone}
+          class:left={phone && drawerSide === "left"}
+          style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pz-radial-title"
+        >
+          {#if !(phone && radialPicking)}
+            <div class="head gp-head">
+              <div class="gp-head-left">
+                <button type="button" class="quiet gp-back" onclick={() => (view = "menu")}>
+                  <Icon name="chevron-left" size={14} />{t("返回")}
+                </button>
+                <h2 id="pz-radial-title">{t("快捷轮盘")}</h2>
+              </div>
+              <button class="primary" onclick={() => (view = "closed")}>{t("继续")}</button>
+            </div>
+          {/if}
+          <div class="middle gp-body" class:gp-picking={radialPicking}>
+            <RadialEditor {gameId} onpickingchange={(v) => (radialPicking = v)} />
           </div>
         </div>
       {:else}

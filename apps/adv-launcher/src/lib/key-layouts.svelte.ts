@@ -46,9 +46,22 @@ export function setGameOwnRadial(gameId: string, own: boolean): void {
   saveKeyLayouts();
 }
 
-/** Sets a slot of the radial `gameId` uses, which may be the shared one. */
-export function setRadialSlot(gameId: string, index: number, slot: RadialSlot | null): void {
-  (store.gameRadials[gameId] ?? store.radial)[index] = slot;
+/** The radial every game without its own uses. */
+export function sharedRadialSlots(): RadialSlots {
+  return store.radial;
+}
+
+/**
+ * Sets a slot of the shared radial (`gameId` null) or of a game's own,
+ * which starts as a copy of the shared one.
+ */
+export function setRadialSlot(gameId: string | null, index: number, slot: RadialSlot | null): void {
+  if (gameId === null) {
+    store.radial[index] = slot;
+  } else {
+    store.gameRadials[gameId] ??= $state.snapshot(store.radial);
+    store.gameRadials[gameId][index] = slot;
+  }
   saveKeyLayouts();
 }
 

@@ -24,6 +24,7 @@
     glyph,
     entry,
     inline = false,
+    allowRadial = true,
     backLabel = "返回",
     onpick,
     onlatch,
@@ -33,6 +34,8 @@
     glyph: ButtonGlyph;
     entry: GamepadButtonEntry | undefined;
     inline?: boolean;
+    /** Offer holding the quick radial; a slot of the radial itself cannot. */
+    allowRadial?: boolean;
     backLabel?: string;
     onpick: (binding: KeyBinding) => void;
     onlatch: (latch: boolean) => void;
@@ -40,11 +43,13 @@
     onclose: () => void;
   } = $props();
 
+  const catalog = $derived(allowRadial ? GAMEPAD_KEY_CATALOG : KEY_CATALOG);
+
   let activeTab = $state<KeyCategory>("common");
   let dialogEl = $state<HTMLDialogElement | null>(null);
 
   $effect(() => {
-    activeTab = findKeyCategory(entry?.binding, GAMEPAD_KEY_CATALOG);
+    activeTab = findKeyCategory(entry?.binding, catalog);
   });
 
   $effect(() => {
@@ -53,7 +58,7 @@
     }
   });
 
-  const keys = $derived(GAMEPAD_KEY_CATALOG[activeTab]);
+  const keys = $derived(catalog[activeTab]);
   const canLatch = $derived(Boolean(entry && bindingCanLatch(entry.binding)));
 
   function localizedKeyLabel(binding: KeyBinding): string {
