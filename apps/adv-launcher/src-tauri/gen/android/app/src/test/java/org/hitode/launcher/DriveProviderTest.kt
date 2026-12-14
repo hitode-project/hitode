@@ -194,6 +194,21 @@ class DriveProviderTest {
     }
 
     // spec: AND-APP-17
+    @Test fun screenshotsRootListsAndDeletesShotsUnderItsOwnKey() = withStore { dataDir, store ->
+        val shot = File(dataDir, "screenshots/g1/Title 2026-12-14 11.36.05.png").apply {
+            parentFile!!.mkdirs()
+            writeText("png")
+        }
+        assertEquals(listOf("Shots:/g1"), store.children("Shots:").map { it.id })
+        assertEquals(
+            "screenshots" to listOf("Shots:", "Shots:/g1", "Shots:/g1/${shot.name}"),
+            store.path(null, "Shots:/g1/${shot.name}"),
+        )
+        store.deleteDocument("Shots:/g1/${shot.name}")
+        assertFalse(shot.exists())
+        assertNotFound { store.entry("Shots:/../imports") }
+    }
+
     @Test fun isChildDocumentAcceptsBothSlashFormsAndRejectsInvalidIds() {
         assertTrue(DriveDocuments.isChildDocument("C:", "C:ProgramData/Archive/save.rar"))
         assertTrue(DriveDocuments.isChildDocument("C:", "C:/ProgramData/Archive/save.rar"))

@@ -54,9 +54,12 @@ internal class DriveDocuments(
         const val DRIVE = "C:"
         const val GAMES = "Games:"
         const val IMPORTS = "imports"
+        /** Screenshots, one folder per game (`screenshot.rs`). */
+        const val SHOTS = "Shots:"
+        const val SCREENSHOTS = "screenshots"
 
         /**
-         * Parses a Hitode document ID under `C:` or `Games:`, accepting both
+         * Parses a Hitode document ID under `C:`, `Games:` or `Shots:`, accepting both
          * `<root>/<relative>` (canonical) and `<root><relative>` (synthesized by
          * SAF clients that follow `ExternalStorageProvider`'s `primary:dir/file`
          * convention).
@@ -66,6 +69,7 @@ internal class DriveDocuments(
             val rootId = when {
                 documentId.startsWith(DRIVE) -> DRIVE
                 documentId.startsWith(GAMES) -> GAMES
+                documentId.startsWith(SHOTS) -> SHOTS
                 else -> return null
             }
             val tail = documentId.substring(rootId.length)
@@ -97,8 +101,15 @@ internal class DriveDocuments(
     val imports: File
         get() = File(dataDir, IMPORTS)
 
+    val screenshots: File
+        get() = File(dataDir, SCREENSHOTS)
+
     private fun parseOrThrow(id: String): ParsedId = parse(id) ?: throw FileNotFoundException(id)
-    private fun root(rootId: String) = if (rootId == GAMES) imports else drive
+    private fun root(rootId: String) = when (rootId) {
+        GAMES -> imports
+        SHOTS -> screenshots
+        else -> drive
+    }
     private fun exists(file: File) = Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
     private fun validImport(file: File) = file.canonicalFile ==
         File(File(dataDir.canonicalFile, IMPORTS), file.toRelativeString(imports))
@@ -218,7 +229,12 @@ internal class DriveDocuments(
         val path = (parent.segments.size..child.segments.size).map { depth ->
             ParsedId(child.rootId, child.segments.subList(0, depth)).canonicalId
         }
-        val rootKey = if (parentDocumentId != null) null else if (child.isManaged) IMPORTS else ROOT
+        val rootKey = when {
+            parentDocumentId != null -> null
+            child.isManaged -> IMPORTS
+            child.rootId == SHOTS -> SCREENSHOTS
+            else -> ROOT
+        }
         return rootKey to path
     }
 
@@ -262,9 +278,9 @@ internal class DriveDocuments(
 }
 
 /**
- * Drive C: and managed game copies as separate roots of the system Files app.
- * DocumentsUI rejects an empty root ID, so documents are identified by
- * `C:` or `Games:` followed by the path below that root.
+ * Drive C:, managed game copies and screenshots as separate roots of the
+ * system Files app. DocumentsUI rejects an empty root ID, so documents are
+ * identified by `C:`, `Games:` or `Shots:` followed by the path below that root.
  */
 class DriveProvider : DocumentsProvider() {
     companion object {
@@ -272,7 +288,9 @@ class DriveProvider : DocumentsProvider() {
         const val ROOT = DriveDocuments.ROOT
         const val DRIVE = DriveDocuments.DRIVE
         const val GAMES = DriveDocuments.GAMES
+        const val SHOTS = DriveDocuments.SHOTS
         private const val IMPORTS = DriveDocuments.IMPORTS
+        private const val SCREENSHOTS = DriveDocuments.SCREENSHOTS
         @Volatile var gameRunning = false
         private val ROOT_COLUMNS = arrayOf(
             Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_TITLE,
@@ -319,6 +337,13 @@ class DriveProvider : DocumentsProvider() {
             .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_IS_CHILD)
             .add(Root.COLUMN_TITLE, "Hitode Games")
             .add(Root.COLUMN_DOCUMENT_ID, GAMES)
+            .add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
+        documents.screenshots.mkdirs()
+        cursor.newRow()
+            .add(Root.COLUMN_ROOT_ID, SCREENSHOTS)
+            .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_IS_CHILD)
+            .add(Root.COLUMN_TITLE, "Hitode Screenshots")
+            .add(Root.COLUMN_DOCUMENT_ID, SHOTS)
             .add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
         return cursor
     }

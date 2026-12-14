@@ -5,7 +5,6 @@ import android.app.GameState
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -36,7 +35,6 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
-import android.provider.MediaStore
 import android.provider.Settings
 import java.io.File
 import kotlin.math.roundToInt
@@ -554,33 +552,6 @@ class MainActivity : TauriActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    /**
-     * Adds the PNG at [path] to the gallery as [name], in Pictures/Hitode. Called
-     * off the UI thread; needs no permission from API 29 on.
-     */
-    fun saveScreenshot(path: String, name: String): Boolean {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Hitode")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
-        return try {
-            contentResolver.openOutputStream(uri)?.use { out ->
-                File(path).inputStream().use { it.copyTo(out) }
-            } ?: throw java.io.IOException("no output stream")
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            contentResolver.update(uri, values, null, null)
-            true
-        } catch (error: Exception) {
-            Log.w("Hitode", "saveScreenshot: $error")
-            contentResolver.delete(uri, null, null)
-            false
-        }
-    }
-
     /** The device is a Samsung, whose Bluetooth S Pen can send air actions. */
     fun isSamsung(): Boolean = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
 
@@ -655,6 +626,12 @@ class MainActivity : TauriActivity() {
 
     fun revealImport(relative: String): Boolean {
         val uri = DocumentsContract.buildDocumentUri(DriveProvider.AUTHORITY, "${DriveProvider.GAMES}/$relative")
+        return revealDirectory(uri)
+    }
+
+    /** Opens a game's screenshot folder in the system Files app. */
+    fun revealScreenshots(relative: String): Boolean {
+        val uri = DocumentsContract.buildDocumentUri(DriveProvider.AUTHORITY, "${DriveProvider.SHOTS}/$relative")
         return revealDirectory(uri)
     }
 

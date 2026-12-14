@@ -220,11 +220,11 @@ Default-class background work can otherwise occupy every performance core and le
 
 ### HOST-SES-14 Screenshots
 
-**Rule**: A screenshot MUST hold the game's latest frame as the game drew it, without the overlay or touch controls. It MUST work while the session is paused. macOS MUST save it in Pictures/Hitode, iOS in Photos and Android in the gallery's Pictures/Hitode.
+**Rule**: A screenshot MUST hold the game's latest frame as the game drew it, without the overlay or touch controls. It MUST work while the session is paused. It MUST be saved in that game's screenshot folder, which storage management measures, opens and deletes.
 **Applies to**: Launcher
-**Verification**: Review — the saving runs on platform photo stores that have no tests.
+**Verification**: Test
 
-The quick radial's ↗ slot, the pause menu and a controller button bound to it take one. A notice at the top says where it went or why it failed.
+The folders sit in `screenshots/<game id>` of the app data directory, or `Documents/Screenshots` on iOS so the Files app shows them. Android's Files app reaches them through the provider's screenshots root. A game's files page opens or deletes its folder, the storage summary counts them, and a removed game's folder is listed as unlinked. The quick radial's ↗ slot, the pause menu and a bound controller button take one. A notice at the top says whether it worked.
 
 ## Desktop game library
 

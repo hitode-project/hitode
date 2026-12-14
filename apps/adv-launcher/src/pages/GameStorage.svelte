@@ -14,12 +14,14 @@
     type GameCopy,
     type GameLocation,
     type ImportedFile,
+    type ScreenshotFolder,
   } from "../lib/game-storage.svelte";
   import type { Game } from "../lib/types";
 
   let { gameId }: { gameId: string | undefined } = $props();
   let expanded = $state<string | null>(null);
-  let operation = $state<"delete" | "delete-file" | "delete-orphans" | "copy" | "copied" | "open">("open");
+  let operation = $state<"delete" | "delete-file" | "delete-orphans" | "delete-shots" | "copy" | "copied" | "open">("open");
+  let activeShots = $state<ScreenshotFolder>();
   let active = $state<GameCopy>();
   let activeFile = $state<ImportedFile>();
   let path = $state("");
@@ -41,6 +43,7 @@
   const linkedFolders = $derived(gameStorage.folders.filter((folder) => gameStorage.linked(folder).length > 0));
   const linkedFiles = $derived(gameStorage.files.filter((file) => gameStorage.linkedFile(file).length > 0));
   const attachedFiles = $derived(game ? gameStorage.filesForGame(game.id) : []);
+  const shots = $derived(game ? gameStorage.screenshotsOf(game.id) : null);
   const displayCopy = (folder: GameCopy) => preview ? folder.directory : "Hitode/imports/" + folder.id;
   const folderLabel = (folder: GameCopy, linked: Game[]) =>
     folder.name === folder.id && linked.length > 0
@@ -135,6 +138,23 @@
     });
   }
 
+  function confirmDeleteShots(folder: ScreenshotFolder) {
+    activeShots = folder;
+    show("delete-shots", t("{0} 张", folder.count) + " · " + storageSize(folder.bytes));
+  }
+
+  function deleteShots(folder: ScreenshotFolder) {
+    void run(async () => {
+      await gameStorage.deleteScreenshots(folder.gameId);
+      dialog.close();
+    });
+  }
+
+  function revealShots(id: string) {
+    if (preview) show("open", t("截图"));
+    else void run(() => gameStorage.revealScreenshots(id));
+  }
+
   function deleteOrphans() {
     void run(async () => {
       await gameStorage.deleteOrphans();
@@ -225,6 +245,16 @@
             {clearingCache ? t("正在清除…") : t("清除")}
           </button>
         </div>
+        <!-- Screenshots taken in this game (HOST-SES-14). -->
+        <div class="shot-row">
+          <span class="cache-title">{t("截图")}</span>
+          <span class="size">{shots ? `${t("{0} 张", shots.count)} · ${storageSize(shots.bytes)}` : t("无截图")}</span>
+          <button class="quiet" disabled={busy} onclick={() => revealShots(game.id)}>{t("打开截图文件夹")}</button>
+          {#if shots}
+            {@const folder = shots}
+            <button class="quiet destructive" disabled={busy} onclick={() => confirmDeleteShots(folder)}>{t("删除")}</button>
+          {/if}
+        </div>
       {/if}
     {:else if !gameId && !loading}
       <div class="summary"><strong>{storageSize(gameStorage.total)}</strong><span>{t("Hitode 游戏存储")}</span></div>
@@ -234,7 +264,7 @@
           <div class="orphans-head">
             <div>
               <strong>{t("未关联游戏")} · {storageSize(gameStorage.orphanBytes)}</strong>
-              <p class="sub">{t("这些内部副本或导入文件已不在游戏库中使用，可安全释放。")}</p>
+              <p class="sub">{t("这些内部副本、导入文件或截图已不在游戏库中使用，可安全释放。")}</p>
             </div>
             <button class="primary destructive-button" disabled={busy} onclick={() => show("delete-orphans", storageSize(gameStorage.orphanBytes))}>{t("全部清理")}</button>
           </div>
@@ -246,6 +276,16 @@
               </div>
               <span class="size">{storageSize(folder.bytes)}</span>
               <button class="quiet destructive" disabled={busy} onclick={() => show("delete", displayCopy(folder), folder)}>{t("删除")}</button>
+            </div>
+          {/each}
+          {#each gameStorage.orphanScreenshots as folder (folder.gameId)}
+            <div class="file-row">
+              <div class="file-info">
+                <strong>{t("截图")} · {t("{0} 张", folder.count)}</strong>
+                <span class="sub">{t("已移出游戏库的游戏")}</span>
+              </div>
+              <span class="size">{storageSize(folder.bytes)}</span>
+              <button class="quiet destructive" disabled={busy} onclick={() => confirmDeleteShots(folder)}>{t("删除")}</button>
             </div>
           {/each}
           {#each gameStorage.orphanFiles as file (file.id)}
@@ -324,6 +364,7 @@
     operation === "delete" ? "删除本地副本"
     : operation === "delete-file" ? "删除导入的文件"
     : operation === "delete-orphans" ? "清理未关联文件"
+    : operation === "delete-shots" ? "删除截图"
     : operation === "copy" ? "复制到其他位置…"
     : operation === "copied" ? "复制完成"
     : "打开所在文件夹"
@@ -341,8 +382,12 @@
     {@const file = activeFile}
     <p>{t("将删除此导入副本（{0}）。", storageSize(file.bytes))}</p>
     <div class="actions"><button class="secondary" disabled={busy} onclick={() => dialog.close()}>{t("取消")}</button><button class="primary destructive-button" disabled={busy} onclick={() => deleteFile(file)}>{t("删除")}</button></div>
+  {:else if operation === "delete-shots" && activeShots}
+    {@const folder = activeShots}
+    <p>{t("将删除这 {0} 张截图（{1}）。", folder.count, storageSize(folder.bytes))}</p>
+    <div class="actions"><button class="secondary" disabled={busy} onclick={() => dialog.close()}>{t("取消")}</button><button class="primary destructive-button" disabled={busy} onclick={() => deleteShots(folder)}>{t("删除")}</button></div>
   {:else if operation === "delete-orphans"}
-    <p>{t("将删除所有未关联游戏的内部副本与导入文件，共释放 {0}。", path)}</p>
+    <p>{t("将删除所有未关联游戏的内部副本、导入文件与截图，共释放 {0}。", path)}</p>
     <div class="actions"><button class="secondary" disabled={busy} onclick={() => dialog.close()}>{t("取消")}</button><button class="primary destructive-button" disabled={busy} onclick={() => deleteOrphans()}>{t("全部清理")}</button></div>
   {:else if operation === "copy"}
     <div class="actions"><button class="secondary" disabled={busy} onclick={() => dialog.close()}>{t("取消")}</button><button class="primary" onclick={() => operation = "copied"}>{t("复制到这里")}</button></div>
@@ -383,6 +428,7 @@
   .file-info { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
   .cache-row { margin-top: 24px; padding-top: 14px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 12px; }
   .cache-title { flex: 1; font-size: 14px; }
+  .shot-row { margin-top: 12px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .cache-row button[disabled] { cursor: default; color: var(--fg3); background: transparent; }
   .folder { border-top: 1px solid var(--line); }
   .folder-row { width: 100%; border: 0; background: transparent; color: var(--fg); display: grid; grid-template-columns: 60px minmax(0,1fr) auto 15px; align-items: center; gap: 10px; padding: 8px 4px; text-align: start; cursor: pointer; }

@@ -65,6 +65,7 @@ pub(crate) struct StorageSummary {
     env_bytes: u64,
     cache_bytes: u64,
     save_backups_bytes: u64,
+    screenshots_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -99,7 +100,7 @@ fn files_dir(app: &AppHandle) -> io::Result<PathBuf> {
         .join("files"))
 }
 
-fn real_directory(path: &Path) -> io::Result<bool> {
+pub(crate) fn real_directory(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.is_dir()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -398,9 +399,10 @@ fn measure_games_dir(games_root: &Path) -> io::Result<(u64, u64)> {
 fn measure_storage(
     data_dir: &Path,
     cache_dir: &Path,
-    ios_drive: Option<&Path>,
+    ios_documents: Option<&Path>,
     current_runtime_id: Option<&str>,
 ) -> io::Result<StorageSummary> {
+    let mut screenshots_bytes = 0u64;
     let mut game_files_bytes = 0u64;
     let mut env_bytes = 0u64;
     let mut cache_bytes = real_dir_bytes(&cache_dir.join("gpu"))?;
@@ -531,6 +533,9 @@ fn measure_storage(
                     cache_bytes = cache_bytes.saturating_add(games_cache);
                 }
                 Some("save-store") if kind.is_dir() => {}
+                Some("screenshots") if kind.is_dir() => {
+                    screenshots_bytes = screenshots_bytes.saturating_add(folder_bytes(&path)?);
+                }
                 _ => {
                     let bytes = if kind.is_dir() {
                         folder_bytes(&path).unwrap_or(0)
@@ -545,8 +550,10 @@ fn measure_storage(
         }
     }
 
-    if let Some(drive) = ios_drive {
-        env_bytes = env_bytes.saturating_add(real_dir_bytes(drive)?);
+    if let Some(documents) = ios_documents {
+        env_bytes = env_bytes.saturating_add(real_dir_bytes(&documents.join("C"))?);
+        screenshots_bytes =
+            screenshots_bytes.saturating_add(real_dir_bytes(&documents.join("Screenshots"))?);
     }
 
     let save_backups_bytes = crate::save_sets::total_save_store_bytes(data_dir);
@@ -556,6 +563,7 @@ fn measure_storage(
         env_bytes,
         cache_bytes,
         save_backups_bytes,
+        screenshots_bytes,
     })
 }
 
@@ -635,9 +643,9 @@ pub(crate) async fn storage_summary(app: AppHandle) -> Reply<StorageSummary> {
     let data_dir = app.path().app_data_dir().map_err(error)?;
     let cache_dir = app.path().app_cache_dir().map_err(error)?;
     #[cfg(target_os = "ios")]
-    let ios_drive = app.path().document_dir().ok().map(|d| d.join("C"));
+    let ios_documents = app.path().document_dir().ok();
     #[cfg(not(target_os = "ios"))]
-    let ios_drive: Option<PathBuf> = None;
+    let ios_documents: Option<PathBuf> = None;
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
     let current_runtime_id = crate::distribution::current_id();
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
@@ -646,7 +654,7 @@ pub(crate) async fn storage_summary(app: AppHandle) -> Reply<StorageSummary> {
         measure_storage(
             &data_dir,
             &cache_dir,
-            ios_drive.as_deref(),
+            ios_documents.as_deref(),
             current_runtime_id,
         )
     })
@@ -698,7 +706,7 @@ pub(crate) async fn clear_game_cache(app: AppHandle) -> Reply<()> {
     .await
 }
 
-fn copy_id(name: &str) -> bool {
+pub(crate) fn copy_id(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -801,11 +809,11 @@ fn list(root: &Path) -> io::Result<Vec<GameCopy>> {
     Ok(copies)
 }
 
-fn error(e: impl std::fmt::Display) -> String {
+pub(crate) fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-async fn worker<T: Send + 'static>(
+pub(crate) async fn worker<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Reply<T> {
     tauri::async_runtime::spawn_blocking(work)
@@ -1229,7 +1237,7 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
-    // spec: HOST-LIB-7, HOST-LIB-8
+    // spec: HOST-LIB-7, HOST-LIB-8, HOST-SES-14
     #[test]
     fn storage_summary_single_game_cache_and_imported_files_avoid_links() {
         let base = std::env::temp_dir().join(format!("hitode-summary-{}", std::process::id()));
@@ -1279,7 +1287,11 @@ mod tests {
         fs::create_dir_all(cache.join("webview")).unwrap();
         fs::write(cache.join("webview/index"), vec![0u8; 11]).unwrap();
 
+        fs::create_dir_all(data.join("screenshots/g1")).unwrap();
+        fs::write(data.join("screenshots/g1/a.png"), vec![0u8; 9]).unwrap();
+
         let summary = measure_storage(&data, &cache, None, Some("current")).unwrap();
+        assert_eq!(summary.screenshots_bytes, 9);
         assert_eq!(summary.game_files_bytes, 100 + 200 + 30);
         assert_eq!(summary.env_bytes, 40 + 60 + 20 + 10 + 12 + 13 + 11);
         assert_eq!(summary.cache_bytes, 50 + 70 + 17 + 25 + 80 + 90 + 15);

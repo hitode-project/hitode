@@ -530,28 +530,19 @@ pub async fn change_disc(
     crate::play::disc_changed(changed).await
 }
 
-/// Adds the game's frame, as it drew it, to the gallery's Pictures/Hitode.
+/// Saves the game's frame, as it drew it, in its screenshot folder.
 #[tauri::command]
-pub async fn game_screenshot(window: WebviewWindow, title: String) -> Result<(), String> {
-    let path = window
-        .path()
-        .app_cache_dir()
-        .map_err(|error| error.to_string())?
-        .join("screenshot.png");
-    let name = crate::screenshot::file_name(&title, chrono::Local::now());
-    let shot = path.clone();
+pub async fn game_screenshot(
+    window: WebviewWindow,
+    game_id: String,
+    title: String,
+) -> Result<(), String> {
+    let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
     let pending = on_ui(&window, move || {
-        with_session(|_, session| session.screenshot(shot))
+        with_session(|_, session| session.screenshot(path))
     })
     .await?;
-    crate::screenshot::capture(pending).await?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let saved = crate::android::save_screenshot(&path, &name);
-        let _ = std::fs::remove_file(&path);
-        saved
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    crate::screenshot::wait(pending).await
 }
 
 #[tauri::command]

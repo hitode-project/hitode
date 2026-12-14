@@ -42,7 +42,6 @@ mod save_archive;
 mod save_sets;
 mod save_sync;
 mod saves;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
 mod screenshot;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
@@ -239,6 +238,9 @@ pub fn run() {
                 game_storage::delete_imported_file,
                 game_storage::game_file_location,
                 game_storage::reveal_game_files,
+                screenshot::list_screenshots,
+                screenshot::reveal_screenshots,
+                screenshot::delete_screenshots,
                 game_storage::delete_game_copy,
                 game_storage::export_game_copy,
                 game_storage::use_game_copy,
@@ -353,6 +355,9 @@ pub fn run() {
         game_storage::delete_imported_file,
         game_storage::game_file_location,
         game_storage::reveal_game_files,
+        screenshot::list_screenshots,
+        screenshot::reveal_screenshots,
+        screenshot::delete_screenshots,
         game_storage::delete_game_copy,
         game_storage::export_game_copy,
         game_storage::use_game_copy,
@@ -485,6 +490,9 @@ pub fn run() {
         game_storage::delete_imported_file,
         game_storage::game_file_location,
         game_storage::reveal_game_files,
+        screenshot::list_screenshots,
+        screenshot::reveal_screenshots,
+        screenshot::delete_screenshots,
         game_storage::delete_game_copy,
         game_storage::export_game_copy,
         game_storage::use_game_copy,
@@ -630,6 +638,9 @@ pub fn run() {
         game_storage::delete_imported_file,
         game_storage::game_file_location,
         game_storage::reveal_game_files,
+        screenshot::list_screenshots,
+        screenshot::reveal_screenshots,
+        screenshot::delete_screenshots,
         game_storage::delete_game_copy,
         game_storage::export_game_copy,
         game_storage::use_game_copy,

@@ -455,20 +455,14 @@
   let shotNotice = $state<{ text: string; key: number } | null>(null);
   let shotSeq = 0;
   let shooting = false;
-  const SHOT_SAVED: Record<string, string> = {
-    macos: "截图已存到“图片/Hitode”",
-    ios: "截图已存到照片",
-    android: "截图已存到相册的 Hitode",
-  };
-
-  /** Saves the game's frame, without the overlay, where the platform keeps pictures. */
+  /** Saves the game's frame, without the overlay, in its screenshot folder (Game files). */
   async function takeScreenshot() {
     if (shooting) return;
     shooting = true;
     let text: string;
     try {
-      await call("game_screenshot", { title: game?.title ?? "" }, null);
-      text = t(SHOT_SAVED[device.platform] ?? "截图已保存");
+      await call("game_screenshot", { gameId, title: game?.title ?? "" }, null);
+      text = t("截图已保存");
       void call("haptic_tick", {}, null).catch(() => {});
     } catch (error) {
       text = `${t("截图失败")}: ${String(error)}`;

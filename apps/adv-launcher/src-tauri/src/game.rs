@@ -582,15 +582,14 @@ pub async fn change_disc(
     crate::play::disc_changed(changed).await
 }
 
-/// Saves the game's frame, as it drew it, to Pictures/Hitode.
+/// Saves the game's frame, as it drew it, in its screenshot folder.
 #[tauri::command]
-pub async fn game_screenshot(window: WebviewWindow, title: String) -> Result<(), String> {
-    let path = window
-        .path()
-        .picture_dir()
-        .map_err(|error| error.to_string())?
-        .join("Hitode")
-        .join(crate::screenshot::file_name(&title, chrono::Local::now()));
+pub async fn game_screenshot(
+    window: WebviewWindow,
+    game_id: String,
+    title: String,
+) -> Result<(), String> {
+    let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {
@@ -602,15 +601,12 @@ pub async fn game_screenshot(window: WebviewWindow, title: String) -> Result<(),
             let _ = reply.send(pending);
         })
         .map_err(|error| error.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let pending = result
-            .recv()
-            .map_err(|error| error.to_string())?
-            .ok_or("no game is running")?;
-        pending.recv().map_err(|error| error.to_string())?
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    let pending = tauri::async_runtime::spawn_blocking(move || result.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?
+        .ok_or("no game is running")?;
+    crate::screenshot::wait(pending).await
 }
 
 pub fn window_event(window: &tauri::Window, event: &tauri::WindowEvent) {

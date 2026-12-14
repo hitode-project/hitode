@@ -49,8 +49,6 @@ targets:
         # LAN save sync advertises and discovers `_hitode-sync._tcp`.
         NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp]
         NSLocalNetworkUsageDescription: Connect on the local network for LocalDevVPN JIT and LAN save sync.
-        # Screenshots of a game go to Photos.
-        NSPhotoLibraryAddUsageDescription: Save screenshots of your games to Photos.
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]
         UISupportedInterfaceOrientations:

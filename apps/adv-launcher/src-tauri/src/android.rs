@@ -319,6 +319,11 @@ pub(crate) async fn reveal_import(
     reveal_directory(app, relative, "revealImport").await
 }
 
+/// Opens a game's screenshot folder in Hitode's `DriveProvider` root.
+pub(crate) async fn reveal_screenshots(app: &AppHandle, game_id: &str) -> Result<(), String> {
+    reveal_directory(app, std::path::Path::new(game_id), "revealScreenshots").await
+}
+
 /// Opens a folder under drive C: in Hitode's `DriveProvider` root.
 pub(crate) async fn reveal_drive_folder(
     app: &AppHandle,
@@ -413,33 +418,6 @@ pub(crate) fn is_samsung() -> bool {
             log::error!("isSamsung: {error}");
             clear_jni_exception(&mut env, "isSamsung");
             false
-        }
-    }
-}
-
-/// Adds the PNG at `path` to the gallery as `name`, in Pictures/Hitode.
-/// Blocks on MediaStore, so it runs off the UI thread.
-pub(crate) fn save_screenshot(path: &std::path::Path, name: &str) -> Result<(), String> {
-    let activity = ACTIVITY.lock().unwrap();
-    let (vm, activity) = activity.as_ref().ok_or("no activity")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let saved = (|| {
-        let path = env.new_string(path.to_string_lossy())?;
-        let name = env.new_string(name)?;
-        env.call_method(
-            activity,
-            "saveScreenshot",
-            "(Ljava/lang/String;Ljava/lang/String;)Z",
-            &[JValue::Object(&path), JValue::Object(&name)],
-        )?
-        .z()
-    })();
-    match saved {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("the gallery refused the screenshot".into()),
-        Err(error) => {
-            clear_jni_exception(&mut env, "saveScreenshot");
-            Err(error.to_string())
         }
     }
 }

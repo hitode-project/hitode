@@ -1,9 +1,47 @@
 //! Screenshots of the game as it drew it, without the overlay or the touch
-//! controls. The shell writes the frame as a PNG; macOS keeps it in
-//! Pictures/Hitode, iOS adds it to Photos and Android to the gallery's
-//! Pictures/Hitode album.
+//! controls (HOST-SES-14). The shell writes each one as a PNG into the
+//! game's own folder below [`root`], so storage management can measure,
+//! show and delete them: the app data directory on macOS and Android, and
+//! Documents on iOS, where the Files app shows it. Android's Files app
+//! reaches them through `DriveProvider`'s screenshots root.
 
+use crate::game_storage::{copy_id, error, real_directory, worker};
 use chrono::{DateTime, Local};
+use serde::Serialize;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager};
+
+/// The folder that holds one folder of screenshots per game id.
+pub(crate) fn root(app: &AppHandle) -> Result<PathBuf, String> {
+    #[cfg(target_os = "ios")]
+    return Ok(app
+        .path()
+        .document_dir()
+        .map_err(error)?
+        .join("Screenshots"));
+    #[cfg(not(target_os = "ios"))]
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(error)?
+        .join("screenshots"))
+}
+
+/// The folder of `game_id`'s screenshots.
+fn game_dir(app: &AppHandle, game_id: &str) -> Result<PathBuf, String> {
+    if !copy_id(game_id) {
+        return Err("Invalid game identifier".into());
+    }
+    Ok(root(app)?.join(game_id))
+}
+
+/// Where a screenshot of `title` taken now goes.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+pub(crate) fn new_path(app: &AppHandle, game_id: &str, title: &str) -> Result<PathBuf, String> {
+    Ok(game_dir(app, game_id)?.join(file_name(title, Local::now())))
+}
 
 /// The file name of a screenshot of `title` taken at `at`, safe on every
 /// file system: `Title 2026-12-14 11.36.05.png`.
@@ -26,8 +64,8 @@ pub(crate) fn file_name(title: &str, at: DateTime<Local>) -> String {
 
 /// Waits off the UI thread for the shell to write the frame
 /// ([`adv_shell::Session::screenshot`]).
-#[cfg(mobile)]
-pub(crate) async fn capture(
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+pub(crate) async fn wait(
     pending: std::sync::mpsc::Receiver<Result<(), String>>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -37,64 +75,93 @@ pub(crate) async fn capture(
     .map_err(|error| error.to_string())?
 }
 
-#[cfg(target_os = "ios")]
-mod photos {
-    use std::ffi::c_void;
-    use std::sync::mpsc::SyncSender;
+/// One game's screenshots, as storage management lists them.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScreenshotFolder {
+    game_id: String,
+    count: u32,
+    bytes: u64,
+}
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
-    use objc2::{AnyThread, define_class, msg_send, sel};
-    use objc2_foundation::{NSError, NSString};
-    use objc2_ui_kit::UIImage;
-
-    type Reply = SyncSender<Result<(), String>>;
-
-    define_class!(
-        // UIImageWriteToSavedPhotosAlbum reports to a target-action pair; the
-        // context carries the reply.
-        #[unsafe(super = NSObject)]
-        struct PhotosReply;
-        unsafe impl NSObjectProtocol for PhotosReply {}
-        impl PhotosReply {
-            #[unsafe(method(image:didFinishSavingWithError:contextInfo:))]
-            fn finished(&self, _image: &UIImage, error: Option<&NSError>, context: *mut c_void) {
-                // SAFETY: `save` leaked exactly this box for this call.
-                let reply = unsafe { Box::from_raw(context.cast::<Reply>()) };
-                let _ = reply.send(match error {
-                    Some(error) => Err(error.localizedDescription().to_string()),
-                    None => Ok(()),
-                });
+/// Every game folder below `root` that holds a screenshot. Links are
+/// skipped, never followed.
+fn list(root: &Path) -> io::Result<Vec<ScreenshotFolder>> {
+    if !real_directory(root)? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let Some(game_id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() || !copy_id(&game_id) {
+            continue;
+        }
+        let (mut count, mut bytes) = (0u32, 0u64);
+        for item in fs::read_dir(entry.path())? {
+            let item = item?;
+            if item.file_type()?.is_file() {
+                count += 1;
+                bytes = bytes.saturating_add(item.metadata()?.len());
             }
         }
-    );
-
-    thread_local! {
-        static TARGET: Retained<PhotosReply> =
-            unsafe { msg_send![PhotosReply::alloc(), init] };
+        if count > 0 {
+            out.push(ScreenshotFolder {
+                game_id,
+                count,
+                bytes,
+            });
+        }
     }
+    out.sort_unstable_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.game_id.cmp(&b.game_id))
+    });
+    Ok(out)
+}
 
-    /// Adds the PNG at `path` to Photos; `reply` gets the outcome. The first
-    /// call asks for permission to add photos.
-    pub(crate) fn save(path: &std::path::Path, reply: Reply) {
-        let image = UIImage::imageWithContentsOfFile(&NSString::from_str(&path.to_string_lossy()));
-        let Some(image) = image else {
-            let _ = reply.send(Err("the screenshot could not be read".into()));
-            return;
-        };
-        let context = Box::into_raw(Box::new(reply)).cast::<c_void>();
-        TARGET.with(|target| unsafe {
-            let target: &AnyObject = target;
-            image.write_to_saved_photos_album(
-                Some(target),
-                Some(sel!(image:didFinishSavingWithError:contextInfo:)),
-                context,
-            );
-        });
+#[tauri::command]
+pub(crate) async fn list_screenshots(app: AppHandle) -> Result<Vec<ScreenshotFolder>, String> {
+    let root = root(&app)?;
+    worker(move || list(&root)).await
+}
+
+#[tauri::command]
+pub(crate) async fn delete_screenshots(app: AppHandle, game_id: String) -> Result<(), String> {
+    let folder = game_dir(&app, &game_id)?;
+    worker(move || {
+        if real_directory(&folder)? {
+            fs::remove_dir_all(folder)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Opens the game's screenshot folder in the system file manager.
+#[tauri::command]
+pub(crate) async fn reveal_screenshots(app: AppHandle, game_id: String) -> Result<(), String> {
+    let folder = game_dir(&app, &game_id)?;
+    fs::create_dir_all(&folder).map_err(error)?;
+    #[cfg(desktop)]
+    return tauri_plugin_opener::open_path(folder, None::<&str>).map_err(error);
+    #[cfg(target_os = "android")]
+    {
+        let _ = folder;
+        crate::android::reveal_screenshots(&app, &game_id).await
+    }
+    #[cfg(target_os = "ios")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let url = tauri::Url::from_directory_path(folder).map_err(|()| "Invalid folder")?;
+        app.opener()
+            .open_url(format!("shareddocuments://{}", url.path()), None::<&str>)
+            .map_err(error)
     }
 }
-#[cfg(target_os = "ios")]
-pub(crate) use photos::save as save_to_photos;
 
 #[cfg(test)]
 mod tests {
@@ -110,5 +177,32 @@ mod tests {
         );
         assert_eq!(file_name(" .. ", at), "Hitode 2026-12-14 11.36.05.png");
         assert_eq!(file_name(&"長".repeat(80), at).chars().count(), 60 + 24);
+    }
+
+    // spec: HOST-SES-14
+    #[test]
+    fn storage_lists_each_games_screenshots_and_skips_the_rest() {
+        let base = std::env::temp_dir().join(format!("hitode-shots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("screenshots");
+        fs::create_dir_all(root.join("g1")).unwrap();
+        fs::write(root.join("g1/a.png"), vec![0u8; 10]).unwrap();
+        fs::write(root.join("g1/b.png"), vec![0u8; 5]).unwrap();
+        fs::create_dir_all(root.join("empty")).unwrap();
+        fs::create_dir_all(root.join("bad id")).unwrap();
+        fs::write(root.join("bad id/c.png"), vec![0u8; 7]).unwrap();
+        fs::write(root.join("stray.png"), vec![0u8; 3]).unwrap();
+        let listed = list(&root).unwrap();
+        let missing = list(&base.join("missing")).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(
+            listed,
+            vec![ScreenshotFolder {
+                game_id: "g1".into(),
+                count: 2,
+                bytes: 15
+            }]
+        );
+        assert!(missing.is_empty());
     }
 }
