@@ -1,9 +1,12 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import GamepadKeyPicker from "./GamepadKeyPicker.svelte";
-  import { bindingCanLatch, type KeyBinding } from "../lib/key-layouts";
+  import { bindingCanLatch, type KeyBinding, type PenShortcutKind } from "../lib/key-layouts";
+  import { device } from "../lib/device.svelte";
   import {
     gameHasOwnRadial,
+    penShortcuts,
+    setPenShortcut,
     radialSlots,
     setGameOwnRadial,
     setRadialSlot,
@@ -17,6 +20,9 @@
    * radial draws them. A tap on a slot opens the key picker, which can also
    * empty it. Edits go to this game's own radial, made from the shared one
    * on its first edit, or to the shared one every other game uses.
+   *
+   * On iOS it also sets what Apple Pencil's double tap and squeeze do,
+   * from the same keys plus the radial itself, for every game.
    */
   let {
     gameId,
@@ -32,13 +38,19 @@
   // svelte-ignore state_referenced_locally
   let scope = $state<"game" | "global">(gameHasOwnRadial(gameId) ? "game" : "global");
   let picking = $state<number | null>(null);
+  let penPicking = $state<PenShortcutKind | null>(null);
+  const PEN_ROWS: { kind: PenShortcutKind; name: string; glyph: string }[] = [
+    { kind: "tap", name: "双击", glyph: "2×" },
+    { kind: "squeeze", name: "捏一下", glyph: "◖◗" },
+  ];
+  const pens = $derived(penShortcuts());
 
   const own = $derived(gameHasOwnRadial(gameId));
   const slots = $derived(scope === "game" ? radialSlots(gameId) : sharedRadialSlots());
   const target = $derived(scope === "game" ? gameId : null);
 
   $effect(() => {
-    onpickingchange?.(picking !== null);
+    onpickingchange?.(picking !== null || penPicking !== null);
   });
 
   function glyph(index: number): ButtonGlyph {
@@ -70,13 +82,43 @@
     picking = null;
   }
 
+  function penPick(binding: KeyBinding) {
+    if (!penPicking) return;
+    const latch = Boolean(pens[penPicking]?.latch) && bindingCanLatch(binding);
+    setPenShortcut(penPicking, { binding, latch });
+  }
+
+  function penLatch(on: boolean) {
+    const slot = penPicking && pens[penPicking];
+    if (!penPicking || !slot) return;
+    setPenShortcut(penPicking, { ...slot, latch: on && bindingCanLatch(slot.binding) });
+  }
+
+  function penClear() {
+    if (!penPicking) return;
+    setPenShortcut(penPicking, null);
+    penPicking = null;
+  }
+
   const offsets = Array.from({ length: SLOT_COUNT }, (_, i) => {
     const angle = (i * Math.PI) / 4;
     return { x: Math.sin(angle) * 84, y: -Math.cos(angle) * 84 };
   });
 </script>
 
-{#if picking !== null}
+{#if penPicking !== null}
+  {@const row = PEN_ROWS.find((r) => r.kind === penPicking)!}
+  <GamepadKeyPicker
+    inline
+    glyph={{ glyph: row.glyph, name: `Apple Pencil · ${t(row.name)}`, shape: "round" }}
+    entry={pens[penPicking] ?? undefined}
+    backLabel="快捷轮盘"
+    onpick={penPick}
+    onlatch={penLatch}
+    onclear={penClear}
+    onclose={() => (penPicking = null)}
+  />
+{:else if picking !== null}
   <GamepadKeyPicker
     inline
     allowRadial={false}
@@ -127,6 +169,20 @@
       <div class="hint">{t("点按方位设置")}</div>
     </div>
     <p class="how">{t("双指按住画面，或在黑边长按，呼出快捷轮盘；手柄可把一个按键设为快捷轮盘")}</p>
+
+    {#if device.platform === "ios"}
+      <div class="pen">
+        <h3>Apple Pencil</h3>
+        {#each PEN_ROWS as row (row.kind)}
+          {@const slot = pens[row.kind]}
+          <button type="button" class="pen-row" onclick={() => (penPicking = row.kind)}>
+            <span>{t(row.name)}</span>
+            <span class="value">{slot ? label(slot.binding) : t("无")}</span>
+          </button>
+        {/each}
+        <p class="how">{t("所有游戏通用。在系统设置里关闭的手势不起作用。")}</p>
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -229,6 +285,34 @@
     text-align: center;
     font-size: 12px;
     color: var(--fg3);
+  }
+  .pen {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pen h3 {
+    margin: 0 2px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg2);
+  }
+  .pen-row {
+    all: unset;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: 10px;
+    background: var(--field);
+    font-size: 13px;
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .pen-row .value {
+    color: var(--fg2);
   }
   .how {
     margin: 0;

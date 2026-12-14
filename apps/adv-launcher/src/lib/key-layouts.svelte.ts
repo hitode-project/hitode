@@ -1,8 +1,11 @@
 import {
   defaultProfiles,
+  defaultPenShortcuts,
   defaultRadialSlots,
   normalizeStoredKeyLayouts,
   type KeyProfile,
+  type PenShortcutKind,
+  type PenShortcuts,
   type RadialSlot,
   type RadialSlots,
   type StoredKeyLayouts,
@@ -17,7 +20,13 @@ function load(): StoredKeyLayouts {
   } catch {
     // Storage may be unavailable; fall back to defaults.
   }
-  return { profiles: defaultProfiles(), games: {}, radial: defaultRadialSlots(), gameRadials: {} };
+  return {
+    profiles: defaultProfiles(),
+    games: {},
+    radial: defaultRadialSlots(),
+    gameRadials: {},
+    pen: defaultPenShortcuts(),
+  };
 }
 
 const store = $state<StoredKeyLayouts>(load());
@@ -43,6 +52,16 @@ export function gameHasOwnRadial(gameId: string): boolean {
 export function setGameOwnRadial(gameId: string, own: boolean): void {
   if (own) store.gameRadials[gameId] = $state.snapshot(store.radial);
   else delete store.gameRadials[gameId];
+  saveKeyLayouts();
+}
+
+/** What Apple Pencil's double tap and squeeze do. */
+export function penShortcuts(): PenShortcuts {
+  return store.pen;
+}
+
+export function setPenShortcut(kind: PenShortcutKind, slot: RadialSlot | null): void {
+  store.pen[kind] = slot;
   saveKeyLayouts();
 }
 

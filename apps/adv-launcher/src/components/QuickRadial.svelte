@@ -2,8 +2,8 @@
   import { onMount, untrack } from "svelte";
   import { call, onHostEvent } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
-  import { mouseButtonOf, type KeyBinding, type RadialSlot } from "../lib/key-layouts";
-  import { radialSlots } from "../lib/key-layouts.svelte";
+  import { mouseButtonOf, type KeyBinding, type PenShortcutKind, type RadialSlot } from "../lib/key-layouts";
+  import { penShortcuts, radialSlots } from "../lib/key-layouts.svelte";
   import { modal, shown } from "../lib/overlay";
   import { isCtrl, lockCtrl, onCtrlUnlocked } from "../lib/ctrl-lock";
   import { BASE_DIAMETER, PAD_DEAD_ZONE, pickSlot, radialDiameter, SLOT_COUNT, TOUCH_DEAD_ZONE } from "../lib/radial";
@@ -19,7 +19,9 @@
    * Letting go without aiming keeps it open: a tap on a slot, or a flick
    * in its direction anywhere, chooses; a tap elsewhere or a second finger
    * dismisses it. A pen opens it just above its tip, kept on screen, and
-   * taps a slot; hovering lights the slot under it. Slots marked to lock
+   * taps a slot; hovering lights the slot under it. Apple Pencil's double
+   * tap and squeeze run their own shortcut, which may be this radial. Slots
+   * marked to lock
    * press their key until chosen again
    * or until the pause menu opens; a locked Ctrl also lets go at the next
    * touch on the game (lib/ctrl-lock.ts).
@@ -43,6 +45,14 @@
   interface RadialEvent {
     phase: "open" | "aim" | "release" | "cancel";
     source: "touch" | "pad" | "pen";
+    x: number;
+    y: number;
+  }
+
+  interface PenShortcutEvent {
+    kind: PenShortcutKind;
+    /** The Pencil hovers at `x`, `y`, in points from the frame's top-left. */
+    hover: boolean;
     x: number;
     y: number;
   }
@@ -121,8 +131,10 @@
     return { name: label(slot.binding), note };
   });
 
+  /** A light tick as the choice moves: the pen's own haptic for a pen. */
   function haptic() {
-    void call("haptic_tick", {}, null).catch(() => {});
+    if (source === "pen") void call("pen_feedback", { completed: false }, null).catch(() => {});
+    else void call("haptic_tick", {}, null).catch(() => {});
   }
 
   function edge(binding: KeyBinding, down: boolean) {
@@ -182,6 +194,7 @@
     if (!slot) return close();
     selected = index;
     // The key goes now; the ring only fades after it.
+    if (source === "pen") void call("pen_feedback", { completed: true }, null).catch(() => {});
     run(slot);
     closeMs = CLOSE_MS / 2;
     settle("chosen", CHOSEN_MS, () => settle("closing", closeMs, finish));
@@ -242,6 +255,17 @@
       case "cancel":
         if (!ignoring) close();
     }
+  }
+
+  /** Apple Pencil's double tap or squeeze; the host moved the mouse under a hovering Pencil. */
+  function onPenShortcut(event: PenShortcutEvent) {
+    const slot = penShortcuts()[event.kind];
+    if (!slot || blocked) return;
+    if (slot.binding.kind !== "sys" || slot.binding.sys !== "radial") return run(slot);
+    // Again with the pen's radial open: it closes.
+    if (phase === "sticky" && source === "pen") return close();
+    onRadial({ phase: "open", source: "pen", x: event.x, y: event.y });
+    if (!event.hover) anchor = null;
   }
 
   // A finger in the open radial: a tap on a slot or a flick chooses.
@@ -318,9 +342,11 @@
 
   onMount(() => {
     const stop = onHostEvent<RadialEvent>("radial", onRadial);
+    const stopPen = onHostEvent<PenShortcutEvent>("pen_shortcut", onPenShortcut);
     const stopUnlocked = onCtrlUnlocked(() => delete locks["vk:17"]);
     return () => {
       stop();
+      stopPen();
       stopUnlocked();
       clearTimeout(timer);
       releaseLocks();

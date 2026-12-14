@@ -7,6 +7,7 @@ import {
   dpadVkMap,
   itemCenter,
   KEY_CATALOG,
+  defaultPenShortcuts,
   defaultRadialSlots,
   normalizeStoredKeyLayouts,
   pointToNormalized,
@@ -162,4 +163,20 @@ test("the quick radial loads its defaults and drops slots it cannot run", () => 
   assert.equal(stored.radial[7], null);
   assert.deepEqual(Object.keys(stored.gameRadials), ["g1"]);
   assert.equal(stored.gameRadials.g1?.[1]?.binding.kind, "sys");
+});
+
+test("Pencil shortcuts default to a right click and the radial, and keep an emptied one", () => {
+  assert.deepEqual(normalizeStoredKeyLayouts({}).pen, defaultPenShortcuts());
+  const stored = normalizeStoredKeyLayouts({
+    pen: {
+      tap: null,
+      squeeze: { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true },
+    },
+  });
+  assert.equal(stored.pen.tap, null);
+  assert.deepEqual(stored.pen.squeeze, { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true });
+  // The radial is a Pencil shortcut but never one of its own slots.
+  const radial = { binding: { kind: "sys", sys: "radial", label: "快捷轮盘" }, latch: false };
+  assert.deepEqual(normalizeStoredKeyLayouts({ pen: { tap: radial } }).pen.tap, radial);
+  assert.equal(normalizeStoredKeyLayouts({ radial: [radial] }).radial[0], null);
 });

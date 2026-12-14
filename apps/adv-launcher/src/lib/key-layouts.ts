@@ -72,6 +72,40 @@ export interface StoredKeyLayouts {
   radial: RadialSlots;
   /** Games with a quick radial of their own. */
   gameRadials: Record<string, RadialSlots>;
+  /** What Apple Pencil's double tap and squeeze do. */
+  pen: PenShortcuts;
+}
+
+/** Apple Pencil's double tap (`tap`) and squeeze. */
+export type PenShortcutKind = "tap" | "squeeze";
+/** What each pen shortcut does, as a radial slot would; null does nothing. */
+export type PenShortcuts = Record<PenShortcutKind, RadialSlot | null>;
+
+/**
+ * As shipped: a double tap clicks right, as Apple Pencil 2 switches tools,
+ * and a squeeze opens the quick radial where the Pencil hovers.
+ */
+export function defaultPenShortcuts(): PenShortcuts {
+  return {
+    tap: { binding: { kind: "mouse", button: "right", right: true, label: "右键" }, latch: false },
+    squeeze: { binding: { kind: "sys", sys: "radial", label: "快捷轮盘" }, latch: false },
+  };
+}
+
+function normalizePenShortcut(raw: unknown): RadialSlot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const binding = validBinding((raw as Record<string, unknown>).binding, true);
+  if (!binding) return null;
+  return { binding, latch: Boolean((raw as Record<string, unknown>).latch) && bindingCanLatch(binding) };
+}
+
+export function normalizePenShortcuts(raw: unknown): PenShortcuts {
+  if (!raw || typeof raw !== "object") return defaultPenShortcuts();
+  const obj = raw as Record<string, unknown>;
+  // A key set to null is a shortcut emptied on purpose.
+  const pick = (kind: PenShortcutKind) =>
+    kind in obj ? normalizePenShortcut(obj[kind]) : defaultPenShortcuts()[kind];
+  return { tap: pick("tap"), squeeze: pick("squeeze") };
 }
 
 /**
@@ -429,7 +463,8 @@ export function defaultProfiles(): KeyProfile[] {
   ];
 }
 
-function validBinding(raw: unknown): KeyBinding | null {
+/** A stored binding, if valid; holding the quick radial only where `radial` allows. */
+function validBinding(raw: unknown, radial = false): KeyBinding | null {
   if (!raw || typeof raw !== "object") return null;
   const b = raw as Record<string, unknown>;
   if (typeof b.label !== "string" || !b.label) return null;
@@ -447,7 +482,7 @@ function validBinding(raw: unknown): KeyBinding | null {
   if (b.kind === "wheel" && (b.notches === 1 || b.notches === -1)) {
     return { kind: "wheel", notches: b.notches, label: b.label };
   }
-  if (b.kind === "sys" && (b.sys === "menu" || b.sys === "hide" || b.sys === "kbd")) {
+  if (b.kind === "sys" && (b.sys === "menu" || b.sys === "hide" || b.sys === "kbd" || (radial && b.sys === "radial"))) {
     return { kind: "sys", sys: b.sys, label: b.label };
   }
   return null;
@@ -491,7 +526,7 @@ function validItem(raw: unknown, fallbackIdx: number): OverlayItem | null {
 export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
   const defaults = defaultProfiles();
   if (!raw || typeof raw !== "object") {
-    return { profiles: defaults, games: {}, radial: defaultRadialSlots(), gameRadials: {} };
+    return { profiles: defaults, games: {}, radial: defaultRadialSlots(), gameRadials: {}, pen: defaultPenShortcuts() };
   }
   const obj = raw as Record<string, unknown>;
   const profiles: KeyProfile[] = [];
@@ -545,5 +580,6 @@ export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
     games,
     radial: normalizeRadialSlots(obj.radial) ?? defaultRadialSlots(),
     gameRadials,
+    pen: normalizePenShortcuts(obj.pen),
   };
 }

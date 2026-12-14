@@ -678,6 +678,13 @@ export const messages: Record<string, [string, string]> = {
   "左": ["Left", "左"],
   "左上": ["Up left", "左上"],
   "空": ["Empty", "空き"],
+  "双击": ["Double tap", "ダブルタップ"],
+  "捏一下": ["Squeeze", "スクイーズ"],
+  "无": ["None", "なし"],
+  "所有游戏通用。在系统设置里关闭的手势不起作用。": [
+    "Shared by every game. A gesture turned off in Settings does nothing.",
+    "すべてのゲームで共通です。設定でオフにしたジェスチャは動作しません。",
+  ],
   "点按方位设置": ["Tap a slot to set it", "枠をタップして設定"],
   "双指按住画面，或在黑边长按，呼出快捷轮盘；手柄可把一个按键设为快捷轮盘": [
     "Hold two fingers on the game, or press and hold in the black bars, to open the quick wheel. A controller button can be set to open it.",
