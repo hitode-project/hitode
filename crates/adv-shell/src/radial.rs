@@ -13,6 +13,9 @@ pub enum RadialInput {
     Unprepare,
     /// The radial opens. Haptics are the host's.
     Open,
+    /// A pen opened the radial at a point, in points from the presented
+    /// frame's top-left; it waits for the tip to choose and is never aimed.
+    OpenAt { x: f32, y: f32 },
     /// Where the radial is pointed: fingers' travel from where it opened, in
     /// points, or a stick's deflection in `[-1, 1]`; `y` grows downwards.
     Aim { x: f32, y: f32 },

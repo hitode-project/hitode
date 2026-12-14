@@ -465,7 +465,7 @@ pub async fn start_game(
                 (bounds.width * scale) as u32,
                 (bounds.height * scale) as u32,
             )?;
-            let mobile = crate::mobile_view::listener(host_window.clone(), |_| {});
+            let mobile = crate::mobile_view::listener(host_window.clone(), |_, _| {});
             let wake_app = host_window.app_handle().clone();
             view.set_listener(Box::new(move |event| {
                 if event == ViewEvent::Radial(RadialInput::Unprepare) {
@@ -481,7 +481,9 @@ pub async fn start_game(
                 }
                 let wake = match &event {
                     adv_shell::window::ViewEvent::Keyboard => true,
-                    adv_shell::window::ViewEvent::Radial(RadialInput::Prepare) => true,
+                    adv_shell::window::ViewEvent::Radial(
+                        RadialInput::Prepare | RadialInput::OpenAt { .. },
+                    ) => true,
                     adv_shell::window::ViewEvent::Dialogs(set) => {
                         set.dialogs.iter().any(|dialog| dialog.visible)
                     }
@@ -813,6 +815,21 @@ pub(crate) fn lock_ctrl(locked: bool) {
             view.set_ctrl_lock(locked);
         }
     });
+}
+
+/// The overlay closed the quick radial a pen opened, so the pen's side
+/// button would click again.
+#[tauri::command]
+pub async fn game_radial_closed(window: WebviewWindow) -> Result<(), String> {
+    on_ui(window.app_handle(), move || {
+        HOST.with_borrow(|host| {
+            if let Some(view) = &host.view {
+                view.radial_closed();
+            }
+        });
+        Ok(())
+    })
+    .await
 }
 
 /// The overlay's wheel keys, in whole notches.

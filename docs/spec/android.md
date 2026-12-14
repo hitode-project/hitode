@@ -83,6 +83,8 @@ The quick radial opens with a light haptic tick. The mean travel of the fingers 
 
 The overlay can lock Ctrl down, which a visual novel reads as skip. The next finger on the game lets it go and reaches the game no further, so stopping a skip never clicks. Fingers that land before that one lifts are ignored as well. A controller's confirm button or R1 also lets go, and that press is not sent. A pause lets go too, and the overlay clears every control that showed the lock.
 
+A pen is a precise mouse, outside the finger gestures. Its tip presses left where it lands and drags until it lifts, holding a quick tap for 100 ms. A pen in hover range moves the mouse and shows the cursor. Hovering, a side-button click clicks right there, and a 500 ms hold opens the quick radial above the tip. The tip touching with the side button held clicks right there, or opens the radial after 500 ms. A press ends without a click when the pen leaves range or the window loses focus. The second button makes the tip press middle, and the eraser presses right. Fingers are ignored while the tip touches, and wide contacts for 500 ms after the pen was seen. A pen that only hovers leaves two-finger gestures alone.
+
 ### AND-APP-16 Game screen layout
 
 **Rule**: The game view MUST occupy the largest centred area no camera cutout reaches. It MUST report the presented frame, the cutouts, the corner radius and the system gesture edges to the overlay whenever they change. Overlay controls MUST avoid cutouts and rounded corners.

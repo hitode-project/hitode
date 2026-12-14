@@ -396,7 +396,7 @@ async fn call_activity(
 
 /// Shows the trackpad cursor at a point of the game surface, in pixels, or
 /// hides it. Runs on the UI thread, which the JVM already attached.
-pub(crate) fn set_cursor(point: Option<(f32, f32)>) {
+pub(crate) fn set_cursor(point: Option<(f32, f32)>, style: adv_shell::mobile::CursorStyle) {
     let activity = ACTIVITY.lock().unwrap();
     let Some((vm, activity)) = activity.as_ref() else {
         return;
@@ -408,11 +408,12 @@ pub(crate) fn set_cursor(point: Option<(f32, f32)>) {
     if let Err(error) = env.call_method(
         activity,
         "setCursor",
-        "(ZFF)V",
+        "(ZFFZ)V",
         &[
             JValue::Bool(point.is_some().into()),
             JValue::Float(x),
             JValue::Float(y),
+            JValue::Bool((style == adv_shell::mobile::CursorStyle::Context).into()),
         ],
     ) {
         log::error!("setCursor: {error}");
@@ -687,8 +688,33 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeTouch(
     action: jint,
     x: jfloat,
     y: jfloat,
+    radius: jfloat,
 ) {
-    forward_touch(pointer, action, x, y);
+    crate::game::touch(pointer, action, x, y, radius);
+}
+
+/// A stylus event (AND-APP-14): MotionEvent's down (0), up (1), move (2)
+/// and cancel (3), or hover (7), hover exit (10) and a button change (11).
+/// `buttons` holds the primary (1) and secondary (2) barrel buttons.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativePen(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    action: jint,
+    x: jfloat,
+    y: jfloat,
+    eraser: jboolean,
+    buttons: jint,
+) {
+    crate::game::pen(action, x, y, eraser != 0, buttons);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeFocusLost(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+) {
+    crate::game::focus_lost();
 }
 
 #[unsafe(no_mangle)]
@@ -788,10 +814,6 @@ fn forward_surface_changed(window: NonNull<ANativeWindow>, width: u32, height: u
 
 fn forward_surface_destroyed(_window: NonNull<ANativeWindow>, _width: u32, _height: u32) {
     crate::game::surface(None, 0, 0);
-}
-
-fn forward_touch(pointer: i32, action: i32, x: f32, y: f32) {
-    crate::game::touch(pointer, action, x, y);
 }
 
 fn forward_pause() {

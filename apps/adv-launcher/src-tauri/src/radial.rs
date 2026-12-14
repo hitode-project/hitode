@@ -7,13 +7,16 @@ use adv_shell::radial::RadialInput;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-/// What steers the radial: fingers aim in points, a stick in `[-1, 1]`.
+/// What steers the radial: fingers aim in points, a stick in `[-1, 1]`; a
+/// pen opens it at a point and taps a slot.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Source {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Touch,
     Pad,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Pen,
 }
 
 #[derive(Clone, Serialize)]
@@ -30,6 +33,7 @@ pub fn emit(app: &AppHandle, input: RadialInput, source: Source) {
     let (phase, x, y) = match input {
         RadialInput::Prepare | RadialInput::Unprepare => return,
         RadialInput::Open => ("open", 0.0, 0.0),
+        RadialInput::OpenAt { x, y } => ("open", x, y),
         RadialInput::Aim { x, y } => ("aim", x, y),
         RadialInput::Release => ("release", 0.0, 0.0),
         RadialInput::Cancel => ("cancel", 0.0, 0.0),

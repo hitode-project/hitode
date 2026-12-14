@@ -54,6 +54,8 @@ pub enum TouchMode {
 pub enum Button {
     Left,
     Right,
+    /// Only a pen's second button presses it.
+    Middle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -590,27 +592,41 @@ impl Gestures {
 /// with `buttons` the MK_ flags held before it. Returns the flags held after.
 pub fn mouse(gesture: Gesture, at: u32, buttons: u32) -> (u32, Option<(u32, u32, u32)>) {
     const MOVE: u32 = 0x200;
-    let flag = |button| match button {
-        Button::Left => 1,
-        Button::Right => 2,
-    };
     match gesture {
         Gesture::Point(..) | Gesture::Move(..) => (buttons, Some((MOVE, buttons, at))),
         Gesture::Press(button) => {
-            let held = buttons | flag(button);
-            let message = if button == Button::Left { 0x201 } else { 0x204 };
-            (held, Some((message, held, at)))
+            let held = buttons | button.flag();
+            (held, Some((button.message(true), held, at)))
         }
         Gesture::Release(button) => {
-            let held = buttons & !flag(button);
-            let message = if button == Button::Left { 0x202 } else { 0x205 };
-            (held, Some((message, held, at)))
+            let held = buttons & !button.flag();
+            (held, Some((button.message(false), held, at)))
         }
         Gesture::Scroll(notches) => {
             let delta = notches.saturating_mul(120).clamp(-32768, 32767) as i16 as u16 as u32;
             (buttons, Some((0x20a, delta << 16 | buttons, at)))
         }
         Gesture::Keyboard | Gesture::Haptic | Gesture::Radial(_) => (buttons, None),
+    }
+}
+
+impl Button {
+    /// The button's MK_ flag.
+    pub fn flag(self) -> u32 {
+        match self {
+            Button::Left => 1,
+            Button::Right => 2,
+            Button::Middle => 0x10,
+        }
+    }
+    /// The WM_ message for pressing or releasing it.
+    fn message(self, down: bool) -> u32 {
+        let press: u32 = match self {
+            Button::Left => 0x201,
+            Button::Right => 0x204,
+            Button::Middle => 0x207,
+        };
+        press + u32::from(!down)
     }
 }
 

@@ -85,7 +85,7 @@ impl From<Layout> for GameLayout {
 /// draws the trackpad cursor where the host must.
 pub fn listener(
     window: WebviewWindow,
-    cursor: impl Fn(Option<(f32, f32)>) + 'static,
+    cursor: impl Fn(Option<(f32, f32)>, adv_shell::mobile::CursorStyle) + 'static,
 ) -> Box<dyn Fn(ViewEvent)> {
     Box::new(move |event| match event {
         ViewEvent::Layout(layout) => {
@@ -97,9 +97,13 @@ pub fn listener(
         ViewEvent::Haptic => crate::haptics::tick(window.app_handle()),
         ViewEvent::CtrlUnlocked => crate::ctrl_lock::unlocked(window.app_handle()),
         ViewEvent::Radial(input) => {
-            crate::radial::emit(window.app_handle(), input, crate::radial::Source::Touch);
+            let source = match input {
+                adv_shell::radial::RadialInput::OpenAt { .. } => crate::radial::Source::Pen,
+                _ => crate::radial::Source::Touch,
+            };
+            crate::radial::emit(window.app_handle(), input, source);
         }
-        ViewEvent::Cursor(point) => cursor(point),
+        ViewEvent::Cursor(point, style) => cursor(point, style),
         ViewEvent::Dialogs(set) => {
             let _ = window.emit(
                 "game_dialogs",

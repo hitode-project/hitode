@@ -243,7 +243,7 @@ class MainActivity : TauriActivity() {
             registerNoisyReceiver()
             if (resumed) requestAudioFocus()
         } else {
-            container?.setCursor(false, 0f, 0f)
+            container?.setCursor(false, 0f, 0f, false)
             unregisterNoisyReceiver()
             abandonAudioFocus()
             requestedOrientation = previousOrientation
@@ -355,6 +355,8 @@ class MainActivity : TauriActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && gameMode) applyGameBars()
+        // AND-APP-14: a system panel the pen's side button summoned takes that press.
+        if (!hasFocus) nativeFocusLost()
     }
 
     override fun onDestroy() {
@@ -648,8 +650,8 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    fun setCursor(shown: Boolean, x: Float, y: Float) {
-        container?.setCursor(shown, x, y)
+    fun setCursor(shown: Boolean, x: Float, y: Float, context: Boolean) {
+        container?.setCursor(shown, x, y, context)
     }
 
     fun registerLanSyncService(
@@ -1113,7 +1115,9 @@ class MainActivity : TauriActivity() {
         density: Float,
     ): FloatArray?
     external fun nativeRouteTouch(xCss: Float, yCss: Float): Boolean
-    external fun nativeTouch(pointer: Int, action: Int, x: Float, y: Float)
+    external fun nativeTouch(pointer: Int, action: Int, x: Float, y: Float, radius: Float)
+    external fun nativePen(action: Int, x: Float, y: Float, eraser: Boolean, buttons: Int)
+    external fun nativeFocusLost()
     external fun nativePause()
     external fun nativeBack(edge: Int)
     external fun nativeResume()

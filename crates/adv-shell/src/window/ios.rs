@@ -19,8 +19,8 @@ use objc2_quartz_core::{CALayer, CATransaction};
 use objc2_ui_kit::UIViewAutoresizing;
 use objc2_ui_kit::{
     UIColor, UIEvent, UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
-    UIPress, UIPressesEvent, UIRectEdge, UIResponder, UIScreenEdgePanGestureRecognizer, UITouch,
-    UITouchPhase, UIView,
+    UIHoverGestureRecognizer, UIPress, UIPressesEvent, UIRectEdge, UIResponder,
+    UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Weak;
@@ -33,8 +33,11 @@ pub struct Ivars {
     /// policy tracks; UIKit reuses one `UITouch` for a finger's lifetime.
     touches: RefCell<Vec<(usize, i32)>>,
     next_pointer: Cell<i32>,
-    /// The trackpad cursor, above the frame.
+    /// The trackpad or pen cursor, above the frame.
     cursor: Retained<UIView>,
+    cursor_style: Cell<crate::mobile::CursorStyle>,
+    /// An Apple Pencil hovers over the view.
+    pencil_hover: Cell<bool>,
     /// The layout last reported to the game's host.
     reported: RefCell<Option<Layout>>,
 }
@@ -75,6 +78,39 @@ define_class!(
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, _: Option<&UIEvent>) {
             self.touches(touches);
         }
+        /// Pencil hover (iPadOS 16.1 or later on an iPad that senses it).
+        /// A mouse or trackpad also hovers, always at zero height; the
+        /// system draws its pointer, so it moves nothing here.
+        #[unsafe(method(hover:))]
+        fn hover(&self, recognizer: &UIHoverGestureRecognizer) {
+            let Some(game) = self.ivars().game.upgrade() else {
+                return;
+            };
+            let state = recognizer.state();
+            let ended = matches!(
+                state,
+                UIGestureRecognizerState::Ended
+                    | UIGestureRecognizerState::Cancelled
+                    | UIGestureRecognizerState::Failed
+            );
+            if ended {
+                if self.ivars().pencil_hover.replace(false) {
+                    game.pen_hover_exit();
+                }
+                return;
+            }
+            if !self.ivars().pencil_hover.get() && recognizer.zOffset() <= 0.0 {
+                return;
+            }
+            self.ivars().pencil_hover.set(true);
+            let scale = self.contentScaleFactor();
+            let at = recognizer.locationInView(Some(self));
+            game.pen_hover(
+                (at.x * scale) as f32,
+                (at.y * scale) as f32,
+                crate::mobile::PenButtons::default(),
+            );
+        }
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
             if !self.presses(presses, true) {
@@ -108,6 +144,8 @@ impl HostView {
             touches: RefCell::new(Vec::new()),
             next_pointer: Cell::new(0),
             cursor: cursor.clone(),
+            cursor_style: Cell::new(crate::mobile::CursorStyle::Arrow),
+            pencil_hover: Cell::new(false),
             reported: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -116,6 +154,15 @@ impl HostView {
         this.setBackgroundColor(Some(&UIColor::blackColor()));
         this.layer().addSublayer(&frame);
         this.addSubview(&cursor);
+        // SAFETY: HostView implements `hover:` with the recognizer argument.
+        let hover = unsafe {
+            UIHoverGestureRecognizer::initWithTarget_action(
+                UIHoverGestureRecognizer::alloc(mtm),
+                Some(&this),
+                Some(sel!(hover:)),
+            )
+        };
+        this.addGestureRecognizer(&hover);
         Ok(this)
     }
 
@@ -156,8 +203,11 @@ impl HostView {
         self.report_layout();
     }
     /// Places the cursor's tip at a point in view pixels, or hides it.
-    pub(crate) fn set_cursor(&self, point: Option<(f32, f32)>) {
+    pub(crate) fn set_cursor(&self, point: Option<(f32, f32)>, style: crate::mobile::CursorStyle) {
         let cursor = &self.ivars().cursor;
+        if self.ivars().cursor_style.replace(style) != style {
+            set_cursor_image(cursor, style);
+        }
         cursor.setHidden(point.is_none());
         if let Some((x, y)) = point {
             let scale = self.contentScaleFactor();
@@ -226,12 +276,13 @@ impl HostView {
                 self.ivars().touches.borrow_mut().retain(|(k, _)| *k != key);
             }
             let at = touch.locationInView(Some(self));
-            game.touch(
-                pointer,
-                action,
-                (at.x * scale) as f32,
-                (at.y * scale) as f32,
-            );
+            let (x, y) = ((at.x * scale) as f32, (at.y * scale) as f32);
+            if touch.r#type() == UITouchType::Pencil {
+                use crate::mobile::{PenButtons, PenTool};
+                game.pen_touch(action, x, y, PenTool::Tip, PenButtons::default());
+            } else {
+                game.touch(pointer, action, x, y, touch.majorRadius() as f32);
+            }
         }
     }
     /// True when every press was a key the game takes.
@@ -253,12 +304,32 @@ impl HostView {
     }
 }
 
+/// The cursor symbol for a style: the arrow, or the arrow with a menu while
+/// a pen's side button makes the tip click right.
+fn cursor_image(style: crate::mobile::CursorStyle) -> *mut AnyObject {
+    let name = match style {
+        crate::mobile::CursorStyle::Arrow => "cursorarrow",
+        crate::mobile::CursorStyle::Context => "contextualmenu.and.cursorarrow",
+    };
+    let name = NSString::from_str(name);
+    // SAFETY: a UIKit class message on the main thread with a valid name.
+    unsafe { msg_send![class!(UIImage), systemImageNamed: &*name] }
+}
+
+fn set_cursor_image(cursor: &UIView, style: crate::mobile::CursorStyle) {
+    let image = cursor_image(style);
+    // SAFETY: the cursor is a UIImageView; the image may be nil.
+    unsafe {
+        let _: () = msg_send![cursor, setImage: image];
+        let _: () = msg_send![cursor, sizeToFit];
+    }
+}
+
 /// The trackpad cursor: the system arrow symbol in white with a dark edge.
 fn cursor_view() -> Retained<UIView> {
     // SAFETY: UIKit class messages on the main thread with valid arguments.
     unsafe {
-        let name = NSString::from_str("cursorarrow");
-        let image: *mut AnyObject = msg_send![class!(UIImage), systemImageNamed: &*name];
+        let image = cursor_image(crate::mobile::CursorStyle::Arrow);
         let view: Allocated<UIView> = msg_send![class!(UIImageView), alloc];
         let view: Retained<UIView> = msg_send![view, initWithImage: image];
         view.setTintColor(Some(&UIColor::whiteColor()));
