@@ -1,9 +1,32 @@
 //! Playback time published by the device consumer. No guest memory is shared.
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::time::Instant;
 
+/// Host time that device timestamps and wall-time extrapolation are read
+/// against. A simulated device steps a manual source, so every published
+/// cursor and extrapolation is a function of the simulation script alone.
+#[derive(Clone)]
+pub enum HostTime {
+    Monotonic(Instant),
+    Manual(Arc<AtomicU64>),
+}
+
+impl HostTime {
+    pub fn monotonic() -> Self {
+        Self::Monotonic(Instant::now())
+    }
+    /// Microseconds since this source's origin.
+    pub fn now_us(&self) -> u64 {
+        match self {
+            Self::Monotonic(started) => started.elapsed().as_micros() as u64,
+            Self::Manual(now) => now.load(Ordering::Acquire),
+        }
+    }
+}
+
 pub struct PlaybackClock {
-    started: Instant,
+    host: HostTime,
     device_allowed: bool,
     device_time: AtomicBool,
     sequence: AtomicU64,
@@ -25,8 +48,11 @@ impl PlaybackClock {
     /// Virtual/headless consumers leave device time disabled. A real output
     /// opts in and publishes its consumed-frame timeline before each callback.
     pub fn new(device_allowed: bool) -> Self {
+        Self::with_host_time(device_allowed, HostTime::monotonic())
+    }
+    pub fn with_host_time(device_allowed: bool, host: HostTime) -> Self {
         Self {
-            started: Instant::now(),
+            host,
             device_allowed,
             device_time: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
@@ -45,7 +71,7 @@ impl PlaybackClock {
         self.now_at(virtual_us, self.host_now_us())
     }
     fn host_now_us(&self) -> u64 {
-        self.started.elapsed().as_micros() as u64
+        self.host.now_us()
     }
     fn now_at(&self, virtual_us: u64, host_us: u64) -> u64 {
         if !self.uses_device_time() {
@@ -216,6 +242,18 @@ mod tests {
         // Detaching lifts the cap so playback time advances across device absence.
         c.clear_live_limit();
         assert_eq!(c.now_at(0, 550_000), 1_050_000);
+    }
+    #[test]
+    fn manual_host_time_drives_device_extrapolation() {
+        let host = Arc::new(AtomicU64::new(500_000));
+        let c = PlaybackClock::with_host_time(true, HostTime::Manual(host.clone()));
+        assert!(c.start_device(1_000_000));
+        c.publish_device(1_020_000, 0);
+        assert_eq!(c.now_us(0), 1_020_000);
+        host.store(507_000, Ordering::Release);
+        assert_eq!(c.now_us(0), 1_027_000);
+        c.publish_device(1_040_000, 3_000);
+        assert_eq!(c.now_us(0), 1_037_000);
     }
     #[test]
     fn start_device_does_not_rewind_observed_virtual_time() {

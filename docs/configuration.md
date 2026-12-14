@@ -140,9 +140,10 @@ payload bytes. Each front reports presents, published damage area in pixels,
 and successful map or lock operations. `constant_time_maps` counts the
 fixed-work paths that neither wait on GPU work nor copy or walk the resource.
 
-`adv-device/test-support` is a fixture feature enabled by the graphics crates'
-dev-dependencies. It provides frame capture, submission pauses and simulated
-device loss; builds without it omit the executor hooks.
+`adv-device/test-support` is a fixture feature enabled by dev-dependencies. For
+graphics it provides frame capture, submission pauses and simulated device loss;
+for audio it provides `adv_device::sim`, a simulated output driven by a manual
+host clock. Builds without it omit these hooks.
 
 ## adv-run options
 

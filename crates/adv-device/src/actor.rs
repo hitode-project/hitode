@@ -436,10 +436,15 @@ pub struct AudioControl {
 }
 impl AudioControl {
     pub fn new(device_allowed: bool) -> Self {
+        Self::with_host_time(device_allowed, crate::clock::HostTime::monotonic())
+    }
+    /// A control whose playback clock reads `host`, such as the manual
+    /// source a simulated device steps.
+    pub fn with_host_time(device_allowed: bool, host: crate::clock::HostTime) -> Self {
         let (commands_tx, commands_rx) = channel(2048);
         let (events_tx, events_rx) = channel(4096);
         let (retired_tx, retired_rx) = channel(4096);
-        let clock = Arc::new(PlaybackClock::new(device_allowed));
+        let clock = Arc::new(PlaybackClock::with_host_time(device_allowed, host));
         let shared = Arc::new(Shared {
             milestones: OnceLock::new(),
             engine: AtomicPtr::new(std::ptr::null_mut()),

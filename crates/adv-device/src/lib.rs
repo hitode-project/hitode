@@ -22,6 +22,8 @@ pub mod mixer;
 mod owned;
 mod resample;
 pub mod ring;
+#[cfg(feature = "test-support")]
+pub mod sim;
 pub mod surface;
 pub mod text;
 pub mod theora;
