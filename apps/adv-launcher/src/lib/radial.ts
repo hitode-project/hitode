@@ -68,6 +68,52 @@ export function pickSlot(
   return best;
 }
 
+/** The hub's radius as a share of the ring's: the wedges sit outside it. */
+export const HUB_SHARE = 0.36;
+/** Where a wedge's label sits, as a share of the ring's radius. */
+export const LABEL_SHARE = 0.68;
+/** Half the gap between two wedges at the rim, in degrees. */
+const GAP_DEG = 0.9;
+
+/** A point `r` from the centre in direction `deg`, clockwise from up. */
+export function polar(r: number, deg: number): { x: number; y: number } {
+  const a = (deg * Math.PI) / 180;
+  return { x: r * Math.sin(a), y: -r * Math.cos(a) };
+}
+
+/**
+ * The SVG path of slot `i`'s wedge in a ring of radius `outer` around the
+ * origin, outside the hub at `inner`. The gap between wedges keeps about
+ * the same width at the hub as at the rim.
+ */
+export function wedgePath(i: number, outer: number, inner: number): string {
+  const mid = i * (360 / SLOT_COUNT);
+  const half = 180 / SLOT_COUNT;
+  const innerGap = (GAP_DEG * outer * 0.75) / inner;
+  const p = [
+    polar(outer, mid - half + GAP_DEG),
+    polar(outer, mid + half - GAP_DEG),
+    polar(inner, mid + half - innerGap),
+    polar(inner, mid - half + innerGap),
+  ].map(({ x, y }) => `${x.toFixed(2)} ${y.toFixed(2)}`);
+  return `M${p[0]} A${outer} ${outer} 0 0 1 ${p[1]} L${p[2]} A${inner} ${inner} 0 0 0 ${p[3]} Z`;
+}
+
+/**
+ * The filled slot whose wedge holds a point `x`, `y` from the centre of a
+ * ring of radius `outer`, with `slack` points of grace past the rim.
+ */
+export function wedgeAt(
+  x: number,
+  y: number,
+  outer: number,
+  filled: readonly boolean[],
+  slack = 12,
+): number | null {
+  if (Math.hypot(x, y) > outer + slack) return null;
+  return pickSlot(x, y, filled, outer * HUB_SHARE, null);
+}
+
 /**
  * The radial's diameter in points: a third of the game's height on large
  * screens, at least {@link BASE_DIAMETER} for a thumb on a phone, at most

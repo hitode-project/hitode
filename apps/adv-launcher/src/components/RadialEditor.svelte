@@ -13,7 +13,7 @@
     sharedRadialSlots,
   } from "../lib/key-layouts.svelte";
   import type { ButtonGlyph } from "../lib/gamepad";
-  import { SLOT_COUNT } from "../lib/radial";
+  import { HUB_SHARE, LABEL_SHARE, polar, SLOT_COUNT, wedgePath } from "../lib/radial";
 
   /**
    * The pause menu's quick radial editor: the eight slots in a ring as the
@@ -129,10 +129,10 @@
     penPicking = null;
   }
 
-  const offsets = Array.from({ length: SLOT_COUNT }, (_, i) => {
-    const angle = (i * Math.PI) / 4;
-    return { x: Math.sin(angle) * 84, y: -Math.cos(angle) * 84 };
-  });
+  /** The wedges as the radial draws them, in units of a radius-100 ring. */
+  const WEDGES = Array.from({ length: SLOT_COUNT }, (_, i) => wedgePath(i, 100, 100 * HUB_SHARE));
+  /** Label centres, as a share of the ring's box. */
+  const LABELS = Array.from({ length: SLOT_COUNT }, (_, i) => polar(LABEL_SHARE * 50, i * 45));
 </script>
 
 {#if penPicking !== null && penRow}
@@ -180,12 +180,20 @@
     {/if}
 
     <div class="ring" role="group" aria-label={t("快捷轮盘")}>
+      <!-- The wedges answer taps too; the buttons carry the labels and focus. -->
+      <svg viewBox="-102 -102 204 204" aria-hidden="true">
+        <circle class="base" r="102" />
+        {#each slots as slot, i (i)}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <path class="wedge" class:empty={!slot} d={WEDGES[i]} onclick={() => (picking = i)} />
+        {/each}
+      </svg>
       {#each slots as slot, i (i)}
         <button
           type="button"
           class="slot"
           class:empty={!slot}
-          style="--sx: {offsets[i]!.x}px; --sy: {offsets[i]!.y}px"
+          style="left: {50 + LABELS[i]!.x}%; top: {50 + LABELS[i]!.y}%"
           aria-label={`${t(NAMES[i]!)}: ${slot ? label(slot.binding) : t("空")}`}
           onclick={() => (picking = i)}
         >
@@ -264,26 +272,44 @@
     position: relative;
     align-self: center;
     /* Fits under the header on a landscape phone. */
-    width: 232px;
-    height: 232px;
-    border-radius: 50%;
-    background: var(--field);
+    width: 240px;
+    height: 240px;
     flex: none;
+  }
+  .ring svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+  .base {
+    fill: var(--field);
+  }
+  .wedge {
+    fill: var(--pop);
+    filter: drop-shadow(0 0.5px 1px rgba(0, 0, 0, 0.12));
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .wedge.empty {
+    fill: transparent;
+    filter: none;
+  }
+  .wedge:active {
+    fill: var(--sel);
   }
   .slot {
     all: unset;
     box-sizing: border-box;
     position: absolute;
-    left: 50%;
-    top: 50%;
-    min-width: 56px;
-    height: 44px;
-    padding: 0 8px;
-    border-radius: 12px;
-    background: var(--pop);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    min-width: 48px;
+    min-height: 40px;
+    padding: 0 4px;
+    border-radius: 10px;
     color: var(--fg);
     font-size: 13px;
+    font-weight: 500;
     line-height: 1.1;
     display: flex;
     flex-direction: column;
@@ -291,7 +317,7 @@
     justify-content: center;
     white-space: nowrap;
     cursor: pointer;
-    transform: translate(-50%, -50%) translate(var(--sx), var(--sy));
+    transform: translate(-50%, -50%);
     -webkit-tap-highlight-color: transparent;
   }
   .slot small {
@@ -299,22 +325,20 @@
     color: var(--fg3);
   }
   .slot.empty {
-    min-width: 44px;
-    background: transparent;
-    box-shadow: inset 0 0 0 1px var(--line);
     color: var(--fg3);
   }
-  .slot:active {
-    background: var(--sel);
+  .slot:focus-visible {
+    outline: 2px solid var(--accent);
   }
   .hint {
     position: absolute;
     left: 50%;
     top: 50%;
-    width: 96px;
+    width: 72px;
     transform: translate(-50%, -50%);
     text-align: center;
-    font-size: 12px;
+    font-size: 11px;
+    pointer-events: none;
     color: var(--fg3);
   }
   .pen {

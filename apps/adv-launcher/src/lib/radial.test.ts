@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { angleOf, PAD_DEAD_ZONE, pickSlot, radialDiameter, TOUCH_DEAD_ZONE } from "./radial.ts";
+import { angleOf, PAD_DEAD_ZONE, pickSlot, radialDiameter, TOUCH_DEAD_ZONE, wedgeAt, wedgePath } from "./radial.ts";
 
 const all = Array<boolean>(8).fill(true);
 
@@ -49,4 +49,20 @@ test("the radial is sized for thumbs on phones and for distance on big screens",
   assert.equal(radialDiameter(320, 340), 204);
   assert.equal(radialDiameter(300, 300), 188);
   assert.equal(Math.round(radialDiameter(1440, 1440)), 475);
+});
+
+test("a tap picks the filled wedge under it, not the hub or far outside", () => {
+  const filled = [true, false, true, false, true, false, true, false];
+  assert.equal(wedgeAt(0, -80, 100, filled), 0);
+  assert.equal(wedgeAt(75, 5, 100, filled), 2);
+  // Inside the hub, or past the rim and its slack, picks nothing.
+  assert.equal(wedgeAt(0, -20, 100, filled), null);
+  assert.equal(wedgeAt(0, -120, 100, filled), null);
+  // An empty wedge yields to its nearest filled neighbour.
+  assert.equal(wedgeAt(56, -56, 100, filled), 0);
+});
+
+test("a wedge path starts on the rim and closes", () => {
+  const path = wedgePath(0, 100, 36);
+  assert.match(path, /^M-?\d+\.\d+ -\d+\.\d+ A100 100 0 0 1 .* A36 36 0 0 0 .* Z$/);
 });

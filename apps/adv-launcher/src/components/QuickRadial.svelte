@@ -6,7 +6,19 @@
   import { penShortcuts, radialSlots } from "../lib/key-layouts.svelte";
   import { modal, shown } from "../lib/overlay";
   import { isCtrl, lockCtrl, onCtrlUnlocked } from "../lib/ctrl-lock";
-  import { BASE_DIAMETER, PAD_DEAD_ZONE, pickSlot, radialDiameter, SLOT_COUNT, TOUCH_DEAD_ZONE } from "../lib/radial";
+  import {
+    BASE_DIAMETER,
+    HUB_SHARE,
+    LABEL_SHARE,
+    PAD_DEAD_ZONE,
+    pickSlot,
+    polar,
+    radialDiameter,
+    SLOT_COUNT,
+    TOUCH_DEAD_ZONE,
+    wedgeAt,
+    wedgePath,
+  } from "../lib/radial";
   import type { GameLayout } from "../lib/screen.svelte";
 
   /**
@@ -108,13 +120,12 @@
   const origin = $derived(
     tip ? `${tip.x - center.x + diameter / 2}px ${tip.y - center.y + diameter / 2}px` : "50% 50%",
   );
-  /** Slot centres from the ring's centre, in points. */
-  const offsets = $derived(
-    Array.from({ length: SLOT_COUNT }, (_, i) => {
-      const angle = (i * Math.PI) / 4;
-      return { x: Math.sin(angle) * 80 * k, y: -Math.cos(angle) * 80 * k };
-    }),
-  );
+  /** The wedges in the ring's own units: radius 100 around the origin. */
+  const WEDGES = Array.from({ length: SLOT_COUNT }, (_, i) => wedgePath(i, 100, 100 * HUB_SHARE));
+  /** Label centres, as a share of the ring's box. */
+  const LABELS = Array.from({ length: SLOT_COUNT }, (_, i) => polar(LABEL_SHARE * 50, i * 45));
+  /** How far a chosen wedge moves out, in the ring's units. */
+  const POP = Array.from({ length: SLOT_COUNT }, (_, i) => polar(4, i * 45));
   const visible = $derived(phase !== "closed");
   const open = $derived(phase === "aiming" || phase === "sticky");
 
@@ -287,21 +298,9 @@
   // A finger in the open radial: a tap on a slot or a flick chooses.
   let stickyPointer: { id: number; x: number; y: number; slot: number | null; flicked: boolean } | null = null;
 
-  /** The filled slot under a point, with a target of at least 44 points. */
+  /** The filled slot whose wedge is under a point. */
   function slotAt(x: number, y: number): number | null {
-    const halfWidth = Math.max(22, 28 * k);
-    const halfHeight = Math.max(22, 20 * k);
-    for (let i = 0; i < SLOT_COUNT; i++) {
-      const offset = offsets[i]!;
-      if (
-        slots[i] &&
-        Math.abs(x - center.x - offset.x) <= halfWidth &&
-        Math.abs(y - center.y - offset.y) <= halfHeight
-      ) {
-        return i;
-      }
-    }
-    return null;
+    return wedgeAt(x - center.x, y - center.y, diameter / 2, filled);
   }
 
   function stickyDown(event: PointerEvent) {
@@ -400,24 +399,34 @@
   }}
   {@attach visible && shown}
 >
-  <div class="disc"></div>
+  <svg class="ring" viewBox="-104 -104 208 208" aria-hidden="true">
+    {#each slots as slot, i (i)}
+      <path
+        class="wedge"
+        class:empty={!slot}
+        class:sel={selected === i && slot !== null}
+        style="--px: {POP[i]!.x}px; --py: {POP[i]!.y}px"
+        d={WEDGES[i]}
+      />
+    {/each}
+    <circle class="hub" r={100 * HUB_SHARE - 2.5} />
+  </svg>
   {#each slots as slot, i (i)}
-    <div
-      class="slot"
-      class:empty={!slot}
-      class:sel={selected === i && slot !== null}
-      style="--sx: {offsets[i]!.x}px; --sy: {offsets[i]!.y}px"
-    >
-      {#if slot}
-        <span class="name">{label(slot.binding)}</span>
+    {#if slot}
+      <div
+        class="label"
+        class:sel={selected === i}
+        style="left: {50 + LABELS[i]!.x}%; top: {50 + LABELS[i]!.y}%; --px: {POP[i]!.x}; --py: {POP[i]!.y}"
+      >
+        <span>{label(slot.binding)}</span>
         {#if slot.latch && locks[lockKey(slot.binding)]}
           <svg class="lock" viewBox="0 0 12 12" aria-label={t("锁定中")}>
             <rect x="2.5" y="5.5" width="7" height="5" rx="1" fill="currentColor" />
             <path d="M4 5.5V4a2 2 0 0 1 4 0v1.5" fill="none" stroke="currentColor" stroke-width="1.2" />
           </svg>
         {/if}
-      {/if}
-    </div>
+      </div>
+    {/if}
   {/each}
   <div class="center">
     <span>{centerText.name}</span>
@@ -468,78 +477,80 @@
   .radial.animating {
     will-change: transform, opacity;
   }
-  .disc {
+  .ring {
     position: absolute;
-    inset: 0;
-    border-radius: 50%;
-    background: rgba(18, 18, 20, 0.72);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    inset: calc(-4px * var(--k));
+    width: calc(100% + 8px * var(--k));
+    height: calc(100% + 8px * var(--k));
+    overflow: visible;
+    filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.3));
+  }
+  .wedge {
+    fill: rgba(28, 28, 31, 0.84);
+    transition:
+      fill 60ms ease-out,
+      transform 60ms ease-out,
+      opacity 80ms ease-out;
+  }
+  .wedge.empty {
+    fill: rgba(28, 28, 31, 0.42);
+  }
+  .wedge.sel {
+    fill: #f4f4f1;
+    transform: translate(var(--px), var(--py));
+  }
+  .hub {
+    fill: rgba(20, 20, 22, 0.9);
     transition: opacity 80ms ease-out;
   }
-  .slot {
+  .label {
     position: absolute;
-    left: 50%;
-    top: 50%;
-    min-width: calc(56px * var(--k));
-    height: calc(40px * var(--k));
-    padding: 0 calc(8px * var(--k));
-    box-sizing: border-box;
-    border-radius: calc(12px * var(--k));
-    background: rgba(255, 255, 255, 0.08);
-    font-size: calc(13px * var(--k));
-    line-height: 1;
-    white-space: nowrap;
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: calc(4px * var(--k));
-    transform: translate(-50%, -50%) translate(var(--sx), var(--sy));
+    gap: calc(3px * var(--k));
+    transform: translate(-50%, -50%);
+    font-size: calc(12.5px * var(--k));
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
     transition:
       transform 60ms ease-out,
-      background-color 60ms ease-out,
       color 60ms ease-out,
       opacity 80ms ease-out;
   }
-  .slot.empty {
-    background: rgba(255, 255, 255, 0.03);
-    min-width: calc(40px * var(--k));
-  }
-  .slot.sel {
-    background: #ececea;
+  .label.sel {
     color: #141416;
-    transform: translate(-50%, -50%) translate(var(--sx), var(--sy)) scale(1.08);
-  }
-  .lock {
-    width: calc(11px * var(--k));
-    height: calc(11px * var(--k));
-    flex: none;
+    font-weight: 600;
+    /* Moves out with its wedge: the ring's units are about a point each. */
+    transform: translate(-50%, -50%) translate(calc(var(--px) * var(--k) * 1px), calc(var(--py) * var(--k) * 1px));
   }
   .center {
     position: absolute;
     left: 50%;
     top: 50%;
-    width: calc(96px * var(--k));
+    width: calc(64px * var(--k));
     transform: translate(-50%, -50%);
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: calc(2px * var(--k));
     text-align: center;
-    font-size: calc(20px * var(--k));
+    font-size: calc(14px * var(--k));
     font-weight: 600;
     line-height: 1.15;
     overflow-wrap: anywhere;
     transition: opacity 80ms ease-out;
   }
   .center small {
-    font-size: calc(13px * var(--k));
+    font-size: calc(10px * var(--k));
     font-weight: 500;
     color: #a9a9a5;
   }
   /* Chosen: the other slots fade first, the chosen one stays a moment. */
-  .radial.chosen .disc,
+  .radial.chosen .hub,
   .radial.chosen .center,
-  .radial.chosen .slot:not(.sel) {
+  .radial.chosen .wedge:not(.sel),
+  .radial.chosen .label:not(.sel) {
     opacity: 0;
   }
   @media (prefers-reduced-motion: reduce) {
@@ -556,10 +567,15 @@
     .radial.closing {
       transition: opacity var(--close) linear;
     }
-    .slot,
-    .slot.sel {
+    .wedge,
+    .wedge.sel {
       transition: opacity 80ms linear;
-      transform: translate(-50%, -50%) translate(var(--sx), var(--sy));
+      transform: none;
+    }
+    .label,
+    .label.sel {
+      transition: opacity 80ms linear;
+      transform: translate(-50%, -50%);
     }
   }
 </style>
