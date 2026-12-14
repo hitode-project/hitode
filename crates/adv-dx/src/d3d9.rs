@@ -480,6 +480,11 @@ enum Completion {
 }
 
 pub fn register(registry: &mut Registry) {
+    // Wine 11 dlls/d3d9/d3d9.spec: stdcall DebugSetMute(). The retail runtime
+    // has no debug output to mute, but proxy DLLs forward this call.
+    crate::interop::ddi::register_proc(registry, "d3d9.dll", "DebugSetMute", 0, |_| {
+        Outcome::Return(0)
+    });
     for api in [
         create_ABI,
         factory_query_ABI,
