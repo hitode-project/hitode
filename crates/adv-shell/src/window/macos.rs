@@ -565,6 +565,7 @@ impl Projection {
                     || self.dialogs.borrow().owns(key)
             });
             if !ours {
+                self.view.clear_modifiers();
                 self.hub.push(Event::FocusLost);
             }
         }

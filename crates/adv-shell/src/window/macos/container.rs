@@ -209,6 +209,15 @@ impl GameContainer {
         Ok(view)
     }
 
+    pub(super) fn overlay_wants_keyboard(&self) -> bool {
+        self.ivars()
+            .router
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keyboard()
+            == Target::Overlay
+    }
+
     /// Hides the webview over a running game while the overlay draws nothing,
     /// taking it out of the window's composition.
     pub fn set_overlay_visible(&self, visible: bool) {

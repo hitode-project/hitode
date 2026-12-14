@@ -248,6 +248,46 @@ mod mac {
                 (0x104, 0x0d, 0x201c_0001),
             ]
         );
+        // spec: HOST-VIEW-5
+        let view = native.contentView().unwrap();
+        let flags = |code, bits| {
+            view.flagsChanged(&key_event(
+                &native,
+                NSEventType::FlagsChanged,
+                code,
+                NSEventModifierFlags(bits),
+            ));
+        };
+        let left = NSEventModifierFlags::Control.0 | 0x1;
+        let right = NSEventModifierFlags::Control.0 | 0x2000;
+        let mut bar = MenuBar::default();
+        bar.key.window = 1;
+        bar.key.enabled = false;
+        flags(0x3b, left);
+        window.set_menu_bar(&bar).unwrap();
+        flags(0x37, left | NSEventModifierFlags::Command.0);
+        bar.key.enabled = true;
+        window.set_menu_bar(&bar).unwrap();
+        flags(0x37, left);
+        flags(0x3b, 0);
+        assert_eq!(
+            inputs(window.pump()),
+            [(0x100, 0x11, 0x001d_0001), (0x101, 0x11, 0xc01d_0001)]
+        );
+
+        // A grab swallowed left Ctrl up. Release it before right Ctrl down.
+        flags(0x3b, left);
+        flags(0x3e, right);
+        flags(0x3e, 0);
+        assert_eq!(
+            inputs(window.pump()),
+            [
+                (0x100, 0x11, 0x001d_0001),
+                (0x101, 0x11, 0xc01d_0001),
+                (0x100, 0x11, 0x011d_0001),
+                (0x101, 0x11, 0xc11d_0001),
+            ]
+        );
         println!("ok keys");
 
         // Mouse: a click at canvas pixel (160, 60); AppKit's y is bottom-up.

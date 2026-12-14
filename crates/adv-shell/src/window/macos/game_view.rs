@@ -50,6 +50,7 @@ define_class!(
             let mut input = self.ivars().borrow_mut();
             input.control_latched = false;
             input.synth_buttons = 0;
+            input.modifiers &= !TRACKED_MODIFIERS;
             input.hub.push(Event::FocusLost);
             if input.cursor_hidden { NSCursor::unhide(); input.cursor_hidden = false; }
             true
@@ -63,19 +64,28 @@ define_class!(
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
+        fn mouse_down(&self, event: &NSEvent) {
+            self.ensure_first_responder();
+            self.ivars().borrow_mut().handle(self, event);
+        }
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
         #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.ensure_first_responder();
+            self.ivars().borrow_mut().handle(self, event);
+        }
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
         #[unsafe(method(otherMouseDown:))]
-        fn other_mouse_down(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
+        fn other_mouse_down(&self, event: &NSEvent) {
+            self.ensure_first_responder();
+            self.ivars().borrow_mut().handle(self, event);
+        }
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) { self.ivars().borrow_mut().handle(self, event); }
         #[unsafe(method(otherMouseDragged:))]
@@ -106,8 +116,36 @@ impl GameView {
         }
         Viewport::scaled(self.client(), canvas, hub.scaling.get(), scale)
     }
+    fn ensure_first_responder(&self) {
+        if !self.hub().main_enabled.get() {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        if !window.isKeyWindow() {
+            return;
+        }
+        let already = window.firstResponder().is_some_and(|responder| {
+            std::ptr::eq(
+                Retained::as_ptr(&responder).cast::<()>(),
+                std::ptr::from_ref(self).cast::<()>(),
+            )
+        });
+        if already {
+            return;
+        }
+        if let Some(parent) = unsafe { self.superview() }
+            && let Some(container) = parent.downcast_ref::<GameContainer>()
+            && container.overlay_wants_keyboard()
+        {
+            return;
+        }
+        window.makeFirstResponder(Some(self));
+    }
     pub(crate) fn clear_control_latch(&self) {
         let mut input = self.ivars().borrow_mut();
+        input.release_modifiers();
         if input.control_latched {
             input.control_latched = false;
             let (message, wparam, lparam) =
@@ -118,6 +156,11 @@ impl GameView {
                 lparam,
             });
         }
+    }
+    pub(crate) fn clear_modifiers(&self) {
+        let mut input = self.ivars().borrow_mut();
+        input.modifiers &= !TRACKED_MODIFIERS;
+        input.control_latched = false;
     }
     pub(crate) fn fast_forward_toggle(&self) -> bool {
         self.ivars().borrow().toggle_control
@@ -563,7 +606,51 @@ impl Hub {
     }
 }
 
+const MODIFIER_KEYS: [(u16, usize); 6] = [
+    (0x38, LEFT_SHIFT),
+    (0x3c, RIGHT_SHIFT),
+    (0x3b, LEFT_CONTROL),
+    (0x3e, RIGHT_CONTROL),
+    (0x3a, LEFT_ALT),
+    (0x3d, RIGHT_ALT),
+];
+const TRACKED_MODIFIERS: usize =
+    LEFT_SHIFT | RIGHT_SHIFT | LEFT_CONTROL | RIGHT_CONTROL | LEFT_ALT | RIGHT_ALT;
+
+fn modifier_bit(code: u16) -> Option<usize> {
+    match code {
+        0x38 => Some(LEFT_SHIFT),
+        0x3c => Some(RIGHT_SHIFT),
+        0x3b => Some(LEFT_CONTROL),
+        0x3e => Some(RIGHT_CONTROL),
+        0x3a => Some(LEFT_ALT),
+        0x3d => Some(RIGHT_ALT),
+        0x39 => Some(CAPS_LOCK),
+        _ => None,
+    }
+}
+
 impl Input {
+    /// Releases every modifier currently believed held by the guest (e.g. when a
+    /// host `Command` shortcut or focus loss interrupts modifier key-up).
+    fn release_modifiers(&mut self) {
+        self.reconcile_modifiers(NSEventModifierFlags::empty(), None);
+    }
+
+    /// Reconciles tracked modifiers against the live AppKit flags on an incoming
+    /// event so a key-up eaten by a global grab (such as a screenshot overlay)
+    /// never leaves Shift/Ctrl/Alt stuck down in the guest.
+    fn reconcile_modifiers(&mut self, flags: NSEventModifierFlags, skip_code: Option<u16>) {
+        // The aggregate flags stay set when the opposite side is held.
+        let released = self.modifiers & !flags.0;
+        for &(code, bit) in &MODIFIER_KEYS {
+            if skip_code != Some(code) && released & bit != 0 {
+                self.modifiers &= !bit;
+                self.modifier(code, self.modifiers, bit);
+            }
+        }
+    }
+
     /// Translates input for the canvas; returns whether AppKit still gets it.
     fn handle(&mut self, view: &GameView, event: &NSEvent) -> bool {
         let main = self.hub.main.get();
@@ -575,31 +662,52 @@ impl Input {
             NSEventType::KeyDown | NSEventType::KeyUp => {
                 let flags = event.modifierFlags();
                 if !in_main || flags.contains(NSEventModifierFlags::Command) {
+                    if in_main
+                        && self.hub.main_enabled.get()
+                        && flags.contains(NSEventModifierFlags::Command)
+                    {
+                        self.release_modifiers();
+                    }
                     return true;
                 }
-                if self.hub.main_enabled.get()
-                    && let Some(key) = keys::key(event.keyCode())
-                {
-                    let alt = flags.contains(NSEventModifierFlags::Option)
-                        && !flags.contains(NSEventModifierFlags::Control);
-                    let down = kind == NSEventType::KeyDown;
-                    let (message, wparam, lparam) =
-                        keys::message(key, down, down && event.isARepeat(), alt);
-                    self.hub.push(Event::Input {
-                        message,
-                        wparam,
-                        lparam,
-                    });
+                if self.hub.main_enabled.get() {
+                    self.reconcile_modifiers(flags, None);
+                    if let Some(key) = keys::key(event.keyCode()) {
+                        let alt = flags.contains(NSEventModifierFlags::Option)
+                            && !flags.contains(NSEventModifierFlags::Control);
+                        let down = kind == NSEventType::KeyDown;
+                        let (message, wparam, lparam) =
+                            keys::message(key, down, down && event.isARepeat(), alt);
+                        self.hub.push(Event::Input {
+                            message,
+                            wparam,
+                            lparam,
+                        });
+                    }
                 }
                 // Unhandled keys would only beep.
                 false
             }
             NSEventType::FlagsChanged => {
-                let flags = event.modifierFlags().0;
-                let changed = flags ^ self.modifiers;
-                self.modifiers = flags;
+                let flags = event.modifierFlags();
+                let raw = flags.0;
+                if flags.contains(NSEventModifierFlags::Command) {
+                    if in_main && self.hub.main_enabled.get() {
+                        self.release_modifiers();
+                    }
+                    self.modifiers = (self.modifiers & !CAPS_LOCK) | (raw & CAPS_LOCK);
+                    return true;
+                }
                 if in_main && self.hub.main_enabled.get() {
-                    self.modifier(event.keyCode(), flags, changed);
+                    let code = event.keyCode();
+                    self.reconcile_modifiers(flags, Some(code));
+                    if let Some(bit) = modifier_bit(code) {
+                        let changed = (raw ^ self.modifiers) & bit;
+                        self.modifiers = (self.modifiers & !bit) | (raw & bit);
+                        self.modifier(code, raw, changed);
+                    }
+                } else {
+                    self.modifiers = (self.modifiers & !CAPS_LOCK) | (raw & CAPS_LOCK);
                 }
                 true
             }
@@ -615,6 +723,9 @@ impl Input {
             | NSEventType::MouseMoved
             | NSEventType::ScrollWheel => {
                 if in_main {
+                    if self.hub.main_enabled.get() {
+                        self.reconcile_modifiers(event.modifierFlags(), None);
+                    }
                     self.mouse(view, event, kind);
                 }
                 true
@@ -861,5 +972,80 @@ mod tests {
                 keys::message(keys::key(0x3b).unwrap(), down, false, false)
             );
         }
+    }
+
+    #[test]
+    fn reconcile_modifiers_releases_keys_missed_during_global_grab() {
+        let hub = Rc::new(Hub::default());
+        let mut input = Input {
+            hub: hub.clone(),
+            width: 640,
+            height: 480,
+            cursor_visible: true,
+            cursor_hidden: false,
+            regions: Arc::from([]),
+            wheel: 0.0,
+            modifiers: LEFT_SHIFT | LEFT_ALT,
+            toggle_control: false,
+            control_latched: false,
+            synth_cursor: None,
+            synth_buttons: 0,
+        };
+        // Next event arrives with no modifiers held (e.g. after screenshot grab).
+        input.reconcile_modifiers(NSEventModifierFlags::empty(), None);
+        assert_eq!(input.modifiers & TRACKED_MODIFIERS, 0);
+        let events: Vec<_> = hub.events.borrow_mut().drain(..).collect();
+        assert_eq!(events.len(), 2);
+        let expected = [
+            keys::message(keys::key(0x38).unwrap(), false, false, true),
+            keys::message(keys::key(0x3a).unwrap(), false, false, false),
+        ];
+        for (event, want) in events.into_iter().zip(expected) {
+            let Event::Input {
+                message,
+                wparam,
+                lparam,
+            } = event
+            else {
+                panic!("expected key up");
+            };
+            assert_eq!((message, wparam, lparam), want);
+        }
+    }
+
+    #[test]
+    fn release_modifiers_clears_state_and_allows_subsequent_press() {
+        let hub = Rc::new(Hub::default());
+        let mut input = Input {
+            hub: hub.clone(),
+            width: 640,
+            height: 480,
+            cursor_visible: true,
+            cursor_hidden: false,
+            regions: Arc::from([]),
+            wheel: 0.0,
+            modifiers: LEFT_CONTROL | CAPS_LOCK,
+            toggle_control: false,
+            control_latched: false,
+            synth_cursor: None,
+            synth_buttons: 0,
+        };
+        input.release_modifiers();
+        // Caps Lock toggle bit is preserved while held modifier keys are cleared.
+        assert_eq!(input.modifiers, CAPS_LOCK);
+        let events: Vec<_> = hub.events.borrow_mut().drain(..).collect();
+        assert_eq!(events.len(), 1);
+        let Event::Input {
+            message,
+            wparam,
+            lparam,
+        } = events[0]
+        else {
+            panic!("expected Ctrl up");
+        };
+        assert_eq!(
+            (message, wparam, lparam),
+            keys::message(keys::key(0x3b).unwrap(), false, false, false)
+        );
     }
 }
