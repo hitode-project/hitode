@@ -16,6 +16,8 @@ export interface HostInfo {
   platform: string;
   /** A native game view is attached under the webview. */
   gameView: boolean;
+  /** A Samsung device, whose Bluetooth S Pen can send air actions. */
+  penAirActions?: boolean;
 }
 
 const ACL_PATTERNS = ["not allowed by ACL", "not allowed on window", "not allowed on origin", "not allowed. "];

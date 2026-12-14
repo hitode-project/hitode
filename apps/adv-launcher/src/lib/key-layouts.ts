@@ -72,23 +72,53 @@ export interface StoredKeyLayouts {
   radial: RadialSlots;
   /** Games with a quick radial of their own. */
   gameRadials: Record<string, RadialSlots>;
-  /** What Apple Pencil's double tap and squeeze do. */
+  /** What the pen shortcuts do in every game without its own. */
   pen: PenShortcuts;
+  /** Games with pen shortcuts of their own. */
+  gamePens: Record<string, PenShortcuts>;
 }
 
-/** Apple Pencil's double tap (`tap`) and squeeze. */
-export type PenShortcutKind = "tap" | "squeeze";
+/**
+ * Apple Pencil's double tap (`tap`) and squeeze, and a Bluetooth S Pen's
+ * eight air actions: its button clicked once or twice, the pen waved up,
+ * down, left or right, or circled either way.
+ */
+export const PEN_SHORTCUT_KINDS = [
+  "tap",
+  "squeeze",
+  "air-click",
+  "air-double",
+  "air-up",
+  "air-down",
+  "air-left",
+  "air-right",
+  "air-cw",
+  "air-ccw",
+] as const;
+export type PenShortcutKind = (typeof PEN_SHORTCUT_KINDS)[number];
 /** What each pen shortcut does, as a radial slot would; null does nothing. */
 export type PenShortcuts = Record<PenShortcutKind, RadialSlot | null>;
 
+const penSlot = (binding: KeyBinding, latch = false): RadialSlot => ({ binding, latch });
+
 /**
- * As shipped: a double tap clicks right, as Apple Pencil 2 switches tools,
- * and a squeeze opens the quick radial where the Pencil hovers.
+ * As shipped. A Pencil double tap clicks right, as Apple Pencil 2 switches
+ * tools, and a squeeze opens the quick radial where the Pencil hovers. An
+ * S Pen click is Enter rather than a left click, which would land wherever
+ * the last touch left the mouse, perhaps on the game's skip button.
  */
 export function defaultPenShortcuts(): PenShortcuts {
   return {
-    tap: { binding: { kind: "mouse", button: "right", right: true, label: "右键" }, latch: false },
-    squeeze: { binding: { kind: "sys", sys: "radial", label: "快捷轮盘" }, latch: false },
+    tap: penSlot({ kind: "mouse", button: "right", right: true, label: "右键" }),
+    squeeze: penSlot({ kind: "sys", sys: "radial", label: "快捷轮盘" }),
+    "air-click": penSlot({ kind: "vk", vk: 0x0d, label: "Enter" }),
+    "air-double": penSlot({ kind: "vk", vk: 0x11, label: "Ctrl" }, true),
+    "air-up": penSlot({ kind: "wheel", notches: 1, label: "滚轮 ↑" }),
+    "air-down": penSlot({ kind: "wheel", notches: -1, label: "滚轮 ↓" }),
+    "air-left": penSlot({ kind: "vk", vk: 0x1b, label: "Esc" }),
+    "air-right": penSlot({ kind: "mouse", button: "right", right: true, label: "右键" }),
+    "air-cw": penSlot({ kind: "sys", sys: "menu", label: "菜单" }),
+    "air-ccw": penSlot({ kind: "sys", sys: "hide", label: "显隐" }),
   };
 }
 
@@ -100,12 +130,13 @@ function normalizePenShortcut(raw: unknown): RadialSlot | null {
 }
 
 export function normalizePenShortcuts(raw: unknown): PenShortcuts {
-  if (!raw || typeof raw !== "object") return defaultPenShortcuts();
+  const defaults = defaultPenShortcuts();
+  if (!raw || typeof raw !== "object") return defaults;
   const obj = raw as Record<string, unknown>;
   // A key set to null is a shortcut emptied on purpose.
-  const pick = (kind: PenShortcutKind) =>
-    kind in obj ? normalizePenShortcut(obj[kind]) : defaultPenShortcuts()[kind];
-  return { tap: pick("tap"), squeeze: pick("squeeze") };
+  return Object.fromEntries(
+    PEN_SHORTCUT_KINDS.map((kind) => [kind, kind in obj ? normalizePenShortcut(obj[kind]) : defaults[kind]]),
+  ) as PenShortcuts;
 }
 
 /**
@@ -526,7 +557,14 @@ function validItem(raw: unknown, fallbackIdx: number): OverlayItem | null {
 export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
   const defaults = defaultProfiles();
   if (!raw || typeof raw !== "object") {
-    return { profiles: defaults, games: {}, radial: defaultRadialSlots(), gameRadials: {}, pen: defaultPenShortcuts() };
+    return {
+      profiles: defaults,
+      games: {},
+      radial: defaultRadialSlots(),
+      gameRadials: {},
+      pen: defaultPenShortcuts(),
+      gamePens: {},
+    };
   }
   const obj = raw as Record<string, unknown>;
   const profiles: KeyProfile[] = [];
@@ -575,11 +613,18 @@ export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
       if (normalized) gameRadials[gameId] = normalized;
     }
   }
+  const gamePens: Record<string, PenShortcuts> = {};
+  if (obj.gamePens && typeof obj.gamePens === "object") {
+    for (const [gameId, pens] of Object.entries(obj.gamePens as Record<string, unknown>)) {
+      if (pens && typeof pens === "object") gamePens[gameId] = normalizePenShortcuts(pens);
+    }
+  }
   return {
     profiles,
     games,
     radial: normalizeRadialSlots(obj.radial) ?? defaultRadialSlots(),
     gameRadials,
     pen: normalizePenShortcuts(obj.pen),
+    gamePens,
   };
 }

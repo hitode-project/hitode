@@ -23,6 +23,8 @@ class Device {
   version = $state("browser preview");
   /** A native game view is attached under the webview. */
   gameView = $state(false);
+  /** A Samsung device, whose Bluetooth S Pen can send air actions. */
+  penAirActions = $state(false);
   readonly simulated = new URLSearchParams(location.search).has("phone");
   readonly touch = $derived(this.platform === "android" || this.platform === "ios" || this.simulated);
   #narrow = $state(false);
@@ -44,6 +46,7 @@ class Device {
             this.platform = info.platform;
             this.version = info.version;
             this.gameView = info.gameView;
+            this.penAirActions = info.penAirActions ?? false;
           },
           (error) => {
             console.error("host_info failed", error);

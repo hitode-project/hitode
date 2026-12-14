@@ -4,11 +4,11 @@
   import { bindingCanLatch, type KeyBinding, type PenShortcutKind } from "../lib/key-layouts";
   import { device } from "../lib/device.svelte";
   import {
-    gameHasOwnRadial,
+    followSharedShortcuts,
+    gameHasOwnShortcuts,
     penShortcuts,
     setPenShortcut,
     radialSlots,
-    setGameOwnRadial,
     setRadialSlot,
     sharedRadialSlots,
   } from "../lib/key-layouts.svelte";
@@ -21,8 +21,9 @@
    * empty it. Edits go to this game's own radial, made from the shared one
    * on its first edit, or to the shared one every other game uses.
    *
-   * On iOS it also sets what Apple Pencil's double tap and squeeze do,
-   * from the same keys plus the radial itself, for every game.
+   * Below it are the pen shortcuts this device has: Apple Pencil's double
+   * tap and squeeze on iOS, a Bluetooth S Pen's air actions on a Samsung.
+   * They pick from the same keys plus the radial itself, in the same scope.
    */
   let {
     gameId,
@@ -36,16 +37,42 @@
   const NAMES = ["上", "右上", "右", "右下", "下", "左下", "左", "左上"];
 
   // svelte-ignore state_referenced_locally
-  let scope = $state<"game" | "global">(gameHasOwnRadial(gameId) ? "game" : "global");
+  let scope = $state<"game" | "global">(gameHasOwnShortcuts(gameId) ? "game" : "global");
   let picking = $state<number | null>(null);
   let penPicking = $state<PenShortcutKind | null>(null);
-  const PEN_ROWS: { kind: PenShortcutKind; name: string; glyph: string }[] = [
+  interface PenRow {
+    kind: PenShortcutKind;
+    name: string;
+    glyph: string;
+  }
+  const PENCIL_ROWS: PenRow[] = [
     { kind: "tap", name: "双击", glyph: "2×" },
     { kind: "squeeze", name: "捏一下", glyph: "◖◗" },
   ];
-  const pens = $derived(penShortcuts());
+  const AIR_ROWS: PenRow[] = [
+    { kind: "air-click", name: "单击", glyph: "1×" },
+    { kind: "air-double", name: "双击", glyph: "2×" },
+    { kind: "air-up", name: "上挥", glyph: "↑" },
+    { kind: "air-down", name: "下挥", glyph: "↓" },
+    { kind: "air-left", name: "左挥", glyph: "←" },
+    { kind: "air-right", name: "右挥", glyph: "→" },
+    { kind: "air-cw", name: "顺时针画圈", glyph: "↻" },
+    { kind: "air-ccw", name: "逆时针画圈", glyph: "↺" },
+  ];
+  const penGroups = $derived(
+    [
+      device.platform === "ios" && { title: "Apple Pencil", rows: PENCIL_ROWS, note: "在系统设置里关闭的手势不起作用。" },
+      device.penAirActions && {
+        title: "S Pen 隔空操作",
+        rows: AIR_ROWS,
+        note: "首次使用请在 设置 › 高级功能 › S Pen › 隔空操作 › 应用操作 中打开 Hitode。",
+      },
+    ].filter((group) => group !== false),
+  );
+  const pens = $derived(penShortcuts(scope === "game" ? gameId : null));
+  const penRow = $derived([...PENCIL_ROWS, ...AIR_ROWS].find((row) => row.kind === penPicking));
 
-  const own = $derived(gameHasOwnRadial(gameId));
+  const own = $derived(gameHasOwnShortcuts(gameId));
   const slots = $derived(scope === "game" ? radialSlots(gameId) : sharedRadialSlots());
   const target = $derived(scope === "game" ? gameId : null);
 
@@ -85,18 +112,18 @@
   function penPick(binding: KeyBinding) {
     if (!penPicking) return;
     const latch = Boolean(pens[penPicking]?.latch) && bindingCanLatch(binding);
-    setPenShortcut(penPicking, { binding, latch });
+    setPenShortcut(target, penPicking, { binding, latch });
   }
 
   function penLatch(on: boolean) {
     const slot = penPicking && pens[penPicking];
     if (!penPicking || !slot) return;
-    setPenShortcut(penPicking, { ...slot, latch: on && bindingCanLatch(slot.binding) });
+    setPenShortcut(target, penPicking, { ...slot, latch: on && bindingCanLatch(slot.binding) });
   }
 
   function penClear() {
     if (!penPicking) return;
-    setPenShortcut(penPicking, null);
+    setPenShortcut(target, penPicking, null);
     penPicking = null;
   }
 
@@ -106,11 +133,10 @@
   });
 </script>
 
-{#if penPicking !== null}
-  {@const row = PEN_ROWS.find((r) => r.kind === penPicking)!}
+{#if penPicking !== null && penRow}
   <GamepadKeyPicker
     inline
-    glyph={{ glyph: row.glyph, name: `Apple Pencil · ${t(row.name)}`, shape: "round" }}
+    glyph={{ glyph: penRow.glyph, name: t(penRow.name), shape: "round" }}
     entry={pens[penPicking] ?? undefined}
     backLabel="快捷轮盘"
     onpick={penPick}
@@ -142,7 +168,7 @@
         </button>
       </div>
       {#if scope === "game" && own}
-        <button type="button" class="quiet" onclick={() => setGameOwnRadial(gameId, false)}>
+        <button type="button" class="quiet" onclick={() => followSharedShortcuts(gameId)}>
           {t("恢复跟随全局")}
         </button>
       {/if}
@@ -170,19 +196,19 @@
     </div>
     <p class="how">{t("双指按住画面，或在黑边长按，呼出快捷轮盘；手柄可把一个按键设为快捷轮盘")}</p>
 
-    {#if device.platform === "ios"}
+    {#each penGroups as group (group.title)}
       <div class="pen">
-        <h3>Apple Pencil</h3>
-        {#each PEN_ROWS as row (row.kind)}
+        <h3>{t(group.title)}</h3>
+        {#each group.rows as row (row.kind)}
           {@const slot = pens[row.kind]}
           <button type="button" class="pen-row" onclick={() => (penPicking = row.kind)}>
             <span>{t(row.name)}</span>
             <span class="value">{slot ? label(slot.binding) : t("无")}</span>
           </button>
         {/each}
-        <p class="how">{t("所有游戏通用。在系统设置里关闭的手势不起作用。")}</p>
+        <p class="how">{t(group.note)}</p>
       </div>
-    {/if}
+    {/each}
   </div>
 {/if}
 

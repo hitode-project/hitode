@@ -1153,6 +1153,7 @@
         Boolean(guestMenu && (menuOpen || guestMenu.popup))}
       paused={view !== "closed"}
       onmenu={() => openMenu()}
+      ontogglemenu={() => togglePause(false)}
       onkeyboard={openTextBar}
       onhide={toggleHideControls}
     />

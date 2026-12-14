@@ -26,6 +26,7 @@ function load(): StoredKeyLayouts {
     radial: defaultRadialSlots(),
     gameRadials: {},
     pen: defaultPenShortcuts(),
+    gamePens: {},
   };
 }
 
@@ -48,6 +49,18 @@ export function gameHasOwnRadial(gameId: string): boolean {
   return gameId in store.gameRadials;
 }
 
+/** Whether a game has its own radial or pen shortcuts. */
+export function gameHasOwnShortcuts(gameId: string): boolean {
+  return gameId in store.gameRadials || gameId in store.gamePens;
+}
+
+/** Drops a game's own radial and pen shortcuts: it follows the shared ones again. */
+export function followSharedShortcuts(gameId: string): void {
+  delete store.gameRadials[gameId];
+  delete store.gamePens[gameId];
+  saveKeyLayouts();
+}
+
 /** Gives a game its own radial, starting from the shared one, or drops it. */
 export function setGameOwnRadial(gameId: string, own: boolean): void {
   if (own) store.gameRadials[gameId] = $state.snapshot(store.radial);
@@ -55,13 +68,19 @@ export function setGameOwnRadial(gameId: string, own: boolean): void {
   saveKeyLayouts();
 }
 
-/** What Apple Pencil's double tap and squeeze do. */
-export function penShortcuts(): PenShortcuts {
-  return store.pen;
+/** The pen shortcuts a game uses (its own, or the shared ones); null for the shared ones. */
+export function penShortcuts(gameId: string | null): PenShortcuts {
+  return (gameId === null ? undefined : store.gamePens[gameId]) ?? store.pen;
 }
 
-export function setPenShortcut(kind: PenShortcutKind, slot: RadialSlot | null): void {
-  store.pen[kind] = slot;
+/** Sets a shared pen shortcut (`gameId` null) or a game's own, made from the shared ones. */
+export function setPenShortcut(gameId: string | null, kind: PenShortcutKind, slot: RadialSlot | null): void {
+  if (gameId === null) {
+    store.pen[kind] = slot;
+  } else {
+    store.gamePens[gameId] ??= $state.snapshot(store.pen);
+    store.gamePens[gameId][kind] = slot;
+  }
   saveKeyLayouts();
 }
 

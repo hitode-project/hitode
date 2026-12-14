@@ -681,10 +681,22 @@ export const messages: Record<string, [string, string]> = {
   "双击": ["Double tap", "ダブルタップ"],
   "捏一下": ["Squeeze", "スクイーズ"],
   "无": ["None", "なし"],
-  "所有游戏通用。在系统设置里关闭的手势不起作用。": [
-    "Shared by every game. A gesture turned off in Settings does nothing.",
-    "すべてのゲームで共通です。設定でオフにしたジェスチャは動作しません。",
+  "在系统设置里关闭的手势不起作用。": [
+    "A gesture turned off in Settings does nothing.",
+    "設定でオフにしたジェスチャは動作しません。",
   ],
+  "S Pen 隔空操作": ["S Pen Air actions", "S Pen エアアクション"],
+  "首次使用请在 设置 › 高级功能 › S Pen › 隔空操作 › 应用操作 中打开 Hitode。": [
+    "Before the first use, turn on Hitode in Settings › Advanced features › S Pen › Air actions › App actions.",
+    "初めて使う前に、設定 › 便利な機能 › S Pen › エアアクション › アプリアクション で Hitode をオンにしてください。",
+  ],
+  "单击": ["Click", "クリック"],
+  "上挥": ["Swipe up", "上にスワイプ"],
+  "下挥": ["Swipe down", "下にスワイプ"],
+  "左挥": ["Swipe left", "左にスワイプ"],
+  "右挥": ["Swipe right", "右にスワイプ"],
+  "顺时针画圈": ["Circle clockwise", "時計回りに円"],
+  "逆时针画圈": ["Circle counterclockwise", "反時計回りに円"],
   "点按方位设置": ["Tap a slot to set it", "枠をタップして設定"],
   "双指按住画面，或在黑边长按，呼出快捷轮盘；手柄可把一个按键设为快捷轮盘": [
     "Hold two fingers on the game, or press and hold in the black bars, to open the quick wheel. A controller button can be set to open it.",

@@ -20,7 +20,9 @@
    * in its direction anywhere, chooses; a tap elsewhere or a second finger
    * dismisses it. A pen opens it just above its tip, kept on screen, and
    * taps a slot; hovering lights the slot under it. Apple Pencil's double
-   * tap and squeeze run their own shortcut, which may be this radial. Slots
+   * tap and squeeze, and a Bluetooth S Pen's air actions, run their own
+   * shortcut, which may be this radial. While paused, only a shortcut bound
+   * to the menu works, closing it, as a controller's menu button does. Slots
    * marked to lock
    * press their key until chosen again
    * or until the pause menu opens; a locked Ctrl also lets go at the next
@@ -37,10 +39,12 @@
     /** The game is paused: locked keys let go. */
     paused: boolean;
     onmenu: () => void;
+    /** Opens or closes the pause menu. */
+    ontogglemenu: () => void;
     onkeyboard: () => void;
     onhide: () => void;
   }
-  let { gameId, layout, blocked, paused, onmenu, onkeyboard, onhide }: Props = $props();
+  let { gameId, layout, blocked, paused, onmenu, ontogglemenu, onkeyboard, onhide }: Props = $props();
 
   interface RadialEvent {
     phase: "open" | "aim" | "release" | "cancel";
@@ -257,10 +261,19 @@
     }
   }
 
-  /** Apple Pencil's double tap or squeeze; the host moved the mouse under a hovering Pencil. */
+  /**
+   * A pen shortcut: Apple Pencil's double tap or squeeze, for which the
+   * host moved the mouse under a hovering Pencil, or an S Pen air action.
+   */
   function onPenShortcut(event: PenShortcutEvent) {
-    const slot = penShortcuts()[event.kind];
-    if (!slot || blocked) return;
+    const slot = penShortcuts(gameId)[event.kind];
+    if (!slot) return;
+    const menu = slot.binding.kind === "sys" && slot.binding.sys === "menu";
+    if (paused) {
+      if (menu) ontogglemenu();
+      return;
+    }
+    if (blocked) return;
     if (slot.binding.kind !== "sys" || slot.binding.sys !== "radial") return run(slot);
     // Again with the pen's radial open: it closes.
     if (phase === "sticky" && source === "pen") return close();

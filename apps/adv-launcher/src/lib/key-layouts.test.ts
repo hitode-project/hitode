@@ -180,3 +180,17 @@ test("Pencil shortcuts default to a right click and the radial, and keep an empt
   assert.deepEqual(normalizeStoredKeyLayouts({ pen: { tap: radial } }).pen.tap, radial);
   assert.equal(normalizeStoredKeyLayouts({ radial: [radial] }).radial[0], null);
 });
+
+test("S Pen air actions ship the planned defaults and a game can keep its own", () => {
+  const pen = defaultPenShortcuts();
+  assert.equal(pen["air-click"]?.binding.label, "Enter");
+  assert.deepEqual(pen["air-double"], { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true });
+  // A stored set from before the air actions gains them.
+  const old = normalizeStoredKeyLayouts({ pen: { tap: null } }).pen;
+  assert.equal(old.tap, null);
+  assert.deepEqual(old["air-cw"], pen["air-cw"]);
+  const stored = normalizeStoredKeyLayouts({ gamePens: { g1: { "air-left": null }, g2: 3 } });
+  assert.equal(stored.gamePens.g1?.["air-left"], null);
+  assert.deepEqual(stored.gamePens.g1?.["air-right"], pen["air-right"]);
+  assert.equal("g2" in stored.gamePens, false);
+});
