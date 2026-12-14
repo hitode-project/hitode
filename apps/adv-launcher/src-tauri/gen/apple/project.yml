@@ -95,7 +95,9 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: CoreAudio.framework
       - sdk: CoreGraphics.framework
+      - sdk: CoreHaptics.framework
       - sdk: CoreMedia.framework
+      - sdk: GameController.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: QuartzCore.framework
