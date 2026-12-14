@@ -810,7 +810,11 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 if index >= 1088 {
                     return Err(status::INVALID_PARAMETER.into());
                 }
-                let tebs: Vec<u32> = env.sys.contexts.iter().map(|context| context.teb).collect();
+                let tebs: Vec<u32> = env
+                    .sys
+                    .active_contexts()
+                    .map(|context| context.teb)
+                    .collect();
                 for teb in tebs {
                     let slot = if index < 64 {
                         teb + 0xe10 + index * 4

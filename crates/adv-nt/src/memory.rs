@@ -948,6 +948,23 @@ fn basic_information(env: &mut Env<'_>, page: u32) -> [u32; 7] {
             region.kind as u32,
         ];
     }
+    let teb_size = env.sys.teb_pages * PAGE;
+    if let Some(teb) = env
+        .sys
+        .active_contexts()
+        .map(|context| context.teb)
+        .find(|&teb| page >= teb && page < teb.saturating_add(teb_size))
+    {
+        return [
+            page,
+            teb,
+            PAGE_READWRITE,
+            teb + teb_size - page,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+            Kind::Private as u32,
+        ];
+    }
     if let Some((base, size)) = vm_region {
         let end = (u64::from(base) + u64::from(size)).min(u64::from(USER_END)) as u32;
         return [

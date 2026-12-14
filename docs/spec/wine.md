@@ -318,7 +318,7 @@ are ignored. The supported fields restore without changing the current reserved 
 **Rule**: Live thread slots MUST fit inside the concurrent context limit, using the reserved TEB area first and guest arena blocks beyond it. Exhausting the limit MUST return `STATUS_NO_MEMORY` without creating a server thread. Failed thread creation MUST release any thread resources it acquired.
 **Verification**: Test
 
-> Note: The macOS (windowed and headless), Linux, iOS and Android launchers raise their soft descriptor limit to cover the server's thread pipes. The target is 8192, capped by the inherited hard limit.
+> Note: The macOS (windowed and headless), iOS and Android launchers raise their soft descriptor limit to cover the server's thread pipes. The target is 8192, capped by the inherited hard limit.
 
 ### NT-PROC-3 Jobs and completions
 
