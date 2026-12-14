@@ -60,6 +60,21 @@ impl GamepadButton {
         [Self::RsUp, Self::RsDown, Self::RsLeft, Self::RsRight],
     ];
 
+    /// Whether this is one of the eight virtual stick-direction buttons.
+    pub fn is_stick_key(self) -> bool {
+        matches!(
+            self,
+            Self::LsUp
+                | Self::LsDown
+                | Self::LsLeft
+                | Self::LsRight
+                | Self::RsUp
+                | Self::RsDown
+                | Self::RsLeft
+                | Self::RsRight
+        )
+    }
+
     /// Physical buttons in the index order the platform hosts report.
     pub const ALL: [Self; 18] = [
         Self::South,
@@ -661,6 +676,11 @@ impl GamepadEngine {
                     }
                 }
                 KeyBinding::Sys(SystemAction::Radial) => {
+                    // A stick key cannot hold the radial open, because the radial
+                    // takes over the sticks to aim and would release it at once.
+                    if button.is_stick_key() {
+                        return out;
+                    }
                     state.radial = Some(button);
                     let (left, right) =
                         ((state.left.x, state.left.y), (state.right.x, state.right.y));
@@ -1155,16 +1175,16 @@ impl GamepadNavEngine {
                 }
             }
             Some(dir) if dir.axis(x, y) < KEY_OFF => {
+                let state = self.devices.entry(device_id.to_string()).or_default();
+                state.left_dir = None;
+                if !state.is_held(dir) {
+                    out.push(GamepadNavEvent::Button {
+                        action: dir,
+                        down: false,
+                    });
+                }
                 let next = GamepadNavAction::from_stick(x, y);
                 if next != dir && next.axis(x, y) > KEY_ON {
-                    let state = self.devices.entry(device_id.to_string()).or_default();
-                    state.left_dir = None;
-                    if !state.is_held(dir) {
-                        out.push(GamepadNavEvent::Button {
-                            action: dir,
-                            down: false,
-                        });
-                    }
                     let already = state.is_held(next);
                     state.left_dir = Some(next);
                     if !already {
@@ -1770,5 +1790,40 @@ mod tests {
             down: false,
         }));
         assert!(cleaned.contains(&GamepadNavEvent::Scroll { x: 0.0, y: 0.0 }));
+    }
+
+    #[test]
+    fn ui_nav_left_stick_releases_when_rolling_into_a_diagonal_below_key_on() {
+        let mut nav = GamepadNavEngine::new();
+        assert_eq!(
+            nav.on_stick("p1", false, 0.0, 0.8),
+            vec![GamepadNavEvent::Button {
+                action: GamepadNavAction::Down,
+                down: true,
+            }]
+        );
+        // Rolling diagonally upward keeps magnitude >= KEY_OFF, but Down's own
+        // axis is negative while Up's axis is still <= KEY_ON: Down must release.
+        assert_eq!(
+            nav.on_stick("p1", false, 0.4, -0.4),
+            vec![GamepadNavEvent::Button {
+                action: GamepadNavAction::Down,
+                down: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn stick_keys_ignore_a_radial_binding_instead_of_self_cancelling() {
+        let mut engine = GamepadEngine::new();
+        let mut cfg = DeviceConfig::default();
+        cfg.profile.bindings.insert(
+            GamepadButton::LsUp,
+            ButtonEntry {
+                binding: KeyBinding::Sys(SystemAction::Radial),
+                latch: false,
+            },
+        );
+        assert!(engine.on_stick("p1", false, 0.0, -0.9, &cfg).is_empty());
     }
 }

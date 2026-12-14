@@ -413,13 +413,13 @@ impl GameView {
     }
 
     /// Apple Pencil was double-tapped or squeezed, hovering at a point in
-    /// view pixels when the system knows. The mouse moves there first, so a
-    /// right click lands under the Pencil; the overlay decides the action.
+    /// view pixels when the system knows. The mouse moves there first while
+    /// running, so a right click lands under the Pencil; the overlay decides
+    /// the action (and while paused only a shortcut bound to the menu runs).
     pub fn pen_shortcut(&self, squeeze: bool, at: Option<(f32, f32)>) {
-        if self.paused.get() {
-            return;
-        }
-        if let Some((x, y)) = at {
+        if !self.paused.get()
+            && let Some((x, y)) = at
+        {
             self.gesture(Gesture::Point(x, y));
         }
         let at = at.map(|point| self.frame_points(point));
@@ -783,8 +783,19 @@ impl GameView {
     }
     pub(crate) fn pause(&self, paused: bool) {
         self.paused.set(paused);
-        self.gestures.borrow_mut().set_mode(self.mode.get());
-        *self.pen.borrow_mut() = Pen::default();
+        let cancelled = self.gestures.borrow_mut().set_mode(self.mode.get());
+        for gesture in cancelled {
+            if let Gesture::Radial(input) = gesture {
+                self.notify(ViewEvent::Radial(input));
+            }
+        }
+        for output in self.pen.borrow_mut().reset() {
+            match output {
+                PenOutput::Unprepare => self.notify(ViewEvent::Radial(RadialInput::Unprepare)),
+                PenOutput::CloseRadial => self.notify(ViewEvent::Radial(RadialInput::Cancel)),
+                _ => {}
+            }
+        }
         if self.pen_cursor.take().is_some() {
             self.show_cursor();
         }

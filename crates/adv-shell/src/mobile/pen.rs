@@ -221,6 +221,7 @@ impl Pen {
             None if contact.spent => {}
             None => {
                 // A side-button tap: a right click where the tip landed.
+                self.flush_release(&mut out);
                 out.push(PenOutput::Mouse(Gesture::Point(contact.at.0, contact.at.1)));
                 out.push(PenOutput::Mouse(Gesture::Press(Button::Right)));
                 self.release = Some((now + CLICK_MS, Button::Right));
@@ -262,6 +263,20 @@ impl Pen {
         self.radial = false;
     }
 
+    /// Resets all pen state (e.g. on pause), returning any `Unprepare` or
+    /// `CloseRadial` needed so the overlay does not stay stuck open or awake.
+    pub fn reset(&mut self) -> Vec<PenOutput> {
+        let mut out = Vec::new();
+        if self.side.as_ref().is_some_and(|s| s.prepared) {
+            out.push(PenOutput::Unprepare);
+        }
+        if self.radial {
+            out.push(PenOutput::CloseRadial);
+        }
+        *self = Self::default();
+        out
+    }
+
     /// Whether a finger landing now with this major radius, in points
     /// (zero when unknown), is a palm to ignore.
     pub fn palm(&self, radius: f32, now: u64) -> bool {
@@ -283,7 +298,7 @@ impl Pen {
             .map(|s| s.since + SIDE_HOLD_MS);
         let tap = self
             .contact
-            .filter(|c| c.pressed.is_none() && !c.spent)
+            .filter(|c| c.pressed.is_none() && !c.spent && self.side.is_some())
             .map(|c| c.since + SIDE_HOLD_MS);
         [
             self.release.map(|r| r.0),
@@ -307,6 +322,7 @@ impl Pen {
         if let Some(contact) = &mut self.contact
             && contact.pressed.is_none()
             && !contact.spent
+            && self.side.is_some()
             && now >= contact.since + SIDE_HOLD_MS
         {
             contact.spent = true;
@@ -367,6 +383,7 @@ impl Pen {
                     && self.contact.is_none()
                     && let Some((x, y)) = self.hover
                 {
+                    self.flush_release(out);
                     out.push(PenOutput::Mouse(Gesture::Point(x, y)));
                     out.push(PenOutput::Mouse(Gesture::Press(Button::Right)));
                     self.release = Some((now + CLICK_MS, Button::Right));
@@ -630,5 +647,54 @@ mod tests {
         pen.down(0.0, 0.0, PenTool::Tip, NONE, 0);
         assert_eq!(pen.cancel(10), [release(Button::Left)]);
         assert!(!pen.touching());
+    }
+
+    #[test]
+    fn a_side_click_during_a_pending_tap_release_flushes_the_left_button() {
+        let mut pen = Pen::default();
+        pen.down(10.0, 20.0, PenTool::Tip, NONE, 0);
+        assert!(pen.up(20).is_empty());
+        // Within CLICK_MS, hover and click the side button.
+        pen.hover(30.0, 40.0, SIDE, 40);
+        let out = pen.set_buttons(NONE, 60);
+        assert_eq!(
+            out,
+            [
+                Unprepare,
+                release(Button::Left),
+                Mouse(Gesture::Point(30.0, 40.0)),
+                press(Button::Right),
+                Cursor(Some(CursorStyle::Arrow)),
+            ]
+        );
+        assert_eq!(pen.tick(60 + CLICK_MS), [release(Button::Right)]);
+    }
+
+    #[test]
+    fn releasing_the_side_button_while_the_tip_stays_down_cancels_the_radial() {
+        let mut pen = Pen::default();
+        pen.hover(10.0, 10.0, SIDE, 0);
+        pen.down(10.0, 10.0, PenTool::Tip, SIDE, 50);
+        assert_eq!(pen.deadline(), Some(50 + SIDE_HOLD_MS));
+        // Side button lifts before SIDE_HOLD_MS while tip stays down.
+        assert_eq!(pen.set_buttons(NONE, 200), [Unprepare]);
+        assert_eq!(pen.deadline(), None);
+        assert!(pen.tick(50 + SIDE_HOLD_MS).is_empty());
+        // Lifting the tip still completes the right click.
+        assert_eq!(
+            pen.up(600),
+            [Mouse(Gesture::Point(10.0, 10.0)), press(Button::Right)]
+        );
+    }
+
+    #[test]
+    fn reset_unprepares_and_closes_any_active_radial() {
+        let mut pen = Pen::default();
+        pen.hover(10.0, 10.0, SIDE, 0);
+        assert_eq!(pen.reset(), [Unprepare]);
+
+        pen.hover(10.0, 10.0, SIDE, 100);
+        pen.tick(100 + SIDE_HOLD_MS);
+        assert_eq!(pen.reset(), [CloseRadial]);
     }
 }
