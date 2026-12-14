@@ -27,6 +27,15 @@ static void WINAPI pass_end(IXAudio2VoiceCallback *cb) { (void)cb; callback_thre
 static void WINAPI stream_end(IXAudio2VoiceCallback *cb) { (void)cb; callback_thread(); ++streams; if (count<64) sequence[count++]=3; SetEvent(completed); }
 static void WINAPI buffer_start(IXAudio2VoiceCallback *cb,void *context) { (void)cb;callback_thread();if (!pass_depth) ++errors;++starts;if (count<64) sequence[count++]=1; (void)context; }
 static void WINAPI buffer_end(IXAudio2VoiceCallback *cb,void *context) { (void)cb;callback_thread();if (!pass_depth) ++errors;if (ends<32) contexts[ends]=(unsigned)(ULONG_PTR)context;++ends;if(count<64)sequence[count++]=2; }
+/* A successor queued at the exact pass boundary is still flushable. */
+static void WINAPI flush_after_first(IXAudio2VoiceCallback *cb, void *context) {
+    IXAudio2SourceVoice *voice = context;
+    (void)cb;
+    if (++ends == 1)
+        IXAudio2SourceVoice_FlushSourceBuffers(voice);
+    else
+        SetEvent(completed);
+}
 static void WINAPI loop_end(IXAudio2VoiceCallback *cb,void *context) { (void)cb;(void)context;callback_thread();++loops; }
 static void WINAPI voice_error(IXAudio2VoiceCallback *cb,void *context,HRESULT hr) { (void)cb;(void)context;(void)hr;++errors; }
 static IXAudio2VoiceCallbackVtbl callbacks = {pass_start,pass_end,stream_end,buffer_start,buffer_end,loop_end,voice_error};
@@ -206,6 +215,8 @@ int main(void) {
     IXAudio2SourceVoice_DestroyVoice(voice);IUnknown_Release(meter);
     if (VERSION==9) {
         IUnknown *fx;IXAudio2SourceVoice *queued;
+        IXAudio2VoiceCallbackVtbl flush_methods = callbacks;
+        IXAudio2VoiceCallback flush_callback = {&flush_methods};
         check("queued-source",source(engine,&queued,&format,NULL,NULL,NULL)==S_OK);
         check("queued-submit",IXAudio2SourceVoice_SubmitSourceBuffer(queued,&buffer,NULL)==S_OK);
         check("foreign-effect",((HRESULT (__cdecl *)(const GUID *,IUnknown **,void *,UINT32))GetProcAddress(dll,"CreateFX"))(&echo,&fx,NULL,0)==S_OK);
@@ -217,6 +228,20 @@ int main(void) {
         check("fallback-start",IXAudio2SourceVoice_Start(voice,0,0)==S_OK);Sleep(700);state(voice,&current);
         check("fallback-completion",current.BuffersQueued==0);state(queued,&current);check("queued-completion",current.BuffersQueued==0);
         check("foreign-processed",foreign_frames>1000);IXAudio2SourceVoice_DestroyVoice(voice);IXAudio2SourceVoice_DestroyVoice(queued);
+
+        /* The foreign effect switched this engine to Wine's FAudio. */
+        reset_callbacks();
+        flush_methods.OnBufferEnd = flush_after_first;
+        check("flush-source", source(engine, &voice, &format, &flush_callback, NULL, NULL) == S_OK);
+        buffer.AudioBytes = 441 * format.nBlockAlign;
+        buffer.pContext = voice;
+        buffer.Flags = 0;
+        check("flush-first", IXAudio2SourceVoice_SubmitSourceBuffer(voice, &buffer, NULL) == S_OK);
+        check("flush-next", IXAudio2SourceVoice_SubmitSourceBuffer(voice, &buffer, NULL) == S_OK);
+        check("flush-start", IXAudio2SourceVoice_Start(voice, 0, 0) == S_OK);
+        check("flush-complete", WaitForSingleObject(completed, 5000) == WAIT_OBJECT_0);
+        IXAudio2SourceVoice_DestroyVoice(voice);
+        check("flush-before-next-start", starts == 1 && ends == 2);
     }
     IXAudio2SubmixVoice_DestroyVoice(submix);IXAudio2MasteringVoice_DestroyVoice(master);
     ((ULONG (WINAPI *)(void *))entry(engine,2))(engine);CloseHandle(completed);CoUninitialize();

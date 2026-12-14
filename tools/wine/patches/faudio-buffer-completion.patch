@@ -27,34 +27,38 @@ wake interval when the client already has three blocks queued.
  		{
  			if (buffer->LoopCount > 0)
  			{
-@@ -561,14 +563,25 @@
+@@ -525,6 +527,14 @@
+ 					);
+ 				}
+ 
++				/* At unit step no interpolation needs the successor. Leave it
++				 * pending for callbacks and skip the padding decode below. */
++				if (decoded == *toDecode)
++				{
++					voice->src.newBuffer = voice->src.bufferList != NULL;
++					buffer = NULL;
++				}
++
+ 				/* Callbacks */
+ 				if (voice->src.callback != NULL)
+ 				{
+@@ -561,8 +571,14 @@
  					FAudio_PlatformLockMutex(voice->src.bufferLock);
  					LOG_MUTEX_LOCK(voice->audio, voice->src.bufferLock)
  
 -					/* One last chance at redemption */
+-					if (buffer == NULL && voice->src.bufferList != NULL)
 +					/* A worker may submit after the end callback returns. */
-+					if (!buffer && !voice->src.bufferList && decoded == *toDecode &&
++					if (!voice->src.bufferList && decoded == *toDecode &&
 +						voice->src.callback->OnBufferEnd)
 +					{
 +						voice->audio->pendingRefill = 1;
 +					}
 +
- 					if (buffer == NULL && voice->src.bufferList != NULL)
++					if (decoded < *toDecode && buffer == NULL && voice->src.bufferList != NULL)
  					{
  						buffer = &voice->src.bufferList->buffer;
  						voice->src.curBufferOffset = buffer->PlayBegin;
- 					}
- 
--					if (buffer != NULL && voice->src.callback->OnBufferStart != NULL)
-+					/* A full pass leaves the next start for its first decode. */
-+					if (buffer != NULL && decoded == *toDecode)
-+					{
-+						voice->src.newBuffer = 1;
-+					}
-+					else if (buffer != NULL && voice->src.callback->OnBufferStart != NULL)
- 					{
- 						FAudio_PlatformUnlockMutex(voice->src.bufferLock);
- 						LOG_MUTEX_UNLOCK(voice->audio, voice->src.bufferLock)
 --- a/libs/faudio/src/FAudio_platform_win32.c
 +++ b/libs/faudio/src/FAudio_platform_win32.c
 @@ -129,6 +129,7 @@

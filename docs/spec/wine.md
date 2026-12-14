@@ -948,7 +948,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-XAUDIO-3 Callback delivery
 
-**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes when queued audio falls below streaming headroom. Late callbacks MUST NOT stall device consumption.
+**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes below streaming headroom, and late callbacks MUST NOT stall device consumption. At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flushing the next buffer before it starts.
 **Verification**: Test
 
 ### WINE-XAUDIO-4 Native volume meter
