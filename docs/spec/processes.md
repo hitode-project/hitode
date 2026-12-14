@@ -160,6 +160,11 @@ While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-
 **Rule**: `CREATE_SUSPENDED`, `SuspendThread` and `ResumeThread` MUST keep real counts. `GetThreadContext` and `SetThreadContext` MUST act on the saved state of a suspended thread. The first real schedule MUST run initialization, then apply the latest requested integer and control state.
 **Verification**: Test
 
+### PROC-CREATE-5 Startup frame faults
+
+**Rule**: When a resumed thread's `Esp` leaves its startup frame unwritable, its whole process MUST end with `STATUS_ACCESS_VIOLATION`, as on Windows. This holds for the main thread and for any other thread. The rest of the session MUST keep running.
+**Verification**: Test
+
 ## Memory and handles
 
 ### PROC-MEM-1 Remote memory
