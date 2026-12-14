@@ -1,4 +1,4 @@
-import type { DpadBind, KeyBinding, KeyCategory } from "./key-layouts";
+import type { DpadBind, KeyBinding, KeyCategory, SystemKeyKind } from "./key-layouts";
 
 export type GamepadButtonId =
   | "south"
@@ -41,7 +41,7 @@ export const STICK_KEYS: Record<"leftStick" | "rightStick", StickKeyId[]> = {
 };
 
 /** Raised when the built-in profiles change in a way saved configs adopt. */
-export const BUILTIN_REV = 1;
+export const BUILTIN_REV = 2;
 
 export interface GamepadButtonEntry {
   binding: KeyBinding;
@@ -207,7 +207,7 @@ function wheel(notches: number, label: string): GamepadButtonEntry {
   return { binding: { kind: "wheel", notches, label }, latch: false };
 }
 
-function sys(name: "menu" | "hide" | "kbd", label: string): GamepadButtonEntry {
+function sys(name: SystemKeyKind, label: string): GamepadButtonEntry {
   return { binding: { kind: "sys", sys: name, label }, latch: false };
 }
 
@@ -228,7 +228,7 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
         north: vk(0x0d, "Enter"),
         l1: vk(0x1b, "Esc"),
         r1: vk(0x11, "Ctrl", true),
-        l2: wheel(1, "滚轮 ↑"),
+        l2: sys("radial", "快捷轮盘"),
         r2: wheel(-1, "滚轮 ↓"),
         r3: mouse("middle", "中键"),
         dpadUp: vk(0x26, "↑"),
@@ -442,9 +442,15 @@ export function dpadPresetBindings(mode: DpadBind): Record<"dpadUp" | "dpadDown"
  * A saved preset adopts it only while its sticks still hold the old defaults.
  */
 function adoptBuiltinRevisions(rev: number, profiles: GamepadProfile[]): number {
+  const adv = profiles.find((p) => p.id === "adv" && p.builtin);
+  const base = defaultBuiltinProfile("adv")!;
+  // Rev 2: L2 holds the quick radial, if it still turns the wheel up.
+  const l2 = adv?.bindings.l2;
+  if (adv && rev < 2 && l2 && !l2.latch && l2.binding.kind === "wheel" && l2.binding.notches === 1) {
+    adv.bindings.l2 = base.bindings.l2!;
+  }
+  // Rev 1: the left stick presses four-way keys, if the sticks are as shipped.
   if (rev < 1) {
-    const adv = profiles.find((p) => p.id === "adv" && p.builtin);
-    const base = defaultBuiltinProfile("adv")!;
     if (adv && adv.leftStick === "cursor" && adv.rightStick === "wheel") {
       adv.leftStick = base.leftStick;
       adv.rightStick = base.rightStick;

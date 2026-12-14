@@ -83,6 +83,7 @@ impl StoredKeyBinding {
                     "menu" => SystemAction::Menu,
                     "hide" => SystemAction::Hide,
                     "kbd" => SystemAction::Kbd,
+                    "radial" => SystemAction::Radial,
                     _ => return None,
                 };
                 Some(KeyBinding::Sys(action))
@@ -176,7 +177,7 @@ pub struct StoredDevice {
 
 /// Raised when the built-in profiles change in a way saved configs adopt
 /// (see [`GamepadConfig::adopt_builtin_revisions`]).
-const BUILTIN_REV: u32 = 1;
+const BUILTIN_REV: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,7 +276,7 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
     adv.insert("north".into(), vk(0x0d, "Enter"));
     adv.insert("l1".into(), vk(0x1b, "Esc"));
     adv.insert("r1".into(), vk_latch(0x11, "Ctrl"));
-    adv.insert("l2".into(), wheel(1, "滚轮 ↑"));
+    adv.insert("l2".into(), sys("radial", "快捷轮盘"));
     adv.insert("r2".into(), wheel(-1, "滚轮 ↓"));
     adv.insert("r3".into(), mouse("middle", "中键"));
     adv.insert("dpadUp".into(), vk(0x26, "↑"));
@@ -356,23 +357,37 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
 }
 
 impl GamepadConfig {
-    /// Revision 1: the visual novel preset moved from a cursor left stick and
-    /// a wheel right stick to a four-way keys left stick and a cursor right
-    /// stick. A saved preset adopts it only while its sticks still hold the
-    /// old defaults; a user's own stick choice stays.
+    /// Brings a saved visual novel preset up to the built-in revisions it
+    /// missed, each only where it still holds the old default, so a user's
+    /// own choice stays. Revision 1 moved from a cursor left stick and a
+    /// wheel right stick to a four-way keys left stick and a cursor right
+    /// stick; revision 2 moved L2 from the wheel to the quick radial.
     fn adopt_builtin_revisions(&mut self) {
-        if self.builtin_rev < 1
-            && let Some(adv) = self
-                .profiles
-                .iter_mut()
-                .find(|p| p.id == "adv" && p.builtin)
-            && adv.left_stick == "cursor"
-            && adv.right_stick == "wheel"
+        let base = builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == "adv")
+            .expect("the visual novel preset is built in");
+        let rev = self.builtin_rev;
+        let Some(adv) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "adv" && p.builtin)
+        else {
+            self.builtin_rev = BUILTIN_REV;
+            return;
+        };
+        // Rev 2: L2 holds the quick radial, if it still turns the wheel up.
+        if rev < 2
+            && let Some(StoredButtonEntry {
+                binding: StoredKeyBinding::Wheel { notches: 1, .. },
+                latch: false,
+            }) = adv.bindings.get("l2")
         {
-            let base = builtin_profiles()
-                .into_iter()
-                .find(|p| p.id == "adv")
-                .expect("the visual novel preset is built in");
+            adv.bindings
+                .insert("l2".into(), base.bindings["l2"].clone());
+        }
+        // Rev 1: the left stick presses four-way keys, if the sticks are as shipped.
+        if rev < 1 && adv.left_stick == "cursor" && adv.right_stick == "wheel" {
             adv.left_stick = base.left_stick;
             adv.right_stick = base.right_stick;
             for key in ["lsUp", "lsDown", "lsLeft", "lsRight"] {
@@ -559,8 +574,10 @@ fn emit_state(snapshot: &GamepadSnapshot) {
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 fn dispatch_from(device_id: &str, outputs: Vec<GamepadOutput>) {
     for output in &outputs {
-        if let GamepadOutput::Latched { on } = output {
-            rumble(device_id, *on);
+        match output {
+            GamepadOutput::Latched { on } => rumble(device_id, *on),
+            GamepadOutput::Radial(adv_shell::radial::RadialInput::Open) => rumble(device_id, false),
+            _ => {}
         }
     }
     dispatch_outputs(outputs);
@@ -582,6 +599,14 @@ fn rumble(device_id: &str, strong: bool) {
 fn dispatch_outputs(outputs: Vec<GamepadOutput>) {
     for output in outputs {
         match output {
+            GamepadOutput::Radial(input) => {
+                if input == adv_shell::radial::RadialInput::Open {
+                    crate::game::wake_overlay_for_gamepad();
+                }
+                if let Some(app) = APP.get() {
+                    crate::radial::emit(app, input, crate::radial::Source::Pad);
+                }
+            }
             GamepadOutput::System(action) => {
                 crate::game::wake_overlay_for_gamepad();
                 if let Some(app) = APP.get() {
@@ -943,6 +968,28 @@ mod tests {
         let resolved = cfg.resolve_device_config("pad", None);
         assert_eq!(resolved.profile.left_stick, StickRole::Cursor);
         assert_eq!(resolved.profile.right_stick, StickRole::Wheel);
+    }
+
+    #[test]
+    fn the_visual_novel_l2_moves_to_the_radial_unless_rebound() {
+        let radial = KeyBinding::Sys(SystemAction::Radial);
+        for (l2, expected) in [
+            (wheel(1, "滚轮 ↑"), radial),
+            (vk(0x09, "Tab"), KeyBinding::Vk(0x09)),
+        ] {
+            let mut cfg = GamepadConfig {
+                builtin_rev: 1,
+                ..Default::default()
+            };
+            let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+            adv.bindings.insert("l2".into(), l2);
+            cfg.normalize();
+            let resolved = cfg.resolve_device_config("pad", None);
+            assert_eq!(
+                resolved.profile.bindings[&GamepadButton::L2].binding,
+                expected
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,16 @@
   } from "../lib/key-layouts";
   import { CATEGORY_TABS, findKeyCategory, type ButtonGlyph, type GamepadButtonEntry } from "../lib/gamepad";
 
+  /** What a controller button can bind: every key, plus holding the quick radial. */
+  const GAMEPAD_KEY_CATALOG: Record<KeyCategory, KeyBinding[]> = {
+    ...KEY_CATALOG,
+    system: [
+      ...KEY_CATALOG.system.filter((b) => b.kind === "sys"),
+      { kind: "sys", sys: "radial", label: "快捷轮盘" },
+      ...KEY_CATALOG.system.filter((b) => b.kind !== "sys"),
+    ],
+  };
+
   let {
     glyph,
     entry,
@@ -34,7 +44,7 @@
   let dialogEl = $state<HTMLDialogElement | null>(null);
 
   $effect(() => {
-    activeTab = findKeyCategory(entry?.binding, KEY_CATALOG);
+    activeTab = findKeyCategory(entry?.binding, GAMEPAD_KEY_CATALOG);
   });
 
   $effect(() => {
@@ -43,7 +53,7 @@
     }
   });
 
-  const keys = $derived(KEY_CATALOG[activeTab]);
+  const keys = $derived(GAMEPAD_KEY_CATALOG[activeTab]);
   const canLatch = $derived(Boolean(entry && bindingCanLatch(entry.binding)));
 
   function localizedKeyLabel(binding: KeyBinding): string {

@@ -7,11 +7,13 @@ use adv_shell::radial::RadialInput;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-/// What steers the radial: fingers aim in points.
+/// What steers the radial: fingers aim in points, a stick in `[-1, 1]`.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Source {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Touch,
+    Pad,
 }
 
 #[derive(Clone, Serialize)]

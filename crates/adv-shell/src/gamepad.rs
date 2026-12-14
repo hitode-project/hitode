@@ -13,6 +13,7 @@
 //! notch at once and repeat only after `REPEAT_DELAY_SECS` of holding, so a
 //! quick flick scrolls exactly one notch.
 
+use crate::radial::RadialInput;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Physical-position controller button identifiers.
@@ -176,6 +177,8 @@ pub enum SystemAction {
     Menu,
     Hide,
     Kbd,
+    /// Held: the quick radial, aimed by either stick ([`GamepadOutput::Radial`]).
+    Radial,
 }
 
 impl SystemAction {
@@ -184,6 +187,7 @@ impl SystemAction {
             Self::Menu => "menu",
             Self::Hide => "hide",
             Self::Kbd => "kbd",
+            Self::Radial => "radial",
         }
     }
 }
@@ -267,7 +271,11 @@ impl Default for GamepadProfile {
         set(GamepadButton::North, KeyBinding::Vk(0x0d), false);
         set(GamepadButton::L1, KeyBinding::Vk(0x1b), false);
         set(GamepadButton::R1, KeyBinding::Vk(0x11), true);
-        set(GamepadButton::L2, KeyBinding::Wheel(1), false);
+        set(
+            GamepadButton::L2,
+            KeyBinding::Sys(SystemAction::Radial),
+            false,
+        );
         set(GamepadButton::R2, KeyBinding::Wheel(-1), false);
         set(
             GamepadButton::R3,
@@ -341,6 +349,10 @@ pub enum GamepadOutput {
     Latched {
         on: bool,
     },
+    /// The quick radial opens, is aimed by a stick's deflection, chooses when
+    /// its button is let go or cancels on the cancel button. Neither the
+    /// buttons nor the sticks reach the game while it is open.
+    Radial(RadialInput),
 }
 
 const STICK_DEADZONE: f32 = 0.20;
@@ -382,6 +394,9 @@ struct StickState {
     key_dir: Option<usize>,
     /// Notches per repeat when the pressed `Keys` direction is bound to the wheel.
     key_wheel: i32,
+    /// The stick aimed the radial and is still pushed: it does nothing until
+    /// it is back inside [`KEY_OFF`], so the closing push presses no key.
+    rearm: bool,
 }
 
 impl StickState {
@@ -425,6 +440,31 @@ struct DeviceState {
     latched: HashSet<GamepadButton>,
     left: StickState,
     right: StickState,
+    /// The button holding the quick radial open.
+    radial: Option<GamepadButton>,
+}
+
+impl DeviceState {
+    /// Ends the radial; a stick still pushed waits to recenter.
+    fn close_radial(&mut self) {
+        self.radial = None;
+        for stick in [&mut self.left, &mut self.right] {
+            stick.rearm = stick.magnitude() >= KEY_OFF;
+        }
+    }
+
+    /// The radial's aim: the more deflected stick.
+    fn radial_aim(&self) -> GamepadOutput {
+        let stick = if self.left.magnitude() >= self.right.magnitude() {
+            &self.left
+        } else {
+            &self.right
+        };
+        GamepadOutput::Radial(RadialInput::Aim {
+            x: stick.x,
+            y: stick.y,
+        })
+    }
 }
 
 /// Multi-controller mapping engine.
@@ -518,6 +558,21 @@ impl GamepadEngine {
         }
 
         let slot = Self::effective_button(button, config.swap_confirm_cancel);
+        if let Some(holder) = state.radial {
+            if button == holder && !down {
+                state.close_radial();
+                out.push(GamepadOutput::Radial(RadialInput::Release));
+                return out;
+            }
+            if down {
+                if slot == GamepadButton::East {
+                    state.close_radial();
+                    out.push(GamepadOutput::Radial(RadialInput::Cancel));
+                }
+                return out;
+            }
+            // Releases still let go of what was held before the radial opened.
+        }
         let entry = config.profile.bindings.get(&slot).copied();
 
         if down {
@@ -582,6 +637,15 @@ impl GamepadEngine {
                         out.push(GamepadOutput::Wheel { notches });
                     }
                 }
+                KeyBinding::Sys(SystemAction::Radial) => {
+                    state.radial = Some(button);
+                    let (left, right) =
+                        ((state.left.x, state.left.y), (state.right.x, state.right.y));
+                    out.push(GamepadOutput::Radial(RadialInput::Open));
+                    // The sticks let go of what they hold, then aim.
+                    out.extend(self.on_stick(device_id, false, left.0, left.1, config));
+                    out.extend(self.on_stick(device_id, true, right.0, right.1, config));
+                }
                 KeyBinding::Sys(action) => {
                     out.push(GamepadOutput::System(action));
                 }
@@ -627,6 +691,7 @@ impl GamepadEngine {
 
         let (to_release, to_acquire, wheel_now, key_edges) = {
             let state = self.devices.entry(device_id.to_string()).or_default();
+            let radial = state.radial.is_some();
             let stick = if right_stick {
                 &mut state.right
             } else {
@@ -634,6 +699,16 @@ impl GamepadEngine {
             };
             stick.x = x;
             stick.y = y;
+            if stick.rearm && stick.magnitude() < KEY_OFF {
+                stick.rearm = false;
+            }
+            // Aiming the radial, or waiting to recenter after it, the stick
+            // plays no role.
+            let role = if radial || stick.rearm {
+                StickRole::Off
+            } else {
+                role
+            };
             stick.role = Some(role);
             stick.cursor_speed = speed;
 
@@ -746,6 +821,11 @@ impl GamepadEngine {
         for (button, down) in key_edges {
             out.extend(self.on_button(device_id, button, down, config));
         }
+        if let Some(state) = self.devices.get(device_id)
+            && state.radial.is_some()
+        {
+            out.push(state.radial_aim());
+        }
         out
     }
 
@@ -819,6 +899,9 @@ impl GamepadEngine {
         let Some(dev) = self.devices.remove(device_id) else {
             return out;
         };
+        if dev.radial.is_some() {
+            out.push(GamepadOutput::Radial(RadialInput::Cancel));
+        }
         for held in dev.button_holds.into_values() {
             self.release(held, &mut out);
         }
@@ -1122,5 +1205,115 @@ mod tests {
             vec![mouse(0, false)]
         );
         assert_eq!(engine.disconnect_device("p1"), vec![]);
+    }
+
+    fn radial_config() -> DeviceConfig {
+        let mut cfg = DeviceConfig::default();
+        cfg.profile.bindings.insert(
+            GamepadButton::L2,
+            ButtonEntry {
+                binding: KeyBinding::Sys(SystemAction::Radial),
+                latch: false,
+            },
+        );
+        cfg
+    }
+
+    fn radial(input: RadialInput) -> GamepadOutput {
+        GamepadOutput::Radial(input)
+    }
+
+    #[test]
+    fn holding_the_radial_button_aims_with_a_stick_and_chooses_on_release() {
+        let mut engine = GamepadEngine::new();
+        let cfg = radial_config();
+        let rest = radial(RadialInput::Aim { x: 0.0, y: 0.0 });
+        assert_eq!(
+            engine.on_button("p1", GamepadButton::L2, true, &cfg),
+            vec![radial(RadialInput::Open), rest, rest]
+        );
+        // The left stick aims instead of clicking.
+        assert_eq!(
+            engine.on_stick("p1", false, -0.9, 0.1, &cfg),
+            vec![radial(RadialInput::Aim { x: -0.9, y: 0.1 })]
+        );
+        // So does the right stick, when it is the more deflected one.
+        assert_eq!(
+            engine.on_stick("p1", true, 0.0, 0.2, &cfg),
+            vec![radial(RadialInput::Aim { x: -0.9, y: 0.1 })]
+        );
+        // Other buttons do not reach the game.
+        assert!(
+            engine
+                .on_button("p1", GamepadButton::South, true, &cfg)
+                .is_empty()
+        );
+        assert!(
+            engine
+                .on_button("p1", GamepadButton::South, false, &cfg)
+                .is_empty()
+        );
+        assert!(!engine.needs_tick());
+        assert_eq!(
+            engine.on_button("p1", GamepadButton::L2, false, &cfg),
+            vec![radial(RadialInput::Release)]
+        );
+        // The push that chose stays inert until the stick recenters.
+        assert!(engine.on_stick("p1", false, -0.95, 0.0, &cfg).is_empty());
+        assert!(engine.on_stick("p1", false, 0.0, 0.0, &cfg).is_empty());
+        assert_eq!(
+            engine.on_stick("p1", false, -0.9, 0.0, &cfg),
+            vec![GamepadOutput::MouseButton {
+                button: 0,
+                down: true
+            }]
+        );
+    }
+
+    #[test]
+    fn the_cancel_button_or_a_disconnect_dismisses_the_radial() {
+        let mut engine = GamepadEngine::new();
+        let cfg = radial_config();
+        // A stick key held when the radial opens is let go.
+        engine.on_stick("p1", false, 0.0, -0.9, &cfg);
+        let opened = engine.on_button("p1", GamepadButton::L2, true, &cfg);
+        assert_eq!(opened[0], radial(RadialInput::Open));
+        assert!(!engine.needs_tick());
+        assert_eq!(
+            engine.on_button("p1", GamepadButton::East, true, &cfg),
+            vec![radial(RadialInput::Cancel)]
+        );
+        // Letting go of the radial button afterwards does nothing more.
+        assert!(
+            engine
+                .on_button("p1", GamepadButton::East, false, &cfg)
+                .is_empty()
+        );
+        assert!(
+            engine
+                .on_button("p1", GamepadButton::L2, false, &cfg)
+                .is_empty()
+        );
+
+        // A button held before the radial opened still releases.
+        assert_eq!(
+            engine.on_button("p1", GamepadButton::West, true, &cfg),
+            vec![GamepadOutput::Key {
+                vk: 0x20,
+                down: true
+            }]
+        );
+        engine.on_button("p1", GamepadButton::L2, true, &cfg);
+        assert_eq!(
+            engine.on_button("p1", GamepadButton::West, false, &cfg),
+            vec![GamepadOutput::Key {
+                vk: 0x20,
+                down: false
+            }]
+        );
+        assert_eq!(
+            engine.disconnect_device("p1"),
+            vec![radial(RadialInput::Cancel)]
+        );
     }
 }

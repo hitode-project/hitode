@@ -108,6 +108,20 @@ test("a saved visual novel preset adopts the four-way keys stick only while it h
   assert.equal(isBuiltinModified(again), true);
 });
 
+test("the visual novel L2 moves to the quick radial unless rebound", () => {
+  for (const [l2, expected] of [
+    [{ kind: "wheel", notches: 1, label: "滚轮 ↑" }, "radial"],
+    [{ kind: "vk", vk: 0x09, label: "Tab" }, undefined],
+  ] as const) {
+    const cfg = defaultGamepadConfig();
+    cfg.builtinRev = 1;
+    cfg.profiles.find((p) => p.id === "adv")!.bindings.l2 = { binding: l2, latch: false };
+    const adv = normalizeGamepadConfig(cfg).profiles.find((p) => p.id === "adv")!;
+    const binding = adv.bindings.l2!.binding;
+    assert.equal(binding.kind === "sys" ? binding.sys : undefined, expected);
+  }
+});
+
 test("isBuiltinModified sees a changed stick key binding", () => {
   const adv = defaultGamepadConfig().profiles.find((p) => p.id === "adv")!;
   adv.bindings.lsDown = { binding: { kind: "vk", vk: 0x0d, label: "Enter" }, latch: false };
