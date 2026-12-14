@@ -16,6 +16,7 @@
     system: [
       ...KEY_CATALOG.system.filter((b) => b.kind === "sys"),
       { kind: "sys", sys: "radial", label: "快捷轮盘" },
+      { kind: "sys", sys: "fine", label: "精细光标" },
       ...KEY_CATALOG.system.filter((b) => b.kind !== "sys"),
     ],
   };

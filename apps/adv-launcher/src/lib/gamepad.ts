@@ -41,7 +41,7 @@ export const STICK_KEYS: Record<"leftStick" | "rightStick", StickKeyId[]> = {
 };
 
 /** Raised when the built-in profiles change in a way saved configs adopt. */
-export const BUILTIN_REV = 2;
+export const BUILTIN_REV = 3;
 
 export interface GamepadButtonEntry {
   binding: KeyBinding;
@@ -229,7 +229,7 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
         l1: vk(0x1b, "Esc"),
         r1: vk(0x11, "Ctrl", true),
         l2: sys("radial", "快捷轮盘"),
-        r2: wheel(-1, "滚轮 ↓"),
+        r2: sys("fine", "精细光标"),
         r3: mouse("middle", "中键"),
         dpadUp: vk(0x26, "↑"),
         dpadDown: vk(0x28, "↓"),
@@ -437,13 +437,20 @@ export function dpadPresetBindings(mode: DpadBind): Record<"dpadUp" | "dpadDown"
 }
 
 /**
- * Revision 1: the visual novel preset moved from a cursor left stick and a
- * wheel right stick to a four-way keys left stick and a cursor right stick.
- * A saved preset adopts it only while its sticks still hold the old defaults.
+ * Brings a saved visual novel preset up to the revisions it missed, each
+ * only where it still holds the old default. Revision 1 moved from a cursor
+ * left stick and a wheel right stick to a four-way keys left stick and a
+ * cursor right stick. Revision 2 moved L2 from the wheel to the quick
+ * radial, and revision 3 R2 from the wheel to the fine cursor.
  */
 function adoptBuiltinRevisions(rev: number, profiles: GamepadProfile[]): number {
   const adv = profiles.find((p) => p.id === "adv" && p.builtin);
   const base = defaultBuiltinProfile("adv")!;
+  // Rev 3: R2 slows the cursor, if it still turns the wheel down.
+  const r2 = adv?.bindings.r2;
+  if (adv && rev < 3 && r2 && !r2.latch && r2.binding.kind === "wheel" && r2.binding.notches === -1) {
+    adv.bindings.r2 = base.bindings.r2!;
+  }
   // Rev 2: L2 holds the quick radial, if it still turns the wheel up.
   const l2 = adv?.bindings.l2;
   if (adv && rev < 2 && l2 && !l2.latch && l2.binding.kind === "wheel" && l2.binding.notches === 1) {

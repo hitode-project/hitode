@@ -680,6 +680,7 @@ export const messages: Record<string, [string, string]> = {
   "空": ["Empty", "空き"],
   "双击": ["Double tap", "ダブルタップ"],
   "手柄预设": ["Controller preset", "コントローラーのプリセット"],
+  "精细光标": ["Fine cursor", "カーソル微調整"],
   "双指长按呼出快捷轮盘": ["Hold two fingers to open the quick wheel", "2 本指で長押しするとクイックホイール"],
   "捏一下": ["Squeeze", "スクイーズ"],
   "无": ["None", "なし"],

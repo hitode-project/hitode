@@ -84,6 +84,7 @@ impl StoredKeyBinding {
                     "hide" => SystemAction::Hide,
                     "kbd" => SystemAction::Kbd,
                     "radial" => SystemAction::Radial,
+                    "fine" => SystemAction::Fine,
                     _ => return None,
                 };
                 Some(KeyBinding::Sys(action))
@@ -177,7 +178,7 @@ pub struct StoredDevice {
 
 /// Raised when the built-in profiles change in a way saved configs adopt
 /// (see [`GamepadConfig::adopt_builtin_revisions`]).
-const BUILTIN_REV: u32 = 2;
+const BUILTIN_REV: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -277,7 +278,7 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
     adv.insert("l1".into(), vk(0x1b, "Esc"));
     adv.insert("r1".into(), vk_latch(0x11, "Ctrl"));
     adv.insert("l2".into(), sys("radial", "快捷轮盘"));
-    adv.insert("r2".into(), wheel(-1, "滚轮 ↓"));
+    adv.insert("r2".into(), sys("fine", "精细光标"));
     adv.insert("r3".into(), mouse("middle", "中键"));
     adv.insert("dpadUp".into(), vk(0x26, "↑"));
     adv.insert("dpadDown".into(), vk(0x28, "↓"));
@@ -361,7 +362,9 @@ impl GamepadConfig {
     /// missed, each only where it still holds the old default, so a user's
     /// own choice stays. Revision 1 moved from a cursor left stick and a
     /// wheel right stick to a four-way keys left stick and a cursor right
-    /// stick; revision 2 moved L2 from the wheel to the quick radial.
+    /// stick; revision 2 moved L2 from the wheel to the quick radial, and
+    /// revision 3 R2 from the wheel, which the left stick turns, to the fine
+    /// cursor.
     fn adopt_builtin_revisions(&mut self) {
         let base = builtin_profiles()
             .into_iter()
@@ -376,6 +379,16 @@ impl GamepadConfig {
             self.builtin_rev = BUILTIN_REV;
             return;
         };
+        // Rev 3: R2 slows the cursor, if it still turns the wheel down.
+        if rev < 3
+            && let Some(StoredButtonEntry {
+                binding: StoredKeyBinding::Wheel { notches: -1, .. },
+                latch: false,
+            }) = adv.bindings.get("r2")
+        {
+            adv.bindings
+                .insert("r2".into(), base.bindings["r2"].clone());
+        }
         // Rev 2: L2 holds the quick radial, if it still turns the wheel up.
         if rev < 2
             && let Some(StoredButtonEntry {
@@ -1029,6 +1042,27 @@ mod tests {
             let resolved = cfg.resolve_device_config("pad", None);
             assert_eq!(
                 resolved.profile.bindings[&GamepadButton::L2].binding,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn the_visual_novel_r2_slows_the_cursor_unless_rebound() {
+        for (r2, expected) in [
+            (wheel(-1, "滚轮 ↓"), KeyBinding::Sys(SystemAction::Fine)),
+            (vk(0x20, "Space"), KeyBinding::Vk(0x20)),
+        ] {
+            let mut cfg = GamepadConfig {
+                builtin_rev: 2,
+                ..Default::default()
+            };
+            let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+            adv.bindings.insert("r2".into(), r2);
+            cfg.normalize();
+            let resolved = cfg.resolve_device_config("pad", None);
+            assert_eq!(
+                resolved.profile.bindings[&GamepadButton::R2].binding,
                 expected
             );
         }

@@ -6,8 +6,12 @@ function cornerInset(radius: number, depth: number): number {
   return radius - Math.sqrt(radius * radius - d * d);
 }
 
-/** `radial` holds the quick radial open; only a controller button can bind it. */
-export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial";
+/**
+ * `radial` holds the quick radial open and `fine` slows the cursor while
+ * held; only a controller button can bind them (a pen shortcut may open the
+ * radial).
+ */
+export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine";
 export type MouseKeyButton = "left" | "middle" | "right";
 
 export type KeyBinding =

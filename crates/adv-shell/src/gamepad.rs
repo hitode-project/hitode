@@ -179,6 +179,9 @@ pub enum SystemAction {
     Kbd,
     /// Held: the quick radial, aimed by either stick ([`GamepadOutput::Radial`]).
     Radial,
+    /// Held: the cursor moves at [`FINE_CURSOR`] of its speed, for small
+    /// buttons.
+    Fine,
 }
 
 impl SystemAction {
@@ -188,6 +191,7 @@ impl SystemAction {
             Self::Hide => "hide",
             Self::Kbd => "kbd",
             Self::Radial => "radial",
+            Self::Fine => "fine",
         }
     }
 }
@@ -276,7 +280,11 @@ impl Default for GamepadProfile {
             KeyBinding::Sys(SystemAction::Radial),
             false,
         );
-        set(GamepadButton::R2, KeyBinding::Wheel(-1), false);
+        set(
+            GamepadButton::R2,
+            KeyBinding::Sys(SystemAction::Fine),
+            false,
+        );
         set(
             GamepadButton::R3,
             KeyBinding::Mouse(MouseButton::Middle),
@@ -365,6 +373,9 @@ const KEY_ON: f32 = 0.50;
 const KEY_OFF: f32 = 0.30;
 /// Holding time before a held wheel turns more than its first notch.
 const REPEAT_DELAY_SECS: f32 = 0.40;
+/// The cursor's speed while a [`SystemAction::Fine`] button is held.
+pub const FINE_CURSOR: f32 = 0.3;
+
 /// Canvas pixels per second at full deflection and `cursor_speed == 1.0`.
 const BASE_CURSOR_PX_PER_SEC: f32 = 580.0;
 /// Max scroll notches per second at full stick deflection.
@@ -442,6 +453,8 @@ struct DeviceState {
     right: StickState,
     /// The button holding the quick radial open.
     radial: Option<GamepadButton>,
+    /// Buttons held to slow the cursor ([`SystemAction::Fine`]).
+    fine: HashSet<GamepadButton>,
 }
 
 impl DeviceState {
@@ -646,11 +659,15 @@ impl GamepadEngine {
                     out.extend(self.on_stick(device_id, false, left.0, left.1, config));
                     out.extend(self.on_stick(device_id, true, right.0, right.1, config));
                 }
+                KeyBinding::Sys(SystemAction::Fine) => {
+                    state.fine.insert(button);
+                }
                 KeyBinding::Sys(action) => {
                     out.push(GamepadOutput::System(action));
                 }
             }
         } else {
+            state.fine.remove(&button);
             // Releasing a latched button leaves its hold active until the next press.
             if !state.latched.contains(&button)
                 && let Some(prev) = state.button_holds.remove(&button)
@@ -848,6 +865,11 @@ impl GamepadEngine {
         let mut total_notches = 0i32;
 
         for device in self.devices.values_mut() {
+            let fine = if device.fine.is_empty() {
+                1.0
+            } else {
+                FINE_CURSOR
+            };
             for stick in [&mut device.left, &mut device.right] {
                 match stick.role {
                     Some(StickRole::Cursor) => {
@@ -857,7 +879,8 @@ impl GamepadEngine {
                             // Gentle quadratic curve: precise near center, brisk at full tilt.
                             let curved = norm * norm;
                             let scale =
-                                BASE_CURSOR_PX_PER_SEC * stick.cursor_speed * dt * curved / mag;
+                                BASE_CURSOR_PX_PER_SEC * stick.cursor_speed * fine * dt * curved
+                                    / mag;
                             total_dx += stick.x * scale;
                             total_dy += stick.y * scale;
                         }
@@ -1047,6 +1070,33 @@ mod tests {
                 down: false
             }]
         );
+    }
+
+    #[test]
+    fn holding_the_fine_button_slows_the_cursor() {
+        let mut engine = GamepadEngine::new();
+        let mut cfg = DeviceConfig::default();
+        cfg.profile.right_stick = StickRole::Cursor;
+        let dx = |out: Vec<GamepadOutput>| match out[..] {
+            [GamepadOutput::MouseMove { dx, .. }] => dx,
+            ref other => panic!("expected one MouseMove, got {other:?}"),
+        };
+        engine.on_stick("p1", true, 1.0, 0.0, &cfg);
+        let full = dx(engine.tick(0.05));
+        // R2 slows it and emits nothing of its own.
+        assert!(
+            engine
+                .on_button("p1", GamepadButton::R2, true, &cfg)
+                .is_empty()
+        );
+        let slow = dx(engine.tick(0.05));
+        assert!((slow - full * FINE_CURSOR).abs() < 0.01);
+        assert!(
+            engine
+                .on_button("p1", GamepadButton::R2, false, &cfg)
+                .is_empty()
+        );
+        assert!((dx(engine.tick(0.05)) - full).abs() < 0.01);
     }
 
     #[test]

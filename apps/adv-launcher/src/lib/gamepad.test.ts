@@ -122,6 +122,20 @@ test("the visual novel L2 moves to the quick radial unless rebound", () => {
   }
 });
 
+test("the visual novel R2 slows the cursor unless rebound", () => {
+  for (const [r2, expected] of [
+    [{ kind: "wheel", notches: -1, label: "滚轮 ↓" }, "fine"],
+    [{ kind: "vk", vk: 0x20, label: "Space" }, undefined],
+  ] as const) {
+    const cfg = defaultGamepadConfig();
+    cfg.builtinRev = 2;
+    cfg.profiles.find((p) => p.id === "adv")!.bindings.r2 = { binding: r2, latch: false };
+    const adv = normalizeGamepadConfig(cfg).profiles.find((p) => p.id === "adv")!;
+    const binding = adv.bindings.r2!.binding;
+    assert.equal(binding.kind === "sys" ? binding.sys : undefined, expected);
+  }
+});
+
 test("isBuiltinModified sees a changed stick key binding", () => {
   const adv = defaultGamepadConfig().profiles.find((p) => p.id === "adv")!;
   adv.bindings.lsDown = { binding: { kind: "vk", vk: 0x0d, label: "Enter" }, latch: false };
