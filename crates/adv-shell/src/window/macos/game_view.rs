@@ -132,9 +132,16 @@ impl GameView {
                 std::ptr::from_ref(self).cast::<()>(),
             )
         });
-        if !already {
-            window.makeFirstResponder(Some(self));
+        if already {
+            return;
         }
+        if let Some(parent) = unsafe { self.superview() }
+            && let Some(container) = parent.downcast_ref::<GameContainer>()
+            && container.overlay_wants_keyboard()
+        {
+            return;
+        }
+        window.makeFirstResponder(Some(self));
     }
     pub(crate) fn clear_control_latch(&self) {
         let mut input = self.ivars().borrow_mut();
@@ -599,13 +606,13 @@ impl Hub {
     }
 }
 
-const MODIFIER_KEYS: [(u16, usize, NSEventModifierFlags); 6] = [
-    (0x38, LEFT_SHIFT, NSEventModifierFlags::Shift),
-    (0x3c, RIGHT_SHIFT, NSEventModifierFlags::Shift),
-    (0x3b, LEFT_CONTROL, NSEventModifierFlags::Control),
-    (0x3e, RIGHT_CONTROL, NSEventModifierFlags::Control),
-    (0x3a, LEFT_ALT, NSEventModifierFlags::Option),
-    (0x3d, RIGHT_ALT, NSEventModifierFlags::Option),
+const MODIFIER_KEYS: [(u16, usize); 6] = [
+    (0x38, LEFT_SHIFT),
+    (0x3c, RIGHT_SHIFT),
+    (0x3b, LEFT_CONTROL),
+    (0x3e, RIGHT_CONTROL),
+    (0x3a, LEFT_ALT),
+    (0x3d, RIGHT_ALT),
 ];
 const TRACKED_MODIFIERS: usize =
     LEFT_SHIFT | RIGHT_SHIFT | LEFT_CONTROL | RIGHT_CONTROL | LEFT_ALT | RIGHT_ALT;
@@ -624,44 +631,22 @@ fn modifier_bit(code: u16) -> Option<usize> {
 }
 
 impl Input {
-    fn release_modifier_bit(&mut self, code: u16, bit: usize) {
-        if self.modifiers & bit == 0 {
-            return;
-        }
-        self.modifiers &= !bit;
-        if self.toggle_control && matches!(bit, LEFT_CONTROL | RIGHT_CONTROL) {
-            return;
-        }
-        if let Some(key) = keys::key(code) {
-            let alt = self.modifiers & (LEFT_ALT | RIGHT_ALT) != 0
-                && self.modifiers & (LEFT_CONTROL | RIGHT_CONTROL) == 0;
-            let (message, wparam, lparam) = keys::message(key, false, false, alt);
-            self.hub.push(Event::Input {
-                message,
-                wparam,
-                lparam,
-            });
-        }
-    }
-
     /// Releases every modifier currently believed held by the guest (e.g. when a
     /// host `Command` shortcut or focus loss interrupts modifier key-up).
     fn release_modifiers(&mut self) {
-        for &(code, bit, _) in &MODIFIER_KEYS {
-            self.release_modifier_bit(code, bit);
-        }
+        self.reconcile_modifiers(NSEventModifierFlags::empty(), None);
     }
 
     /// Reconciles tracked modifiers against the live AppKit flags on an incoming
     /// event so a key-up eaten by a global grab (such as a screenshot overlay)
     /// never leaves Shift/Ctrl/Alt stuck down in the guest.
     fn reconcile_modifiers(&mut self, flags: NSEventModifierFlags, skip_code: Option<u16>) {
-        for &(code, bit, mask) in &MODIFIER_KEYS {
-            if skip_code == Some(code) {
-                continue;
-            }
-            if self.modifiers & bit != 0 && !flags.contains(mask) {
-                self.release_modifier_bit(code, bit);
+        // The aggregate flags stay set when the opposite side is held.
+        let released = self.modifiers & !flags.0;
+        for &(code, bit) in &MODIFIER_KEYS {
+            if skip_code != Some(code) && released & bit != 0 {
+                self.modifiers &= !bit;
+                self.modifier(code, self.modifiers, bit);
             }
         }
     }
@@ -709,8 +694,6 @@ impl Input {
                 if flags.contains(NSEventModifierFlags::Command) {
                     if in_main && self.hub.main_enabled.get() {
                         self.release_modifiers();
-                    } else {
-                        self.modifiers &= !TRACKED_MODIFIERS;
                     }
                     self.modifiers = (self.modifiers & !CAPS_LOCK) | (raw & CAPS_LOCK);
                     return true;
