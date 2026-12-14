@@ -161,6 +161,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             factory,
             surface: 0,
             front: None,
+            flip_front: None,
             parameters: D3DPRESENT_PARAMETERS::default(),
             creator: 0,
             preserve_fpu: true,

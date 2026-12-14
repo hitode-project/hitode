@@ -145,6 +145,9 @@ struct Device {
     surface: u32,
     /// Shared surface-store identity, owned exclusively by this device.
     front: Option<u32>,
+    /// The front of the FLIP queue has back-buffer dimensions, even when
+    /// a rectangle Present composes a differently sized window surface.
+    flip_front: Option<u32>,
     parameters: D3DPRESENT_PARAMETERS,
     creator: u32,
     preserve_fpu: bool,
@@ -813,6 +816,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         }
         let _ = (provider.remove)(env.ext, env.cpu, device.surface);
         presentation::release(env, device.front);
+        presentation::release(env, device.flip_front);
         if let Some(released) = com(env).release_identity(&mut env.sys.objects, device.factory)
             && let Some(factory) = released.destroyed
         {
@@ -1358,6 +1362,7 @@ fn create_device_from(
         factory,
         surface,
         front: None,
+        flip_front: None,
         parameters: normalized,
         creator: env.context,
         preserve_fpu: flags & 2 != 0,
@@ -1534,6 +1539,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     let old_depth = d.depth_stencil;
     let old_texture = d.hot.borrow().texture;
     let old_front = d.front;
+    let old_flip_front = d.flip_front;
     let device_id = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
@@ -1640,6 +1646,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     if let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.sys.objects, device_id) {
         d.parameters = normalized;
         d.front = None;
+        d.flip_front = None;
         d.back_buffer = Some(new_buffer);
         d.extra_back_buffers = new_extra_buffers;
         d.depth_stencil = new_depth;
@@ -1659,6 +1666,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     depth::release_binding(env, old_depth);
     depth::refresh_zbias(env, device_id);
     presentation::release(env, old_front);
+    presentation::release(env, old_flip_front);
     buffers::reset_bindings(env, device_id);
     shaders::reset_bindings(env, device_id);
     targets::reset_binding(env, device_id);
@@ -2126,8 +2134,8 @@ fn present(
         return Outcome::Return(INVALID);
     }
     let surface = d.surface;
-    let visible_surface = if copy.is_some() {
-        d.front.unwrap_or(surface)
+    let visible_surface = if copy.is_some() || parameters.SwapEffect == 2 {
+        d.front.or(d.flip_front).unwrap_or(surface)
     } else {
         surface
     };

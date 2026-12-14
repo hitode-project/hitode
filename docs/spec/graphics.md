@@ -189,7 +189,7 @@ Damage is unknown when a Flip frame does not begin by overwriting its whole targ
 
 ### GFX-D3D9-2 Flip presentation
 
-**Rule**: `CreateDevice` MUST accept FLIP and DISCARD for the implemented windowed swap chain, and COPY only when its profile is installed. `Present` MUST publish the current back buffer unchanged and accept the configured device window as its windowed destination override.
+**Rule**: `CreateDevice` MUST accept FLIP and DISCARD for the implemented windowed swap chain, and COPY only when its profile is installed. A successful FLIP `Present` MUST rotate the front and back buffers while preserving back-buffer COM identities. Windowed `Present` MUST accept only the configured window as a destination override, even when both rectangles are null.
 **Verification**: Test
 **Basis**: Microsoft `D3DSWAPEFFECT` enumeration guarantees that FLIP rotates the front/back queue while preserving presented back-buffer contents.
 

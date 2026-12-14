@@ -295,7 +295,6 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_reject_stretch_or_an
         ),
         Err(INVALID)
     );
-    // Windowed FLIP and DISCARD preserve their back buffers after publishing.
     for effect in [1, 2] {
         let flip = D3DPRESENT_PARAMETERS {
             SwapEffect: effect,
@@ -311,6 +310,17 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_reject_stretch_or_an
                 GuestPtr::new(0)
             ),
             Ok(())
+        );
+        assert_eq!(
+            validate(
+                &mut env,
+                flip,
+                GuestPtr::new(0),
+                GuestPtr::new(0),
+                0x9999,
+                GuestPtr::new(0)
+            ),
+            Err(UNAVAILABLE)
         );
         assert_eq!(
             validate(&mut env, flip, full, full, 0, GuestPtr::new(region.addr())),
@@ -535,7 +545,7 @@ fn install_surfaces(env: &mut Env<'_>) {
 
 // spec: GFX-D3D9-2
 #[test]
-fn flip_create_and_present_preserve_backbuffer_contents() {
+fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
@@ -550,6 +560,7 @@ fn flip_create_and_present_preserve_backbuffer_contents() {
         &mut env,
         D3DPRESENT_PARAMETERS {
             SwapEffect: 2,
+            BackBufferCount: 2,
             ..parameters()
         },
     );
@@ -569,42 +580,87 @@ fn flip_create_and_present_preserve_backbuffer_contents() {
     ));
     let pointer = output.read(env.cpu).unwrap();
     assert_eq!(device(&env, pointer).unwrap().parameters.SwapEffect, 2);
-    let surface = device(&env, pointer).unwrap().surface;
-    let target = env.ext.get::<Surfaces>().targets[&surface].clone();
-    let expected = (0..16 * 12)
-        .flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255])
-        .collect::<Vec<_>>();
-    env.ext
-        .get_mut::<State>()
-        .gpu
-        .as_mut()
-        .unwrap()
-        .upload(
-            &target.image,
-            adv_device::surface::Rect {
-                x: 0,
-                y: 0,
-                w: 16,
-                h: 12,
+    let back = |env: &Env<'_>, index| {
+        let id = device(env, pointer).unwrap().back_buffer_at(index).unwrap();
+        let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+            unreachable!()
+        };
+        (
+            id,
+            env.ext.get::<Surfaces>().targets[&r.surface.unwrap()].clone(),
+        )
+    };
+    let (first, a) = back(&env, 0);
+    let (second, b) = back(&env, 1);
+    let gpu = env.ext.get_mut::<State>().gpu.as_mut().unwrap();
+    gpu.clear(&a, Some([1.0, 0.0, 0.0, 1.0]), None).unwrap();
+    gpu.clear(&b, Some([0.0, 1.0, 0.0, 1.0]), None).unwrap();
+    let red = pixels(&mut env, &a.image);
+    let green = pixels(&mut env, &b.image);
+    assert_ne!(red, green);
+    let show = |env: &mut Env<'_>| {
+        assert!(matches!(
+            present(
+                env,
+                GuestPtr::new(pointer),
+                GuestPtr::new(0),
+                GuestPtr::new(0),
+                Handle(0x7788),
+                GuestPtr::new(0),
+            ),
+            Outcome::Return(0)
+        ));
+    };
+    for (index, expected) in [&red, &green].into_iter().enumerate() {
+        show(&mut env);
+        let snapshot = env.ext.get::<Surfaces>().frames[index].clone();
+        assert_eq!(&frame_pixels(&mut env, &snapshot), expected);
+        assert_eq!(back(&env, 0).0, first);
+        assert_eq!(back(&env, 1).0, second);
+        if index == 0 {
+            let next = back(&env, 0).1;
+            assert_eq!(pixels(&mut env, &next.image), green);
+        }
+    }
+    let recycled = back(&env, 1).1;
+    assert_eq!(pixels(&mut env, &recycled.image), red);
+
+    // With one back buffer, drawing the next frame must leave the front intact.
+    input
+        .write(
+            env.cpu,
+            D3DPRESENT_PARAMETERS {
+                SwapEffect: 2,
+                ..parameters()
             },
-            64,
-            &expected,
         )
         .unwrap();
     assert!(matches!(
-        present(
-            &mut env,
-            GuestPtr::new(pointer),
-            GuestPtr::new(0),
-            GuestPtr::new(0),
-            Handle(0),
-            GuestPtr::new(0),
-        ),
+        reset(&mut env, GuestPtr::new(pointer), input),
         Outcome::Return(0)
     ));
-    assert_eq!(pixels(&mut env, &target.image), expected);
-    let snapshot = env.ext.get::<Surfaces>().frames[0].clone();
-    assert_eq!(frame_pixels(&mut env, &snapshot), expected);
+    assert_eq!(env.ext.get::<Surfaces>().targets.len(), 1);
+    for color in [0xffff0000, 0xff00ff00] {
+        assert!(matches!(
+            super::super::clear(
+                &mut env,
+                GuestPtr::new(pointer),
+                0,
+                GuestPtr::new(0),
+                1,
+                color,
+                1.0,
+                0
+            ),
+            Outcome::Return(0)
+        ));
+        show(&mut env);
+    }
+    let recycled = back(&env, 0).1;
+    assert_eq!(pixels(&mut env, &recycled.image), red);
+    let front = device(&env, pointer).unwrap().flip_front.unwrap();
+    let image = env.ext.get::<Surfaces>().targets[&front].image.clone();
+    assert_eq!(pixels(&mut env, &image), green);
 }
 
 #[test]

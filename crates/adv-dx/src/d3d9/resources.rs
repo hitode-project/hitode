@@ -527,6 +527,9 @@ pub(super) fn extra_back_buffers(
     let provider = env.ext.get::<State>().provider;
     for _ in 0..count {
         let target = match env.ext.get::<State>().gpu.as_ref() {
+            Some(gpu) if p.SwapEffect == 2 => {
+                gpu.presentation_target(p.BackBufferWidth, p.BackBufferHeight, false)
+            }
             Some(gpu) => gpu.target(p.BackBufferWidth, p.BackBufferHeight, false),
             None => return Err(UNAVAILABLE),
         };
