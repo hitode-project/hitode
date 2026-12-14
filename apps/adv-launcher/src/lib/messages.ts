@@ -686,10 +686,6 @@ export const messages: Record<string, [string, string]> = {
   "精细光标": ["Fine cursor", "カーソル微調整"],
   "截图": ["Screenshot", "スクリーンショット"],
   "快捷轮盘与触控笔": ["Quick wheel & pen", "クイックホイールとペン"],
-  "所有游戏共用这一份；在游戏的暂停菜单里可以给单个游戏另设。": [
-    "Every game shares these; a game can have its own from its pause menu.",
-    "すべてのゲームで共通です。ゲームごとの設定は一時停止メニューから行えます。",
-  ],
   "，截图 {0}": [", screenshots {0}", "、スクリーンショット {0}"],
   "打开截图文件夹": ["Open screenshot folder", "スクリーンショットのフォルダを開く"],
   "{0} 张": ["{0} shots", "{0} 枚"],
@@ -704,9 +700,9 @@ export const messages: Record<string, [string, string]> = {
     "設定でオフにしたジェスチャは動作しません。",
   ],
   "S Pen 隔空操作": ["S Pen Air actions", "S Pen エアアクション"],
-  "首次使用请在 设置 › 高级功能 › S Pen › 隔空操作 › 应用操作 中打开 Hitode。": [
-    "Before the first use, turn on Hitode in Settings › Advanced features › S Pen › Air actions › App actions.",
-    "初めて使う前に、設定 › 便利な機能 › S Pen › エアアクション › アプリアクション で Hitode をオンにしてください。",
+  "S Pen 有隔空操作时可用。首次使用请在 设置 › 高级功能 › S Pen › 隔空操作 › 应用操作 中打开 Hitode。": [
+    "Works with an S Pen that has Air actions. Before the first use, turn on Hitode in Settings › Advanced features › S Pen › Air actions › App actions.",
+    "エアアクションに対応した S Pen で使えます。初めて使う前に、設定 › 便利な機能 › S Pen › エアアクション › アプリアクション で Hitode をオンにしてください。",
   ],
   "单击": ["Click", "クリック"],
   "上挥": ["Swipe up", "上にスワイプ"],

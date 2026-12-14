@@ -1,9 +1,9 @@
 import { device } from "./device.svelte";
 import { gamepad } from "./gamepad.svelte";
 
-/** Whether this device has pen shortcuts to set: Apple Pencil on iOS, S Pen air actions on a Samsung. */
+/** Whether this device has pen shortcuts to set: Apple Pencil on an iPad, S Pen air actions on a Samsung with an S Pen. */
 export function hasPenShortcuts(): boolean {
-  return device.platform === "ios" || device.penAirActions;
+  return device.pencilShortcuts || device.penAirActions;
 }
 
 /** The title of Settings' quick radial page, naming the pen where there is one. */

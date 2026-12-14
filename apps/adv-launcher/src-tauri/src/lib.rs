@@ -64,8 +64,10 @@ struct HostInfo {
     version: &'static str,
     /// A native game view is attached under the webview.
     game_view: bool,
-    /// A Samsung device, whose Bluetooth S Pen can send air actions.
+    /// A Samsung device with an S Pen, which may send air actions.
     pen_air_actions: bool,
+    /// An iPad, where Apple Pencil can double tap and squeeze.
+    pencil_shortcuts: bool,
 }
 
 #[tauri::command]
@@ -79,9 +81,13 @@ fn host_info() -> HostInfo {
             target_os = "ios"
         )),
         #[cfg(target_os = "android")]
-        pen_air_actions: android::is_samsung(),
+        pen_air_actions: android::has_spen(),
         #[cfg(not(target_os = "android"))]
         pen_air_actions: false,
+        #[cfg(target_os = "ios")]
+        pencil_shortcuts: game::is_ipad(),
+        #[cfg(not(target_os = "ios"))]
+        pencil_shortcuts: false,
     }
 }
 

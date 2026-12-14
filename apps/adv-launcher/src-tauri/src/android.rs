@@ -399,9 +399,9 @@ async fn call_activity(
         .map_err(|e| e.to_string())?
 }
 
-/// Whether the device is a Samsung, whose Bluetooth S Pen can send air
-/// actions: the pause menu offers them only there.
-pub(crate) fn is_samsung() -> bool {
+/// Whether the device has an S Pen, whose Bluetooth kind can send air
+/// actions: Settings and the pause menu offer them only there.
+pub(crate) fn has_spen() -> bool {
     let activity = ACTIVITY.lock().unwrap();
     let Some((vm, activity)) = activity.as_ref() else {
         return false;
@@ -410,13 +410,13 @@ pub(crate) fn is_samsung() -> bool {
         return false;
     };
     match env
-        .call_method(activity, "isSamsung", "()Z", &[])
+        .call_method(activity, "hasSpen", "()Z", &[])
         .and_then(|v| v.z())
     {
         Ok(samsung) => samsung,
         Err(error) => {
-            log::error!("isSamsung: {error}");
-            clear_jni_exception(&mut env, "isSamsung");
+            log::error!("hasSpen: {error}");
+            clear_jni_exception(&mut env, "hasSpen");
             false
         }
     }

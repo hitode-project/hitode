@@ -28,7 +28,6 @@
       {/if}
       {#if !(device.phone && picking)}
         <h1>{t(radialPageTitle())}</h1>
-        <p class="sub">{t("所有游戏共用这一份；在游戏的暂停菜单里可以给单个游戏另设。")}</p>
       {/if}
       <RadialEditor onpickingchange={(v) => (picking = v)} />
     </div>
@@ -83,11 +82,6 @@
     line-height: 1.25;
     font-weight: 600;
     letter-spacing: -0.01em;
-  }
-  .sub {
-    margin: -12px 0 20px;
-    font-size: 13px;
-    color: var(--fg3);
   }
   .phone h1 {
     font-size: 26px;

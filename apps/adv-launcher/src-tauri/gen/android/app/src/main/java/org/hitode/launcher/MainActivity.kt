@@ -555,8 +555,11 @@ class MainActivity : TauriActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    /** The device is a Samsung, whose Bluetooth S Pen can send air actions. */
-    fun isSamsung(): Boolean = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
+    /**
+     * The device has an S Pen (Samsung's `spen_usp` feature). A Bluetooth one can
+     * send air actions; the feature does not tell whether this one can.
+     */
+    fun hasSpen(): Boolean = packageManager.hasSystemFeature("com.sec.feature.spen_usp")
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val tracked = trackedGamepads[event.deviceId]

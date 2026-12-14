@@ -139,11 +139,32 @@ pub fn prepare_jit() {
     }
 }
 
-/// Reads `UIDevice.currentDevice.name` on the main thread for default sync identity naming.
+/// The device is an iPad, the only kind with Apple Pencil's double tap and
+/// squeeze; read once on the main thread by [`sync_ios_device_name`].
+static IPAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device is an iPad, for the pause menu's Pencil shortcuts.
+pub fn is_ipad() -> bool {
+    IPAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reads `UIDevice.currentDevice.name` on the main thread for default sync
+/// identity naming, and whether the device is an iPad.
 fn sync_ios_device_name() {
     if MainThreadMarker::new().is_none() {
         return;
     }
+    /// `UIUserInterfaceIdiomPad`.
+    const IDIOM_PAD: isize = 1;
+    let idiom: isize = unsafe {
+        let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
+        if device.is_null() {
+            0
+        } else {
+            msg_send![device, userInterfaceIdiom]
+        }
+    };
+    IPAD.store(idiom == IDIOM_PAD, std::sync::atomic::Ordering::Relaxed);
     let name: Option<Retained<NSString>> = unsafe {
         let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
         if device.is_null() {

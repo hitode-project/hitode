@@ -63,11 +63,11 @@
   ];
   const penGroups = $derived(
     [
-      device.platform === "ios" && { title: "Apple Pencil", rows: PENCIL_ROWS, note: "在系统设置里关闭的手势不起作用。" },
+      device.pencilShortcuts && { title: "Apple Pencil", rows: PENCIL_ROWS, note: "在系统设置里关闭的手势不起作用。" },
       device.penAirActions && {
         title: "S Pen 隔空操作",
         rows: AIR_ROWS,
-        note: "首次使用请在 设置 › 高级功能 › S Pen › 隔空操作 › 应用操作 中打开 Hitode。",
+        note: "S Pen 有隔空操作时可用。首次使用请在 设置 › 高级功能 › S Pen › 隔空操作 › 应用操作 中打开 Hitode。",
       },
     ].filter((group) => group !== false),
   );
