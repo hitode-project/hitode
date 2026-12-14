@@ -417,6 +417,33 @@ pub(crate) fn is_samsung() -> bool {
     }
 }
 
+/// Adds the PNG at `path` to the gallery as `name`, in Pictures/Hitode.
+/// Blocks on MediaStore, so it runs off the UI thread.
+pub(crate) fn save_screenshot(path: &std::path::Path, name: &str) -> Result<(), String> {
+    let activity = ACTIVITY.lock().unwrap();
+    let (vm, activity) = activity.as_ref().ok_or("no activity")?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let saved = (|| {
+        let path = env.new_string(path.to_string_lossy())?;
+        let name = env.new_string(name)?;
+        env.call_method(
+            activity,
+            "saveScreenshot",
+            "(Ljava/lang/String;Ljava/lang/String;)Z",
+            &[JValue::Object(&path), JValue::Object(&name)],
+        )?
+        .z()
+    })();
+    match saved {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("the gallery refused the screenshot".into()),
+        Err(error) => {
+            clear_jni_exception(&mut env, "saveScreenshot");
+            Err(error.to_string())
+        }
+    }
+}
+
 /// Shows the trackpad cursor at a point of the game surface, in pixels, or
 /// hides it. Runs on the UI thread, which the JVM already attached.
 pub(crate) fn set_cursor(point: Option<(f32, f32)>, style: adv_shell::mobile::CursorStyle) {

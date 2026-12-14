@@ -451,6 +451,42 @@
     savePrefs();
   }
 
+  /** Where the last screenshot went, or why it failed; `key` restarts the fade. */
+  let shotNotice = $state<{ text: string; key: number } | null>(null);
+  let shotSeq = 0;
+  let shooting = false;
+  const SHOT_SAVED: Record<string, string> = {
+    macos: "截图已存到“图片/Hitode”",
+    ios: "截图已存到照片",
+    android: "截图已存到相册的 Hitode",
+  };
+
+  /** Saves the game's frame, without the overlay, where the platform keeps pictures. */
+  async function takeScreenshot() {
+    if (shooting) return;
+    shooting = true;
+    let text: string;
+    try {
+      await call("game_screenshot", { title: game?.title ?? "" }, null);
+      text = t(SHOT_SAVED[device.platform] ?? "截图已保存");
+      void call("haptic_tick", {}, null).catch(() => {});
+    } catch (error) {
+      text = `${t("截图失败")}: ${String(error)}`;
+    } finally {
+      shooting = false;
+    }
+    shotNotice = { text, key: ++shotSeq };
+  }
+
+  $effect(() => {
+    const notice = shotNotice;
+    if (!notice) return;
+    const timer = setTimeout(() => {
+      if (shotNotice === notice) shotNotice = null;
+    }, 2400);
+    return () => clearTimeout(timer);
+  });
+
   function openReport() {
     runs.pauseAfterReport = gameId;
     nav.go({ name: "report", gameId });
@@ -518,6 +554,7 @@
       if (action === "menu") togglePause(false);
       else if (action === "kbd") openTextBar();
       else if (action === "hide") toggleHideControls();
+      else if (action === "shot") void takeScreenshot();
     });
     // Losing the last controller mid-play pauses, unless something is open.
     const stopGamepadLost = onHostEvent("gamepad_lost", () => {
@@ -959,6 +996,10 @@
                 <Icon name="radial" size={15} />
                 <span>{t("快捷轮盘")}</span>
               </button>
+              <button class="atile" onclick={() => void takeScreenshot()}>
+                <Icon name="camera" size={15} />
+                <span>{t("截图")}</span>
+              </button>
               <button class="atile" onclick={openFrameEditor}>
                 <Icon name="frame" size={15} />
                 <span>{t("调整画面比例")}</span>
@@ -997,6 +1038,10 @@
               <button class="qrow" onclick={openTextBar}>
                 <span>{t("输入文字…")}</span>
                 <span class="end"><Icon name="keyboard" /></span>
+              </button>
+              <button class="qrow" onclick={() => void takeScreenshot()}>
+                <span>{t("截图")}</span>
+                <span class="end"><Icon name="camera" /></span>
               </button>
               <button class="qrow" onclick={openReport}>{t("报告问题…")}</button>
               {#if canReveal() && game}
@@ -1174,6 +1219,7 @@
       ontogglemenu={() => togglePause(false)}
       onkeyboard={openTextBar}
       onhide={toggleHideControls}
+      onscreenshot={() => void takeScreenshot()}
     />
   {/if}
 
@@ -1234,6 +1280,12 @@
       <!-- With the controls gone, the radial is the way to their keys. -->
       <span>{t("双指长按呼出快捷轮盘")}</span>
     </div>
+  {/if}
+
+  {#if shotNotice}
+    {#key shotNotice.key}
+      <div class="shot-notice over fade" role="status" aria-live="polite" {@attach shown}>{shotNotice.text}</div>
+    {/key}
   {/if}
 
   {#if backHint}
@@ -1927,6 +1979,24 @@
   .text-key:focus-visible {
     outline: 2px solid #8fb0f5;
     outline-offset: 2px;
+  }
+  .shot-notice {
+    position: absolute;
+    left: 50%;
+    top: max(14px, var(--safe-top));
+    z-index: 30;
+    transform: translateX(-50%);
+    max-width: calc(100% - 32px);
+    padding: 7px 14px;
+    border-radius: 16px;
+    background: rgba(20, 20, 22, 0.78);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 12px;
+    text-align: center;
+    pointer-events: none;
   }
   .recall-hint {
     position: absolute;

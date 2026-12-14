@@ -85,6 +85,7 @@ impl StoredKeyBinding {
                     "kbd" => SystemAction::Kbd,
                     "radial" => SystemAction::Radial,
                     "fine" => SystemAction::Fine,
+                    "shot" => SystemAction::Shot,
                     _ => return None,
                 };
                 Some(KeyBinding::Sys(action))

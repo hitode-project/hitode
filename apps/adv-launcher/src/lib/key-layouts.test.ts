@@ -181,6 +181,17 @@ test("Pencil shortcuts default to a right click and the radial, and keep an empt
   assert.equal(normalizeStoredKeyLayouts({ radial: [radial] }).radial[0], null);
 });
 
+test("the radial and pen shortcuts can take a screenshot, on-screen keys cannot", () => {
+  const shot = { binding: { kind: "sys", sys: "shot", label: "截图" }, latch: false };
+  assert.deepEqual(defaultRadialSlots()[1], shot);
+  const stored = normalizeStoredKeyLayouts({ radial: [shot], pen: { tap: shot } });
+  assert.deepEqual(stored.radial[0], shot);
+  assert.deepEqual(stored.pen.tap, shot);
+  const key = { id: "k", type: "key", rx: 0.5, ry: 0.5, scale: 1, latch: false, binding: shot.binding };
+  const keys = normalizeStoredKeyLayouts({ profiles: [{ id: "p", name: "P", items: [key] }] });
+  assert.deepEqual(keys.profiles.find((p) => p.id === "p")?.items, []);
+});
+
 test("S Pen air actions ship the planned defaults and a game can keep its own", () => {
   const pen = defaultPenShortcuts();
   assert.equal(pen["air-click"]?.binding.label, "Enter");

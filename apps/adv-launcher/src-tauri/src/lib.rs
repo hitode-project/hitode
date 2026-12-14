@@ -42,6 +42,8 @@ mod save_archive;
 mod save_sets;
 mod save_sync;
 mod saves;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios", test))]
+mod screenshot;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
 mod sync_cloud;
@@ -192,6 +194,7 @@ pub fn run() {
                 start_game,
                 game::pause_game,
                 game::change_disc,
+                game::game_screenshot,
                 play::script_input,
                 game::set_game_filter,
                 stop_game,
@@ -427,6 +430,7 @@ pub fn run() {
         stop_game,
         game::pause_game,
         game::change_disc,
+        game::game_screenshot,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,
@@ -564,6 +568,7 @@ pub fn run() {
         stop_game,
         game::pause_game,
         game::change_disc,
+        game::game_screenshot,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,

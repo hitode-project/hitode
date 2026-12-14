@@ -3,6 +3,7 @@
   import Icon from "./Icon.svelte";
   import {
     KEY_CATALOG,
+    SHOT_BINDING,
     bindingCanLatch,
     bindingEquals,
     type KeyBinding,
@@ -10,22 +11,24 @@
   } from "../lib/key-layouts";
   import { CATEGORY_TABS, findKeyCategory, type ButtonGlyph, type GamepadButtonEntry } from "../lib/gamepad";
 
-  /** What a controller button can bind: every key, plus holding the quick radial. */
-  const GAMEPAD_KEY_CATALOG: Record<KeyCategory, KeyBinding[]> = {
-    ...KEY_CATALOG,
-    system: [
-      ...KEY_CATALOG.system.filter((b) => b.kind === "sys"),
-      { kind: "sys", sys: "radial", label: "快捷轮盘" },
-      { kind: "sys", sys: "fine", label: "精细光标" },
-      ...KEY_CATALOG.system.filter((b) => b.kind !== "sys"),
-    ],
-  };
+  const RADIAL: KeyBinding = { kind: "sys", sys: "radial", label: "快捷轮盘" };
+  const FINE: KeyBinding = { kind: "sys", sys: "fine", label: "精细光标" };
+  /**
+   * The launcher actions each kind of control can bind beyond the on-screen
+   * keys' (key-layouts.ts `validBinding`): a radial slot cannot hold the
+   * radial, and only a controller has a cursor to slow.
+   */
+  const EXTRA_ACTIONS = {
+    gamepad: [SHOT_BINDING, RADIAL, FINE],
+    radial: [SHOT_BINDING],
+    pen: [SHOT_BINDING, RADIAL],
+  } satisfies Record<string, KeyBinding[]>;
 
   let {
     glyph,
     entry,
     inline = false,
-    allowRadial = true,
+    actions = "gamepad",
     backLabel = "返回",
     onpick,
     onlatch,
@@ -35,8 +38,8 @@
     glyph: ButtonGlyph;
     entry: GamepadButtonEntry | undefined;
     inline?: boolean;
-    /** Offer holding the quick radial; a slot of the radial itself cannot. */
-    allowRadial?: boolean;
+    /** Which control is being bound, for the launcher actions it can take. */
+    actions?: keyof typeof EXTRA_ACTIONS;
     backLabel?: string;
     onpick: (binding: KeyBinding) => void;
     onlatch: (latch: boolean) => void;
@@ -44,7 +47,14 @@
     onclose: () => void;
   } = $props();
 
-  const catalog = $derived(allowRadial ? GAMEPAD_KEY_CATALOG : KEY_CATALOG);
+  const catalog = $derived<Record<KeyCategory, KeyBinding[]>>({
+    ...KEY_CATALOG,
+    system: [
+      ...KEY_CATALOG.system.filter((b) => b.kind === "sys"),
+      ...EXTRA_ACTIONS[actions],
+      ...KEY_CATALOG.system.filter((b) => b.kind !== "sys"),
+    ],
+  });
 
   let activeTab = $state<KeyCategory>("common");
   let dialogEl = $state<HTMLDialogElement | null>(null);

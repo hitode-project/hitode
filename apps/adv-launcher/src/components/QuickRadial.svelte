@@ -43,8 +43,10 @@
     ontogglemenu: () => void;
     onkeyboard: () => void;
     onhide: () => void;
+    /** Saves a screenshot of the game. */
+    onscreenshot: () => void;
   }
-  let { gameId, layout, blocked, paused, onmenu, ontogglemenu, onkeyboard, onhide }: Props = $props();
+  let { gameId, layout, blocked, paused, onmenu, ontogglemenu, onkeyboard, onhide, onscreenshot }: Props = $props();
 
   interface RadialEvent {
     phase: "open" | "aim" | "release" | "cancel";
@@ -159,6 +161,7 @@
       if (b.sys === "menu") onmenu();
       else if (b.sys === "kbd") onkeyboard();
       else if (b.sys === "hide") onhide();
+      else if (b.sys === "shot") onscreenshot();
     } else if (slot.latch) {
       const key = lockKey(b);
       const locked = Boolean(locks[key]);

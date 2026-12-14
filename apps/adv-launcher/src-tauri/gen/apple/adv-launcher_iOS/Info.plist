@@ -33,6 +33,8 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect on the local network for LocalDevVPN JIT and LAN save sync.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save screenshots of your games to Photos.</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

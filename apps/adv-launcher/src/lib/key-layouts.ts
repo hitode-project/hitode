@@ -9,9 +9,13 @@ function cornerInset(radius: number, depth: number): number {
 /**
  * `radial` holds the quick radial open and `fine` slows the cursor while
  * held; only a controller button can bind them (a pen shortcut may open the
- * radial).
+ * radial). `shot` saves a screenshot of the game; the quick radial, a pen
+ * shortcut and a controller button can bind it, not an on-screen key.
  */
-export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine";
+export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine" | "shot";
+
+/** The screenshot action, as the quick radial and the key pickers offer it. */
+export const SHOT_BINDING: KeyBinding = { kind: "sys", sys: "shot", label: "截图" };
 export type MouseKeyButton = "left" | "middle" | "right";
 
 export type KeyBinding =
@@ -128,7 +132,7 @@ export function defaultPenShortcuts(): PenShortcuts {
 
 function normalizePenShortcut(raw: unknown): RadialSlot | null {
   if (!raw || typeof raw !== "object") return null;
-  const binding = validBinding((raw as Record<string, unknown>).binding, true);
+  const binding = validBinding((raw as Record<string, unknown>).binding, ["radial", "shot"]);
   if (!binding) return null;
   return { binding, latch: Boolean((raw as Record<string, unknown>).latch) && bindingCanLatch(binding) };
 }
@@ -144,14 +148,13 @@ export function normalizePenShortcuts(raw: unknown): PenShortcuts {
 }
 
 /**
- * The quick radial as shipped: the wheel up, a locking Ctrl to skip, the
- * pause menu, Esc and showing or hiding the controls. ↗ waits for the
- * screenshot action.
+ * The quick radial as shipped: the wheel up, a screenshot, a locking Ctrl
+ * to skip, the pause menu, Esc and showing or hiding the controls.
  */
 export function defaultRadialSlots(): RadialSlots {
   return [
     { binding: { kind: "wheel", notches: 1, label: "滚轮 ↑" }, latch: false },
-    null,
+    { binding: SHOT_BINDING, latch: false },
     { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true },
     null,
     { binding: { kind: "sys", sys: "menu", label: "菜单" }, latch: false },
@@ -166,7 +169,7 @@ export function normalizeRadialSlots(raw: unknown): RadialSlots | null {
   return Array.from({ length: 8 }, (_, i) => {
     const entry: unknown = raw[i];
     if (!entry || typeof entry !== "object") return null;
-    const binding = validBinding((entry as Record<string, unknown>).binding);
+    const binding = validBinding((entry as Record<string, unknown>).binding, ["shot"]);
     if (!binding) return null;
     return { binding, latch: Boolean((entry as Record<string, unknown>).latch) && bindingCanLatch(binding) };
   });
@@ -498,8 +501,12 @@ export function defaultProfiles(): KeyProfile[] {
   ];
 }
 
-/** A stored binding, if valid; holding the quick radial only where `radial` allows. */
-function validBinding(raw: unknown, radial = false): KeyBinding | null {
+/**
+ * A stored binding, if valid. Beyond the on-screen keys' launcher actions,
+ * only those in `extra` are: a screenshot for the radial, and also the
+ * radial for a pen shortcut.
+ */
+function validBinding(raw: unknown, extra: SystemKeyKind[] = []): KeyBinding | null {
   if (!raw || typeof raw !== "object") return null;
   const b = raw as Record<string, unknown>;
   if (typeof b.label !== "string" || !b.label) return null;
@@ -517,8 +524,9 @@ function validBinding(raw: unknown, radial = false): KeyBinding | null {
   if (b.kind === "wheel" && (b.notches === 1 || b.notches === -1)) {
     return { kind: "wheel", notches: b.notches, label: b.label };
   }
-  if (b.kind === "sys" && (b.sys === "menu" || b.sys === "hide" || b.sys === "kbd" || (radial && b.sys === "radial"))) {
-    return { kind: "sys", sys: b.sys, label: b.label };
+  const sys = b.sys as SystemKeyKind;
+  if (b.kind === "sys" && (sys === "menu" || sys === "hide" || sys === "kbd" || extra.includes(sys))) {
+    return { kind: "sys", sys, label: b.label };
   }
   return null;
 }

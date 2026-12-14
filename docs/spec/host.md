@@ -218,6 +218,14 @@ Default-class background work can otherwise occupy every performance core and le
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
+### HOST-SES-14 Screenshots
+
+**Rule**: A screenshot MUST hold the game's latest frame as the game drew it, without the overlay or touch controls. It MUST work while the session is paused. macOS MUST save it in Pictures/Hitode, iOS in Photos and Android in the gallery's Pictures/Hitode.
+**Applies to**: Launcher
+**Verification**: Review — the saving runs on platform photo stores that have no tests.
+
+The quick radial's ↗ slot, the pause menu and a controller button bound to it take one. A notice at the top says where it went or why it failed.
+
 ## Desktop game library
 
 ### HOST-SES-8 Presentation rate

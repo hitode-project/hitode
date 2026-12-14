@@ -136,6 +136,7 @@
 {#if penPicking !== null && penRow}
   <GamepadKeyPicker
     inline
+    actions="pen"
     glyph={{ glyph: penRow.glyph, name: t(penRow.name), shape: "round" }}
     entry={pens[penPicking] ?? undefined}
     backLabel="快捷轮盘"
@@ -147,7 +148,7 @@
 {:else if picking !== null}
   <GamepadKeyPicker
     inline
-    allowRadial={false}
+    actions="radial"
     glyph={glyph(picking)}
     entry={slots[picking] ?? undefined}
     backLabel="快捷轮盘"

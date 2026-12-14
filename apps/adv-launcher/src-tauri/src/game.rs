@@ -582,6 +582,37 @@ pub async fn change_disc(
     crate::play::disc_changed(changed).await
 }
 
+/// Saves the game's frame, as it drew it, to Pictures/Hitode.
+#[tauri::command]
+pub async fn game_screenshot(window: WebviewWindow, title: String) -> Result<(), String> {
+    let path = window
+        .path()
+        .picture_dir()
+        .map_err(|error| error.to_string())?
+        .join("Hitode")
+        .join(crate::screenshot::file_name(&title, chrono::Local::now()));
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            let pending = HOST.with_borrow(|host| {
+                host.as_ref()
+                    .and_then(|host| host.session.as_ref())
+                    .map(|session| session.screenshot(path))
+            });
+            let _ = reply.send(pending);
+        })
+        .map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let pending = result
+            .recv()
+            .map_err(|error| error.to_string())?
+            .ok_or("no game is running")?;
+        pending.recv().map_err(|error| error.to_string())?
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub fn window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     if window.label() != "main" {
         return;
