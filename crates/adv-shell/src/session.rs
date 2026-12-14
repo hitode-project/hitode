@@ -1069,6 +1069,7 @@ impl Drop for Driver {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn run_cli(options: Options) -> Result<u8, String> {
+    crate::execution::raise_open_file_limit();
     let window = Rc::new(RefCell::new(Window::new(
         &format!(
             "ADV — {}",

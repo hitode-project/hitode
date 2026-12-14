@@ -21,7 +21,12 @@ pub struct Execution {
 
 impl Execution {
     pub fn new(distribution: PathBuf) -> Result<Self, String> {
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "ios",
+            target_os = "android"
+        ))]
         raise_open_file_limit();
         let installation = distribution.clone();
         let (sender, receiver) = mpsc::sync_channel::<Job>(1);
@@ -132,11 +137,16 @@ impl Execution {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-fn raise_open_file_limit() {
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "ios",
+    target_os = "android"
+))]
+pub(crate) fn raise_open_file_limit() {
     // The in-process Wine server's three pipes use six descriptors per guest
     // thread. Leave room for the game and the host UI as well.
-    const OPEN_FILES: libc::rlim_t = 1024;
+    const OPEN_FILES: libc::rlim_t = 8192;
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

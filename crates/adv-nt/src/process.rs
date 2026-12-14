@@ -751,7 +751,7 @@ pub(crate) fn forget_stack(env: &mut Env<'_>, context: CtxId) {
     }
 }
 
-fn start_context(stack_base: u32) -> u32 {
+pub(crate) fn start_context(stack_base: u32) -> u32 {
     ((stack_base - STACK_TOP_RESERVE) & !3) - context::SIZE as u32
 }
 
@@ -985,12 +985,17 @@ mod tests {
         )
         .unwrap();
         machine.sys.teb_pages = TEB_PAGES;
-        for _ in 0..111 {
+        let fixed = adv_machine::layout::teb_capacity(TEB_PAGES) as usize;
+        let limit = adv_machine::layout::MAX_CONTEXTS;
+        for _ in 0..limit {
             machine.spawn("live", PARK_ADDR, &[], 0).unwrap();
         }
-        let last = 110;
-        let teb = machine.sys.contexts[last as usize].teb;
-        assert_eq!(teb, 0x7ff0_1000);
+        assert_eq!(machine.sys.contexts[fixed - 1].teb, 0x7ff0_1000);
+        let overflow = machine.sys.contexts[fixed].teb;
+        assert!(overflow < adv_machine::layout::DYN_END);
+        assert!(machine.sys.vm.region(overflow).is_some());
+        assert!(machine.cpu.read_u32(overflow).is_ok());
+        assert!(machine.cpu.read_u32(overflow + TEB_PAGES * PAGE).is_err());
         machine
             .visit_context(Some(0), |env| {
                 let handle = env.sys.vm.alloc(env.cpu, PAGE, Prot::RW).unwrap();
@@ -1003,8 +1008,11 @@ mod tests {
                 assert_eq!(env.cpu.read_u32(handle).unwrap(), u32::MAX);
             })
             .unwrap();
+        let last = limit - 1;
+        let teb = machine.sys.contexts[last as usize].teb;
         assert!(machine.sys.terminate_context_stopped(last, 0));
         let replacement = machine.spawn("replacement", PARK_ADDR, &[], 0).unwrap();
+        assert_eq!(replacement, limit);
         assert_eq!(machine.sys.contexts[replacement as usize].teb, teb);
     }
 
