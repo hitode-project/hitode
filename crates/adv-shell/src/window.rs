@@ -53,6 +53,12 @@ pub enum Event {
     /// running or paused so settlement runs off the execution thread.
     #[cfg(host_view)]
     SaveSnapshot(std::sync::mpsc::SyncSender<Option<adv_runtime::wine::session::PendingSaves>>),
+    /// Writes the game's latest frame, without the overlay, as a PNG.
+    #[cfg(host_view)]
+    Screenshot(
+        std::path::PathBuf,
+        std::sync::mpsc::SyncSender<Result<(), String>>,
+    ),
     Repaint,
 }
 impl Event {

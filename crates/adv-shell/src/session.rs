@@ -699,6 +699,16 @@ impl Session {
         self.driver.view.hub().push(Event::ReportSnapshot(reply));
         (result, settings)
     }
+    /// Writes the game's latest frame to `path` as a PNG, as the game drew
+    /// it: the launcher overlay is not in it. Works while paused.
+    pub fn screenshot(
+        &self,
+        path: std::path::PathBuf,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.driver.view.hub().push(Event::Screenshot(path, reply));
+        result
+    }
     /// Clones the live write journal in memory so callers can settle save
     /// locations off the execution thread (used for pause/background checkpoints).
     pub fn save_snapshot(

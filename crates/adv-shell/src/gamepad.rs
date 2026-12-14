@@ -182,6 +182,8 @@ pub enum SystemAction {
     /// Held: the cursor moves at [`FINE_CURSOR`] of its speed, for small
     /// buttons.
     Fine,
+    /// A screenshot of the game, without the overlay.
+    Shot,
 }
 
 impl SystemAction {
@@ -192,6 +194,7 @@ impl SystemAction {
             Self::Kbd => "kbd",
             Self::Radial => "radial",
             Self::Fine => "fine",
+            Self::Shot => "shot",
         }
     }
 }

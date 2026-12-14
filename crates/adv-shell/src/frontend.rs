@@ -445,7 +445,8 @@ impl Ui {
                 | window::Event::Disc(..)
                 | window::Event::Text(..)
                 | window::Event::ReportSnapshot(_)
-                | window::Event::SaveSnapshot(_) => {}
+                | window::Event::SaveSnapshot(_)
+                | window::Event::Screenshot(..) => {}
                 #[cfg(host_view)]
                 window::Event::ForceClose => {
                     self.force_closed.store(true, Ordering::Release);
