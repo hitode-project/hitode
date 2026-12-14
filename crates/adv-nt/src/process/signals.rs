@@ -103,11 +103,10 @@ fn place_initial_frame(
     Ok(())
 }
 
-/// Places the startup frame, or ends `context` when that write faults.
-/// The `Esp` is guest state from `SetThreadContext`. A fault belongs to this
-/// thread, as a killed suspend does. Returning it through `wake` would stop
-/// every process. A guest exception is not a substitute: dispatch writes
-/// another frame under the same `Esp`, and that failure stops the session.
+/// Places the startup frame, or ends the process when that write faults.
+/// Windows ends the whole process with `STATUS_ACCESS_VIOLATION` when a
+/// resumed thread's `Esp` leaves no writable room for its startup frame:
+/// no handler can run on that stack either.
 fn resume_initial_frame(
     env: &mut Env<'_>,
     context: CtxId,
@@ -115,14 +114,34 @@ fn resume_initial_frame(
     return_address: u32,
 ) -> Result<(), Error> {
     match place_initial_frame(env, context, image, return_address) {
-        Ok(()) => Ok(()),
-        Err(Error::Status(code)) => {
-            server::end_thread(env, context);
-            env.sys.terminate_context_stopped(context, code);
-            Ok(())
-        }
-        Err(error) => Err(error),
+        Err(Error::Status(code)) => end_process(env, code),
+        result => result,
     }
+}
+
+/// Ends the process with `code` at a scheduling boundary. The server records
+/// `code` for every thread and kills the others; their contexts end where
+/// they stand, as in `process::terminate`.
+fn end_process(env: &mut Env<'_>, code: u32) -> Result<(), Error> {
+    let mut request = protocol::TerminateProcessRequest {
+        handle: 0,
+        exit_code: code as i32,
+        ..Default::default()
+    };
+    let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+    status::check(reply.header.error)?;
+    let live: Vec<_> = env
+        .sys
+        .contexts
+        .iter()
+        .filter(|context| !context.is_done())
+        .map(|context| context.id)
+        .collect();
+    for context in live {
+        server::end_thread(env, context);
+    }
+    env.sys.terminate_process_stopped(code);
+    Ok(())
 }
 
 fn select(env: &mut Env<'_>) -> Result<(), Error> {
@@ -295,66 +314,5 @@ mod tests {
                 assert_eq!(stored_payload, payload);
             })
             .unwrap();
-    }
-
-    // spec: PROC-CREATE-5
-    #[test]
-    fn unwritable_startup_frame_ends_only_that_thread() {
-        let mut machine = Machine::new(
-            Cpu::new(PARK_ADDR, true).unwrap(),
-            crate::dispatch::Platform,
-            Clock::virtual_time(),
-        )
-        .unwrap();
-        let entry = 0x7bc1_37b0;
-        let child = machine.spawn("child", entry, &[], 0x10_000).unwrap();
-        let sibling = machine.spawn("sibling", entry, &[], 0x10_000).unwrap();
-        let sibling_before = {
-            let context = machine.sys.context(sibling);
-            (
-                context.suspend_count,
-                context.stack_lo,
-                context.stack_hi,
-                context.state_name(),
-            )
-        };
-        // Below the lowest user allocation, so the 736-byte startup region
-        // under Esp is unmapped.
-        let mut state = machine.cpu.capture_architecture().unwrap();
-        state.regs[4] = 0x1000;
-        let image = context::encode(&state);
-
-        machine
-            .visit_context(Some(child), |env| {
-                resume_initial_frame(env, child, &image, 0xdead_beef)
-            })
-            .expect("visit child")
-            .expect("startup fault stays with the thread");
-
-        assert_eq!(
-            machine.sys.context(child).exit_code(),
-            Some(status::ACCESS_VIOLATION)
-        );
-        let sibling_after = machine.sys.context(sibling);
-        assert_eq!(
-            (
-                sibling_after.suspend_count,
-                sibling_after.stack_lo,
-                sibling_after.stack_hi,
-                sibling_after.state_name(),
-            ),
-            sibling_before
-        );
-        assert!(
-            machine
-                .sys
-                .process_identity
-                .completion
-                .exit_code()
-                .is_none()
-        );
-        machine
-            .visit_context(Some(sibling), |env| assert_eq!(env.context, sibling))
-            .expect("sibling remains visitable");
     }
 }

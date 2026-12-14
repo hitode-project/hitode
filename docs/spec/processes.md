@@ -162,7 +162,7 @@ While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-
 
 ### PROC-CREATE-5 Startup frame faults
 
-**Rule**: When the resumed `Esp` leaves the startup frame unwritable, that thread MUST end with `STATUS_ACCESS_VIOLATION`. Every other thread MUST keep its suspend count, stack bounds and scheduler state. The process MUST keep running while another thread remains.
+**Rule**: When a resumed thread's `Esp` leaves its startup frame unwritable, its whole process MUST end with `STATUS_ACCESS_VIOLATION`, as on Windows. This holds for the main thread and for any other thread. The rest of the session MUST keep running.
 **Verification**: Test
 
 ## Memory and handles
