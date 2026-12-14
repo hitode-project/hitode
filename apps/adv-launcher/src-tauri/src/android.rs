@@ -319,6 +319,11 @@ pub(crate) async fn reveal_import(
     reveal_directory(app, relative, "revealImport").await
 }
 
+/// Opens a game's screenshot folder in Hitode's `DriveProvider` root.
+pub(crate) async fn reveal_screenshots(app: &AppHandle, game_id: &str) -> Result<(), String> {
+    reveal_directory(app, std::path::Path::new(game_id), "revealScreenshots").await
+}
+
 /// Opens a folder under drive C: in Hitode's `DriveProvider` root.
 pub(crate) async fn reveal_drive_folder(
     app: &AppHandle,
@@ -394,9 +399,32 @@ async fn call_activity(
         .map_err(|e| e.to_string())?
 }
 
+/// Whether the device has an S Pen, whose Bluetooth kind can send air
+/// actions: Settings and the pause menu offer them only there.
+pub(crate) fn has_spen() -> bool {
+    let activity = ACTIVITY.lock().unwrap();
+    let Some((vm, activity)) = activity.as_ref() else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    match env
+        .call_method(activity, "hasSpen", "()Z", &[])
+        .and_then(|v| v.z())
+    {
+        Ok(samsung) => samsung,
+        Err(error) => {
+            log::error!("hasSpen: {error}");
+            clear_jni_exception(&mut env, "hasSpen");
+            false
+        }
+    }
+}
+
 /// Shows the trackpad cursor at a point of the game surface, in pixels, or
 /// hides it. Runs on the UI thread, which the JVM already attached.
-pub(crate) fn set_cursor(point: Option<(f32, f32)>) {
+pub(crate) fn set_cursor(point: Option<(f32, f32)>, style: adv_shell::mobile::CursorStyle) {
     let activity = ACTIVITY.lock().unwrap();
     let Some((vm, activity)) = activity.as_ref() else {
         return;
@@ -408,11 +436,12 @@ pub(crate) fn set_cursor(point: Option<(f32, f32)>) {
     if let Err(error) = env.call_method(
         activity,
         "setCursor",
-        "(ZFF)V",
+        "(ZFFZ)V",
         &[
             JValue::Bool(point.is_some().into()),
             JValue::Float(x),
             JValue::Float(y),
+            JValue::Bool((style == adv_shell::mobile::CursorStyle::Context).into()),
         ],
     ) {
         log::error!("setCursor: {error}");
@@ -687,8 +716,67 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeTouch(
     action: jint,
     x: jfloat,
     y: jfloat,
+    radius: jfloat,
 ) {
-    forward_touch(pointer, action, x, y);
+    crate::game::touch(pointer, action, x, y, radius);
+}
+
+/// A stylus event (AND-APP-14): MotionEvent's down (0), up (1), move (2)
+/// and cancel (3), or hover (7), hover exit (10) and a button change (11).
+/// `buttons` holds the primary (1) and secondary (2) barrel buttons.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativePen(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    action: jint,
+    x: jfloat,
+    y: jfloat,
+    eraser: jboolean,
+    buttons: jint,
+) {
+    crate::game::pen(action, x, y, eraser != 0, buttons);
+}
+
+/// A Bluetooth S Pen air action (AND-APP-14), in the order of
+/// `res/xml/spen_remote_actions.xml`: click, double click, swipe up, down,
+/// left and right, then a clockwise and a counterclockwise circle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeSpenAction(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    action: jint,
+) {
+    const KINDS: [&str; 8] = [
+        "air-click",
+        "air-double",
+        "air-up",
+        "air-down",
+        "air-left",
+        "air-right",
+        "air-cw",
+        "air-ccw",
+    ];
+    let (Some(app), Some(kind)) = (
+        APP.get(),
+        usize::try_from(action).ok().and_then(|i| KINDS.get(i)),
+    ) else {
+        return;
+    };
+    // A click lets go of a locked skip and goes no further, as a touch does.
+    if *kind == "air-click" && crate::ctrl_lock::take() {
+        crate::game::lock_ctrl(false);
+        crate::ctrl_lock::unlocked(app);
+        return;
+    }
+    crate::mobile_view::pen_shortcut(app, kind);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeFocusLost(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+) {
+    crate::game::focus_lost();
 }
 
 #[unsafe(no_mangle)]
@@ -790,10 +878,6 @@ fn forward_surface_destroyed(_window: NonNull<ANativeWindow>, _width: u32, _heig
     crate::game::surface(None, 0, 0);
 }
 
-fn forward_touch(pointer: i32, action: i32, x: f32, y: f32) {
-    crate::game::touch(pointer, action, x, y);
-}
-
 fn forward_pause() {
     crate::game::lifecycle(false);
 }
@@ -826,6 +910,53 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeGamepadConnec
         _ => adv_shell::gamepad::GamepadStyle::Xbox,
     };
     crate::gamepad::on_device_connected(id.into(), name.into(), style);
+}
+
+/// The lowest charge among tracked controllers that are discharging
+/// (`MainActivity.gamepadLowestBattery`, API 31+).
+pub async fn gamepad_lowest_battery(app: &AppHandle) -> Option<u8> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    app.get_webview_window("main")?
+        .with_webview(move |webview| {
+            webview.jni_handle().exec(move |env, activity, _| {
+                let percent = env
+                    .call_method(activity, "gamepadLowestBattery", "()I", &[])
+                    .and_then(|value| value.i())
+                    .unwrap_or_else(|error| {
+                        log::error!("gamepadLowestBattery: {error}");
+                        -1
+                    });
+                let _ = reply.send(u8::try_from(percent).ok());
+            });
+        })
+        .ok()?;
+    tauri::async_runtime::spawn_blocking(move || result.recv().ok().flatten())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Plays a short rumble on a tracked controller (`MainActivity.gamepadRumble`).
+pub fn gamepad_rumble(app: &AppHandle, device_id: &str, strong: bool) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let device_id = device_id.to_string();
+    let _ = window.with_webview(move |webview| {
+        webview.jni_handle().exec(move |env, activity, _| {
+            let Ok(id) = env.new_string(&device_id) else {
+                return;
+            };
+            if let Err(error) = env.call_method(
+                activity,
+                "gamepadRumble",
+                "(Ljava/lang/String;Z)V",
+                &[JValue::Object(&id), JValue::Bool(strong.into())],
+            ) {
+                log::error!("gamepadRumble: {error}");
+            }
+        });
+    });
 }
 
 #[unsafe(no_mangle)]

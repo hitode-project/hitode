@@ -131,21 +131,59 @@ pub(crate) fn screen(
     game
 }
 
-pub(crate) fn touch(pointer: i32, action: i32, x: f32, y: f32) {
-    let action = match action {
+fn touch_action(action: i32) -> Option<TouchAction> {
+    Some(match action {
         0 => TouchAction::Down,
         1 => TouchAction::Up,
         2 => TouchAction::Move,
         3 => TouchAction::Cancel,
-        _ => return,
-    };
+        _ => return None,
+    })
+}
+
+fn with_view(f: impl FnOnce(&GameView)) {
     HOST.with_borrow(|host| {
         if host.session.is_some()
             && let Some(view) = &host.view
         {
-            view.touch(pointer, action, x, y);
+            f(view);
         }
     });
+}
+
+pub(crate) fn touch(pointer: i32, action: i32, x: f32, y: f32, radius: f32) {
+    if let Some(action) = touch_action(action) {
+        with_view(|view| view.touch(pointer, action, x, y, radius));
+    }
+}
+
+/// A stylus event from the container ([`crate::android`]'s `nativePen`).
+pub(crate) fn pen(action: i32, x: f32, y: f32, eraser: bool, buttons: i32) {
+    use adv_shell::mobile::{PenButtons, PenTool};
+    let buttons = PenButtons {
+        primary: buttons & 1 != 0,
+        secondary: buttons & 2 != 0,
+    };
+    with_view(|view| match action {
+        7 => view.pen_hover(x, y, buttons),
+        10 => view.pen_hover_exit(),
+        11 => view.pen_buttons(buttons),
+        _ => {
+            if let Some(action) = touch_action(action) {
+                let tool = if eraser {
+                    PenTool::Eraser
+                } else {
+                    PenTool::Tip
+                };
+                view.pen_touch(action, x, y, tool, buttons);
+            }
+        }
+    });
+}
+
+/// The activity's window lost focus.
+pub(crate) fn focus_lost() {
+    with_view(GameView::focus_lost);
 }
 
 pub(crate) fn lifecycle(resumed: bool) {
@@ -492,6 +530,21 @@ pub async fn change_disc(
     crate::play::disc_changed(changed).await
 }
 
+/// Saves the game's frame, as it drew it, in its screenshot folder.
+#[tauri::command]
+pub async fn game_screenshot(
+    window: WebviewWindow,
+    game_id: String,
+    title: String,
+) -> Result<(), String> {
+    let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
+    let pending = on_ui(&window, move || {
+        with_session(|_, session| session.screenshot(path))
+    })
+    .await?;
+    crate::screenshot::wait(pending).await
+}
+
 #[tauri::command]
 pub async fn set_game_filter(window: WebviewWindow, filter: String) -> Result<(), String> {
     let filter = crate::play::upscaler(&filter)?;
@@ -588,6 +641,53 @@ pub async fn game_key(window: WebviewWindow, key: u32, down: bool) -> Result<(),
     .await
 }
 
+/// Locks Ctrl down for the overlay, or lets it go ([`crate::ctrl_lock`]).
+#[tauri::command]
+pub async fn game_lock_ctrl(window: WebviewWindow, locked: bool) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    on_ui(&window, move || {
+        let allow = !locked || HOST.with_borrow(|host| !host.lifecycle.paused());
+        if allow {
+            crate::ctrl_lock::set(locked);
+            lock_ctrl(locked);
+        } else {
+            crate::ctrl_lock::set(false);
+            crate::ctrl_lock::unlocked(&app);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Lets go of or locks the overlay's Ctrl on the UI thread.
+pub(crate) fn lock_ctrl(locked: bool) {
+    HOST.with_borrow(|host| {
+        if let Some(view) = &host.view {
+            view.set_ctrl_lock(locked);
+        }
+    });
+}
+
+/// The overlay closed the quick radial a pen opened, so the pen's side
+/// button clicks again.
+#[tauri::command]
+pub async fn game_radial_closed(window: WebviewWindow) -> Result<(), String> {
+    on_ui(&window, move || {
+        with_view(GameView::radial_closed);
+        Ok(())
+    })
+    .await
+}
+
+/// Plays the pen's own haptic for the quick radial: Apple Pencil Pro's on
+/// iOS, the device's own on Android.
+#[tauri::command]
+pub async fn pen_feedback(window: WebviewWindow, completed: bool) -> Result<(), String> {
+    let _ = completed;
+    crate::haptics::tick(window.app_handle());
+    Ok(())
+}
+
 /// The overlay's wheel keys, in whole notches.
 #[tauri::command]
 pub async fn game_wheel(window: WebviewWindow, notches: i32) -> Result<(), String> {
@@ -613,6 +713,15 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
 
 pub(crate) fn wake_overlay_for_gamepad() {}
 
+/// Runs `f` on the Activity UI thread that owns [`HOST`].
+pub(crate) fn run_on_host_thread(app: &tauri::AppHandle, f: impl FnOnce() + Send + 'static) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.with_webview(move |webview| {
+            webview.jni_handle().exec(move |_, _, _| f());
+        });
+    }
+}
+
 pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput) {
     use adv_shell::gamepad::GamepadOutput;
     HOST.with_borrow(|host| {
@@ -626,7 +735,8 @@ pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput)
             }
             GamepadOutput::Wheel { notches } => session.synthetic_wheel(notches),
             GamepadOutput::MouseMove { dx, dy } => session.synthetic_cursor_delta(dx, dy),
-            GamepadOutput::System(_) => {}
+            GamepadOutput::System(_) | GamepadOutput::Latched { .. } | GamepadOutput::Radial(_) => {
+            }
         }
     });
 }

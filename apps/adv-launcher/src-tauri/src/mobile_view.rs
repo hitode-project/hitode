@@ -1,7 +1,8 @@
 //! Game view events for the mobile overlay (AND-APP-16): the screen layout
 //! as `game_layout`, three-finger taps as `game_keyboard`, and the guest's
 //! dialogs as `game_dialogs` and menus as `game_menu`, which the overlay
-//! answers with the `game_dialog` and `game_menu` commands.
+//! answers with the `game_dialog` and `game_menu` commands. The quick
+//! radial's gestures go out as `radial` (see [`crate::radial`]).
 use std::collections::HashMap;
 
 use adv_shell::mobile::{Insets, Layout, Rect};
@@ -80,11 +81,50 @@ impl From<Layout> for GameLayout {
     }
 }
 
+/// A pen shortcut for the overlay to act on: Apple Pencil's double tap or
+/// squeeze, or a Bluetooth S Pen air action.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PenShortcut {
+    /// `tap`, `squeeze` or an air action such as `air-click`.
+    kind: &'static str,
+    /// The Pencil hovers at `x`, `y`: points from the frame's top-left.
+    hover: bool,
+    x: f32,
+    y: f32,
+}
+
+/// Sends an S Pen air action to the overlay; the pen never hovers for it.
+#[cfg(target_os = "android")]
+pub fn pen_shortcut(app: &tauri::AppHandle, kind: &'static str) {
+    let _ = app.emit(
+        "pen_shortcut",
+        PenShortcut {
+            kind,
+            hover: false,
+            x: 0.0,
+            y: 0.0,
+        },
+    );
+}
+
+impl PenShortcut {
+    fn new(squeeze: bool, at: Option<(f32, f32)>) -> Self {
+        let (x, y) = at.unwrap_or_default();
+        Self {
+            kind: if squeeze { "squeeze" } else { "tap" },
+            hover: at.is_some(),
+            x,
+            y,
+        }
+    }
+}
+
 /// Forwards a game view's events to the overlay in `window`; `cursor`
 /// draws the trackpad cursor where the host must.
 pub fn listener(
     window: WebviewWindow,
-    cursor: impl Fn(Option<(f32, f32)>) + 'static,
+    cursor: impl Fn(Option<(f32, f32)>, adv_shell::mobile::CursorStyle) + 'static,
 ) -> Box<dyn Fn(ViewEvent)> {
     Box::new(move |event| match event {
         ViewEvent::Layout(layout) => {
@@ -94,7 +134,18 @@ pub fn listener(
             let _ = window.emit("game_keyboard", ());
         }
         ViewEvent::Haptic => crate::haptics::tick(window.app_handle()),
-        ViewEvent::Cursor(point) => cursor(point),
+        ViewEvent::CtrlUnlocked => crate::ctrl_lock::unlocked(window.app_handle()),
+        ViewEvent::PenShortcut { squeeze, at } => {
+            let _ = window.emit("pen_shortcut", PenShortcut::new(squeeze, at));
+        }
+        ViewEvent::Radial(input) => {
+            let source = match input {
+                adv_shell::radial::RadialInput::OpenAt { .. } => crate::radial::Source::Pen,
+                _ => crate::radial::Source::Touch,
+            };
+            crate::radial::emit(window.app_handle(), input, source);
+        }
+        ViewEvent::Cursor(point, style) => cursor(point, style),
         ViewEvent::Dialogs(set) => {
             let _ = window.emit(
                 "game_dialogs",

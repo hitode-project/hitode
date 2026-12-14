@@ -218,6 +218,14 @@ Default-class background work can otherwise occupy every performance core and le
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
+### HOST-SES-14 Screenshots
+
+**Rule**: A screenshot MUST hold the game's latest frame as the game drew it, without the overlay or touch controls. It MUST work while the session is paused. It MUST be saved in that game's screenshot folder, which storage management measures, opens and deletes.
+**Applies to**: Launcher
+**Verification**: Test
+
+The folders sit in `screenshots/<game id>` of the app data directory, or `Documents/Screenshots` on iOS so the Files app shows them. Android's Files app reaches them through the provider's screenshots root. A game's files page and Settings' screenshots page open or delete screenshot folders. The storage summary counts them, and a removed game's folder is listed as unlinked. The quick radial's ↗ slot, the pause menu, a bound controller button and a controller's share button take one. On Apple devices the system's capture gesture is turned off for that button. Android reports it as `KEYCODE_MEDIA_RECORD` where the key layout maps it. A notice at the top says whether it worked.
+
 ## Desktop game library
 
 ### HOST-SES-8 Presentation rate

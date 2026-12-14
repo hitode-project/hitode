@@ -3,6 +3,8 @@
  * use the stroke width given by <Icon>; entries starting with "fill:" are filled.
  */
 export const icons = {
+  camera: '<path d="M2 5.2h2.7l1.2-1.7h4.2l1.2 1.7H14v7.3H2z"/><circle cx="8" cy="8.8" r="2.3"/>',
+  radial: '<circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="1.6"/><path d="M8 2v2.6M8 11.4V14M2 8h2.6M11.4 8H14"/>',
   grid: '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>',
   clock: '<circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/>',
   star: '<path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"/>',

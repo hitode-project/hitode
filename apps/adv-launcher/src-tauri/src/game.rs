@@ -331,6 +331,9 @@ pub async fn start_game(
                             host.exit.take()
                         });
                         crate::gamepad::on_pause_or_stop();
+                        if crate::ctrl_lock::take() {
+                            crate::ctrl_lock::unlocked(finished_window.app_handle());
+                        }
                         crate::play::finished(
                             &finished_window,
                             id,
@@ -478,6 +481,7 @@ pub async fn post_text(window: WebviewWindow, text: String) -> Result<usize, Str
 /// page is open.
 #[tauri::command]
 pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), String> {
+    let app = window.app_handle().clone();
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {
@@ -495,6 +499,10 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
             });
             if paused {
                 crate::gamepad::on_pause_or_stop();
+                if crate::ctrl_lock::take() {
+                    lock_ctrl(false);
+                    crate::ctrl_lock::unlocked(&app);
+                }
             }
             let _ = reply.send(done);
         })
@@ -582,6 +590,33 @@ pub async fn change_disc(
     crate::play::disc_changed(changed).await
 }
 
+/// Saves the game's frame, as it drew it, in its screenshot folder.
+#[tauri::command]
+pub async fn game_screenshot(
+    window: WebviewWindow,
+    game_id: String,
+    title: String,
+) -> Result<(), String> {
+    let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            let pending = HOST.with_borrow(|host| {
+                host.as_ref()
+                    .and_then(|host| host.session.as_ref())
+                    .map(|session| session.screenshot(path))
+            });
+            let _ = reply.send(pending);
+        })
+        .map_err(|error| error.to_string())?;
+    let pending = tauri::async_runtime::spawn_blocking(move || result.recv())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?
+        .ok_or("no game is running")?;
+    crate::screenshot::wait(pending).await
+}
+
 pub fn window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     if window.label() != "main" {
         return;
@@ -594,7 +629,12 @@ pub fn window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 tauri::WindowEvent::Focused(true) => {
                     host.focus(window.state::<OverlayState>().router().keyboard());
                 }
-                tauri::WindowEvent::Focused(false) => session.resign_key(),
+                tauri::WindowEvent::Focused(false) => {
+                    session.resign_key();
+                    if crate::ctrl_lock::take() {
+                        crate::ctrl_lock::unlocked(&host.app);
+                    }
+                }
                 // Closing the window while a game runs ends only the game, as
                 // Quit does; the library stays open.
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -683,6 +723,46 @@ pub fn set_game_playback(playback: Playback) -> Result<(), String> {
         Ok(())
     })
 }
+/// Runs `f` on the running game's session, if there is one.
+fn with_session(f: impl FnOnce(&Session)) {
+    HOST.with_borrow(|host| {
+        if let Some(session) = host.as_ref().and_then(|h| h.session.as_ref()) {
+            f(session);
+        }
+    });
+}
+
+/// Presses or releases a key for the overlay, such as a quick radial slot;
+/// the game takes it as it takes a controller's.
+#[tauri::command]
+pub fn game_key(key: u32, down: bool) {
+    with_session(|session| session.synthetic_key(key, down));
+}
+
+/// Presses or releases left (`0`), right (`1`) or middle (`2`) for the overlay.
+#[tauri::command]
+pub fn game_mouse_button(right: Option<bool>, button: Option<u8>, down: bool) {
+    let code = button.unwrap_or(if right.unwrap_or(false) { 1 } else { 0 });
+    with_session(|session| session.synthetic_mouse_button(code, down));
+}
+
+/// Locks Ctrl down for the overlay, or lets it go ([`crate::ctrl_lock`]).
+#[tauri::command]
+pub fn game_lock_ctrl(locked: bool) {
+    crate::ctrl_lock::set(locked);
+    lock_ctrl(locked);
+}
+
+pub(crate) fn lock_ctrl(locked: bool) {
+    with_session(|session| session.lock_ctrl(locked));
+}
+
+/// Turns the wheel for the overlay, in whole notches.
+#[tauri::command]
+pub fn game_wheel(notches: i32) {
+    with_session(|session| session.synthetic_wheel(notches));
+}
+
 #[tauri::command]
 pub fn game_fps() -> f64 {
     HOST.with_borrow(|host| {
@@ -702,9 +782,15 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
 pub(crate) fn wake_overlay_for_gamepad() {
     HOST.with_borrow_mut(|host| {
         if let Some(host) = host {
+            host.overlay_change = host.app.state::<OverlayState>().changes();
             host.container.set_overlay_visible(true);
         }
     });
+}
+
+/// Runs `f` on the thread that owns [`HOST`] (AppKit's main thread on macOS).
+pub(crate) fn run_on_host_thread(app: &tauri::AppHandle, f: impl FnOnce() + Send + 'static) {
+    let _ = app.run_on_main_thread(f);
 }
 
 pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput) {
@@ -720,7 +806,8 @@ pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput)
             }
             GamepadOutput::Wheel { notches } => session.synthetic_wheel(notches),
             GamepadOutput::MouseMove { dx, dy } => session.synthetic_cursor_delta(dx, dy),
-            GamepadOutput::System(_) => {}
+            GamepadOutput::System(_) | GamepadOutput::Latched { .. } | GamepadOutput::Radial(_) => {
+            }
         }
     });
 }

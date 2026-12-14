@@ -33,6 +33,7 @@
     setGameKeyProfile,
   } from "../lib/key-layouts.svelte";
   import { modal, region } from "../lib/overlay";
+  import { isCtrl, lockCtrl, onCtrlUnlocked } from "../lib/ctrl-lock";
   import type { GameLayout } from "../lib/screen.svelte";
   import { attachControl, suppressLongPress, tap } from "../lib/tap";
 
@@ -125,10 +126,18 @@
     }
   }
 
+  /** A latching key's edge; a latched Ctrl lets go at the next touch on the game (ctrl-lock.ts). */
+  function latchEdge(binding: KeyBinding, down: boolean) {
+    if (isCtrl(binding)) lockCtrl(down);
+    else sendBindingEdge(binding, down);
+  }
+
   function releaseAllActive() {
     for (const item of profile.items) {
       if (item.type === "key") {
-        if ((heldCounts[item.id] ?? 0) > 0 || latchedIds[item.id]) {
+        if (latchedIds[item.id]) {
+          latchEdge(item.binding, false);
+        } else if ((heldCounts[item.id] ?? 0) > 0) {
           sendBindingEdge(item.binding, false);
         }
       } else {
@@ -212,7 +221,16 @@
     });
   });
 
+  const stopUnlocked = onCtrlUnlocked(() => {
+    latchedIds = Object.fromEntries(
+      Object.entries(latchedIds).filter(([id]) => {
+        const item = findKeyItem(id);
+        return !item || !isCtrl(item.binding);
+      }),
+    );
+  });
   onDestroy(() => {
+    stopUnlocked();
     if (idleTimer !== undefined) clearTimeout(idleTimer);
     releaseAllActive();
   });
@@ -262,7 +280,7 @@
       haptic();
       const next = !latchedIds[item.id];
       latchedIds = { ...latchedIds, [item.id]: next };
-      sendBindingEdge(b, next);
+      latchEdge(b, next);
       return;
     }
   }

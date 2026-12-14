@@ -18,7 +18,14 @@ pub use input::GameContainer;
 pub use input::TouchAction;
 #[cfg(target_os = "android")]
 type SurfaceSink = Box<dyn Fn(Option<NonNull<ndk_sys::ANativeWindow>>) -> Result<(), String>>;
-use crate::mobile::{Button, ButtonState, Gesture, Gestures, TouchMode};
+use crate::mobile::{
+    ButtonState, CursorStyle, Gesture, Gestures, Pen, PenButtons, PenOutput, PenTool, TouchMode,
+};
+
+use crate::radial::RadialInput;
+
+/// The pointer id the pen's tip takes in [`crate::mobile::CtrlLock`].
+const PEN_POINTER: i32 = i32::MIN;
 
 /// What the game view tells its host.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,11 +34,22 @@ pub enum ViewEvent {
     Layout(crate::mobile::Layout),
     /// A three-finger tap asked for the keyboard.
     Keyboard,
-    /// A long-press drag latched and asks for a light tactile tick.
+    /// A long-press drag latched or the radial opened, and asks for a light
+    /// tactile tick.
     Haptic,
-    /// Where the host draws the trackpad cursor, in view pixels; None hides
-    /// it. iOS draws it in the game view itself.
-    Cursor(Option<(f32, f32)>),
+    /// The fingers summon, aim or dismiss the quick radial.
+    Radial(crate::radial::RadialInput),
+    /// A touch or a pause let go of the overlay's locked Ctrl.
+    CtrlUnlocked,
+    /// Apple Pencil was double-tapped or squeezed; `at` is where it hovers,
+    /// in points from the presented frame's top-left, when known.
+    PenShortcut {
+        squeeze: bool,
+        at: Option<(f32, f32)>,
+    },
+    /// Where the host draws the trackpad or pen cursor, in view pixels, and
+    /// how; None hides it. iOS draws it in the game view itself.
+    Cursor(Option<(f32, f32)>, CursorStyle),
     /// The guest's dialogs changed; the overlay draws them and answers
     /// through `Session::dialog_event`, as the macOS projection does.
     Dialogs(adv_runtime::DialogSet),
@@ -68,6 +86,14 @@ pub struct GameView {
     surface_sink: RefCell<Option<SurfaceSink>>,
     error: RefCell<Option<String>>,
     gestures: RefCell<Gestures>,
+    /// The stylus, a precise mouse apart from the finger gestures.
+    pen: RefCell<Pen>,
+    /// How the pen's cursor shows while it hovers; None out of range.
+    pen_cursor: Cell<Option<CursorStyle>>,
+    /// Fingers taken for a palm, ignored until they lift.
+    palms: RefCell<Vec<i32>>,
+    /// View pixels per point.
+    touch_scale: Cell<f32>,
     mode: Cell<TouchMode>,
     /// The mouse position in canvas pixels: the last touch in direct mode,
     /// the cursor in trackpad mode.
@@ -91,6 +117,8 @@ pub struct GameView {
     paused: Cell<bool>,
     toggle_control: Cell<bool>,
     control: Cell<bool>,
+    /// The overlay locked Ctrl down ([`GameView::set_ctrl_lock`]).
+    ctrl_lock: RefCell<crate::mobile::CtrlLock>,
     physical_keys: RefCell<std::collections::BTreeSet<i32>>,
     keys: RefCell<Arc<adv_sync::input::KeyState>>,
     pub(crate) frame_clock: Cell<bool>,
@@ -125,6 +153,10 @@ impl GameView {
             surface_sink: RefCell::new(None),
             error: RefCell::new(None),
             gestures: RefCell::new(Gestures::default()),
+            pen: RefCell::default(),
+            pen_cursor: Cell::new(None),
+            palms: RefCell::default(),
+            touch_scale: Cell::new(1.0),
             mode: Cell::new(TouchMode::Direct),
             cursor: Cell::new((0.0, 0.0)),
             gamepad_cursor: Cell::new(false),
@@ -141,6 +173,7 @@ impl GameView {
             paused: Cell::new(false),
             toggle_control: Cell::new(false),
             control: Cell::new(false),
+            ctrl_lock: RefCell::default(),
             physical_keys: RefCell::new(Default::default()),
             keys: RefCell::new(Arc::default()),
             frame_clock: Cell::new(false),
@@ -264,8 +297,11 @@ impl GameView {
             listener(event);
         }
     }
-    pub fn touch(&self, pointer: i32, action: TouchAction, x: f32, y: f32) {
-        if self.paused.get() {
+    /// A finger touched, moved or lifted; `radius` is its contact's major
+    /// radius in points, or zero when unknown.
+    pub fn touch(&self, pointer: i32, action: TouchAction, x: f32, y: f32, radius: f32) {
+        if self.paused.get() || self.palm(pointer, action, radius) || self.swallow(pointer, action)
+        {
             return;
         }
         if self.mode.get() == TouchMode::Direct && self.gamepad_cursor.replace(false) {
@@ -274,10 +310,12 @@ impl GameView {
         let now = self.now();
         let before_deadline = self.gestures.borrow().deadline();
         let before_events = self.events.borrow().len();
-        let gestures = self
-            .gestures
-            .borrow_mut()
-            .update(pointer, action, x, y, now);
+        let frame = self.frame_rectangle().map(|v| v as f32);
+        let gestures = {
+            let mut gestures = self.gestures.borrow_mut();
+            gestures.set_frame(frame);
+            gestures.update(pointer, action, x, y, now)
+        };
         for gesture in gestures {
             self.gesture(gesture);
         }
@@ -291,8 +329,183 @@ impl GameView {
             self.signal_wake();
         }
     }
+    /// Whether a finger is a palm: one landing while the pen's tip touches,
+    /// or a wide one just after the pen was seen ([`Pen::palm`]). It is
+    /// ignored until it lifts.
+    fn palm(&self, pointer: i32, action: TouchAction, radius: f32) -> bool {
+        let mut palms = self.palms.borrow_mut();
+        match action {
+            TouchAction::Down if self.pen.borrow().palm(radius, self.now()) => {
+                palms.push(pointer);
+                true
+            }
+            _ if palms.contains(&pointer) => {
+                if matches!(action, TouchAction::Up | TouchAction::Cancel) {
+                    palms.retain(|&p| p != pointer);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The pen moved in hover range without touching (AND-APP-14).
+    pub fn pen_hover(&self, x: f32, y: f32, buttons: PenButtons) {
+        if !self.paused.get() {
+            let out = self.pen.borrow_mut().hover(x, y, buttons, self.now());
+            self.pen_outputs(out);
+        }
+    }
+
+    /// The pen left hover range.
+    pub fn pen_hover_exit(&self) {
+        if !self.paused.get() {
+            let out = self.pen.borrow_mut().hover_exit(self.now());
+            self.pen_outputs(out);
+        }
+    }
+
+    /// The pen's tip or eraser touched, moved on or lifted from the screen.
+    pub fn pen_touch(
+        &self,
+        action: TouchAction,
+        x: f32,
+        y: f32,
+        tool: PenTool,
+        buttons: PenButtons,
+    ) {
+        if self.paused.get() || self.swallow(PEN_POINTER, action) {
+            return;
+        }
+        let now = self.now();
+        if matches!(action, TouchAction::Down) {
+            // A hand already resting on the screen is a palm now.
+            let ended = self.gestures.borrow_mut().set_mode(self.mode.get());
+            for gesture in ended {
+                self.gesture(gesture);
+            }
+        }
+        let out = {
+            let mut pen = self.pen.borrow_mut();
+            match action {
+                TouchAction::Down => pen.down(x, y, tool, buttons, now),
+                TouchAction::Move => pen.moved(x, y, buttons, now),
+                TouchAction::Up => pen.up(now),
+                TouchAction::Cancel => pen.cancel(now),
+            }
+        };
+        self.pen_outputs(out);
+    }
+
+    /// The pen's barrel buttons changed apart from motion.
+    pub fn pen_buttons(&self, buttons: PenButtons) {
+        if !self.paused.get() {
+            let out = self.pen.borrow_mut().set_buttons(buttons, self.now());
+            self.pen_outputs(out);
+        }
+    }
+
+    /// The host window lost focus, perhaps to a panel the pen's side button
+    /// summoned: that press clicks nothing.
+    pub fn focus_lost(&self) {
+        let out = self.pen.borrow_mut().focus_lost(self.now());
+        self.pen_outputs(out);
+    }
+
+    /// Apple Pencil was double-tapped or squeezed, hovering at a point in
+    /// view pixels when the system knows. The mouse moves there first while
+    /// running, so a right click lands under the Pencil; the overlay decides
+    /// the action (and while paused only a shortcut bound to the menu runs).
+    pub fn pen_shortcut(&self, squeeze: bool, at: Option<(f32, f32)>) {
+        if !self.paused.get()
+            && let Some((x, y)) = at
+        {
+            self.gesture(Gesture::Point(x, y));
+        }
+        let at = at.map(|point| self.frame_points(point));
+        self.notify(ViewEvent::PenShortcut { squeeze, at });
+    }
+
+    /// Plays the pen's own haptic, where it has one (Apple Pencil Pro): a
+    /// light one as a radial choice moves, a firmer one as it completes.
+    pub fn pen_feedback(&self, completed: bool) {
+        #[cfg(target_os = "ios")]
+        if let Some(host) = self.host.borrow().as_ref() {
+            host.pencil_feedback(completed);
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = completed;
+    }
+
+    /// A point in view pixels as points from the presented frame's top-left.
+    fn frame_points(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let [left, top, ..] = self.frame_rectangle();
+        let scale = self.touch_scale.get().max(f32::EPSILON);
+        ((x - left as f32) / scale, (y - top as f32) / scale)
+    }
+
+    /// The overlay closed the quick radial.
+    pub fn radial_closed(&self) {
+        self.pen.borrow_mut().radial_closed();
+    }
+
+    fn pen_outputs(&self, out: Vec<PenOutput>) {
+        let before = self.events.borrow().len();
+        for output in out {
+            match output {
+                PenOutput::Mouse(gesture) => {
+                    let point = matches!(gesture, Gesture::Point(..));
+                    let had_pad_cursor = point && self.gamepad_cursor.replace(false);
+                    self.gesture(gesture);
+                    // The drawn cursor follows a hovering pen; a pen taking
+                    // over from a controller hides the controller's.
+                    if had_pad_cursor || (point && self.pen_cursor.get().is_some()) {
+                        self.show_cursor();
+                    }
+                }
+                PenOutput::Cursor(style) => {
+                    self.pen_cursor.set(style);
+                    self.show_cursor();
+                }
+                PenOutput::Prepare => self.notify(ViewEvent::Radial(RadialInput::Prepare)),
+                PenOutput::Unprepare => self.notify(ViewEvent::Radial(RadialInput::Unprepare)),
+                PenOutput::OpenRadial(x, y) => {
+                    let (x, y) = self.frame_points((x, y));
+                    self.notify(ViewEvent::Radial(RadialInput::OpenAt { x, y }));
+                }
+                PenOutput::CloseRadial => self.notify(ViewEvent::Radial(RadialInput::Cancel)),
+                PenOutput::Haptic => self.notify(ViewEvent::Haptic),
+            }
+        }
+        // A pen timer armed without an event still needs the loop awake.
+        if self.events.borrow().len() == before && self.pen.borrow().deadline().is_some() {
+            self.signal_wake();
+        }
+    }
+
+    /// Locks Ctrl down for the overlay, which a visual novel reads as skip,
+    /// or lets it go. The next touch on the game lets it go instead of
+    /// reaching the game, so stopping a skip never clicks (AND-APP-14).
+    pub fn set_ctrl_lock(&self, locked: bool) {
+        if !self.paused.get() && self.ctrl_lock.borrow_mut().set(locked) {
+            self.overlay_key(0x11, locked);
+        }
+    }
+
+    /// Whether the locked Ctrl takes a touch event ([`crate::mobile::CtrlLock`]).
+    fn swallow(&self, pointer: i32, action: TouchAction) -> bool {
+        use crate::mobile::CtrlLockTouch;
+        let touch = self.ctrl_lock.borrow_mut().touch(pointer, action);
+        if touch == CtrlLockTouch::Unlock {
+            self.overlay_key(0x11, false);
+            self.notify(ViewEvent::CtrlUnlocked);
+        }
+        touch != CtrlLockTouch::Pass
+    }
+
     /// View pixels per point, for the gesture distances.
     pub(crate) fn set_touch_scale(&self, scale: f32) {
+        self.touch_scale.set(scale);
         self.gestures.borrow_mut().set_scale(scale);
     }
     fn now(&self) -> u64 {
@@ -308,10 +521,18 @@ impl GameView {
         for gesture in gestures {
             self.gesture(gesture);
         }
+        let out = self.pen.borrow_mut().tick(self.now());
+        self.pen_outputs(out);
     }
     /// When a gesture timer next needs `take_events`.
     pub(crate) fn input_deadline(&self) -> Option<Instant> {
-        let at = self.gestures.borrow().deadline()?;
+        let at = [
+            self.gestures.borrow().deadline(),
+            self.pen.borrow().deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()?;
         Some(self.created + std::time::Duration::from_millis(at))
     }
     /// Switches between direct touch and the trackpad cursor (AND-APP-14).
@@ -417,6 +638,7 @@ impl GameView {
         match gesture {
             Gesture::Keyboard => return self.notify(ViewEvent::Keyboard),
             Gesture::Haptic => return self.notify(ViewEvent::Haptic),
+            Gesture::Radial(input) => return self.notify(ViewEvent::Radial(input)),
             Gesture::Move(dx, dy) if self.mode.get() == TouchMode::Trackpad => {
                 let (sx, sy) = crate::mobile::touch::magnification_in(rectangle, canvas);
                 let (x, y) = self.cursor.get();
@@ -435,10 +657,7 @@ impl GameView {
         }
         let prev_held = match gesture {
             Gesture::Press(button) | Gesture::Release(button) => {
-                let flag = match button {
-                    Button::Left => 1,
-                    Button::Right => 2,
-                };
+                let flag = button.flag();
                 let down = matches!(gesture, Gesture::Press(_));
                 let mut state = self.buttons.get();
                 let changed = state.set_gesture(flag, down);
@@ -475,24 +694,23 @@ impl GameView {
         let (x, y) = self.cursor.get();
         (x as u32 & 0xffff) | (y as u32) << 16
     }
-    /// Shows the trackpad or gamepad cursor at the mouse position, or hides it.
+    /// Shows the trackpad, gamepad or pen cursor at the mouse position, or hides it.
     fn show_cursor(&self) {
-        let point =
-            (self.mode.get() == TouchMode::Trackpad || self.gamepad_cursor.get()).then(|| {
-                let (x, y) = self.cursor.get();
-                crate::mobile::touch::client_point_in(
-                    self.frame_rectangle(),
-                    self.canvas.get(),
-                    x,
-                    y,
-                )
-            });
+        let pen = self.pen_cursor.get();
+        let style = pen.unwrap_or(CursorStyle::Arrow);
+        let point = (self.mode.get() == TouchMode::Trackpad
+            || self.gamepad_cursor.get()
+            || pen.is_some())
+        .then(|| {
+            let (x, y) = self.cursor.get();
+            crate::mobile::touch::client_point_in(self.frame_rectangle(), self.canvas.get(), x, y)
+        });
         #[cfg(target_os = "ios")]
         if let Some(host) = self.host.borrow().as_ref() {
-            host.set_cursor(point);
+            host.set_cursor(point, style);
         }
         #[cfg(target_os = "android")]
-        self.notify(ViewEvent::Cursor(point));
+        self.notify(ViewEvent::Cursor(point, style));
     }
     pub fn key(&self, key_code: i32, mut down: bool) {
         if self.paused.get() {
@@ -565,7 +783,23 @@ impl GameView {
     }
     pub(crate) fn pause(&self, paused: bool) {
         self.paused.set(paused);
-        self.gestures.borrow_mut().set_mode(self.mode.get());
+        let cancelled = self.gestures.borrow_mut().set_mode(self.mode.get());
+        for gesture in cancelled {
+            if let Gesture::Radial(input) = gesture {
+                self.notify(ViewEvent::Radial(input));
+            }
+        }
+        for output in self.pen.borrow_mut().reset() {
+            match output {
+                PenOutput::Unprepare => self.notify(ViewEvent::Radial(RadialInput::Unprepare)),
+                PenOutput::CloseRadial => self.notify(ViewEvent::Radial(RadialInput::Cancel)),
+                _ => {}
+            }
+        }
+        if self.pen_cursor.take().is_some() {
+            self.show_cursor();
+        }
+        self.palms.borrow_mut().clear();
         self.buttons.set(ButtonState::default());
         self.events.borrow_mut().retain(|event| {
             !matches!(
@@ -588,6 +822,9 @@ impl GameView {
         self.push(Event::ForceClose);
     }
     pub(crate) fn clear_control_latch(&self) {
+        if self.ctrl_lock.borrow_mut().clear() {
+            self.notify(ViewEvent::CtrlUnlocked);
+        }
         self.control.set(false);
         self.physical_keys.borrow_mut().clear();
         self.keys.borrow().release_all();

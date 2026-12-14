@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.hardware.BatteryState
 import android.hardware.input.InputManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -19,6 +20,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
@@ -30,10 +32,12 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.Settings
 import java.io.File
+import kotlin.math.roundToInt
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -50,6 +54,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+
+/** The air actions res/xml/spen_remote_actions.xml declares, on KEYCODE_BUTTON_1 onwards. */
+private const val SPEN_AIR_ACTIONS = 8
 
 @Keep
 class MainActivity : TauriActivity() {
@@ -240,7 +247,7 @@ class MainActivity : TauriActivity() {
             registerNoisyReceiver()
             if (resumed) requestAudioFocus()
         } else {
-            container?.setCursor(false, 0f, 0f)
+            container?.setCursor(false, 0f, 0f, false)
             unregisterNoisyReceiver()
             abandonAudioFocus()
             requestedOrientation = previousOrientation
@@ -352,6 +359,8 @@ class MainActivity : TauriActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && gameMode) applyGameBars()
+        // AND-APP-14: a system panel the pen's side button summoned takes that press.
+        if (!hasFocus) nativeFocusLost()
     }
 
     override fun onDestroy() {
@@ -441,6 +450,48 @@ class MainActivity : TauriActivity() {
         if (trackedGamepads.isEmpty()) stopGamepadTick()
     }
 
+    /**
+     * Plays a short rumble on a tracked controller: firm when [strong], light
+     * otherwise. Called by the launcher when a latching button turns on or off.
+     */
+    fun gamepadRumble(stableId: String, strong: Boolean) {
+        val deviceId = trackedGamepads.entries.firstOrNull { it.value.stableId == stableId }?.key ?: return
+        val device = InputDevice.getDevice(deviceId) ?: return
+        val vibrator = if (Build.VERSION.SDK_INT >= 31) {
+            device.vibratorManager.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            device.vibrator
+        }
+        if (!vibrator.hasVibrator()) return
+        val amplitude = if (!vibrator.hasAmplitudeControl()) {
+            VibrationEffect.DEFAULT_AMPLITUDE
+        } else if (strong) {
+            220
+        } else {
+            100
+        }
+        vibrator.vibrate(VibrationEffect.createOneShot(if (strong) 40L else 20L, amplitude))
+    }
+
+    /**
+     * The lowest charge in percent among tracked controllers that are
+     * discharging, or -1 when none reports one. Battery state needs API 31.
+     */
+    fun gamepadLowestBattery(): Int {
+        if (Build.VERSION.SDK_INT < 31) return -1
+        return trackedGamepads.keys.mapNotNull { deviceId ->
+            val battery = InputDevice.getDevice(deviceId)?.batteryState ?: return@mapNotNull null
+            val capacity = battery.capacity
+            if (!battery.isPresent || capacity.isNaN() ||
+                battery.status != BatteryState.STATUS_DISCHARGING
+            ) {
+                return@mapNotNull null
+            }
+            (capacity.coerceIn(0f, 1f) * 100f).roundToInt()
+        }.minOrNull() ?: -1
+    }
+
     private fun updateGamepadTick(needed: Boolean) {
         if (needed && !gamepadTicking) {
             gamepadTicking = true
@@ -472,6 +523,11 @@ class MainActivity : TauriActivity() {
         KeyEvent.KEYCODE_DPAD_RIGHT -> 13
         KeyEvent.KEYCODE_BUTTON_START -> 14
         KeyEvent.KEYCODE_BUTTON_SELECT -> 15
+        // Guide / Home / PS: the launcher menu (adv_shell GamepadButton::Home).
+        KeyEvent.KEYCODE_BUTTON_MODE -> 16
+        // Share / Create / Capture where the controller's key layout reports one
+        // (GamepadButton::Share): the launcher's screenshot.
+        KeyEvent.KEYCODE_MEDIA_RECORD -> 17
         else -> -1
     }
 
@@ -486,8 +542,28 @@ class MainActivity : TauriActivity() {
                 return true
             }
         }
+        // AND-APP-14: a Bluetooth S Pen air action arrives as the trigger key
+        // res/xml/spen_remote_actions.xml names, from no controller.
+        val air = event.keyCode - KeyEvent.KEYCODE_BUTTON_1
+        if (tracked == null &&
+            hasSpen() &&
+            (event.device == null || !isRealGamepad(event.device)) &&
+            air in 0 until SPEN_AIR_ACTIONS
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                Log.i("hitode", "S Pen air action $air from device ${event.deviceId} source ${event.source}")
+                nativeSpenAction(air)
+            }
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
+
+    /**
+     * The device has an S Pen (Samsung's `spen_usp` feature). A Bluetooth one can
+     * send air actions; the feature does not tell whether this one can.
+     */
+    fun hasSpen(): Boolean = packageManager.hasSystemFeature("com.sec.feature.spen_usp")
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val tracked = trackedGamepads[event.deviceId]
@@ -563,6 +639,14 @@ class MainActivity : TauriActivity() {
         return revealDirectory(uri)
     }
 
+    /** Opens a game's screenshot folder in the system Files app, or the screenshots root when empty. */
+    fun revealScreenshots(relative: String): Boolean {
+        val trimmed = relative.trim('/')
+        val docId = if (trimmed.isEmpty()) DriveProvider.SHOTS else "${DriveProvider.SHOTS}/$trimmed"
+        val uri = DocumentsContract.buildDocumentUri(DriveProvider.AUTHORITY, docId)
+        return revealDirectory(uri)
+    }
+
     /** Opens a folder inside drive C: in the system Files app, falling back to the C: root. */
     fun revealDriveFolder(relative: String): Boolean {
         val trimmed = relative.trim('/')
@@ -601,8 +685,8 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    fun setCursor(shown: Boolean, x: Float, y: Float) {
-        container?.setCursor(shown, x, y)
+    fun setCursor(shown: Boolean, x: Float, y: Float, context: Boolean) {
+        container?.setCursor(shown, x, y, context)
     }
 
     fun registerLanSyncService(
@@ -1066,7 +1150,10 @@ class MainActivity : TauriActivity() {
         density: Float,
     ): FloatArray?
     external fun nativeRouteTouch(xCss: Float, yCss: Float): Boolean
-    external fun nativeTouch(pointer: Int, action: Int, x: Float, y: Float)
+    external fun nativeTouch(pointer: Int, action: Int, x: Float, y: Float, radius: Float)
+    external fun nativePen(action: Int, x: Float, y: Float, eraser: Boolean, buttons: Int)
+    external fun nativeFocusLost()
+    external fun nativeSpenAction(action: Int)
     external fun nativePause()
     external fun nativeBack(edge: Int)
     external fun nativeResume()

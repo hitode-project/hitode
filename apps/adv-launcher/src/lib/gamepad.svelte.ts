@@ -8,6 +8,7 @@ import {
   normalizeGamepadConfig,
   type GamepadButtonId,
   type GamepadConfig,
+  type GamepadDevice,
   type GamepadPress,
   type GamepadProfile,
   type GamepadSnapshot,
@@ -70,6 +71,8 @@ function loadPreviewSnapshot(): GamepadSnapshot {
 class GamepadStore {
   config = $state<GamepadConfig>(defaultGamepadConfig());
   connectedIds = $state<string[]>([]);
+  /** The lowest low charge among connected controllers, in percent, as of the last {@link checkBattery}. */
+  lowBattery = $state<number | null>(null);
   lastPress = $state<{ deviceId: string; button: GamepadButtonId; seq: number } | null>(null);
   #pressSeq = 0;
 
@@ -95,6 +98,15 @@ class GamepadStore {
     if (!inTauri) return;
     const snap = await call<GamepadSnapshot | null>("gamepad_get_state", {}, null);
     if (snap) this.#apply(snap);
+  }
+
+  /** Asks the host for a low controller charge; the pause menu calls it on opening. */
+  async checkBattery(): Promise<void> {
+    if (!inTauri || this.connectedIds.length === 0) {
+      this.lowBattery = null;
+      return;
+    }
+    this.lowBattery = await call<number | null>("gamepad_low_battery", {}, null);
   }
 
   #apply(snap: GamepadSnapshot): void {
@@ -126,6 +138,19 @@ class GamepadStore {
 
   isConnected(deviceId: string): boolean {
     return this.connectedIds.includes(deviceId);
+  }
+
+  /** Finds `deviceId`, falling back to the first connected or known controller. */
+  deviceById(deviceId: string | null): GamepadDevice | null {
+    if (deviceId) {
+      const exact = this.config.devices.find((d) => d.id === deviceId);
+      if (exact) return exact;
+    }
+    for (const id of this.connectedIds) {
+      const connected = this.config.devices.find((d) => d.id === id);
+      if (connected) return connected;
+    }
+    return this.config.devices[0] ?? null;
   }
 
   profileById(id: string): GamepadProfile {

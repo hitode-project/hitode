@@ -3,30 +3,43 @@
 //! Listens to `GCControllerDidConnectNotification` / `Disconnect` and attaches
 //! `valueChangedHandler` on each `GCExtendedGamepad`. A 60 Hz `NSTimer` runs
 //! only while an analog stick mapped to cursor or wheel is actively deflected.
+//! [`rumble`] plays a short transient through the controller's own haptics
+//! (`GCDeviceHaptics` and Core Haptics) on controllers that have them.
 
 use crate::gamepad;
 use adv_shell::gamepad::{GamepadButton, GamepadStyle};
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_foundation::{
-    NSArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
-    NSTimer,
+    NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSObjectProtocol,
+    NSOperationQueue, NSString, NSTimer,
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
 
 #[link(name = "GameController", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    static GCHapticsLocalityDefault: &'static NSString;
+}
+
+#[link(name = "CoreHaptics", kind = "framework")]
+unsafe extern "C" {
+    static CHHapticEventTypeHapticTransient: &'static NSString;
+    static CHHapticEventParameterIDHapticIntensity: &'static NSString;
+    static CHHapticEventParameterIDHapticSharpness: &'static NSString;
+}
 
 struct Attached {
     ptr: usize,
     id: String,
-    #[allow(dead_code)]
     controller: Retained<AnyObject>,
-    buttons: [bool; 16],
+    buttons: [bool; 18],
     sticks: [f32; 4],
+    /// The controller's `CHHapticEngine`, made on the first rumble. It shuts
+    /// itself down when idle and restarts when a player starts.
+    haptics: Option<Retained<AnyObject>>,
 }
 
 #[derive(Default)]
@@ -187,8 +200,9 @@ fn attach_controller(controller: Retained<AnyObject>) {
             ptr,
             id: id.clone(),
             controller: controller.clone(),
-            buttons: [false; 16],
+            buttons: [false; 18],
             sticks: [0.0; 4],
+            haptics: None,
         });
     });
 
@@ -214,6 +228,20 @@ fn attach_controller(controller: Retained<AnyObject>) {
     );
     unsafe {
         let _: () = msg_send![&*extended, setValueChangedHandler: &*handler];
+    }
+    // The Home button opens the launcher menu; without this the system takes
+    // it (Launchpad on macOS, the Game Center overlay on iOS). The share
+    // button takes the launcher's screenshot, which leaves the overlay out,
+    // instead of the system's.
+    let home: Option<Retained<AnyObject>> = unsafe { msg_send![&*extended, buttonHome] };
+    for button in [home, share_button(&extended)].into_iter().flatten() {
+        const GC_SYSTEM_GESTURE_STATE_DISABLED: isize = 2;
+        unsafe {
+            let _: () = msg_send![
+                &*button,
+                setPreferredSystemGestureState: GC_SYSTEM_GESTURE_STATE_DISABLED
+            ];
+        }
     }
 }
 
@@ -254,7 +282,15 @@ fn axis_value(axis: Option<&AnyObject>) -> f32 {
     unsafe { msg_send![axis, value] }
 }
 
-fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 16], [f32; 4]) {
+/// The Share / Create / Capture button, which `GCExtendedGamepad` names
+/// only in its physical input profile (`GCInputButtonShare`).
+fn share_button(gp: &AnyObject) -> Option<Retained<AnyObject>> {
+    let buttons: Option<Retained<NSDictionary<NSString, AnyObject>>> =
+        unsafe { msg_send![gp, buttons] };
+    buttons?.objectForKey(&NSString::from_str("Button Share"))
+}
+
+fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 18], [f32; 4]) {
     let get = |sel_obj: Option<Retained<AnyObject>>| button_pressed(sel_obj.as_deref());
     let btn_a: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonA] };
     let btn_b: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonB] };
@@ -278,6 +314,7 @@ fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 16], [f32; 4]) {
     };
     let menu: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonMenu] };
     let options: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonOptions] };
+    let home: Option<Retained<AnyObject>> = unsafe { msg_send![gp, buttonHome] };
 
     let buttons = [
         get(btn_a),
@@ -296,6 +333,8 @@ fn read_extended_snapshot(gp: &AnyObject) -> ([bool; 16], [f32; 4]) {
         right,
         get(menu),
         get(options),
+        get(home),
+        get(share_button(gp)),
     ];
 
     let read_stick = |stick: Option<Retained<AnyObject>>| -> (f32, f32) {
@@ -370,4 +409,120 @@ fn sync_tick_timer(needs_tick: bool) {
             timer.invalidate();
         }
     });
+}
+
+/// The lowest charge in percent among attached controllers that are
+/// discharging. Charging, full and unknown batteries are left out.
+pub fn lowest_battery() -> Option<u8> {
+    const GC_DEVICE_BATTERY_STATE_DISCHARGING: isize = 0;
+    HOST.with_borrow(|host| {
+        host.attached
+            .iter()
+            .filter_map(|entry| {
+                let battery: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*entry.controller, battery] };
+                let battery = battery?;
+                let state: isize = unsafe { msg_send![&*battery, batteryState] };
+                let level: f32 = unsafe { msg_send![&*battery, batteryLevel] };
+                (state == GC_DEVICE_BATTERY_STATE_DISCHARGING)
+                    .then(|| (level.clamp(0.0, 1.0) * 100.0).round() as u8)
+            })
+            .min()
+    })
+}
+
+/// Plays one transient on a controller's haptics: firm when `strong`, light
+/// otherwise. Controllers without haptics stay silent. Restarts or rebuilds
+/// the engine if iOS stopped it while the app was backgrounded.
+pub fn rumble(device_id: &str, strong: bool) {
+    let intensity = if strong { 0.9 } else { 0.45 };
+    let engine = HOST.with_borrow_mut(|host| {
+        let entry = host.attached.iter_mut().find(|a| a.id == device_id)?;
+        if entry.haptics.is_none() {
+            entry.haptics = make_haptic_engine(&entry.controller);
+        }
+        entry.haptics.clone()
+    });
+    let Some(engine) = engine else {
+        return;
+    };
+    if play_transient(&engine, intensity) {
+        return;
+    }
+    // Backgrounding on iOS stops CHHapticEngine without auto-restarting it on
+    // play; restart once, or recreate the engine if the server reset it.
+    let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+    let restarted: Bool = unsafe { msg_send![&*engine, startAndReturnError: no_error] };
+    if restarted.as_bool() && play_transient(&engine, intensity) {
+        return;
+    }
+    let rebuilt = HOST.with_borrow_mut(|host| {
+        let entry = host.attached.iter_mut().find(|a| a.id == device_id)?;
+        entry.haptics = make_haptic_engine(&entry.controller);
+        entry.haptics.clone()
+    });
+    if let Some(fresh) = rebuilt {
+        let _ = play_transient(&fresh, intensity);
+    }
+}
+
+fn make_haptic_engine(controller: &AnyObject) -> Option<Retained<AnyObject>> {
+    let haptics: Option<Retained<AnyObject>> = unsafe { msg_send![controller, haptics] };
+    let haptics = haptics?;
+    let engine: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*haptics, createEngineWithLocality: GCHapticsLocalityDefault] };
+    let engine = engine?;
+    let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+    let started: Bool = unsafe {
+        let _: () = msg_send![&*engine, setAutoShutdownEnabled: Bool::YES];
+        msg_send![&*engine, startAndReturnError: no_error]
+    };
+    started.as_bool().then_some(engine)
+}
+
+fn play_transient(engine: &AnyObject, intensity: f32) -> bool {
+    let (Some(parameter), Some(event), Some(pattern)) = (
+        AnyClass::get(c"CHHapticEventParameter"),
+        AnyClass::get(c"CHHapticEvent"),
+        AnyClass::get(c"CHHapticPattern"),
+    ) else {
+        return false;
+    };
+    let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+    unsafe {
+        let make_parameter = |id: &NSString, value: f32| -> Retained<AnyObject> {
+            let alloc: Allocated<AnyObject> = msg_send![parameter, alloc];
+            msg_send![alloc, initWithParameterID: id, value: value]
+        };
+        let parameters = NSArray::from_retained_slice(&[
+            make_parameter(CHHapticEventParameterIDHapticIntensity, intensity),
+            make_parameter(CHHapticEventParameterIDHapticSharpness, 0.6),
+        ]);
+        let alloc: Allocated<AnyObject> = msg_send![event, alloc];
+        let transient: Retained<AnyObject> = msg_send![
+            alloc,
+            initWithEventType: CHHapticEventTypeHapticTransient,
+            parameters: &*parameters,
+            relativeTime: 0.0f64
+        ];
+        let events = NSArray::from_retained_slice(&[transient]);
+        let no_curves = NSArray::<AnyObject>::new();
+        let alloc: Allocated<AnyObject> = msg_send![pattern, alloc];
+        let pattern: Option<Retained<AnyObject>> = msg_send![
+            alloc,
+            initWithEvents: &*events,
+            parameters: &*no_curves,
+            error: no_error
+        ];
+        let Some(pattern) = pattern else {
+            return false;
+        };
+        let player: Option<Retained<AnyObject>> =
+            msg_send![engine, createPlayerWithPattern: &*pattern, error: no_error];
+        if let Some(player) = player {
+            let started: Bool = msg_send![&*player, startAtTime: 0.0f64, error: no_error];
+            return started.as_bool();
+        }
+        false
+    }
 }

@@ -6,7 +6,16 @@ function cornerInset(radius: number, depth: number): number {
   return radius - Math.sqrt(radius * radius - d * d);
 }
 
-export type SystemKeyKind = "menu" | "hide" | "kbd";
+/**
+ * `radial` holds the quick radial open and `fine` slows the cursor while
+ * held; only a controller button can bind them (a pen shortcut may open the
+ * radial). `shot` saves a screenshot of the game; the quick radial, a pen
+ * shortcut and a controller button can bind it, not an on-screen key.
+ */
+export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine" | "shot";
+
+/** The screenshot action, as the quick radial and the key pickers offer it. */
+export const SHOT_BINDING: KeyBinding = { kind: "sys", sys: "shot", label: "截图" };
 export type MouseKeyButton = "left" | "middle" | "right";
 
 export type KeyBinding =
@@ -55,9 +64,115 @@ export interface KeyProfile {
   items: OverlayItem[];
 }
 
+/** One slot of the quick radial; `latch` locks and unlocks instead of tapping. */
+export interface RadialSlot {
+  binding: KeyBinding;
+  latch: boolean;
+}
+
+/** The quick radial's eight slots, clockwise from up (lib/radial.ts); null is empty. */
+export type RadialSlots = (RadialSlot | null)[];
+
 export interface StoredKeyLayouts {
   profiles: KeyProfile[];
   games: Record<string, string>;
+  /** The quick radial of every game without its own. */
+  radial: RadialSlots;
+  /** Games with a quick radial of their own. */
+  gameRadials: Record<string, RadialSlots>;
+  /** What the pen shortcuts do in every game without its own. */
+  pen: PenShortcuts;
+  /** Games with pen shortcuts of their own. */
+  gamePens: Record<string, PenShortcuts>;
+}
+
+/**
+ * Apple Pencil's double tap (`tap`) and squeeze, and a Bluetooth S Pen's
+ * eight air actions: its button clicked once or twice, the pen waved up,
+ * down, left or right, or circled either way.
+ */
+export const PEN_SHORTCUT_KINDS = [
+  "tap",
+  "squeeze",
+  "air-click",
+  "air-double",
+  "air-up",
+  "air-down",
+  "air-left",
+  "air-right",
+  "air-cw",
+  "air-ccw",
+] as const;
+export type PenShortcutKind = (typeof PEN_SHORTCUT_KINDS)[number];
+/** What each pen shortcut does, as a radial slot would; null does nothing. */
+export type PenShortcuts = Record<PenShortcutKind, RadialSlot | null>;
+
+const penSlot = (binding: KeyBinding, latch = false): RadialSlot => ({ binding, latch });
+
+/**
+ * As shipped. A Pencil double tap clicks right, as Apple Pencil 2 switches
+ * tools, and a squeeze opens the quick radial where the Pencil hovers. An
+ * S Pen click is Enter rather than a left click, which would land wherever
+ * the last touch left the mouse, perhaps on the game's skip button.
+ */
+export function defaultPenShortcuts(): PenShortcuts {
+  return {
+    tap: penSlot({ kind: "mouse", button: "right", right: true, label: "右键" }),
+    squeeze: penSlot({ kind: "sys", sys: "radial", label: "快捷轮盘" }),
+    "air-click": penSlot({ kind: "vk", vk: 0x0d, label: "Enter" }),
+    "air-double": penSlot({ kind: "vk", vk: 0x11, label: "Ctrl" }, true),
+    "air-up": penSlot({ kind: "wheel", notches: 1, label: "滚轮 ↑" }),
+    "air-down": penSlot({ kind: "wheel", notches: -1, label: "滚轮 ↓" }),
+    "air-left": penSlot({ kind: "vk", vk: 0x1b, label: "Esc" }),
+    "air-right": penSlot({ kind: "mouse", button: "right", right: true, label: "右键" }),
+    "air-cw": penSlot({ kind: "sys", sys: "menu", label: "菜单" }),
+    "air-ccw": penSlot({ kind: "sys", sys: "hide", label: "显隐" }),
+  };
+}
+
+function normalizePenShortcut(raw: unknown): RadialSlot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const binding = validBinding((raw as Record<string, unknown>).binding, ["radial", "shot"]);
+  if (!binding) return null;
+  return { binding, latch: Boolean((raw as Record<string, unknown>).latch) && bindingCanLatch(binding) };
+}
+
+export function normalizePenShortcuts(raw: unknown): PenShortcuts {
+  const defaults = defaultPenShortcuts();
+  if (!raw || typeof raw !== "object") return defaults;
+  const obj = raw as Record<string, unknown>;
+  // A key set to null is a shortcut emptied on purpose.
+  return Object.fromEntries(
+    PEN_SHORTCUT_KINDS.map((kind) => [kind, kind in obj ? normalizePenShortcut(obj[kind]) : defaults[kind]]),
+  ) as PenShortcuts;
+}
+
+/**
+ * The quick radial as shipped: the wheel up, a screenshot, a locking Ctrl
+ * to skip, the pause menu, Esc and showing or hiding the controls.
+ */
+export function defaultRadialSlots(): RadialSlots {
+  return [
+    { binding: { kind: "wheel", notches: 1, label: "滚轮 ↑" }, latch: false },
+    { binding: SHOT_BINDING, latch: false },
+    { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true },
+    null,
+    { binding: { kind: "sys", sys: "menu", label: "菜单" }, latch: false },
+    null,
+    { binding: { kind: "vk", vk: 0x1b, label: "Esc" }, latch: false },
+    { binding: { kind: "sys", sys: "hide", label: "显隐" }, latch: false },
+  ];
+}
+
+export function normalizeRadialSlots(raw: unknown): RadialSlots | null {
+  if (!Array.isArray(raw)) return null;
+  return Array.from({ length: 8 }, (_, i) => {
+    const entry: unknown = raw[i];
+    if (!entry || typeof entry !== "object") return null;
+    const binding = validBinding((entry as Record<string, unknown>).binding, ["shot"]);
+    if (!binding) return null;
+    return { binding, latch: Boolean((entry as Record<string, unknown>).latch) && bindingCanLatch(binding) };
+  });
 }
 
 export const MIN_OPACITY = 0.15;
@@ -386,7 +501,12 @@ export function defaultProfiles(): KeyProfile[] {
   ];
 }
 
-function validBinding(raw: unknown): KeyBinding | null {
+/**
+ * A stored binding, if valid. Beyond the on-screen keys' launcher actions,
+ * only those in `extra` are: a screenshot for the radial, and also the
+ * radial for a pen shortcut.
+ */
+function validBinding(raw: unknown, extra: SystemKeyKind[] = []): KeyBinding | null {
   if (!raw || typeof raw !== "object") return null;
   const b = raw as Record<string, unknown>;
   if (typeof b.label !== "string" || !b.label) return null;
@@ -404,8 +524,9 @@ function validBinding(raw: unknown): KeyBinding | null {
   if (b.kind === "wheel" && (b.notches === 1 || b.notches === -1)) {
     return { kind: "wheel", notches: b.notches, label: b.label };
   }
-  if (b.kind === "sys" && (b.sys === "menu" || b.sys === "hide" || b.sys === "kbd")) {
-    return { kind: "sys", sys: b.sys, label: b.label };
+  const sys = b.sys as SystemKeyKind;
+  if (b.kind === "sys" && (sys === "menu" || sys === "hide" || sys === "kbd" || extra.includes(sys))) {
+    return { kind: "sys", sys, label: b.label };
   }
   return null;
 }
@@ -448,7 +569,14 @@ function validItem(raw: unknown, fallbackIdx: number): OverlayItem | null {
 export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
   const defaults = defaultProfiles();
   if (!raw || typeof raw !== "object") {
-    return { profiles: defaults, games: {} };
+    return {
+      profiles: defaults,
+      games: {},
+      radial: defaultRadialSlots(),
+      gameRadials: {},
+      pen: defaultPenShortcuts(),
+      gamePens: {},
+    };
   }
   const obj = raw as Record<string, unknown>;
   const profiles: KeyProfile[] = [];
@@ -490,5 +618,25 @@ export function normalizeStoredKeyLayouts(raw: unknown): StoredKeyLayouts {
       }
     }
   }
-  return { profiles, games };
+  const gameRadials: Record<string, RadialSlots> = {};
+  if (obj.gameRadials && typeof obj.gameRadials === "object") {
+    for (const [gameId, slots] of Object.entries(obj.gameRadials as Record<string, unknown>)) {
+      const normalized = normalizeRadialSlots(slots);
+      if (normalized) gameRadials[gameId] = normalized;
+    }
+  }
+  const gamePens: Record<string, PenShortcuts> = {};
+  if (obj.gamePens && typeof obj.gamePens === "object") {
+    for (const [gameId, pens] of Object.entries(obj.gamePens as Record<string, unknown>)) {
+      if (pens && typeof pens === "object") gamePens[gameId] = normalizePenShortcuts(pens);
+    }
+  }
+  return {
+    profiles,
+    games,
+    radial: normalizeRadialSlots(obj.radial) ?? defaultRadialSlots(),
+    gameRadials,
+    pen: normalizePenShortcuts(obj.pen),
+    gamePens,
+  };
 }

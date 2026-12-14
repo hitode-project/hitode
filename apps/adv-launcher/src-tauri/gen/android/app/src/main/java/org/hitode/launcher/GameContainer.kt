@@ -25,6 +25,29 @@ private const val TARGET_OVERLAY = 0
 private const val TARGET_GAME = 1
 private const val TARGET_EDGE = 2
 
+/** `nativePen` actions beyond MotionEvent's own down, up, move and cancel. */
+private const val PEN_HOVER = 7
+private const val PEN_HOVER_EXIT = 10
+private const val PEN_BUTTONS = 11
+
+/** The stylus barrel buttons in `nativePen`'s button mask. */
+private const val PEN_PRIMARY = 1
+private const val PEN_SECONDARY = 2
+
+private fun isPen(event: MotionEvent, index: Int): Boolean {
+    val tool = event.getToolType(index)
+    return tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER
+}
+
+/** The pen's barrel buttons. Older stylus drivers report them as the mouse's secondary and tertiary. */
+private fun penButtons(event: MotionEvent): Int {
+    val state = event.buttonState
+    var buttons = 0
+    if (state and (MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0) buttons = buttons or PEN_PRIMARY
+    if (state and (MotionEvent.BUTTON_STYLUS_SECONDARY or MotionEvent.BUTTON_TERTIARY) != 0) buttons = buttons or PEN_SECONDARY
+    return buttons
+}
+
 /** Native game surface below the transparent overlay, with one target per pointer. */
 class GameContainer(private val activity: MainActivity, val webView: WebView) :
     FrameLayout(activity), SurfaceHolder.Callback {
@@ -37,6 +60,8 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
     private var overlayDownTime = 0L
     private var gestureInsets = Insets.NONE
     private var imeVisible = false
+    /** A pen hovers over the game rather than the overlay. */
+    private var penHover = false
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -106,9 +131,10 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         }
     }
 
-    /** Shows the trackpad cursor at a point of the game surface, in pixels. */
-    fun setCursor(shown: Boolean, x: Float, y: Float) {
+    /** Shows the trackpad or pen cursor at a point of the game surface, in pixels. */
+    fun setCursor(shown: Boolean, x: Float, y: Float, context: Boolean) {
         cursor.visibility = if (shown) View.VISIBLE else View.GONE
+        cursor.setContext(context)
         cursor.translationX = surfaceView.left + x - cursor.tip
         cursor.translationY = surfaceView.top + y - cursor.tip
     }
@@ -127,9 +153,11 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         activity.nativeSurfaceDestroyed(holder.surface, frame.width(), frame.height())
     }
 
-    private fun routePointer(x: Float, y: Float): Int {
+    private fun routePointer(x: Float, y: Float, isPen: Boolean = false): Int {
         val density = resources.displayMetrics.density
         if (!activity.nativeRouteTouch(x / density, y / density)) return TARGET_OVERLAY
+        // A stylus tip is never a system edge-swipe gesture; route straight to the game.
+        if (isPen) return TARGET_GAME
         // Let a system gesture or transient bar swipe start without sending motion to Wine.
         val edge = x < gestureInsets.left || x >= width - gestureInsets.right ||
             y < gestureInsets.top || y >= height - gestureInsets.bottom
@@ -145,7 +173,7 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         }
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             val idx = event.actionIndex
-            val target = routePointer(event.getX(idx), event.getY(idx))
+            val target = routePointer(event.getX(idx), event.getY(idx), isPen(event, idx))
             pointerTargets.put(event.getPointerId(idx), target)
         }
 
@@ -153,10 +181,18 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
             pointerTargets.get(event.getPointerId(index), TARGET_OVERLAY)
 
         fun forwardGame(index: Int, pointerAction: Int) {
-            activity.nativeTouch(
-                event.getPointerId(index), pointerAction,
-                event.getX(index) - surfaceView.left, event.getY(index) - surfaceView.top,
-            )
+            val x = event.getX(index) - surfaceView.left
+            val y = event.getY(index) - surfaceView.top
+            if (isPen(event, index)) {
+                activity.nativePen(
+                    pointerAction, x, y,
+                    event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER, penButtons(event),
+                )
+            } else {
+                // AND-APP-14: a wide contact just after the pen is a palm.
+                val radius = event.getTouchMajor(index) / 2f / resources.displayMetrics.density
+                activity.nativeTouch(event.getPointerId(index), pointerAction, x, y, radius)
+            }
         }
 
         // AND-APP-18: touches starting in system gesture or transient bar strips
@@ -166,11 +202,11 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         fun forwardEdgeTap(pointerId: Int, x: Float, y: Float) {
             activity.nativeTouch(
                 pointerId, MotionEvent.ACTION_DOWN,
-                x - surfaceView.left, y - surfaceView.top,
+                x - surfaceView.left, y - surfaceView.top, 0f,
             )
             activity.nativeTouch(
                 pointerId, MotionEvent.ACTION_UP,
-                x - surfaceView.left, y - surfaceView.top,
+                x - surfaceView.left, y - surfaceView.top, 0f,
             )
         }
 
@@ -269,6 +305,44 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         return handled
     }
 
+    /**
+     * AND-APP-14: a pen hovering over the game moves its mouse; over the
+     * overlay it reaches the webview, so the quick radial can light a slot.
+     */
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        if (!isPen(event, 0)) return super.dispatchHoverEvent(event)
+        val over = event.actionMasked != MotionEvent.ACTION_HOVER_EXIT &&
+            routePointer(event.x, event.y) != TARGET_OVERLAY
+        if (over) {
+            penHover = true
+            activity.nativePen(
+                PEN_HOVER, event.x - surfaceView.left, event.y - surfaceView.top, false, penButtons(event),
+            )
+            return true
+        }
+        if (penHover) {
+            penHover = false
+            activity.nativePen(PEN_HOVER_EXIT, 0f, 0f, false, 0)
+        }
+        return super.dispatchHoverEvent(event)
+    }
+
+    /**
+     * The pen's barrel buttons, pressed or let go while hovering. Forwarded
+     * even when the quick radial's modal layer ended `penHover`, so clicking
+     * the side button again still dismisses the pen's open radial (`Pen::buttons`).
+     */
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (isPen(event, 0) &&
+            (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE)
+        ) {
+            activity.nativePen(PEN_BUTTONS, 0f, 0f, false, penButtons(event))
+            if (penHover) return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     private fun dispatchOverlaySubset(event: MotionEvent, action: Int, overlayCount: Int): Boolean {
         val actionIdx = event.actionIndex
         val actionIsOverlay =
@@ -355,6 +429,17 @@ private class Cursor(context: Context) : View(context) {
         lineTo(13f, 11.5f)
         close()
     }
+    /** A menu badge by the arrow: the pen's side button makes the tip click right. */
+    private val badge = Path().apply {
+        addRoundRect(9f, 13f, 19f, 21f, 1.5f, 1.5f, Path.Direction.CW)
+    }
+    private val badgeLines = Path().apply {
+        for (y in floatArrayOf(15.5f, 17f, 18.5f)) {
+            moveTo(11f, y)
+            lineTo(17f, y)
+        }
+    }
+    private var badged = false
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.BLACK
@@ -367,6 +452,13 @@ private class Cursor(context: Context) : View(context) {
         visibility = GONE
     }
 
+    fun setContext(shown: Boolean) {
+        if (badged != shown) {
+            badged = shown
+            invalidate()
+        }
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val size = (22 * scale).roundToInt()
         setMeasuredDimension(size, size)
@@ -377,5 +469,10 @@ private class Cursor(context: Context) : View(context) {
         canvas.scale(scale, scale)
         canvas.drawPath(arrow, fill)
         canvas.drawPath(arrow, outline)
+        if (badged) {
+            canvas.drawPath(badge, fill)
+            canvas.drawPath(badge, outline)
+            canvas.drawPath(badgeLines, outline)
+        }
     }
 }

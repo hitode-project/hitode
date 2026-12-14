@@ -7,7 +7,8 @@ use crate::overlay::OverlayState;
 pub use crate::play::Playback;
 use adv_shell::{
     Session,
-    window::{GameContainer, GameView},
+    radial::RadialInput,
+    window::{GameContainer, GameView, ViewEvent},
 };
 use block2::RcBlock;
 use objc2::{
@@ -138,11 +139,32 @@ pub fn prepare_jit() {
     }
 }
 
-/// Reads `UIDevice.currentDevice.name` on the main thread for default sync identity naming.
+/// The device is an iPad, the only kind with Apple Pencil's double tap and
+/// squeeze; read once on the main thread by [`sync_ios_device_name`].
+static IPAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device is an iPad, for the pause menu's Pencil shortcuts.
+pub fn is_ipad() -> bool {
+    IPAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reads `UIDevice.currentDevice.name` on the main thread for default sync
+/// identity naming, and whether the device is an iPad.
 fn sync_ios_device_name() {
     if MainThreadMarker::new().is_none() {
         return;
     }
+    /// `UIUserInterfaceIdiomPad`.
+    const IDIOM_PAD: isize = 1;
+    let idiom: isize = unsafe {
+        let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
+        if device.is_null() {
+            0
+        } else {
+            msg_send![device, userInterfaceIdiom]
+        }
+    };
+    IPAD.store(idiom == IDIOM_PAD, std::sync::atomic::Ordering::Relaxed);
     let name: Option<Retained<NSString>> = unsafe {
         let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
         if device.is_null() {
@@ -464,11 +486,26 @@ pub async fn start_game(
                 (bounds.width * scale) as u32,
                 (bounds.height * scale) as u32,
             )?;
-            let mobile = crate::mobile_view::listener(host_window.clone(), |_| {});
+            let mobile = crate::mobile_view::listener(host_window.clone(), |_, _| {});
             let wake_app = host_window.app_handle().clone();
             view.set_listener(Box::new(move |event| {
+                if event == ViewEvent::Radial(RadialInput::Unprepare) {
+                    // Back to what the overlay last published.
+                    HOST.with(|cell| {
+                        if let Ok(host) = cell.try_borrow()
+                            && let Some(container) = &host.container
+                        {
+                            let state = wake_app.state::<OverlayState>();
+                            container.set_overlay_visible(state.router().input().visible);
+                        }
+                    });
+                }
                 let wake = match &event {
                     adv_shell::window::ViewEvent::Keyboard => true,
+                    adv_shell::window::ViewEvent::PenShortcut { .. } => true,
+                    adv_shell::window::ViewEvent::Radial(
+                        RadialInput::Prepare | RadialInput::OpenAt { .. },
+                    ) => true,
                     adv_shell::window::ViewEvent::Dialogs(set) => {
                         set.dialogs.iter().any(|dialog| dialog.visible)
                     }
@@ -686,6 +723,21 @@ pub async fn change_disc(
     crate::play::disc_changed(changed).await
 }
 
+/// Saves the game's frame, as it drew it, in its screenshot folder.
+#[tauri::command]
+pub async fn game_screenshot(
+    window: WebviewWindow,
+    game_id: String,
+    title: String,
+) -> Result<(), String> {
+    let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
+    let pending = on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.screenshot(path))
+    })
+    .await?;
+    crate::screenshot::wait(pending).await
+}
+
 #[tauri::command]
 pub async fn set_game_filter(window: WebviewWindow, filter: String) -> Result<(), String> {
     let filter = crate::play::upscaler(&filter)?;
@@ -782,6 +834,63 @@ pub async fn game_key(window: WebviewWindow, key: u32, down: bool) -> Result<(),
     .await
 }
 
+/// Locks Ctrl down for the overlay, or lets it go ([`crate::ctrl_lock`]).
+#[tauri::command]
+pub async fn game_lock_ctrl(window: WebviewWindow, locked: bool) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    on_ui(window.app_handle(), move || {
+        let allow = !locked || HOST.with_borrow(|host| !host.lifecycle.paused());
+        if allow {
+            crate::ctrl_lock::set(locked);
+            lock_ctrl(locked);
+        } else {
+            crate::ctrl_lock::set(false);
+            crate::ctrl_lock::unlocked(&app);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Lets go of or locks the overlay's Ctrl on the UI thread.
+pub(crate) fn lock_ctrl(locked: bool) {
+    HOST.with_borrow(|host| {
+        if let Some(view) = &host.view {
+            view.set_ctrl_lock(locked);
+        }
+    });
+}
+
+/// The overlay closed the quick radial a pen opened, so the pen's side
+/// button would click again.
+#[tauri::command]
+pub async fn game_radial_closed(window: WebviewWindow) -> Result<(), String> {
+    on_ui(window.app_handle(), move || {
+        HOST.with_borrow(|host| {
+            if let Some(view) = &host.view {
+                view.radial_closed();
+            }
+        });
+        Ok(())
+    })
+    .await
+}
+
+/// Plays the pen's own haptic for the quick radial: Apple Pencil Pro's on
+/// iOS, the device's own on Android.
+#[tauri::command]
+pub async fn pen_feedback(window: WebviewWindow, completed: bool) -> Result<(), String> {
+    on_ui(window.app_handle(), move || {
+        HOST.with_borrow(|host| {
+            if let Some(view) = &host.view {
+                view.pen_feedback(completed);
+            }
+        });
+        Ok(())
+    })
+    .await
+}
+
 /// The overlay's wheel keys, in whole notches.
 #[tauri::command]
 pub async fn game_wheel(window: WebviewWindow, notches: i32) -> Result<(), String> {
@@ -806,11 +915,19 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
 }
 
 pub(crate) fn wake_overlay_for_gamepad() {
-    HOST.with_borrow(|host| {
+    HOST.with_borrow_mut(|host| {
         if let Some(container) = &host.container {
+            if let Some(app) = &host.app {
+                host.overlay_change = app.state::<OverlayState>().changes();
+            }
             container.set_overlay_visible(true);
         }
     });
+}
+
+/// Runs `f` on the thread that owns [`HOST`] (UIKit's main thread on iOS).
+pub(crate) fn run_on_host_thread(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
+    let _ = app.run_on_main_thread(f);
 }
 
 pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput) {
@@ -826,7 +943,8 @@ pub(crate) fn dispatch_gamepad_output(output: adv_shell::gamepad::GamepadOutput)
             }
             GamepadOutput::Wheel { notches } => session.synthetic_wheel(notches),
             GamepadOutput::MouseMove { dx, dy } => session.synthetic_cursor_delta(dx, dy),
-            GamepadOutput::System(_) => {}
+            GamepadOutput::System(_) | GamepadOutput::Latched { .. } | GamepadOutput::Radial(_) => {
+            }
         }
     });
 }

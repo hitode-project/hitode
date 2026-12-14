@@ -5,6 +5,8 @@ function guessPlatform(): string {
   const ua = navigator.userAgent;
   if (/Android/.test(ua)) return "android";
   if (/iPhone|iPad/.test(ua)) return "ios";
+  // iPadOS's web view says it is a Mac; only an iPad has a touch screen among them.
+  if (/Mac/.test(ua) && navigator.maxTouchPoints > 1) return "ios";
   if (/Mac/.test(ua)) return "macos";
   if (/Windows/.test(ua)) return "windows";
   return "linux";
@@ -23,6 +25,10 @@ class Device {
   version = $state("browser preview");
   /** A native game view is attached under the webview. */
   gameView = $state(false);
+  /** A Samsung device with an S Pen; a Bluetooth one can send air actions. */
+  penAirActions = $state(false);
+  /** An iPad, where Apple Pencil can double tap and squeeze. */
+  pencilShortcuts = $state(false);
   readonly simulated = new URLSearchParams(location.search).has("phone");
   readonly touch = $derived(this.platform === "android" || this.platform === "ios" || this.simulated);
   #narrow = $state(false);
@@ -44,6 +50,8 @@ class Device {
             this.platform = info.platform;
             this.version = info.version;
             this.gameView = info.gameView;
+            this.penAirActions = info.penAirActions ?? false;
+            this.pencilShortcuts = info.pencilShortcuts ?? false;
           },
           (error) => {
             console.error("host_info failed", error);

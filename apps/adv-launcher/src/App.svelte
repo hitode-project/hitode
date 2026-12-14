@@ -8,6 +8,7 @@
   import MemoryNotice from "./components/MemoryNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
+  import GamepadHintBar from "./components/GamepadHintBar.svelte";
   import SelectSheet from "./components/SelectSheet.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import { androidStorage } from "./lib/android-access.svelte";
@@ -16,9 +17,11 @@
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { prefs } from "./lib/prefs.svelte";
+  import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
+  import QuickControls from "./pages/QuickControls.svelte";
   import GameSaves from "./pages/GameSaves.svelte";
   import GameStorage from "./pages/GameStorage.svelte";
   import GameRun from "./pages/GameRun.svelte";
@@ -31,6 +34,7 @@
   import SaveStorage from "./pages/SaveStorage.svelte";
   import SaveSync from "./pages/SaveSync.svelte";
   import Scan from "./pages/Scan.svelte";
+  import ScreenshotStorage from "./pages/ScreenshotStorage.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
@@ -94,6 +98,7 @@
   });
 
   $effect(() => setGameActive(route.name === "game"));
+  $effect(() => spatialNav.install());
   $effect(() => {
     if (!prefs.autoCheckUpdates || route.name !== "library") return;
     const check = () => {
@@ -127,6 +132,7 @@
 {#key locale()}
 <FolderChoice />
 <SelectSheet />
+<GamepadHintBar />
 {#if route.name === "game"}
   <Game gameId={route.gameId} gameView={device.gameView} phone={device.touch} />
 {:else}
@@ -160,8 +166,12 @@
         {#if phonePage}<PhoneSettings />{:else}<Settings />{/if}
       {:else if route.name === "gamepad"}
         <Gamepad />
+      {:else if route.name === "radial"}
+        <QuickControls />
       {:else if route.name === "game-storage" || route.name === "game-files"}
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
+      {:else if route.name === "screenshot-storage"}
+        <ScreenshotStorage />
       {:else if route.name === "save-storage"}
         <SaveStorage />
       {:else if route.name === "save-sync"}

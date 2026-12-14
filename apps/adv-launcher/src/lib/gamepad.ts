@@ -1,4 +1,4 @@
-import type { DpadBind, KeyBinding, KeyCategory } from "./key-layouts";
+import type { DpadBind, KeyBinding, KeyCategory, SystemKeyKind } from "./key-layouts";
 
 export type GamepadButtonId =
   | "south"
@@ -16,11 +16,39 @@ export type GamepadButtonId =
   | "dpadLeft"
   | "dpadRight"
   | "start"
-  | "select";
+  | "select"
+  | StickKeyId;
+
+/** Virtual buttons of a stick in the `keys` role. */
+export type StickKeyId =
+  | "lsUp"
+  | "lsDown"
+  | "lsLeft"
+  | "lsRight"
+  | "rsUp"
+  | "rsDown"
+  | "rsLeft"
+  | "rsRight";
 
 export type GamepadStyle = "xbox" | "ps" | "switch";
 export type GlyphOverride = "auto" | GamepadStyle;
-export type StickRole = "cursor" | "dpad" | "wheel" | "off";
+export type StickRole = "cursor" | "dpad" | "wheel" | "keys" | "off";
+
+/** The `keys` role's virtual buttons per stick, in up, down, left, right order. */
+export const STICK_KEYS: Record<"leftStick" | "rightStick", StickKeyId[]> = {
+  leftStick: ["lsUp", "lsDown", "lsLeft", "lsRight"],
+  rightStick: ["rsUp", "rsDown", "rsLeft", "rsRight"],
+};
+
+export function isStickKey(button: GamepadButtonId): button is StickKeyId {
+  return (
+    (STICK_KEYS.leftStick as readonly string[]).includes(button) ||
+    (STICK_KEYS.rightStick as readonly string[]).includes(button)
+  );
+}
+
+/** Raised when the built-in profiles change in a way saved configs adopt. */
+export const BUILTIN_REV = 3;
 
 export interface GamepadButtonEntry {
   binding: KeyBinding;
@@ -48,6 +76,8 @@ export interface GamepadDevice {
 }
 
 export interface GamepadConfig {
+  /** The built-in profile revision this config has adopted ([`BUILTIN_REV`]). */
+  builtinRev: number;
   unlocked: boolean;
   globalProfileId: string;
   gameProfiles: Record<string, string>;
@@ -98,6 +128,17 @@ export const CATEGORY_TABS: readonly [KeyCategory, string][] = [
   ["system", "系统"],
 ];
 
+const STICK_KEY_GLYPHS: Record<StickKeyId, ButtonGlyph> = {
+  lsUp: { glyph: "L↑", name: "左摇杆 上", shape: "pill" },
+  lsDown: { glyph: "L↓", name: "左摇杆 下", shape: "pill" },
+  lsLeft: { glyph: "L←", name: "左摇杆 左", shape: "pill" },
+  lsRight: { glyph: "L→", name: "左摇杆 右", shape: "pill" },
+  rsUp: { glyph: "R↑", name: "右摇杆 上", shape: "pill" },
+  rsDown: { glyph: "R↓", name: "右摇杆 下", shape: "pill" },
+  rsLeft: { glyph: "R←", name: "右摇杆 左", shape: "pill" },
+  rsRight: { glyph: "R→", name: "右摇杆 右", shape: "pill" },
+};
+
 export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGlyph>> = {
   xbox: {
     south: { glyph: "A", name: "A 键", shape: "round" },
@@ -116,6 +157,8 @@ export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGl
     dpadRight: { glyph: "→", name: "十字键 右", shape: "pill" },
     start: { glyph: "≡", name: "Menu 键", shape: "pill" },
     select: { glyph: "⧉", name: "View 键", shape: "pill" },
+
+    ...STICK_KEY_GLYPHS,
   },
   ps: {
     south: { glyph: "×", name: "× 键", shape: "round" },
@@ -134,6 +177,8 @@ export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGl
     dpadRight: { glyph: "→", name: "方向键 右", shape: "pill" },
     start: { glyph: "Options", name: "Options 键", shape: "pill" },
     select: { glyph: "Create", name: "Create 键", shape: "pill" },
+
+    ...STICK_KEY_GLYPHS,
   },
   switch: {
     south: { glyph: "B", name: "下方 B 键", shape: "round" },
@@ -152,6 +197,8 @@ export const GLYPH_STYLES: Record<GamepadStyle, Record<GamepadButtonId, ButtonGl
     dpadRight: { glyph: "→", name: "十字键 右", shape: "pill" },
     start: { glyph: "+", name: "+ 键", shape: "pill" },
     select: { glyph: "−", name: "− 键", shape: "pill" },
+
+    ...STICK_KEY_GLYPHS,
   },
 };
 
@@ -167,7 +214,7 @@ function wheel(notches: number, label: string): GamepadButtonEntry {
   return { binding: { kind: "wheel", notches, label }, latch: false };
 }
 
-function sys(name: "menu" | "hide" | "kbd", label: string): GamepadButtonEntry {
+function sys(name: SystemKeyKind, label: string): GamepadButtonEntry {
   return { binding: { kind: "sys", sys: name, label }, latch: false };
 }
 
@@ -177,8 +224,8 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
       id: "adv",
       name: "视觉小说",
       builtin: true,
-      leftStick: "cursor",
-      rightStick: "wheel",
+      leftStick: "keys",
+      rightStick: "cursor",
       stickDpadBind: "arrows",
       cursorSpeed: 1.0,
       bindings: {
@@ -188,8 +235,8 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
         north: vk(0x0d, "Enter"),
         l1: vk(0x1b, "Esc"),
         r1: vk(0x11, "Ctrl", true),
-        l2: wheel(1, "滚轮 ↑"),
-        r2: wheel(-1, "滚轮 ↓"),
+        l2: sys("radial", "快捷轮盘"),
+        r2: sys("fine", "精细光标"),
         r3: mouse("middle", "中键"),
         dpadUp: vk(0x26, "↑"),
         dpadDown: vk(0x28, "↓"),
@@ -197,6 +244,10 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
         dpadRight: vk(0x27, "→"),
         start: sys("menu", "菜单"),
         select: sys("kbd", "键盘"),
+        lsUp: wheel(1, "滚轮 ↑"),
+        lsDown: wheel(-1, "滚轮 ↓"),
+        lsLeft: mouse("left", "左键"),
+        lsRight: mouse("right", "右键"),
       },
     },
     {
@@ -254,6 +305,7 @@ export function builtinGamepadProfiles(): GamepadProfile[] {
 
 export function defaultGamepadConfig(): GamepadConfig {
   return {
+    builtinRev: BUILTIN_REV,
     unlocked: false,
     globalProfileId: "adv",
     gameProfiles: {},
@@ -302,7 +354,11 @@ export function isBuiltinModified(profile: GamepadProfile): boolean {
   ) {
     return true;
   }
-  const allButtons = BUTTON_GROUPS.flatMap((g) => g.buttons);
+  const allButtons: GamepadButtonId[] = [
+    ...BUTTON_GROUPS.flatMap((g) => g.buttons),
+    ...STICK_KEYS.leftStick,
+    ...STICK_KEYS.rightStick,
+  ];
   for (const btn of allButtons) {
     const a = profile.bindings[btn];
     const b = base.bindings[btn];
@@ -320,6 +376,33 @@ export function effectiveGlyphStyle(device: GamepadDevice | null): GamepadStyle 
 
 export function glyphsForDevice(device: GamepadDevice | null): Record<GamepadButtonId, ButtonGlyph> {
   return GLYPH_STYLES[effectiveGlyphStyle(device)];
+}
+
+export interface NavButtonSet {
+  style: GamepadStyle;
+  confirm: GamepadButtonId;
+  cancel: GamepadButtonId;
+  more: GamepadButtonId;
+  prev: GamepadButtonId;
+  next: GamepadButtonId;
+  menu: GamepadButtonId;
+}
+
+/**
+ * Resolves the glyph family and physical button slots used for UI navigation
+ * hints, matching the Rust UI-mode confirm/cancel swap for `device`.
+ */
+export function navButtonsForDevice(device: GamepadDevice | null): NavButtonSet {
+  const swap = device?.swapConfirmCancel ?? false;
+  return {
+    style: effectiveGlyphStyle(device),
+    confirm: swap ? "east" : "south",
+    cancel: swap ? "south" : "east",
+    more: "north",
+    prev: "l1",
+    next: "r1",
+    menu: "start",
+  };
 }
 
 export function effectiveButtonSlot(button: GamepadButtonId, swapConfirmCancel: boolean): GamepadButtonId {
@@ -387,6 +470,39 @@ export function dpadPresetBindings(mode: DpadBind): Record<"dpadUp" | "dpadDown"
   };
 }
 
+/**
+ * Brings a saved visual novel preset up to the revisions it missed, each
+ * only where it still holds the old default. Revision 1 moved from a cursor
+ * left stick and a wheel right stick to a four-way keys left stick and a
+ * cursor right stick. Revision 2 moved L2 from the wheel to the quick
+ * radial, and revision 3 R2 from the wheel to the fine cursor.
+ */
+function adoptBuiltinRevisions(rev: number, profiles: GamepadProfile[]): number {
+  const adv = profiles.find((p) => p.id === "adv" && p.builtin);
+  const base = defaultBuiltinProfile("adv")!;
+  // Rev 3: R2 slows the cursor, if it still turns the wheel down.
+  const r2 = adv?.bindings.r2;
+  if (adv && rev < 3 && r2 && !r2.latch && r2.binding.kind === "wheel" && r2.binding.notches === -1) {
+    adv.bindings.r2 = base.bindings.r2!;
+  }
+  // Rev 2: L2 holds the quick radial, if it still turns the wheel up.
+  const l2 = adv?.bindings.l2;
+  if (adv && rev < 2 && l2 && !l2.latch && l2.binding.kind === "wheel" && l2.binding.notches === 1) {
+    adv.bindings.l2 = base.bindings.l2!;
+  }
+  // Rev 1: the left stick presses four-way keys, if the sticks are as shipped.
+  if (rev < 1) {
+    if (adv && adv.leftStick === "cursor" && adv.rightStick === "wheel") {
+      adv.leftStick = base.leftStick;
+      adv.rightStick = base.rightStick;
+      for (const key of STICK_KEYS.leftStick) {
+        adv.bindings[key] ??= base.bindings[key]!;
+      }
+    }
+  }
+  return BUILTIN_REV;
+}
+
 export function normalizeGamepadConfig(raw: GamepadConfig): GamepadConfig {
   const profiles: GamepadProfile[] = raw.profiles.map((p) => {
     const bindings: Partial<Record<GamepadButtonId, GamepadButtonEntry>> = {};
@@ -406,6 +522,7 @@ export function normalizeGamepadConfig(raw: GamepadConfig): GamepadConfig {
       bindings,
     };
   });
+  const builtinRev = adoptBuiltinRevisions(Number.isInteger(raw.builtinRev) ? raw.builtinRev : 0, profiles);
   for (const b of builtinGamepadProfiles()) {
     if (!profiles.some((p) => p.id === b.id)) profiles.push(b);
   }
@@ -420,6 +537,7 @@ export function normalizeGamepadConfig(raw: GamepadConfig): GamepadConfig {
     defaultProfileId: d.defaultProfileId && validIds.has(d.defaultProfileId) ? d.defaultProfileId : null,
   }));
   return {
+    builtinRev,
     unlocked: Boolean(raw.unlocked),
     globalProfileId,
     gameProfiles,

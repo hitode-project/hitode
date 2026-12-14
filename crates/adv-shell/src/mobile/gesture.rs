@@ -11,6 +11,12 @@
 //! from it. In both, two fingers moving turn the wheel, a two-finger tap
 //! clicks right and a three-finger tap asks for the keyboard.
 //!
+//! Two fingers resting together for [`RADIAL_MS`], or one finger held in the
+//! letterbox around the game for the long-press time, open the quick radial
+//! ([`RadialInput`]): the fingers' travel aims it and lifting them chooses.
+//! The overlay is woken ahead of it, after [`RADIAL_PREPARE_MS`] of rest or
+//! as soon as a finger lands in the letterbox.
+//!
 //! The timing follows Moonlight's touch handlers (moonlight-stream,
 //! GPL-3.0-or-later; AbsoluteTouchContext and RelativeTouchContext): the
 //! long press fires from a timer rather than the next move, clicks hold their
@@ -18,6 +24,7 @@
 //! landing near the previous one reuses its point, which steadies double
 //! clicks.
 use super::TouchAction;
+use crate::radial::RadialInput;
 
 /// Movement within this distance leaves a touch a tap or a long press.
 pub const SLOP_POINTS: f32 = 10.0;
@@ -31,6 +38,10 @@ pub const CLICK_MS: u64 = 100;
 /// A tap this soon after the last one, this close to it, clicks its point or starts a trackpad drag.
 const DOUBLE_TAP_MS: u64 = 250;
 const DOUBLE_TAP_POINTS: f32 = 20.0;
+/// Two fingers resting this long open the quick radial.
+pub const RADIAL_MS: u64 = 500;
+/// Two fingers resting this long wake the overlay for the radial.
+pub const RADIAL_PREPARE_MS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TouchMode {
@@ -43,6 +54,8 @@ pub enum TouchMode {
 pub enum Button {
     Left,
     Right,
+    /// Only a pen's second button presses it.
+    Middle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,8 +72,9 @@ pub enum Gesture {
     /// touch screen.
     Scroll(i32),
     Keyboard,
-    /// Light tactile confirmation when a long-press drag engages.
+    /// Light tactile confirmation when a long-press drag or the radial engages.
     Haptic,
+    Radial(RadialInput),
 }
 
 /// What the fingers on the view are doing.
@@ -78,6 +92,12 @@ enum Phase {
     Chord {
         fingers: usize,
         moved: bool,
+    },
+    /// The quick radial, aimed by the first `fingers` pointers from the
+    /// mean point where it opened.
+    Radial {
+        fingers: usize,
+        origin: (f32, f32),
     },
     /// Fingers that no longer form a gesture, until all lift.
     Spent,
@@ -105,11 +125,32 @@ pub struct Gestures {
     wheel: f32,
     /// Where and when the last tap clicked.
     last_tap: Option<(u64, (f32, f32))>,
+    /// The presented frame in view pixels (x, y, width, height); a press
+    /// outside it is in the letterbox.
+    frame: Option<[f32; 4]>,
+    /// The first finger landed in the letterbox.
+    letterbox: bool,
+    /// When resting fingers wake the overlay, and when they open the radial.
+    radial_prepare: Option<u64>,
+    radial_open: Option<u64>,
+    /// The overlay was woken for a radial that has not opened yet.
+    prepared: bool,
 }
 
 impl Gestures {
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
+    }
+
+    /// The presented frame in view pixels, as x, y, width and height.
+    pub fn set_frame(&mut self, frame: [f32; 4]) {
+        self.frame = Some(frame);
+    }
+
+    fn in_letterbox(&self, x: f32, y: f32) -> bool {
+        self.frame.is_some_and(|[fx, fy, width, height]| {
+            x < fx || y < fy || x >= fx + width || y >= fy + height
+        })
     }
 
     /// Changes the mode; a gesture in progress ends.
@@ -124,10 +165,15 @@ impl Gestures {
 
     /// When `tick` next has work, if ever.
     pub fn deadline(&self) -> Option<u64> {
-        match (self.long_press, self.release.map(|r| r.0)) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            self.long_press,
+            self.release.map(|r| r.0),
+            self.radial_prepare,
+            self.radial_open,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Fires the long press and click releases due by `now`.
@@ -139,9 +185,25 @@ impl Gestures {
             self.release = None;
             events.push(Gesture::Release(button));
         }
+        if self.radial_prepare.is_some_and(|at| at <= now) {
+            self.radial_prepare = None;
+            self.prepare(&mut events);
+        }
+        if self.radial_open.is_some_and(|at| at <= now) {
+            self.radial_open = None;
+            if let Phase::Chord {
+                fingers,
+                moved: false,
+            } = self.phase
+            {
+                self.open_radial(fingers, &mut events);
+            }
+        }
         if self.long_press.is_some_and(|at| at <= now) {
             self.long_press = None;
-            if self.phase == Phase::Pending
+            if self.phase == Phase::Pending && self.letterbox {
+                self.open_radial(1, &mut events);
+            } else if self.phase == Phase::Pending
                 && let Some(&(_, origin, _)) = self.pointers.first()
             {
                 self.phase = Phase::Dragging;
@@ -156,7 +218,58 @@ impl Gestures {
                 events.push(Gesture::Haptic);
             }
         }
+        self.settle(&mut events);
         events
+    }
+
+    fn prepare(&mut self, events: &mut Vec<Gesture>) {
+        if !self.prepared {
+            self.prepared = true;
+            events.push(Gesture::Radial(RadialInput::Prepare));
+        }
+    }
+
+    /// Opens the radial for the first `fingers` pointers, from their mean point.
+    fn open_radial(&mut self, fingers: usize, events: &mut Vec<Gesture>) {
+        let Some(origin) = self.centroid(fingers) else {
+            return;
+        };
+        self.phase = Phase::Radial { fingers, origin };
+        self.prepared = false;
+        self.last_tap = None;
+        events.push(Gesture::Radial(RadialInput::Open));
+        events.push(Gesture::Haptic);
+    }
+
+    fn centroid(&self, fingers: usize) -> Option<(f32, f32)> {
+        let aiming = self.pointers.get(..fingers).filter(|p| !p.is_empty())?;
+        let n = aiming.len() as f32;
+        let (x, y) = aiming
+            .iter()
+            .fold((0.0, 0.0), |(x, y), p| (x + p.2.0, y + p.2.1));
+        Some((x / n, y / n))
+    }
+
+    /// Drops radial timers the gesture outgrew, and lets the overlay hide
+    /// again when a woken radial can no longer open.
+    fn settle(&mut self, events: &mut Vec<Gesture>) {
+        let resting = matches!(
+            self.phase,
+            Phase::Chord {
+                fingers: 2,
+                moved: false
+            }
+        );
+        if !resting {
+            self.radial_prepare = None;
+            self.radial_open = None;
+        }
+        let letterbox_hold =
+            self.phase == Phase::Pending && self.letterbox && self.long_press.is_some();
+        if self.prepared && self.radial_open.is_none() && !letterbox_hold {
+            self.prepared = false;
+            events.push(Gesture::Radial(RadialInput::Unprepare));
+        }
     }
 
     pub fn update(
@@ -177,6 +290,7 @@ impl Gestures {
             TouchAction::Up => self.up(id, x, y, now),
             TouchAction::Cancel => self.cancel(id),
         });
+        self.settle(&mut events);
         events
     }
 
@@ -198,16 +312,27 @@ impl Gestures {
                         && (x - last.0).hypot(y - last.1) <= self.points(DOUBLE_TAP_POINTS)
                 });
             self.long_press = Some(now + LONG_PRESS_MS);
+            self.letterbox = self.in_letterbox(x, y);
+            let mut events = Vec::new();
+            if self.letterbox {
+                self.prepare(&mut events);
+            }
+            self.pointers.push((id, (x, y), (x, y)));
+            return events;
         } else {
             self.long_press = None;
             self.pending_moved = false;
             self.tap_drag = false;
             self.last_tap = None;
             self.phase = match self.phase {
-                Phase::Pending => Phase::Chord {
-                    fingers: 2,
-                    moved: false,
-                },
+                Phase::Pending => {
+                    self.radial_prepare = Some(now + RADIAL_PREPARE_MS);
+                    self.radial_open = Some(now + RADIAL_MS);
+                    Phase::Chord {
+                        fingers: 2,
+                        moved: false,
+                    }
+                }
                 Phase::Chord { fingers, moved } => Phase::Chord {
                     fingers: fingers + 1,
                     moved,
@@ -282,6 +407,18 @@ impl Gestures {
                 TouchMode::Trackpad => Gesture::Move(x - last.0, y - last.1),
             }),
             Phase::Moving if primary => events.push(Gesture::Move(x - last.0, y - last.1)),
+            Phase::Radial { fingers, origin } => {
+                if let Some(index) = self.pointers.iter().position(|p| p.0 == id)
+                    && index < fingers
+                    && let Some((cx, cy)) = self.centroid(fingers)
+                {
+                    let scale = self.points(1.0);
+                    events.push(Gesture::Radial(RadialInput::Aim {
+                        x: (cx - origin.0) / scale,
+                        y: (cy - origin.1) / scale,
+                    }));
+                }
+            }
             Phase::Chord { fingers, moved } => {
                 let moved = moved || travelled;
                 // Two fingers turn the wheel by their mean vertical movement.
@@ -312,6 +449,11 @@ impl Gestures {
         };
         let (_, origin, _) = self.pointers.remove(index);
         let mut events = Vec::new();
+        if matches!(self.phase, Phase::Chord { .. }) {
+            // A chord that lost a finger is a tap now, never the radial.
+            self.radial_prepare = None;
+            self.radial_open = None;
+        }
         match self.phase {
             Phase::Dragging if index == 0 => {
                 if self.mode == TouchMode::Direct {
@@ -321,6 +463,10 @@ impl Gestures {
                 self.phase = Phase::Spent;
             }
             Phase::Scrolling | Phase::Moving if index == 0 => self.phase = Phase::Spent,
+            Phase::Radial { fingers, .. } if index < fingers => {
+                events.push(Gesture::Radial(RadialInput::Release));
+                self.phase = Phase::Spent;
+            }
             _ => {}
         }
         if !self.pointers.is_empty() {
@@ -402,6 +548,12 @@ impl Gestures {
                     self.phase = Phase::Spent;
                 }
             }
+            Phase::Radial { fingers, .. } => {
+                if index < fingers {
+                    events.push(Gesture::Radial(RadialInput::Cancel));
+                    self.phase = Phase::Spent;
+                }
+            }
             Phase::Pending | Phase::Chord { .. } => {
                 self.long_press = None;
                 self.pending_moved = false;
@@ -420,10 +572,16 @@ impl Gestures {
         if self.phase == Phase::Dragging {
             events.push(Gesture::Release(Button::Left));
         }
+        if matches!(self.phase, Phase::Radial { .. }) {
+            events.push(Gesture::Radial(RadialInput::Cancel));
+        } else if self.prepared {
+            events.push(Gesture::Radial(RadialInput::Unprepare));
+        }
         *self = Self {
             mode: self.mode,
             scale: self.scale,
             last_tap: self.last_tap,
+            frame: self.frame,
             ..Self::default()
         };
         events
@@ -434,27 +592,41 @@ impl Gestures {
 /// with `buttons` the MK_ flags held before it. Returns the flags held after.
 pub fn mouse(gesture: Gesture, at: u32, buttons: u32) -> (u32, Option<(u32, u32, u32)>) {
     const MOVE: u32 = 0x200;
-    let flag = |button| match button {
-        Button::Left => 1,
-        Button::Right => 2,
-    };
     match gesture {
         Gesture::Point(..) | Gesture::Move(..) => (buttons, Some((MOVE, buttons, at))),
         Gesture::Press(button) => {
-            let held = buttons | flag(button);
-            let message = if button == Button::Left { 0x201 } else { 0x204 };
-            (held, Some((message, held, at)))
+            let held = buttons | button.flag();
+            (held, Some((button.message(true), held, at)))
         }
         Gesture::Release(button) => {
-            let held = buttons & !flag(button);
-            let message = if button == Button::Left { 0x202 } else { 0x205 };
-            (held, Some((message, held, at)))
+            let held = buttons & !button.flag();
+            (held, Some((button.message(false), held, at)))
         }
         Gesture::Scroll(notches) => {
             let delta = notches.saturating_mul(120).clamp(-32768, 32767) as i16 as u16 as u32;
             (buttons, Some((0x20a, delta << 16 | buttons, at)))
         }
-        Gesture::Keyboard | Gesture::Haptic => (buttons, None),
+        Gesture::Keyboard | Gesture::Haptic | Gesture::Radial(_) => (buttons, None),
+    }
+}
+
+impl Button {
+    /// The button's MK_ flag.
+    pub fn flag(self) -> u32 {
+        match self {
+            Button::Left => 1,
+            Button::Right => 2,
+            Button::Middle => 0x10,
+        }
+    }
+    /// The WM_ message for pressing or releasing it.
+    fn message(self, down: bool) -> u32 {
+        let press: u32 = match self {
+            Button::Left => 0x201,
+            Button::Right => 0x204,
+            Button::Middle => 0x207,
+        };
+        press + u32::from(!down)
     }
 }
 
@@ -506,7 +678,7 @@ impl ButtonState {
 mod tests {
     use super::*;
     use Button::*;
-    use Gesture::{Haptic, Keyboard, Point, Press, Release, Scroll};
+    use Gesture::{Haptic, Keyboard, Point, Press, Radial, Release, Scroll};
     use TouchAction::*;
 
     fn direct() -> Gestures {
@@ -761,5 +933,141 @@ mod tests {
         assert!(g.update(99, Up, 0., 0., 1).is_empty());
         assert!(g.update(1, Cancel, 0., 0., 2).is_empty());
         assert!(g.tick(5000).is_empty());
+    }
+
+    // spec: AND-APP-14
+    #[test]
+    fn two_resting_fingers_open_the_radial_and_aim_it() {
+        let mut g = direct();
+        g.set_scale(2.);
+        g.update(1, Down, 100., 100., 0);
+        assert!(g.update(2, Down, 140., 100., 20).is_empty());
+        assert_eq!(g.deadline(), Some(20 + RADIAL_PREPARE_MS));
+        assert_eq!(
+            g.tick(20 + RADIAL_PREPARE_MS),
+            vec![Radial(RadialInput::Prepare)]
+        );
+        assert_eq!(
+            g.tick(20 + RADIAL_MS),
+            vec![Radial(RadialInput::Open), Haptic]
+        );
+        // The mean point of both fingers aims, in points.
+        assert_eq!(
+            g.update(1, Move, 100., 140., 600),
+            vec![Radial(RadialInput::Aim { x: 0., y: 10. })]
+        );
+        // A third finger neither aims nor ends the radial.
+        assert!(g.update(3, Down, 300., 300., 610).is_empty());
+        assert!(g.update(3, Move, 330., 300., 620).is_empty());
+        assert!(g.update(3, Up, 330., 300., 630).is_empty());
+        // Lifting a finger chooses; the other lifts with no click.
+        assert_eq!(
+            g.update(2, Up, 140., 100., 700),
+            vec![Radial(RadialInput::Release)]
+        );
+        assert!(g.update(1, Up, 100., 140., 710).is_empty());
+        assert!(g.tick(5000).is_empty());
+    }
+
+    // spec: AND-APP-14
+    #[test]
+    fn two_fingers_that_lift_or_move_before_the_radial_stay_a_tap_or_scroll() {
+        let mut g = direct();
+        // Lifting at 200 ms clicks right, with nothing to unprepare.
+        g.update(1, Down, 0., 0., 0);
+        g.update(2, Down, 20., 0., 0);
+        g.update(1, Up, 0., 0., 200);
+        assert_eq!(g.update(2, Up, 20., 0., 210).last(), Some(&Press(Right)));
+        g.tick(1000);
+        // Lifting after the overlay woke lets it hide again, then clicks right.
+        g.update(1, Down, 0., 0., 2000);
+        g.update(2, Down, 20., 0., 2000);
+        g.tick(2000 + RADIAL_PREPARE_MS);
+        assert_eq!(
+            g.update(1, Up, 0., 0., 2400),
+            vec![Radial(RadialInput::Unprepare)]
+        );
+        // The finger left behind cannot open the radial on its own.
+        assert!(g.tick(2000 + RADIAL_MS).is_empty());
+        assert_eq!(g.update(2, Up, 20., 0., 2600).last(), Some(&Press(Right)));
+        g.tick(3000);
+        // Moving fingers turn the wheel instead.
+        g.update(1, Down, 0., 0., 4000);
+        g.update(2, Down, 20., 0., 4000);
+        g.tick(4000 + RADIAL_PREPARE_MS);
+        assert_eq!(
+            g.update(2, Move, 20., 40., 4400),
+            vec![Scroll(1), Radial(RadialInput::Unprepare)]
+        );
+        assert!(g.tick(4000 + RADIAL_MS).is_empty());
+        // So does a third finger: it asks for the keyboard.
+        g.update(1, Up, 0., 0., 4600);
+        g.update(2, Up, 20., 40., 4600);
+        g.update(1, Down, 0., 0., 5000);
+        g.update(2, Down, 20., 0., 5000);
+        g.update(3, Down, 40., 0., 5100);
+        assert!(g.tick(5000 + RADIAL_MS).is_empty());
+    }
+
+    // spec: AND-APP-14
+    #[test]
+    fn a_long_press_in_the_letterbox_opens_the_radial() {
+        let mut g = direct();
+        g.set_frame([100., 0., 600., 400.]);
+        // The overlay wakes as the finger lands beside the game.
+        assert_eq!(
+            g.update(1, Down, 50., 200., 0),
+            vec![Radial(RadialInput::Prepare)]
+        );
+        assert_eq!(
+            g.tick(LONG_PRESS_MS),
+            vec![Radial(RadialInput::Open), Haptic]
+        );
+        assert_eq!(
+            g.update(1, Move, 50., 170., 400),
+            vec![Radial(RadialInput::Aim { x: 0., y: -30. })]
+        );
+        assert_eq!(
+            g.update(1, Up, 50., 170., 500),
+            vec![Radial(RadialInput::Release)]
+        );
+        // A tap there still clicks, and lets the overlay hide.
+        g.update(1, Down, 50., 200., 1000);
+        assert_eq!(
+            g.update(1, Up, 50., 200., 1100),
+            vec![
+                Point(50., 200.),
+                Press(Left),
+                Radial(RadialInput::Unprepare)
+            ]
+        );
+        g.tick(2000);
+        // On the game, a long press still drags.
+        assert!(g.update(1, Down, 300., 200., 3000).is_empty());
+        assert_eq!(
+            g.tick(3000 + LONG_PRESS_MS),
+            vec![Point(300., 200.), Press(Left), Haptic]
+        );
+    }
+
+    // spec: AND-APP-14
+    #[test]
+    fn cancelling_or_pausing_ends_the_radial() {
+        let mut g = direct();
+        g.update(1, Down, 0., 0., 0);
+        g.update(2, Down, 20., 0., 0);
+        g.tick(RADIAL_MS);
+        assert_eq!(
+            g.update(1, Cancel, 0., 0., 600),
+            vec![Radial(RadialInput::Cancel)]
+        );
+        assert!(g.update(2, Up, 20., 0., 700).is_empty());
+        g.update(1, Down, 0., 0., 1000);
+        g.update(2, Down, 20., 0., 1000);
+        g.tick(1000 + RADIAL_MS);
+        assert_eq!(
+            g.set_mode(TouchMode::Direct),
+            vec![Radial(RadialInput::Cancel)]
+        );
     }
 }

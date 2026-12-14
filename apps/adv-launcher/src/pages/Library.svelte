@@ -27,8 +27,9 @@
   import { library } from "../lib/library.svelte";
   import { androidStorage } from "../lib/android-access.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { spatialNav } from "../lib/spatial-nav.svelte";
   import { device } from "../lib/device.svelte";
-  import { canReveal, reveal } from "../lib/reveal";
+  import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import type { Codepage } from "../lib/host";
   import type { Game, LibraryFilter } from "../lib/types";
 
@@ -96,6 +97,11 @@
     sheet = true;
     popup = "none";
     contextMenu = null;
+    if (spatialNav.active) {
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>("aside.detail [data-pad-default]")?.focus({ preventScroll: true });
+      });
+    }
   }
 
   function openContextMenu(event: MouseEvent, game: Game) {
@@ -156,6 +162,15 @@
       if (contextMenu) contextMenu = null;
       else if (popup !== "none") popup = "none";
       else sheet = false;
+      return true;
+    });
+  });
+
+  // Controller Y opens or closes the "更多操作" menu for the selected game.
+  $effect(() => {
+    if (!current || contextMenu || manageId || popup === "vndb" || popup === "rename") return;
+    return spatialNav.onMore(() => {
+      popup = popup === "menu" ? "none" : "menu";
       return true;
     });
   });
@@ -336,6 +351,7 @@
             data-id={game.id}
             class:on={current?.id === game.id}
             class:gone={game.offline !== null || blocked}
+            onfocus={() => { if (spatialNav.active) selectedId = game.id; }}
             onclick={() => pick(game)}
             oncontextmenu={(e) => openContextMenu(e, game)}
             ondblclick={() => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
@@ -410,18 +426,19 @@
 
           <div class="actions" style="margin-top: {game.offline || permissionBlocked(game) ? 12 : 22}px">
             {#if permissionBlocked(game)}
-              <button class="primary" disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
+              <button class="primary" data-pad-default disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
                 <span>{t("去授权")}</span>
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h6v6M12 4l-7.5 7.5"></path></svg>
               </button>
             {:else if game.offline === "missing"}
-              <button class="primary" disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
+              <button class="primary" data-pad-default disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
                 <Icon name="folder" size={15} stroke={1.5} />
                 <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
               </button>
             {:else}
               <button
                 class="primary"
+                data-pad-default
                 aria-disabled={game.offline === "disk" ? "true" : undefined}
                 onclick={() => game.offline === null && nav.go({ name: "launch", gameId: game.id })}
               >
@@ -504,7 +521,7 @@
             {#if canReveal(game.path)}
               <button class="quick-link span-all" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => reveal(game.path)}>
                 <Icon name="folder" size={14} />
-                <span>{t("在访达中显示")}</span>
+                <span>{t(revealLabel())}</span>
               </button>
             {/if}
           </div>

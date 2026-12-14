@@ -1,15 +1,18 @@
 //! External gamepad configuration persistence, device registry, and runtime dispatch.
 //!
 //! Stores user preferences in `<app_data_dir>/gamepad.json` and drives
-//! [`adv_shell::gamepad::GamepadEngine`] from native controller callbacks
+//! [`adv_shell::gamepad::GamepadEngine`] during gameplay and
+//! [`adv_shell::gamepad::GamepadNavEngine`] while a launcher screen, pause
+//! menu, or overlay owns input, from native controller callbacks
 //! (GameController on macOS/iOS, InputManager/MainActivity on Android).
 
 use adv_shell::gamepad::{
-    ButtonEntry, DeviceConfig, DpadBind, GamepadButton, GamepadEngine, GamepadOutput,
-    GamepadProfile, GamepadStyle, KeyBinding, MouseButton, StickRole, SystemAction,
+    ButtonEntry, DeviceConfig, DpadBind, GamepadButton, GamepadEngine, GamepadNavEngine,
+    GamepadNavEvent, GamepadOutput, GamepadProfile, GamepadStyle, KeyBinding, MouseButton,
+    StickRole, SystemAction,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -83,6 +86,9 @@ impl StoredKeyBinding {
                     "menu" => SystemAction::Menu,
                     "hide" => SystemAction::Hide,
                     "kbd" => SystemAction::Kbd,
+                    "radial" => SystemAction::Radial,
+                    "fine" => SystemAction::Fine,
+                    "shot" => SystemAction::Shot,
                     _ => return None,
                 };
                 Some(KeyBinding::Sys(action))
@@ -124,6 +130,7 @@ impl StoredProfile {
             "cursor" => StickRole::Cursor,
             "dpad" => StickRole::Dpad,
             "wheel" => StickRole::Wheel,
+            "keys" => StickRole::Keys,
             _ => StickRole::Off,
         };
         let dpad_bind = match self.stick_dpad_bind.as_str() {
@@ -173,9 +180,17 @@ pub struct StoredDevice {
     pub default_profile_id: Option<String>,
 }
 
+/// Raised when the built-in profiles change in a way saved configs adopt
+/// (see [`GamepadConfig::adopt_builtin_revisions`]).
+const BUILTIN_REV: u32 = 3;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GamepadConfig {
+    /// The built-in profile revision this config has adopted; configs saved
+    /// before revisions existed read as 0.
+    #[serde(default)]
+    pub builtin_rev: u32,
     #[serde(default)]
     pub unlocked: bool,
     #[serde(default = "default_profile_id")]
@@ -197,6 +212,7 @@ fn default_profile_id() -> String {
 impl Default for GamepadConfig {
     fn default() -> Self {
         Self {
+            builtin_rev: BUILTIN_REV,
             unlocked: false,
             global_profile_id: "adv".into(),
             game_profiles: BTreeMap::new(),
@@ -265,8 +281,8 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
     adv.insert("north".into(), vk(0x0d, "Enter"));
     adv.insert("l1".into(), vk(0x1b, "Esc"));
     adv.insert("r1".into(), vk_latch(0x11, "Ctrl"));
-    adv.insert("l2".into(), wheel(1, "滚轮 ↑"));
-    adv.insert("r2".into(), wheel(-1, "滚轮 ↓"));
+    adv.insert("l2".into(), sys("radial", "快捷轮盘"));
+    adv.insert("r2".into(), sys("fine", "精细光标"));
     adv.insert("r3".into(), mouse("middle", "中键"));
     adv.insert("dpadUp".into(), vk(0x26, "↑"));
     adv.insert("dpadDown".into(), vk(0x28, "↓"));
@@ -274,6 +290,10 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
     adv.insert("dpadRight".into(), vk(0x27, "→"));
     adv.insert("start".into(), sys("menu", "菜单"));
     adv.insert("select".into(), sys("kbd", "键盘"));
+    adv.insert("lsUp".into(), wheel(1, "滚轮 ↑"));
+    adv.insert("lsDown".into(), wheel(-1, "滚轮 ↓"));
+    adv.insert("lsLeft".into(), mouse("left", "左键"));
+    adv.insert("lsRight".into(), mouse("right", "右键"));
 
     let mut action = BTreeMap::new();
     action.insert("south".into(), vk(0x5a, "Z"));
@@ -312,8 +332,8 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
             id: "adv".into(),
             name: "视觉小说".into(),
             builtin: true,
-            left_stick: "cursor".into(),
-            right_stick: "wheel".into(),
+            left_stick: "keys".into(),
+            right_stick: "cursor".into(),
             stick_dpad_bind: "arrows".into(),
             cursor_speed: 1.0,
             bindings: adv,
@@ -342,7 +362,62 @@ pub fn builtin_profiles() -> Vec<StoredProfile> {
 }
 
 impl GamepadConfig {
+    /// Brings a saved visual novel preset up to the built-in revisions it
+    /// missed, each only where it still holds the old default, so a user's
+    /// own choice stays. Revision 1 moved from a cursor left stick and a
+    /// wheel right stick to a four-way keys left stick and a cursor right
+    /// stick; revision 2 moved L2 from the wheel to the quick radial, and
+    /// revision 3 R2 from the wheel, which the left stick turns, to the fine
+    /// cursor.
+    fn adopt_builtin_revisions(&mut self) {
+        let base = builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == "adv")
+            .expect("the visual novel preset is built in");
+        let rev = self.builtin_rev;
+        let Some(adv) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "adv" && p.builtin)
+        else {
+            self.builtin_rev = BUILTIN_REV;
+            return;
+        };
+        // Rev 3: R2 slows the cursor, if it still turns the wheel down.
+        if rev < 3
+            && let Some(StoredButtonEntry {
+                binding: StoredKeyBinding::Wheel { notches: -1, .. },
+                latch: false,
+            }) = adv.bindings.get("r2")
+        {
+            adv.bindings
+                .insert("r2".into(), base.bindings["r2"].clone());
+        }
+        // Rev 2: L2 holds the quick radial, if it still turns the wheel up.
+        if rev < 2
+            && let Some(StoredButtonEntry {
+                binding: StoredKeyBinding::Wheel { notches: 1, .. },
+                latch: false,
+            }) = adv.bindings.get("l2")
+        {
+            adv.bindings
+                .insert("l2".into(), base.bindings["l2"].clone());
+        }
+        // Rev 1: the left stick presses four-way keys, if the sticks are as shipped.
+        if rev < 1 && adv.left_stick == "cursor" && adv.right_stick == "wheel" {
+            adv.left_stick = base.left_stick;
+            adv.right_stick = base.right_stick;
+            for key in ["lsUp", "lsDown", "lsLeft", "lsRight"] {
+                if !adv.bindings.contains_key(key) {
+                    adv.bindings.insert(key.into(), base.bindings[key].clone());
+                }
+            }
+        }
+        self.builtin_rev = BUILTIN_REV;
+    }
+
     fn normalize(&mut self) {
+        self.adopt_builtin_revisions();
         let builtins = builtin_profiles();
         for b in builtins {
             if !self.profiles.iter().any(|p| p.id == b.id) {
@@ -407,29 +482,65 @@ struct GamepadPressEvent {
     button: &'static str,
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum GamepadNavPayload {
+    Button {
+        #[serde(rename = "deviceId")]
+        device_id: String,
+        action: &'static str,
+        down: bool,
+    },
+    Scroll {
+        #[serde(rename = "deviceId")]
+        device_id: String,
+        x: f32,
+        y: f32,
+    },
+}
+
 struct Runtime {
     path: PathBuf,
     config: GamepadConfig,
     connected: Vec<String>,
     engine: GamepadEngine,
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
+    nav: GamepadNavEngine,
     last_tick: Option<Instant>,
+    /// Start and Select held per device, for the menu chord.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
+    start_select: HashMap<String, [bool; 2]>,
 }
 
 impl Runtime {
     fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("gamepad.json");
-        let mut config = std::fs::read_to_string(&path)
+        let stored = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str::<GamepadConfig>(&s).ok())
-            .unwrap_or_default();
+            .and_then(|s| serde_json::from_str::<GamepadConfig>(&s).ok());
+        let adopt = stored.as_ref().is_some_and(|c| c.builtin_rev < BUILTIN_REV);
+        let mut config = stored.unwrap_or_default();
         config.normalize();
-        Self {
+        let runtime = Self {
             path,
             config,
             connected: Vec::new(),
             engine: GamepadEngine::new(),
+            nav: GamepadNavEngine::new(),
             last_tick: None,
+            start_select: HashMap::new(),
+        };
+        if adopt {
+            let _ = runtime.save();
         }
+        runtime
     }
 
     fn save(&self) -> Result<(), String> {
@@ -440,6 +551,41 @@ impl Runtime {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+    }
+
+    /// Whether a button edge toggles the launcher menu whatever the bindings
+    /// say, so a controller can always reach it: Home pressed, or Start and
+    /// Select held together while neither is bound to the menu.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        allow(dead_code)
+    )]
+    fn menu_shortcut(
+        &mut self,
+        device_id: &str,
+        button: GamepadButton,
+        down: bool,
+        cfg: &DeviceConfig,
+    ) -> bool {
+        if button == GamepadButton::Home {
+            return down;
+        }
+        let index = match button {
+            GamepadButton::Start => 0,
+            GamepadButton::Select => 1,
+            _ => return false,
+        };
+        let held = self.start_select.entry(device_id.to_string()).or_default();
+        held[index] = down;
+        let menu_bound = [GamepadButton::Start, GamepadButton::Select]
+            .iter()
+            .any(|b| {
+                cfg.profile
+                    .bindings
+                    .get(b)
+                    .is_some_and(|e| e.binding == KeyBinding::Sys(SystemAction::Menu))
+            });
+        down && held[1 - index] && !menu_bound
     }
 
     fn snapshot(&self) -> GamepadSnapshot {
@@ -454,8 +600,75 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 
 pub fn init(app: AppHandle, data_dir: &Path) {
-    let _ = APP.set(app);
+    let _ = APP.set(app.clone());
     let _ = RUNTIME.set(Mutex::new(Runtime::load(data_dir)));
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tauri::Manager;
+        let prev = Arc::new(AtomicBool::new(true));
+        let handle = app.clone();
+        app.state::<crate::overlay::OverlayState>()
+            .on_change(move |input, _| {
+                let claims = input.modal || input.wants_keyboard;
+                if prev.swap(claims, Ordering::AcqRel) == claims {
+                    return;
+                }
+                if claims {
+                    crate::game::run_on_host_thread(&handle, on_pause_or_stop);
+                } else {
+                    reset_nav();
+                }
+            });
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn overlay_claims_input() -> bool {
+    use tauri::Manager;
+    APP.get().is_some_and(|app| {
+        let state = app.state::<crate::overlay::OverlayState>();
+        let router = state.router();
+        let input = router.input();
+        input.modal || input.wants_keyboard
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn emit_nav(device_id: &str, events: impl IntoIterator<Item = GamepadNavEvent>) {
+    let Some(app) = APP.get() else {
+        return;
+    };
+    for event in events {
+        let payload = match event {
+            GamepadNavEvent::Button { action, down } => GamepadNavPayload::Button {
+                device_id: device_id.to_string(),
+                action: action.as_str(),
+                down,
+            },
+            GamepadNavEvent::Scroll { x, y } => GamepadNavPayload::Scroll {
+                device_id: device_id.to_string(),
+                x,
+                y,
+            },
+        };
+        let _ = app.emit("gamepad_nav", payload);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn reset_nav() {
+    let Some(mutex) = RUNTIME.get() else {
+        return;
+    };
+    let released = {
+        let mut rt = mutex.lock().unwrap();
+        rt.nav.reset_all()
+    };
+    for (id, events) in released {
+        emit_nav(&id, events);
+    }
 }
 
 fn emit_state(snapshot: &GamepadSnapshot) {
@@ -464,10 +677,47 @@ fn emit_state(snapshot: &GamepadSnapshot) {
     }
 }
 
+/// Dispatches what one controller's input produced: latch toggles rumble on
+/// that controller, everything else goes on as [`dispatch_outputs`].
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn dispatch_from(device_id: &str, outputs: Vec<GamepadOutput>) {
+    for output in &outputs {
+        match output {
+            GamepadOutput::Latched { on } => rumble(device_id, *on),
+            GamepadOutput::Radial(adv_shell::radial::RadialInput::Open) => {
+                *RADIAL_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(device_id.into());
+                rumble(device_id, false);
+            }
+            _ => {}
+        }
+    }
+    dispatch_outputs(outputs);
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn rumble(device_id: &str, strong: bool) {
+    crate::gamepad_apple::rumble(device_id, strong);
+}
+
+#[cfg(target_os = "android")]
+fn rumble(device_id: &str, strong: bool) {
+    if let Some(app) = APP.get() {
+        crate::android::gamepad_rumble(app, device_id, strong);
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 fn dispatch_outputs(outputs: Vec<GamepadOutput>) {
     for output in outputs {
         match output {
+            GamepadOutput::Radial(input) => {
+                if input == adv_shell::radial::RadialInput::Open {
+                    crate::game::wake_overlay_for_gamepad();
+                }
+                if let Some(app) = APP.get() {
+                    crate::radial::emit(app, input, crate::radial::Source::Pad);
+                }
+            }
             GamepadOutput::System(action) => {
                 crate::game::wake_overlay_for_gamepad();
                 if let Some(app) = APP.get() {
@@ -523,20 +773,34 @@ pub fn on_device_connected(id: String, name: String, style: GamepadStyle) {
     emit_state(&snapshot);
 }
 
-/// Unregisters a disconnected controller and releases any held outputs it owned.
+/// Unregisters a disconnected controller and releases any held outputs it
+/// owned. Losing the last controller during play opens the pause menu, as a
+/// console does, so the game does not run on with nobody able to steer it.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 pub fn on_device_disconnected(id: &str) {
     let Some(mutex) = RUNTIME.get() else {
         return;
     };
-    let (outputs, snapshot) = {
+    let (outputs, nav_events, snapshot, lost_last) = {
         let mut rt = mutex.lock().unwrap();
+        let was_connected = rt.connected.iter().any(|x| x == id);
         rt.connected.retain(|x| x != id);
+        rt.start_select.remove(id);
         let outputs = rt.engine.disconnect_device(id);
-        (outputs, rt.snapshot())
+        let nav_events = rt.nav.disconnect_device(id);
+        let lost_last = was_connected && rt.connected.is_empty();
+        (outputs, nav_events, rt.snapshot(), lost_last)
     };
     dispatch_outputs(outputs);
+    emit_nav(id, nav_events);
     emit_state(&snapshot);
+    if lost_last
+        && let (Some(_), false) = crate::game::gamepad_game_state()
+        && let Some(app) = APP.get()
+    {
+        crate::game::wake_overlay_for_gamepad();
+        let _ = app.emit("gamepad_lost", ());
+    }
 }
 
 /// Handles a physical button transition on the host main/UI thread.
@@ -546,10 +810,19 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
         return;
     };
     let (game_id, paused) = crate::game::gamepad_game_state();
-    let in_ui = game_id.is_none() || paused;
+    let in_ui = game_id.is_none() || paused || overlay_claims_input();
+
+    // The share button takes a screenshot of the game, paused or not.
+    if button == GamepadButton::Share {
+        if down && game_id.is_some() {
+            dispatch_from(device_id, vec![GamepadOutput::System(SystemAction::Shot)]);
+        }
+        return;
+    }
 
     if down
         && in_ui
+        && button != GamepadButton::Home
         && let Some(app) = APP.get()
     {
         let _ = app.emit(
@@ -561,16 +834,19 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
         );
     }
 
-    let Some(gid) = game_id else {
-        return;
-    };
-
-    let outputs = {
+    let (outputs, nav_events, nav_resets) = {
         let mut rt = mutex.lock().unwrap();
-        let cfg = rt.config.resolve_device_config(device_id, Some(&gid));
-        if paused {
-            // While paused, only a bound Menu button can toggle back to gameplay.
-            if down {
+        let cfg = rt
+            .config
+            .resolve_device_config(device_id, game_id.as_deref());
+        // Track Start and Select on every edge, in a game or not, so a key
+        // released outside play cannot complete a later chord.
+        let shortcut = rt.menu_shortcut(device_id, button, down, &cfg);
+        if in_ui {
+            let mut outputs = rt.engine.reset_all();
+            rt.last_tick = None;
+            let mut nav_events = Vec::new();
+            let bound_menu = paused && down && {
                 let slot = if cfg.swap_confirm_cancel {
                     match button {
                         GamepadButton::South => GamepadButton::East,
@@ -580,24 +856,59 @@ pub fn on_button(device_id: &str, button: GamepadButton, down: bool) {
                 } else {
                     button
                 };
-                if cfg
-                    .profile
+                cfg.profile
                     .bindings
                     .get(&slot)
                     .is_some_and(|e| e.binding == KeyBinding::Sys(SystemAction::Menu))
-                {
-                    vec![GamepadOutput::System(SystemAction::Menu)]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
+            };
+            if game_id.is_some()
+                && (shortcut || (down && button == GamepadButton::Start) || bound_menu)
+            {
+                outputs.push(GamepadOutput::System(SystemAction::Menu));
+            } else if let Some(ev) =
+                rt.nav
+                    .on_button(device_id, button, down, cfg.swap_confirm_cancel)
+            {
+                nav_events.push(ev);
             }
+            (outputs, nav_events, Vec::new())
         } else {
-            rt.engine.on_button(device_id, button, down, &cfg)
+            let nav_resets = rt.nav.reset_all();
+            // The confirm button or R1 lets go of the overlay's locked Ctrl and
+            // goes no further, as a touch does.
+            let confirm = if cfg.swap_confirm_cancel {
+                GamepadButton::East
+            } else {
+                GamepadButton::South
+            };
+            if down
+                && (button == confirm || button == GamepadButton::R1)
+                && crate::ctrl_lock::take()
+            {
+                drop(rt);
+                for (id, events) in nav_resets {
+                    emit_nav(&id, events);
+                }
+                crate::game::lock_ctrl(false);
+                if let Some(app) = APP.get() {
+                    crate::ctrl_lock::unlocked(app);
+                }
+                return;
+            }
+            let outputs = if shortcut {
+                // The edge goes to the menu alone; the engine never sees it pressed.
+                vec![GamepadOutput::System(SystemAction::Menu)]
+            } else {
+                rt.engine.on_button(device_id, button, down, &cfg)
+            };
+            (outputs, Vec::new(), nav_resets)
         }
     };
-    dispatch_outputs(outputs);
+    for (id, events) in nav_resets {
+        emit_nav(&id, events);
+    }
+    emit_nav(device_id, nav_events);
+    dispatch_from(device_id, outputs);
 }
 
 /// Handles a stick axis update (`x`: +right, `y`: +down). Returns whether the
@@ -608,14 +919,25 @@ pub fn on_stick(device_id: &str, right_stick: bool, x: f32, y: f32) -> bool {
         return false;
     };
     let (game_id, paused) = crate::game::gamepad_game_state();
+    let in_ui = game_id.is_none() || paused || overlay_claims_input();
+    if in_ui {
+        let (outputs, nav_events) = {
+            let mut rt = mutex.lock().unwrap();
+            let outputs = rt.engine.reset_all();
+            rt.last_tick = None;
+            let nav_events = rt.nav.on_stick(device_id, right_stick, x, y);
+            (outputs, nav_events)
+        };
+        dispatch_outputs(outputs);
+        emit_nav(device_id, nav_events);
+        return false;
+    }
     let Some(gid) = game_id else {
         return false;
     };
-    if paused {
-        return false;
-    }
-    let (outputs, needs_tick) = {
+    let (outputs, nav_resets, needs_tick) = {
         let mut rt = mutex.lock().unwrap();
+        let nav_resets = rt.nav.reset_all();
         let cfg = rt.config.resolve_device_config(device_id, Some(&gid));
         let outputs = rt.engine.on_stick(device_id, right_stick, x, y, &cfg);
         let needs_tick = rt.engine.needs_tick();
@@ -624,9 +946,12 @@ pub fn on_stick(device_id: &str, right_stick: bool, x: f32, y: f32) -> bool {
         } else if !needs_tick {
             rt.last_tick = None;
         }
-        (outputs, needs_tick)
+        (outputs, nav_resets, needs_tick)
     };
-    dispatch_outputs(outputs);
+    for (id, events) in nav_resets {
+        emit_nav(&id, events);
+    }
+    dispatch_from(device_id, outputs);
     needs_tick
 }
 
@@ -637,7 +962,7 @@ pub fn on_tick() -> bool {
         return false;
     };
     let (game_id, paused) = crate::game::gamepad_game_state();
-    if game_id.is_none() || paused {
+    if game_id.is_none() || paused || overlay_claims_input() {
         on_pause_or_stop();
         return false;
     }
@@ -673,6 +998,57 @@ pub fn on_pause_or_stop() {
     dispatch_outputs(outputs);
 }
 
+/// A charge at or below this, on battery, warrants a reminder.
+const LOW_BATTERY_PERCENT: u8 = 20;
+
+/// The lowest charge in percent among connected controllers that run on
+/// battery, when it is low enough to remind the player. The pause menu asks
+/// on opening: neither platform reports charge changes to apps, and a
+/// controller drains over hours, so a poll would cost more than it tells.
+/// The controller that last opened the quick radial, which
+/// [`gamepad_radial_tick`] taps.
+static RADIAL_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Taps the controller steering the quick radial as its choice moves to
+/// another slot, as a phone ticks under a finger.
+#[tauri::command]
+pub fn gamepad_radial_tick(app: AppHandle) {
+    let device = RADIAL_DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    if let Some(device) = device {
+        let _ = app.run_on_main_thread(move || rumble(&device, false));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    let _ = (app, device);
+}
+
+#[tauri::command]
+pub async fn gamepad_low_battery(app: AppHandle) -> Option<u8> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let lowest = {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        app.run_on_main_thread(move || {
+            let _ = reply.send(crate::gamepad_apple::lowest_battery());
+        })
+        .ok()?;
+        tauri::async_runtime::spawn_blocking(move || result.recv().ok().flatten())
+            .await
+            .ok()
+            .flatten()
+    };
+    #[cfg(target_os = "android")]
+    let lowest = crate::android::gamepad_lowest_battery(&app).await;
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    let lowest: Option<u8> = {
+        let _ = app;
+        None
+    };
+    lowest.filter(|percent| *percent <= LOW_BATTERY_PERCENT)
+}
+
 #[tauri::command]
 pub fn gamepad_get_state() -> Result<GamepadSnapshot, String> {
     let rt = RUNTIME
@@ -699,7 +1075,11 @@ pub fn gamepad_save_config(mut config: GamepadConfig) -> Result<GamepadSnapshot,
         (outputs, rt.snapshot())
     };
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-    dispatch_outputs(outputs);
+    if !outputs.is_empty()
+        && let Some(app) = APP.get()
+    {
+        crate::game::run_on_host_thread(app, move || dispatch_outputs(outputs));
+    }
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     let _ = outputs;
     emit_state(&snapshot);
@@ -740,5 +1120,149 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: GamepadConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn saved_visual_novel_preset_adopts_the_keys_stick_once() {
+        let mut old = GamepadConfig {
+            builtin_rev: 0,
+            ..Default::default()
+        };
+        let adv = old.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+        adv.left_stick = "cursor".into();
+        adv.right_stick = "wheel".into();
+        for key in ["lsUp", "lsDown", "lsLeft", "lsRight"] {
+            adv.bindings.remove(key);
+        }
+        // A config saved before revisions existed has no builtinRev at all.
+        let mut json: serde_json::Value = serde_json::to_value(&old).unwrap();
+        json.as_object_mut().unwrap().remove("builtinRev");
+        let mut cfg: GamepadConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.builtin_rev, 0);
+
+        cfg.normalize();
+        assert_eq!(cfg.builtin_rev, BUILTIN_REV);
+        let resolved = cfg.resolve_device_config("pad", None);
+        assert_eq!(resolved.profile.left_stick, StickRole::Keys);
+        assert_eq!(resolved.profile.right_stick, StickRole::Cursor);
+        assert_eq!(
+            resolved.profile.bindings[&GamepadButton::LsLeft].binding,
+            KeyBinding::Mouse(MouseButton::Left)
+        );
+
+        // Once adopted, a user who goes back to the old sticks keeps them.
+        let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+        adv.left_stick = "cursor".into();
+        adv.right_stick = "wheel".into();
+        cfg.normalize();
+        let resolved = cfg.resolve_device_config("pad", None);
+        assert_eq!(resolved.profile.left_stick, StickRole::Cursor);
+        assert_eq!(resolved.profile.right_stick, StickRole::Wheel);
+    }
+
+    #[test]
+    fn the_visual_novel_l2_moves_to_the_radial_unless_rebound() {
+        let radial = KeyBinding::Sys(SystemAction::Radial);
+        for (l2, expected) in [
+            (wheel(1, "滚轮 ↑"), radial),
+            (vk(0x09, "Tab"), KeyBinding::Vk(0x09)),
+        ] {
+            let mut cfg = GamepadConfig {
+                builtin_rev: 1,
+                ..Default::default()
+            };
+            let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+            adv.bindings.insert("l2".into(), l2);
+            cfg.normalize();
+            let resolved = cfg.resolve_device_config("pad", None);
+            assert_eq!(
+                resolved.profile.bindings[&GamepadButton::L2].binding,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn the_visual_novel_r2_slows_the_cursor_unless_rebound() {
+        for (r2, expected) in [
+            (wheel(-1, "滚轮 ↓"), KeyBinding::Sys(SystemAction::Fine)),
+            (vk(0x20, "Space"), KeyBinding::Vk(0x20)),
+        ] {
+            let mut cfg = GamepadConfig {
+                builtin_rev: 2,
+                ..Default::default()
+            };
+            let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+            adv.bindings.insert("r2".into(), r2);
+            cfg.normalize();
+            let resolved = cfg.resolve_device_config("pad", None);
+            assert_eq!(
+                resolved.profile.bindings[&GamepadButton::R2].binding,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_customized_visual_novel_stick_is_not_migrated() {
+        let mut cfg = GamepadConfig {
+            builtin_rev: 0,
+            ..Default::default()
+        };
+        let adv = cfg.profiles.iter_mut().find(|p| p.id == "adv").unwrap();
+        adv.left_stick = "dpad".into();
+        adv.right_stick = "wheel".into();
+        cfg.normalize();
+        let adv = cfg.profiles.iter().find(|p| p.id == "adv").unwrap();
+        assert_eq!(adv.left_stick, "dpad");
+        assert_eq!(adv.right_stick, "wheel");
+        assert_eq!(cfg.builtin_rev, BUILTIN_REV);
+    }
+
+    fn runtime() -> Runtime {
+        Runtime {
+            path: PathBuf::new(),
+            config: GamepadConfig::default(),
+            connected: Vec::new(),
+            engine: GamepadEngine::new(),
+            nav: GamepadNavEngine::new(),
+            last_tick: None,
+            start_select: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn home_always_reaches_the_menu() {
+        let mut rt = runtime();
+        let cfg = rt.config.resolve_device_config("pad", None);
+        assert!(rt.menu_shortcut("pad", GamepadButton::Home, true, &cfg));
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Home, false, &cfg));
+        // Home cannot be bound.
+        assert_eq!(GamepadButton::parse("home"), None);
+    }
+
+    #[test]
+    fn start_and_select_reach_the_menu_only_when_neither_is_bound_to_it() {
+        let mut rt = runtime();
+        // The default Start is the menu already: the chord stays out of its way.
+        let cfg = rt.config.resolve_device_config("pad", None);
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Start, true, &cfg));
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Select, true, &cfg));
+        rt.menu_shortcut("pad", GamepadButton::Start, false, &cfg);
+        rt.menu_shortcut("pad", GamepadButton::Select, false, &cfg);
+
+        // Rebinding Start away from the menu leaves the chord as the way in.
+        let adv = rt
+            .config
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == "adv")
+            .unwrap();
+        adv.bindings.insert("start".into(), vk(0x1b, "Esc"));
+        let cfg = rt.config.resolve_device_config("pad", None);
+        assert!(!rt.menu_shortcut("pad", GamepadButton::Select, true, &cfg));
+        assert!(rt.menu_shortcut("pad", GamepadButton::Start, true, &cfg));
+        // Another controller's Start does not complete this one's chord.
+        assert!(!rt.menu_shortcut("other", GamepadButton::Select, true, &cfg));
     }
 }

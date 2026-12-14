@@ -1,19 +1,46 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import { nav } from "../lib/nav.svelte";
+  import GamepadGlyph from "./GamepadGlyph.svelte";
   import Icon from "./Icon.svelte";
   import {
     KEY_CATALOG,
+    SHOT_BINDING,
     bindingCanLatch,
     bindingEquals,
     type KeyBinding,
     type KeyCategory,
   } from "../lib/key-layouts";
-  import { CATEGORY_TABS, findKeyCategory, type ButtonGlyph, type GamepadButtonEntry } from "../lib/gamepad";
+  import {
+    CATEGORY_TABS,
+    findKeyCategory,
+    type ButtonGlyph,
+    type GamepadButtonEntry,
+    type GamepadButtonId,
+    type GamepadStyle,
+  } from "../lib/gamepad";
+
+  const RADIAL: KeyBinding = { kind: "sys", sys: "radial", label: "快捷轮盘" };
+  const FINE: KeyBinding = { kind: "sys", sys: "fine", label: "精细光标" };
+  /**
+   * The launcher actions each kind of control can bind beyond the on-screen
+   * keys' (key-layouts.ts `validBinding`): a radial slot cannot hold the
+   * radial, and only a controller has a cursor to slow.
+   */
+  const EXTRA_ACTIONS = {
+    gamepad: [SHOT_BINDING, RADIAL, FINE],
+    "stick-key": [SHOT_BINDING, FINE],
+    radial: [SHOT_BINDING],
+    pen: [SHOT_BINDING, RADIAL],
+  } satisfies Record<string, KeyBinding[]>;
 
   let {
     glyph,
+    glyphStyle = null,
+    glyphButton = null,
     entry,
     inline = false,
+    actions = "gamepad",
     backLabel = "返回",
     onpick,
     onlatch,
@@ -21,8 +48,12 @@
     onclose,
   }: {
     glyph: ButtonGlyph;
+    glyphStyle?: GamepadStyle | null;
+    glyphButton?: GamepadButtonId | null;
     entry: GamepadButtonEntry | undefined;
     inline?: boolean;
+    /** Which control is being bound, for the launcher actions it can take. */
+    actions?: keyof typeof EXTRA_ACTIONS;
     backLabel?: string;
     onpick: (binding: KeyBinding) => void;
     onlatch: (latch: boolean) => void;
@@ -30,11 +61,20 @@
     onclose: () => void;
   } = $props();
 
+  const catalog = $derived<Record<KeyCategory, KeyBinding[]>>({
+    ...KEY_CATALOG,
+    system: [
+      ...KEY_CATALOG.system.filter((b) => b.kind === "sys"),
+      ...EXTRA_ACTIONS[actions],
+      ...KEY_CATALOG.system.filter((b) => b.kind !== "sys"),
+    ],
+  });
+
   let activeTab = $state<KeyCategory>("common");
   let dialogEl = $state<HTMLDialogElement | null>(null);
 
   $effect(() => {
-    activeTab = findKeyCategory(entry?.binding, KEY_CATALOG);
+    activeTab = findKeyCategory(entry?.binding, catalog);
   });
 
   $effect(() => {
@@ -43,7 +83,13 @@
     }
   });
 
-  const keys = $derived(KEY_CATALOG[activeTab]);
+  // Back / controller cancel closes the key picker in both inline and modal modes.
+  $effect(() => nav.onBack(() => {
+    onclose();
+    return true;
+  }));
+
+  const keys = $derived(catalog[activeTab]);
   const canLatch = $derived(Boolean(entry && bindingCanLatch(entry.binding)));
 
   function localizedKeyLabel(binding: KeyBinding): string {
@@ -69,9 +115,13 @@
           <Icon name="chevron-left" size={16} />
         </button>
       {/if}
-      <span class="badge" class:round={glyph.shape === "round"} class:wide={glyph.shape === "pill"}>
-        {glyph.glyph}
-      </span>
+      {#if glyphStyle && glyphButton}
+        <GamepadGlyph style={glyphStyle} button={glyphButton} />
+      {:else}
+        <span class="badge" class:round={glyph.shape === "round"} class:wide={glyph.shape === "pill"}>
+          {glyph.glyph}
+        </span>
+      {/if}
       <span class="title">{t(glyph.name)}</span>
     </div>
     <div class="head-right">
@@ -90,7 +140,7 @@
     </div>
   </div>
 
-  <div class="tabs scroll" role="tablist">
+  <div class="tabs scroll" role="tablist" data-pad-tabs>
     {#each CATEGORY_TABS as [cat, label] (cat)}
       <button
         type="button"

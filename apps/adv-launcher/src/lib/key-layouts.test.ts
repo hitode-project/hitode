@@ -7,6 +7,8 @@ import {
   dpadVkMap,
   itemCenter,
   KEY_CATALOG,
+  defaultPenShortcuts,
+  defaultRadialSlots,
   normalizeStoredKeyLayouts,
   pointToNormalized,
   safeBounds,
@@ -138,4 +140,68 @@ test("scale snapping and stored layout normalization preserve built-in presets",
     // System actions cannot latch even if malformed JSON requested it.
     assert.equal(userItem.latch, false);
   }
+});
+
+test("the quick radial loads its defaults and drops slots it cannot run", () => {
+  const fresh = normalizeStoredKeyLayouts({ profiles: [], games: {} });
+  assert.deepEqual(fresh.radial, defaultRadialSlots());
+  assert.deepEqual(fresh.gameRadials, {});
+
+  const stored = normalizeStoredKeyLayouts({
+    radial: [
+      { binding: { kind: "vk", vk: 0x10, label: "Shift" }, latch: true },
+      { binding: { kind: "sys", sys: "radial", label: "快捷轮盘" }, latch: false },
+      { binding: { kind: "wheel", notches: -1, label: "滚轮 ↓" }, latch: true },
+    ],
+    gameRadials: { g1: [null, { binding: { kind: "sys", sys: "menu", label: "菜单" } }], g2: "junk" },
+  });
+  assert.equal(stored.radial.length, 8);
+  assert.deepEqual(stored.radial[0], { binding: { kind: "vk", vk: 0x10, label: "Shift" }, latch: true });
+  // The radial cannot hold itself, and a wheel turn cannot lock.
+  assert.equal(stored.radial[1], null);
+  assert.equal(stored.radial[2]?.latch, false);
+  assert.equal(stored.radial[7], null);
+  assert.deepEqual(Object.keys(stored.gameRadials), ["g1"]);
+  assert.equal(stored.gameRadials.g1?.[1]?.binding.kind, "sys");
+});
+
+test("Pencil shortcuts default to a right click and the radial, and keep an emptied one", () => {
+  assert.deepEqual(normalizeStoredKeyLayouts({}).pen, defaultPenShortcuts());
+  const stored = normalizeStoredKeyLayouts({
+    pen: {
+      tap: null,
+      squeeze: { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true },
+    },
+  });
+  assert.equal(stored.pen.tap, null);
+  assert.deepEqual(stored.pen.squeeze, { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true });
+  // The radial is a Pencil shortcut but never one of its own slots.
+  const radial = { binding: { kind: "sys", sys: "radial", label: "快捷轮盘" }, latch: false };
+  assert.deepEqual(normalizeStoredKeyLayouts({ pen: { tap: radial } }).pen.tap, radial);
+  assert.equal(normalizeStoredKeyLayouts({ radial: [radial] }).radial[0], null);
+});
+
+test("the radial and pen shortcuts can take a screenshot, on-screen keys cannot", () => {
+  const shot = { binding: { kind: "sys", sys: "shot", label: "截图" }, latch: false };
+  assert.deepEqual(defaultRadialSlots()[1], shot);
+  const stored = normalizeStoredKeyLayouts({ radial: [shot], pen: { tap: shot } });
+  assert.deepEqual(stored.radial[0], shot);
+  assert.deepEqual(stored.pen.tap, shot);
+  const key = { id: "k", type: "key", rx: 0.5, ry: 0.5, scale: 1, latch: false, binding: shot.binding };
+  const keys = normalizeStoredKeyLayouts({ profiles: [{ id: "p", name: "P", items: [key] }] });
+  assert.deepEqual(keys.profiles.find((p) => p.id === "p")?.items, []);
+});
+
+test("S Pen air actions ship the planned defaults and a game can keep its own", () => {
+  const pen = defaultPenShortcuts();
+  assert.equal(pen["air-click"]?.binding.label, "Enter");
+  assert.deepEqual(pen["air-double"], { binding: { kind: "vk", vk: 0x11, label: "Ctrl" }, latch: true });
+  // A stored set from before the air actions gains them.
+  const old = normalizeStoredKeyLayouts({ pen: { tap: null } }).pen;
+  assert.equal(old.tap, null);
+  assert.deepEqual(old["air-cw"], pen["air-cw"]);
+  const stored = normalizeStoredKeyLayouts({ gamePens: { g1: { "air-left": null }, g2: 3 } });
+  assert.equal(stored.gamePens.g1?.["air-left"], null);
+  assert.deepEqual(stored.gamePens.g1?.["air-right"], pen["air-right"]);
+  assert.equal("g2" in stored.gamePens, false);
 });

@@ -1371,6 +1371,12 @@ fn drive(
                         );
                         let _ = reply.send(snapshot);
                     }
+                    window::Event::Screenshot(path, reply) => {
+                        let saved = session
+                            .capture()
+                            .and_then(|()| super::save_frame(&path, session.frame()));
+                        let _ = reply.send(saved);
+                    }
                     window::Event::SaveSnapshot(reply) => {
                         let _ = reply.send(session.clone_save_journal());
                     }

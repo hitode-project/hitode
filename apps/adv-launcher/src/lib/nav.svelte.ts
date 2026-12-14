@@ -15,7 +15,9 @@ export type Route =
   | { name: "install"; gameId?: string }
   | { name: "settings" }
   | { name: "gamepad" }
+  | { name: "radial" }
   | { name: "game-storage" }
+  | { name: "screenshot-storage" }
   | { name: "save-storage" }
   | { name: "save-sync" }
   | { name: "wine-env" }
@@ -29,7 +31,7 @@ export type Route =
 
 const HOME: Route = { name: "library", filter: "all" };
 const FILTERS = ["all", "recent", "favorite", "unstarted"];
-const PLAIN = ["stats", "import", "scan", "settings", "gamepad", "game-storage", "save-storage", "save-sync", "wine-env"];
+const PLAIN = ["stats", "import", "scan", "settings", "gamepad", "radial", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
 const PER_GAME = ["game-settings", "game-saves", "game-run", "game-files", "report", "launch", "game", "install"];
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */
@@ -52,6 +54,12 @@ type Motion = "forward" | "back" | "fade";
 type HistoryEntry = {
   route: Route;
   scrollTop: number;
+  focusKey: string | null;
+};
+
+type FocusHooks = {
+  capture: () => string | null;
+  restore: (key: string | null) => void;
 };
 
 /**
@@ -76,7 +84,14 @@ class Navigator {
   /** The latest screen asked for; `route` follows once a transition captures the old one. */
   #target: Route = this.route;
   #pendingScroll: number | null = null;
+  #pendingFocus: string | null = null;
   #cancelScrollRestore: (() => void) | null = null;
+  #focusHooks: FocusHooks | null = null;
+
+  /** Registers controller focus capture/restore across route transitions. */
+  setFocusHooks(hooks: FocusHooks | null): void {
+    this.#focusHooks = hooks;
+  }
 
   constructor() {
     $effect.root(() => {
@@ -86,7 +101,11 @@ class Navigator {
   }
 
   go(route: Route): void {
-    this.#history.push({ route: this.#target, scrollTop: this.#readScroll() });
+    this.#history.push({
+      route: this.#target,
+      scrollTop: this.#readScroll(),
+      focusKey: this.#focusHooks?.capture() ?? null,
+    });
     this.#show(route, route.name === this.#target.name ? "fade" : "forward");
     this.#sync();
   }
@@ -98,7 +117,7 @@ class Navigator {
 
   back(): void {
     const prev = this.#history.pop();
-    this.#show(prev?.route ?? HOME, "back", prev?.scrollTop);
+    this.#show(prev?.route ?? HOME, "back", prev?.scrollTop, prev?.focusKey ?? null);
     this.#sync();
   }
 
@@ -119,10 +138,11 @@ class Navigator {
     this.#sync();
   }
 
-  #show(to: Route, motion: Motion, restoreScrollTop?: number): void {
+  #show(to: Route, motion: Motion, restoreScrollTop?: number, restoreFocusKey?: string | null): void {
     const from = this.#target;
     this.#target = to;
     this.#pendingScroll = restoreScrollTop ?? null;
+    this.#pendingFocus = restoreFocusKey ?? null;
     this.#stopScrollRestore();
     if (typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
       this.#commit();
@@ -137,11 +157,14 @@ class Navigator {
 
   #commit(): void {
     const scrollTop = this.#pendingScroll;
+    const focusKey = this.#pendingFocus;
     this.#pendingScroll = null;
+    this.#pendingFocus = null;
     this.route = this.#target;
     if (typeof document === "undefined") return;
     flushSync();
     if (scrollTop !== null) this.#restoreScroll(scrollTop);
+    this.#focusHooks?.restore(focusKey);
   }
 
   #findScroller(): HTMLElement | null {

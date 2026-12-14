@@ -7,6 +7,8 @@ pub mod android;
 mod close;
 mod covers;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+mod ctrl_lock;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod distribution;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod drive;
@@ -30,6 +32,8 @@ mod mobile_view;
 pub mod overlay;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod play;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+mod radial;
 mod redist;
 #[cfg(target_os = "ios")]
 mod remote_pairing;
@@ -38,6 +42,7 @@ mod save_archive;
 mod save_sets;
 mod save_sync;
 mod saves;
+mod screenshot;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
 mod sync_cloud;
@@ -59,6 +64,10 @@ struct HostInfo {
     version: &'static str,
     /// A native game view is attached under the webview.
     game_view: bool,
+    /// A Samsung device with an S Pen, which may send air actions.
+    pen_air_actions: bool,
+    /// An iPad, where Apple Pencil can double tap and squeeze.
+    pencil_shortcuts: bool,
 }
 
 #[tauri::command]
@@ -71,6 +80,14 @@ fn host_info() -> HostInfo {
             target_os = "android",
             target_os = "ios"
         )),
+        #[cfg(target_os = "android")]
+        pen_air_actions: android::has_spen(),
+        #[cfg(not(target_os = "android"))]
+        pen_air_actions: false,
+        #[cfg(target_os = "ios")]
+        pencil_shortcuts: game::is_ipad(),
+        #[cfg(not(target_os = "ios"))]
+        pencil_shortcuts: false,
     }
 }
 
@@ -182,6 +199,7 @@ pub fn run() {
                 start_game,
                 game::pause_game,
                 game::change_disc,
+                game::game_screenshot,
                 play::script_input,
                 game::set_game_filter,
                 stop_game,
@@ -214,6 +232,10 @@ pub fn run() {
                 library::library_delete_record,
                 library::library_reorder,
                 haptics::haptic_tick,
+                game::game_key,
+                game::game_lock_ctrl,
+                game::game_mouse_button,
+                game::game_wheel,
                 game_storage::list_game_copies,
                 game_storage::storage_summary,
                 game_storage::clear_game_cache,
@@ -222,6 +244,9 @@ pub fn run() {
                 game_storage::delete_imported_file,
                 game_storage::game_file_location,
                 game_storage::reveal_game_files,
+                screenshot::list_screenshots,
+                screenshot::reveal_screenshots,
+                screenshot::delete_screenshots,
                 game_storage::delete_game_copy,
                 game_storage::export_game_copy,
                 game_storage::use_game_copy,
@@ -237,6 +262,8 @@ pub fn run() {
                 redist::import_runtime_component,
                 library::reveal_path,
                 gamepad::gamepad_get_state,
+                gamepad::gamepad_low_battery,
+                gamepad::gamepad_radial_tick,
                 gamepad::gamepad_save_config,
                 saves::game_save_profile,
                 saves::save_profile_ignore,
@@ -334,11 +361,16 @@ pub fn run() {
         game_storage::delete_imported_file,
         game_storage::game_file_location,
         game_storage::reveal_game_files,
+        screenshot::list_screenshots,
+        screenshot::reveal_screenshots,
+        screenshot::delete_screenshots,
         game_storage::delete_game_copy,
         game_storage::export_game_copy,
         game_storage::use_game_copy,
         library::reveal_path,
         gamepad::gamepad_get_state,
+        gamepad::gamepad_low_battery,
+        gamepad::gamepad_radial_tick,
         gamepad::gamepad_save_config,
         saves::game_save_profile,
         saves::save_profile_ignore,
@@ -409,6 +441,7 @@ pub fn run() {
         stop_game,
         game::pause_game,
         game::change_disc,
+        game::game_screenshot,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,
@@ -416,6 +449,9 @@ pub fn run() {
         game::set_touch_mode,
         game::game_mouse_button,
         game::game_key,
+        game::game_lock_ctrl,
+        game::game_radial_closed,
+        game::pen_feedback,
         game::game_frames,
         game::game_presented,
         game::game_dialog,
@@ -460,6 +496,9 @@ pub fn run() {
         game_storage::delete_imported_file,
         game_storage::game_file_location,
         game_storage::reveal_game_files,
+        screenshot::list_screenshots,
+        screenshot::reveal_screenshots,
+        screenshot::delete_screenshots,
         game_storage::delete_game_copy,
         game_storage::export_game_copy,
         game_storage::use_game_copy,
@@ -474,6 +513,8 @@ pub fn run() {
         redist::import_runtime_component,
         library::reveal_path,
         gamepad::gamepad_get_state,
+        gamepad::gamepad_low_battery,
+        gamepad::gamepad_radial_tick,
         gamepad::gamepad_save_config,
         saves::game_save_profile,
         saves::save_profile_ignore,
@@ -541,6 +582,7 @@ pub fn run() {
         stop_game,
         game::pause_game,
         game::change_disc,
+        game::game_screenshot,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,
@@ -548,6 +590,9 @@ pub fn run() {
         game::set_touch_mode,
         game::game_mouse_button,
         game::game_key,
+        game::game_lock_ctrl,
+        game::game_radial_closed,
+        game::pen_feedback,
         game::game_frames,
         game::game_presented,
         game::game_dialog,
@@ -599,6 +644,9 @@ pub fn run() {
         game_storage::delete_imported_file,
         game_storage::game_file_location,
         game_storage::reveal_game_files,
+        screenshot::list_screenshots,
+        screenshot::reveal_screenshots,
+        screenshot::delete_screenshots,
         game_storage::delete_game_copy,
         game_storage::export_game_copy,
         game_storage::use_game_copy,
@@ -613,6 +661,8 @@ pub fn run() {
         redist::import_runtime_component,
         library::reveal_path,
         gamepad::gamepad_get_state,
+        gamepad::gamepad_low_battery,
+        gamepad::gamepad_radial_tick,
         gamepad::gamepad_save_config,
         saves::game_save_profile,
         saves::save_profile_ignore,

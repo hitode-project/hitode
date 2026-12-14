@@ -6,6 +6,7 @@
   import { nav } from "../lib/nav.svelte";
   import { attachControl, tap } from "../lib/tap";
   import { region } from "../lib/overlay";
+  import { lockCtrl, onCtrlUnlocked } from "../lib/ctrl-lock";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area, GameLayout } from "../lib/screen.svelte";
   import { arrange, keyHeight } from "../lib/touch-layout";
@@ -95,7 +96,9 @@
         if (latchCtrl && !held) return;
         if (!latchCtrl && !held && !ctrl) return;
         ctrl = latchCtrl ? !ctrl : held;
-        void call("game_key", { key: 0x11, down: ctrl }, null).catch(() => {});
+        // A latched Ctrl lets go at the next touch on the game (ctrl-lock.ts).
+        if (latchCtrl) lockCtrl(ctrl);
+        else void call("game_key", { key: 0x11, down: ctrl }, null).catch(() => {});
         return;
     }
     if (!held) return;
@@ -139,10 +142,13 @@
 
   // A held or latched Ctrl lifts when the controls go away; the pause menu releases
   // the game's keys itself.
+  const stopUnlocked = onCtrlUnlocked(() => (ctrl = false));
   onDestroy(() => {
+    stopUnlocked();
     if (ctrl) {
       ctrl = false;
-      void call("game_key", { key: 0x11, down: false }, null).catch(() => {});
+      if (latchCtrl) lockCtrl(false);
+      else void call("game_key", { key: 0x11, down: false }, null).catch(() => {});
     }
   });
 
