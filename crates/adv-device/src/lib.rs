@@ -28,6 +28,7 @@ pub mod ring;
 #[cfg(feature = "test-support")]
 pub mod sim;
 pub mod surface;
+pub mod synth;
 pub mod text;
 pub mod theora;
 pub mod ui;
