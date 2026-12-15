@@ -5,7 +5,7 @@
 //! thread; the callback never allocates or frees them. One position counts
 //! both: the front end completes a buffer once the position passes its end.
 use crate::{
-    actor::Retired,
+    actor::{AudioEvent, Mix, Retired},
     position::{Anchor, PositionMap},
     resample::Converter,
 };
@@ -496,10 +496,41 @@ impl QueueVoice {
     pub fn active(&self) -> bool {
         !self.paused && (self.reader.ready() || self.phase < self.reader.read << 32)
     }
-    /// Whether each block must render it: a paused queue renders nothing,
-    /// while a dry one still feeds its converter silence.
-    pub(crate) fn runs(&self) -> bool {
-        !self.paused
+    /// Mix one block into `mix`, then publish the position it reached and
+    /// send the completions it settled.
+    pub(crate) fn mix(&mut self, source: u64, mix: &mut Mix) {
+        let was_advancing = self.advancing();
+        let start_phase_q32 = self.phase_q32();
+        let frames = mix.output.len() / usize::from(mix.channels);
+        let played = self.render(mix.output, mix.channels, mix.rate, mix.retired);
+        self.publish(
+            mix.pts,
+            mix.step,
+            frames,
+            played,
+            was_advancing,
+            start_phase_q32,
+        );
+        let mut sent = false;
+        self.completions(|epoch, tag, frames| {
+            let success = mix.send(AudioEvent::Done {
+                source,
+                epoch,
+                tag,
+                frames,
+            });
+            sent |= success;
+            success
+        });
+        if sent {
+            mix.wake();
+        }
+    }
+    /// Whether each block must visit it: a paused queue renders nothing,
+    /// while a dry one still feeds its converter silence, and completions
+    /// not sent owe a pass.
+    pub(crate) fn needs_pass(&self) -> bool {
+        !self.paused || self.unfinished()
     }
     /// Whether the mixer still owes this queue a pass: completions not sent.
     pub(crate) fn unfinished(&self) -> bool {

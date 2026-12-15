@@ -33,10 +33,11 @@ pub mod theora;
 pub mod ui;
 pub mod vorbis;
 pub mod xaudio2;
-pub use actor::{AudioControl, AudioEvent, RingState};
+pub use actor::{AudioControl, AudioEvent};
 #[cfg(feature = "device")]
 pub use device::{Metrics, Output};
 pub use mixer::PcmMetrics;
+pub use ring::RingState;
 
 /// Sendable frontend/callback handle. All mutable DSP state has a single owner.
 #[derive(Clone)]

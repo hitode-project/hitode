@@ -6,10 +6,9 @@ use crate::{
     lane::{Sender, lane},
     mixer::{PcmBlock, PcmMetrics},
     owned::{OwnedItem, OwnedVoice},
-    position::{Anchor, PositionMap},
     queue::{QueueHandle, QueueVoice},
     resample::Converter,
-    ring::{Mark, RING_ITEMS, RingConfig, RingItem, RingVoice},
+    ring::{Mark, RING_ITEMS, RingConfig, RingItem, RingState, RingVoice},
 };
 use adv_sync::{
     WakeEvent,
@@ -102,214 +101,6 @@ impl Lead {
 pub(crate) struct SourceState {
     pub queued_us: AtomicU64,
     pub queued_blocks: AtomicU64,
-}
-
-const FRONTIER_SET: u64 = 1 << 63;
-const FRONTIER_FRAME_BITS: u32 = 48;
-const FRONTIER_FRAME_MASK: u64 = (1 << FRONTIER_FRAME_BITS) - 1;
-const FRONTIER_TAG_MASK: u64 = (1 << (63 - FRONTIER_FRAME_BITS)) - 1;
-
-pub struct RingState {
-    sequence: AtomicU64,
-    write_position: AtomicU64,
-    minimum_position: AtomicU64,
-    bytes: AtomicU32,
-    align: AtomicU32,
-    looping: AtomicBool,
-    generation: AtomicU64,
-    map: PositionMap,
-    /// An exact ring's write frontier: [`FRONTIER_SET`], the low
-    /// [`FRONTIER_TAG_BITS`] of its generation, then the source frame the
-    /// client has written up to. Zero for rings that play what they hold.
-    frontier: AtomicU64,
-}
-impl Default for RingState {
-    fn default() -> Self {
-        Self {
-            sequence: AtomicU64::new(0),
-            write_position: AtomicU64::new(0),
-            minimum_position: AtomicU64::new(0),
-            bytes: AtomicU32::new(0),
-            align: AtomicU32::new(0),
-            looping: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            map: PositionMap::default(),
-            frontier: AtomicU64::new(0),
-        }
-    }
-}
-impl RingState {
-    /// Run `read` until no publication overlapped it.
-    fn snapshot<T>(&self, read: impl Fn() -> T) -> T {
-        crate::position::snapshot(&self.sequence, read)
-    }
-    /// Publish that the client of an exact ring, such as a WASAPI render
-    /// stream, has written up to absolute source frame `frame` for playback
-    /// `generation`. The mixer plays silence past it and its position holds
-    /// there.
-    pub fn set_frontier(&self, generation: u64, frame: u64) {
-        let tag = (generation & FRONTIER_TAG_MASK) << FRONTIER_FRAME_BITS;
-        self.frontier.store(
-            FRONTIER_SET | tag | (frame & FRONTIER_FRAME_MASK),
-            Ordering::Release,
-        );
-    }
-    /// The frame an exact ring of `generation` may play up to: `None` when
-    /// the ring is not exact, and the ring start while its client has not
-    /// yet published that generation.
-    fn limit(&self, generation: u64) -> Option<u64> {
-        let frontier = self.frontier.load(Ordering::Acquire);
-        (frontier & FRONTIER_SET != 0).then(|| {
-            if (frontier >> FRONTIER_FRAME_BITS) & FRONTIER_TAG_MASK
-                == generation & FRONTIER_TAG_MASK
-            {
-                frontier & FRONTIER_FRAME_MASK
-            } else {
-                0
-            }
-        })
-    }
-    /// Monotonic source byte frontier already consumed from guest ring memory
-    /// by the mixer (including resampler lookahead and staging), for the given
-    /// playback generation. Returns `None` until the mixer publishes that
-    /// generation.
-    pub fn consumed(&self, generation: u64) -> Option<u64> {
-        let (epoch, write) = self.snapshot(|| {
-            (
-                self.generation.load(Ordering::Relaxed),
-                self.write_position.load(Ordering::Relaxed),
-            )
-        });
-        (epoch == generation).then_some(write)
-    }
-
-    /// Whether a one-shot ring of `generation` has played out by device time
-    /// `now`: its position passed the end, or the mixer stopped at the end and
-    /// that end has reached the device. `None` until the mixer publishes that
-    /// generation. It reads the latest segment, whose stop is where mixing
-    /// ended.
-    pub fn ended(&self, now: u64, generation: u64) -> Option<bool> {
-        let now_ns = i128::from(now) * 1_000;
-        let (epoch, bytes, align, looping, (anchor, _)) = self.snapshot(|| {
-            (
-                self.generation.load(Ordering::Relaxed),
-                self.bytes.load(Ordering::Relaxed),
-                self.align.load(Ordering::Relaxed),
-                self.looping.load(Ordering::Relaxed),
-                self.map.anchors(now_ns),
-            )
-        });
-        if epoch != generation {
-            return None;
-        }
-        if looping || bytes == 0 {
-            return Some(false);
-        }
-        let frame = if anchor.playing {
-            let delta_q32 = (((now_ns - i128::from(anchor.pts_ns)) * i128::from(anchor.frequency))
-                << 32)
-                .div_euclid(1_000_000_000);
-            (i128::from(anchor.phase_q32) + delta_q32).div_euclid(1i128 << 32)
-        } else if now_ns < i128::from(anchor.pts_ns) {
-            return Some(false);
-        } else {
-            i128::from(anchor.phase_q32 >> 32)
-        };
-        Some(frame * i128::from(align.max(1)) >= i128::from(bytes))
-    }
-
-    pub fn cursor(&self, now: u64, generation: u64) -> Option<u32> {
-        self.cursors_at(now, now, generation).map(|(play, _)| play)
-    }
-
-    pub fn cursors(&self, now: u64, generation: u64) -> Option<(u32, u32)> {
-        self.cursors_at(now, now, generation)
-    }
-
-    /// Read `(play, write)` cursors using separate `play_now` and `write_now`
-    /// timestamps (both in microseconds). Play comes from the position map
-    /// and never steps back within an epoch; ring writers would take a step
-    /// back for a full buffer wrap.
-    pub fn cursors_at(&self, play_now: u64, write_now: u64, generation: u64) -> Option<(u32, u32)> {
-        let (epoch, bytes, align, write, minimum, looping, (latest, chosen)) =
-            self.snapshot(|| {
-                (
-                    self.generation.load(Ordering::Relaxed),
-                    self.bytes.load(Ordering::Relaxed),
-                    self.align.load(Ordering::Relaxed),
-                    self.write_position.load(Ordering::Relaxed),
-                    self.minimum_position.load(Ordering::Relaxed),
-                    self.looping.load(Ordering::Relaxed),
-                    self.map.anchors(i128::from(play_now) * 1_000),
-                )
-            });
-        if epoch != generation {
-            return None;
-        }
-        if bytes == 0 {
-            return Some((0, 0));
-        }
-        let align = align.max(1);
-        let base = |anchor: &Anchor| (anchor.phase_q32 >> 32) * u64::from(align);
-        let interp_bytes = |anchor: &Anchor, now_us: u64| -> (i128, bool) {
-            let now_ns = i128::from(now_us) * 1_000;
-            let draining_end =
-                !looping && base(anchor) >= u64::from(bytes) && now_ns < i128::from(anchor.pts_ns);
-            let pos = if anchor.playing || draining_end {
-                // A playing segment runs from its start anchor, which stays
-                // put while mixing extends it, so the position never steps
-                // back; a draining end runs back from where mixing stopped.
-                let (from_ns, from_phase) = if anchor.playing {
-                    (anchor.start_ns, anchor.start_phase_q32)
-                } else {
-                    (anchor.pts_ns, anchor.phase_q32)
-                };
-                let delta_ns = now_ns - i128::from(from_ns);
-                let delta_q32 =
-                    ((delta_ns * i128::from(anchor.frequency)) << 32).div_euclid(1_000_000_000);
-                let frame = (i128::from(from_phase) + delta_q32).div_euclid(1i128 << 32);
-                frame * i128::from(align)
-            } else {
-                i128::from(base(anchor))
-            };
-            (pos, draining_end)
-        };
-        let (play_raw, draining_end) = interp_bytes(&chosen, play_now);
-        if !looping && play_raw >= i128::from(bytes) {
-            return Some((0, 0));
-        }
-        let play_bounded = play_raw.max(i128::from(minimum));
-        if !looping && play_bounded >= i128::from(bytes) {
-            return Some((0, 0));
-        }
-        let play = if looping {
-            play_bounded.rem_euclid(i128::from(bytes)) as u32 / align * align
-        } else {
-            play_bounded as u32 / align * align
-        };
-        let write_cursor = if latest.playing {
-            let write_bounded = if write_now == play_now {
-                play_bounded
-            } else {
-                interp_bytes(&latest, write_now)
-                    .0
-                    .max(i128::from(minimum))
-                    .max(play_bounded)
-            };
-            let base_bytes = base(&latest);
-            let mut effective_write = write;
-            if write > base_bytes && write_bounded + i128::from(align) > i128::from(write) {
-                let lead = write - base_bytes;
-                effective_write = (write_bounded + i128::from(lead)) as u64;
-            }
-            (effective_write % u64::from(bytes)) as u32 / align * align
-        } else if draining_end {
-            0
-        } else {
-            play
-        };
-        Some((play, write_cursor))
-    }
 }
 
 pub enum AudioEvent {
@@ -496,7 +287,58 @@ pub(crate) enum Voice {
         gain: GainFollower,
     },
 }
+/// What a mix block hands each source it visits.
+pub(crate) struct Mix<'a> {
+    pub output: &'a mut [f32],
+    pub channels: u16,
+    pub rate: u32,
+    /// Engine time of the block's first frame, and of one frame.
+    pub pts: f64,
+    pub step: f64,
+    /// Output frames a source missed, one bit each.
+    pub missing: &'a mut [u64; 4],
+    pub retired: &'a mut Producer<Retired>,
+    events: &'a mut Producer<AudioEvent>,
+    shared: &'a Shared,
+    /// Rings playing audibly in the block.
+    pub audible: u64,
+}
+impl Mix<'_> {
+    /// Send `event` to the execution thread; whether there was room.
+    pub fn send(&mut self, event: AudioEvent) -> bool {
+        self.events.push(event).is_ok()
+    }
+    /// Wake the execution thread for the events sent.
+    pub fn wake(&self) {
+        if let Some(waker) = self.shared.waker.get() {
+            waker.signal();
+        }
+    }
+    /// Count source frames a source had nothing for.
+    pub fn missed(&self, frames: u64) {
+        self.shared
+            .counters
+            .missing_stream_frames
+            .fetch_add(frames, Ordering::Relaxed);
+    }
+}
 impl Voice {
+    /// Mix one block.
+    fn mix(&mut self, mix: &mut Mix) {
+        match self {
+            Self::XAudio { graph, .. } => graph.render(mix.output, mix.channels, mix.rate, mix.pts),
+            Self::Ring {
+                source,
+                voice,
+                state,
+                generation,
+                publish_epoch,
+                ..
+            } => voice.mix(*source, state, *generation, *publish_epoch, mix),
+            Self::Queue { source, voice, .. } => voice.mix(*source, mix),
+            Self::Owned { voice, .. } => voice.mix(mix),
+        }
+    }
     /// Apply the gain set since the last pass, once the commands sent before
     /// it ran.
     fn follow_gain(&mut self, taken: u64) {
@@ -543,22 +385,16 @@ impl Voice {
             }
         }
     }
-    /// Whether the mixer must keep visiting it each block: rendering it does
-    /// something, or it still owes it a pass. A stopped ring, or a paused
-    /// timed stream or queue, renders nothing.
+    /// Whether the mixer must keep visiting it each block: each kind says
+    /// when it needs a pass, a gain waits to be taken, or it waits for a
+    /// converter at the output rate.
     fn listed(&self, rate: u32) -> bool {
         self.output_rate().is_some_and(|output| output != rate)
             || match self {
                 Self::XAudio { .. } => true,
-                Self::Ring { voice, gain, .. } => {
-                    voice.active() || voice.unfinished() || gain.pending()
-                }
-                Self::Owned { voice, gain, .. } => {
-                    !voice.paused || voice.unfinished() || gain.pending()
-                }
-                Self::Queue { voice, gain, .. } => {
-                    voice.runs() || voice.unfinished() || gain.pending()
-                }
+                Self::Ring { voice, gain, .. } => voice.needs_pass() || gain.pending(),
+                Self::Owned { voice, gain, .. } => voice.needs_pass() || gain.pending(),
+                Self::Queue { voice, gain, .. } => voice.needs_pass() || gain.pending(),
             }
     }
     fn output_rate(&self) -> Option<u32> {
@@ -2002,142 +1838,24 @@ impl Engine {
         for (chunk, output) in out.chunks_mut(256 * usize::from(channels)).enumerate() {
             let pts = first_pts + (chunk * 256) as f64 * step;
             let mut missing = [0u64; 4];
+            let mut mix = Mix {
+                output,
+                channels,
+                rate: self.rate,
+                pts,
+                step,
+                missing: &mut missing,
+                retired: &mut self.retired,
+                events: &mut self.events,
+                shared,
+                audible: 0,
+            };
             for i in listed(&self.live) {
-                let Some(voice) = self.voices[i].as_mut() else {
-                    continue;
-                };
-                match voice {
-                    Voice::XAudio { graph, .. } => graph.render(output, channels, self.rate, pts),
-                    Voice::Ring {
-                        source,
-                        voice,
-                        state,
-                        generation,
-                        publish_epoch,
-                        ..
-                    } => {
-                        let before = voice.missing_frames;
-                        let was_playing = voice.advancing();
-                        let start_phase_q32 = voice.phase_q32();
-                        voice.set_limit(state.limit(*generation));
-                        let played_frames = voice.render(output, channels, self.rate, &mut missing);
-                        let playing = voice.advancing();
-                        shared
-                            .counters
-                            .missing_stream_frames
-                            .fetch_add(voice.missing_frames - before, Ordering::Relaxed);
-                        audible += u64::from(voice.audible);
-                        let due = pts + output.len() as f64 / f64::from(channels) * step;
-                        let start_ns = (pts * 1_000.0).round() as u64;
-                        let state_pts_ns = if playing {
-                            (due * 1_000.0).round() as u64
-                        } else if was_playing {
-                            ((pts + played_frames as f64 * step) * 1_000.0).round() as u64
-                        } else {
-                            state.map.last_end_ns(*generation).unwrap_or(start_ns)
-                        };
-                        let state_pts = state_pts_ns / 1_000;
-                        state.sequence.fetch_add(1, Ordering::AcqRel);
-                        std::sync::atomic::fence(Ordering::Release);
-                        let anchor = Anchor {
-                            generation: *generation,
-                            publish_epoch: *publish_epoch,
-                            start_ns,
-                            start_phase_q32,
-                            pts_ns: state_pts_ns,
-                            phase_q32: voice.phase_q32(),
-                            frequency: voice.frequency(),
-                            playing,
-                        };
-                        if was_playing && !playing {
-                            // Playing up to where it stopped, then stopped.
-                            state.map.extend(
-                                Anchor {
-                                    playing: true,
-                                    ..anchor
-                                },
-                                start_ns,
-                            );
-                            state.map.extend(
-                                Anchor {
-                                    start_phase_q32: anchor.phase_q32,
-                                    ..anchor
-                                },
-                                state_pts_ns,
-                            );
-                        } else {
-                            state.map.extend(anchor, start_ns);
-                        }
-                        state
-                            .write_position
-                            .store(voice.total_write_position(), Ordering::Relaxed);
-                        state
-                            .minimum_position
-                            .store(voice.minimum_position(), Ordering::Relaxed);
-                        state.bytes.store(voice.bytes, Ordering::Relaxed);
-                        state.align.store(voice.alignment(), Ordering::Relaxed);
-                        state.looping.store(voice.looping, Ordering::Relaxed);
-                        state.generation.store(*generation, Ordering::Relaxed);
-                        state.sequence.fetch_add(1, Ordering::Release);
-                        let mut sent = false;
-                        voice.notifications(|event, frames| {
-                            let success = self
-                                .events
-                                .push(AudioEvent::Notification {
-                                    source: *source,
-                                    generation: *generation,
-                                    event,
-                                    due_us: state_pts,
-                                    crossed_us: (pts + f64::from(frames) * step).ceil() as u64,
-                                })
-                                .is_ok();
-                            sent |= success;
-                            success
-                        });
-                        if sent && let Some(waker) = shared.waker.get() {
-                            waker.signal();
-                        }
-                    }
-                    Voice::Queue { source, voice, .. } => {
-                        let was_advancing = voice.advancing();
-                        let start_phase_q32 = voice.phase_q32();
-                        let frames = output.len() / usize::from(channels);
-                        let played = voice.render(output, channels, self.rate, &mut self.retired);
-                        voice.publish(pts, step, frames, played, was_advancing, start_phase_q32);
-                        let mut sent = false;
-                        voice.completions(|epoch, tag, frames| {
-                            let success = self
-                                .events
-                                .push(AudioEvent::Done {
-                                    source: *source,
-                                    epoch,
-                                    tag,
-                                    frames,
-                                })
-                                .is_ok();
-                            sent |= success;
-                            success
-                        });
-                        if sent && let Some(waker) = shared.waker.get() {
-                            waker.signal();
-                        }
-                    }
-                    Voice::Owned { voice, .. } => {
-                        let count = voice.render(
-                            output,
-                            self.rate,
-                            channels,
-                            pts,
-                            &mut self.retired,
-                            &mut missing,
-                        );
-                        shared
-                            .counters
-                            .missing_stream_frames
-                            .fetch_add(count, Ordering::Relaxed);
-                    }
+                if let Some(voice) = self.voices[i].as_mut() {
+                    voice.mix(&mut mix);
                 }
             }
+            audible += mix.audible;
             shared.counters.missing_output_frames.fetch_add(
                 missing
                     .iter()

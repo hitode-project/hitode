@@ -2,7 +2,7 @@
 //! the execution thread; their allocation and destruction never run in a callback.
 use crate::lane::{Lane, Sender, lane};
 use crate::{
-    actor::{Retired, SourceState},
+    actor::{Mix, Retired, SourceState},
     mixer::PcmBlock,
     resample::Converter,
 };
@@ -165,9 +165,23 @@ impl OwnedVoice {
         }
         taken
     }
-    /// Whether the mixer still owes this stream a pass for what it was handed.
-    pub(crate) fn unfinished(&self) -> bool {
-        self.input.pending()
+    /// Mix one block into `mix`.
+    pub(crate) fn mix(&mut self, mix: &mut Mix) {
+        let missed = self.render(
+            mix.output,
+            mix.rate,
+            mix.channels,
+            mix.pts,
+            mix.retired,
+            mix.missing,
+        );
+        mix.missed(missed);
+    }
+    /// Whether each block must visit it: a running stream reads by time and
+    /// an ended one may be revived, while a paused one renders nothing; what
+    /// it was handed and has not taken owes a pass.
+    pub(crate) fn needs_pass(&self) -> bool {
+        !self.paused || self.input.pending()
     }
     /// On the execution thread, free what was handed over and never taken;
     /// returns the items freed.

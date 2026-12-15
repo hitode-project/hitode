@@ -3,12 +3,16 @@
 //! ahead of playback so the write cursor leads the play cursor without exposing
 //! uncommitted guest bytes or rereading guest storage across `SetFrequency`.
 use crate::{
-    actor::Retired,
+    actor::{AudioEvent, Mix, Retired},
     lane::Lane,
+    position::{Anchor, PositionMap},
     resample::{Converter, PAST_FRAMES},
 };
 use adv_sync::{shared::SharedReadView, spsc::Producer};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
 
 /// A Lock (written) or an Unlock (committed) of `len` bytes at `offset`,
 /// handed over at device time `now_us`.
@@ -33,6 +37,214 @@ const HISTORY: usize = 2048;
 /// Output frames a rate change may drop while priming, about 43 ms at
 /// 48 kHz; a lower source rate starts its converter from silence.
 const PRIME_LIMIT: u64 = 2048;
+
+const FRONTIER_SET: u64 = 1 << 63;
+const FRONTIER_FRAME_BITS: u32 = 48;
+const FRONTIER_FRAME_MASK: u64 = (1 << FRONTIER_FRAME_BITS) - 1;
+const FRONTIER_TAG_MASK: u64 = (1 << (63 - FRONTIER_FRAME_BITS)) - 1;
+
+pub struct RingState {
+    sequence: AtomicU64,
+    write_position: AtomicU64,
+    minimum_position: AtomicU64,
+    bytes: AtomicU32,
+    align: AtomicU32,
+    looping: AtomicBool,
+    generation: AtomicU64,
+    map: PositionMap,
+    /// An exact ring's write frontier: [`FRONTIER_SET`], the low
+    /// [`FRONTIER_TAG_BITS`] of its generation, then the source frame the
+    /// client has written up to. Zero for rings that play what they hold.
+    frontier: AtomicU64,
+}
+impl Default for RingState {
+    fn default() -> Self {
+        Self {
+            sequence: AtomicU64::new(0),
+            write_position: AtomicU64::new(0),
+            minimum_position: AtomicU64::new(0),
+            bytes: AtomicU32::new(0),
+            align: AtomicU32::new(0),
+            looping: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            map: PositionMap::default(),
+            frontier: AtomicU64::new(0),
+        }
+    }
+}
+impl RingState {
+    /// Run `read` until no publication overlapped it.
+    fn snapshot<T>(&self, read: impl Fn() -> T) -> T {
+        crate::position::snapshot(&self.sequence, read)
+    }
+    /// Publish that the client of an exact ring, such as a WASAPI render
+    /// stream, has written up to absolute source frame `frame` for playback
+    /// `generation`. The mixer plays silence past it and its position holds
+    /// there.
+    pub fn set_frontier(&self, generation: u64, frame: u64) {
+        let tag = (generation & FRONTIER_TAG_MASK) << FRONTIER_FRAME_BITS;
+        self.frontier.store(
+            FRONTIER_SET | tag | (frame & FRONTIER_FRAME_MASK),
+            Ordering::Release,
+        );
+    }
+    /// The frame an exact ring of `generation` may play up to: `None` when
+    /// the ring is not exact, and the ring start while its client has not
+    /// yet published that generation.
+    fn limit(&self, generation: u64) -> Option<u64> {
+        let frontier = self.frontier.load(Ordering::Acquire);
+        (frontier & FRONTIER_SET != 0).then(|| {
+            if (frontier >> FRONTIER_FRAME_BITS) & FRONTIER_TAG_MASK
+                == generation & FRONTIER_TAG_MASK
+            {
+                frontier & FRONTIER_FRAME_MASK
+            } else {
+                0
+            }
+        })
+    }
+    /// Monotonic source byte frontier already consumed from guest ring memory
+    /// by the mixer (including resampler lookahead and staging), for the given
+    /// playback generation. Returns `None` until the mixer publishes that
+    /// generation.
+    pub fn consumed(&self, generation: u64) -> Option<u64> {
+        let (epoch, write) = self.snapshot(|| {
+            (
+                self.generation.load(Ordering::Relaxed),
+                self.write_position.load(Ordering::Relaxed),
+            )
+        });
+        (epoch == generation).then_some(write)
+    }
+
+    /// Whether a one-shot ring of `generation` has played out by device time
+    /// `now`: its position passed the end, or the mixer stopped at the end and
+    /// that end has reached the device. `None` until the mixer publishes that
+    /// generation. It reads the latest segment, whose stop is where mixing
+    /// ended.
+    pub fn ended(&self, now: u64, generation: u64) -> Option<bool> {
+        let now_ns = i128::from(now) * 1_000;
+        let (epoch, bytes, align, looping, (anchor, _)) = self.snapshot(|| {
+            (
+                self.generation.load(Ordering::Relaxed),
+                self.bytes.load(Ordering::Relaxed),
+                self.align.load(Ordering::Relaxed),
+                self.looping.load(Ordering::Relaxed),
+                self.map.anchors(now_ns),
+            )
+        });
+        if epoch != generation {
+            return None;
+        }
+        if looping || bytes == 0 {
+            return Some(false);
+        }
+        let frame = if anchor.playing {
+            let delta_q32 = (((now_ns - i128::from(anchor.pts_ns)) * i128::from(anchor.frequency))
+                << 32)
+                .div_euclid(1_000_000_000);
+            (i128::from(anchor.phase_q32) + delta_q32).div_euclid(1i128 << 32)
+        } else if now_ns < i128::from(anchor.pts_ns) {
+            return Some(false);
+        } else {
+            i128::from(anchor.phase_q32 >> 32)
+        };
+        Some(frame * i128::from(align.max(1)) >= i128::from(bytes))
+    }
+
+    pub fn cursor(&self, now: u64, generation: u64) -> Option<u32> {
+        self.cursors_at(now, now, generation).map(|(play, _)| play)
+    }
+
+    pub fn cursors(&self, now: u64, generation: u64) -> Option<(u32, u32)> {
+        self.cursors_at(now, now, generation)
+    }
+
+    /// Read `(play, write)` cursors using separate `play_now` and `write_now`
+    /// timestamps (both in microseconds). Play comes from the position map
+    /// and never steps back within an epoch; ring writers would take a step
+    /// back for a full buffer wrap.
+    pub fn cursors_at(&self, play_now: u64, write_now: u64, generation: u64) -> Option<(u32, u32)> {
+        let (epoch, bytes, align, write, minimum, looping, (latest, chosen)) =
+            self.snapshot(|| {
+                (
+                    self.generation.load(Ordering::Relaxed),
+                    self.bytes.load(Ordering::Relaxed),
+                    self.align.load(Ordering::Relaxed),
+                    self.write_position.load(Ordering::Relaxed),
+                    self.minimum_position.load(Ordering::Relaxed),
+                    self.looping.load(Ordering::Relaxed),
+                    self.map.anchors(i128::from(play_now) * 1_000),
+                )
+            });
+        if epoch != generation {
+            return None;
+        }
+        if bytes == 0 {
+            return Some((0, 0));
+        }
+        let align = align.max(1);
+        let base = |anchor: &Anchor| (anchor.phase_q32 >> 32) * u64::from(align);
+        let interp_bytes = |anchor: &Anchor, now_us: u64| -> (i128, bool) {
+            let now_ns = i128::from(now_us) * 1_000;
+            let draining_end =
+                !looping && base(anchor) >= u64::from(bytes) && now_ns < i128::from(anchor.pts_ns);
+            let pos = if anchor.playing || draining_end {
+                // A playing segment runs from its start anchor, which stays
+                // put while mixing extends it, so the position never steps
+                // back; a draining end runs back from where mixing stopped.
+                let (from_ns, from_phase) = if anchor.playing {
+                    (anchor.start_ns, anchor.start_phase_q32)
+                } else {
+                    (anchor.pts_ns, anchor.phase_q32)
+                };
+                let delta_ns = now_ns - i128::from(from_ns);
+                let delta_q32 =
+                    ((delta_ns * i128::from(anchor.frequency)) << 32).div_euclid(1_000_000_000);
+                let frame = (i128::from(from_phase) + delta_q32).div_euclid(1i128 << 32);
+                frame * i128::from(align)
+            } else {
+                i128::from(base(anchor))
+            };
+            (pos, draining_end)
+        };
+        let (play_raw, draining_end) = interp_bytes(&chosen, play_now);
+        if !looping && play_raw >= i128::from(bytes) {
+            return Some((0, 0));
+        }
+        let play_bounded = play_raw.max(i128::from(minimum));
+        if !looping && play_bounded >= i128::from(bytes) {
+            return Some((0, 0));
+        }
+        let play = if looping {
+            play_bounded.rem_euclid(i128::from(bytes)) as u32 / align * align
+        } else {
+            play_bounded as u32 / align * align
+        };
+        let write_cursor = if latest.playing {
+            let write_bounded = if write_now == play_now {
+                play_bounded
+            } else {
+                interp_bytes(&latest, write_now)
+                    .0
+                    .max(i128::from(minimum))
+                    .max(play_bounded)
+            };
+            let base_bytes = base(&latest);
+            let mut effective_write = write;
+            if write > base_bytes && write_bounded + i128::from(align) > i128::from(write) {
+                let lead = write - base_bytes;
+                effective_write = (write_bounded + i128::from(lead)) as u64;
+            }
+            (effective_write % u64::from(bytes)) as u32 / align * align
+        } else if draining_end {
+            0
+        } else {
+            play
+        };
+        Some((play, write_cursor))
+    }
+}
 
 pub struct RingConfig {
     pub view: Arc<dyn SharedReadView>,
@@ -753,6 +965,98 @@ impl RingVoice {
             }
         }
         count
+    }
+    /// Mix one block into `mix`, then publish to `state` the position it
+    /// reached and send the notifications it crossed.
+    pub(crate) fn mix(
+        &mut self,
+        source: u64,
+        state: &RingState,
+        generation: u64,
+        publish_epoch: u64,
+        mix: &mut Mix,
+    ) {
+        let (pts, step) = (mix.pts, mix.step);
+        let before = self.missing_frames;
+        let was_playing = self.advancing();
+        let start_phase_q32 = self.phase_q32();
+        self.set_limit(state.limit(generation));
+        let played_frames = self.render(mix.output, mix.channels, mix.rate, mix.missing);
+        let playing = self.advancing();
+        mix.missed(self.missing_frames - before);
+        mix.audible += u64::from(self.audible);
+        let due = pts + mix.output.len() as f64 / f64::from(mix.channels) * step;
+        let start_ns = (pts * 1_000.0).round() as u64;
+        let state_pts_ns = if playing {
+            (due * 1_000.0).round() as u64
+        } else if was_playing {
+            ((pts + played_frames as f64 * step) * 1_000.0).round() as u64
+        } else {
+            state.map.last_end_ns(generation).unwrap_or(start_ns)
+        };
+        let state_pts = state_pts_ns / 1_000;
+        state.sequence.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
+        let anchor = Anchor {
+            generation,
+            publish_epoch,
+            start_ns,
+            start_phase_q32,
+            pts_ns: state_pts_ns,
+            phase_q32: self.phase_q32(),
+            frequency: self.frequency(),
+            playing,
+        };
+        if was_playing && !playing {
+            // Playing up to where it stopped, then stopped.
+            state.map.extend(
+                Anchor {
+                    playing: true,
+                    ..anchor
+                },
+                start_ns,
+            );
+            state.map.extend(
+                Anchor {
+                    start_phase_q32: anchor.phase_q32,
+                    ..anchor
+                },
+                state_pts_ns,
+            );
+        } else {
+            state.map.extend(anchor, start_ns);
+        }
+        state
+            .write_position
+            .store(self.total_write_position(), Ordering::Relaxed);
+        state
+            .minimum_position
+            .store(self.minimum_position(), Ordering::Relaxed);
+        state.bytes.store(self.bytes, Ordering::Relaxed);
+        state.align.store(self.alignment(), Ordering::Relaxed);
+        state.looping.store(self.looping, Ordering::Relaxed);
+        state.generation.store(generation, Ordering::Relaxed);
+        state.sequence.fetch_add(1, Ordering::Release);
+        let mut sent = false;
+        self.notifications(|event, frames| {
+            let success = mix.send(AudioEvent::Notification {
+                source,
+                generation,
+                event,
+                due_us: state_pts,
+                crossed_us: (pts + f64::from(frames) * step).ceil() as u64,
+            });
+            sent |= success;
+            success
+        });
+        if sent {
+            mix.wake();
+        }
+    }
+    /// Whether each block must visit it: it renders, or it still owes a
+    /// pass for items or notifications.
+    pub(crate) fn needs_pass(&self) -> bool {
+        self.active() || self.unfinished()
     }
     /// Whether the mixer still owes this voice a pass: items not taken yet,
     /// or notifications not sent.
