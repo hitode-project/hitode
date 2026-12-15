@@ -143,3 +143,33 @@ fn adopt(env: &mut Env<'_>, graph: u32, clock: u32, provider: u32, then: Then) -
         }),
     )
 }
+
+/// IReferenceClock::GetTime on the graph's clock.
+///
+/// `None` when the graph has no clock or the call fails. A successful result
+/// still carries the timestamp: `S_FALSE` means the time is unchanged, and
+/// the system clock writes it anyway.
+pub(super) fn time(
+    env: &mut Env<'_>,
+    graph: u32,
+    then: impl FnOnce(&mut Env<'_>, Option<u64>) -> Outcome + 'static,
+) -> Outcome {
+    let clock = g(env, graph).clock;
+    if clock == 0 {
+        return then(env, None);
+    }
+    let Some(scratch) = alloc(env, 8) else {
+        return then(env, None);
+    };
+    guest_call(env, clock, 3, vec![scratch], move |env, hr| {
+        let now = if hr & 0x8000_0000 == 0 {
+            let lo = env.cpu.read_u32(scratch).unwrap_or(0);
+            let hi = env.cpu.read_u32(scratch + 4).unwrap_or(0);
+            Some(u64::from(lo) | (u64::from(hi) << 32))
+        } else {
+            None
+        };
+        free(env, scratch);
+        then(env, now)
+    })
+}
