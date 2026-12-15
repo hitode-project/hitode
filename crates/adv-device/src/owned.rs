@@ -1,11 +1,12 @@
 //! Bounded owned PCM source for host decoders and movies. Buffers are retired to
 //! the execution thread; their allocation and destruction never run in a callback.
+use crate::lane::{Lane, Sender, lane};
 use crate::{
     actor::{Retired, SourceState},
     mixer::PcmBlock,
     resample::Converter,
 };
-use adv_sync::spsc::{Consumer, Producer, channel};
+use adv_sync::spsc::Producer;
 use std::{
     collections::VecDeque,
     sync::{
@@ -45,7 +46,7 @@ impl Queued {
 }
 pub(crate) struct OwnedVoice {
     pub lead: crate::actor::Lead,
-    input: Consumer<OwnedItem>,
+    input: Lane<OwnedItem>,
     queue: VecDeque<Queued>,
     pub state: Arc<SourceState>,
     converter: Converter,
@@ -67,7 +68,7 @@ impl OwnedVoice {
         state: Arc<SourceState>,
         rate: u32,
         block: PcmBlock,
-    ) -> Result<(Box<Self>, Producer<OwnedItem>), (String, PcmBlock)> {
+    ) -> Result<(Box<Self>, Sender<OwnedItem>), (String, PcmBlock)> {
         let frequency = block.sample_rate;
         let converter = match Converter::new(frequency, rate) {
             Ok(converter) => converter,
@@ -82,7 +83,7 @@ impl OwnedVoice {
         };
         let timeline_end = queued.end();
         queue.push_back(queued);
-        let (producer, input) = channel(OWNED_ITEMS);
+        let (producer, input) = lane(OWNED_ITEMS);
         let voice = Box::new(Self {
             lead: Default::default(),
             input,
@@ -125,17 +126,20 @@ impl OwnedVoice {
         self.initialized = false;
         std::mem::replace(&mut self.converter, converter)
     }
-    /// Apply what the front end handed over, in order, at engine time
-    /// `now`; returns the items taken.
+    /// Apply at engine time `now`, in order, the items handed over before
+    /// the `through`-th whose earlier commands are among the `commands`
+    /// taken; returns the items taken.
     pub(crate) fn take(
         &mut self,
         now: f64,
         retired: &mut Producer<Retired>,
         ends: &AtomicU64,
+        through: u64,
+        commands: u64,
     ) -> u64 {
         let mut taken = 0;
         while !retired.is_full()
-            && let Some(item) = self.input.pop()
+            && let Some(item) = self.input.next(through, commands)
         {
             taken += 1;
             match item {
@@ -163,16 +167,12 @@ impl OwnedVoice {
     }
     /// Whether the mixer still owes this stream a pass for what it was handed.
     pub(crate) fn unfinished(&self) -> bool {
-        !self.input.is_empty()
+        self.input.pending()
     }
     /// On the execution thread, free what was handed over and never taken;
     /// returns the items freed.
     pub(crate) fn discard_input(&mut self) -> u64 {
-        let mut freed = 0;
-        while self.input.pop().is_some() {
-            freed += 1;
-        }
-        freed
+        self.input.discard()
     }
     fn push(&mut self, block: PcmBlock) -> Result<(), PcmBlock> {
         if self.queue.len() == self.queue.capacity() {

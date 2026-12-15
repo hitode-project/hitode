@@ -82,8 +82,8 @@ fn retuned_duplicate_waits_for_space_and_needs_only_one_command() {
         )
     };
     let mut reader = audio.stream().device_reader(44100, 2).unwrap();
-    // A loop break means nothing to a ring: it only takes a command slot.
-    let capacity = (0..).take_while(|_| audio.break_loop(source)).count();
+    // A command that changes nothing only takes a command slot.
+    let capacity = (0..).take_while(|_| audio.send_nothing(source)).count();
     let duplicate = "IDirectSound::DuplicateSoundBuffer";
     let args = [device, original, DATA + 132];
     for (method, args) in [
@@ -102,7 +102,7 @@ fn retuned_duplicate_waits_for_space_and_needs_only_one_command() {
         audio.maintain();
     }
     for _ in 1..capacity {
-        assert!(audio.break_loop(source));
+        assert!(audio.send_nothing(source));
     }
     assert!(matches!(
         with_call(&mut m, duplicate, &args, call),

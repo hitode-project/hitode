@@ -531,10 +531,10 @@ fn saturated_commands_return_pcm_intact_and_pending_play_keeps_the_consumer_acti
     add(&control, 1, sine(44100, 1000.0, 44100), 44100, vec![]);
     control.play_ring(1, true, 1);
     let mut reader = control.stream().device_reader(44100, 2).unwrap();
-    // A loop break means nothing to a ring: it only takes a command slot.
+    // A command that changes nothing only takes a command slot.
     let mut accepted = 0;
     for _ in 0..7000 {
-        if control.break_loop(1) {
+        if control.send_nothing(1) {
             accepted += 1;
         }
     }
@@ -1460,7 +1460,7 @@ fn backlogged_voice_uses_new_dac_rate() {
     let reader = control.stream().device_reader(44_100, 2).unwrap();
     // Fill the 2048-slot SPSC ring so subsequent commands land in local.backlog.
     for _ in 0..2048 {
-        assert!(control.break_loop(999));
+        assert!(control.send_nothing(999));
     }
     // Queue a native-rate voice before switching to a different DAC rate.
     add(&control, 1, view, 44_100, vec![]);

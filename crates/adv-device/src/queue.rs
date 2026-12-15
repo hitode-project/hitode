@@ -38,6 +38,8 @@ pub struct QueueBuffer {
     /// dry restarts its position and completions from here.
     pub handed_us: u64,
     epoch: u64,
+    /// The buffers its queue was handed before it.
+    index: u64,
 }
 impl QueueBuffer {
     pub fn new(
@@ -56,6 +58,7 @@ impl QueueBuffer {
             loops,
             handed_us,
             epoch: 0,
+            index: 0,
         }
     }
 }
@@ -96,12 +99,21 @@ pub struct QueueHandle {
     input: Producer<QueueBuffer>,
     pub state: Arc<QueueState>,
     epoch: u64,
+    /// Buffers handed to the mixer so far.
+    pushed: u64,
 }
 impl QueueHandle {
     /// Hand `buffer` to the mixer; a full SPSC returns it to retry later.
     pub fn push(&mut self, mut buffer: QueueBuffer) -> Result<(), QueueBuffer> {
         buffer.epoch = self.epoch;
-        self.input.push(buffer)
+        buffer.index = self.pushed;
+        self.input.push(buffer)?;
+        self.pushed += 1;
+        Ok(())
+    }
+    /// Buffers handed to the mixer so far.
+    pub fn pushed(&self) -> u64 {
+        self.pushed
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -394,6 +406,7 @@ impl QueueVoice {
             input: input_tx,
             state,
             epoch: 0,
+            pushed: 0,
         };
         Ok((voice, handle))
     }
@@ -420,10 +433,15 @@ impl QueueVoice {
         self.target = gain;
         self.gain_frames = (self.converter.rate / 200).max(1);
     }
-    /// Exit the current loop group at the end of the pass being played.
-    pub fn break_loop(&mut self) {
-        if self.reader.loop_start.is_some() {
-            self.reader.loops = 0;
+    /// Exit the current loop group at the end of the pass being played, if
+    /// it began with one of the first `handed` buffers: a group handed after
+    /// the break was asked for plays its passes.
+    pub fn break_loop(&mut self, handed: u64) {
+        let reader = &mut self.reader;
+        if let Some(start) = reader.loop_start
+            && reader.buffers[start].index < handed
+        {
+            reader.loops = 0;
         }
     }
     /// Pause once the position reaches `at`, or resume with `None`.
@@ -707,7 +725,7 @@ mod tests {
             render(&mut voice, &mut retired, 6),
             [1., 2., 3., 4., 1., 2.]
         );
-        voice.break_loop();
+        voice.break_loop(handle.pushed());
         assert_eq!(render(&mut voice, &mut retired, 4), [3., 4., 10., 0.]);
     }
 

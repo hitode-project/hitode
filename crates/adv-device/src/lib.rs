@@ -16,6 +16,7 @@ mod device;
 pub mod frame;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod lane;
 pub mod media;
 pub mod midi;
 pub mod mixer;

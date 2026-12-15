@@ -1973,11 +1973,11 @@ mod tests {
                 .is_ok()
         );
         let reader = audio.stream().device_reader(1000, 2).unwrap();
-        // A loop break means nothing to a stream: it only takes a command slot.
+        // A command that changes nothing only takes a command slot.
         for _ in 0..6144 {
-            assert!(audio.break_loop(1));
+            assert!(audio.send_nothing(1));
         }
-        assert!(!audio.break_loop(1));
+        assert!(!audio.send_nothing(1));
         (m, graph, audio, reader)
     }
 

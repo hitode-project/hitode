@@ -4,12 +4,10 @@
 //! uncommitted guest bytes or rereading guest storage across `SetFrequency`.
 use crate::{
     actor::Retired,
+    lane::Lane,
     resample::{Converter, PAST_FRAMES},
 };
-use adv_sync::{
-    shared::SharedReadView,
-    spsc::{Consumer, Producer},
-};
+use adv_sync::{shared::SharedReadView, spsc::Producer};
 use std::sync::Arc;
 
 /// A Lock (written) or an Unlock (committed) of `len` bytes at `offset`,
@@ -35,18 +33,6 @@ const HISTORY: usize = 2048;
 /// Output frames a rate change may drop while priming, about 43 ms at
 /// 48 kHz; a lower source rate starts its converter from silence.
 const PRIME_LIMIT: u64 = 2048;
-/// A ring item and the commands sent before it.
-pub(crate) struct Handed {
-    pub after: u64,
-    pub item: RingItem,
-}
-/// The mixer's end of a ring's queue: the items taken, and one popped while
-/// the commands sent before it were not.
-struct Items {
-    queue: Consumer<Handed>,
-    taken: u64,
-    held: Option<Handed>,
-}
 
 pub struct RingConfig {
     pub view: Arc<dyn SharedReadView>,
@@ -103,7 +89,7 @@ impl Coverage {
 pub struct RingVoice {
     pub(crate) lead: crate::actor::Lead,
     /// The front end's Locks, Unlocks and rate changes.
-    items: Option<Items>,
+    items: Option<Lane<RingItem>>,
     view: Arc<dyn SharedReadView>,
     pub bytes: u32,
     channels: u16,
@@ -731,12 +717,8 @@ impl RingVoice {
             }
         }
     }
-    pub(crate) fn attach_items(&mut self, queue: Consumer<Handed>) {
-        self.items = Some(Items {
-            queue,
-            taken: 0,
-            held: None,
-        });
+    pub(crate) fn attach_items(&mut self, items: Lane<RingItem>) {
+        self.items = Some(items);
     }
     /// Apply, in order, the items handed over before the `through`-th whose
     /// earlier commands are among the `commands` taken, while `retired` has
@@ -748,23 +730,14 @@ impl RingVoice {
         retired: &mut Producer<Retired>,
     ) -> u64 {
         let mut count = 0;
-        loop {
-            let Some(items) = self.items.as_mut() else {
-                break;
-            };
-            if items.taken >= through || retired.is_full() {
-                break;
-            }
-            let Some(handed) = items.held.take().or_else(|| items.queue.pop()) else {
-                break;
-            };
-            if handed.after > commands {
-                items.held = Some(handed);
-                break;
-            }
-            items.taken += 1;
+        while !retired.is_full()
+            && let Some(item) = self
+                .items
+                .as_mut()
+                .and_then(|items| items.next(through, commands))
+        {
             count += 1;
-            match handed.item {
+            match item {
                 RingItem::Mark(mark) if mark.committed => self.committed(mark.offset, mark.len),
                 RingItem::Mark(mark) => {
                     if mark.len != 0 {
@@ -785,21 +758,11 @@ impl RingVoice {
     /// or notifications not sent.
     pub(crate) fn unfinished(&self) -> bool {
         self.pending_notices.iter().any(|&word| word != 0)
-            || self
-                .items
-                .as_ref()
-                .is_some_and(|items| items.held.is_some() || !items.queue.is_empty())
+            || self.items.as_ref().is_some_and(Lane::pending)
     }
     /// On the execution thread, drop the items never taken; returns how many.
     pub(crate) fn discard_items(&mut self) -> u64 {
-        let Some(items) = self.items.as_mut() else {
-            return 0;
-        };
-        let mut freed = u64::from(items.held.take().is_some());
-        while items.queue.pop().is_some() {
-            freed += 1;
-        }
-        freed
+        self.items.as_mut().map_or(0, Lane::discard)
     }
     /// Called at a successful Lock, including outstanding locks whose contents
     /// remain hardware-visible. Full preload stays a static loop; streaming is

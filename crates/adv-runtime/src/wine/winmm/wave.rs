@@ -257,7 +257,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             0
         }
         "waveOutBreakLoop" => {
-            audio.break_loop(id);
+            audio.break_loop(id, &wave.queue);
             0
         }
         "waveOutGetPosition" => {
