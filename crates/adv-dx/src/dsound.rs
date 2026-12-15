@@ -428,8 +428,6 @@ struct Buffer {
     spatial: Option<Deferred<Source>>,
     playing: bool,
     looping: bool,
-    retuned: bool,
-    min_lead_bytes: u32,
     base: u32,
     anchor: u64,
     last_play_us: std::sync::atomic::AtomicU64,
@@ -534,19 +532,19 @@ impl Buffer {
                 } else if !self.playing || self.finished(now) {
                     play
                 } else {
-                    self.staged_lead(play, 0)
+                    self.staged_lead(play)
                 },
             );
         }
         if self.len == 0 {
             return (0, 0);
         }
-        if device_connected && self.playing && !self.retuned {
+        if device_connected && self.playing {
             // A fresh Play or SetCurrentPosition has not been mixed yet; hold
             // play at the start anchor and expose the initial staged lead so
             // neither cursor jumps or inverts when the first callback runs.
             let play = self.base;
-            return (play, self.staged_lead(play, 0));
+            return (play, self.staged_lead(play));
         }
         let progress = self.progress(now);
         if !self.looping && progress >= u64::from(self.len) {
@@ -554,30 +552,19 @@ impl Buffer {
         }
         let align = self.format.align().max(1);
         let play = ((progress % u64::from(self.len)) as u32) / align * align;
-        let write = if !self.playing {
-            play
-        } else if device_connected {
-            let elapsed = progress.saturating_sub(u64::from(self.base));
-            let carried = u64::from(self.min_lead_bytes).saturating_sub(elapsed);
-            self.staged_lead(play, carried)
-        } else {
-            self.staged_lead(play, 0)
-        };
-        (play, write)
+        (play, self.staged_lead(play))
     }
     /// Without a live mixer frontier (or before the first callback), a playing
     /// buffer's write cursor leads its play cursor by the staged source window
     /// (up to 30 ms, capped at half the buffer); a stopped buffer's equals it.
-    fn staged_lead(&self, play: u32, min_bytes: u64) -> u32 {
+    fn staged_lead(&self, play: u32) -> u32 {
         if !self.playing || self.len == 0 {
             return play;
         }
         let align = u64::from(self.format.align().max(1));
         let frames = u64::from(self.len) / align;
         let lead = adv_device::ring::RingVoice::staged_lead_frames(frames, self.frequency) * align;
-        let lead = lead
-            .max(min_bytes)
-            .min(u64::from(self.len.saturating_sub(align as u32)));
+        let lead = lead.min(u64::from(self.len.saturating_sub(align as u32)));
         let write = if self.looping {
             u64::from(play) + lead
         } else {
@@ -593,8 +580,6 @@ impl Buffer {
             .cursor(now, device_connected)
             .min(self.len.saturating_sub(self.format.align()));
         self.playing = false;
-        self.retuned = false;
-        self.min_lead_bytes = 0;
         self.last_play_us
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1765,8 +1750,6 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     spatial,
                     playing: false,
                     looping: false,
-                    retuned: false,
-                    min_lead_bytes: 0,
                     base: 0,
                     anchor: now,
                     last_play_us: std::sync::atomic::AtomicU64::new(0),
@@ -1875,8 +1858,6 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     spatial: orig_spatial,
                     playing: false,
                     looping: false,
-                    retuned: false,
-                    min_lead_bytes: 0,
                     base: 0,
                     anchor: now,
                     last_play_us: std::sync::atomic::AtomicU64::new(0),
@@ -2255,8 +2236,6 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             buf.anchor = now;
             buf.last_play_us
                 .store(0, std::sync::atomic::Ordering::Relaxed);
-            buf.retuned = false;
-            buf.min_lead_bytes = 0;
             buf.queued_frames = 0;
             buf.notice_bytes = u64::from(buf.base);
             buf.generation = generation;
@@ -2354,8 +2333,6 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 buf.anchor = now;
                 buf.last_play_us
                     .store(0, std::sync::atomic::Ordering::Relaxed);
-                buf.retuned = false;
-                buf.min_lead_bytes = 0;
                 buf.queued_frames = 0;
                 buf.notice_bytes = u64::from(base);
             }
@@ -2811,33 +2788,19 @@ fn spatialize(audio: &AudioControl, listener: &Listener, buf: &mut Buffer, now: 
         retune(audio, buf, rate, now);
     }
 }
-/// Restarts `buf`'s playback clock at `rate` from its current position.
+/// Plays `buf` on at `rate`. The mixer's position runs on through the change
+/// in the same generation, so notifications already crossed stay due; the
+/// front's own prediction restarts from the current play cursor.
 fn retune(audio: &AudioControl, buf: &mut Buffer, rate: u32, now: u64) -> bool {
-    let connected = audio.device_connected();
-    let (base, write) = buf.cursors(now, connected);
-    let generation = buf.generation.wrapping_add(1);
-    if audio
-        .set_frequency_generation(buf.audio_id, rate, generation)
-        .is_err()
-    {
+    let base = buf.cursor(now, audio.device_connected());
+    if audio.set_frequency(buf.audio_id, rate).is_err() {
         return false;
-    }
-    if buf.playing && buf.len != 0 {
-        buf.retuned = true;
-        buf.min_lead_bytes =
-            ((u64::from(write) + u64::from(buf.len) - u64::from(base)) % u64::from(buf.len)) as u32;
-    } else {
-        buf.retuned = false;
-        buf.min_lead_bytes = 0;
     }
     buf.base = base;
     buf.anchor = now;
-    buf.last_play_us
-        .store(0, std::sync::atomic::Ordering::Relaxed);
     buf.frequency = rate;
     buf.queued_frames = 0;
-    buf.notice_bytes = u64::from(buf.base);
-    buf.generation = generation;
+    buf.notice_bytes = u64::from(base);
     true
 }
 fn count_create_failure(e: &mut Env<'_>, reason: CreateFailure) {

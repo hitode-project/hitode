@@ -1144,27 +1144,16 @@ impl AudioControl {
     pub fn set_notifications(&self, source: u64, entries: Vec<(u32, u32)>) -> bool {
         self.send(Command::Notices(source, entries))
     }
-    pub fn set_frequency(&self, source: u64, frequency: u32) -> Result<(), String> {
-        self.retune(source, frequency, None)
-    }
-    /// A rejected retune leaves both the rate and notification epoch unchanged.
-    pub fn set_frequency_generation(
-        &self,
-        source: u64,
-        frequency: u32,
-        generation: u64,
-    ) -> Result<(), String> {
-        self.retune(source, frequency, Some(generation))
-    }
     /// A ring takes the rate change in order with its Locks and commands,
-    /// a timed stream behind its PCM.
-    fn retune(&self, source: u64, frequency: u32, generation: Option<u64>) -> Result<(), String> {
+    /// a timed stream behind its PCM. The position runs on through it in the
+    /// same playback generation. A refused change leaves the rate.
+    pub fn set_frequency(&self, source: u64, frequency: u32) -> Result<(), String> {
         let converter = Converter::new(frequency, self.stream.shared.rate.load(Ordering::Acquire))?;
         let handed = if self.local.borrow().formats.contains_key(&source) {
             self.hand_over(source, OwnedItem::Retune(frequency, converter))
                 .is_ok()
         } else {
-            self.hand_ring(source, RingItem::Retune(frequency, converter, generation))
+            self.hand_ring(source, RingItem::Retune(frequency, converter))
                 .unwrap_or(true)
         };
         if !handed {
@@ -1486,11 +1475,8 @@ impl Engine {
                     .iter()
                     .position(|v| v.as_ref().is_some_and(|v| v.source() == id))
             });
-            if let Some(Voice::Ring {
-                voice, generation, ..
-            }) = at.and_then(|i| self.voices[i].as_mut())
-            {
-                processed += voice.take_items(items, self.taken, generation, &mut self.retired);
+            if let Some(Voice::Ring { voice, .. }) = at.and_then(|i| self.voices[i].as_mut()) {
+                processed += voice.take_items(items, self.taken, &mut self.retired);
             }
             match command {
                 Command::Insert(voice, growth) => {
@@ -1647,11 +1633,8 @@ impl Engine {
             voice.follow_gain(self.taken);
             match voice {
                 Voice::XAudio { graph, .. } => graph.service(),
-                Voice::Ring {
-                    voice, generation, ..
-                } => {
-                    processed +=
-                        voice.take_items(u64::MAX, self.taken, generation, &mut self.retired)
+                Voice::Ring { voice, .. } => {
+                    processed += voice.take_items(u64::MAX, self.taken, &mut self.retired)
                 }
                 Voice::Owned { voice, .. } => {
                     processed +=
@@ -2328,28 +2311,28 @@ mod tests {
             assert!(control.break_loop(1));
         }
         assert!(control.stop_ring_generation(1, 3));
-        control.set_frequency_generation(1, 2000, 4).unwrap();
+        control.set_frequency(1, 2000).unwrap();
         reader.read(&mut [], 0);
         assert_eq!(ring_state(&reader), (1000, 1, true));
         drain(&control, &mut reader);
-        assert_eq!(ring_state(&reader), (2000, 4, false));
+        assert_eq!(ring_state(&reader), (2000, 3, false));
     }
 
     // spec: DEV-AUDIO-2
     #[test]
-    fn a_rejected_rate_change_leaves_rate_and_generation() {
+    fn a_rate_change_keeps_the_generation_and_a_refused_one_the_rate() {
         let control = AudioControl::new(false);
         streaming_ring(&control);
         assert!(control.play_ring(1, true, 1));
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         drain(&control, &mut reader);
         while control.committed(1, 0, 0) {}
-        assert!(control.set_frequency_generation(1, 2000, 2).is_err());
+        assert!(control.set_frequency(1, 2000).is_err());
         drain(&control, &mut reader);
         assert_eq!(ring_state(&reader), (1000, 1, true));
-        control.set_frequency_generation(1, 2000, 2).unwrap();
+        control.set_frequency(1, 2000).unwrap();
         drain(&control, &mut reader);
-        assert_eq!(ring_state(&reader), (2000, 2, true));
+        assert_eq!(ring_state(&reader), (2000, 1, true));
     }
 
     // spec: DEV-AUDIO-2

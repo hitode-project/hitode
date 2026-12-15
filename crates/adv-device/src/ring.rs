@@ -20,9 +20,8 @@ pub(crate) struct Mark {
 /// What a ring takes from its own queue, in order with its commands.
 pub(crate) enum RingItem {
     Mark(Mark),
-    /// A new source rate and its converter, starting a playback generation
-    /// when given.
-    Retune(u32, Converter, Option<u64>),
+    /// A new source rate and its converter.
+    Retune(u32, Converter),
 }
 /// Items a ring may hand over between two mixer passes.
 pub(crate) const RING_ITEMS: usize = 256;
@@ -614,13 +613,11 @@ impl RingVoice {
     }
     /// Apply, in order, the items handed over before the `through`-th whose
     /// earlier commands are among the `commands` taken, while `retired` has
-    /// room for a replaced converter. A rate change may start `generation`.
-    /// Returns the items taken.
+    /// room for a replaced converter. Returns the items taken.
     pub(crate) fn take_items(
         &mut self,
         through: u64,
         commands: u64,
-        generation: &mut u64,
         retired: &mut Producer<Retired>,
     ) -> u64 {
         let mut count = 0;
@@ -648,11 +645,8 @@ impl RingVoice {
                     }
                     self.written(mark.offset, mark.len);
                 }
-                RingItem::Retune(frequency, converter, epoch) => {
+                RingItem::Retune(frequency, converter) => {
                     let old = self.retune(frequency, converter);
-                    if let Some(epoch) = epoch {
-                        *generation = epoch;
-                    }
                     let result = retired.push(Retired::Converter(old));
                     debug_assert!(result.is_ok());
                 }
