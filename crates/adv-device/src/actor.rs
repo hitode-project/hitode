@@ -3,12 +3,12 @@
 //! through a second SPSC queue, so the callback never destroys heap buffers.
 use crate::{
     clock::PlaybackClock,
-    lane::{Sender, lane},
+    lane::{self, Sender, lane},
     mixer::{PcmBlock, PcmMetrics},
     owned::{OwnedItem, OwnedVoice},
     queue::{QueueHandle, QueueVoice},
     resample::Converter,
-    ring::{Mark, RING_ITEMS, RingConfig, RingItem, RingState, RingVoice},
+    ring::{Mark, RingConfig, RingItem, RingState, RingVoice},
 };
 use adv_sync::{
     WakeEvent,
@@ -28,6 +28,24 @@ const INITIAL_SOURCES: usize = 256;
 /// Touches queued between two mixer passes; more make it look at every
 /// source once.
 const TOUCHES: usize = 1024;
+/// Commands the queue to the mixer holds; the execution thread keeps up to
+/// `BACKLOG` more until it has room.
+const COMMANDS: usize = 2048;
+const BACKLOG: usize = 4096;
+/// Events the mixer sends between two pumps of the execution thread.
+const EVENTS: usize = 4096;
+/// Objects the mixer hands back to be freed off the callback.
+const RETIRED: usize = 4096;
+/// Room in the retired queue a command needs before the mixer takes it: a
+/// lane's items handed before it, each of which may replace a converter or
+/// return a block, then the voice and the slot table an insertion replaces.
+/// A queue flush returns at most the buffers its queue holds, fewer.
+const COMMAND_RETIRES: usize = lane::ITEMS + 2;
+const _: () = assert!(3 * crate::queue::QUEUE_BUFFERS <= COMMAND_RETIRES);
+const _: () = assert!(COMMAND_RETIRES < RETIRED);
+/// Blocks a timed stream may queue; its lane also carries its controls.
+const STREAM_BLOCKS: u64 = 128;
+const _: () = assert!((STREAM_BLOCKS as usize) < lane::ITEMS);
 /// How long started sources wait for a device before the execution thread
 /// plays them out by time (Fallback), so a guest waiting on them never hangs.
 /// Opening a device takes about 60 ms.
@@ -601,9 +619,9 @@ impl AudioControl {
     /// A control whose playback clock reads `host`, such as the manual
     /// source a simulated device steps.
     pub fn with_host_time(device_allowed: bool, host: crate::clock::HostTime) -> Self {
-        let (commands_tx, commands_rx) = channel(2048);
-        let (events_tx, events_rx) = channel(4096);
-        let (retired_tx, retired_rx) = channel(4096);
+        let (commands_tx, commands_rx) = channel(COMMANDS);
+        let (events_tx, events_rx) = channel(EVENTS);
+        let (retired_tx, retired_rx) = channel(RETIRED);
         let (touches_tx, touches_rx) = channel(TOUCHES);
         let clock = Arc::new(PlaybackClock::with_host_time(device_allowed, host));
         let timeline = if device_allowed {
@@ -658,7 +676,7 @@ impl AudioControl {
                 commands: commands_tx,
                 events: events_rx,
                 retired: retired_rx,
-                backlog: VecDeque::with_capacity(4096),
+                backlog: VecDeque::with_capacity(BACKLOG),
                 sources: BTreeMap::new(),
                 sent: 0,
                 free: (0..INITIAL_SOURCES).collect(),
@@ -996,7 +1014,7 @@ impl AudioControl {
         if gain != [1.0; 2] {
             voice.set_gain(gain);
         }
-        let (items, lane) = lane(RING_ITEMS);
+        let (items, lane) = lane(lane::ITEMS);
         voice.attach_items(lane);
         let state = Arc::new(RingState::default());
         let (follower, gain) = GainFollower::new();
@@ -1362,7 +1380,7 @@ impl AudioControl {
         let queue_us;
         if let Some((frequency, state)) = existing {
             if frequency != block.sample_rate
-                || state.queued_blocks.load(Ordering::Acquire) >= 128
+                || state.queued_blocks.load(Ordering::Acquire) >= STREAM_BLOCKS
                 || state.queued_us.load(Ordering::Relaxed) + duration > 2_000_000
             {
                 return Err(block);
@@ -1475,8 +1493,7 @@ impl Engine {
             }
         }
         let mut processed = 0;
-        // Room for the converters a ring's items before a command replace.
-        while self.retired.available() > RING_ITEMS && self.notification_retry.is_none() {
+        while self.retired.available() >= COMMAND_RETIRES && self.notification_retry.is_none() {
             let Some(Stamped {
                 mut command,
                 slot: at,

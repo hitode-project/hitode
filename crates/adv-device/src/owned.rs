@@ -1,6 +1,6 @@
 //! Bounded owned PCM source for host decoders and movies. Buffers are retired to
 //! the execution thread; their allocation and destruction never run in a callback.
-use crate::lane::{Lane, Sender, lane};
+use crate::lane::{ITEMS, Lane, Sender, lane};
 use crate::{
     actor::{Mix, Retired, SourceState},
     mixer::PcmBlock,
@@ -24,8 +24,6 @@ pub(crate) enum OwnedItem {
     Retune(u32, Converter),
     End,
 }
-/// Room for every block a stream may queue, and its controls.
-pub(crate) const OWNED_ITEMS: usize = 256;
 
 const EPS: f64 = 0.000001;
 
@@ -83,7 +81,7 @@ impl OwnedVoice {
         };
         let timeline_end = queued.end();
         queue.push_back(queued);
-        let (producer, input) = lane(OWNED_ITEMS);
+        let (producer, input) = lane(ITEMS);
         let voice = Box::new(Self {
             lead: Default::default(),
             input,

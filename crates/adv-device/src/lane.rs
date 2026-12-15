@@ -7,6 +7,11 @@
 //! without items taking command queue slots.
 use adv_sync::spsc::{Consumer, Producer, channel};
 
+/// Items a source may hand over between two mixer passes: the blocks a
+/// timed stream may queue with its controls, or a ring's Locks, Unlocks and
+/// rate changes.
+pub(crate) const ITEMS: usize = 256;
+
 /// An item and the commands sent before it.
 struct Handed<T> {
     after: u64,

@@ -28,8 +28,6 @@ pub(crate) enum RingItem {
     /// A new source rate and its converter.
     Retune(u32, Converter),
 }
-/// Items a ring may hand over between two mixer passes.
-pub(crate) const RING_ITEMS: usize = 256;
 /// Source frames fed to the converter that a ring keeps, to prime the next
 /// one. It covers the converter's read-ahead for a 200 kHz source mixed at
 /// 44.1 kHz or more, plus its filter's past.
