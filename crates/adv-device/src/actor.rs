@@ -8,7 +8,7 @@ use crate::{
     position::{Anchor, PositionMap},
     queue::{QueueHandle, QueueVoice},
     resample::Converter,
-    ring::{MARKS, Mark, RingConfig, RingVoice},
+    ring::{Handed, Mark, RING_ITEMS, RingConfig, RingItem, RingVoice},
 };
 use adv_sync::{
     WakeEvent,
@@ -359,7 +359,6 @@ enum Command {
     Epoch(u64, u64),
     Stop(u64, Option<u64>),
     Position(u64, u32, Option<u64>),
-    Retune(u64, u32, Converter, Option<u64>),
     Prepare(u64, Converter),
     Notices(u64, Vec<(u32, u32)>),
     Remove(u64),
@@ -376,7 +375,6 @@ impl Command {
             | Command::Epoch(id, ..)
             | Command::Stop(id, ..)
             | Command::Position(id, ..)
-            | Command::Retune(id, ..)
             | Command::Prepare(id, ..)
             | Command::Notices(id, ..)
             | Command::Remove(id)
@@ -441,11 +439,11 @@ impl GainFollower {
         ])
     }
 }
-/// A command and the Locks and Unlocks its ring had handed over when it
-/// was sent: the mixer applies those first, keeping their order.
+/// A command and the items its ring had handed over when it was sent: the
+/// mixer applies those first, keeping their order.
 struct Stamped {
     command: Command,
-    marks: u64,
+    items: u64,
 }
 pub(crate) enum Voice {
     XAudio {
@@ -603,8 +601,9 @@ struct Control {
     backlog: VecDeque<Stamped>,
     formats: BTreeMap<u64, Owned>,
     rings: BTreeMap<u64, (u32, u32)>,
-    /// Each ring's Lock and Unlock queue and the marks handed over.
-    marks: BTreeMap<u64, (Producer<Mark>, u64)>,
+    /// Each ring's queue of Locks, Unlocks and rate changes, and the items
+    /// handed over.
+    ring_items: BTreeMap<u64, (Producer<Handed>, u64)>,
     /// Each ring, queue and timed stream's gain.
     gains: BTreeMap<u64, Arc<SourceGain>>,
     /// Commands sent so far.
@@ -622,11 +621,11 @@ impl Control {
         if !self.backlog.is_empty() && self.backlog.len() == self.backlog.capacity() {
             return Err(command);
         }
-        let marks = command
+        let items = command
             .source()
-            .and_then(|source| self.marks.get(&source))
+            .and_then(|source| self.ring_items.get(&source))
             .map_or(0, |(_, handed)| *handed);
-        let stamped = Stamped { command, marks };
+        let stamped = Stamped { command, items };
         pending.fetch_add(1, Ordering::Release);
         if !self.backlog.is_empty() {
             self.backlog.push_back(stamped);
@@ -711,7 +710,7 @@ impl AudioControl {
                 retired: retired_rx,
                 backlog: VecDeque::with_capacity(4096),
                 formats: BTreeMap::new(),
-                marks: BTreeMap::new(),
+                ring_items: BTreeMap::new(),
                 gains: BTreeMap::new(),
                 sent: 0,
                 rings: BTreeMap::new(),
@@ -777,7 +776,7 @@ impl AudioControl {
             // Destruction happens here, on the producer/execution thread.
             match retired {
                 Retired::Ring(mut v, s, g) => {
-                    let freed = v.discard_marks();
+                    let freed = v.discard_items();
                     self.stream
                         .shared
                         .pending_commands
@@ -819,11 +818,6 @@ impl AudioControl {
                     }
                     Command::Insert(Voice::Queue { voice, .. }, _) => {
                         let _ = voice.prepare(rate, false);
-                    }
-                    Command::Retune(_, frequency, converter, _) if converter.rate != rate => {
-                        if let Ok(prepared) = Converter::new(*frequency, rate) {
-                            *converter = prepared;
-                        }
                     }
                     _ => {}
                 }
@@ -1024,8 +1018,8 @@ impl AudioControl {
         if gain != [1.0; 2] {
             voice.set_gain(gain);
         }
-        let (marks, input) = channel(MARKS);
-        voice.attach_marks(input);
+        let (items, input) = channel(RING_ITEMS);
+        voice.attach_items(input);
         let state = Arc::new(RingState::default());
         let (follower, shared) = GainFollower::new();
         if self
@@ -1043,7 +1037,7 @@ impl AudioControl {
         }
         let mut local = self.local.borrow_mut();
         local.rings.insert(source, (frequency, align));
-        local.marks.insert(source, (marks, 0));
+        local.ring_items.insert(source, (items, 0));
         local.gains.insert(source, shared);
         Ok(state)
     }
@@ -1122,26 +1116,30 @@ impl AudioControl {
             },
         )
     }
-    /// Hand a Lock or an Unlock to ring `source` behind its earlier ones.
-    /// Marks count as pending commands until the mixer takes them.
+    /// Hand a Lock or an Unlock to ring `source` behind its earlier items.
     fn mark(&self, source: u64, mark: Mark) -> bool {
+        self.hand_ring(source, RingItem::Mark(mark)).unwrap_or(true)
+    }
+    /// Hand `item` to ring `source` behind its earlier ones and the commands
+    /// sent before it; `None` when `source` is no ring. Items count as
+    /// pending commands until the mixer takes them.
+    fn hand_ring(&self, source: u64, item: RingItem) -> Option<bool> {
         self.maintain();
         let pending = &self.stream.shared.pending_commands;
         let mut local = self.local.borrow_mut();
-        let Some((marks, handed)) = local.marks.get_mut(&source) else {
-            return true;
-        };
+        let after = local.sent;
+        let (items, handed) = local.ring_items.get_mut(&source)?;
         pending.fetch_add(1, Ordering::Release);
-        if marks.push(mark).is_err() {
+        if items.push(Handed { after, item }).is_err() {
             pending.fetch_sub(1, Ordering::Release);
-            return false;
+            return Some(false);
         }
         *handed += 1;
         drop(local);
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
-        true
+        Some(true)
     }
     pub fn set_notifications(&self, source: u64, entries: Vec<(u32, u32)>) -> bool {
         self.send(Command::Notices(source, entries))
@@ -1158,9 +1156,18 @@ impl AudioControl {
     ) -> Result<(), String> {
         self.retune(source, frequency, Some(generation))
     }
+    /// A ring takes the rate change in order with its Locks and commands,
+    /// a timed stream behind its PCM.
     fn retune(&self, source: u64, frequency: u32, generation: Option<u64>) -> Result<(), String> {
         let converter = Converter::new(frequency, self.stream.shared.rate.load(Ordering::Acquire))?;
-        if !self.send(Command::Retune(source, frequency, converter, generation)) {
+        let handed = if self.local.borrow().formats.contains_key(&source) {
+            self.hand_over(source, OwnedItem::Retune(frequency, converter))
+                .is_ok()
+        } else {
+            self.hand_ring(source, RingItem::Retune(frequency, converter, generation))
+                .unwrap_or(true)
+        };
+        if !handed {
             return Err("audio command limit".into());
         }
         let mut local = self.local.borrow_mut();
@@ -1293,7 +1300,7 @@ impl AudioControl {
         let mut local = self.local.borrow_mut();
         local.formats.remove(&source);
         local.rings.remove(&source);
-        local.marks.remove(&source);
+        local.ring_items.remove(&source);
         local.gains.remove(&source);
         true
     }
@@ -1467,8 +1474,9 @@ impl Engine {
             }
         }
         let mut processed = 0;
-        while !self.retired.is_full() && self.notification_retry.is_none() {
-            let Some(Stamped { command, marks }) = self.commands.pop() else {
+        // Room for the converters a ring's items before a command replace.
+        while self.retired.available() > RING_ITEMS && self.notification_retry.is_none() {
+            let Some(Stamped { command, items }) = self.commands.pop() else {
                 break;
             };
             processed += 1;
@@ -1478,8 +1486,11 @@ impl Engine {
                     .iter()
                     .position(|v| v.as_ref().is_some_and(|v| v.source() == id))
             });
-            if let Some(Voice::Ring { voice, .. }) = at.and_then(|i| self.voices[i].as_mut()) {
-                processed += voice.take_marks(marks);
+            if let Some(Voice::Ring {
+                voice, generation, ..
+            }) = at.and_then(|i| self.voices[i].as_mut())
+            {
+                processed += voice.take_items(items, self.taken, generation, &mut self.retired);
             }
             match command {
                 Command::Insert(voice, growth) => {
@@ -1617,40 +1628,14 @@ impl Engine {
                             (Voice::Queue { voice, .. }, Command::BreakLoop(_)) => {
                                 voice.break_loop()
                             }
-                            (
-                                Voice::Ring {
-                                    voice, generation, ..
-                                },
-                                Command::Retune(_, frequency, converter, epoch),
-                            ) => {
-                                let old = voice.retune(frequency, converter);
-                                if let Some(epoch) = epoch {
-                                    *generation = epoch;
-                                }
-                                self.retire(Retired::Converter(old));
-                            }
-                            (
-                                Voice::Owned { voice, .. },
-                                Command::Retune(_, frequency, converter, _),
-                            ) => {
-                                let old = voice.retune(frequency, converter);
-                                self.retire(Retired::Converter(old));
-                            }
-                            (_, Command::Retune(_, _, converter, _)) => {
-                                self.retire(Retired::Converter(converter))
-                            }
                             (_, Command::Notices(_, entries)) => {
                                 self.retire(Retired::Notices(entries))
                             }
                             _ => {}
                         }
                     } else {
-                        match command {
-                            Command::Retune(_, _, converter, _) => {
-                                self.retire(Retired::Converter(converter))
-                            }
-                            Command::Notices(_, entries) => self.retire(Retired::Notices(entries)),
-                            _ => {}
+                        if let Command::Notices(_, entries) = command {
+                            self.retire(Retired::Notices(entries))
                         }
                     }
                 }
@@ -1662,7 +1647,12 @@ impl Engine {
             voice.follow_gain(self.taken);
             match voice {
                 Voice::XAudio { graph, .. } => graph.service(),
-                Voice::Ring { voice, .. } => processed += voice.take_marks(u64::MAX),
+                Voice::Ring {
+                    voice, generation, ..
+                } => {
+                    processed +=
+                        voice.take_items(u64::MAX, self.taken, generation, &mut self.retired)
+                }
                 Voice::Owned { voice, .. } => {
                     processed +=
                         voice.take(self.cursor_us, &mut self.retired, &shared.counters.ends)
@@ -2249,7 +2239,7 @@ mod tests {
 
     #[test]
     fn last_command_slot_commits_ring_control_and_epoch_atomically() {
-        for operation in 0..4 {
+        for operation in 0..3 {
             let control = AudioControl::new(false);
             control
                 .add_ring(
@@ -2275,7 +2265,6 @@ mod tests {
             let submit = |epoch| match operation {
                 0 => control.seek_ring(1, 100, epoch),
                 1 => control.stop_ring_generation(1, epoch),
-                2 => control.set_frequency_generation(1, 2000, epoch).is_ok(),
                 _ => control.play_ring_at(1, true, epoch, Some(50)),
             };
             assert!(submit(2), "one slot must admit the whole transaction");
@@ -2291,7 +2280,6 @@ mod tests {
             match operation {
                 0 => assert_eq!(voice.position(), 100),
                 1 => assert!(!voice.playing),
-                2 => assert_eq!(voice.frequency(), 2000),
                 _ => {
                     assert_eq!(voice.position(), 50);
                     assert!(voice.playing);
@@ -2316,6 +2304,52 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    fn ring_state(reader: &crate::DeviceReader) -> (u32, u64, bool) {
+        match reader.engine.voices[0].as_ref() {
+            Some(Voice::Ring {
+                voice, generation, ..
+            }) => (voice.frequency(), *generation, voice.playing),
+            _ => panic!("ring"),
+        }
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_rate_change_waits_for_the_commands_sent_before_it() {
+        let control = AudioControl::new(false);
+        streaming_ring(&control);
+        assert!(control.play_ring(1, true, 1));
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        drain(&control, &mut reader);
+        // The stop waits in the backlog behind a full command lane.
+        for _ in 0..3000 {
+            assert!(control.break_loop(1));
+        }
+        assert!(control.stop_ring_generation(1, 3));
+        control.set_frequency_generation(1, 2000, 4).unwrap();
+        reader.read(&mut [], 0);
+        assert_eq!(ring_state(&reader), (1000, 1, true));
+        drain(&control, &mut reader);
+        assert_eq!(ring_state(&reader), (2000, 4, false));
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_rejected_rate_change_leaves_rate_and_generation() {
+        let control = AudioControl::new(false);
+        streaming_ring(&control);
+        assert!(control.play_ring(1, true, 1));
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        drain(&control, &mut reader);
+        while control.committed(1, 0, 0) {}
+        assert!(control.set_frequency_generation(1, 2000, 2).is_err());
+        drain(&control, &mut reader);
+        assert_eq!(ring_state(&reader), (1000, 1, true));
+        control.set_frequency_generation(1, 2000, 2).unwrap();
+        drain(&control, &mut reader);
+        assert_eq!(ring_state(&reader), (2000, 2, true));
     }
 
     // spec: DEV-AUDIO-2

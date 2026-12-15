@@ -2,8 +2,11 @@
 //! Playing rings stage up to 30 ms (capped at half the ring) of source-rate PCM
 //! ahead of playback so the write cursor leads the play cursor without exposing
 //! uncommitted guest bytes or rereading guest storage across `SetFrequency`.
-use crate::resample::Converter;
-use adv_sync::{shared::SharedReadView, spsc::Consumer};
+use crate::{actor::Retired, resample::Converter};
+use adv_sync::{
+    shared::SharedReadView,
+    spsc::{Consumer, Producer},
+};
 use std::sync::Arc;
 
 /// A Lock (written) or an Unlock (committed) of `len` bytes at `offset`,
@@ -14,8 +17,27 @@ pub(crate) struct Mark {
     pub len: u32,
     pub now_us: u64,
 }
-/// Locks and Unlocks a ring may hand over between two mixer passes.
-pub(crate) const MARKS: usize = 256;
+/// What a ring takes from its own queue, in order with its commands.
+pub(crate) enum RingItem {
+    Mark(Mark),
+    /// A new source rate and its converter, starting a playback generation
+    /// when given.
+    Retune(u32, Converter, Option<u64>),
+}
+/// Items a ring may hand over between two mixer passes.
+pub(crate) const RING_ITEMS: usize = 256;
+/// A ring item and the commands sent before it.
+pub(crate) struct Handed {
+    pub after: u64,
+    pub item: RingItem,
+}
+/// The mixer's end of a ring's queue: the items taken, and one popped while
+/// the commands sent before it were not.
+struct Items {
+    queue: Consumer<Handed>,
+    taken: u64,
+    held: Option<Handed>,
+}
 
 pub struct RingConfig {
     pub view: Arc<dyn SharedReadView>,
@@ -71,8 +93,8 @@ impl Coverage {
 }
 pub struct RingVoice {
     pub(crate) lead: crate::actor::Lead,
-    /// The front end's Locks and Unlocks, and how many were taken.
-    marks: Option<(Consumer<Mark>, u64)>,
+    /// The front end's Locks, Unlocks and rate changes.
+    items: Option<Items>,
     view: Arc<dyn SharedReadView>,
     pub bytes: u32,
     channels: u16,
@@ -150,7 +172,7 @@ impl RingVoice {
         let coverage_words = frames.div_ceil(64) as usize;
         Ok(Box::new(Self {
             lead: Default::default(),
-            marks: None,
+            items: None,
             view: config.view,
             bytes: config.bytes,
             channels: config.channels,
@@ -583,43 +605,69 @@ impl RingVoice {
             }
         }
     }
-    pub(crate) fn attach_marks(&mut self, marks: Consumer<Mark>) {
-        self.marks = Some((marks, 0));
+    pub(crate) fn attach_items(&mut self, queue: Consumer<Handed>) {
+        self.items = Some(Items {
+            queue,
+            taken: 0,
+            held: None,
+        });
     }
-    /// Apply the Locks and Unlocks handed over before the `through`-th, in
-    /// order; returns the marks taken.
-    pub(crate) fn take_marks(&mut self, through: u64) -> u64 {
+    /// Apply, in order, the items handed over before the `through`-th whose
+    /// earlier commands are among the `commands` taken, while `retired` has
+    /// room for a replaced converter. A rate change may start `generation`.
+    /// Returns the items taken.
+    pub(crate) fn take_items(
+        &mut self,
+        through: u64,
+        commands: u64,
+        generation: &mut u64,
+        retired: &mut Producer<Retired>,
+    ) -> u64 {
         let mut count = 0;
         loop {
-            let Some((marks, taken)) = self.marks.as_mut() else {
+            let Some(items) = self.items.as_mut() else {
                 break;
             };
-            if *taken >= through {
+            if items.taken >= through || retired.is_full() {
                 break;
             }
-            let Some(mark) = marks.pop() else {
+            let Some(handed) = items.held.take().or_else(|| items.queue.pop()) else {
                 break;
             };
-            *taken += 1;
+            if handed.after > commands {
+                items.held = Some(handed);
+                break;
+            }
+            items.taken += 1;
             count += 1;
-            if mark.committed {
-                self.committed(mark.offset, mark.len);
-            } else {
-                if mark.len != 0 {
-                    self.lead.refill(mark.now_us);
+            match handed.item {
+                RingItem::Mark(mark) if mark.committed => self.committed(mark.offset, mark.len),
+                RingItem::Mark(mark) => {
+                    if mark.len != 0 {
+                        self.lead.refill(mark.now_us);
+                    }
+                    self.written(mark.offset, mark.len);
                 }
-                self.written(mark.offset, mark.len);
+                RingItem::Retune(frequency, converter, epoch) => {
+                    let old = self.retune(frequency, converter);
+                    if let Some(epoch) = epoch {
+                        *generation = epoch;
+                    }
+                    let result = retired.push(Retired::Converter(old));
+                    debug_assert!(result.is_ok());
+                }
             }
         }
         count
     }
-    /// On the execution thread, drop the marks never taken; returns how many.
-    pub(crate) fn discard_marks(&mut self) -> u64 {
-        let mut freed = 0;
-        if let Some((marks, _)) = self.marks.as_mut() {
-            while marks.pop().is_some() {
-                freed += 1;
-            }
+    /// On the execution thread, drop the items never taken; returns how many.
+    pub(crate) fn discard_items(&mut self) -> u64 {
+        let Some(items) = self.items.as_mut() else {
+            return 0;
+        };
+        let mut freed = u64::from(items.held.take().is_some());
+        while items.queue.pop().is_some() {
+            freed += 1;
         }
         freed
     }

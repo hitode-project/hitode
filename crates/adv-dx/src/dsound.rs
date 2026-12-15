@@ -4743,6 +4743,9 @@ mod tests {
                 buf.generation,
             )
         };
+        // A rate change takes no command slot; it waits behind the ring's
+        // Locks and Unlocks instead.
+        while audio.committed(source, 0, 0) {}
         for (name, args) in [
             ("Stop", vec![b]),
             ("SetCurrentPosition", vec![b, 100]),

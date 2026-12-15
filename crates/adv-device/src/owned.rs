@@ -19,6 +19,8 @@ pub(crate) enum OwnedItem {
     /// A block and the device time it was handed over.
     Pcm(PcmBlock, u64),
     Pause(bool),
+    /// A new source rate and its converter.
+    Retune(u32, Converter),
     End,
 }
 /// Room for every block a stream may queue, and its controls.
@@ -146,6 +148,11 @@ impl OwnedVoice {
                     }
                 },
                 OwnedItem::Pause(paused) => self.pause(paused, now),
+                OwnedItem::Retune(frequency, converter) => {
+                    let old = self.retune(frequency, converter);
+                    let result = retired.push(Retired::Converter(old));
+                    debug_assert!(result.is_ok());
+                }
                 OwnedItem::End => {
                     self.ended = true;
                     ends.fetch_add(1, Ordering::Relaxed);
