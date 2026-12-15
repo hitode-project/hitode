@@ -265,6 +265,64 @@ fn i4_notifications_arrive_once_per_lap_in_position_order() {
 
 // spec: DEV-AUDIO-1
 #[test]
+fn i5_an_exact_ring_holds_at_its_write_frontier_and_resumes_from_it() {
+    // A 44.1 kHz client stream on a 48 kHz device: the resampler reads
+    // ahead of the position, and neither may pass what the client wrote.
+    const STREAM_RATE: u32 = 44_100;
+    let mut rig = Rig::new(true);
+    rig.out.open().unwrap();
+    let memory = SimMemory::new(FRAMES as usize * 4);
+    memory.write(0, &indexed_pcm16(1, FRAMES, 2));
+    let state = rig
+        .control
+        .add_unbuffered_ring(
+            1,
+            RingConfig {
+                view: memory,
+                bytes: FRAMES * 4,
+                channels: 2,
+                bits: 16,
+                float: false,
+                frequency: STREAM_RATE,
+                output_rate: RATE,
+                notifications: vec![],
+            },
+        )
+        .unwrap();
+    let written = 2_205;
+    state.set_frontier(1, written);
+    assert!(rig.control.play_ring_at(1, true, 1, Some(0)));
+    let mut consumed = 0;
+    rig.run(200_000, |rig| {
+        let frame = state.consumed(1).unwrap_or(0) / 4;
+        assert!(frame <= written, "consumed {frame} past the frontier");
+        consumed = consumed.max(frame);
+        let _ = rig;
+    });
+    assert_eq!(consumed, written, "the ring plays everything written");
+    // Well after the frontier: only silence, however long the client stalls.
+    let held = rig.out.channel(0).len();
+    rig.run(300_000, |_| {});
+    assert!(
+        rig.out.channel(0)[held..]
+            .iter()
+            .all(|&sample| sample == 0.0),
+        "a starved exact ring replays nothing"
+    );
+    state.set_frontier(1, written + 4_410);
+    let resumed = rig.out.channel(0).len();
+    rig.run(200_000, |_| {});
+    assert_eq!(state.consumed(1), Some((written + 4_410) * 4));
+    assert!(
+        rig.out.channel(0)[resumed..]
+            .iter()
+            .any(|&sample| sample != 0.0),
+        "the ring resumes once the client writes"
+    );
+}
+
+// spec: DEV-AUDIO-1
+#[test]
 fn i6_engine_calls_succeed_across_device_changes() {
     let mut rig = Rig::new(true);
     let _state = rig.ring(1, vec![]);

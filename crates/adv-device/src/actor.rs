@@ -98,6 +98,11 @@ pub(crate) struct SourceState {
     pub queued_blocks: AtomicU64,
 }
 
+const FRONTIER_SET: u64 = 1 << 63;
+const FRONTIER_FRAME_BITS: u32 = 48;
+const FRONTIER_FRAME_MASK: u64 = (1 << FRONTIER_FRAME_BITS) - 1;
+const FRONTIER_TAG_MASK: u64 = (1 << (63 - FRONTIER_FRAME_BITS)) - 1;
+
 /// Segments a ring's position map holds: one per mixed block covers more
 /// than the longest output delay while the rate changes every block.
 const MAP_SEGMENTS: usize = 64;
@@ -140,6 +145,10 @@ pub struct RingState {
     /// Segments ever opened; the latest is `segments[(opened - 1) % MAP_SEGMENTS]`.
     opened: AtomicU64,
     segments: [Segment; MAP_SEGMENTS],
+    /// An exact ring's write frontier: [`FRONTIER_SET`], the low
+    /// [`FRONTIER_TAG_BITS`] of its generation, then the source frame the
+    /// client has written up to. Zero for rings that play what they hold.
+    frontier: AtomicU64,
 }
 impl Default for RingState {
     fn default() -> Self {
@@ -153,6 +162,7 @@ impl Default for RingState {
             generation: AtomicU64::new(0),
             opened: AtomicU64::new(0),
             segments: std::array::from_fn(|_| Segment::default()),
+            frontier: AtomicU64::new(0),
         }
     }
 }
@@ -253,6 +263,32 @@ impl RingState {
             .then(|| self.segment(opened - 1))
             .filter(|latest| latest.generation == generation)
             .map(|latest| latest.pts_ns)
+    }
+    /// Publish that the client of an exact ring, such as a WASAPI render
+    /// stream, has written up to absolute source frame `frame` for playback
+    /// `generation`. The mixer plays silence past it and its position holds
+    /// there.
+    pub fn set_frontier(&self, generation: u64, frame: u64) {
+        let tag = (generation & FRONTIER_TAG_MASK) << FRONTIER_FRAME_BITS;
+        self.frontier.store(
+            FRONTIER_SET | tag | (frame & FRONTIER_FRAME_MASK),
+            Ordering::Release,
+        );
+    }
+    /// The frame an exact ring of `generation` may play up to: `None` when
+    /// the ring is not exact, and the ring start while its client has not
+    /// yet published that generation.
+    fn limit(&self, generation: u64) -> Option<u64> {
+        let frontier = self.frontier.load(Ordering::Acquire);
+        (frontier & FRONTIER_SET != 0).then(|| {
+            if (frontier >> FRONTIER_FRAME_BITS) & FRONTIER_TAG_MASK
+                == generation & FRONTIER_TAG_MASK
+            {
+                frontier & FRONTIER_FRAME_MASK
+            } else {
+                0
+            }
+        })
     }
     /// Monotonic source byte frontier already consumed from guest ring memory
     /// by the mixer (including resampler lookahead and staging), for the given
@@ -1580,9 +1616,11 @@ impl Engine {
                         publish_epoch,
                     } => {
                         let before = voice.missing_frames;
-                        let was_playing = voice.playing;
+                        let was_playing = voice.advancing();
                         let start_phase_q32 = voice.phase_q32();
+                        voice.set_limit(state.limit(*generation));
                         let played_frames = voice.render(output, channels, self.rate, &mut missing);
+                        let playing = voice.advancing();
                         shared
                             .counters
                             .missing_stream_frames
@@ -1590,7 +1628,7 @@ impl Engine {
                         audible += u64::from(voice.audible);
                         let due = pts + output.len() as f64 / f64::from(channels) * step;
                         let start_ns = (pts * 1_000.0).round() as u64;
-                        let state_pts_ns = if voice.playing {
+                        let state_pts_ns = if playing {
                             (due * 1_000.0).round() as u64
                         } else if was_playing {
                             ((pts + played_frames as f64 * step) * 1_000.0).round() as u64
@@ -1608,9 +1646,9 @@ impl Engine {
                             pts_ns: state_pts_ns,
                             phase_q32: voice.phase_q32(),
                             frequency: voice.frequency(),
-                            playing: voice.playing,
+                            playing,
                         };
-                        if was_playing && !voice.playing {
+                        if was_playing && !playing {
                             // Playing up to where it stopped, then stopped.
                             state.extend(
                                 Anchor {

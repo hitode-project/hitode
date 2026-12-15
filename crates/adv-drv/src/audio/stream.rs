@@ -54,6 +54,10 @@ fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
     if stream.playing && !stream.running && stream.held != 0 {
         let generation = stream.generation + 1;
         let position = stream.cursor * stream.format.mixer_align();
+        // The mixer plays silence past the frames written, as Windows does,
+        // and never replays what the ring held a turn earlier.
+        stream.frontier = u64::from(stream.cursor) + u64::from(stream.held);
+        stream.voice.set_frontier(generation, stream.frontier);
         if !env.ext.get::<AudioControl>().play_ring_at(
             source_id(env.sys.pid, id),
             true,
@@ -242,6 +246,10 @@ pub(super) fn call(
                 s.held += frames;
                 s.written += u64::from(frames);
                 s.pending = 0;
+                if s.running {
+                    s.frontier += u64::from(frames);
+                    s.voice.set_frontier(s.generation, s.frontier);
+                }
                 play(env, id, s)?;
             }
         }

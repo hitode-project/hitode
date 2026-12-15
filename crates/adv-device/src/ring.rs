@@ -95,6 +95,11 @@ pub struct RingVoice {
     gain_frames: u32,
     pub missing_frames: u64,
     pub audible: bool,
+    /// An exact ring's write frontier, as an absolute source frame: past it
+    /// the voice plays silence and its position holds.
+    limit: Option<u64>,
+    /// The position reached the write frontier.
+    starved: bool,
 }
 
 impl RingVoice {
@@ -165,6 +170,8 @@ impl RingVoice {
             gain_frames: 0,
             missing_frames: 0,
             audible: false,
+            limit: None,
+            starved: false,
         }))
     }
     /// Source frames staged ahead of playback: 30 ms capped at half the ring.
@@ -369,6 +376,16 @@ impl RingVoice {
     }
     pub fn alignment(&self) -> u32 {
         self.align()
+    }
+    pub(crate) fn set_limit(&mut self, limit: Option<u64>) {
+        self.limit = limit;
+    }
+    /// Playing with the position moving: not held at an exact ring's frontier.
+    pub(crate) fn advancing(&self) -> bool {
+        self.playing && !self.starved
+    }
+    fn held(&self, frame: u64) -> bool {
+        self.limit.is_some_and(|limit| frame >= limit)
     }
     pub fn active(&self) -> bool {
         self.playing || self.draining != 0
@@ -754,6 +771,7 @@ impl RingVoice {
         (self.chunk_phase, self.chunk_step) = (self.phase, 1 << 32);
         let total = self.frames();
         let mut played_frames = 0;
+        self.starved = false;
         for (index, output) in out.chunks_exact_mut(usize::from(channels)).enumerate() {
             let frame = self.phase >> 32;
             if !self.looping && frame >= total {
@@ -763,6 +781,10 @@ impl RingVoice {
                         self.pending_notices[i / 64] |= 1 << (i % 64);
                     }
                 }
+                break;
+            }
+            if self.held(frame) {
+                self.starved = true;
                 break;
             }
             if self.streaming {
@@ -837,6 +859,8 @@ impl RingVoice {
         (self.chunk_phase, self.chunk_step) = (self.phase, step);
         let total = self.frames();
         let mut played_frames = 0;
+        let limit = self.limit;
+        self.starved = false;
         for (index, output) in out.chunks_exact_mut(usize::from(channels)).enumerate() {
             let frame = self.phase >> 32;
             if self.playing && !self.looping && frame >= total {
@@ -867,6 +891,9 @@ impl RingVoice {
             }
             let sample = self.converter.next(|| {
                 let source_frame = self.converter_frame;
+                if limit.is_some_and(|limit| source_frame >= limit) {
+                    return [0.0; 2];
+                }
                 self.converter_frame += 1;
                 Self::read_source(
                     &self.staged,
@@ -899,7 +926,9 @@ impl RingVoice {
                 output[0] += sample[0];
                 output[1] += sample[1];
             }
-            if self.playing {
+            if self.playing && self.held(frame) {
+                self.starved = true;
+            } else if self.playing {
                 played_frames += 1;
                 self.phase = self.phase.wrapping_add(step);
             } else {

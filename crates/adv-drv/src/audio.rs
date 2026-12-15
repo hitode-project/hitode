@@ -104,6 +104,8 @@ struct Stream {
     written: u64,
     cursor: u32,
     consumed: u64,
+    /// Absolute source frame the mixer may play up to in this generation.
+    frontier: u64,
     pending: i32,
     quit: bool,
 }
@@ -381,6 +383,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                     written: 0,
                     cursor: 0,
                     consumed: 0,
+                    frontier: 0,
                     pending: 0,
                     quit: false,
                 },
