@@ -1218,7 +1218,7 @@ pub(crate) fn run(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
         clock::ensure_default(
             env,
             graph,
-            Box::new(move |env, _| ran(env, request, 0, then)),
+            Box::new(move |env, _| ran(env, request, None, then)),
         )
     } else {
         pause_for(
@@ -1230,7 +1230,7 @@ pub(crate) fn run(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
                 }
                 let hr = state::combined(&paused);
                 if hr == S_OK {
-                    return ran(env, request, 0, then);
+                    return ran(env, request, None, then);
                 }
                 if hr & 0x8000_0000 != 0 {
                     return then(env, vec![hr]);
@@ -1243,7 +1243,7 @@ pub(crate) fn run(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
                             return then(env, vec![S_FALSE]);
                         }
                         if !cued {
-                            return ran(env, request, 0, then);
+                            return ran(env, request, None, then);
                         }
                         let graph_state = g(env, graph);
                         graph_state.state = RUNNING;
@@ -1278,7 +1278,7 @@ fn run_at(env: &mut Env<'_>, graph: u32, start: u64, then: Then) -> Outcome {
     clock::ensure_default(
         env,
         graph,
-        Box::new(move |env, _| ran(env, request, start, then)),
+        Box::new(move |env, _| ran(env, request, Some(start), then)),
     )
 }
 
@@ -1301,7 +1301,7 @@ pub(crate) fn async_run(env: &mut Env<'_>, graph: u32, generation: u64) -> Outco
                 ran(
                     env,
                     request,
-                    0,
+                    None,
                     Box::new(move |env, results| {
                         if let Some(hr) = results.into_iter().find(|hr| hr & 0x8000_0000 != 0) {
                             fail_async_run(env, graph, generation, hr);
@@ -1338,7 +1338,7 @@ fn fail_async_run(env: &mut Env<'_>, graph: u32, generation: u64, hr: u32) {
 /// Start the stream as quartz's graph_start: a new run clears completion and
 /// queued EC_COMPLETE, takes the members' stop position, counts renderers,
 /// then runs every member.
-fn ran(env: &mut Env<'_>, request: Transition, start: u64, then: Then) -> Outcome {
+fn ran(env: &mut Env<'_>, request: Transition, start: Option<u64>, then: Then) -> Outcome {
     if !request.current(env) {
         return then(env, vec![S_FALSE]);
     }
@@ -1372,30 +1372,38 @@ fn ran(env: &mut Env<'_>, request: Transition, start: u64, then: Then) -> Outcom
                     if !request.current(env) {
                         return then(env, vec![S_FALSE]);
                     }
-                    // Without a caller's start, tStart only orders samples; stream time starts at 0.
-                    transition_members(
-                        env,
-                        graph,
-                        Step {
-                            value: RUNNING,
-                            slot: 6,
-                            args: vec![start as u32, (start >> 32) as u32],
-                            start: start as i64,
-                            transition: Some(request),
-                        },
-                        Box::new(move |env, results| {
-                            if !request.current(env) {
-                                return then(env, vec![S_FALSE]);
-                            }
-                            let now = clock_sample(env);
-                            let graph_state = g(env, graph);
-                            graph_state.pending_run = None;
-                            graph_state.origin = Some(now);
-                            graph_state.state = RUNNING;
-                            wake_sessions(env, graph);
-                            flush_posts(env, Box::new(move |env, _| then(env, results)))
-                        }),
-                    )
+                    let run_with = move |env: &mut Env<'_>, start: u64| {
+                        if !request.current(env) {
+                            return then(env, vec![S_FALSE]);
+                        }
+                        transition_members(
+                            env,
+                            graph,
+                            Step {
+                                value: RUNNING,
+                                slot: 6,
+                                args: vec![start as u32, (start >> 32) as u32],
+                                start: start as i64,
+                                transition: Some(request),
+                            },
+                            Box::new(move |env, results| {
+                                if !request.current(env) {
+                                    return then(env, vec![S_FALSE]);
+                                }
+                                let now = clock_sample(env);
+                                let graph_state = g(env, graph);
+                                graph_state.pending_run = None;
+                                graph_state.origin = Some(now);
+                                graph_state.state = RUNNING;
+                                wake_sessions(env, graph);
+                                flush_posts(env, Box::new(move |env, _| then(env, results)))
+                            }),
+                        )
+                    };
+                    match start {
+                        Some(start) => run_with(env, start),
+                        None => clock::time(env, graph, run_with),
+                    }
                 }),
             )
         }),
@@ -2231,7 +2239,12 @@ mod tests {
         });
         // An async Run has settled preroll and taken its pending flag.
         let request = Transition::begin(&mut e, graph);
-        let mut in_flight = ran(&mut e, request, 0, Box::new(|_, _| Outcome::Return(S_OK)));
+        let mut in_flight = ran(
+            &mut e,
+            request,
+            None,
+            Box::new(|_, _| Outcome::Return(S_OK)),
+        );
         let mut run_resume = None;
         for _ in 0..40 {
             let Outcome::Call { target, then, .. } = in_flight else {
@@ -2277,5 +2290,110 @@ mod tests {
             Outcome::Return(0)
         ));
         assert_eq!(g(&mut e, graph).pending_run, Some(next.generation));
+    }
+
+    #[test]
+    fn run_passes_reference_clock_time_as_tstart() {
+        let mut m = machine();
+        let graph = activate(&mut m, CLSID_FILTERGRAPH, IID_IGRAPHBUILDER);
+        let member = DATA + 0x400;
+        let guest_code = 0x7100_0000;
+        m.cpu.write_u32(member, member + 4).unwrap();
+        for slot in 0..18 {
+            m.cpu
+                .write_u32(member + 4 + slot * 4, guest_code + slot)
+                .unwrap();
+        }
+        let clock = DATA + 0x500;
+        let clock_code = 0x7200_0000;
+        m.cpu.write_u32(clock, clock + 4).unwrap();
+        for slot in 0..4 {
+            m.cpu
+                .write_u32(clock + 4 + slot * 4, clock_code + slot)
+                .unwrap();
+        }
+        let mut e = env(&mut m);
+        let graph_state = g(&mut e, graph);
+        graph_state.state = PAUSED;
+        graph_state.clock = clock;
+        graph_state.members.push(Member {
+            filter: member,
+            host: None,
+            name: Vec::new(),
+            seeking: 0,
+        });
+
+        let expected: u64 = 0x0000_0001_2345_6789;
+        let request = Transition::begin(&mut e, graph);
+        let mut out = ran(
+            &mut e,
+            request,
+            None,
+            Box::new(|_, _| Outcome::Return(S_OK)),
+        );
+        let mut saw_clock = false;
+        let mut saw_run_start = None;
+        for _ in 0..40 {
+            let Outcome::Call {
+                target, args, then, ..
+            } = out
+            else {
+                break;
+            };
+            let hr = if target == clock_code + 3 {
+                saw_clock = true;
+                e.cpu.write_u32(args[1], expected as u32).unwrap();
+                e.cpu
+                    .write_u32(args[1] + 4, (expected >> 32) as u32)
+                    .unwrap();
+                S_OK
+            } else if target == guest_code + 6 {
+                saw_run_start = Some(u64::from(args[1]) | (u64::from(args[2]) << 32));
+                S_OK
+            } else {
+                E_NOINTERFACE
+            };
+            out = then(&mut e, Resume::Returned(hr));
+        }
+        assert!(
+            saw_clock,
+            "IMediaControl::Run must query IReferenceClock::GetTime"
+        );
+        assert_eq!(saw_run_start, Some(expected));
+        assert!(matches!(out, Outcome::Return(S_OK)));
+
+        // An explicit IMediaFilter::Run(start) keeps the caller's tStart.
+        g(&mut e, graph).state = PAUSED;
+        let explicit: u64 = 0x0000_0000_0000_1234;
+        let request = Transition::begin(&mut e, graph);
+        let mut out = ran(
+            &mut e,
+            request,
+            Some(explicit),
+            Box::new(|_, _| Outcome::Return(S_OK)),
+        );
+        let mut queried_clock = false;
+        let mut explicit_seen = None;
+        for _ in 0..40 {
+            let Outcome::Call {
+                target, args, then, ..
+            } = out
+            else {
+                break;
+            };
+            let hr = if target == clock_code + 3 {
+                queried_clock = true;
+                S_OK
+            } else if target == guest_code + 6 {
+                explicit_seen = Some(u64::from(args[1]) | (u64::from(args[2]) << 32));
+                S_OK
+            } else {
+                E_NOINTERFACE
+            };
+            out = then(&mut e, Resume::Returned(hr));
+        }
+        assert!(!queried_clock);
+        assert_eq!(explicit_seen, Some(explicit));
+        assert!(matches!(out, Outcome::Return(S_OK)));
     }
 }
