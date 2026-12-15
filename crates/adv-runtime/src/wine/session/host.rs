@@ -156,7 +156,17 @@ impl Host {
             fonts: "",
             ..*config
         };
-        let mut boot = new_machine(&process_config, drive, clock.clone(), wake, audio)?;
+        let (connection, registered) =
+            Connection::connect(socket, &mut shared.clone(), Time::now(clock))
+                .map_err(|e| format!("wineboot: {e}"))?;
+        let mut boot = new_machine(
+            &process_config,
+            drive,
+            clock.clone(),
+            wake,
+            audio,
+            registered.pid,
+        )?;
         boot.cpu.executor_mut().use_tier1_only();
         boot.ext.insert(mounts.clone());
         let command_line = format!("\"{WINEBOOT}\" --restart");
@@ -173,14 +183,14 @@ impl Host {
             graphics_driver: super::super::GRAPHICS_DRIVER,
             fonts: "",
         };
-        process::start(
+        process::start_connected(
             &mut boot,
             ntdll,
             apisets,
             &startup,
             prefix,
-            socket,
             Box::new(shared.clone()),
+            (connection, registered),
         )
         .map_err(|e| format!("wineboot: {e}"))?;
         boot.ext.insert(shared.clone());

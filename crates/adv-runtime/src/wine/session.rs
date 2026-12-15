@@ -64,7 +64,7 @@ use adv_abi::Registry;
 use adv_cpu::{Cpu, backend::Guest};
 use adv_device::surface::SurfaceStore;
 use adv_machine::{HostFn, Machine, RunResult, SliceResult, layout::PARK_ADDR};
-use adv_nt::server::{Progress, Time};
+use adv_nt::server::{Connection, Progress, Time};
 use adv_nt::{params::Startup, process};
 use adv_sync::WakeEvent;
 use adv_wineserver::{Clock, Server, State};
@@ -577,11 +577,14 @@ fn new_machine(
     clock: adv_machine::Clock,
     wake: &WakeEvent,
     audio: &adv_device::AudioControl,
+    pid: u32,
 ) -> Result<Machine<Cpu>, String> {
     let mut registry = Registry::default();
     super::register(&mut registry);
     let cpu = Cpu::new(PARK_ADDR, config.jit).map_err(|e| e.to_string())?;
     let mut machine = Machine::new(cpu, Resolver(registry), clock).map_err(|e| e.to_string())?;
+    // DirectSound partitions sources and notifications by PID at install time (PROC-DEV-2).
+    machine.sys.set_process_identity(pid)?;
     machine
         .cpu
         .set_waker(wake.clone())
@@ -869,7 +872,10 @@ impl Session {
 
         let mut fonts = host.fonts.prepare(&config, &prefix, &drive, options)?;
         let config = process_config;
-        let mut machine = new_machine(&config, &drive, clock, &wake, &audio)?;
+        let (connection, registered) =
+            Connection::connect(&socket, &mut shared.clone(), Time::now(&mut clock))
+                .map_err(|e| e.to_string())?;
+        let mut machine = new_machine(&config, &drive, clock, &wake, &audio, registered.pid)?;
         machine.ext.insert(prepared.mounts);
         let stub_gaps = Rc::new(RefCell::new(adv_nt::exception::StubGaps::default()));
         machine.ext.insert(stub_gaps.clone());
@@ -911,14 +917,14 @@ impl Session {
             &prefix.join("dosdevices"),
             startup.image,
         );
-        let started = process::start(
+        let started = process::start_connected(
             &mut machine,
             &ntdll,
             &apisets,
             &startup,
             &prefix,
-            &socket,
             Box::new(shared.clone()),
+            (connection, registered),
         )
         .map_err(|e| e.to_string())?;
         let mut regional = locale::RegionalState::new(config.locale);
@@ -1408,12 +1414,20 @@ impl Session {
                 debug: &c.debug,
                 stdout: None,
             };
+            let (connection, registered) = Connection::from_socket(
+                child.socket,
+                &mut shared.clone(),
+                Time::now(&mut self.machine.sys.clock),
+            )
+            .map_err(|e| e.to_string())?;
+            shared.id.set(registered.unix_pid);
             let mut machine = new_machine(
                 &config,
                 &c.drive,
                 self.machine.sys.clock.clone(),
                 &self.wake,
                 &self.audio,
+                registered.pid,
             )?;
             self.fonts.configure(&mut machine)?;
             adv_drv::codec::install(&mut machine.ext, adv_drv::codec::mode(&self.machine.ext));
@@ -1451,14 +1465,6 @@ impl Session {
             machine.ext.insert(self.milestones.clone());
             machine.ext.get_mut::<SurfaceStore>().milestones = Some(self.milestones.clone());
             machine.ext.insert(c.hotpatch.clone());
-            let mut progress = shared.clone();
-            let (connection, registered) = adv_nt::server::Connection::from_socket(
-                child.socket,
-                &mut progress,
-                Time::now(&mut machine.sys.clock),
-            )
-            .map_err(|e| e.to_string())?;
-            shared.id.set(registered.unix_pid);
             let startup = Startup {
                 image: &child.image,
                 command_line: "",
