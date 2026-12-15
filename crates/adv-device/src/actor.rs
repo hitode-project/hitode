@@ -25,6 +25,9 @@ use std::{
 };
 
 const INITIAL_SOURCES: usize = 256;
+/// Touches queued between two mixer passes; more make it look at every
+/// source once.
+const TOUCHES: usize = 1024;
 /// How long started sources wait for a device before the execution thread
 /// plays them out by time (Fallback), so a guest waiting on them never hangs.
 /// Opening a device takes about 60 ms.
@@ -351,10 +354,15 @@ pub(crate) enum Retired {
     Samples(Vec<f32>),
     Converter(Converter),
     Notices(Vec<(u32, u32)>),
-    Slots(Vec<Option<Voice>>),
+    Slots(Vec<Option<Voice>>, Vec<u64>),
+}
+/// Larger source slots and their listing, allocated off the callback.
+struct Growth {
+    slots: Vec<Option<Voice>>,
+    live: Vec<u64>,
 }
 enum Command {
-    Insert(Voice, Option<Vec<Option<Voice>>>),
+    Insert(Voice, Option<Growth>),
     Play(u64, bool, u64, Option<u32>),
     Epoch(u64, u64),
     Stop(u64, Option<u64>),
@@ -385,18 +393,20 @@ impl Command {
         }
     }
 }
-/// A source's gain, set by the execution thread without a command. The
-/// mixer takes it once it took every command sent before it, so it keeps
-/// its place among them.
+/// What a source shares with the mixer outside its queues. Its gain is set
+/// by the execution thread without a command; the mixer takes it once it
+/// took every command sent before it, so it keeps its place among them.
+/// `touched` is set while the mixer was told to look at the source.
 #[derive(Default)]
-struct SourceGain {
+struct SourceShared {
     /// Both channels' gains as `f32` bits, the left one low.
     bits: AtomicU64,
     /// Commands sent before it.
     after: AtomicU64,
     writes: AtomicU64,
+    touched: AtomicBool,
 }
-impl SourceGain {
+impl SourceShared {
     fn set(&self, gain: [f32; 2], sent: u64) {
         self.after.store(sent, Ordering::Relaxed);
         self.bits.store(
@@ -406,14 +416,14 @@ impl SourceGain {
         self.writes.fetch_add(1, Ordering::Release);
     }
 }
-/// The mixer's end of a source's gain: the writes it has taken.
+/// The mixer's end of a source's shared state: the gain writes it has taken.
 pub(crate) struct GainFollower {
-    shared: Arc<SourceGain>,
+    shared: Arc<SourceShared>,
     seen: u64,
 }
 impl GainFollower {
-    fn new() -> (Self, Arc<SourceGain>) {
-        let shared = Arc::new(SourceGain::default());
+    fn new() -> (Self, Arc<SourceShared>) {
+        let shared = Arc::new(SourceShared::default());
         (
             Self {
                 shared: shared.clone(),
@@ -438,11 +448,21 @@ impl GainFollower {
             f32::from_bits((bits >> 32) as u32),
         ])
     }
+    /// A gain written and not taken yet.
+    fn pending(&self) -> bool {
+        self.shared.writes.load(Ordering::Acquire) != self.seen
+    }
+    /// Clear the touch before taking what it announced, so a later hand-over
+    /// touches the source again.
+    fn untouch(&self) {
+        self.shared.touched.swap(false, Ordering::AcqRel);
+    }
 }
-/// A command and the items its ring had handed over when it was sent: the
-/// mixer applies those first, keeping their order.
+/// A command, its source's slot, and the items its ring had handed over
+/// when it was sent: the mixer applies those first, keeping their order.
 struct Stamped {
     command: Command,
+    slot: Option<usize>,
     items: u64,
 }
 pub(crate) enum Voice {
@@ -508,6 +528,32 @@ impl Voice {
             Self::Queue { voice, .. } => voice.active(),
         }
     }
+    fn untouch(&self) {
+        match self {
+            Self::XAudio { .. } => {}
+            Self::Ring { gain, .. } | Self::Owned { gain, .. } | Self::Queue { gain, .. } => {
+                gain.untouch()
+            }
+        }
+    }
+    /// Whether the mixer must keep visiting it each block: rendering it does
+    /// something, or it still owes it a pass. A stopped ring, or a paused
+    /// timed stream or queue, renders nothing.
+    fn listed(&self, rate: u32) -> bool {
+        self.output_rate().is_some_and(|output| output != rate)
+            || match self {
+                Self::XAudio { .. } => true,
+                Self::Ring { voice, gain, .. } => {
+                    voice.active() || voice.unfinished() || gain.pending()
+                }
+                Self::Owned { voice, gain, .. } => {
+                    !voice.paused || voice.unfinished() || gain.pending()
+                }
+                Self::Queue { voice, gain, .. } => {
+                    voice.runs() || voice.unfinished() || gain.pending()
+                }
+            }
+    }
     fn output_rate(&self) -> Option<u32> {
         match self {
             Self::XAudio { .. } => None,
@@ -543,6 +589,8 @@ struct Counters {
     min_lead_ratio_permille: AtomicU64,
     active_sources: AtomicU64,
     audible_sources: AtomicU64,
+    /// Sources the last block visited.
+    visited_sources: AtomicU64,
     output_samples: AtomicU64,
     nonzero_samples: AtomicU64,
 }
@@ -561,6 +609,9 @@ pub(crate) struct Shared {
     waiting_since_us: AtomicU64,
     /// The output could not open a device since the last one ran.
     open_failed: AtomicBool,
+    /// More sources were touched than the touch queue held: the mixer looks
+    /// at every source once.
+    touch_overflow: AtomicBool,
     waker: OnceLock<WakeEvent>,
     counters: Counters,
     milestones: OnceLock<Arc<crate::Milestones>>,
@@ -605,9 +656,14 @@ struct Control {
     /// handed over.
     ring_items: BTreeMap<u64, (Producer<Handed>, u64)>,
     /// Each ring, queue and timed stream's gain.
-    gains: BTreeMap<u64, Arc<SourceGain>>,
+    gains: BTreeMap<u64, Arc<SourceShared>>,
     /// Commands sent so far.
     sent: u64,
+    /// Each source's slot in the mixer, and the free slots.
+    slots: BTreeMap<u64, usize>,
+    free: BTreeSet<usize>,
+    /// Slots of sources handed something outside the command queue.
+    touches: Producer<usize>,
     voice_capacity: usize,
     output_rate: u32,
     pending_events: VecDeque<AudioEvent>,
@@ -621,11 +677,16 @@ impl Control {
         if !self.backlog.is_empty() && self.backlog.len() == self.backlog.capacity() {
             return Err(command);
         }
-        let items = command
-            .source()
+        let source = command.source();
+        let items = source
             .and_then(|source| self.ring_items.get(&source))
             .map_or(0, |(_, handed)| *handed);
-        let stamped = Stamped { command, items };
+        let slot = source.and_then(|source| self.slots.get(&source).copied());
+        let stamped = Stamped {
+            command,
+            slot,
+            items,
+        };
         pending.fetch_add(1, Ordering::Release);
         if !self.backlog.is_empty() {
             self.backlog.push_back(stamped);
@@ -634,6 +695,15 @@ impl Control {
         }
         self.sent += 1;
         Ok(())
+    }
+    /// Tell the mixer to look at `source`, once until it does.
+    fn touch(&mut self, source: u64, overflow: &AtomicBool) {
+        if let (Some(&slot), Some(shared)) = (self.slots.get(&source), self.gains.get(&source))
+            && !shared.touched.swap(true, Ordering::AcqRel)
+            && self.touches.push(slot).is_err()
+        {
+            overflow.store(true, Ordering::Release);
+        }
     }
 }
 /// The execution thread's end of a timed stream.
@@ -658,6 +728,7 @@ impl AudioControl {
         let (commands_tx, commands_rx) = channel(2048);
         let (events_tx, events_rx) = channel(4096);
         let (retired_tx, retired_rx) = channel(4096);
+        let (touches_tx, touches_rx) = channel(TOUCHES);
         let clock = Arc::new(PlaybackClock::with_host_time(device_allowed, host));
         let timeline = if device_allowed {
             Timeline::Idle
@@ -678,6 +749,7 @@ impl AudioControl {
             timeline: std::sync::atomic::AtomicU8::new(timeline as u8),
             waiting_since_us: AtomicU64::new(0),
             open_failed: AtomicBool::new(false),
+            touch_overflow: AtomicBool::new(false),
             waker: OnceLock::new(),
             counters: Counters {
                 min_lead_ratio_permille: AtomicU64::new(u64::MAX),
@@ -689,6 +761,8 @@ impl AudioControl {
             events: events_tx,
             retired: retired_tx,
             voices: (0..INITIAL_SOURCES).map(|_| None).collect(),
+            live: vec![0; INITIAL_SOURCES / 64],
+            touches: touches_rx,
             suspended: false,
             cursor_us: 0.0,
             virtual_us: 0,
@@ -713,6 +787,9 @@ impl AudioControl {
                 ring_items: BTreeMap::new(),
                 gains: BTreeMap::new(),
                 sent: 0,
+                slots: BTreeMap::new(),
+                free: (0..INITIAL_SOURCES).collect(),
+                touches: touches_tx,
                 rings: BTreeMap::new(),
                 voice_capacity: INITIAL_SOURCES,
                 output_rate: 44100,
@@ -733,28 +810,45 @@ impl AudioControl {
     fn send(&self, command: Command) -> bool {
         self.try_send(command).is_ok()
     }
+    /// Insert `voice` in its source's slot, or else the lowest free one,
+    /// doubling the slots when none is free.
     fn insert_voice(&self, voice: Voice) -> Result<(), Voice> {
-        let local = self.local.borrow();
         let source = voice.source();
-        let count = local.rings.len()
-            + local.formats.len()
-            + usize::from(
-                !local.rings.contains_key(&source) && !local.formats.contains_key(&source),
-            );
+        let mut local = self.local.borrow_mut();
         let capacity = local.voice_capacity;
+        let existing = local.slots.get(&source).copied();
+        let slot = existing
+            .or_else(|| local.free.first().copied())
+            .unwrap_or(capacity);
+        let grows = slot == capacity;
+        let growth = grows.then(|| Growth {
+            slots: (0..capacity * 2).map(|_| None).collect(),
+            live: vec![0; capacity * 2 / 64],
+        });
+        local.slots.insert(source, slot);
         drop(local);
-        let growth = (count > capacity).then(|| (0..capacity * 2).map(|_| None).collect());
-        let grows = growth.is_some();
         if let Err(command) = self.try_send(Command::Insert(voice, growth)) {
+            if existing.is_none() {
+                self.local.borrow_mut().slots.remove(&source);
+            }
             let Command::Insert(voice, _) = command else {
                 unreachable!("source insertion command")
             };
             return Err(voice);
         }
+        let mut local = self.local.borrow_mut();
+        local.free.remove(&slot);
         if grows {
-            self.local.borrow_mut().voice_capacity *= 2;
+            local.free.extend(capacity + 1..capacity * 2);
+            local.voice_capacity *= 2;
         }
         Ok(())
+    }
+    /// After a removal was sent: a later insertion may take its slot.
+    fn free_slot(local: &mut Control, source: u64) {
+        if let Some(slot) = local.slots.remove(&source) {
+            local.free.insert(slot);
+        }
     }
     #[allow(clippy::result_large_err)] // SPSC transfers inline commands without allocating an envelope.
     fn try_send(&self, command: Command) -> Result<(), Command> {
@@ -797,7 +891,7 @@ impl AudioControl {
                 Retired::Samples(v) => drop(v),
                 Retired::Converter(v) => drop(v),
                 Retired::Notices(v) => drop(v),
-                Retired::Slots(v) => drop(v),
+                Retired::Slots(v, live) => drop((v, live)),
             }
         }
         while let Some(event) = local.events.pop() {
@@ -941,7 +1035,7 @@ impl AudioControl {
             if shared.timeline() == Timeline::Fallback {
                 let now = shared.clock.now_us(guest_us);
                 reader.engine.advance_virtual(now, shared);
-                if !reader.engine.voices.iter().flatten().any(Voice::active) {
+                if !reader.engine.any_active() {
                     shared.set_timeline(Timeline::Idle);
                 }
             }
@@ -1135,6 +1229,7 @@ impl AudioControl {
             return Some(false);
         }
         *handed += 1;
+        local.touch(source, &self.stream.shared.touch_overflow);
         drop(local);
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
@@ -1173,9 +1268,11 @@ impl AudioControl {
     /// Takes effect after the commands sent before it; there is nothing to
     /// set once the source is gone.
     pub fn set_stereo_gain(&self, source: u64, gain: [f32; 2]) {
-        let local = self.local.borrow();
+        let mut local = self.local.borrow_mut();
+        let sent = local.sent;
         if let Some(shared) = local.gains.get(&source) {
-            shared.set(gain, local.sent);
+            shared.set(gain, sent);
+            local.touch(source, &self.stream.shared.touch_overflow);
         }
     }
     /// Add a queue source playing `channels` interleaved channels at
@@ -1262,6 +1359,9 @@ impl AudioControl {
             pending.fetch_sub(1, Ordering::Release);
             return result;
         }
+        self.local
+            .borrow_mut()
+            .touch(source, &self.stream.shared.touch_overflow);
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
@@ -1274,6 +1374,7 @@ impl AudioControl {
         let mut local = self.local.borrow_mut();
         local.formats.remove(&source);
         local.gains.remove(&source);
+        Self::free_slot(&mut local, source);
         drop(local);
         self.stream
             .shared
@@ -1291,6 +1392,7 @@ impl AudioControl {
         local.rings.remove(&source);
         local.ring_items.remove(&source);
         local.gains.remove(&source);
+        Self::free_slot(&mut local, source);
         true
     }
     pub fn output_rate(&self) -> u32 {
@@ -1435,11 +1537,27 @@ impl AudioControl {
     }
 }
 
+/// The slots `live` lists, in slot order.
+fn listed(live: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    live.iter().enumerate().flat_map(|(index, &word)| {
+        let mut word = word;
+        std::iter::from_fn(move || {
+            (word != 0).then(|| {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                index * 64 + bit
+            })
+        })
+    })
+}
 pub(crate) struct Engine {
     commands: Consumer<Stamped>,
     events: Producer<AudioEvent>,
     retired: Producer<Retired>,
     voices: Vec<Option<Voice>>,
+    /// The slots each block visits, one bit each, in slot order.
+    live: Vec<u64>,
+    touches: Consumer<usize>,
     suspended: bool,
     cursor_us: f64,
     virtual_us: u64,
@@ -1465,34 +1583,47 @@ impl Engine {
         let mut processed = 0;
         // Room for the converters a ring's items before a command replace.
         while self.retired.available() > RING_ITEMS && self.notification_retry.is_none() {
-            let Some(Stamped { command, items }) = self.commands.pop() else {
+            let Some(Stamped {
+                mut command,
+                slot: at,
+                items,
+            }) = self.commands.pop()
+            else {
                 break;
             };
             processed += 1;
             self.taken += 1;
-            let at = command.source().and_then(|id| {
-                self.voices
-                    .iter()
-                    .position(|v| v.as_ref().is_some_and(|v| v.source() == id))
-            });
+            if let Command::Insert(_, growth) = &mut command
+                && let Some(Growth {
+                    mut slots,
+                    mut live,
+                }) = growth.take()
+            {
+                for (new, old) in slots.iter_mut().zip(&mut self.voices) {
+                    *new = old.take();
+                }
+                live[..self.live.len()].copy_from_slice(&self.live);
+                let old = std::mem::replace(&mut self.voices, slots);
+                let old_live = std::mem::replace(&mut self.live, live);
+                self.retire(Retired::Slots(old, old_live));
+            }
             if let Some(Voice::Ring { voice, .. }) = at.and_then(|i| self.voices[i].as_mut()) {
                 processed += voice.take_items(items, self.taken, &mut self.retired);
             }
+            if let Some(i) = at {
+                self.list(i);
+            }
             match command {
-                Command::Insert(voice, growth) => {
-                    if let Some(mut slots) = growth {
-                        for (new, old) in slots.iter_mut().zip(&mut self.voices) {
-                            *new = old.take();
-                        }
-                        let old = std::mem::replace(&mut self.voices, slots);
-                        self.retire(Retired::Slots(old));
+                Command::Insert(voice, _) => {
+                    if let Some(old) = self.voices[at.unwrap()].replace(voice) {
+                        self.retire(old.retire());
                     }
-                    self.insert(voice, at);
                 }
                 Command::Remove(source) => {
                     if let Some(i) = at {
                         let old = self.voices[i].take().unwrap().retire();
                         self.retire(old);
+                        self.live[i / 64] &= !(1 << (i % 64));
                         shared.counters.removals.fetch_add(1, Ordering::Relaxed);
                     }
                     let event = AudioEvent::Released { source };
@@ -1627,9 +1758,29 @@ impl Engine {
                 }
             }
         }
-        // Rings and timed streams take what their own SPSC holds after the
-        // commands.
-        for voice in self.voices.iter_mut().flatten() {
+        // Sources handed something outside the command queue join the
+        // listing. A touch may come before its source's insertion, which
+        // lists the source itself.
+        if shared.touch_overflow.swap(false, Ordering::Acquire) {
+            while self.touches.pop().is_some() {}
+            for i in 0..self.voices.len() {
+                if self.voices[i].is_some() {
+                    self.list(i);
+                }
+            }
+        }
+        while let Some(i) = self.touches.pop() {
+            if self.voices.get(i).is_some_and(Option::is_some) {
+                self.list(i);
+            }
+        }
+        // Listed rings and timed streams take what their own SPSC holds
+        // after the commands, and each listed source the gain set since.
+        for i in listed(&self.live) {
+            let Some(voice) = self.voices[i].as_mut() else {
+                continue;
+            };
+            voice.untouch();
             voice.follow_gain(self.taken);
             match voice {
                 Voice::XAudio { graph, .. } => graph.service(),
@@ -1643,10 +1794,9 @@ impl Engine {
                 _ => {}
             }
         }
-        if let Some(voice) = self
-            .voices
-            .iter()
-            .flatten()
+        // A source at another output rate stays listed until repaired.
+        if let Some(voice) = listed(&self.live)
+            .filter_map(|i| self.voices[i].as_ref())
             .find(|voice| voice.output_rate().is_some_and(|rate| rate != self.rate))
         {
             shared
@@ -1658,7 +1808,7 @@ impl Engine {
                 waker.signal();
             }
         }
-        let active = self.voices.iter().flatten().filter(|v| v.active()).count() as u64;
+        let active = self.active_count();
         shared.desired_active.store(active, Ordering::Release);
         shared
             .counters
@@ -1688,15 +1838,17 @@ impl Engine {
         let result = self.retired.push(value);
         debug_assert!(result.is_ok());
     }
-    fn insert(&mut self, voice: Voice, at: Option<usize>) {
-        let at = at.or_else(|| self.voices.iter().position(Option::is_none));
-        if let Some(i) = at {
-            if let Some(old) = self.voices[i].replace(voice) {
-                self.retire(old.retire());
-            }
-        } else {
-            self.retire(voice.retire());
-        }
+    /// Visit slot `i` from this block on.
+    fn list(&mut self, i: usize) {
+        self.live[i / 64] |= 1 << (i % 64);
+    }
+    fn any_active(&self) -> bool {
+        listed(&self.live).any(|i| self.voices[i].as_ref().is_some_and(Voice::active))
+    }
+    fn active_count(&self) -> u64 {
+        listed(&self.live)
+            .filter(|&i| self.voices[i].as_ref().is_some_and(Voice::active))
+            .count() as u64
     }
     fn prepare(&mut self, rate: u32, channels: u16, new_device_epoch: bool) -> Result<(), String> {
         // The physical backend owns one reader per stream, so reacquiring after
@@ -1716,13 +1868,32 @@ impl Engine {
         self.channels = channels;
         Ok(())
     }
+    /// Stop visiting the sources that rendering would do nothing for.
+    fn prune(&mut self) {
+        for index in 0..self.live.len() {
+            let mut word = self.live[index];
+            let mut keep = word;
+            while word != 0 {
+                let bit = word.trailing_zeros();
+                word &= word - 1;
+                let i = index * 64 + bit as usize;
+                if !self.voices[i]
+                    .as_ref()
+                    .is_some_and(|voice| voice.listed(self.rate))
+                {
+                    keep &= !(1 << bit);
+                }
+            }
+            self.live[index] = keep;
+        }
+    }
     fn advance_virtual(&mut self, now: u64, shared: &Shared) {
         let delta = now.saturating_sub(self.cursor_us as u64);
         self.virtual_us = now;
         if delta == 0 {
             return;
         }
-        if !self.voices.iter().flatten().any(Voice::active) {
+        if !self.any_active() {
             self.cursor_us = now as f64;
             return;
         }
@@ -1745,13 +1916,20 @@ impl Engine {
             .missing_stream_frames
             .load(Ordering::Relaxed);
         let first_pts = self.cursor_us;
-        let active_before = self.voices.iter().flatten().any(Voice::active);
+        let active_before = self.any_active();
+        shared
+            .counters
+            .visited_sources
+            .store(listed(&self.live).count() as u64, Ordering::Relaxed);
         let step = 1_000_000.0 / f64::from(self.rate);
         let mut audible = 0;
         for (chunk, output) in out.chunks_mut(256 * usize::from(channels)).enumerate() {
             let pts = first_pts + (chunk * 256) as f64 * step;
             let mut missing = [0u64; 4];
-            for voice in self.voices.iter_mut().flatten() {
+            for i in listed(&self.live) {
+                let Some(voice) = self.voices[i].as_mut() else {
+                    continue;
+                };
                 match voice {
                     Voice::XAudio { graph, .. } => graph.render(output, channels, self.rate, pts),
                     Voice::Ring {
@@ -1914,12 +2092,7 @@ impl Engine {
             milestones.audio.get_or_init(|| milestones.elapsed_ms());
         }
         self.cursor_us += out.len() as f64 / f64::from(channels) * step;
-        let active = self
-            .voices
-            .iter()
-            .flatten()
-            .filter(|voice| voice.active())
-            .count() as u64;
+        let active = self.active_count();
         shared.desired_active.store(active, Ordering::Release);
         shared
             .counters
@@ -1935,11 +2108,21 @@ impl Engine {
             .audible_sources
             .store(audible, Ordering::Relaxed);
         #[cfg(test)]
-        if !self.observe_lead {
-            return;
+        let observe = self.observe_lead;
+        #[cfg(not(test))]
+        let observe = true;
+        if observe {
+            self.observe(shared, missing_before);
         }
-        // Once per callback, including callbacks larger than a 256-frame mix block.
-        for voice in self.voices.iter_mut().flatten() {
+        self.prune();
+    }
+    /// Once per callback, including callbacks larger than a 256-frame mix
+    /// block, before the sources stopped this block leave the listing.
+    fn observe(&mut self, shared: &Shared, missing_before: u64) {
+        for i in listed(&self.live) {
+            let Some(voice) = self.voices[i].as_mut() else {
+                continue;
+            };
             match voice {
                 Voice::XAudio { .. } => {}
                 Voice::Ring { voice, .. } => {
@@ -2183,7 +2366,7 @@ impl Drop for crate::DeviceReader {
         if self.device_time {
             // Sources still playing hold, with the device position capped at
             // the render frontier, until a device runs again.
-            if self.engine.voices.iter().flatten().any(Voice::active) {
+            if self.engine.any_active() {
                 self.shared.set_timeline(Timeline::Lost);
             } else {
                 self.shared.clock.clear_live_limit();
@@ -2287,6 +2470,61 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn each_block_visits_only_the_sources_it_renders_or_owes_a_pass() {
+        let control = AudioControl::new(false);
+        // More rings than the first slots hold, three of them playing.
+        for source in 1..=300 {
+            control
+                .add_ring(
+                    source,
+                    RingConfig {
+                        view: Arc::new(Samples),
+                        bytes: 1000,
+                        channels: 1,
+                        bits: 8,
+                        float: false,
+                        frequency: 1000,
+                        output_rate: 44100,
+                        notifications: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        let visited = |reader: &mut crate::DeviceReader| {
+            reader.read(&mut [0.0; 64], 0);
+            control.maintain();
+            control
+                .stream
+                .shared
+                .counters
+                .visited_sources
+                .load(Ordering::Relaxed)
+        };
+        assert_eq!(
+            visited(&mut reader),
+            300,
+            "each inserted ring publishes once"
+        );
+        assert_eq!(visited(&mut reader), 0);
+        for source in [7, 150, 299] {
+            assert!(control.play_ring(source, true, 1));
+        }
+        assert_eq!(visited(&mut reader), 3);
+        assert_eq!(visited(&mut reader), 3);
+        // A gain and a Lock on a stopped ring visit it for one block.
+        control.set_gain(42, 0.5);
+        assert!(control.written(42, 0, 100));
+        assert_eq!(visited(&mut reader), 4);
+        assert_eq!(visited(&mut reader), 3);
+        // A stopped ring leaves after the block that publishes the stop.
+        assert!(control.stop_ring(150));
+        assert_eq!(visited(&mut reader), 3);
+        assert_eq!(visited(&mut reader), 2);
     }
 
     fn ring_state(reader: &crate::DeviceReader) -> (u32, u64, bool) {

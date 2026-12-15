@@ -161,6 +161,10 @@ impl OwnedVoice {
         }
         taken
     }
+    /// Whether the mixer still owes this stream a pass for what it was handed.
+    pub(crate) fn unfinished(&self) -> bool {
+        !self.input.is_empty()
+    }
     /// On the execution thread, free what was handed over and never taken;
     /// returns the items freed.
     pub(crate) fn discard_input(&mut self) -> u64 {

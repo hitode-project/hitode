@@ -478,6 +478,15 @@ impl QueueVoice {
     pub fn active(&self) -> bool {
         !self.paused && (self.reader.ready() || self.phase < self.reader.read << 32)
     }
+    /// Whether each block must render it: a paused queue renders nothing,
+    /// while a dry one still feeds its converter silence.
+    pub(crate) fn runs(&self) -> bool {
+        !self.paused
+    }
+    /// Whether the mixer still owes this queue a pass: completions not sent.
+    pub(crate) fn unfinished(&self) -> bool {
+        !self.reader.done.is_empty()
+    }
     pub(crate) fn phase_q32(&self) -> u64 {
         self.phase
     }

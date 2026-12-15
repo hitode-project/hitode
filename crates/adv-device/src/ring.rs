@@ -654,6 +654,15 @@ impl RingVoice {
         }
         count
     }
+    /// Whether the mixer still owes this voice a pass: items not taken yet,
+    /// or notifications not sent.
+    pub(crate) fn unfinished(&self) -> bool {
+        self.pending_notices.iter().any(|&word| word != 0)
+            || self
+                .items
+                .as_ref()
+                .is_some_and(|items| items.held.is_some() || !items.queue.is_empty())
+    }
     /// On the execution thread, drop the items never taken; returns how many.
     pub(crate) fn discard_items(&mut self) -> u64 {
         let Some(items) = self.items.as_mut() else {
