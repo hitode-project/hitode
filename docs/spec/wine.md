@@ -754,6 +754,7 @@ Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) s
 ### WINE-SES-2 Host wakes
 
 **Rule**: While every guest context waits, a session MUST serve finished host work before it blocks. A host wake MUST end the block. The run loop MUST take the wake's interrupt before it drains host work.
+A guest wait that served host work released, such as for an audio callback or notification, MUST run before the session blocks again.
 UI projection refreshes MUST wake execution only when they queue new guest work.
 A front end input wake MUST return control to the front end at the next session loop boundary.
 **Verification**: Test
