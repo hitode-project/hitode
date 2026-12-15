@@ -916,7 +916,8 @@ fn guest_fast_forward_does_not_change_native_dma_samples_cursors_or_notification
                                 due_us,
                                 ..
                             } => Some((event, generation, due_us)),
-                            adv_device::AudioEvent::Released { .. } => None,
+                            adv_device::AudioEvent::Released { .. }
+                            | adv_device::AudioEvent::Done { .. } => None,
                         },
                     ));
                     first += count;

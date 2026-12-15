@@ -21,6 +21,7 @@ pub mod midi;
 pub mod mixer;
 mod owned;
 mod position;
+pub mod queue;
 mod resample;
 pub mod ring;
 #[cfg(feature = "test-support")]

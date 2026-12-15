@@ -2895,6 +2895,8 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
                         .push((source, event, due_us, crossed_us, generation));
                 }
             }
+            // Queue completions are taken by waveOut.
+            AudioEvent::Done { .. } => {}
             AudioEvent::Released { source } => {
                 if let Some((storage_id, _)) = s.pending_release.remove(&source) {
                     let should_free = if let Some(record) = s.storage_records.get_mut(&storage_id) {

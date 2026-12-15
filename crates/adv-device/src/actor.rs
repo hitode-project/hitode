@@ -6,6 +6,7 @@ use crate::{
     mixer::{PcmBlock, PcmMetrics},
     owned::OwnedVoice,
     position::{Anchor, PositionMap},
+    queue::{QueueHandle, QueueVoice},
     resample::Converter,
     ring::{RingConfig, RingVoice},
 };
@@ -320,12 +321,22 @@ pub enum AudioEvent {
     Released {
         source: u64,
     },
+    /// A queue buffer, or a loop group's buffers in order, played to the end.
+    Done {
+        source: u64,
+        epoch: u64,
+        tag: u32,
+        /// Device time the play position passed the buffer's end.
+        due_us: u64,
+    },
 }
 impl AudioEvent {
     /// Process namespacing uses the upper half of each source identity.
     pub fn owner(&self) -> u32 {
         let source = match self {
-            Self::Notification { source, .. } | Self::Released { source } => *source,
+            Self::Notification { source, .. }
+            | Self::Released { source }
+            | Self::Done { source, .. } => *source,
         };
         (source >> 32) as u32
     }
@@ -334,7 +345,9 @@ pub(crate) enum Retired {
     XAudio(Box<crate::xaudio2::Graph>),
     Ring(Box<RingVoice>, Arc<RingState>),
     Owned(Box<OwnedVoice>),
+    Queue(Box<QueueVoice>),
     Pcm(PcmBlock),
+    Samples(Vec<f32>),
     Converter(Converter),
     Notices(Vec<(u32, u32)>),
     Slots(Vec<Option<Voice>>),
@@ -356,6 +369,8 @@ enum Command {
     End(u64),
     Remove(u64),
     Suspend(bool),
+    QueueFlush(u64, u64),
+    BreakLoop(u64),
 }
 pub(crate) enum Voice {
     XAudio {
@@ -373,12 +388,17 @@ pub(crate) enum Voice {
         source: u64,
         voice: Box<OwnedVoice>,
     },
+    Queue {
+        source: u64,
+        voice: Box<QueueVoice>,
+    },
 }
 impl Voice {
     fn source(&self) -> u64 {
         match self {
             Self::Ring { source, .. }
             | Self::Owned { source, .. }
+            | Self::Queue { source, .. }
             | Self::XAudio { source, .. } => *source,
         }
     }
@@ -387,6 +407,7 @@ impl Voice {
             Self::XAudio { graph, .. } => graph.active(),
             Self::Ring { voice, .. } => voice.active(),
             Self::Owned { voice, .. } => voice.active(),
+            Self::Queue { voice, .. } => voice.active(),
         }
     }
     fn output_rate(&self) -> Option<u32> {
@@ -394,6 +415,7 @@ impl Voice {
             Self::XAudio { .. } => None,
             Self::Ring { voice, .. } => Some(voice.output_rate()),
             Self::Owned { voice, .. } => Some(voice.output_rate()),
+            Self::Queue { voice, .. } => Some(voice.output_rate()),
         }
     }
     fn retire(self) -> Retired {
@@ -401,6 +423,7 @@ impl Voice {
             Self::XAudio { graph, .. } => Retired::XAudio(graph),
             Self::Ring { voice, state, .. } => Retired::Ring(voice, state),
             Self::Owned { voice, .. } => Retired::Owned(voice),
+            Self::Queue { voice, .. } => Retired::Queue(voice),
         }
     }
 }
@@ -638,7 +661,9 @@ impl AudioControl {
                 }
                 Retired::XAudio(v) => drop(v),
                 Retired::Owned(v) => drop(v),
+                Retired::Queue(v) => drop(v),
                 Retired::Pcm(v) => drop(v),
+                Retired::Samples(v) => drop(v),
                 Retired::Converter(v) => drop(v),
                 Retired::Notices(v) => drop(v),
                 Retired::Slots(v) => drop(v),
@@ -658,6 +683,9 @@ impl AudioControl {
                         let _ = voice.prepare(rate, false);
                     }
                     Command::Insert(Voice::Owned { voice, .. }, _) => {
+                        let _ = voice.prepare(rate, false);
+                    }
+                    Command::Insert(Voice::Queue { voice, .. }, _) => {
                         let _ = voice.prepare(rate, false);
                     }
                     Command::Retune(_, frequency, converter, _) if converter.rate != rate => {
@@ -701,13 +729,26 @@ impl AudioControl {
     }
     /// Drain only one process's notices and release acknowledgements. Other
     /// processes keep their events even when this frontend pumps first.
+    /// The process's buffer notifications and releases. Queue completions
+    /// stay for [`Self::take_queue_events`].
     pub fn take_events_for_owner(&self, owner: u32) -> Vec<AudioEvent> {
+        self.take_events_where(|event| {
+            event.owner() == owner && !matches!(event, AudioEvent::Done { .. })
+        })
+    }
+    /// The process's queue completions, in the order the mixer sent them.
+    pub fn take_queue_events(&self, owner: u32) -> Vec<AudioEvent> {
+        self.take_events_where(|event| {
+            event.owner() == owner && matches!(event, AudioEvent::Done { .. })
+        })
+    }
+    fn take_events_where(&self, take: impl Fn(&AudioEvent) -> bool) -> Vec<AudioEvent> {
         self.maintain();
         let mut local = self.local.borrow_mut();
         let mut events = Vec::new();
         for _ in 0..local.pending_events.len() {
             let event = local.pending_events.pop_front().unwrap();
-            if event.owner() == owner {
+            if take(&event) {
                 events.push(event);
             } else {
                 local.pending_events.push_back(event);
@@ -752,7 +793,12 @@ impl AudioControl {
             match shared.timeline() {
                 Timeline::Virtual => reader.engine.advance_virtual(guest_us, shared),
                 Timeline::Idle if !shared.clock.uses_device_time() => {
-                    reader.engine.advance_virtual(guest_us, shared)
+                    // A queue can turn active without a command: let it
+                    // start waiting for a device before time moves on.
+                    reader.engine.service(shared);
+                    if shared.timeline() == Timeline::Idle {
+                        reader.engine.advance_virtual(guest_us, shared);
+                    }
                 }
                 Timeline::Pending | Timeline::Lost
                     if !shared.suspended.load(Ordering::Acquire)
@@ -958,6 +1004,41 @@ impl AudioControl {
     pub fn set_stereo_gain(&self, source: u64, gain: [f32; 2]) -> bool {
         self.send(Command::Gain(source, gain))
     }
+    /// Add a queue source playing `channels` interleaved channels at
+    /// `frequency`, for PCM handed over whole such as waveOut headers.
+    pub fn add_queue(
+        &self,
+        source: u64,
+        frequency: u32,
+        channels: u16,
+        gain: [f32; 2],
+    ) -> Result<QueueHandle, String> {
+        self.maintain();
+        if self
+            .local
+            .borrow()
+            .retired_owners
+            .contains(&((source >> 32) as u32))
+        {
+            return Err("audio process owner has exited".into());
+        }
+        let rate = self.stream.shared.rate.load(Ordering::Acquire);
+        let (voice, handle) = QueueVoice::new(frequency, channels, rate, gain)?;
+        if self.insert_voice(Voice::Queue { source, voice }).is_err() {
+            return Err("audio command limit".into());
+        }
+        self.local.borrow_mut().rings.insert(source, (frequency, 0));
+        Ok(handle)
+    }
+    /// Discard everything `queue` holds; its position restarts at zero.
+    pub fn flush_queue(&self, source: u64, queue: &mut QueueHandle) -> bool {
+        let epoch = queue.next_epoch();
+        self.send(Command::QueueFlush(source, epoch))
+    }
+    /// End a queue's loop group after the pass being played.
+    pub fn break_loop(&self, source: u64) -> bool {
+        self.send(Command::BreakLoop(source))
+    }
     pub fn pause_pcm(&self, source: u64, paused: bool, _guest_us: u64) -> bool {
         self.send(Command::Pause(source, paused))
     }
@@ -1162,7 +1243,9 @@ impl Engine {
                 | Command::Notices(id, ..)
                 | Command::Pause(id, ..)
                 | Command::End(id)
-                | Command::Remove(id) => Some(*id),
+                | Command::Remove(id)
+                | Command::QueueFlush(id, _)
+                | Command::BreakLoop(id) => Some(*id),
                 Command::Pcm(b, _) => Some(b.stream_id),
                 _ => None,
             };
@@ -1222,6 +1305,12 @@ impl Engine {
                             voice.retune(voice.frequency(), converter)
                         }
                         Some(Voice::Owned { voice, .. })
+                            if voice.output_rate() != self.rate
+                                && converter.matches(voice.frequency(), self.rate) =>
+                        {
+                            voice.retune(voice.frequency(), converter)
+                        }
+                        Some(Voice::Queue { voice, .. })
                             if voice.output_rate() != self.rate
                                 && converter.matches(voice.frequency(), self.rate) =>
                         {
@@ -1323,6 +1412,18 @@ impl Engine {
                             }
                             (Voice::Owned { voice, .. }, Command::Pause(_, paused)) => {
                                 voice.pause(paused, self.cursor_us)
+                            }
+                            (Voice::Queue { voice, .. }, Command::Gain(_, gain)) => {
+                                voice.set_gain(gain)
+                            }
+                            (Voice::Queue { voice, .. }, Command::Pause(_, paused)) => {
+                                voice.paused = paused
+                            }
+                            (Voice::Queue { voice, .. }, Command::QueueFlush(_, epoch)) => {
+                                voice.flush(epoch, &mut self.retired)
+                            }
+                            (Voice::Queue { voice, .. }, Command::BreakLoop(_)) => {
+                                voice.break_loop()
                             }
                             (Voice::Owned { voice, .. }, Command::End(_)) => {
                                 voice.ended = true;
@@ -1438,6 +1539,7 @@ impl Engine {
                 Voice::XAudio { .. } => {}
                 Voice::Ring { voice, .. } => voice.prepare(rate, reset)?,
                 Voice::Owned { voice, .. } => voice.prepare(rate, reset)?,
+                Voice::Queue { voice, .. } => voice.prepare(rate, reset)?,
             }
         }
         self.rate = rate;
@@ -1571,6 +1673,30 @@ impl Engine {
                             waker.signal();
                         }
                     }
+                    Voice::Queue { source, voice } => {
+                        let was_advancing = voice.advancing();
+                        let start_phase_q32 = voice.phase_q32();
+                        let frames = output.len() / usize::from(channels);
+                        let played = voice.render(output, channels, self.rate, &mut self.retired);
+                        voice.publish(pts, step, frames, played, was_advancing, start_phase_q32);
+                        let mut sent = false;
+                        voice.completions(pts, step, |epoch, tag, due_us| {
+                            let success = self
+                                .events
+                                .push(AudioEvent::Done {
+                                    source: *source,
+                                    epoch,
+                                    tag,
+                                    due_us,
+                                })
+                                .is_ok();
+                            sent |= success;
+                            success
+                        });
+                        if sent && let Some(waker) = shared.waker.get() {
+                            waker.signal();
+                        }
+                    }
                     Voice::Owned { voice, .. } => {
                         let count = voice.render(
                             output,
@@ -1653,6 +1779,7 @@ impl Engine {
                     let lead = voice.lead_us();
                     voice.lead.observe(lead, &shared.counters);
                 }
+                Voice::Queue { .. } => {}
             }
         }
         // Every missing output frame also increments a stream counter.
@@ -2238,6 +2365,12 @@ mod tests {
                                 ..
                             } => (source, generation, event, due_us),
                             AudioEvent::Released { source } => (source, 0, 0, 0),
+                            AudioEvent::Done {
+                                source,
+                                epoch,
+                                tag,
+                                due_us,
+                            } => (source, epoch, tag, due_us),
                         })
                         .collect::<Vec<_>>()
                 };

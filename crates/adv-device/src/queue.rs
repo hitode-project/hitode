@@ -1,0 +1,598 @@
+//! Queue source: host PCM handed over whole (waveOut headers, PlaySound) and
+//! played in order from the render frontier. Loop groups of several buffers
+//! repeat here, so a loop break takes effect at the end of the current pass.
+//! Buffers arrive through the source's own SPSC and retire to the execution
+//! thread; the callback never allocates or frees them.
+use crate::{
+    actor::Retired,
+    position::{Anchor, PositionMap},
+    resample::Converter,
+};
+use adv_sync::spsc::{Consumer, Producer, channel};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+/// Buffers a queue's SPSC holds before its front keeps the rest.
+pub const QUEUE_BUFFERS: usize = 64;
+/// Completions read ahead of the play position, or held while the event
+/// queue is full.
+const PENDING_DONE: usize = 1024;
+
+/// One buffer of interleaved samples at the queue's rate and channel count.
+pub struct QueueBuffer {
+    pub samples: Vec<f32>,
+    /// Returned in the buffer's completion.
+    pub tag: u32,
+    /// Starts a loop group that plays `loops` passes.
+    pub begin_loop: bool,
+    /// Ends the current loop group.
+    pub end_loop: bool,
+    pub loops: u32,
+    epoch: u64,
+}
+impl QueueBuffer {
+    pub fn new(samples: Vec<f32>, tag: u32, begin_loop: bool, end_loop: bool, loops: u32) -> Self {
+        Self {
+            samples,
+            tag,
+            begin_loop,
+            end_loop,
+            loops,
+            epoch: 0,
+        }
+    }
+}
+
+/// What the front end and the mixer share: the position map.
+#[derive(Default)]
+pub struct QueueState {
+    sequence: AtomicU64,
+    map: PositionMap,
+}
+impl QueueState {
+    /// Source frames of `epoch` played by device time `now_us`. Zero until
+    /// the mixer renders that epoch; never past what it rendered.
+    pub fn frames(&self, now_us: u64, epoch: u64) -> u64 {
+        let now_ns = i128::from(now_us) * 1_000;
+        let (latest, anchor) =
+            crate::position::snapshot(&self.sequence, || self.map.anchors(now_ns));
+        if latest.generation != epoch {
+            return 0;
+        }
+        let phase = if anchor.playing {
+            let delta_q32 =
+                (((now_ns - i128::from(anchor.start_ns)) * i128::from(anchor.frequency)) << 32)
+                    .div_euclid(1_000_000_000);
+            (i128::from(anchor.start_phase_q32) + delta_q32).clamp(
+                i128::from(anchor.start_phase_q32),
+                i128::from(anchor.phase_q32),
+            ) as u64
+        } else {
+            anchor.phase_q32
+        };
+        phase >> 32
+    }
+}
+
+/// The execution thread's end of a queue.
+pub struct QueueHandle {
+    input: Producer<QueueBuffer>,
+    pub state: Arc<QueueState>,
+    epoch: u64,
+}
+impl QueueHandle {
+    /// Hand `buffer` to the mixer; a full SPSC returns it to retry later.
+    pub fn push(&mut self, mut buffer: QueueBuffer) -> Result<(), QueueBuffer> {
+        buffer.epoch = self.epoch;
+        self.input.push(buffer)
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub(crate) fn next_epoch(&mut self) -> u64 {
+        self.epoch += 1;
+        self.epoch
+    }
+    /// Source frames of the current epoch played by device time `now_us`.
+    pub fn frames(&self, now_us: u64) -> u64 {
+        self.state.frames(now_us, self.epoch)
+    }
+}
+
+/// Reads frames in play order, repeating loop groups.
+struct Reader {
+    input: Consumer<QueueBuffer>,
+    buffers: VecDeque<QueueBuffer>,
+    channels: usize,
+    epoch: u64,
+    /// The buffer being read and the next frame in it.
+    at: usize,
+    offset: usize,
+    loop_start: Option<usize>,
+    /// Passes left in the current loop group, counting the one being read.
+    loops: u32,
+    /// Source frames read in this epoch.
+    read: u64,
+    /// Completions as (frames read at the buffer's end, tag), in order.
+    done: VecDeque<(u64, u32)>,
+}
+impl Reader {
+    fn next(&mut self) -> Option<[f32; 2]> {
+        loop {
+            if self.at == self.buffers.len() {
+                if self.buffers.len() == self.buffers.capacity() {
+                    return None;
+                }
+                self.buffers.push_back(self.input.pop()?);
+            }
+            let buffer = &self.buffers[self.at];
+            if buffer.epoch != self.epoch {
+                // Written after a reset this mixer has not seen yet.
+                return None;
+            }
+            if self.offset == 0 && buffer.begin_loop && self.loop_start.is_none() {
+                self.loop_start = Some(self.at);
+                self.loops = buffer.loops;
+            }
+            let frames = buffer.samples.len() / self.channels;
+            if self.offset < frames {
+                let at = self.offset * self.channels;
+                let sample = |channel: usize| {
+                    let value = buffer.samples[at + channel.min(self.channels - 1)];
+                    if value.is_finite() { value } else { 0.0 }
+                };
+                let frame = [sample(0), sample(1)];
+                self.offset += 1;
+                self.read += 1;
+                return Some(frame);
+            }
+            self.finish();
+        }
+    }
+    /// The buffer at `at` was read to its end.
+    fn finish(&mut self) {
+        let buffer = &self.buffers[self.at];
+        if buffer.end_loop
+            && let Some(start) = self.loop_start
+        {
+            let audible = self
+                .buffers
+                .range(start..=self.at)
+                .any(|b| !b.samples.is_empty());
+            if self.loops > 1 && audible {
+                self.loops -= 1;
+                self.at = start;
+                self.offset = 0;
+                return;
+            }
+            for index in start..=self.at {
+                self.complete(self.buffers[index].tag);
+            }
+            self.loop_start = None;
+        } else if self.loop_start.is_none() {
+            self.complete(buffer.tag);
+        }
+        self.at += 1;
+        self.offset = 0;
+    }
+    fn complete(&mut self, tag: u32) {
+        debug_assert!(self.done.len() < self.done.capacity());
+        if self.done.len() < self.done.capacity() {
+            self.done.push_back((self.read, tag));
+        }
+    }
+    /// Whether a frame is ready to read now.
+    fn ready(&self) -> bool {
+        match self.buffers.get(self.at) {
+            Some(buffer) => buffer.epoch == self.epoch,
+            None => !self.input.is_empty(),
+        }
+    }
+    /// Retire buffers read past that no loop group returns to.
+    fn retire(&mut self, retired: &mut Producer<Retired>) {
+        let keep = self.loop_start.unwrap_or(self.at);
+        let mut dropped = 0;
+        while dropped < keep && !retired.is_full() {
+            let buffer = self.buffers.pop_front().unwrap();
+            let result = retired.push(Retired::Samples(buffer.samples));
+            debug_assert!(result.is_ok());
+            dropped += 1;
+        }
+        self.at -= dropped;
+        if let Some(start) = self.loop_start.as_mut() {
+            *start -= dropped;
+        }
+    }
+}
+
+pub(crate) struct QueueVoice {
+    reader: Reader,
+    pub state: Arc<QueueState>,
+    converter: Converter,
+    frequency: u32,
+    /// Source frames played, in 32.32 fixed point.
+    phase: u64,
+    pub paused: bool,
+    /// Nothing was ready to play when the position reached the frames read.
+    starved: bool,
+    gain: [f32; 2],
+    target: [f32; 2],
+    gain_frames: u32,
+    /// Start phase and per-output-frame step of the last rendered chunk,
+    /// which time each completion in it.
+    chunk_phase: u64,
+    chunk_step: u64,
+}
+impl QueueVoice {
+    pub fn new(
+        frequency: u32,
+        channels: u16,
+        rate: u32,
+        gain: [f32; 2],
+    ) -> Result<(Box<Self>, QueueHandle), String> {
+        if !(1..=8).contains(&channels) {
+            return Err("invalid queue channel count".into());
+        }
+        let converter = Converter::new(frequency, rate)?;
+        let (input_tx, input) = channel(QUEUE_BUFFERS);
+        let state = Arc::new(QueueState::default());
+        let voice = Box::new(Self {
+            reader: Reader {
+                input,
+                buffers: VecDeque::with_capacity(QUEUE_BUFFERS * 2),
+                channels: usize::from(channels),
+                epoch: 0,
+                at: 0,
+                offset: 0,
+                loop_start: None,
+                loops: 0,
+                read: 0,
+                done: VecDeque::with_capacity(PENDING_DONE),
+            },
+            state: state.clone(),
+            converter,
+            frequency,
+            phase: 0,
+            paused: false,
+            starved: true,
+            gain,
+            target: gain,
+            gain_frames: 0,
+            chunk_phase: 0,
+            chunk_step: 0,
+        });
+        let handle = QueueHandle {
+            input: input_tx,
+            state,
+            epoch: 0,
+        };
+        Ok((voice, handle))
+    }
+    pub(crate) fn frequency(&self) -> u32 {
+        self.frequency
+    }
+    pub(crate) fn output_rate(&self) -> u32 {
+        self.converter.rate
+    }
+    pub(crate) fn prepare(&mut self, rate: u32, reset: bool) -> Result<(), String> {
+        if !self.converter.matches(self.frequency, rate) {
+            let converter = Converter::new(self.frequency, rate)?;
+            let _ = self.retune(self.frequency, converter);
+        } else if reset {
+            self.converter.reset();
+        }
+        Ok(())
+    }
+    pub(crate) fn retune(&mut self, frequency: u32, converter: Converter) -> Converter {
+        self.frequency = frequency;
+        std::mem::replace(&mut self.converter, converter)
+    }
+    pub fn set_gain(&mut self, gain: [f32; 2]) {
+        self.target = gain;
+        self.gain_frames = (self.converter.rate / 200).max(1);
+    }
+    /// Exit the current loop group at the end of the pass being played.
+    pub fn break_loop(&mut self) {
+        if self.reader.loop_start.is_some() {
+            self.reader.loops = 0;
+        }
+    }
+    /// Discard everything queued before epoch `epoch` and start it at zero.
+    pub fn flush(&mut self, epoch: u64, retired: &mut Producer<Retired>) {
+        let reader = &mut self.reader;
+        reader.epoch = epoch;
+        let stale = reader
+            .buffers
+            .iter()
+            .take_while(|buffer| buffer.epoch < epoch)
+            .count();
+        for _ in 0..stale {
+            let buffer = reader.buffers.pop_front().unwrap();
+            let result = retired.push(Retired::Samples(buffer.samples));
+            debug_assert!(result.is_ok());
+        }
+        while reader.buffers.len() < reader.buffers.capacity()
+            && let Some(buffer) = reader.input.pop()
+        {
+            if buffer.epoch < epoch {
+                let result = retired.push(Retired::Samples(buffer.samples));
+                debug_assert!(result.is_ok());
+            } else {
+                reader.buffers.push_back(buffer);
+            }
+        }
+        reader.at = 0;
+        reader.offset = 0;
+        reader.loop_start = None;
+        reader.loops = 0;
+        reader.read = 0;
+        reader.done.clear();
+        self.phase = 0;
+        self.paused = false;
+        self.starved = true;
+        self.converter.reset();
+    }
+    /// Playing with the position moving.
+    pub(crate) fn advancing(&self) -> bool {
+        !self.paused && !self.starved
+    }
+    pub fn active(&self) -> bool {
+        !self.paused && (self.reader.ready() || self.phase < self.reader.read << 32)
+    }
+    pub(crate) fn phase_q32(&self) -> u64 {
+        self.phase
+    }
+    /// Mix one block; returns the output frames the position moved over.
+    pub fn render(
+        &mut self,
+        out: &mut [f32],
+        channels: u16,
+        rate: u32,
+        retired: &mut Producer<Retired>,
+    ) -> usize {
+        let step = (u64::from(self.frequency) << 32) / u64::from(rate.max(1));
+        (self.chunk_phase, self.chunk_step) = (self.phase, step);
+        if self.paused || rate != self.converter.rate || channels == 0 {
+            // Paused, or waiting for a converter at the new output rate.
+            self.starved |= !self.paused;
+            return 0;
+        }
+        let native = rate == self.frequency;
+        let mut played = 0;
+        self.starved = false;
+        for output in out.chunks_exact_mut(usize::from(channels)) {
+            let sample = if native {
+                match self.reader.next() {
+                    Some(sample) => sample,
+                    None => {
+                        self.starved = true;
+                        break;
+                    }
+                }
+            } else {
+                let reader = &mut self.reader;
+                self.converter.next(|| reader.next().unwrap_or([0.0; 2]))
+            };
+            if self.gain_frames != 0 {
+                for (gain, target) in self.gain.iter_mut().zip(self.target) {
+                    *gain += (target - *gain) / self.gain_frames as f32;
+                }
+                self.gain_frames -= 1;
+            }
+            if channels == 1 {
+                output[0] += (sample[0] * self.gain[0] + sample[1] * self.gain[1]) * 0.5;
+            } else {
+                output[0] += sample[0] * self.gain[0];
+                output[1] += sample[1] * self.gain[1];
+            }
+            // The position moves over what was read, up to its last frame.
+            let read = self.reader.read << 32;
+            if native {
+                self.phase += step;
+                played += 1;
+            } else if self.phase < read {
+                self.phase = (self.phase + step).min(read);
+                played += 1;
+            } else {
+                self.starved = true;
+            }
+        }
+        self.reader.retire(retired);
+        played
+    }
+    /// Publish this block to the position map: `pts_us` and `step_us` time
+    /// its output frames, of which the position moved over `played`.
+    pub(crate) fn publish(
+        &self,
+        pts_us: f64,
+        step_us: f64,
+        frames: usize,
+        played: usize,
+        was_advancing: bool,
+        start_phase_q32: u64,
+    ) {
+        let start_ns = (pts_us * 1_000.0).round() as u64;
+        let advancing = self.advancing();
+        let epoch = self.reader.epoch;
+        let end_ns = if advancing {
+            ((pts_us + frames as f64 * step_us) * 1_000.0).round() as u64
+        } else if was_advancing {
+            ((pts_us + played as f64 * step_us) * 1_000.0).round() as u64
+        } else {
+            self.state.map.last_end_ns(epoch).unwrap_or(start_ns)
+        };
+        let anchor = Anchor {
+            generation: epoch,
+            publish_epoch: 1,
+            start_ns,
+            start_phase_q32,
+            pts_ns: end_ns,
+            phase_q32: self.phase,
+            frequency: self.frequency,
+            playing: advancing,
+        };
+        let sequence = &self.state.sequence;
+        sequence.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
+        if was_advancing && !advancing {
+            // Playing up to where it stopped, then stopped.
+            self.state.map.extend(
+                Anchor {
+                    playing: true,
+                    ..anchor
+                },
+                start_ns,
+            );
+            self.state.map.extend(
+                Anchor {
+                    start_phase_q32: anchor.phase_q32,
+                    ..anchor
+                },
+                end_ns,
+            );
+        } else {
+            self.state.map.extend(anchor, start_ns);
+        }
+        sequence.fetch_add(1, Ordering::Release);
+    }
+    /// Send the completions the position passed in the last block, each
+    /// with the device time it passed them. A full event queue keeps the
+    /// rest for a later block.
+    pub(crate) fn completions(
+        &mut self,
+        pts_us: f64,
+        step_us: f64,
+        mut send: impl FnMut(u64, u32, u64) -> bool,
+    ) {
+        while let Some(&(end, tag)) = self.reader.done.front() {
+            if end << 32 > self.phase {
+                return;
+            }
+            let frames =
+                ((end << 32).saturating_sub(self.chunk_phase)).div_ceil(self.chunk_step.max(1));
+            let due_us = (pts_us + frames as f64 * step_us).ceil() as u64;
+            if !send(self.reader.epoch, tag, due_us) {
+                return;
+            }
+            self.reader.done.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(first: u32, frames: u32) -> QueueBuffer {
+        let samples = (first..first + frames)
+            .flat_map(|frame| [frame as f32, frame as f32])
+            .collect();
+        QueueBuffer::new(samples, first, false, false, 0)
+    }
+    fn render(voice: &mut QueueVoice, retired: &mut Producer<Retired>, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0; frames * 2];
+        voice.render(&mut out, 2, 48_000, retired);
+        out.chunks(2).map(|frame| frame[0]).collect()
+    }
+
+    #[test]
+    fn a_loop_group_repeats_whole_and_completes_its_buffers_in_order_once() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        let mut begin = buffer(1, 3);
+        begin.begin_loop = true;
+        begin.loops = 3;
+        let mut end = buffer(4, 2);
+        end.end_loop = true;
+        handle.push(begin).ok().unwrap();
+        handle.push(end).ok().unwrap();
+        handle.push(buffer(10, 2)).ok().unwrap();
+        let out = render(&mut voice, &mut retired, 20);
+        let expected: Vec<f32> = [1., 2., 3., 4., 5.]
+            .repeat(3)
+            .into_iter()
+            .chain([10., 11.])
+            .chain([0.0; 3])
+            .collect();
+        assert_eq!(out, expected);
+        let mut done = Vec::new();
+        voice.completions(0.0, 1.0, |_, tag, due| {
+            done.push((tag, due));
+            true
+        });
+        assert_eq!(done, [(1, 15), (4, 15), (10, 17)]);
+    }
+
+    #[test]
+    fn a_loop_break_ends_the_group_after_the_pass_being_played() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        let mut looped = buffer(1, 4);
+        looped.begin_loop = true;
+        looped.end_loop = true;
+        looped.loops = u32::MAX;
+        handle.push(looped).ok().unwrap();
+        handle.push(buffer(10, 1)).ok().unwrap();
+        assert_eq!(
+            render(&mut voice, &mut retired, 6),
+            [1., 2., 3., 4., 1., 2.]
+        );
+        voice.break_loop();
+        assert_eq!(render(&mut voice, &mut retired, 4), [3., 4., 10., 0.]);
+    }
+
+    #[test]
+    fn a_starved_queue_holds_its_position_and_plays_the_next_buffer_whole() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        handle.push(buffer(1, 2)).ok().unwrap();
+        assert_eq!(render(&mut voice, &mut retired, 4), [1., 2., 0., 0.]);
+        assert!(!voice.advancing());
+        assert_eq!(voice.phase_q32() >> 32, 2);
+        handle.push(buffer(3, 2)).ok().unwrap();
+        assert_eq!(render(&mut voice, &mut retired, 3), [3., 4., 0.]);
+        assert_eq!(voice.phase_q32() >> 32, 4);
+    }
+
+    #[test]
+    fn a_resampled_queue_reaches_the_end_of_its_last_buffer() {
+        // 8 kHz on 44.1 kHz: the per-frame step does not divide a frame.
+        let (mut voice, mut handle) = QueueVoice::new(8_000, 2, 44_100, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        handle.push(buffer(1, 800)).ok().unwrap();
+        let mut out = vec![0.0; 512 * 2];
+        let mut done = Vec::new();
+        for _ in 0..12 {
+            voice.render(&mut out, 2, 44_100, &mut retired);
+            voice.completions(0.0, 1.0, |_, tag, _| {
+                done.push(tag);
+                true
+            });
+        }
+        assert_eq!(voice.phase_q32() >> 32, 800);
+        assert_eq!(done, [1]);
+        assert!(!voice.active());
+    }
+
+    #[test]
+    fn a_flush_discards_what_was_queued_before_it() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        handle.push(buffer(1, 4)).ok().unwrap();
+        assert_eq!(render(&mut voice, &mut retired, 2), [1., 2.]);
+        handle.push(buffer(5, 2)).ok().unwrap();
+        let epoch = handle.next_epoch();
+        handle.push(buffer(20, 2)).ok().unwrap();
+        // The new buffer waits until the mixer takes the reset.
+        assert_eq!(render(&mut voice, &mut retired, 3), [3., 4., 5.]);
+        assert_eq!(render(&mut voice, &mut retired, 2), [6., 0.]);
+        voice.flush(epoch, &mut retired);
+        assert_eq!(render(&mut voice, &mut retired, 3), [20., 21., 0.]);
+        assert_eq!(voice.phase_q32() >> 32, 2);
+    }
+}

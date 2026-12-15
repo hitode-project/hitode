@@ -334,7 +334,7 @@ fn same_dac_format_reacquisition_preserves_ring_and_owned_samples() {
                     .into_iter()
                     .filter_map(|event| match event {
                         AudioEvent::Notification { event, due_us, .. } => Some((event, due_us)),
-                        AudioEvent::Released { .. } => None,
+                        AudioEvent::Released { .. } | AudioEvent::Done { .. } => None,
                     })
                     .collect();
                 assert_eq!(stream.metrics().missing_output_frames, 0);
