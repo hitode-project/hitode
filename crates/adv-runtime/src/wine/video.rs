@@ -637,7 +637,7 @@ fn copy_requested(
     env: &mut Env<'_>,
     writer: GuestWriter,
     buffer: u32,
-    scratch: Vec<u8>,
+    mut scratch: Vec<u8>,
 ) -> Outcome {
     let release = writer.release.load(Ordering::Acquire);
     let progress = *writer.shared.progress.lock().unwrap();
