@@ -650,17 +650,11 @@ struct Control {
     events: Consumer<AudioEvent>,
     retired: Consumer<Retired>,
     backlog: VecDeque<Stamped>,
-    formats: BTreeMap<u64, Owned>,
-    rings: BTreeMap<u64, (u32, u32)>,
-    /// Each ring's queue of Locks, Unlocks and rate changes, and the items
-    /// handed over.
-    ring_items: BTreeMap<u64, (Producer<Handed>, u64)>,
-    /// Each ring, queue and timed stream's gain.
-    gains: BTreeMap<u64, Arc<SourceShared>>,
+    /// Every source in the mixer.
+    sources: BTreeMap<u64, Entry>,
     /// Commands sent so far.
     sent: u64,
-    /// Each source's slot in the mixer, and the free slots.
-    slots: BTreeMap<u64, usize>,
+    /// The mixer's free slots.
     free: BTreeSet<usize>,
     /// Slots of sources handed something outside the command queue.
     touches: Producer<usize>,
@@ -673,15 +667,24 @@ struct Control {
 }
 impl Control {
     #[allow(clippy::result_large_err)] // SPSC transfers inline commands.
-    fn enqueue(&mut self, command: Command, pending: &AtomicU64) -> Result<(), Command> {
+    fn enqueue(
+        &mut self,
+        command: Command,
+        slot: Option<usize>,
+        pending: &AtomicU64,
+    ) -> Result<(), Command> {
         if !self.backlog.is_empty() && self.backlog.len() == self.backlog.capacity() {
             return Err(command);
         }
-        let source = command.source();
-        let items = source
-            .and_then(|source| self.ring_items.get(&source))
-            .map_or(0, |(_, handed)| *handed);
-        let slot = source.and_then(|source| self.slots.get(&source).copied());
+        let entry = command
+            .source()
+            .and_then(|source| self.sources.get(&source));
+        let items = entry.map_or(0, |entry| match entry.kind {
+            Kind::Ring { handed, .. } => handed,
+            _ => 0,
+        });
+        // An insertion goes to the slot its source was given.
+        let slot = slot.or_else(|| entry.map(|entry| entry.slot));
         let stamped = Stamped {
             command,
             slot,
@@ -698,19 +701,49 @@ impl Control {
     }
     /// Tell the mixer to look at `source`, once until it does.
     fn touch(&mut self, source: u64, overflow: &AtomicBool) {
-        if let (Some(&slot), Some(shared)) = (self.slots.get(&source), self.gains.get(&source))
+        if let Some(entry) = self.sources.get(&source)
+            && let Some(shared) = entry.kind.gain()
             && !shared.touched.swap(true, Ordering::AcqRel)
-            && self.touches.push(slot).is_err()
+            && self.touches.push(entry.slot).is_err()
         {
             overflow.store(true, Ordering::Release);
         }
     }
 }
-/// The execution thread's end of a timed stream.
-struct Owned {
+/// The execution thread's record of a source in the mixer: its slot, the
+/// rate its converter takes, and its own ends of what it is handed.
+struct Entry {
+    slot: usize,
     frequency: u32,
-    state: Arc<SourceState>,
-    input: Producer<OwnedItem>,
+    kind: Kind,
+}
+enum Kind {
+    /// A ring, its frame size, and its queue of Locks, Unlocks and rate
+    /// changes with the count of items handed over.
+    Ring {
+        align: u32,
+        items: Producer<Handed>,
+        handed: u64,
+        gain: Arc<SourceShared>,
+    },
+    Queue {
+        gain: Arc<SourceShared>,
+    },
+    /// A timed stream and its queue of PCM, pauses, rate changes and end.
+    Owned {
+        state: Arc<SourceState>,
+        input: Producer<OwnedItem>,
+        gain: Arc<SourceShared>,
+    },
+    XAudio,
+}
+impl Kind {
+    fn gain(&self) -> Option<&Arc<SourceShared>> {
+        match self {
+            Kind::Ring { gain, .. } | Kind::Queue { gain } | Kind::Owned { gain, .. } => Some(gain),
+            Kind::XAudio => None,
+        }
+    }
 }
 /// Clone only within the execution thread. The SPSC endpoint itself is never cloned.
 #[derive(Clone)]
@@ -783,14 +816,10 @@ impl AudioControl {
                 events: events_rx,
                 retired: retired_rx,
                 backlog: VecDeque::with_capacity(4096),
-                formats: BTreeMap::new(),
-                ring_items: BTreeMap::new(),
-                gains: BTreeMap::new(),
+                sources: BTreeMap::new(),
                 sent: 0,
-                slots: BTreeMap::new(),
                 free: (0..INITIAL_SOURCES).collect(),
                 touches: touches_tx,
-                rings: BTreeMap::new(),
                 voice_capacity: INITIAL_SOURCES,
                 output_rate: 44100,
                 pending_events: VecDeque::new(),
@@ -811,13 +840,16 @@ impl AudioControl {
         self.try_send(command).is_ok()
     }
     /// Insert `voice` in its source's slot, or else the lowest free one,
-    /// doubling the slots when none is free.
-    fn insert_voice(&self, voice: Voice) -> Result<(), Voice> {
+    /// doubling the slots when none is free, and record it as `kind`
+    /// converting from `frequency`.
+    fn insert_voice(&self, voice: Voice, frequency: u32, kind: Kind) -> Result<(), Voice> {
         let source = voice.source();
-        let mut local = self.local.borrow_mut();
+        let local = self.local.borrow_mut();
         let capacity = local.voice_capacity;
-        let existing = local.slots.get(&source).copied();
-        let slot = existing
+        let slot = local
+            .sources
+            .get(&source)
+            .map(|entry| entry.slot)
             .or_else(|| local.free.first().copied())
             .unwrap_or(capacity);
         let grows = slot == capacity;
@@ -825,12 +857,8 @@ impl AudioControl {
             slots: (0..capacity * 2).map(|_| None).collect(),
             live: vec![0; capacity * 2 / 64],
         });
-        local.slots.insert(source, slot);
         drop(local);
-        if let Err(command) = self.try_send(Command::Insert(voice, growth)) {
-            if existing.is_none() {
-                self.local.borrow_mut().slots.remove(&source);
-            }
+        if let Err(command) = self.try_send_to(Command::Insert(voice, growth), Some(slot)) {
             let Command::Insert(voice, _) = command else {
                 unreachable!("source insertion command")
             };
@@ -842,23 +870,37 @@ impl AudioControl {
             local.free.extend(capacity + 1..capacity * 2);
             local.voice_capacity *= 2;
         }
+        local.sources.insert(
+            source,
+            Entry {
+                slot,
+                frequency,
+                kind,
+            },
+        );
         Ok(())
     }
-    /// After a removal was sent: a later insertion may take its slot.
-    fn free_slot(local: &mut Control, source: u64) {
-        if let Some(slot) = local.slots.remove(&source) {
-            local.free.insert(slot);
+    /// After a removal was sent: forget the source; a later insertion may
+    /// take its slot.
+    fn forget(local: &mut Control, source: u64) {
+        if let Some(entry) = local.sources.remove(&source) {
+            local.free.insert(entry.slot);
         }
     }
     #[allow(clippy::result_large_err)] // SPSC transfers inline commands without allocating an envelope.
     fn try_send(&self, command: Command) -> Result<(), Command> {
+        self.try_send_to(command, None)
+    }
+    /// Send `command`, to `slot` when it inserts a source.
+    #[allow(clippy::result_large_err)]
+    fn try_send_to(&self, command: Command, slot: Option<usize>) -> Result<(), Command> {
         // Source admission has already serviced the lane. Preserve its checked slot.
         if !matches!(command, Command::Insert(..)) {
             self.maintain();
         }
         self.local
             .borrow_mut()
-            .enqueue(command, &self.stream.shared.pending_commands)?;
+            .enqueue(command, slot, &self.stream.shared.pending_commands)?;
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
@@ -928,16 +970,13 @@ impl AudioControl {
             && shared.prepare_pending.swap(false, Ordering::AcqRel)
         {
             let source = shared.prepare_source.load(Ordering::Relaxed);
-            let frequency = local
-                .rings
-                .get(&source)
-                .map(|(frequency, _)| *frequency)
-                .or_else(|| local.formats.get(&source).map(|owned| owned.frequency));
+            let frequency = local.sources.get(&source).map(|entry| entry.frequency);
             if let Some(frequency) = frequency
                 && let Ok(converter) = Converter::new(frequency, rate)
             {
                 let _ = local.enqueue(
                     Command::Prepare(source, converter),
+                    None,
                     &shared.pending_commands,
                 );
             }
@@ -985,13 +1024,15 @@ impl AudioControl {
             let mut local = self.local.borrow_mut();
             local.retired_owners.insert(owner);
             local.pending_events.retain(|event| event.owner() != owner);
-            local
-                .rings
-                .keys()
-                .chain(local.formats.keys())
-                .copied()
-                .filter(|source| (source >> 32) as u32 == owner)
-                .collect()
+            // Buffers first, then timed streams, each by source.
+            let mut sources: Vec<(bool, u64)> = local
+                .sources
+                .iter()
+                .filter(|(source, _)| (*source >> 32) as u32 == owner)
+                .map(|(&source, entry)| (matches!(entry.kind, Kind::Owned { .. }), source))
+                .collect();
+            sources.sort_unstable();
+            sources.into_iter().map(|(_, source)| source).collect()
         };
         let mut complete = true;
         for source in sources {
@@ -1115,24 +1156,24 @@ impl AudioControl {
         let (items, input) = channel(RING_ITEMS);
         voice.attach_items(input);
         let state = Arc::new(RingState::default());
-        let (follower, shared) = GainFollower::new();
-        if self
-            .insert_voice(Voice::Ring {
-                source,
-                voice,
-                state: state.clone(),
-                generation: 0,
-                publish_epoch: 1,
-                gain: follower,
-            })
-            .is_err()
-        {
+        let (follower, gain) = GainFollower::new();
+        let ring = Voice::Ring {
+            source,
+            voice,
+            state: state.clone(),
+            generation: 0,
+            publish_epoch: 1,
+            gain: follower,
+        };
+        let kind = Kind::Ring {
+            align,
+            items,
+            handed: 0,
+            gain,
+        };
+        if self.insert_voice(ring, frequency, kind).is_err() {
             return Err("audio command limit".into());
         }
-        let mut local = self.local.borrow_mut();
-        local.rings.insert(source, (frequency, align));
-        local.ring_items.insert(source, (items, 0));
-        local.gains.insert(source, shared);
         Ok(state)
     }
     pub fn play_ring(&self, source: u64, looping: bool, generation: u64) -> bool {
@@ -1172,7 +1213,14 @@ impl AudioControl {
         self.send(Command::Position(source, position, generation))
     }
     pub fn written(&self, source: u64, offset: u32, len: u32) -> bool {
-        if let Some(&(_, align)) = self.local.borrow().rings.get(&source) {
+        let align = match self.local.borrow().sources.get(&source) {
+            Some(Entry {
+                kind: Kind::Ring { align, .. },
+                ..
+            }) => Some(*align),
+            _ => None,
+        };
+        if let Some(align) = align {
             self.stream
                 .shared
                 .counters
@@ -1222,7 +1270,13 @@ impl AudioControl {
         let pending = &self.stream.shared.pending_commands;
         let mut local = self.local.borrow_mut();
         let after = local.sent;
-        let (items, handed) = local.ring_items.get_mut(&source)?;
+        let Some(Entry {
+            kind: Kind::Ring { items, handed, .. },
+            ..
+        }) = local.sources.get_mut(&source)
+        else {
+            return None;
+        };
         pending.fetch_add(1, Ordering::Release);
         if items.push(Handed { after, item }).is_err() {
             pending.fetch_sub(1, Ordering::Release);
@@ -1244,7 +1298,7 @@ impl AudioControl {
     /// same playback generation. A refused change leaves the rate.
     pub fn set_frequency(&self, source: u64, frequency: u32) -> Result<(), String> {
         let converter = Converter::new(frequency, self.stream.shared.rate.load(Ordering::Acquire))?;
-        let handed = if self.local.borrow().formats.contains_key(&source) {
+        let handed = if self.owned(source) {
             self.hand_over(source, OwnedItem::Retune(frequency, converter))
                 .is_ok()
         } else {
@@ -1254,11 +1308,8 @@ impl AudioControl {
         if !handed {
             return Err("audio command limit".into());
         }
-        let mut local = self.local.borrow_mut();
-        if let Some(rate) = local.rings.get_mut(&source) {
-            rate.0 = frequency;
-        } else if let Some(owned) = local.formats.get_mut(&source) {
-            owned.frequency = frequency;
+        if let Some(entry) = self.local.borrow_mut().sources.get_mut(&source) {
+            entry.frequency = frequency;
         }
         Ok(())
     }
@@ -1270,7 +1321,11 @@ impl AudioControl {
     pub fn set_stereo_gain(&self, source: u64, gain: [f32; 2]) {
         let mut local = self.local.borrow_mut();
         let sent = local.sent;
-        if let Some(shared) = local.gains.get(&source) {
+        if let Some(shared) = local
+            .sources
+            .get(&source)
+            .and_then(|entry| entry.kind.gain())
+        {
             shared.set(gain, sent);
             local.touch(source, &self.stream.shared.touch_overflow);
         }
@@ -1295,20 +1350,18 @@ impl AudioControl {
         }
         let rate = self.stream.shared.rate.load(Ordering::Acquire);
         let (voice, handle) = QueueVoice::new(frequency, channels, rate, gain)?;
-        let (follower, shared) = GainFollower::new();
+        let (follower, gain) = GainFollower::new();
+        let queue = Voice::Queue {
+            source,
+            voice,
+            gain: follower,
+        };
         if self
-            .insert_voice(Voice::Queue {
-                source,
-                voice,
-                gain: follower,
-            })
+            .insert_voice(queue, frequency, Kind::Queue { gain })
             .is_err()
         {
             return Err("audio command limit".into());
         }
-        let mut local = self.local.borrow_mut();
-        local.rings.insert(source, (frequency, 0));
-        local.gains.insert(source, shared);
         Ok(handle)
     }
     /// Discard everything `queue` holds; its position restarts at zero.
@@ -1328,19 +1381,30 @@ impl AudioControl {
     /// Pause or resume the timed stream `source`; there is nothing to pause
     /// once it is gone.
     pub fn pause_pcm(&self, source: u64, paused: bool, _guest_us: u64) -> bool {
-        !self.local.borrow().formats.contains_key(&source)
-            || self.hand_over(source, OwnedItem::Pause(paused)).is_ok()
+        !self.owned(source) || self.hand_over(source, OwnedItem::Pause(paused)).is_ok()
     }
     /// All queued PCM has been consumed by the mixer.
     pub fn pcm_drained(&self, source: u64) -> bool {
-        self.local
-            .borrow()
-            .formats
-            .get(&source)
-            .is_none_or(|owned| owned.state.queued_blocks.load(Ordering::Acquire) == 0)
+        match self.local.borrow().sources.get(&source) {
+            Some(Entry {
+                kind: Kind::Owned { state, .. },
+                ..
+            }) => state.queued_blocks.load(Ordering::Acquire) == 0,
+            _ => true,
+        }
+    }
+    /// Whether `source` is a timed stream.
+    fn owned(&self, source: u64) -> bool {
+        matches!(
+            self.local.borrow().sources.get(&source),
+            Some(Entry {
+                kind: Kind::Owned { .. },
+                ..
+            })
+        )
     }
     pub fn end_pcm(&self, source: u64) -> bool {
-        if !self.local.borrow().formats.contains_key(&source) {
+        if !self.owned(source) {
             return true;
         }
         self.hand_over(source, OwnedItem::End).is_ok()
@@ -1351,9 +1415,12 @@ impl AudioControl {
         self.maintain();
         let pending = &self.stream.shared.pending_commands;
         pending.fetch_add(1, Ordering::Release);
-        let result = match self.local.borrow_mut().formats.get_mut(&source) {
-            Some(owned) => owned.input.push(item),
-            None => Err(item),
+        let result = match self.local.borrow_mut().sources.get_mut(&source) {
+            Some(Entry {
+                kind: Kind::Owned { input, .. },
+                ..
+            }) => input.push(item),
+            _ => Err(item),
         };
         if result.is_err() {
             pending.fetch_sub(1, Ordering::Release);
@@ -1371,11 +1438,7 @@ impl AudioControl {
         if !self.send(Command::Remove(source)) {
             return false;
         }
-        let mut local = self.local.borrow_mut();
-        local.formats.remove(&source);
-        local.gains.remove(&source);
-        Self::free_slot(&mut local, source);
-        drop(local);
+        Self::forget(&mut self.local.borrow_mut(), source);
         self.stream
             .shared
             .counters
@@ -1387,12 +1450,7 @@ impl AudioControl {
         if !self.send(Command::Remove(source)) {
             return false;
         }
-        let mut local = self.local.borrow_mut();
-        local.formats.remove(&source);
-        local.rings.remove(&source);
-        local.ring_items.remove(&source);
-        local.gains.remove(&source);
-        Self::free_slot(&mut local, source);
+        Self::forget(&mut self.local.borrow_mut(), source);
         true
     }
     pub fn output_rate(&self) -> u32 {
@@ -1400,11 +1458,8 @@ impl AudioControl {
     }
     pub fn add_xaudio(&self, source: u64, graph: Box<crate::xaudio2::Graph>) -> bool {
         self.maintain();
-        if self.insert_voice(Voice::XAudio { source, graph }).is_err() {
-            return false;
-        }
-        self.local.borrow_mut().rings.insert(source, (0, 0));
-        true
+        self.insert_voice(Voice::XAudio { source, graph }, 0, Kind::XAudio)
+            .is_ok()
     }
     pub fn push_pcm(&self, block: PcmBlock) -> Result<(), PcmBlock> {
         self.push_pcm_inner(block, false)
@@ -1450,12 +1505,14 @@ impl AudioControl {
             .max(0) as u64;
         }
         let source = block.stream_id;
-        let existing = self
-            .local
-            .borrow()
-            .formats
-            .get(&source)
-            .map(|owned| (owned.frequency, owned.state.clone()));
+        let existing = match self.local.borrow().sources.get(&source) {
+            Some(Entry {
+                frequency,
+                kind: Kind::Owned { state, .. },
+                ..
+            }) => Some((*frequency, state.clone())),
+            _ => None,
+        };
         let queue_us;
         if let Some((frequency, state)) = existing {
             if frequency != block.sample_rate
@@ -1491,27 +1548,18 @@ impl AudioControl {
             voice.lead.refill(refill_us);
             self.maintain();
             let (follower, gain) = GainFollower::new();
-            if let Err(voice) = self.insert_voice(Voice::Owned {
+            let owned = Voice::Owned {
                 source,
                 voice,
                 gain: follower,
-            }) {
+            };
+            let kind = Kind::Owned { state, input, gain };
+            if let Err(voice) = self.insert_voice(owned, frequency, kind) {
                 let Voice::Owned { mut voice, .. } = voice else {
                     unreachable!("owned PCM source")
                 };
                 return Err(voice.take_initial());
             }
-            let mut local = self.local.borrow_mut();
-            local.formats.insert(
-                source,
-                Owned {
-                    frequency,
-                    state,
-                    input,
-                },
-            );
-            local.gains.insert(source, gain);
-            drop(local);
             self.stream
                 .shared
                 .counters
@@ -2672,7 +2720,7 @@ mod tests {
         assert!(control.end_pcm(1));
         assert!(!control.flush_pcm(1));
         assert!(!control.remove_pcm(1));
-        assert!(control.local.borrow().formats.contains_key(&1));
+        assert!(control.owned(1));
         let Voice::Owned { voice, .. } = reader.engine.voices[0].as_ref().unwrap() else {
             panic!("PCM")
         };
@@ -2685,7 +2733,7 @@ mod tests {
         assert!(control.flush_pcm(1));
         reader.read(&mut [], 0);
         assert!(reader.engine.voices.iter().all(Option::is_none));
-        assert!(!control.local.borrow().formats.contains_key(&1));
+        assert!(!control.owned(1));
         assert_eq!(control.stream().metrics().ends, 1);
         assert_eq!(control.stream().metrics().flushes, 1);
         assert!(
