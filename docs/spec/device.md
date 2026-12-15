@@ -224,6 +224,7 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 
 **Rule**: Owned PCM clock conversion MUST use guest and device readings from the same synchronization point. Decode duration MUST NOT shift a continuous audio stream's presentation timestamps. Queue-depth metrics MUST measure total queued duration per stream.
 A stream's PCM, pause and end MUST reach the mixer in the order handed over, outside the shared command queue.
+Timed streams, MIDI stream events and DirectMusic reference times MUST map onto device time through one offset each. The offset MUST change only when the clocks drift apart past the mixer's splice tolerance.
 **Verification**: Test
 
 ## Fonts

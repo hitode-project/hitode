@@ -203,9 +203,48 @@ impl PlaybackClock {
     }
 }
 
+/// How far a producer's clock may drift from device time before its stream
+/// takes a new offset; the mixer splices timed stream blocks this close.
+pub const DRIFT_US: i64 = 2_000;
+
+/// Maps a producer's own clock (guest time, a MIDI stream's due times, a
+/// DirectMusic reference clock) onto device time. The offset between them is
+/// taken once and kept while the two clocks agree within `DRIFT_US`, so the
+/// times a stream hands over do not carry the jitter of each reading.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Anchor {
+    offset: Option<i64>,
+}
+
+impl Anchor {
+    /// The device time of `at` on the producer clock, which reads `now`
+    /// while the device reads `device_now`.
+    pub fn device_time(&mut self, at: u64, now: u64, device_now: u64) -> u64 {
+        let current = device_now as i64 - now as i64;
+        let offset = match self.offset {
+            Some(offset) if (offset - current).abs() <= DRIFT_US => offset,
+            _ => *self.offset.insert(current),
+        };
+        (at as i64 + offset).max(0) as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_anchor_keeps_its_offset_until_the_clocks_drift_apart() {
+        let mut anchor = Anchor::default();
+        assert_eq!(anchor.device_time(1_000, 1_000, 5_000), 5_000);
+        // Reading jitter within the drift bound keeps the first offset.
+        assert_eq!(anchor.device_time(3_000, 2_000, 7_900), 7_000);
+        assert_eq!(anchor.device_time(3_000, 2_000, 4_100), 7_000);
+        // A clock that fell behind past it takes the new offset.
+        assert_eq!(anchor.device_time(3_000, 2_000, 8_100), 9_100);
+        assert_eq!(anchor.device_time(0, 2_000, 0), 0);
+    }
+
     #[test]
     fn explicit_session_pause_freezes_device_time_without_an_idle_gap_jump() {
         let clock = PlaybackClock::new(true);

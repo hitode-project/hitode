@@ -13,6 +13,7 @@ use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_device::{
     AudioControl,
+    clock::Anchor,
     midi::{MidiEvent, SAMPLE_RATE, SoftLimiter, Synth as MidiSynth},
     mixer::PcmBlock,
 };
@@ -294,6 +295,8 @@ struct Synth {
     origin_us: u64,
     frames: u64,
     clock_anchor: Option<(u64, i64)>,
+    /// Maps master clock reference times onto device time.
+    anchor: Anchor,
     limiter: SoftLimiter,
     pending_pcm: Option<PcmBlock>,
     pushed_gain: Option<f32>,
@@ -941,6 +944,7 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
             origin_us: 0,
             frames: 0,
             clock_anchor: None,
+            anchor: Anchor::default(),
             limiter: SoftLimiter::new(),
             pending_pcm: None,
             pushed_gain: None,
@@ -1179,6 +1183,7 @@ fn synth_close(env: &mut Env<'_>, base: u32) -> Outcome {
         synth.group_slots.clear();
         synth.synths.clear();
         synth.clock_anchor = None;
+        synth.anchor = Anchor::default();
         synth.pending_pcm = None;
         synth.pushed_gain = None;
         synth.limiter.reset();
@@ -1348,8 +1353,18 @@ fn enqueue_buffer(
         } else {
             rt.saturating_add(rt_delta)
         };
-        let delta_100ns = event_rt.saturating_sub(now_rt).max(0) as u64;
-        let target_us = now_us.saturating_add(delta_100ns / 10);
+        let target_us = if rt == 0 {
+            now_us.saturating_add(rt_delta.max(0) as u64 / 10)
+        } else {
+            synth
+                .anchor
+                .device_time(
+                    event_rt.max(0) as u64 / 10,
+                    now_rt.max(0) as u64 / 10,
+                    now_us,
+                )
+                .max(now_us)
+        };
         if flags & DMUS_EVENT_STRUCTURED != 0 {
             let mut packed = 0u32;
             for (i, &b) in payload.iter().take(4).enumerate() {
@@ -1447,6 +1462,7 @@ fn synth_set_master_clock(env: &mut Env<'_>, base: u32, clock: u32) -> Outcome {
         let old = synth.master_clock;
         synth.master_clock = clock;
         synth.clock_anchor = None;
+        synth.anchor = Anchor::default();
         let sink = synth.sink;
         let is_native = state.sinks.contains_key(&sink);
         (old, sink, is_native)
@@ -1518,6 +1534,7 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
         synth.origin_us = now + LEAD_US;
         synth.frames = 0;
         synth.clock_anchor = None;
+        synth.anchor = Anchor::default();
         synth.pending_pcm = None;
         synth.pushed_gain = None;
         synth.limiter.reset();
@@ -1527,6 +1544,7 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
         synth.active = false;
         synth.events.clear();
         synth.clock_anchor = None;
+        synth.anchor = Anchor::default();
         synth.pending_pcm = None;
         synth.pushed_gain = None;
         synth.limiter.reset();

@@ -2,7 +2,7 @@
 //! thread; the callback exclusively owns Engine. Resource retirement goes back
 //! through a second SPSC queue, so the callback never destroys heap buffers.
 use crate::{
-    clock::PlaybackClock,
+    clock::{Anchor, PlaybackClock},
     lane::{self, Sender, lane},
     mixer::{PcmBlock, PcmMetrics},
     owned::{OwnedItem, OwnedVoice},
@@ -595,6 +595,8 @@ enum Kind {
         state: Arc<SourceState>,
         input: Sender<OwnedItem>,
         gain: Arc<SourceShared>,
+        /// Maps its guest timestamps onto device time.
+        anchor: Anchor,
     },
     XAudio,
 }
@@ -1358,23 +1360,27 @@ impl AudioControl {
         if duration > 2_000_000 {
             return Err(block);
         }
-        let guest_now = self.local.borrow().guest_us;
+        let (guest_now, device_now) = {
+            let local = self.local.borrow();
+            (local.guest_us, local.device_us)
+        };
         let refill_us = self.stream.shared.clock.now_us(guest_now);
-        if !device_pts && self.stream.shared.clock.device_allowed() {
-            // Both sides of the clock translation were sampled by sync_clock.
-            // Sampling only device time here would add producer work to each PTS.
-            block.guest_pts_us = (i128::from(self.local.borrow().device_us)
-                + i128::from(block.guest_pts_us)
-                - i128::from(guest_now))
-            .max(0) as u64;
-        }
+        // Both sides of the clock translation were sampled by sync_clock.
+        // Sampling only device time here would add producer work to each PTS.
+        let translate = !device_pts && self.stream.shared.clock.device_allowed();
         let source = block.stream_id;
-        let existing = match self.local.borrow().sources.get(&source) {
+        let existing = match self.local.borrow_mut().sources.get_mut(&source) {
             Some(Entry {
                 frequency,
-                kind: Kind::Owned { state, .. },
+                kind: Kind::Owned { state, anchor, .. },
                 ..
-            }) => Some((*frequency, state.clone())),
+            }) => {
+                if translate {
+                    block.guest_pts_us =
+                        anchor.device_time(block.guest_pts_us, guest_now, device_now);
+                }
+                Some((*frequency, state.clone()))
+            }
             _ => None,
         };
         let queue_us;
@@ -1396,6 +1402,10 @@ impl AudioControl {
                 return Err(block);
             }
         } else {
+            let mut anchor = Anchor::default();
+            if translate {
+                block.guest_pts_us = anchor.device_time(block.guest_pts_us, guest_now, device_now);
+            }
             let frequency = block.sample_rate;
             queue_us = duration;
             let state = Arc::new(SourceState::default());
@@ -1417,7 +1427,12 @@ impl AudioControl {
                 voice,
                 gain: follower,
             };
-            let kind = Kind::Owned { state, input, gain };
+            let kind = Kind::Owned {
+                state,
+                input,
+                gain,
+                anchor,
+            };
             if let Err(voice) = self.insert_voice(owned, frequency, kind) {
                 let Voice::Owned { mut voice, .. } = voice else {
                     unreachable!("owned PCM source")

@@ -1,6 +1,7 @@
 //! WinMM output messages over the device synthesizer. The session pumps
 //! rendering on host time; Wine retains handle mapping and callback delivery.
 use super::*;
+use adv_device::clock::Anchor;
 use adv_device::midi::{MidiEvent, SAMPLE_RATE};
 
 const SOURCE: u32 = 0x4000_0000;
@@ -25,6 +26,8 @@ struct Midi {
     staged: Vec<f32>,
     staged_first_frame: u64,
     pending: Option<adv_device::mixer::PcmBlock>,
+    /// Maps a stream's guest due times onto device time.
+    anchor: Anchor,
 }
 impl Default for Midi {
     fn default() -> Self {
@@ -39,6 +42,7 @@ impl Default for Midi {
             staged: Vec::new(),
             staged_first_frame: 0,
             pending: None,
+            anchor: Anchor::default(),
         }
     }
 }
@@ -146,6 +150,7 @@ fn message(
         midi.staged_first_frame = 0;
         midi.pending = None;
         midi.pushed_volume = None;
+        midi.anchor = Anchor::default();
         midi.open = Some(open);
         midi.running = 0;
         return Ok((
@@ -432,8 +437,12 @@ pub fn native_event(env: &mut Env<'_>, at: u64, event: MidiEvent) -> Result<(), 
     let audio = env.ext.get::<AudioControl>().clone();
     let guest_now = env.sys.clock.now_us();
     audio.sync_clock(guest_now);
-    let at_device =
-        (i128::from(audio.device_time_us()) + i128::from(at) - i128::from(guest_now)).max(0) as u64;
+    let device_now = audio.device_time_us();
+    let at_device = env
+        .ext
+        .get_mut::<Midi>()
+        .anchor
+        .device_time(at, guest_now, device_now);
     render_until(env, at_device + LEAD_US, false)?;
     env.ext
         .get_mut::<Midi>()

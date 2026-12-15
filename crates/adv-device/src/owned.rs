@@ -192,10 +192,11 @@ impl OwnedVoice {
         }
         let mut pts = block.guest_pts_us as f64;
         let mut first_frame = 0;
-        // Host media decoders commonly expose millisecond PTS. Preserve the
-        // historical two-ms rounding tolerance without accumulating per-packet
-        // rounding drift. Larger overlaps keep only the unqueued suffix.
-        if (pts - self.timeline_end).abs() <= 2_000.0 {
+        // Host media decoders commonly expose millisecond PTS, and a stream's
+        // clock may drift from the device's within its anchor's bound: splice
+        // without accumulating either. Larger overlaps keep only the unqueued
+        // suffix.
+        if (pts - self.timeline_end).abs() <= crate::clock::DRIFT_US as f64 {
             pts = self.timeline_end;
         } else if pts < self.timeline_end {
             first_frame = ((self.timeline_end - pts) * f64::from(block.sample_rate) / 1_000_000.0)
