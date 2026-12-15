@@ -134,7 +134,7 @@ A device block MUST visit only the sources it renders or still owes a pass, so s
 DirectSound buffer creation and duplication MUST wait for capacity in the command queue. A duplicate MUST publish its initial frequency and gain with its voice.
 Locks, unlocks and rate changes MUST reach the mixer in order with their buffer's commands, without taking command queue slots.
 A rate change MUST keep the playback generation, so the play cursor runs on and crossed notifications stay due.
-A refused rate change MUST keep the rate.
+A refused rate change MUST keep the rate. A playing buffer's output MUST run on through a rate change, without a dip or skipped frames.
 A gain MUST take effect after the commands sent before it, without taking a command queue slot.
 A position notification MUST reach the guest only once the play cursor it reads, quantized or not, has passed the notification's offset.
 An explicit stop MUST discard that source's pending samples. A running source MUST NOT delay the start of another source at the same sample rate.

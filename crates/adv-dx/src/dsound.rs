@@ -5398,9 +5398,10 @@ mod tests {
         assert_eq!(write_cursor(&mut m, b), 40);
         let mut half_rate = [0.0; 40];
         reader.read(&mut half_rate, 1_000_000);
+        // The new converter is primed with the frames already played, so
+        // its output runs on at +0.5 instead of rising from silence.
         assert!(
-            half_rate.iter().all(|&sample| sample > 0.2)
-                && half_rate[4..].iter().all(|&sample| sample > 0.45),
+            half_rate.iter().all(|&sample| sample > 0.45),
             "expected staged +0.5 frames after downward retune, got {half_rate:?}"
         );
 
@@ -5413,8 +5414,7 @@ mod tests {
         let mut double_rate = [0.0; 20];
         reader.read(&mut double_rate, 1_000_000);
         assert!(
-            double_rate.iter().all(|&sample| sample > 0.2)
-                && double_rate[4..].iter().all(|&sample| sample > 0.45),
+            double_rate.iter().all(|&sample| sample > 0.45),
             "expected staged +0.5 frames after upward retune, got {double_rate:?}"
         );
     }

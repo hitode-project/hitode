@@ -13,6 +13,9 @@ use rubato::{Resampler, SincFixedOut, SincInterpolationType, WindowFunction};
 use std::sync::{Arc, Mutex};
 
 const SINC_LEN: usize = 256;
+/// Source frames before the one a fresh converter's first output centres
+/// on that its filter reads: half the sinc kernel.
+pub(crate) const PAST_FRAMES: u64 = SINC_LEN as u64 / 2;
 /// Exact tables up to the 640 phases of 11025 Hz into 48 kHz.
 const EXACT_PHASES: u32 = 640;
 const CUBIC_PHASES: usize = 128;
@@ -146,6 +149,10 @@ impl Converter {
             frequency,
             rate,
         })
+    }
+    /// Whether it changes the rate, rather than passing frames through.
+    pub fn resamples(&self) -> bool {
+        self.inner.is_some()
     }
     pub fn matches(&self, frequency: u32, rate: u32) -> bool {
         self.frequency == frequency && self.rate == rate

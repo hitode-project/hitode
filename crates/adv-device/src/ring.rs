@@ -2,7 +2,10 @@
 //! Playing rings stage up to 30 ms (capped at half the ring) of source-rate PCM
 //! ahead of playback so the write cursor leads the play cursor without exposing
 //! uncommitted guest bytes or rereading guest storage across `SetFrequency`.
-use crate::{actor::Retired, resample::Converter};
+use crate::{
+    actor::Retired,
+    resample::{Converter, PAST_FRAMES},
+};
 use adv_sync::{
     shared::SharedReadView,
     spsc::{Consumer, Producer},
@@ -25,6 +28,13 @@ pub(crate) enum RingItem {
 }
 /// Items a ring may hand over between two mixer passes.
 pub(crate) const RING_ITEMS: usize = 256;
+/// Source frames fed to the converter that a ring keeps, to prime the next
+/// one. It covers the converter's read-ahead for a 200 kHz source mixed at
+/// 44.1 kHz or more, plus its filter's past.
+const HISTORY: usize = 2048;
+/// Output frames a rate change may drop while priming, about 43 ms at
+/// 48 kHz; a lower source rate starts its converter from silence.
+const PRIME_LIMIT: u64 = 2048;
 /// A ring item and the commands sent before it.
 pub(crate) struct Handed {
     pub after: u64,
@@ -109,6 +119,13 @@ pub struct RingVoice {
     staged_start: u64,
     staged_end: u64,
     converter_frame: u64,
+    /// The last source frames fed, by frame, and the run of frames kept.
+    history: Vec<[f32; 2]>,
+    history_range: std::ops::Range<u64>,
+    /// How far the phase leads the centre of the converter's next output,
+    /// in 32.32 source frames: the fraction dropped when the converter
+    /// started on a whole frame, or what priming left.
+    lag: i64,
     pub playing: bool,
     draining: u32,
     pub looping: bool,
@@ -187,6 +204,9 @@ impl RingVoice {
             staged_start: 0,
             staged_end: 0,
             converter_frame: 0,
+            history: vec![[0.0; 2]; HISTORY],
+            history_range: 0..0,
+            lag: 0,
             playing: false,
             draining: 0,
             looping: false,
@@ -256,6 +276,8 @@ impl RingVoice {
         self.staged_start = frame;
         self.staged_end = frame;
         self.converter_frame = frame;
+        self.history_range = frame..frame;
+        self.lag = self.phase.wrapping_sub(frame << 32) as i64;
         self.staged_valid.fill(0);
         self.staged_missing.fill(0);
     }
@@ -404,6 +426,7 @@ impl RingVoice {
             let _ = self.retune(self.frequency, converter);
         } else if reset {
             self.converter_frame = self.phase >> 32;
+            self.lag = (self.phase & u64::from(u32::MAX)) as i64;
             self.converter.reset();
             self.stage_ahead();
         }
@@ -430,12 +453,116 @@ impl RingVoice {
         std::mem::replace(&mut self.notifications, entries)
     }
     pub(crate) fn retune(&mut self, frequency: u32, converter: Converter) -> Converter {
+        let centre = self.phase.wrapping_sub(self.lag as u64);
         self.frequency = frequency;
         self.converter_frame = self.phase >> 32;
+        self.lag = (self.phase & u64::from(u32::MAX)) as i64;
         self.draining = 0;
         let old = std::mem::replace(&mut self.converter, converter);
         self.stage_ahead();
+        if self.playing {
+            self.prime(centre);
+        }
         old
+    }
+    /// Fill the fresh converter's past with the frames fed before the play
+    /// position and drop the output they lead to, so its next output centres
+    /// near `centre`, the 32.32 source frame the old one's would have, instead
+    /// of rising from silence. Without that past, or past the work limit, it
+    /// starts from silence.
+    fn prime(&mut self, centre: u64) {
+        let start = self.converter_frame;
+        let Some(from) = start.checked_sub(PAST_FRAMES) else {
+            return;
+        };
+        // The outputs that bring the centre from `from` nearest to `centre`.
+        let Some(past) = centre.checked_sub(from << 32) else {
+            return;
+        };
+        let frequency = u128::from(self.frequency) << 32;
+        let skip = ((u128::from(past) * u128::from(self.converter.rate) + frequency / 2)
+            / frequency) as u64;
+        let kept = &self.history_range;
+        if !self.converter.resamples()
+            || skip > PRIME_LIMIT
+            || from < kept.start
+            || kept.end < start
+            || kept.end - from > HISTORY as u64
+        {
+            return;
+        }
+        let total = self.frames();
+        let limit = self.limit;
+        let Self {
+            converter,
+            converter_frame,
+            history,
+            history_range,
+            staged,
+            staged_start,
+            staged_end,
+            staged_valid,
+            view,
+            bytes,
+            channels,
+            bits,
+            float,
+            looping,
+            streaming,
+            generation,
+            written,
+            ..
+        } = self;
+        let mut frame = from;
+        for _ in 0..skip {
+            converter.next(|| {
+                let source_frame = frame;
+                if source_frame < start {
+                    frame += 1;
+                    return history[source_frame as usize & (HISTORY - 1)];
+                }
+                if limit.is_some_and(|limit| source_frame >= limit) {
+                    return [0.0; 2];
+                }
+                frame += 1;
+                let sample = Self::read_source(
+                    staged,
+                    *staged_start..*staged_end,
+                    staged_valid,
+                    view.as_ref(),
+                    *bytes,
+                    *channels,
+                    *bits,
+                    *float,
+                    *looping,
+                    *streaming,
+                    *generation,
+                    written,
+                    source_frame,
+                    total,
+                );
+                Self::record(history, history_range, source_frame, sample);
+                sample
+            });
+        }
+        *converter_frame = frame;
+        let step = (u64::from(self.frequency) << 32) / u64::from(self.converter.rate);
+        let primed = (from << 32).wrapping_add(skip.wrapping_mul(step));
+        self.lag = self.phase.wrapping_sub(primed) as i64;
+    }
+    /// Keep `sample`, fed as source frame `frame`, to prime a later
+    /// converter. A frame out of sequence starts the run anew.
+    fn record(
+        history: &mut [[f32; 2]],
+        range: &mut std::ops::Range<u64>,
+        frame: u64,
+        sample: [f32; 2],
+    ) {
+        if frame < range.start || frame > range.end {
+            range.start = frame;
+        }
+        history[frame as usize & (HISTORY - 1)] = sample;
+        range.end = frame + 1;
     }
     pub fn set_position(&mut self, bytes: u32) {
         self.draining = 0;
@@ -922,6 +1049,7 @@ impl RingVoice {
                 frame,
                 total,
             );
+            Self::record(&mut self.history, &mut self.history_range, frame, sample);
             if self.gain_frames != 0 {
                 for (gain, target) in self.gain.iter_mut().zip(self.target_gain) {
                     *gain += (target - *gain) / self.gain_frames as f32;
@@ -1000,7 +1128,7 @@ impl RingVoice {
                     return [0.0; 2];
                 }
                 self.converter_frame += 1;
-                Self::read_source(
+                let sample = Self::read_source(
                     &self.staged,
                     self.staged_start..self.staged_end,
                     &self.staged_valid,
@@ -1015,7 +1143,14 @@ impl RingVoice {
                     &self.written,
                     source_frame,
                     total,
-                )
+                );
+                Self::record(
+                    &mut self.history,
+                    &mut self.history_range,
+                    source_frame,
+                    sample,
+                );
+                sample
             });
             for (gain, target) in self.gain.iter_mut().zip(self.target_gain) {
                 if self.gain_frames != 0 {
@@ -1109,6 +1244,73 @@ mod tests {
         }
         fn load_u8(&self, _: usize) -> u8 {
             128
+        }
+    }
+    /// One second of 16-bit mono at 22050 Hz: a 441 Hz sine at half scale,
+    /// or with `dc` a constant half scale.
+    struct Tone {
+        dc: bool,
+    }
+    impl SharedReadView for Tone {
+        fn len(&self) -> usize {
+            22050 * 2
+        }
+        fn load_u8(&self, index: usize) -> u8 {
+            let frame = index / 2;
+            let value = if self.dc {
+                0.5
+            } else {
+                0.5 * (std::f64::consts::TAU * 441.0 * frame as f64 / 22050.0).sin()
+            };
+            let sample = (value * 32767.0).round() as i16;
+            sample.to_le_bytes()[index % 2]
+        }
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_rate_change_runs_the_output_on_without_a_dip_or_a_skip() {
+        for dc in [true, false] {
+            let mut voice = RingVoice::new(RingConfig {
+                view: Arc::new(Tone { dc }),
+                bytes: 22050 * 2,
+                channels: 1,
+                bits: 16,
+                float: false,
+                frequency: 22050,
+                output_rate: 44100,
+                notifications: vec![],
+            })
+            .unwrap();
+            voice.play(true);
+            let mut missing = [0u64; 4];
+            let mut out = vec![0.0f32; 4096];
+            voice.render(&mut out, 1, 44100, &mut missing);
+            let mut last = out[out.len() - 1];
+            // Up, down, to the output rate and away from it, back to the
+            // source rate, and a small Doppler step.
+            for frequency in [23000, 21000, 44100, 23000, 22050, 22100] {
+                // The sine's steepest step, with a quarter for the filter.
+                let steepest =
+                    0.5 * std::f32::consts::TAU * 441.0 * frequency as f32 / 22050.0 / 44100.0;
+                drop(voice.retune(frequency, Converter::new(frequency, 44100).unwrap()));
+                out.fill(0.0);
+                voice.render(&mut out, 1, 44100, &mut missing);
+                for (index, &sample) in out.iter().enumerate() {
+                    if dc {
+                        assert!(
+                            (sample - 0.5).abs() < 0.005,
+                            "{frequency} Hz output {index} at {sample}"
+                        );
+                    } else {
+                        assert!(
+                            (sample - last).abs() < steepest * 1.25,
+                            "{frequency} Hz output {index} jumps from {last} to {sample}"
+                        );
+                    }
+                    last = sample;
+                }
+            }
         }
     }
 
