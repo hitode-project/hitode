@@ -610,6 +610,14 @@ pub fn start_connected<B: Backend>(
                 status::Error::Unsupported(reason) => Error::Context(reason),
             })?;
             let view = load_main_image(env, startup.image, image_hold)?;
+            // Wine's get_initial_console marks a console program started with
+            // redirected handles so its children inherit a windowless shell.
+            const IMAGE_SUBSYSTEM_WINDOWS_CUI: u32 = 3;
+            const CONSOLE_HANDLE_SHELL_NO_WINDOW: u32 = (-4i32) as u32;
+            if child.is_none() && view.info.subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI {
+                env.cpu
+                    .write_u32(parameters + 0x10, CONSOLE_HANDLE_SHELL_NO_WINDOW)?;
+            }
             let state = env
                 .cpu
                 .capture_architecture()

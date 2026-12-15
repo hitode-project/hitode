@@ -33,6 +33,19 @@ fn check(p: &Program, config: Config, permission: Option<u8>, native_only: bool)
     }
 }
 
+// spec: A64-CTL-4, A64-REG-6
+#[test]
+fn near_return_releases_the_full_unsigned_immediate() {
+    for release in [4095, 4096, 65535] {
+        let mut p = fixture(|a| {
+            a.push(eax).unwrap();
+            a.ret_1(release).unwrap();
+        });
+        p.state.regs[0] = p.stop;
+        check(&p, (Features::default(), false, Checks::All), None, true);
+    }
+}
+
 // spec: A64-CALL-1, A64-CTL-10, A64-MEM-7
 #[test]
 fn checked_store_rebinds_a_writable_call_slot() {
