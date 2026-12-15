@@ -841,6 +841,7 @@ impl Backend {
         if let Some(replacement) = replacement {
             names.insert(1, replacement.clone());
         }
+        let mut fallback_sample = None;
         let mut ranks = BTreeMap::new();
         for (rank, family) in names.iter().enumerate() {
             for id in discovery.matching_faces(&self.store, &normalized_name(family)) {
@@ -855,6 +856,7 @@ impl Backend {
                         })
                     })
                 {
+                    fallback_sample = replacements::encoding_sample(request.encoding);
                     continue;
                 }
                 ranks.entry(id).or_insert(rank);
@@ -863,7 +865,7 @@ impl Backend {
         let mut candidates: Vec<_> = db.faces().collect();
         let weight = normalized_weight(request);
         let fixed_pitch = fixed(request);
-        candidates.sort_by_cached_key(|face| {
+        let priority = |face: &FaceInfo| {
             // Installed faces of other families fall back after every host
             // face, so they never change the host's fallback.
             let rank = ranks.get(&face.id).copied().unwrap_or_else(|| {
@@ -877,7 +879,24 @@ impl Backend {
                 usize::from((face.style != Style::Normal) != request.italic),
                 (i32::from(face.weight.0) - weight).unsigned_abs(),
             )
-        });
+        };
+        candidates.sort_by_cached_key(|face| priority(face));
+        // The rejected catalog face can still tie for first among generic
+        // fallbacks. Prefer coverage to registration order within that tie.
+        if let Some(sample) = fallback_sample
+            && let Some(first) = candidates.first()
+            && !ranks.contains_key(&first.id)
+            && let Some(index) = candidates
+                .iter()
+                .take_while(|face| priority(face) == priority(first))
+                .position(|face| {
+                    face_coverage(&db, &self.store, face.id).is_ok_and(|coverage| {
+                        !coverage.is_symbol && coverage.contains(u32::from(sample))
+                    })
+                })
+        {
+            candidates[..=index].rotate_right(1);
+        }
         let candidates: Vec<_> = candidates.into_iter().map(|face| face.id).collect();
         let primary = candidates.first().copied().ok_or_else(|| {
             TextError::Font("no OpenType fonts found; install fonts or set ADV_FONT_DIR".into())

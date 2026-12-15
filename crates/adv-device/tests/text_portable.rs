@@ -2773,31 +2773,34 @@ fn enumerated_macos_system_fonts_provide_outline_and_unicode_metrics() {
 // spec: DEV-FONT-4
 #[test]
 fn catalog_substitute_without_requested_cjk_glyph_keeps_regional_fallback() {
-    let mut text = Text::with_font_directories(&[]);
-    let japanese = include_bytes!("fixtures/font-resource-japanese.ttf");
-    text.add_file_resource(japanese, true).unwrap();
-    text.add_file_resource(SINGLE, true).unwrap();
-    text.set_font_replacements(&FontReplacements {
-        files: Vec::new(),
-        families: vec![(vec!["SimSun".into()], vec!["ADV Resource Fixture".into()])],
-    });
-    let mut request = font("SimSun");
-    assert_eq!(
-        text.resolved_character(&request, 65).unwrap().family,
-        "ADV Resource Fixture"
-    );
-    request.encoding = Encoding::Japanese;
-    assert_eq!(
-        text.resolved_character(&request, 65).unwrap().family,
-        "ADV Japanese Fixture"
-    );
-    let rows = text
-        .enumerate(None, FontEnumeration::FamiliesEx(Encoding::Japanese))
-        .unwrap();
-    assert!(
-        rows.iter()
-            .any(|row| row.substitute && row.font.face == "SimSun")
-    );
+    let japanese: &[u8] = include_bytes!("fixtures/font-resource-japanese.ttf");
+    for fonts in [[japanese, SINGLE], [SINGLE, japanese]] {
+        let mut text = Text::with_font_directories(&[]);
+        for bytes in fonts {
+            text.add_file_resource(bytes, true).unwrap();
+        }
+        text.set_font_replacements(&FontReplacements {
+            files: Vec::new(),
+            families: vec![(vec!["SimSun".into()], vec!["ADV Resource Fixture".into()])],
+        });
+        let mut request = font("SimSun");
+        assert_eq!(
+            text.resolved_character(&request, 65).unwrap().family,
+            "ADV Resource Fixture"
+        );
+        request.encoding = Encoding::Japanese;
+        assert_eq!(
+            text.resolved_character(&request, 65).unwrap().family,
+            "ADV Japanese Fixture"
+        );
+        let rows = text
+            .enumerate(None, FontEnumeration::FamiliesEx(Encoding::Japanese))
+            .unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.substitute && row.font.face == "SimSun")
+        );
+    }
 }
 
 // spec: DEV-FONT-4, DEV-FONT-1
