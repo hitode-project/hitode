@@ -487,6 +487,7 @@ pub fn register(registry: &mut Registry) {
     });
     for api in [
         create_ABI,
+        create_ex_ABI,
         factory_query_ABI,
         factory_add_ref_ABI,
         factory_release_ABI,
@@ -1044,6 +1045,15 @@ unknown!(
     "IDirect3DDevice9::AddRef",
     "IDirect3DDevice9::Release"
 );
+
+/// Allow import resolution while reporting that Ex devices are unavailable.
+#[win32(d3d9, name = "Direct3DCreate9Ex", level = safe_fail)]
+fn create_ex(env: &mut Env<'_>, _version: u32, output: GuestPtr<u32>) -> u32 {
+    if output.write(env.cpu, 0).is_err() {
+        return INVALID;
+    }
+    UNAVAILABLE
+}
 
 #[win32(d3d9, name = "Direct3DCreate9", level = implement)]
 fn create(env: &mut Env<'_>, version: u32) -> GuestPtr<()> {

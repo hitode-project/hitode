@@ -271,6 +271,28 @@ fn native_sdk_versions_create_real_factories_with_one_initial_reference() {
     }
 }
 
+// spec: GFX-D3D9-3
+#[test]
+fn d3d9ex_factory_probe_clears_output_and_reports_unavailable() {
+    let mut registry = Registry::default();
+    register(&mut registry);
+    let api = registry.get("d3d9.dll", "Direct3DCreate9Ex").unwrap();
+    assert_eq!(api.conv, adv_abi::Conv::Stdcall { argc: 2 });
+    let mut m = machine();
+    let mut env = Env {
+        context: m.sys.current,
+        cpu: &mut m.cpu,
+        sys: &mut m.sys,
+        ext: &mut m.ext,
+        thunk: 0,
+    };
+    let output = GuestPtr::<u32>::new(alloc(&mut env, 4).unwrap());
+    output.write(env.cpu, 0xaabbccdd).unwrap();
+    assert_eq!(create_ex(&mut env, 32, output), UNAVAILABLE);
+    assert_eq!(output.read(env.cpu).unwrap(), 0);
+    assert_eq!(create_ex(&mut env, 32, GuestPtr::new(0)), INVALID);
+}
+
 #[test]
 fn query_of_bound_zero_reference_resource_retains_parent_once_and_failed_query_rolls_back() {
     let mut m = machine();

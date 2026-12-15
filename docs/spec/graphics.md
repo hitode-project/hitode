@@ -193,6 +193,11 @@ Damage is unknown when a Flip frame does not begin by overwriting its whole targ
 **Verification**: Test
 **Basis**: Microsoft `D3DSWAPEFFECT` enumeration guarantees that FLIP rotates the front/back queue while preserving presented back-buffer contents.
 
+### GFX-D3D9-3 D3D9Ex factory probe
+
+**Rule**: The D3D9 image MUST export `Direct3DCreate9Ex`. Without Ex support, it MUST clear a writable output pointer and return `D3DERR_NOTAVAILABLE`. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`.
+**Verification**: Test
+
 ## Direct3D 8
 
 Direct3D 8 is a dialect of the Direct3D 9 front: the same objects answer the

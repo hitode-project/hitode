@@ -55,15 +55,18 @@ pub(super) fn covers_cjk(font: &FontRef<'_>, codepages: u32) -> bool {
     claims_cjk(mapped_codepages(codepages, Some(font)))
 }
 
+pub(super) fn encoding_sample(encoding: Encoding) -> Option<char> {
+    Some(match encoding {
+        Encoding::Latin | Encoding::Automatic => 'A',
+        Encoding::Johab => '한',
+        _ => SAMPLES.iter().find(|&&(charset, _)| charset == encoding)?.1,
+    })
+}
+
 /// Whether `font`'s character map contains a representative glyph for `encoding`.
 pub(super) fn covers_encoding(font: &FontRef<'_>, encoding: Encoding) -> bool {
-    let sample = match encoding {
-        Encoding::Japanese => 'あ',
-        Encoding::SimplifiedChinese => '们',
-        Encoding::TraditionalChinese => '們',
-        Encoding::Korean | Encoding::Johab => '한',
-        Encoding::Latin | Encoding::Automatic => 'A',
-        _ => return false,
+    let Some(sample) = encoding_sample(encoding) else {
+        return false;
     };
     font.charmap()
         .map(sample)
