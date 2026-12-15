@@ -220,6 +220,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
                     flags & 4 != 0,
                     flags & 8 != 0,
                     read(env, a[1] + 20)?,
+                    time,
                 ));
                 wave.feed();
                 wave.headers.push_back(a[1]);
@@ -392,6 +393,7 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
     };
     let mut samples = Vec::new();
     format.samples_into(bytes, &mut samples);
+    let handed_us = now(env);
     let source = source(env, handle);
     let Ok(queue) =
         env.ext
@@ -414,6 +416,7 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
             looping,
             looping,
             if looping { u32::MAX } else { 0 },
+            handed_us,
         )]),
         done: VecDeque::new(),
         paused: None,

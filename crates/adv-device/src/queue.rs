@@ -33,16 +33,27 @@ pub struct QueueBuffer {
     /// Ends the current loop group.
     pub end_loop: bool,
     pub loops: u32,
+    /// Device time the front end handed the buffer over. A queue that runs
+    /// dry restarts its position and completions from here.
+    pub handed_us: u64,
     epoch: u64,
 }
 impl QueueBuffer {
-    pub fn new(samples: Vec<f32>, tag: u32, begin_loop: bool, end_loop: bool, loops: u32) -> Self {
+    pub fn new(
+        samples: Vec<f32>,
+        tag: u32,
+        begin_loop: bool,
+        end_loop: bool,
+        loops: u32,
+        handed_us: u64,
+    ) -> Self {
         Self {
             samples,
             tag,
             begin_loop,
             end_loop,
             loops,
+            handed_us,
             epoch: 0,
         }
     }
@@ -149,10 +160,19 @@ impl Reader {
                 let frame = [sample(0), sample(1)];
                 self.offset += 1;
                 self.read += 1;
+                // Complete a buffer with its last frame; a loop group that
+                // repeats waits for the next frame, so a break still applies.
+                if self.offset == frames && !self.repeats() {
+                    self.finish();
+                }
                 return Some(frame);
             }
             self.finish();
         }
+    }
+    /// The buffer at `at` ends a loop group with passes left.
+    fn repeats(&self) -> bool {
+        self.buffers[self.at].end_loop && self.loop_start.is_some() && self.loops > 1
     }
     /// The buffer at `at` was read to its end.
     fn finish(&mut self) {
@@ -185,6 +205,16 @@ impl Reader {
         if self.done.len() < self.done.capacity() {
             self.done.push_back((self.read, tag));
         }
+    }
+    /// When the buffer the next frame comes from was handed over.
+    fn next_handed_us(&mut self) -> Option<u64> {
+        if self.at == self.buffers.len() && self.buffers.len() < self.buffers.capacity() {
+            self.buffers.push_back(self.input.pop()?);
+        }
+        self.buffers
+            .get(self.at)
+            .filter(|buffer| buffer.epoch == self.epoch)
+            .map(|buffer| buffer.handed_us)
     }
     /// Whether a frame is ready to read now.
     fn ready(&self) -> bool {
@@ -220,6 +250,15 @@ pub(crate) struct QueueVoice {
     pub paused: bool,
     /// Nothing was ready to play when the position reached the frames read.
     starved: bool,
+    /// Starved because every frame handed over was played.
+    dry: bool,
+    /// Hand-over time of the buffer that restarted a dry queue, until the
+    /// next publication turns it into `lead_us`.
+    restart_us: Option<u64>,
+    /// How far position and completions run ahead of the output: from a
+    /// dry restart, they count from the hand-over, as Windows counts frames
+    /// taken by its engine.
+    lead_us: f64,
     gain: [f32; 2],
     target: [f32; 2],
     gain_frames: u32,
@@ -260,6 +299,9 @@ impl QueueVoice {
             phase: 0,
             paused: false,
             starved: true,
+            dry: true,
+            restart_us: None,
+            lead_us: 0.0,
             gain,
             target: gain,
             gain_frames: 0,
@@ -335,6 +377,8 @@ impl QueueVoice {
         self.phase = 0;
         self.paused = false;
         self.starved = true;
+        self.dry = true;
+        self.restart_us = None;
         self.converter.reset();
     }
     /// Playing with the position moving.
@@ -363,6 +407,11 @@ impl QueueVoice {
             return 0;
         }
         let native = rate == self.frequency;
+        let restart_us = if self.dry {
+            self.reader.next_handed_us()
+        } else {
+            None
+        };
         let mut played = 0;
         self.starved = false;
         for output in out.chunks_exact_mut(usize::from(channels)) {
@@ -371,6 +420,7 @@ impl QueueVoice {
                     Some(sample) => sample,
                     None => {
                         self.starved = true;
+                        self.dry = true;
                         break;
                     }
                 }
@@ -400,7 +450,12 @@ impl QueueVoice {
                 played += 1;
             } else {
                 self.starved = true;
+                self.dry = true;
             }
+        }
+        if played != 0 && restart_us.is_some() {
+            self.dry = false;
+            self.restart_us = restart_us;
         }
         self.reader.retire(retired);
         played
@@ -408,7 +463,7 @@ impl QueueVoice {
     /// Publish this block to the position map: `pts_us` and `step_us` time
     /// its output frames, of which the position moved over `played`.
     pub(crate) fn publish(
-        &self,
+        &mut self,
         pts_us: f64,
         step_us: f64,
         frames: usize,
@@ -416,9 +471,19 @@ impl QueueVoice {
         was_advancing: bool,
         start_phase_q32: u64,
     ) {
+        let epoch = self.reader.epoch;
+        if let Some(handed_us) = self.restart_us.take() {
+            // Count from the hand-over, but never before the last stop.
+            let stopped_us = self
+                .state
+                .map
+                .last_end_ns(epoch)
+                .map_or(0.0, |end_ns| end_ns as f64 / 1_000.0);
+            self.lead_us = pts_us - (handed_us as f64).max(stopped_us).min(pts_us);
+        }
+        let pts_us = pts_us - self.lead_us;
         let start_ns = (pts_us * 1_000.0).round() as u64;
         let advancing = self.advancing();
-        let epoch = self.reader.epoch;
         let end_ns = if advancing {
             ((pts_us + frames as f64 * step_us) * 1_000.0).round() as u64
         } else if was_advancing {
@@ -475,7 +540,7 @@ impl QueueVoice {
             }
             let frames =
                 ((end << 32).saturating_sub(self.chunk_phase)).div_ceil(self.chunk_step.max(1));
-            let due_us = (pts_us + frames as f64 * step_us).ceil() as u64;
+            let due_us = (pts_us + frames as f64 * step_us - self.lead_us).ceil() as u64;
             if !send(self.reader.epoch, tag, due_us) {
                 return;
             }
@@ -492,7 +557,7 @@ mod tests {
         let samples = (first..first + frames)
             .flat_map(|frame| [frame as f32, frame as f32])
             .collect();
-        QueueBuffer::new(samples, first, false, false, 0)
+        QueueBuffer::new(samples, first, false, false, 0, 0)
     }
     fn render(voice: &mut QueueVoice, retired: &mut Producer<Retired>, frames: usize) -> Vec<f32> {
         let mut out = vec![0.0; frames * 2];
@@ -577,6 +642,42 @@ mod tests {
         assert_eq!(voice.phase_q32() >> 32, 800);
         assert_eq!(done, [1]);
         assert!(!voice.active());
+    }
+
+    #[test]
+    fn a_dry_queue_counts_position_and_completion_from_the_hand_over() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        let step = 1_000_000.0 / 48_000.0;
+        let mut done = Vec::new();
+        let mut chunk = |voice: &mut QueueVoice, pts: f64| {
+            let (was, start) = (voice.advancing(), voice.phase_q32());
+            let mut out = vec![0.0; 480 * 2];
+            let played = voice.render(&mut out, 2, 48_000, &mut retired);
+            voice.publish(pts, step, 480, played, was, start);
+            voice.completions(pts, step, |_, tag, due| {
+                done.push((tag, due));
+                true
+            });
+        };
+        // 10 ms handed over at 1 ms; the mixer reaches it at 21 ms.
+        let mut first = buffer(1, 480);
+        first.handed_us = 1_000;
+        handle.push(first).ok().unwrap();
+        chunk(&mut voice, 21_000.0);
+        chunk(&mut voice, 31_000.0);
+        assert_eq!(handle.frames(6_000), 240);
+        assert_eq!(handle.frames(40_000), 480);
+        // Dry until a buffer handed over at 50 ms reaches the mixer at 71 ms.
+        let mut second = buffer(481, 480);
+        second.handed_us = 50_000;
+        handle.push(second).ok().unwrap();
+        chunk(&mut voice, 71_000.0);
+        chunk(&mut voice, 81_000.0);
+        assert_eq!(handle.frames(50_000), 480);
+        assert_eq!(handle.frames(55_000), 720);
+        assert_eq!(handle.frames(90_000), 960);
+        assert_eq!(done, [(1, 11_000), (481, 60_000)]);
     }
 
     #[test]
