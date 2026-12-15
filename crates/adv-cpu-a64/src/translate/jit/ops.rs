@@ -608,7 +608,13 @@ impl Translator<'_> {
         self.load(Addr::Pop, X16);
         self.forget(esp);
         if release != 0 {
-            self.emit(add_imm(X, host(ESP), host(ESP), u32::from(release), false));
+            if release < 4096 {
+                self.emit(add_imm(W, X17, host(ESP), u32::from(release), false));
+            } else {
+                self.emit(movz(W, X17, release, 0));
+                self.emit(add(W, X17, host(ESP), X17, Lsl, 0));
+            }
+            self.emit(add_ext(X, host(ESP), WINDOW, X17, Uxtw, 0));
         }
         match inst.mode {
             Mode::Inline(expected) => {

@@ -380,14 +380,12 @@ fn quick_op(b: &mut Bytes, pc: u32) -> Option<QuickOp> {
                 _ => return None,
             }
         }
-        0xc2 => match b.u16()? {
-            bytes if bytes < 4096 => QuickOp::Ret(Some(bytes)),
-            _ => return None,
-        },
+        0xc2 => QuickOp::Ret(Some(b.u16()?)),
         0xc3 => QuickOp::Ret(None),
         // PAUSE and `rep ret`, which older compilers emit after a branch.
         0xf3 => match b.u8()? {
             0x90 => QuickOp::Pause,
+            0xc2 => QuickOp::Ret(Some(b.u16()?)),
             0xc3 => QuickOp::Ret(None),
             _ => return None,
         },

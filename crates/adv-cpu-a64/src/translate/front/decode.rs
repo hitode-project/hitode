@@ -443,9 +443,7 @@ pub fn plan(instruction: &Instruction) -> Option<Op> {
         },
         M::Ret => match instruction.code() {
             iced_x86::Code::Retnd => Op::Ret(0),
-            iced_x86::Code::Retnd_imm16 if instruction.immediate16() < 4096 => {
-                Op::Ret(instruction.immediate16())
-            }
+            iced_x86::Code::Retnd_imm16 => Op::Ret(instruction.immediate16()),
             _ => return None,
         },
         M::Seto
