@@ -220,9 +220,8 @@ fn stop_position(env: &Env<'_>, graph: u32) -> i64 {
 fn set_rate(env: &mut Env<'_>, graph: u32, rate: f64) {
     let now = super::clock_sample(env);
     let graph_state: &mut Graph = g(env, graph);
-    graph_state.position = graph_state.position(now);
     if graph_state.origin.is_some() {
-        graph_state.origin = Some(now);
+        graph_state.reanchor(now);
     }
     graph_state.rate = rate;
 }
@@ -497,7 +496,13 @@ fn position_all(
             let (hr, current, stop, position) = outcome.get();
             if let Some(position) = position {
                 let now = super::clock_sample(env);
-                g(env, graph).set_position(position, now);
+                let graph_state = g(env, graph);
+                graph_state.set_position(position, now);
+                // Changing the current position starts a segment at stream time zero.
+                // A stop-only update leaves the segment's stream time in place.
+                if current_flags & 3 != 0 {
+                    graph_state.stream = 0;
+                }
             }
             then(env, hr, current, stop)
         }),

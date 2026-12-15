@@ -177,6 +177,11 @@ Pause and Stop cancel earlier Run requests even during a guest callback. A cance
 **Rule**: RenderFile's splitter outputs MUST carry the media types their stream headers give, as IAsyncReader splitters' do. Each output MUST try the graph's members before a host decoder. A guest input MUST receive the file's demuxed packets.
 **Verification**: Test — header types and amstream playback; members-first rendering and packet delivery also require review.
 
+### MEDIA-GRAPH-27 Run start time
+
+**Rule**: `IMediaControl::Run` MUST pass each member the reference-clock time minus stream time elapsed in the current segment. A seek MUST start a new segment at stream time zero. `IMediaFilter::Run` MUST keep its supplied start time, and a successful `IReferenceClock::GetTime`, including `S_FALSE`, MUST provide that time.
+**Verification**: Test
+
 ### MEDIA-STREAM-1 Pull delivery
 
 **Rule**: IAsyncReader sources MUST connect through host filters and negotiate RGB32, RGB24, RGB565, RGB555, or PCM with guest renderers and host allocators. Guest delivery MUST use graph time on dedicated guest threads, one per guest audio renderer, feeding it paused or running with EndOfStream after its samples. Host-rendered audio MUST enter the shared mixer, and rewinding MUST restart decoding at the first packet of every container.

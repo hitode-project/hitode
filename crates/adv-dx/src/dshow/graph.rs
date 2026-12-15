@@ -1,5 +1,6 @@
-//! The filter graph manager. Positions are 100 ns media time; the graph runs
-//! without a reference clock and paces its own streams by the guest clock.
+//! The filter graph manager. Positions are 100 ns media time. Stream time is
+//! how long the current segment has been running, and a seek starts another.
+//! Host streams are paced by the guest clock.
 use std::collections::VecDeque;
 
 use adv_cpu::backend::GuestExt;
@@ -111,6 +112,10 @@ pub(crate) struct Graph {
     time_format: Iid,
     /// Media position at `origin`, or the frozen position when not running.
     position: i64,
+    /// Stream time at `origin`, in 100 ns units, or the frozen value when not
+    /// running. A seek starts a segment and zeroes this. Sample timestamps use
+    /// this timeline; `position` is media time and follows `rate`.
+    stream: i64,
     origin: Option<Origin>,
     /// The run completed: the position rests at the stop until a seek.
     ended: bool,
@@ -180,18 +185,52 @@ impl Graph {
     }
 }
 
+fn elapsed_us(origin: Origin, now: Origin) -> u64 {
+    match (origin.device_us, now.device_us) {
+        (Some(origin_dev), Some(now_dev)) => now_dev.saturating_sub(origin_dev),
+        _ => now.guest_us.saturating_sub(origin.guest_us),
+    }
+}
+
 impl Graph {
-    pub fn position(&self, now: Origin) -> i64 {
+    fn advancing(&self, now: Origin) -> Option<u64> {
         match self.origin {
-            Some(origin) if self.state == RUNNING && !self.ended => {
-                let elapsed_us = match (origin.device_us, now.device_us) {
-                    (Some(origin_dev), Some(now_dev)) => now_dev.saturating_sub(origin_dev),
-                    _ => now.guest_us.saturating_sub(origin.guest_us),
-                };
-                self.position + (elapsed_us as f64 * 10.0 * self.rate) as i64
-            }
-            _ => self.position,
+            Some(origin) if self.state == RUNNING && !self.ended => Some(elapsed_us(origin, now)),
+            _ => None,
         }
+    }
+
+    pub fn position(&self, now: Origin) -> i64 {
+        match self.advancing(now) {
+            Some(elapsed_us) => self.position + (elapsed_us as f64 * 10.0 * self.rate) as i64,
+            None => self.position,
+        }
+    }
+
+    /// Presentation time in the current segment, in 100 ns units.
+    fn stream_time(&self, now: Origin) -> i64 {
+        match self.advancing(now) {
+            Some(elapsed_us) => self.stream + (elapsed_us as f64 * 10.0) as i64,
+            None => self.stream,
+        }
+    }
+
+    /// Keep the running position and stream time, measured from `now`.
+    fn reanchor(&mut self, now: Origin) {
+        let stream = self.stream_time(now);
+        let position = self.position(now);
+        self.stream = stream;
+        self.position = position;
+        self.origin = Some(now);
+    }
+
+    /// Freeze media position and stream time. Pause and stop hold members still.
+    fn freeze(&mut self, now: Origin) {
+        let stream = self.stream_time(now);
+        let position = self.position(now);
+        self.stream = stream;
+        self.position = position;
+        self.origin = None;
     }
 
     /// Re-anchor a running graph onto live audio device time if the device
@@ -203,8 +242,7 @@ impl Graph {
             && origin.device_us.is_none()
             && now.device_us.is_some()
         {
-            self.position = self.position(now);
-            self.origin = Some(now);
+            self.reanchor(now);
         }
     }
 
@@ -316,6 +354,7 @@ pub(crate) fn create(env: &mut Env<'_>, iid: Iid, outer: u32, output: u32) -> Ou
             default_complete: true,
             time_format: TIME_FORMAT_MEDIA_TIME,
             position: 0,
+            stream: 0,
             origin: None,
             ended: false,
             stop: None,
@@ -1181,8 +1220,7 @@ fn pause_members(env: &mut Env<'_>, request: Transition, previous: u32, then: Th
             }
             let now = clock_sample(env);
             let graph_state = g(env, graph);
-            graph_state.position = graph_state.position(now);
-            graph_state.origin = None;
+            graph_state.freeze(now);
             graph_state.state = PAUSED;
             if previous == STOPPED {
                 start_sessions(env, graph);
@@ -1324,8 +1362,7 @@ fn fail_async_run(env: &mut Env<'_>, graph: u32, generation: u64, hr: u32) {
     }
     let now = clock_sample(env);
     let graph_state = g(env, graph);
-    graph_state.position = graph_state.position(now);
-    graph_state.origin = None;
+    graph_state.freeze(now);
     graph_state.pending_run = None;
     graph_state.state = PAUSED;
     let finished = graph_state.finished;
@@ -1401,8 +1438,20 @@ fn ran(env: &mut Env<'_>, request: Transition, start: Option<u64>, then: Then) -
                         )
                     };
                     match start {
+                        // IMediaFilter::Run keeps the caller's start time.
                         Some(start) => run_with(env, start),
-                        None => clock::time(env, graph, run_with),
+                        // tStart is the reference time where this segment's
+                        // stream time is zero, so a resume continues it.
+                        None => clock::time(env, graph, move |env, now| {
+                            let start = now
+                                .map(|now| {
+                                    let elapsed =
+                                        g(env, graph).stream_time(clock_sample(env)).max(0) as u64;
+                                    now.wrapping_sub(elapsed)
+                                })
+                                .unwrap_or(0);
+                            run_with(env, start)
+                        }),
                     }
                 }),
             )
@@ -1591,8 +1640,7 @@ fn stopped(env: &mut Env<'_>, graph: u32, then: Then) -> Outcome {
     {
         let now = clock_sample(env);
         let graph_state = g(env, graph);
-        graph_state.position = graph_state.position(now);
-        graph_state.origin = None;
+        graph_state.freeze(now);
         graph_state.state = STOPPED;
         graph_state.stopping = true;
     }
@@ -1779,10 +1827,13 @@ pub(crate) fn notify(env: &mut Env<'_>, graph: u32, code: u32, p1: u32, p2: u32)
 fn complete(env: &mut Env<'_>, graph: u32) {
     let now = clock_sample(env);
     let graph_state = g(env, graph);
+    let stream = graph_state.stream_time(now);
     graph_state.complete_sent = true;
     graph_state.completion = Some(EC_COMPLETE);
     if let Some(stop) = graph_state.stream_stop {
+        // Reaching the stop is the same segment, so stream time stays put.
         graph_state.set_position(stop, now);
+        graph_state.stream = stream;
         graph_state.ended = true;
     }
     let finished = graph_state.finished;
@@ -2063,6 +2114,8 @@ fn seek(env: &mut Env<'_>, graph: u32, position: Option<i64>, stop_position: Opt
     }
     if let Some(position) = position {
         graph_state.set_position(position, now);
+        // A new segment's samples are stamped from zero, not from media time.
+        graph_state.stream = 0;
         graph_state.completed = 0;
         graph_state.complete_sent = false;
         for id in sessions_of(env, graph) {
@@ -2292,6 +2345,52 @@ mod tests {
         assert_eq!(g(&mut e, graph).pending_run, Some(next.generation));
     }
 
+    /// Drive `ran` until the member's Run, answering GetTime with `stamp` and `clock_hr`.
+    fn pump_run(
+        e: &mut Env<'_>,
+        graph: u32,
+        clock_code: u32,
+        guest_code: u32,
+        start: Option<u64>,
+        stamp: u64,
+        clock_hr: u32,
+    ) -> (bool, Option<u64>, Outcome) {
+        let request = Transition::begin(e, graph);
+        let mut out = ran(e, request, start, Box::new(|_, _| Outcome::Return(S_OK)));
+        let mut saw_clock = false;
+        let mut t_start = None;
+        for _ in 0..40 {
+            let Outcome::Call {
+                target, args, then, ..
+            } = out
+            else {
+                break;
+            };
+            let hr = if target == clock_code + 3 {
+                saw_clock = true;
+                e.cpu.write_u32(args[1], stamp as u32).unwrap();
+                e.cpu.write_u32(args[1] + 4, (stamp >> 32) as u32).unwrap();
+                clock_hr
+            } else if target == guest_code + 6 {
+                t_start = Some(u64::from(args[1]) | (u64::from(args[2]) << 32));
+                S_OK
+            } else {
+                E_NOINTERFACE
+            };
+            out = then(e, Resume::Returned(hr));
+        }
+        (saw_clock, t_start, out)
+    }
+
+    fn hold_paused(e: &mut Env<'_>, graph: u32, stream: i64, position: i64) {
+        let graph_state = g(e, graph);
+        graph_state.state = PAUSED;
+        graph_state.origin = None;
+        graph_state.stream = stream;
+        graph_state.position = position;
+    }
+
+    // spec: MEDIA-GRAPH-27
     #[test]
     fn run_passes_reference_clock_time_as_tstart() {
         let mut m = machine();
@@ -2323,77 +2422,110 @@ mod tests {
             seeking: 0,
         });
 
-        let expected: u64 = 0x0000_0001_2345_6789;
-        let request = Transition::begin(&mut e, graph);
-        let mut out = ran(
-            &mut e,
-            request,
-            None,
-            Box::new(|_, _| Outcome::Return(S_OK)),
-        );
-        let mut saw_clock = false;
-        let mut saw_run_start = None;
-        for _ in 0..40 {
-            let Outcome::Call {
-                target, args, then, ..
-            } = out
-            else {
-                break;
-            };
-            let hr = if target == clock_code + 3 {
-                saw_clock = true;
-                e.cpu.write_u32(args[1], expected as u32).unwrap();
-                e.cpu
-                    .write_u32(args[1] + 4, (expected >> 32) as u32)
-                    .unwrap();
-                S_OK
-            } else if target == guest_code + 6 {
-                saw_run_start = Some(u64::from(args[1]) | (u64::from(args[2]) << 32));
-                S_OK
-            } else {
-                E_NOINTERFACE
-            };
-            out = then(&mut e, Resume::Returned(hr));
-        }
+        let stamp: u64 = 0x0000_0001_2345_6789;
+        let (saw_clock, t_start, out) =
+            pump_run(&mut e, graph, clock_code, guest_code, None, stamp, S_OK);
         assert!(
             saw_clock,
-            "IMediaControl::Run must query IReferenceClock::GetTime"
+            "IMediaControl::Run queries IReferenceClock::GetTime"
         );
-        assert_eq!(saw_run_start, Some(expected));
+        assert_eq!(t_start, Some(stamp));
         assert!(matches!(out, Outcome::Return(S_OK)));
 
-        // An explicit IMediaFilter::Run(start) keeps the caller's tStart.
-        g(&mut e, graph).state = PAUSED;
+        // The same tick read again: GetTime returns S_FALSE and still writes the time.
+        // Five seconds of this segment are already on the stream timeline.
+        let played = 50_000_000i64;
+        hold_paused(&mut e, graph, played, played);
+        let (saw_clock, t_start, out) =
+            pump_run(&mut e, graph, clock_code, guest_code, None, stamp, S_FALSE);
+        assert!(saw_clock);
+        assert_eq!(t_start, Some(stamp - played as u64));
+        assert!(matches!(out, Outcome::Return(S_OK)));
+
+        // A seek starts a segment at the new media position, so stream time is zero
+        // there. Subtracting that position would shift every sample by the seek.
+        hold_paused(&mut e, graph, played, played);
+        seek(&mut e, graph, Some(300_000_000), None);
+        assert_eq!(g(&mut e, graph).stream, 0);
+        assert_eq!(g(&mut e, graph).position, 300_000_000);
+        let stamp_after_seek: u64 = 0x0000_0001_2345_9999;
+        let (saw_clock, t_start, out) = pump_run(
+            &mut e,
+            graph,
+            clock_code,
+            guest_code,
+            None,
+            stamp_after_seek,
+            S_OK,
+        );
+        assert!(saw_clock);
+        assert_eq!(t_start, Some(stamp_after_seek));
+        assert!(matches!(out, Outcome::Return(S_OK)));
+
+        // IMediaFilter::Run keeps the caller's tStart.
         let explicit: u64 = 0x0000_0000_0000_1234;
+        hold_paused(&mut e, graph, played, 300_000_000);
+        let (saw_clock, t_start, out) = pump_run(
+            &mut e,
+            graph,
+            clock_code,
+            guest_code,
+            Some(explicit),
+            stamp,
+            S_OK,
+        );
+        assert!(!saw_clock);
+        assert_eq!(t_start, Some(explicit));
+        assert!(matches!(out, Outcome::Return(S_OK)));
+
+        // A failed GetTime leaves tStart at zero. The written bytes are not a time.
+        hold_paused(&mut e, graph, played, played);
+        let (saw_clock, t_start, out) =
+            pump_run(&mut e, graph, clock_code, guest_code, None, stamp, E_FAIL);
+        assert!(saw_clock);
+        assert_eq!(t_start, Some(0));
+        assert!(matches!(out, Outcome::Return(S_OK)));
+
+        // No clock: there is no reference time to subtract from.
+        hold_paused(&mut e, graph, played, played);
+        g(&mut e, graph).clock = 0;
+        let (saw_clock, t_start, out) =
+            pump_run(&mut e, graph, clock_code, guest_code, None, stamp, S_OK);
+        assert!(!saw_clock);
+        assert_eq!(t_start, Some(0));
+        assert!(matches!(out, Outcome::Return(S_OK)));
+    }
+
+    // spec: MEDIA-GRAPH-27
+    #[test]
+    fn pause_freezes_segment_stream_time() {
+        let mut m = machine();
+        let graph = activate(&mut m, CLSID_FILTERGRAPH, IID_IGRAPHBUILDER);
+        let mut e = env(&mut m);
+        let start = e.sys.clock.now_us();
+        {
+            let graph_state = g(&mut e, graph);
+            graph_state.state = RUNNING;
+            graph_state.rate = 2.0;
+            graph_state.origin = Some(Origin {
+                guest_us: start,
+                device_us: None,
+            });
+        }
+        e.sys.clock.advance_to(start + 5_000_000);
         let request = Transition::begin(&mut e, graph);
-        let mut out = ran(
+        let paused = pause_members(
             &mut e,
             request,
-            Some(explicit),
+            RUNNING,
             Box::new(|_, _| Outcome::Return(S_OK)),
         );
-        let mut queried_clock = false;
-        let mut explicit_seen = None;
-        for _ in 0..40 {
-            let Outcome::Call {
-                target, args, then, ..
-            } = out
-            else {
-                break;
-            };
-            let hr = if target == clock_code + 3 {
-                queried_clock = true;
-                S_OK
-            } else if target == guest_code + 6 {
-                explicit_seen = Some(u64::from(args[1]) | (u64::from(args[2]) << 32));
-                S_OK
-            } else {
-                E_NOINTERFACE
-            };
-            out = then(&mut e, Resume::Returned(hr));
-        }
-        assert!(!queried_clock);
-        assert_eq!(explicit_seen, Some(explicit));
-        assert!(matches!(out, Outcome::Return(S_OK)));
+        assert!(matches!(paused, Outcome::Return(S_OK)));
+        let graph_state = g(&mut e, graph);
+        assert_eq!(graph_state.state, PAUSED);
+        assert!(graph_state.origin.is_none());
+        // Five seconds of reference time. Rate scales media position only.
+        assert_eq!(graph_state.stream, 50_000_000);
+        assert_eq!(graph_state.position, 100_000_000);
     }
 }
