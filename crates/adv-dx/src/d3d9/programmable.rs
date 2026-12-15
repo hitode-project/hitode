@@ -347,7 +347,8 @@ fn prepare_checked(
     );
     let hot = hot_cell.borrow();
     let has_texture = [hot.texture.is_some(), hot.shaders.textures[1].is_some()];
-    if !hot.scene || needs_reset {
+    // Like Wine's DrawPrimitiveUP, allow immediate draws between scenes.
+    if needs_reset || (!hot.scene && (up.is_none() || indices.is_some())) {
         return Err(INVALID);
     }
     if vs_id.is_none() && ps_id.is_none() && hot.fixed.render[&152] != 0 {
