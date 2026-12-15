@@ -5,11 +5,24 @@ use crate::{
     mixer::PcmBlock,
     resample::Converter,
 };
-use adv_sync::spsc::Producer;
+use adv_sync::spsc::{Consumer, Producer, channel};
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// What the front end hands a timed stream through its own SPSC, in order.
+pub(crate) enum OwnedItem {
+    /// A block and the device time it was handed over.
+    Pcm(PcmBlock, u64),
+    Pause(bool),
+    End,
+}
+/// Room for every block a stream may queue, and its controls.
+pub(crate) const OWNED_ITEMS: usize = 256;
 
 const EPS: f64 = 0.000001;
 
@@ -30,6 +43,7 @@ impl Queued {
 }
 pub(crate) struct OwnedVoice {
     pub lead: crate::actor::Lead,
+    input: Consumer<OwnedItem>,
     queue: VecDeque<Queued>,
     pub state: Arc<SourceState>,
     converter: Converter,
@@ -51,7 +65,7 @@ impl OwnedVoice {
         state: Arc<SourceState>,
         rate: u32,
         block: PcmBlock,
-    ) -> Result<Box<Self>, (String, PcmBlock)> {
+    ) -> Result<(Box<Self>, Producer<OwnedItem>), (String, PcmBlock)> {
         let frequency = block.sample_rate;
         let converter = match Converter::new(frequency, rate) {
             Ok(converter) => converter,
@@ -66,8 +80,10 @@ impl OwnedVoice {
         };
         let timeline_end = queued.end();
         queue.push_back(queued);
-        Ok(Box::new(Self {
+        let (producer, input) = channel(OWNED_ITEMS);
+        let voice = Box::new(Self {
             lead: Default::default(),
+            input,
             queue,
             state,
             converter,
@@ -83,7 +99,8 @@ impl OwnedVoice {
             first_pts,
             timeline_end,
             rendered_until: 0.0,
-        }))
+        });
+        Ok((voice, producer))
     }
     pub(crate) fn frequency(&self) -> u32 {
         self.frequency
@@ -106,7 +123,47 @@ impl OwnedVoice {
         self.initialized = false;
         std::mem::replace(&mut self.converter, converter)
     }
-    pub fn push(&mut self, block: PcmBlock) -> Result<(), PcmBlock> {
+    /// Apply what the front end handed over, in order, at engine time
+    /// `now`; returns the items taken.
+    pub(crate) fn take(
+        &mut self,
+        now: f64,
+        retired: &mut Producer<Retired>,
+        ends: &AtomicU64,
+    ) -> u64 {
+        let mut taken = 0;
+        while !retired.is_full()
+            && let Some(item) = self.input.pop()
+        {
+            taken += 1;
+            match item {
+                OwnedItem::Pcm(block, refill_us) => match self.push(block) {
+                    Ok(()) => self.lead.refill(refill_us),
+                    Err(block) => {
+                        self.return_credit(&block);
+                        let result = retired.push(Retired::Pcm(block));
+                        debug_assert!(result.is_ok());
+                    }
+                },
+                OwnedItem::Pause(paused) => self.pause(paused, now),
+                OwnedItem::End => {
+                    self.ended = true;
+                    ends.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        taken
+    }
+    /// On the execution thread, free what was handed over and never taken;
+    /// returns the items freed.
+    pub(crate) fn discard_input(&mut self) -> u64 {
+        let mut freed = 0;
+        while self.input.pop().is_some() {
+            freed += 1;
+        }
+        freed
+    }
+    fn push(&mut self, block: PcmBlock) -> Result<(), PcmBlock> {
         if self.queue.len() == self.queue.capacity() {
             return Err(block);
         }
@@ -390,7 +447,7 @@ mod tests {
                 .collect(),
         };
         let block_us = 220 * 1_000_000 / 22_050; // ~9977 us
-        let mut voice = OwnedVoice::new(state, 48_000, block(0, 0))
+        let (mut voice, _input) = OwnedVoice::new(state, 48_000, block(0, 0))
             .ok()
             .expect("initial voice");
         // Push 16 blocks with an intentional gap after block 4.

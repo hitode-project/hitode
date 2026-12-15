@@ -4,7 +4,7 @@
 use crate::{
     clock::PlaybackClock,
     mixer::{PcmBlock, PcmMetrics},
-    owned::OwnedVoice,
+    owned::{OwnedItem, OwnedVoice},
     position::{Anchor, PositionMap},
     queue::{QueueHandle, QueueVoice},
     resample::Converter,
@@ -354,7 +354,6 @@ pub(crate) enum Retired {
 }
 enum Command {
     Insert(Voice, Option<Vec<Option<Voice>>>),
-    Pcm(PcmBlock, u64),
     Play(u64, bool, u64, Option<u32>),
     Epoch(u64, u64),
     Stop(u64, Option<u64>),
@@ -366,7 +365,6 @@ enum Command {
     Prepare(u64, Converter),
     Notices(u64, Vec<(u32, u32)>),
     Pause(u64, bool),
-    End(u64),
     Remove(u64),
     Suspend(bool),
     QueueFlush(u64, u64),
@@ -499,7 +497,7 @@ struct Control {
     events: Consumer<AudioEvent>,
     retired: Consumer<Retired>,
     backlog: VecDeque<Command>,
-    formats: BTreeMap<u64, (u32, Arc<SourceState>)>,
+    formats: BTreeMap<u64, Owned>,
     rings: BTreeMap<u64, (u32, u32)>,
     voice_capacity: usize,
     output_rate: u32,
@@ -525,6 +523,12 @@ impl Control {
         }
         Ok(())
     }
+}
+/// The execution thread's end of a timed stream.
+struct Owned {
+    frequency: u32,
+    state: Arc<SourceState>,
+    input: Producer<OwnedItem>,
 }
 /// Clone only within the execution thread. The SPSC endpoint itself is never cloned.
 #[derive(Clone)]
@@ -660,7 +664,14 @@ impl AudioControl {
                     drop(s);
                 }
                 Retired::XAudio(v) => drop(v),
-                Retired::Owned(v) => drop(v),
+                Retired::Owned(mut v) => {
+                    let freed = v.discard_input();
+                    self.stream
+                        .shared
+                        .pending_commands
+                        .fetch_sub(freed, Ordering::Release);
+                    drop(v);
+                }
                 Retired::Queue(v) => drop(v),
                 Retired::Pcm(v) => drop(v),
                 Retired::Samples(v) => drop(v),
@@ -712,7 +723,7 @@ impl AudioControl {
                 .rings
                 .get(&source)
                 .map(|(frequency, _)| *frequency)
-                .or_else(|| local.formats.get(&source).map(|(frequency, _)| *frequency));
+                .or_else(|| local.formats.get(&source).map(|owned| owned.frequency));
             if let Some(frequency) = frequency
                 && let Ok(converter) = Converter::new(frequency, rate)
             {
@@ -993,8 +1004,8 @@ impl AudioControl {
         let mut local = self.local.borrow_mut();
         if let Some(rate) = local.rings.get_mut(&source) {
             rate.0 = frequency;
-        } else if let Some(format) = local.formats.get_mut(&source) {
-            format.0 = frequency;
+        } else if let Some(owned) = local.formats.get_mut(&source) {
+            owned.frequency = frequency;
         }
         Ok(())
     }
@@ -1040,6 +1051,9 @@ impl AudioControl {
         self.send(Command::BreakLoop(source))
     }
     pub fn pause_pcm(&self, source: u64, paused: bool, _guest_us: u64) -> bool {
+        if self.local.borrow().formats.contains_key(&source) {
+            return self.hand_over(source, OwnedItem::Pause(paused)).is_ok();
+        }
         self.send(Command::Pause(source, paused))
     }
     /// All queued PCM has been consumed by the mixer.
@@ -1048,10 +1062,32 @@ impl AudioControl {
             .borrow()
             .formats
             .get(&source)
-            .is_none_or(|(_, state)| state.queued_blocks.load(Ordering::Acquire) == 0)
+            .is_none_or(|owned| owned.state.queued_blocks.load(Ordering::Acquire) == 0)
     }
     pub fn end_pcm(&self, source: u64) -> bool {
-        self.send(Command::End(source))
+        if !self.local.borrow().formats.contains_key(&source) {
+            return true;
+        }
+        self.hand_over(source, OwnedItem::End).is_ok()
+    }
+    /// Hand `item` to the timed stream `source` behind what it already has.
+    /// Items count as pending commands until the mixer takes them.
+    fn hand_over(&self, source: u64, item: OwnedItem) -> Result<(), OwnedItem> {
+        self.maintain();
+        let pending = &self.stream.shared.pending_commands;
+        pending.fetch_add(1, Ordering::Release);
+        let result = match self.local.borrow_mut().formats.get_mut(&source) {
+            Some(owned) => owned.input.push(item),
+            None => Err(item),
+        };
+        if result.is_err() {
+            pending.fetch_sub(1, Ordering::Release);
+            return result;
+        }
+        if let Some(mut reader) = self.stream.claim() {
+            reader.engine.service(&reader.shared);
+        }
+        Ok(())
     }
     pub fn flush_pcm(&self, source: u64) -> bool {
         if !self.send(Command::Remove(source)) {
@@ -1128,7 +1164,12 @@ impl AudioControl {
             .max(0) as u64;
         }
         let source = block.stream_id;
-        let existing = self.local.borrow().formats.get(&source).cloned();
+        let existing = self
+            .local
+            .borrow()
+            .formats
+            .get(&source)
+            .map(|owned| (owned.frequency, owned.state.clone()));
         let queue_us;
         if let Some((frequency, state)) = existing {
             if frequency != block.sample_rate
@@ -1139,9 +1180,9 @@ impl AudioControl {
             }
             queue_us = state.queued_us.fetch_add(duration, Ordering::Relaxed) + duration;
             state.queued_blocks.fetch_add(1, Ordering::Release);
-            if let Err(command) = self.try_send(Command::Pcm(block, refill_us)) {
-                let Command::Pcm(block, _) = command else {
-                    unreachable!("PCM command")
+            if let Err(item) = self.hand_over(source, OwnedItem::Pcm(block, refill_us)) {
+                let OwnedItem::Pcm(block, _) = item else {
+                    unreachable!("PCM item")
                 };
                 state.queued_us.fetch_sub(duration, Ordering::Relaxed);
                 state.queued_blocks.fetch_sub(1, Ordering::Release);
@@ -1153,7 +1194,7 @@ impl AudioControl {
             let state = Arc::new(SourceState::default());
             state.queued_us.store(duration, Ordering::Relaxed);
             state.queued_blocks.store(1, Ordering::Relaxed);
-            let mut voice = match OwnedVoice::new(
+            let (mut voice, input) = match OwnedVoice::new(
                 state.clone(),
                 self.stream.shared.rate.load(Ordering::Acquire),
                 block,
@@ -1169,10 +1210,14 @@ impl AudioControl {
                 };
                 return Err(voice.take_initial());
             }
-            self.local
-                .borrow_mut()
-                .formats
-                .insert(source, (frequency, state));
+            self.local.borrow_mut().formats.insert(
+                source,
+                Owned {
+                    frequency,
+                    state,
+                    input,
+                },
+            );
             self.stream
                 .shared
                 .counters
@@ -1242,11 +1287,9 @@ impl Engine {
                 | Command::Prepare(id, ..)
                 | Command::Notices(id, ..)
                 | Command::Pause(id, ..)
-                | Command::End(id)
                 | Command::Remove(id)
                 | Command::QueueFlush(id, _)
                 | Command::BreakLoop(id) => Some(*id),
-                Command::Pcm(b, _) => Some(b.stream_id),
                 _ => None,
             };
             let at = source.and_then(|id| {
@@ -1264,20 +1307,6 @@ impl Engine {
                         self.retire(Retired::Slots(old));
                     }
                     self.insert(voice, at);
-                }
-                Command::Pcm(block, refill_us) => {
-                    if let Some(Voice::Owned { voice, .. }) =
-                        at.and_then(|i| self.voices[i].as_mut())
-                    {
-                        if let Err(block) = voice.push(block) {
-                            voice.return_credit(&block);
-                            self.retire(Retired::Pcm(block));
-                        } else {
-                            voice.lead.refill(refill_us);
-                        }
-                    } else {
-                        self.retire(Retired::Pcm(block));
-                    }
                 }
                 Command::Remove(source) => {
                     if let Some(i) = at {
@@ -1410,9 +1439,6 @@ impl Engine {
                             (Voice::Owned { voice, .. }, Command::Gain(_, gain)) => {
                                 voice.set_gain(gain)
                             }
-                            (Voice::Owned { voice, .. }, Command::Pause(_, paused)) => {
-                                voice.pause(paused, self.cursor_us)
-                            }
                             (Voice::Queue { voice, .. }, Command::Gain(_, gain)) => {
                                 voice.set_gain(gain)
                             }
@@ -1424,10 +1450,6 @@ impl Engine {
                             }
                             (Voice::Queue { voice, .. }, Command::BreakLoop(_)) => {
                                 voice.break_loop()
-                            }
-                            (Voice::Owned { voice, .. }, Command::End(_)) => {
-                                voice.ended = true;
-                                shared.counters.ends.fetch_add(1, Ordering::Relaxed);
                             }
                             (
                                 Voice::Ring {
@@ -1468,9 +1490,15 @@ impl Engine {
                 }
             }
         }
+        // Timed streams take what their own SPSC holds after the commands.
         for voice in self.voices.iter_mut().flatten() {
-            if let Voice::XAudio { graph, .. } = voice {
-                graph.service();
+            match voice {
+                Voice::XAudio { graph, .. } => graph.service(),
+                Voice::Owned { voice, .. } => {
+                    processed +=
+                        voice.take(self.cursor_us, &mut self.retired, &shared.counters.ends)
+                }
+                _ => {}
             }
         }
         if let Some(voice) = self
@@ -2101,6 +2129,33 @@ mod tests {
         }
     }
 
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_flushed_stream_leaves_nothing_pending() {
+        let control = AudioControl::new(false);
+        assert!(control.push_pcm(pcm(1, 0, 100)).is_ok());
+        // The device holds the engine, so later blocks wait in the stream's SPSC.
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        for at in 1..4 {
+            assert!(control.push_pcm(pcm(1, at * 100_000, 100)).is_ok());
+        }
+        let pending = || {
+            control
+                .stream
+                .shared
+                .pending_commands
+                .load(Ordering::Acquire)
+        };
+        assert_eq!(pending(), 3);
+        assert!(control.flush_pcm(1));
+        reader.read(&mut [], 0);
+        assert!(reader.engine.voices.iter().all(Option::is_none));
+        // The untaken blocks are freed with the voice, on this thread.
+        control.maintain();
+        assert_eq!(pending(), 0);
+        assert!(!control.stream().active());
+    }
+
     #[test]
     fn refused_pcm_lifecycle_commands_keep_ownership_for_retry() {
         let control = AudioControl::new(false);
@@ -2119,7 +2174,9 @@ mod tests {
         for _ in 0..6144 {
             assert!(control.set_gain(1, 1.0));
         }
-        assert!(!control.end_pcm(1));
+        // The end travels behind the stream's own PCM, not in the full
+        // command lane; it takes effect once the mixer takes it.
+        assert!(control.end_pcm(1));
         assert!(!control.flush_pcm(1));
         assert!(!control.remove_pcm(1));
         assert!(control.local.borrow().formats.contains_key(&1));
@@ -2128,8 +2185,6 @@ mod tests {
         };
         assert!(!voice.ended);
         drain(&control, &mut reader);
-        assert!(control.end_pcm(1));
-        reader.read(&mut [], 0);
         let Voice::Owned { voice, .. } = reader.engine.voices[0].as_ref().unwrap() else {
             panic!("PCM")
         };

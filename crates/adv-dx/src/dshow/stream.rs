@@ -1980,6 +1980,12 @@ mod tests {
         (m, graph, audio, reader)
     }
 
+    /// Fill stream 1's own queue with no-op resumes. The test holds the
+    /// device reader, so the mixer takes nothing until `recover`.
+    fn saturate_stream(audio: &adv_device::AudioControl) {
+        while audio.pause_pcm(1, false, 0) {}
+    }
+
     fn recover(audio: &adv_device::AudioControl, reader: &mut adv_device::DeviceReader) {
         for _ in 0..4 {
             reader.read(&mut [0.0; 2], 0);
@@ -2015,7 +2021,8 @@ mod tests {
     #[test]
     fn graph_pause_holds_queued_pcm_and_resume_plays_it() {
         let (mut m, _, audio, mut reader) = audio_session();
-        // A saturated command queue leaves the pause to the next pass.
+        // A full stream queue leaves the pause to the next pass.
+        saturate_stream(&audio);
         assert!(!sync_audio_pause(&mut env(&mut m), 1, true));
         assert!(!m.ext.get::<State>().sessions[&1].audio_paused);
         recover(&audio, &mut reader);
@@ -2066,6 +2073,7 @@ mod tests {
     #[test]
     fn saturated_end_retries_without_early_completion() {
         let (mut m, graph, audio, mut reader) = audio_session();
+        saturate_stream(&audio);
         let outcome = end_of_stream(&mut env(&mut m), 1);
         assert!(!m.ext.get::<State>().sessions[&1].ended);
         assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 0);
@@ -2099,6 +2107,7 @@ mod tests {
                 channels: 1,
                 samples: vec![0.25],
             });
+        saturate_stream(&audio);
         let outcome = end_of_stream(&mut env(&mut m), 1);
         let s = &m.ext.get::<State>().sessions[&1];
         assert!(!s.ended);

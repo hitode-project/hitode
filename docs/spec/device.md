@@ -216,6 +216,7 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 ### DEV-AUDIO-5 Owned PCM timing
 
 **Rule**: Owned PCM clock conversion MUST use guest and device readings from the same synchronization point. Decode duration MUST NOT shift a continuous audio stream's presentation timestamps. Queue-depth metrics MUST measure total queued duration per stream.
+A stream's PCM, pause and end MUST reach the mixer in the order handed over, outside the shared command queue.
 **Verification**: Test
 
 ## Fonts
