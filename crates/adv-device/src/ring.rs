@@ -298,24 +298,148 @@ impl Coverage {
         })
     }
 }
-pub struct RingVoice {
-    pub(crate) lead: crate::actor::Lead,
-    /// The front end's Locks, Unlocks and rate changes.
-    items: Option<Lane<RingItem>>,
+/// Where a ring reads its source frames from: the guest buffer and its
+/// format, the frames staged ahead of the play position, and which parts
+/// of a streaming buffer were written in this generation.
+struct Source {
     view: Arc<dyn SharedReadView>,
-    pub bytes: u32,
+    bytes: u32,
     channels: u16,
     bits: u16,
     float: bool,
-    frequency: u32,
-    converter: Converter,
-    phase: u64,
-    minimum_position: u64,
     staged: Vec<[f32; 2]>,
     staged_valid: Vec<u64>,
     staged_missing: Vec<u64>,
     staged_start: u64,
     staged_end: u64,
+    looping: bool,
+    generation: u64,
+    written: Vec<Coverage>,
+    streaming: bool,
+}
+impl Source {
+    /// The frame at `source_frame`, staged or read from the guest buffer.
+    fn read(&self, source_frame: u64, total_frames: u64) -> [f32; 2] {
+        let (staged, range, valid) = (
+            &self.staged,
+            self.staged_start..self.staged_end,
+            &self.staged_valid,
+        );
+        let (streaming, generation, written) = (self.streaming, self.generation, &self.written);
+        let index = (source_frame as usize) & staged.len().wrapping_sub(1);
+        if !staged.is_empty()
+            && range.contains(&source_frame)
+            && (valid[index / 64] >> (index % 64)) & 1 != 0
+        {
+            if streaming {
+                let pos = source_frame % total_frames;
+                if !written[pos as usize / 64].covers(
+                    generation as u32,
+                    (source_frame / total_frames) as u32,
+                    (pos % 64) as u32,
+                ) {
+                    return [0.0; 2];
+                }
+            }
+            return staged[index];
+        }
+        self.read_checked(source_frame).0
+    }
+    /// The frame at `frame` read from the guest buffer, and whether a
+    /// streaming buffer had not written it this generation.
+    fn read_checked(&self, frame: u64) -> ([f32; 2], bool) {
+        let (view, bytes, channels, bits, float) = (
+            self.view.as_ref(),
+            self.bytes,
+            self.channels,
+            self.bits,
+            self.float,
+        );
+        let (looping, streaming, generation, written) =
+            (self.looping, self.streaming, self.generation, &self.written);
+        let align = u32::from(channels) * u32::from(bits) / 8;
+        let frames = u64::from(bytes / align);
+        if !looping && frame >= frames {
+            return ([0.0; 2], false);
+        }
+        let position = frame % frames;
+        let cell = written[position as usize / 64];
+        if streaming
+            && !cell.covers(
+                generation as u32,
+                (frame / frames) as u32,
+                (position % 64) as u32,
+            )
+        {
+            return ([0.0; 2], true);
+        }
+        let at = position as usize * align as usize;
+        let bytes_per_sample = usize::from(bits) / 8;
+        let sample = |channel: usize| {
+            let at = at + channel.min(usize::from(channels) - 1) * bytes_per_sample;
+            match (float, bits) {
+                (true, 32) => {
+                    let value = f32::from_le_bytes([
+                        view.load_u8(at),
+                        view.load_u8(at + 1),
+                        view.load_u8(at + 2),
+                        view.load_u8(at + 3),
+                    ]);
+                    if value.is_finite() { value } else { 0.0 }
+                }
+                (_, 8) => (f32::from(view.load_u8(at)) - 128.0) / 128.0,
+                (_, 16) => {
+                    f32::from(i16::from_le_bytes([view.load_u8(at), view.load_u8(at + 1)]))
+                        / 32768.0
+                }
+                (_, 24) => {
+                    let raw = (i32::from(view.load_u8(at)) << 8)
+                        | (i32::from(view.load_u8(at + 1)) << 16)
+                        | (i32::from(view.load_u8(at + 2)) << 24);
+                    (raw as f32) / 2147483648.0
+                }
+                _ => {
+                    i32::from_le_bytes([
+                        view.load_u8(at),
+                        view.load_u8(at + 1),
+                        view.load_u8(at + 2),
+                        view.load_u8(at + 3),
+                    ]) as f32
+                        / 2147483648.0
+                }
+            }
+        };
+        let stereo = if channels <= 2 {
+            [sample(0), sample(1)]
+        } else {
+            let center = if channels >= 3 {
+                sample(2) * 0.707_106_77
+            } else {
+                0.0
+            };
+            let back_l = if channels >= 5 { sample(4) * 0.5 } else { 0.0 };
+            let back_r = if channels >= 6 { sample(5) * 0.5 } else { 0.0 };
+            let side_l = if channels >= 7 { sample(6) * 0.5 } else { 0.0 };
+            let side_r = if channels >= 8 { sample(7) * 0.5 } else { 0.0 };
+            [
+                sample(0) + center + back_l + side_l,
+                sample(1) + center + back_r + side_r,
+            ]
+        };
+        (stereo, false)
+    }
+}
+
+pub struct RingVoice {
+    pub(crate) lead: crate::actor::Lead,
+    /// The front end's Locks, Unlocks and rate changes.
+    items: Option<Lane<RingItem>>,
+    /// Where it reads its source frames from.
+    source: Source,
+    frequency: u32,
+    converter: Converter,
+    phase: u64,
+    minimum_position: u64,
     converter_frame: u64,
     /// The last source frames fed, by frame, and the run of frames kept.
     history: Vec<[f32; 2]>,
@@ -326,12 +450,8 @@ pub struct RingVoice {
     lag: i64,
     pub playing: bool,
     draining: u32,
-    pub looping: bool,
-    generation: u64,
-    written: Vec<Coverage>,
     committed: Vec<Coverage>,
     partial_commits: bool,
-    streaming: bool,
     initial_partial: bool,
     notifications: Vec<(u32, u32)>,
     pending_notices: [u64; 16],
@@ -385,34 +505,36 @@ impl RingVoice {
         };
         let coverage_words = frames.div_ceil(64) as usize;
         Ok(Box::new(Self {
+            source: Source {
+                view: config.view,
+                bytes: config.bytes,
+                channels: config.channels,
+                bits: config.bits,
+                float: config.float,
+                staged: vec![[0.0; 2]; staged_cap],
+                staged_valid: vec![0; staged_cap.div_ceil(64)],
+                staged_missing: vec![0; staged_cap.div_ceil(64)],
+                staged_start: 0,
+                staged_end: 0,
+                looping: false,
+                generation: 0,
+                written: vec![Coverage::default(); coverage_words],
+                streaming: false,
+            },
             lead: Default::default(),
             items: None,
-            view: config.view,
-            bytes: config.bytes,
-            channels: config.channels,
-            bits: config.bits,
-            float: config.float,
             frequency: config.frequency,
             converter: Converter::new(config.frequency, config.output_rate)?,
             phase: 0,
             minimum_position: 0,
-            staged: vec![[0.0; 2]; staged_cap],
-            staged_valid: vec![0; staged_cap.div_ceil(64)],
-            staged_missing: vec![0; staged_cap.div_ceil(64)],
-            staged_start: 0,
-            staged_end: 0,
             converter_frame: 0,
             history: vec![[0.0; 2]; HISTORY],
             history_range: 0..0,
             lag: 0,
             playing: false,
             draining: 0,
-            looping: false,
-            generation: 0,
-            written: vec![Coverage::default(); coverage_words],
             committed: vec![Coverage::default(); coverage_words],
             partial_commits: false,
-            streaming: false,
             initial_partial: false,
             notifications: config.notifications,
             pending_notices: [0; 16],
@@ -438,10 +560,10 @@ impl RingVoice {
         if wanted < half { wanted } else { half }
     }
     fn align(&self) -> u32 {
-        u32::from(self.channels) * u32::from(self.bits) / 8
+        u32::from(self.source.channels) * u32::from(self.source.bits) / 8
     }
     fn frames(&self) -> u64 {
-        u64::from(self.bytes / self.align())
+        u64::from(self.source.bytes / self.align())
     }
     pub fn position(&self) -> u32 {
         (((self.phase >> 32) % self.frames()) * u64::from(self.align())) as u32
@@ -459,10 +581,10 @@ impl RingVoice {
     pub(crate) fn total_write_position(&self) -> u64 {
         let mut frame = self.phase >> 32;
         if self.playing {
-            frame = if self.staged.is_empty() {
+            frame = if self.source.staged.is_empty() {
                 frame.max(self.converter_frame)
             } else {
-                frame.max(self.staged_end)
+                frame.max(self.source.staged_end)
             };
         }
         frame * u64::from(self.align())
@@ -471,27 +593,30 @@ impl RingVoice {
         self.minimum_position
     }
     fn clear_staged(&mut self, frame: u64) {
-        self.staged_start = frame;
-        self.staged_end = frame;
+        self.source.staged_start = frame;
+        self.source.staged_end = frame;
         self.converter_frame = frame;
         self.history_range = frame..frame;
         self.lag = self.phase.wrapping_sub(frame << 32) as i64;
-        self.staged_valid.fill(0);
-        self.staged_missing.fill(0);
+        self.source.staged_valid.fill(0);
+        self.source.staged_missing.fill(0);
     }
     fn is_staged_valid(&self, frame: u64) -> bool {
-        if self.staged.is_empty() || frame < self.staged_start || frame >= self.staged_end {
+        if self.source.staged.is_empty()
+            || frame < self.source.staged_start
+            || frame >= self.source.staged_end
+        {
             return false;
         }
-        let idx = (frame as usize) & (self.staged.len() - 1);
-        (self.staged_valid[idx / 64] >> (idx % 64)) & 1 != 0
+        let idx = (frame as usize) & (self.source.staged.len() - 1);
+        (self.source.staged_valid[idx / 64] >> (idx % 64)) & 1 != 0
     }
     fn is_staged_missing(&self, frame: u64) -> bool {
         if !self.is_staged_valid(frame) {
             return false;
         }
-        let idx = (frame as usize) & (self.staged.len() - 1);
-        (self.staged_missing[idx / 64] >> (idx % 64)) & 1 != 0
+        let idx = (frame as usize) & (self.source.staged.len() - 1);
+        (self.source.staged_missing[idx / 64] >> (idx % 64)) & 1 != 0
     }
     fn can_freeze(&self, frame: u64) -> bool {
         if !self.partial_commits {
@@ -500,90 +625,84 @@ impl RingVoice {
         let total = self.frames();
         let pos = frame % total;
         self.committed[pos as usize / 64].covers(
-            self.generation as u32,
+            self.source.generation as u32,
             (frame / total) as u32,
             (pos % 64) as u32,
         )
     }
     fn try_freeze_frame(&mut self, frame: u64) {
-        let idx = (frame as usize) & (self.staged.len() - 1);
+        let idx = (frame as usize) & (self.source.staged.len() - 1);
         let word = idx / 64;
         let bit = 1u64 << (idx % 64);
-        if self.staged_valid[word] & bit != 0 || !self.can_freeze(frame) {
+        if self.source.staged_valid[word] & bit != 0 || !self.can_freeze(frame) {
             return;
         }
-        let (sample, absent) = Self::read_checked(
-            self.view.as_ref(),
-            self.bytes,
-            self.channels,
-            self.bits,
-            self.float,
-            self.looping,
-            self.streaming,
-            self.generation,
-            &self.written,
-            frame,
-        );
-        self.staged[idx] = sample;
-        self.staged_valid[word] |= bit;
+        let (sample, absent) = self.source.read_checked(frame);
+        self.source.staged[idx] = sample;
+        self.source.staged_valid[word] |= bit;
         if absent {
-            self.staged_missing[word] |= bit;
+            self.source.staged_missing[word] |= bit;
         } else {
-            self.staged_missing[word] &= !bit;
+            self.source.staged_missing[word] &= !bit;
         }
     }
     fn refresh_staged(&mut self) {
-        if !self.playing || self.staged.is_empty() {
+        if !self.playing || self.source.staged.is_empty() {
             return;
         }
-        for frame in self.staged_start..self.staged_end {
+        for frame in self.source.staged_start..self.source.staged_end {
             self.try_freeze_frame(frame);
         }
     }
     fn stage_ahead(&mut self) {
         let play_frame = self.phase >> 32;
-        if !self.staged.is_empty() {
-            let mask = self.staged.len() - 1;
-            while self.staged_start < play_frame && self.staged_start < self.staged_end {
-                let idx = (self.staged_start as usize) & mask;
+        if !self.source.staged.is_empty() {
+            let mask = self.source.staged.len() - 1;
+            while self.source.staged_start < play_frame
+                && self.source.staged_start < self.source.staged_end
+            {
+                let idx = (self.source.staged_start as usize) & mask;
                 let bit = 1u64 << (idx % 64);
-                self.staged_valid[idx / 64] &= !bit;
-                self.staged_missing[idx / 64] &= !bit;
-                self.staged_start += 1;
+                self.source.staged_valid[idx / 64] &= !bit;
+                self.source.staged_missing[idx / 64] &= !bit;
+                self.source.staged_start += 1;
             }
         }
-        if self.staged_start < play_frame {
-            self.staged_start = play_frame;
+        if self.source.staged_start < play_frame {
+            self.source.staged_start = play_frame;
         }
-        if self.staged_end < self.staged_start {
-            self.staged_end = self.staged_start;
+        if self.source.staged_end < self.source.staged_start {
+            self.source.staged_end = self.source.staged_start;
         }
-        if self.converter_frame < self.staged_start {
-            self.converter_frame = self.staged_start;
+        if self.converter_frame < self.source.staged_start {
+            self.converter_frame = self.source.staged_start;
         }
-        if !self.playing || self.staged.is_empty() || (!self.looping && play_frame >= self.frames())
+        if !self.playing
+            || self.source.staged.is_empty()
+            || (!self.source.looping && play_frame >= self.frames())
         {
             return;
         }
         let lead = Self::staged_lead_frames(self.frames(), self.frequency);
-        let mut target = (play_frame + lead).min(self.staged_start + self.staged.len() as u64);
-        if !self.looping {
+        let mut target =
+            (play_frame + lead).min(self.source.staged_start + self.source.staged.len() as u64);
+        if !self.source.looping {
             target = target.min(self.frames());
         }
-        while self.staged_end < target {
-            let frame = self.staged_end;
-            self.staged_end += 1;
+        while self.source.staged_end < target {
+            let frame = self.source.staged_end;
+            self.source.staged_end += 1;
             self.try_freeze_frame(frame);
         }
     }
     /// Contiguous coverage from the playback phase, bounded to one ring traversal.
     pub(crate) fn lead_us(&self) -> Option<f64> {
-        if !self.streaming || !self.playing {
+        if !self.source.streaming || !self.playing {
             return None;
         }
         let total = self.frames();
         let first = self.phase >> 32;
-        let limit = if self.looping {
+        let limit = if self.source.looping {
             total
         } else {
             total.saturating_sub(first)
@@ -596,11 +715,12 @@ impl RingVoice {
             let run = (64 - u64::from(bit))
                 .min(total - position)
                 .min(limit - covered);
-            let mask = self.written[position as usize / 64]
+            let mask = self.source.written[position as usize / 64]
                 .epochs
                 .iter()
                 .filter(|e| {
-                    e.generation == self.generation as u32 && e.turn >= (frame / total) as u32
+                    e.generation == self.source.generation as u32
+                        && e.turn >= (frame / total) as u32
                 })
                 .fold(0, |mask, e| mask | e.mask);
             let available = u64::from((mask >> bit).trailing_ones()).min(run);
@@ -696,19 +816,7 @@ impl RingVoice {
             converter_frame,
             history,
             history_range,
-            staged,
-            staged_start,
-            staged_end,
-            staged_valid,
-            view,
-            bytes,
-            channels,
-            bits,
-            float,
-            looping,
-            streaming,
-            generation,
-            written,
+            source,
             ..
         } = self;
         let mut frame = from;
@@ -723,22 +831,7 @@ impl RingVoice {
                     return [0.0; 2];
                 }
                 frame += 1;
-                let sample = Self::read_source(
-                    staged,
-                    *staged_start..*staged_end,
-                    staged_valid,
-                    view.as_ref(),
-                    *bytes,
-                    *channels,
-                    *bits,
-                    *float,
-                    *looping,
-                    *streaming,
-                    *generation,
-                    written,
-                    source_frame,
-                    total,
-                );
+                let sample = source.read(source_frame, total);
                 Self::record(history, history_range, source_frame, sample);
                 sample
             });
@@ -778,10 +871,10 @@ impl RingVoice {
             self.minimum_position = self.total_position();
         }
         self.draining = 0;
-        if !was_playing && self.written.iter().any(|cell| cell.pending != 0) {
-            self.generation = (self.generation + 1) % u64::from(u32::MAX);
+        if !was_playing && self.source.written.iter().any(|cell| cell.pending != 0) {
+            self.source.generation = (self.source.generation + 1) % u64::from(u32::MAX);
             let frames = self.frames();
-            self.initial_partial = self.written.iter().enumerate().any(|(index, cell)| {
+            self.initial_partial = self.source.written.iter().enumerate().any(|(index, cell)| {
                 let length = (frames - index as u64 * 64).min(64);
                 let full = if length == 64 {
                     u64::MAX
@@ -800,8 +893,8 @@ impl RingVoice {
                 cell.pending == full
             });
             self.partial_commits = !committed_full;
-            let generation = self.generation as u32;
-            for cell in &mut self.written {
+            let generation = self.source.generation as u32;
+            for cell in &mut self.source.written {
                 if cell.pending != 0 {
                     cell.mark(generation, 0, cell.pending);
                     cell.pending = 0;
@@ -814,32 +907,32 @@ impl RingVoice {
                 }
             }
         }
-        if was_playing && self.looping != looping && self.staged_end > self.frames() {
-            let boundary = self.frames().max(self.staged_start);
+        if was_playing && self.source.looping != looping && self.source.staged_end > self.frames() {
+            let boundary = self.frames().max(self.source.staged_start);
             if looping {
-                if !self.staged.is_empty() {
-                    let mask = self.staged.len() - 1;
-                    for frame in boundary..self.staged_end {
+                if !self.source.staged.is_empty() {
+                    let mask = self.source.staged.len() - 1;
+                    for frame in boundary..self.source.staged_end {
                         let idx = (frame as usize) & mask;
                         let bit = 1u64 << (idx % 64);
-                        self.staged_valid[idx / 64] &= !bit;
-                        self.staged_missing[idx / 64] &= !bit;
+                        self.source.staged_valid[idx / 64] &= !bit;
+                        self.source.staged_missing[idx / 64] &= !bit;
                     }
                 }
-                self.staged_end = self.staged_end.min(boundary);
-                self.converter_frame = self.converter_frame.min(self.staged_end);
-            } else if !self.staged.is_empty() {
-                let mask = self.staged.len() - 1;
-                for frame in boundary..self.staged_end {
+                self.source.staged_end = self.source.staged_end.min(boundary);
+                self.converter_frame = self.converter_frame.min(self.source.staged_end);
+            } else if !self.source.staged.is_empty() {
+                let mask = self.source.staged.len() - 1;
+                for frame in boundary..self.source.staged_end {
                     let idx = (frame as usize) & mask;
                     let bit = 1u64 << (idx % 64);
-                    self.staged[idx] = [0.0; 2];
-                    self.staged_valid[idx / 64] |= bit;
-                    self.staged_missing[idx / 64] &= !bit;
+                    self.source.staged[idx] = [0.0; 2];
+                    self.source.staged_valid[idx / 64] |= bit;
+                    self.source.staged_missing[idx / 64] &= !bit;
                 }
             }
         }
-        self.looping = looping;
+        self.source.looping = looping;
         self.playing = true;
         if !was_playing {
             self.clear_staged(self.phase >> 32);
@@ -1032,9 +1125,9 @@ impl RingVoice {
         state
             .minimum_position
             .store(self.minimum_position(), Ordering::Relaxed);
-        state.bytes.store(self.bytes, Ordering::Relaxed);
+        state.bytes.store(self.source.bytes, Ordering::Relaxed);
         state.align.store(self.alignment(), Ordering::Relaxed);
-        state.looping.store(self.looping, Ordering::Relaxed);
+        state.looping.store(self.source.looping, Ordering::Relaxed);
         state.generation.store(generation, Ordering::Relaxed);
         state.sequence.fetch_add(1, Ordering::Release);
         let mut sent = false;
@@ -1075,21 +1168,24 @@ impl RingVoice {
         if len == 0 {
             return;
         }
-        if self.playing && self.initial_partial && self.notifications.len() >= 2 && len < self.bytes
+        if self.playing
+            && self.initial_partial
+            && self.notifications.len() >= 2
+            && len < self.source.bytes
         {
-            self.streaming = true;
+            self.source.streaming = true;
         }
         let frame = u64::from(offset / self.align());
         let count = u64::from(len / self.align());
         let total = self.frames();
         Self::mark_coverage(
-            &mut self.written,
-            &self.staged_valid,
-            self.staged.len(),
-            self.staged_start,
-            self.staged_end,
+            &mut self.source.written,
+            &self.source.staged_valid,
+            self.source.staged.len(),
+            self.source.staged_start,
+            self.source.staged_end,
             self.playing,
-            self.generation as u32,
+            self.source.generation as u32,
             self.phase >> 32,
             total,
             frame,
@@ -1103,7 +1199,7 @@ impl RingVoice {
         if len == 0 {
             return;
         }
-        if self.playing && len < self.bytes {
+        if self.playing && len < self.source.bytes {
             self.partial_commits = true;
         }
         let frame = u64::from(offset / self.align());
@@ -1111,12 +1207,12 @@ impl RingVoice {
         let total = self.frames();
         Self::mark_coverage(
             &mut self.committed,
-            &self.staged_valid,
-            self.staged.len(),
-            self.staged_start,
-            self.staged_end,
+            &self.source.staged_valid,
+            self.source.staged.len(),
+            self.source.staged_start,
+            self.source.staged_end,
             self.playing,
-            self.generation as u32,
+            self.source.generation as u32,
             self.phase >> 32,
             total,
             frame,
@@ -1124,138 +1220,6 @@ impl RingVoice {
             false,
         );
         self.refresh_staged();
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn read_checked(
-        view: &dyn SharedReadView,
-        bytes: u32,
-        channels: u16,
-        bits: u16,
-        float: bool,
-        looping: bool,
-        streaming: bool,
-        generation: u64,
-        written: &[Coverage],
-        frame: u64,
-    ) -> ([f32; 2], bool) {
-        let align = u32::from(channels) * u32::from(bits) / 8;
-        let frames = u64::from(bytes / align);
-        if !looping && frame >= frames {
-            return ([0.0; 2], false);
-        }
-        let position = frame % frames;
-        let cell = written[position as usize / 64];
-        if streaming
-            && !cell.covers(
-                generation as u32,
-                (frame / frames) as u32,
-                (position % 64) as u32,
-            )
-        {
-            return ([0.0; 2], true);
-        }
-        let at = position as usize * align as usize;
-        let bytes_per_sample = usize::from(bits) / 8;
-        let sample = |channel: usize| {
-            let at = at + channel.min(usize::from(channels) - 1) * bytes_per_sample;
-            match (float, bits) {
-                (true, 32) => {
-                    let value = f32::from_le_bytes([
-                        view.load_u8(at),
-                        view.load_u8(at + 1),
-                        view.load_u8(at + 2),
-                        view.load_u8(at + 3),
-                    ]);
-                    if value.is_finite() { value } else { 0.0 }
-                }
-                (_, 8) => (f32::from(view.load_u8(at)) - 128.0) / 128.0,
-                (_, 16) => {
-                    f32::from(i16::from_le_bytes([view.load_u8(at), view.load_u8(at + 1)]))
-                        / 32768.0
-                }
-                (_, 24) => {
-                    let raw = (i32::from(view.load_u8(at)) << 8)
-                        | (i32::from(view.load_u8(at + 1)) << 16)
-                        | (i32::from(view.load_u8(at + 2)) << 24);
-                    (raw as f32) / 2147483648.0
-                }
-                _ => {
-                    i32::from_le_bytes([
-                        view.load_u8(at),
-                        view.load_u8(at + 1),
-                        view.load_u8(at + 2),
-                        view.load_u8(at + 3),
-                    ]) as f32
-                        / 2147483648.0
-                }
-            }
-        };
-        let stereo = if channels <= 2 {
-            [sample(0), sample(1)]
-        } else {
-            let center = if channels >= 3 {
-                sample(2) * 0.707_106_77
-            } else {
-                0.0
-            };
-            let back_l = if channels >= 5 { sample(4) * 0.5 } else { 0.0 };
-            let back_r = if channels >= 6 { sample(5) * 0.5 } else { 0.0 };
-            let side_l = if channels >= 7 { sample(6) * 0.5 } else { 0.0 };
-            let side_r = if channels >= 8 { sample(7) * 0.5 } else { 0.0 };
-            [
-                sample(0) + center + back_l + side_l,
-                sample(1) + center + back_r + side_r,
-            ]
-        };
-        (stereo, false)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn read_source(
-        staged: &[[f32; 2]],
-        range: std::ops::Range<u64>,
-        valid: &[u64],
-        view: &dyn SharedReadView,
-        bytes: u32,
-        channels: u16,
-        bits: u16,
-        float: bool,
-        looping: bool,
-        streaming: bool,
-        generation: u64,
-        written: &[Coverage],
-        source_frame: u64,
-        total_frames: u64,
-    ) -> [f32; 2] {
-        let index = (source_frame as usize) & staged.len().wrapping_sub(1);
-        if !staged.is_empty()
-            && range.contains(&source_frame)
-            && (valid[index / 64] >> (index % 64)) & 1 != 0
-        {
-            if streaming {
-                let pos = source_frame % total_frames;
-                if !written[pos as usize / 64].covers(
-                    generation as u32,
-                    (source_frame / total_frames) as u32,
-                    (pos % 64) as u32,
-                ) {
-                    return [0.0; 2];
-                }
-            }
-            return staged[index];
-        }
-        Self::read_checked(
-            view,
-            bytes,
-            channels,
-            bits,
-            float,
-            looping,
-            streaming,
-            generation,
-            written,
-            source_frame,
-        )
-        .0
     }
     fn render_native(&mut self, out: &mut [f32], channels: u16, missing: &mut [u64]) -> usize {
         self.audible = false;
@@ -1273,7 +1237,7 @@ impl RingVoice {
         self.starved = false;
         for (index, output) in out.chunks_exact_mut(usize::from(channels)).enumerate() {
             let frame = self.phase >> 32;
-            if !self.looping && frame >= total {
+            if !self.source.looping && frame >= total {
                 self.playing = false;
                 for (i, &(offset, _)) in self.notifications.iter().enumerate() {
                     if offset == u32::MAX {
@@ -1286,11 +1250,11 @@ impl RingVoice {
                 self.starved = true;
                 break;
             }
-            if self.streaming {
+            if self.source.streaming {
                 let position = frame % total;
-                let cell = self.written[position as usize / 64];
+                let cell = self.source.written[position as usize / 64];
                 let covered = cell.covers(
-                    self.generation as u32,
+                    self.source.generation as u32,
                     (frame / total) as u32,
                     (position % 64) as u32,
                 );
@@ -1300,22 +1264,7 @@ impl RingVoice {
                     missing[index / 64] |= 1 << (index % 64);
                 }
             }
-            let sample = Self::read_source(
-                &self.staged,
-                self.staged_start..self.staged_end,
-                &self.staged_valid,
-                self.view.as_ref(),
-                self.bytes,
-                self.channels,
-                self.bits,
-                self.float,
-                self.looping,
-                self.streaming,
-                self.generation,
-                &self.written,
-                frame,
-                total,
-            );
+            let sample = self.source.read(frame, total);
             Self::record(&mut self.history, &mut self.history_range, frame, sample);
             if self.gain_frames != 0 {
                 for (gain, target) in self.gain.iter_mut().zip(self.target_gain) {
@@ -1363,7 +1312,7 @@ impl RingVoice {
         self.starved = false;
         for (index, output) in out.chunks_exact_mut(usize::from(channels)).enumerate() {
             let frame = self.phase >> 32;
-            if self.playing && !self.looping && frame >= total {
+            if self.playing && !self.source.looping && frame >= total {
                 self.playing = false;
                 self.draining = self.converter.tail_frames();
                 for (i, &(offset, _)) in self.notifications.iter().enumerate() {
@@ -1377,14 +1326,15 @@ impl RingVoice {
             }
             self.stage_ahead();
             let position = frame % total;
-            let cell = self.written[position as usize / 64];
+            let cell = self.source.written[position as usize / 64];
             let covered = cell.covers(
-                self.generation as u32,
+                self.source.generation as u32,
                 (frame / total) as u32,
                 (position % 64) as u32,
             );
-            let absent =
-                self.playing && self.streaming && (!covered || self.is_staged_missing(frame));
+            let absent = self.playing
+                && self.source.streaming
+                && (!covered || self.is_staged_missing(frame));
             self.missing_frames += u64::from(absent);
             if absent {
                 missing[index / 64] |= 1 << (index % 64);
@@ -1395,22 +1345,7 @@ impl RingVoice {
                     return [0.0; 2];
                 }
                 self.converter_frame += 1;
-                let sample = Self::read_source(
-                    &self.staged,
-                    self.staged_start..self.staged_end,
-                    &self.staged_valid,
-                    self.view.as_ref(),
-                    self.bytes,
-                    self.channels,
-                    self.bits,
-                    self.float,
-                    self.looping,
-                    self.streaming,
-                    self.generation,
-                    &self.written,
-                    source_frame,
-                    total,
-                );
+                let sample = self.source.read(source_frame, total);
                 Self::record(
                     &mut self.history,
                     &mut self.history_range,
@@ -1449,7 +1384,7 @@ impl RingVoice {
     fn crossed_notifications(&mut self, first: u64, last: u64) {
         let total = self.frames();
         for (i, &(offset, _)) in self.notifications.iter().enumerate() {
-            if offset == u32::MAX || (!self.looping && first >= total) {
+            if offset == u32::MAX || (!self.source.looping && first >= total) {
                 continue;
             }
             let offset = u64::from(offset / self.align());
@@ -1596,9 +1531,10 @@ mod tests {
         })
         .unwrap();
         voice.playing = true;
-        voice.streaming = true;
-        voice.generation = 7;
+        voice.source.streaming = true;
+        voice.source.generation = 7;
         for (cell, mask) in voice
+            .source
             .written
             .iter_mut()
             .zip([u64::MAX, u64::MAX ^ (1 << 20), 7])
@@ -1617,7 +1553,7 @@ mod tests {
             ];
         }
         for looping in [false, true] {
-            voice.looping = looping;
+            voice.source.looping = looping;
             for first in 0..524 {
                 voice.phase = (first << 32) | 0x4000_0000;
                 let limit = if looping {
@@ -1629,7 +1565,7 @@ mod tests {
                     .take_while(|n| {
                         let frame = first + n;
                         let pos = frame % 131;
-                        voice.written[pos as usize / 64].covers(
+                        voice.source.written[pos as usize / 64].covers(
                             7,
                             (frame / 131) as u32,
                             (pos % 64) as u32,
@@ -1642,7 +1578,7 @@ mod tests {
                 );
             }
         }
-        voice.generation = 8;
+        voice.source.generation = 8;
         assert_eq!(voice.lead_us(), Some(0.0));
         voice.playing = false;
         assert_eq!(voice.lead_us(), None);
