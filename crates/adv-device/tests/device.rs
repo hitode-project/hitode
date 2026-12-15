@@ -58,9 +58,8 @@ fn real_device_stops_callbacks_on_suspend_and_restarts() {
     assert_eq!(metrics.stops.load(Ordering::Relaxed), 2);
     assert!(metrics.non_silent_samples.load(Ordering::Relaxed) > 0);
     println!(
-        "callbacks={} non_silent_samples={} lock_misses={} starts=2 stops=2 silent_callbacks=0",
+        "callbacks={} non_silent_samples={} starts=2 stops=2 silent_callbacks=0",
         metrics.callbacks.load(Ordering::Relaxed),
-        metrics.non_silent_samples.load(Ordering::Relaxed),
-        metrics.lock_misses.load(Ordering::Relaxed)
+        metrics.non_silent_samples.load(Ordering::Relaxed)
     );
 }

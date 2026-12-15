@@ -9,7 +9,6 @@ pub(crate) struct Packet {
     pub playback_delay_us: u64,
     pub host_us: u64,
     pub samples: usize,
-    pub lock_miss: bool,
     pub missing_output_frames: u64,
     pub missing_stream_frames: u64,
     pub device_consumed_frames: Option<u64>,
@@ -79,9 +78,9 @@ impl Capture {
             self.output
                 .write_all(&self.byte_buffer[..packet.samples * 4])
                 .map_err(|error| error.to_string())?;
-            writeln!(self.timeline, "callback={} frame_offset={} pts_us={} playback_delay_us={} host_us={} file_sample={} samples={} lock_miss={} missing_output_frames={} missing_stream_frames={} native_clock={} device_consumed_frames={} device_queued_frames={}",
+            writeln!(self.timeline, "callback={} frame_offset={} pts_us={} playback_delay_us={} host_us={} file_sample={} samples={} missing_output_frames={} missing_stream_frames={} native_clock={} device_consumed_frames={} device_queued_frames={}",
                 packet.callback, packet.frame_offset, packet.first_pts_us, packet.playback_delay_us,
-                packet.host_us, self.file_samples, packet.samples, packet.lock_miss,packet.missing_output_frames,packet.missing_stream_frames,packet.device_consumed_frames.is_some(),packet.device_consumed_frames.unwrap_or(0),packet.device_queued_frames.unwrap_or(0))
+                packet.host_us, self.file_samples, packet.samples, packet.missing_output_frames,packet.missing_stream_frames,packet.device_consumed_frames.is_some(),packet.device_consumed_frames.unwrap_or(0),packet.device_queued_frames.unwrap_or(0))
                 .map_err(|error| error.to_string())?;
             self.file_samples += packet.samples as u64;
         }

@@ -309,8 +309,7 @@ def analyze(args: argparse.Namespace) -> dict:
                "duration_ms": (b - a) / epoch["rate"] * 1000,
                "rms": rms(x[a:b]), "peak": peak(x[a:b]),
                "nonfinite_samples": int(np.count_nonzero(~np.isfinite(x[a:b]))),
-               "exact_zero_frames": int(np.all(x[a:b] == 0, axis=1).sum()),
-               "lock_miss": packet.get("lock_miss")}
+               "exact_zero_frames": int(np.all(x[a:b] == 0, axis=1).sum())}
         for counter in ("missing_output_frames", "missing_stream_frames"):
             if counter in packet:
                 value = int(packet[counter])
@@ -416,7 +415,6 @@ def analyze(args: argparse.Namespace) -> dict:
     result = {"capture": str(capture), "sha256": digest,
               "waveform": stats, "epochs": epochs, "timeline": {"packets": len(packets),
               "continuity_max_abs_pts_error_us": max(map(abs, pts_errors), default=0),
-              "lock_miss_packets": sum(p.get("lock_miss") == "true" for p in packets),
               "callback_missing_counters_available": bool(callback_counters),
               "callback_missing_output_frame_deltas": missing_counter_frames if callback_counters else None,
               "callback_missing_coverage_ms": counter_duration_ms if callback_counters else None,

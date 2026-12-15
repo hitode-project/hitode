@@ -2321,7 +2321,6 @@ impl crate::DeviceReader {
             out.fill(0.0);
             return crate::DeviceRead {
                 first_pts_us: first,
-                lock_miss: false,
                 missing_output_frames: self
                     .shared
                     .counters
@@ -2347,7 +2346,6 @@ impl crate::DeviceReader {
         }
         crate::DeviceRead {
             first_pts_us: first,
-            lock_miss: false,
             missing_output_frames: self
                 .shared
                 .counters

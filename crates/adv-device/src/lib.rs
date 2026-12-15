@@ -54,7 +54,6 @@ pub struct DeviceReader {
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceRead {
     pub first_pts_us: u64,
-    pub lock_miss: bool,
     pub missing_output_frames: u64,
     pub missing_stream_frames: u64,
 }

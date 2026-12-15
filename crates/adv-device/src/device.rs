@@ -26,7 +26,6 @@ const DUCK_GAIN: f32 = 0.25;
 #[derive(Default)]
 pub struct Metrics {
     pub callbacks: AtomicU64,
-    pub lock_misses: AtomicU64,
     pub starts: AtomicU64,
     pub stops: AtomicU64,
     pub non_silent_samples: AtomicU64,
@@ -319,9 +318,6 @@ impl StreamSession {
                             delay + offset,
                             clock.filter(|_| frame_offset == 0),
                         );
-                        metrics
-                            .lock_misses
-                            .fetch_add(u64::from(read.lock_miss), Ordering::Relaxed);
                         offset +=
                             block.len() as u64 / u64::from(channels) * 1_000_000 / u64::from(rate);
                         if let Some(capture) = capture.as_mut() {
@@ -333,7 +329,6 @@ impl StreamSession {
                                     playback_delay_us: delay,
                                     host_us: started.elapsed().as_micros() as u64,
                                     samples: block.len(),
-                                    lock_miss: read.lock_miss,
                                     missing_output_frames: read.missing_output_frames,
                                     missing_stream_frames: read.missing_stream_frames,
                                     device_consumed_frames: clock
@@ -853,10 +848,9 @@ impl Drop for Output {
             worker.shutdown();
         }
         log::debug!(
-            "audio metrics: callbacks={} non_silent_samples={} lock_misses={} starts={} stops={} device_errors={} device_changes={}",
+            "audio metrics: callbacks={} non_silent_samples={} starts={} stops={} device_errors={} device_changes={}",
             self.metrics.callbacks.load(Ordering::Relaxed),
             self.metrics.non_silent_samples.load(Ordering::Relaxed),
-            self.metrics.lock_misses.load(Ordering::Relaxed),
             self.metrics.starts.load(Ordering::Relaxed),
             self.metrics.stops.load(Ordering::Relaxed),
             self.metrics.device_errors.load(Ordering::Relaxed),

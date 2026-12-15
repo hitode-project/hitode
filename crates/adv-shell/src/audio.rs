@@ -75,7 +75,7 @@ impl AudioOutput {
                 concat!(
                     "\"device_requested\": true, \"device_running\": {}, ",
                     "\"starts\": {}, \"stops\": {}, \"callbacks\": {}, ",
-                    "\"non_silent_samples\": {}, \"lock_misses\": {}, ",
+                    "\"non_silent_samples\": {}, ",
                     "\"device_errors\": {}, \"device_changes\": {}, ",
                     "\"device_sample_rate\": {}, \"device_channels\": {}, ",
                     "\"output_frames\": {}, \"max_callback_frames\": {}, ",
@@ -87,7 +87,6 @@ impl AudioOutput {
                 metrics.stops.load(Relaxed),
                 metrics.callbacks.load(Relaxed),
                 metrics.non_silent_samples.load(Relaxed),
-                metrics.lock_misses.load(Relaxed),
                 metrics.device_errors.load(Relaxed),
                 metrics.device_changes.load(Relaxed),
                 metrics.device_sample_rate.load(Relaxed),

@@ -27,7 +27,7 @@ class MeasurementSemantics(unittest.TestCase):
             text = "device rate=1000 channels=2 hardware_muted=true first_file_sample=0\n"
             for i in range(4):
                 text += (f"callback={i} frame_offset=0 pts_us={i * 2000} playback_delay_us=0 "
-                         f"host_us={i * 2000} file_sample={i * 4} samples=4 lock_miss=false "
+                         f"host_us={i * 2000} file_sample={i * 4} samples=4 "
                          f"missing_output_frames={2 if i >= 2 else 0} "
                          f"missing_stream_frames={3 if i >= 2 else 0}\n")
             (directory / "actual.timeline.txt").write_text(text)
