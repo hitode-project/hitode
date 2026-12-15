@@ -65,6 +65,9 @@ struct Timed {
     at_us: u64,
     seq: u64,
     group: u32,
+    /// Who may retract it, and by what key; 0 for nobody.
+    owner: u32,
+    key: u64,
     event: MidiEvent,
 }
 impl PartialEq for Timed {
@@ -130,13 +133,26 @@ impl Producer {
     }
     /// Queues an event for device time `at_us`; it sounds a lead later.
     pub fn event(&mut self, at_us: u64, group: u32, event: MidiEvent) {
+        self.keyed(at_us, group, 0, 0, event);
+    }
+    /// Queues an event `owner` (not 0) may retract while its key is after a
+    /// retraction's.
+    pub fn keyed(&mut self, at_us: u64, group: u32, owner: u32, key: u64, event: MidiEvent) {
         self.events.push(Timed {
             at_us,
             seq: self.seq,
             group,
+            owner,
+            key,
             event,
         });
         self.seq += 1;
+    }
+    /// Drops `owner`'s queued events keyed after `after`. An event sounds a
+    /// lead after its device time, so one still ahead of device time has not.
+    pub fn retract(&mut self, owner: u32, after: u64) {
+        self.events
+            .retain(|event| event.owner != owner || event.key <= after);
     }
     /// Applies the events due by `device_now` without rendering them.
     pub fn apply_due(&mut self, engine: &mut impl Engine, device_now: u64) -> Result<(), String> {
@@ -481,5 +497,23 @@ impl crate::AudioStream {
     #[cfg(feature = "test-support")]
     pub(crate) fn feed_now(&self) {
         self.shared.feeds.feed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retract_drops_only_the_owners_events_keyed_after() {
+        let mut producer = Producer::new(1);
+        producer.event(10, 0, MidiEvent::Silence);
+        producer.keyed(20, 0, 7, 100, MidiEvent::Silence);
+        producer.keyed(30, 0, 7, 200, MidiEvent::Silence);
+        producer.keyed(40, 0, 8, 300, MidiEvent::Silence);
+        producer.retract(7, 100);
+        let mut left: Vec<u64> = producer.events.iter().map(|event| event.at_us).collect();
+        left.sort_unstable();
+        assert_eq!(left, [10, 20, 40]);
     }
 }

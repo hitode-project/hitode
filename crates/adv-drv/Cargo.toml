@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Entry points front ends' tests drive the drivers through.
+test-support = []
+
 [dependencies]
 adv-abi = { path = "../adv-abi" }
 adv-cpu = { path = "../adv-cpu" }

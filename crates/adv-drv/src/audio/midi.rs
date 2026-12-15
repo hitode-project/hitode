@@ -337,14 +337,11 @@ impl Engine for Native {
 
 /// Queue an event at device time `at` on the open synthesizer.
 fn queue(env: &mut Env<'_>, at: u64, event: MidiEvent) {
-    let midi = env.ext.get_mut::<Midi>();
-    midi.core
-        .as_ref()
-        .unwrap()
-        .lock()
-        .unwrap()
-        .producer
-        .event(at, 0, event);
+    core(env).lock().unwrap().producer.event(at, 0, event);
+}
+
+fn core(env: &mut Env<'_>) -> synth::Shared<Native> {
+    env.ext.get_mut::<Midi>().core.clone().unwrap()
 }
 
 /// Whether the execution thread still renders the synthesizer.
@@ -358,14 +355,42 @@ fn pump(env: &mut Env<'_>) -> Result<bool, String> {
 
 /// Queue an event for its guest timestamp, mapped to device playback time.
 pub fn native_event(env: &mut Env<'_>, at: u64, event: MidiEvent) -> Result<(), String> {
+    stream_event(env, 0, at, event)
+}
+
+/// Queue stream `owner`'s event for its guest due time, ahead of it; while
+/// that is still ahead, `retract_stream` can take it back.
+pub fn stream_event(
+    env: &mut Env<'_>,
+    owner: u32,
+    due: u64,
+    event: MidiEvent,
+) -> Result<(), String> {
     let audio = env.ext.get::<AudioControl>().clone();
     let guest_now = env.sys.clock.now_us();
     audio.sync_clock(guest_now);
     let device_now = audio.device_time_us();
     let midi = env.ext.get_mut::<Midi>();
-    let at_device = midi.anchor.device_time(at, guest_now, device_now);
-    queue(env, at_device, event);
+    let at_device = midi.anchor.device_time(due, guest_now, device_now);
+    core(env)
+        .lock()
+        .unwrap()
+        .producer
+        .keyed(at_device, 0, owner, due, event);
     Ok(())
+}
+
+/// Take back stream `owner`'s queued events due after `after`.
+pub fn retract_stream(env: &mut Env<'_>, owner: u32, after: u64) {
+    if let Some(core) = &env.ext.get_or_default::<Midi>().core {
+        core.lock().unwrap().producer.retract(owner, after);
+    }
+}
+
+/// Open the native MIDI output as `MODM_OPEN` does; the MMRESULT.
+#[cfg(feature = "test-support")]
+pub fn open_for_tests(env: &mut Env<'_>, descriptor: u32) -> Result<u32, String> {
+    message(env, 0, 3, descriptor, 0).map(|(result, _)| result)
 }
 
 /// The session owns this deadline even when all guest contexts are waiting.
