@@ -167,7 +167,6 @@ struct State {
     callbacks: VecDeque<device::Callback>,
     next_buffer: u32,
     next_generation: u64,
-    next_pcm_refresh: u64,
     pending_callbacks: VecDeque<device::Callback>,
     worker_started: bool,
     voice_state_poll: Option<VoiceStatePoll>,
@@ -1770,6 +1769,11 @@ fn native_change(
 fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
     let prepared = (|| {
         let descriptor: [u32; 9] = words(env, args[1], 9)?.try_into().unwrap();
+        let wake = env
+            .ext
+            .get::<adv_device::AudioControl>()
+            .stream()
+            .execution_wake();
         if env.ext.get::<State>().voices[&this]
             .state
             .queued
@@ -1877,7 +1881,7 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
                 .as_ref()
                 .and_then(device::SourceDecoder::pcm_format)
         {
-            SubmittedData::LoopingPcm(buffer.share_looping_pcm(format, voice.channels))
+            SubmittedData::LoopingPcm(buffer.share_looping_pcm(format, voice.channels, wake))
         } else {
             SubmittedData::Owned(data)
         };
@@ -2072,10 +2076,6 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
         }
         deadline = Some(now + 10_000);
     }
-    let refresh = now >= state.next_pcm_refresh;
-    if refresh {
-        state.next_pcm_refresh = now + 10_000;
-    }
     for voice in state.voices.values().filter(|voice| voice.playing) {
         let engine = &state.engines[&voice.engine];
         if engine.fallback || !engine.running {
@@ -2084,15 +2084,17 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
         if let Some(buffer) = voice.buffers.front()
             && let SubmittedData::LoopingPcm(pcm) = &buffer.data
         {
-            if refresh {
-                pcm.refresh(voice.rate, voice.ratio, |offset, bytes| {
+            // The mixer asks for a refresh once half the refreshed lead is
+            // left, waking the session.
+            if pcm.wants_refresh() {
+                let played = voice.state.samples.load(Ordering::Relaxed);
+                pcm.refresh(voice.rate, voice.ratio, played, |offset, bytes| {
                     machine
                         .cpu
                         .read(buffer.descriptor[2] + offset, bytes)
                         .is_ok()
                 });
             }
-            deadline = Some(state.next_pcm_refresh);
         }
     }
     let mut ready = VecDeque::new();

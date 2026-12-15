@@ -1524,7 +1524,10 @@ impl AudioControl {
         else {
             return None;
         };
-        let feeder = Arc::new(crate::synth::Feeder::new(low_us, shared.feeds.wake()));
+        let feeder = Arc::new(crate::feed::Feeder::new(
+            low_us,
+            crate::feed::Wake::Thread(shared.feeds.wake()),
+        ));
         let Input::Here(sender) = input else {
             return None;
         };
@@ -1561,7 +1564,7 @@ pub struct StreamSink {
     state: Arc<SourceState>,
     gain: Arc<SourceShared>,
     shared: Arc<Shared>,
-    pub(crate) feeder: Arc<crate::synth::Feeder>,
+    pub(crate) feeder: Arc<crate::feed::Feeder>,
 }
 impl StreamSink {
     /// Hand a block whose timestamp is device time, at device time
@@ -2149,6 +2152,14 @@ impl crate::AudioStream {
             self.shared.counters.output_samples.load(Ordering::Relaxed),
             self.shared.counters.nonzero_samples.load(Ordering::Relaxed),
         )
+    }
+    /// The execution thread's wake, for a low-water event it serves.
+    pub fn execution_wake(&self) -> crate::feed::Wake {
+        self.shared
+            .waker
+            .get()
+            .cloned()
+            .map_or(crate::feed::Wake::None, crate::feed::Wake::Execution)
     }
     pub fn set_waker(&self, waker: WakeEvent) -> Result<(), WakeEvent> {
         self.shared.waker.set(waker)
@@ -2760,6 +2771,47 @@ mod tests {
             sample_rate: 1000,
             channels: 1,
             samples: (0..frames).map(|i| (i % 17) as f32 / 32.0).collect(),
+        }
+    }
+
+    // spec: DEV-AUDIO-5
+    #[test]
+    fn low_water_wakes_a_handed_stream_once_until_it_refills() {
+        let control = AudioControl::new(false);
+        assert!(control.push_pcm(pcm(1, 0, 600)).is_ok());
+        let mut sink = control.detach_stream(1, 200_000.0).unwrap();
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        reader.read(&mut [0.0; 200], 0);
+        assert!(!sink.feeder.take(), "500 ms of lead is above the low water");
+        reader.read(&mut [0.0; 700], 0);
+        reader.read(&mut [0.0; 2], 0);
+        assert!(sink.feeder.take(), "150 ms of lead is below it");
+        assert!(!sink.feeder.take(), "one event until the producer takes it");
+        reader.read(&mut [0.0; 2], 0);
+        assert!(sink.feeder.take(), "taking it rearms the event");
+        assert!(sink.push(pcm(1, 600_000, 300), 0).is_ok());
+        reader.read(&mut [0.0; 2], 0);
+        assert!(!sink.feeder.take(), "a refill lifts the lead above it");
+        assert_eq!(control.stream().metrics().missing_stream_frames, 0);
+    }
+
+    // spec: DEV-AUDIO-5
+    #[test]
+    fn low_water_skips_paused_and_ended_streams() {
+        for end in [false, true] {
+            let control = AudioControl::new(false);
+            assert!(control.push_pcm(pcm(1, 0, 300)).is_ok());
+            if end {
+                assert!(control.end_pcm(1));
+            } else {
+                assert!(control.pause_pcm(1, true, 0));
+            }
+            let sink = control.detach_stream(1, 200_000.0).unwrap();
+            let mut reader = control.stream().device_reader(1000, 2).unwrap();
+            for _ in 0..4 {
+                reader.read(&mut [0.0; 200], 0);
+            }
+            assert!(!sink.feeder.take());
         }
     }
 

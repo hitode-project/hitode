@@ -971,7 +971,7 @@ After the queue ran dry, the position MUST count from when the next header was w
 ### WINE-XAUDIO-6 Source sequencing
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
-Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances.
+Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances. The mixer MUST ask for a refresh when half the refreshed lead is left, instead of the session refreshing on a fixed period.
 A real-time source state query MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
 **Verification**: Test
 

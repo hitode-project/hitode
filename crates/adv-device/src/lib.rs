@@ -12,6 +12,7 @@ pub mod codec_workers;
 pub mod constants;
 #[cfg(feature = "device")]
 mod device;
+pub mod feed;
 #[cfg(feature = "gpu")]
 pub mod frame;
 #[cfg(feature = "gpu")]

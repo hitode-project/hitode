@@ -10,10 +10,7 @@ use adv_sync::WakeEvent;
 use std::{
     cmp::Ordering,
     collections::BinaryHeap,
-    sync::{
-        Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering::AcqRel},
-    },
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::AtomicBool},
 };
 
 /// How far ahead of device time a synthesizer renders: host callback delay,
@@ -374,32 +371,6 @@ impl<E: Engine + Send> Fed for Mutex<Core<E>> {
                 }
             }
         }
-    }
-}
-
-/// What wakes a stream's producer off the execution thread: the mixer marks
-/// it hungry once its lead falls below the low water, and signals.
-pub(crate) struct Feeder {
-    low_us: f64,
-    hungry: AtomicBool,
-    wake: WakeEvent,
-}
-impl Feeder {
-    pub(crate) fn new(low_us: f64, wake: WakeEvent) -> Self {
-        Self {
-            low_us,
-            hungry: AtomicBool::new(false),
-            wake,
-        }
-    }
-    /// On the audio callback: signal once until the producer has rendered.
-    pub(crate) fn observe(&self, lead_us: f64) {
-        if lead_us < self.low_us && !self.hungry.swap(true, AcqRel) {
-            self.wake.notify();
-        }
-    }
-    fn take(&self) -> bool {
-        self.hungry.swap(false, AcqRel)
     }
 }
 

@@ -24,7 +24,7 @@ pub(crate) enum OwnedItem {
     Retune(u32, Converter),
     End,
     /// What wakes the producer that renders it off the execution thread.
-    Feed(Arc<crate::synth::Feeder>),
+    Feed(Arc<crate::feed::Feeder>),
 }
 
 const EPS: f64 = 0.000001;
@@ -62,7 +62,7 @@ pub(crate) struct OwnedVoice {
     first_pts: Option<f64>,
     timeline_end: f64,
     rendered_until: f64,
-    feeder: Option<Arc<crate::synth::Feeder>>,
+    feeder: Option<Arc<crate::feed::Feeder>>,
 }
 impl OwnedVoice {
     pub fn new(
