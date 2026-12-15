@@ -238,6 +238,8 @@ pub struct Sys {
     peer_handoff: bool,
     /// A non-parking host call made a peer context runnable during a quantum-free run.
     peer_woke: bool,
+    /// This trap queued work for a peer without requesting a handoff.
+    queued_wake: bool,
     /// Whether the current `cpu.run` has a periodic quantum armed.
     quantum_armed: bool,
     #[cfg(test)]
@@ -1103,6 +1105,12 @@ impl Sys {
         self.signal_waiters(h);
     }
 
+    /// Let the notifier continue after making queued work available. A waiter
+    /// is ready immediately and still competes at the next scheduling boundary.
+    pub fn note_queued_notification(&mut self) {
+        self.queued_wake = true;
+    }
+
     pub fn prefer_ready_context(&mut self, context: CtxId, priority: WakePriority) {
         if self
             .contexts
@@ -1609,6 +1617,10 @@ enum Parked {
     /// Hand off to a woken peer context after committing a trap, staying runnable
     /// without marking the context as polling.
     PeerHandoff {
+        resume_eip: u32,
+    },
+    /// Resume the notifier with the normal competitive budget (PROC-MACH-5).
+    Rearm {
         resume_eip: u32,
     },
     ServiceYield {
@@ -2145,29 +2157,32 @@ impl Dispatch<'_> {
         res: Result<(), Parked>,
         frame_before: u32,
     ) -> TrapAction {
+        let handoff = std::mem::take(&mut self.sys.peer_handoff);
+        let woke = std::mem::take(&mut self.sys.peer_woke);
+        let queued = std::mem::take(&mut self.sys.queued_wake);
         match res {
             Ok(()) if self.yield_on_frame && self.sys.completed_frames != frame_before => {
                 // Return/Call has already committed its stack and continuation state.
                 // Parking here does not fabricate a Sleep or re-execute the host call.
-                self.sys.peer_handoff = false;
-                self.sys.peer_woke = false;
                 self.parked = Some(Parked::HostYield {
                     resume_eip: cpu.reg(Reg::Eip),
                 });
                 TrapAction::Park
             }
             Ok(())
-                if std::mem::take(&mut self.sys.peer_handoff)
+                if handoff
                     || (!self.sys.quantum_armed
-                        && std::mem::take(&mut self.sys.peer_woke)
+                        && woke
                         && self
                             .sys
                             .active_contexts()
                             .any(|c| c.id != self.sys.current && c.is_ready())) =>
             {
-                self.sys.peer_woke = false;
-                self.parked = Some(Parked::PeerHandoff {
-                    resume_eip: cpu.reg(Reg::Eip),
+                let resume_eip = cpu.reg(Reg::Eip);
+                self.parked = Some(if queued && !handoff {
+                    Parked::Rearm { resume_eip }
+                } else {
+                    Parked::PeerHandoff { resume_eip }
                 });
                 TrapAction::Park
             }
@@ -2176,14 +2191,10 @@ impl Dispatch<'_> {
                 TrapAction::Continue
             }
             Err(Parked::Raise(fault)) => {
-                self.sys.peer_handoff = false;
-                self.sys.peer_woke = false;
                 let res = self.exception(cpu, exception::Exception::Fault(fault));
                 self.action(cpu, res, frame_before)
             }
             Err(p) => {
-                self.sys.peer_handoff = false;
-                self.sys.peer_woke = false;
                 self.parked = Some(p);
                 TrapAction::Park
             }
@@ -2577,6 +2588,7 @@ impl<B: Backend> Machine<B> {
             finished_contexts: Vec::new(),
             peer_handoff: false,
             peer_woke: false,
+            queued_wake: false,
             quantum_armed: true,
             rr_last: None,
             #[cfg(test)]
@@ -2907,7 +2919,7 @@ impl<B: Backend> Machine<B> {
                 self.sys.set_yielded(id, true);
                 self.sys.schedule_trace.event("yield", id, 0, 0, 0);
             }
-            Parked::HostYield { resume_eip } => {
+            Parked::HostYield { resume_eip } | Parked::Rearm { resume_eip } => {
                 // Both current backends park by replacing EIP with PARK_ADDR.
                 // Other registers already contain the committed trap result.
                 self.cpu.set_reg(Reg::Eip, resume_eip);
@@ -3125,6 +3137,7 @@ impl<B: Backend> Machine<B> {
         // context must first get a turn in this scheduler invocation.
         self.sys.wakes.begin_slice();
         let mut poll_generation = self.sys.poll_generation();
+        let mut rearm = None;
         loop {
             if let Some(budget) = hard_budget {
                 let remaining =
@@ -3214,19 +3227,27 @@ impl<B: Backend> Machine<B> {
             }
             let contexts = &self.sys.contexts;
             let computation = &self.computation;
-            let selection = self.sys.wakes.pick(
-                &mut last,
-                MAX_CONTEXTS as usize,
-                |id| {
-                    #[cfg(test)]
-                    self.sys
-                        .scheduler_work
-                        .selections
-                        .set(self.sys.scheduler_work.selections.get() + 1);
-                    contexts[id as usize].is_ready() && !computation.holds(id)
-                },
-                latency_mode,
-            );
+            let ready = |id: CtxId| {
+                #[cfg(test)]
+                self.sys
+                    .scheduler_work
+                    .selections
+                    .set(self.sys.scheduler_work.selections.get() + 1);
+                contexts[id as usize].is_ready() && !computation.holds(id)
+            };
+            // Installing the first competitive budget continues the current turn.
+            // Leave the normal cursor and the waiter's wake preference intact.
+            let selection = if let Some(id) = rearm.take().filter(|&id| ready(id)) {
+                Some(wake_queue::Selection {
+                    id,
+                    wake: None,
+                    promoted: false,
+                })
+            } else {
+                self.sys
+                    .wakes
+                    .pick(&mut last, MAX_CONTEXTS as usize, ready, latency_mode)
+            };
             let Some(selection) = selection else {
                 if slice.is_some() && self.cpu.host_interrupt_pending() {
                     self.sys.rr_last = last;
@@ -3402,9 +3423,8 @@ impl<B: Backend> Machine<B> {
                             .sys
                             .active_contexts()
                             .any(|c| c.id != id && c.is_ready());
-                        // Blocked object waiters wake immediately on host-call signals
-                        // (triggering PeerHandoff when no quantum is armed), so a sole
-                        // runnable context needs only the next deadline, not a 1 ms poll.
+                        // The first peer wake returns to the scheduler for a handoff
+                        // or to arm preemption. A sole context needs only the next deadline.
                         scheduling::reschedule_after(quantum, competitive, wake)
                     }
                 });
@@ -3560,6 +3580,9 @@ impl<B: Backend> Machine<B> {
                             "guest reached the park address without a host continuation".into(),
                         ));
                     };
+                    if matches!(reason, Parked::Rearm { .. }) {
+                        rearm = Some(id);
+                    }
                     if let Some(r) = self.park(reason) {
                         self.sys.trace.flush();
                         return SliceResult::Complete(r);

@@ -659,6 +659,55 @@ fn frame_inside_nested_callbacks_survives_a_peer_context_switch() {
     );
 }
 
+// spec: PROC-MACH-5, PROC-MACH-10, WINE-THR-2
+#[test]
+fn queued_work_grants_the_wait_and_arms_preemption_without_a_handoff() {
+    use adv_machine::{Object, Resume, WakeReason};
+    let mut r = Registry::default();
+    r.add("test", "wait", Conv::Stdcall { argc: 1 }, |e| {
+        Outcome::block(
+            Wait::Object {
+                handle: e.arg(0),
+                deadline: None,
+            },
+            |e, wake| {
+                assert_eq!(wake, Resume::Woke(WakeReason::Signaled));
+                Outcome::ExitProcess(e.cpu.read_u32(DATA).unwrap())
+            },
+        )
+    });
+    r.add("test", "queue", Conv::Stdcall { argc: 1 }, |e| {
+        let handle = e.arg(0);
+        assert!(e.sys.set_event(handle));
+        assert!(!e.sys.try_acquire(handle));
+        e.sys.note_queued_notification();
+        Outcome::Return(42)
+    });
+    let mut m = fixture(r, Clock::real());
+    let event = m.sys.objects.insert(Object::Event {
+        manual_reset: false,
+        signaled: false,
+    });
+    let wait = m.resolve_import("test", "wait").unwrap();
+    let queue = m.resolve_import("test", "queue").unwrap();
+    emit(&mut m, CODE, |a| {
+        a.push_imm(event).call(wait).ret();
+    });
+    emit(&mut m, PROC, |a| {
+        a.push_imm(event).call(queue).mov_mem_eax(DATA);
+        let spin = a.here();
+        a.jmp(spin);
+    });
+    m.spawn("receiver", CODE, &[], 65536).unwrap();
+    m.spawn("notifier", PROC, &[], 65536).unwrap();
+    prepare(&mut m);
+    assert!(matches!(
+        step(&mut m),
+        SliceResult::Complete(RunResult::Exited(42))
+    ));
+    assert!(m.sys.scheduling.internal_preemptions > 0);
+}
+
 #[test]
 fn granted_event_has_one_wake_turn_then_the_normal_peer_runs() {
     use adv_machine::{Object, Resume, WakeReason};

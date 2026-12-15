@@ -513,8 +513,15 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             adv_drv::user::window(ext, hwnd).map(|window| window.visible)
         },
         window_presented: |ext, hwnd| {
-            if let Some(id) = ext.get::<Surfaces<Snapshot>>().base_source() {
-                adv_drv::user::input::front_frame(ext, hwnd, id);
+            let store = ext.get::<Surfaces<Snapshot>>();
+            if let Some(id) = store.base_source() {
+                let surface = &store[id];
+                adv_drv::user::input::scaled_front_frame(
+                    ext,
+                    hwnd,
+                    id,
+                    (surface.width, surface.height),
+                );
             }
         },
         completed: frame_completed,

@@ -442,7 +442,8 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
                     })
                     .is_err()
                 {
-                    if wave.spans.is_empty() {
+                    // The playback clock can outpace the mixer during a device change.
+                    if wave.spans.is_empty() && audio.pcm_drained(source(env, handle)) {
                         return Err("waveOut PCM queue limit".into());
                     }
                     break;
@@ -647,6 +648,48 @@ fn advance_tail(origin: u64, pushed_frames: u64, frames: u64, rate: u32) -> (u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-AUD-8
+    #[test]
+    fn wave_resumes_when_the_mixer_catches_up() {
+        let mut machine = Machine::new(
+            adv_cpu::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
+            Registry::default(),
+            adv_machine::Clock::virtual_time(),
+        )
+        .unwrap();
+        let audio = AudioControl::new(false);
+        machine.ext.insert(audio.clone());
+        machine.ext.insert(Waves::default());
+        machine.ext.insert(Stats::default());
+        machine
+            .visit_context(None, |env| {
+                let format =
+                    Format::parse(&[1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x44, 0xac, 0, 0, 1, 0, 8, 0])
+                        .unwrap();
+                let handle = play_sound(env, format, &[192; 441], false);
+                // The previous audio is still in the mixer after the wave clock advanced.
+                for i in 0..128 {
+                    assert!(
+                        audio
+                            .push_pcm(adv_device::mixer::PcmBlock {
+                                stream_id: source(env, handle),
+                                guest_pts_us: i * 10_000,
+                                sample_rate: format.rate,
+                                channels: format.channels,
+                                samples: vec![0.0; 441],
+                            })
+                            .is_ok()
+                    );
+                }
+                assert!(pump(env).unwrap().is_some());
+                assert_eq!(env.ext.get::<Waves>().devices[&handle].index, 0);
+                audio.sync_clock(100_000);
+                pump(env).unwrap();
+                assert_eq!(env.ext.get::<Waves>().devices[&handle].index, 1);
+            })
+            .unwrap();
+    }
 
     // spec: DEV-AUDIO-1
     #[test]

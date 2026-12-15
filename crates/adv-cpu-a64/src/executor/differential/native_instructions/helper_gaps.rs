@@ -302,6 +302,23 @@ fn check(program: &Program, config: Config, budget: u64, native_only: bool) {
     }
 }
 
+// spec: A64-FLAG-1, A64-FLAG-2, A64-VER-1
+#[test]
+fn adc_consumes_the_carry_from_a_byte_add_with_live_auxiliary_flags() {
+    for input in [0x41, 0x81] {
+        let mut p = fixture(|a| {
+            a.add(al, al).unwrap();
+            a.adc(edi, edi).unwrap();
+        });
+        p.state.regs[0] = input;
+        for config in configs() {
+            for budget in [1, 2, 100] {
+                check(&p, config, budget, true);
+            }
+        }
+    }
+}
+
 // spec: A64-FLAG-2, A64-FLAG-3, A64-FLAG-4, A64-VER-1
 #[test]
 fn narrow_steps_keep_carry_and_match_at_budget_cuts() {
@@ -1706,8 +1723,6 @@ fn system_and_software_events_keep_the_core_outcomes() {
         (&[0xcd, 0x80][..], 0),       // INT 0x80
         (&[0x0f, 0x01, 0xe0][..], 0), // SMSW EAX
         (&[0x0f, 0x00, 0xc8][..], 0), // STR EAX
-        (&[0x27][..], 0),             // DAA
-        (&[0xd4, 0x0a][..], 0),       // AAM
     ] {
         let p = fixture(|a| a.db(bytes).unwrap());
         let config = (Features::default(), false, Checks::Adaptive);
@@ -1720,6 +1735,62 @@ fn system_and_software_events_keep_the_core_outcomes() {
             "{bytes:02x?}"
         );
         assert_eq!(native.native.as_ref().unwrap().diagnostics.interprets, 0);
+    }
+}
+
+// spec: A64A-FALL-4, A64-TR-4, A64-FLAG-2, A64-VER-1
+#[test]
+fn decimal_adjust_preserves_register_halves_and_flags_and_traps_on_aam_zero() {
+    use adv_cpu_core::integer::{AF, CF, PF, SF, ZF};
+    for (bytes, input, incoming, result, flags) in [
+        // AAM and AAD accept arbitrary bases. Only AAM divides.
+        (&[0xd4, 10][..], 0x4567, AF | CF, 0x0a03, AF | CF | PF),
+        (&[0xd4, 16], 0x45ff, 0, 0x0f0f, PF),
+        (&[0xd4, 1], 0x45ff, 0, 0xff00, ZF | PF),
+        (&[0xd4, 255], 0x4580, 0, 0x0080, SF),
+        (&[0xd4, 0], 0x4567, SF, 0x4567, SF),
+        (&[0xd5, 16], 0x1801, 0, 0x0081, SF | PF),
+        (&[0xd5, 10], 0x1906, 0, 0, ZF | PF),
+        (&[0xd5, 0], 0x4510, AF | CF, 0x0010, AF | CF),
+        // DAA and DAS test the original AL for the high adjustment.
+        (&[0x27], 0x459a, 0, 0x4500, AF | CF | ZF | PF),
+        (&[0x27], 0x4594, AF, 0x459a, AF | SF | PF),
+        (&[0x27], 0x4501, CF, 0x4561, CF),
+        (&[0x2f], 0x4599, 0, 0x4599, SF | PF),
+        (&[0x2f], 0x459a, 0, 0x4534, AF | CF),
+        (&[0x2f], 0x4505, AF, 0x45ff, AF | CF | SF | PF),
+        (&[0x2f], 0x4506, AF, 0x4500, AF | ZF | PF),
+        (&[0x2f], 0x4560, CF, 0x4500, CF | ZF | PF),
+        // AAA and AAS adjust the full AX before masking AL.
+        (&[0x37], 0xfffa, PF, 0x0100, AF | CF | PF),
+        (&[0x37], 0x12f9, CF, 0x1209, 0),
+        (&[0x3f], 0x0105, AF | SF, 0xff0f, AF | CF | SF),
+        (&[0x3f], 0x121a, ZF, 0x1104, AF | CF | ZF),
+    ] {
+        let mut p = fixture(|a| {
+            a.db(bytes).unwrap();
+            a.nop().unwrap();
+        });
+        p.state.regs[0] = 0x8123_0000 | input;
+        let preserved = p.state.eflags & !(AF | CF | SF | ZF | PF);
+        p.state.eflags = preserved | incoming;
+        let expected = if bytes == [0xd4, 0] {
+            RunOutcome::Trap {
+                pc: CODE,
+                vector: 0,
+            }
+        } else {
+            RunOutcome::ReachedStop
+        };
+        let mut cpu = executor(&p, (Features::default(), false, Checks::Adaptive), true);
+        assert_eq!(cpu.run(p.stop, 100).unwrap(), expected);
+        assert_eq!(cpu.state.regs[0], 0x8123_0000 | result);
+        assert_eq!(cpu.state.eflags, preserved | flags);
+        for config in configs() {
+            for budget in [1, 2, 100] {
+                check(&p, config, budget, true);
+            }
+        }
     }
 }
 

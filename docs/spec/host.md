@@ -401,7 +401,7 @@ On Android and iOS, projected dialogs follow the guest's z-order, enabled state 
 
 ### HOST-LIFE-1 Close and quit
 
-**Rule**: Closing the window or the first quit MUST post `WM_CLOSE` and wait for the guest without a timeout. A request before a top-level window exists MUST wait for one to become available. `applicationShouldTerminate:` MUST return `NSTerminateLater` and reply only after the session finishes.
+**Rule**: Closing the window or the first quit MUST post `WM_SYSCOMMAND` with `SC_CLOSE` and wait for the guest without a timeout. A request before a top-level window exists MUST wait for one to become available. `applicationShouldTerminate:` MUST return `NSTerminateLater` and reply only after the session finishes.
 **Applies to**: macOS
 **Verification**: Test
 
@@ -447,7 +447,7 @@ On Android and iOS, projected dialogs follow the guest's z-order, enabled state 
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
-> Note: Windows posts `WM_CLOSE` for each click on a close box. A player who declined the game's own prompt is therefore asked again, not forced. A press within the double-click interval is a double click, not a decision.
+> Note: The guest can handle `SC_CLOSE` before its default window procedure sends `WM_CLOSE`. A player who declined the game's own prompt can therefore be asked again. A press within the double-click interval counts as a double click.
 
 ## Persistence
 

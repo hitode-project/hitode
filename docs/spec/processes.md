@@ -73,6 +73,10 @@ CPU spin handoffs and contended thread-alert wakeups MUST return to the owner's 
 An external delivery or a due deadline MUST close computation admission, including for a single offer, and recall active jobs before normal dispatch.
 **Verification**: Test
 
+When a queued notification wakes the first competing context, the owner arms
+normal preemption without handing off the notifier's turn. The waiter keeps its
+wake preference. Explicit lock handoffs still take precedence.
+
 ### PROC-MACH-6 Audio callbacks
 
 **Rule**: The host audio callback MUST NOT run guest code, take blocking locks, allocate or perform I/O. UI and execution MUST exchange data only through bounded channels and the frame mailbox.

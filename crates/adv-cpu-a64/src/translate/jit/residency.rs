@@ -19,12 +19,10 @@
 //! pass over the trace finds. Paths that hold less than that pass assumed
 //! load through cold code.
 //!
-//! Any dirty set is correct: an arrival publishes what it holds dirty
-//! outside it, and a clean register counted dirty is only published again.
-//! Publishing MMX also sets the x87 exponent, so the cache loads only MMX
-//! registers whose alias already holds MMX data (`simd`). A merge counts
-//! dirty what some arrival brings dirty, so no edge publishes a register
-//! the merge's code keeps writing.
+//! XMM registers can be counted dirty when any arrival wrote them.
+//! Tier-1 and computation code can preload MMX registers with x87
+//! exponents. Publishing MMX sets the exponent, so these forms keep
+//! a register dirty only when every arrival wrote it.
 //!
 //! An entry also holds the guards (`Guards`) every arrival has passed, so
 //! loops stop rechecking pending x87 exceptions and MXCSR each iteration.
@@ -150,6 +148,7 @@ pub(super) fn entries(
     trace: &Trace,
     checked: &dyn Fn(u32) -> bool,
     key: Option<crate::facts::Key>,
+    computation: bool,
 ) -> Vec<Entry> {
     let len = trace.len();
     let footprints: Vec<_> = (0..len)
@@ -319,7 +318,11 @@ pub(super) fn entries(
     // XMM can publish a previously clean value. For canonical MMX arrivals a
     // clean preload may still hold an x87 exponent, so every arrival must
     // have written an MMX register before the merge can publish it as dirty.
-    let mmx = if key.is_some() { 0xff } else { 0 };
+    let mmx = if key.is_some() || computation {
+        0xff
+    } else {
+        0
+    };
     for (index, entry) in entry.iter_mut().enumerate() {
         if trace.merge[index] && !trace.head(index) {
             entry.dirty = entry.regs & mmx;
@@ -426,7 +429,7 @@ mod tests {
         );
         let head = 2 + usize::from(matches!(variant, 3 | 6));
         assert!(trace.merge[head]);
-        entries(&trace, &|_| false, None)[head]
+        entries(&trace, &|_| false, None, false)[head]
     }
 
     // spec: A64-REG-5, A64-ISA-6
@@ -490,7 +493,7 @@ mod tests {
         );
         let (head, skip) = (1, 5);
         assert!(trace.merge[head] && trace.merge[skip]);
-        let entries = entries(&trace, &|_| false, None);
+        let entries = entries(&trace, &|_| false, None, false);
         // The head holds mm0-mm2; the skipped arm's merge holds them too, so
         // the jz publishes nothing and the backedge keeps the head's entry.
         assert_eq!(entries[head].regs, 0b111);

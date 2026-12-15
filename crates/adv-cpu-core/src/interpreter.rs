@@ -1323,6 +1323,8 @@ enum Action {
     CompareExchange8(Address),
     Multiply(Operand, Option<Operand>, Option<Operand>, bool),
     Divide(Operand, bool),
+    AdjustBase(M, u8),
+    DecimalAdjust(M),
     Branch(Operand, ConditionCode),
     Set(Operand, ConditionCode),
     Cmov(Operand, Operand, ConditionCode),
@@ -1666,6 +1668,8 @@ fn predecode(i: &Instruction) -> Option<Action> {
             }
         }
         M::Div | M::Idiv => Action::Divide(op(0)?, i.mnemonic() == M::Idiv),
+        M::Aam | M::Aad => Action::AdjustBase(i.mnemonic(), i.immediate8()),
+        M::Daa | M::Das | M::Aaa | M::Aas => Action::DecimalAdjust(i.mnemonic()),
         M::Jmp => {
             if !matches!(
                 i.code(),
@@ -2200,6 +2204,53 @@ impl Transaction {
                 self.multiply(memory, dst, src, immediate, signed)?
             }
             Action::Divide(src, signed) => self.divide(memory, src, signed)?,
+            Action::AdjustBase(kind, base) => {
+                let al = self.regs[0] & 0xff;
+                let base = u32::from(base);
+                let ax = if kind == M::Aad {
+                    let ah = (self.regs[0] >> 8) & 0xff;
+                    (ah * base + al) & 0xff
+                } else {
+                    if base == 0 {
+                        return Err(Step::Trap {
+                            pc: self.pc,
+                            vector: 0,
+                        });
+                    }
+                    ((al / base) << 8) | (al % base)
+                };
+                self.regs[0] = (self.regs[0] & 0xffff_0000) | ax;
+                crate::integer::szp(&mut self.flags, ax, 1);
+            }
+            Action::DecimalAdjust(kind @ (M::Aaa | M::Aas)) => {
+                let adjust = self.regs[0] & 0xf > 9 || self.flags & AF != 0;
+                let mut ax = self.regs[0] as u16;
+                if adjust {
+                    ax = if kind == M::Aas {
+                        ax.wrapping_sub(0x106)
+                    } else {
+                        ax.wrapping_add(0x106)
+                    };
+                }
+                self.regs[0] = (self.regs[0] & 0xffff_0000) | u32::from(ax & 0xff0f);
+                self.flag(AF, adjust);
+                self.flag(CF, adjust);
+            }
+            Action::DecimalAdjust(kind) => {
+                let al = self.regs[0] as u8;
+                let low = al & 0xf > 9 || self.flags & AF != 0;
+                let high = al > 0x99 || self.flags & CF != 0;
+                let adjustment = u8::from(low) * 6 + u8::from(high) * 0x60;
+                let result = u32::from(if kind == M::Das {
+                    al.wrapping_sub(adjustment)
+                } else {
+                    al.wrapping_add(adjustment)
+                });
+                self.regs[0] = (self.regs[0] & !0xff) | result;
+                self.flag(AF, low);
+                self.flag(CF, high || (kind == M::Das && low && al < 6));
+                crate::integer::szp(&mut self.flags, result, 1);
+            }
             Action::Branch(target, condition) => {
                 if condition == ConditionCode::None || condition_true(condition, self.flags) {
                     self.eip = self.read(memory, target)?;

@@ -162,6 +162,84 @@ impl Translator<'_> {
                 self.clobber(Operand::Guest(EAX));
                 self.emit_all(&[sbfx(W, X13, host(EAX), 0, 8), bfi(W, host(EAX), X13, 0, 16)]);
             }
+            Integer::AdjustBase(kind, base) => {
+                self.canonicalize();
+                self.emit(movz(W, X14, u16::from(base), 0));
+                if kind == M::Aad {
+                    self.emit_all(&[
+                        ubfx(W, X13, host(EAX), 8, 8),
+                        mul(W, X6, X13, X14),
+                        add(W, X10, X6, host(EAX), Lsl, 0),
+                        ubfx(W, X10, X10, 0, 8),
+                        bfi(W, host(EAX), X10, 0, 16),
+                    ]);
+                } else {
+                    // The decoder sends AAM with base zero to #DE.
+                    self.emit_all(&[
+                        ubfx(W, X13, host(EAX), 0, 8),
+                        udiv(W, X6, X13, X14),
+                        msub(W, X10, X6, X14, X13),
+                        bfi(W, host(EAX), X6, 8, 8),
+                        bfi(W, host(EAX), X10, 0, 8),
+                    ]);
+                }
+                self.emit_all(&[mrs_nzcv(X15), adds(W, Reg::ZR, Reg::ZR, X10, Lsl, 24)]);
+                self.insert_flags(Some((X15, 29)), Some((X15, 28)));
+                self.state = State::CANONICAL;
+            }
+            Integer::DecimalAdjust(kind) => {
+                self.canonicalize();
+                let adjust = if matches!(kind, M::Das | M::Aas) {
+                    sub_imm
+                } else {
+                    add_imm
+                };
+                self.emit_all(&[
+                    mrs_nzcv(X15),
+                    ubfx(W, X13, host(EAX), 0, 8),
+                    // Put AF above the low nibble and CF above AL for both comparisons.
+                    cset(W, X14, Cond::Lo),
+                    orr(W, X14, X13, X14, Lsl, 8),
+                    and_imm(W, X11, X11, 0x10),
+                    bfi(W, X11, X13, 0, 4),
+                    cmp_imm(W, X11, 9, false),
+                    cset(W, X11, Cond::Hi),
+                    lsl_imm(W, X11, X11, 4),
+                ]);
+                if matches!(kind, M::Aaa | M::Aas) {
+                    self.emit_all(&[
+                        adjust(W, X6, host(EAX), 0x106, false),
+                        csel(W, X6, X6, host(EAX), Cond::Hi),
+                        and_imm(W, X6, X6, 0xffff_ff0f),
+                        bfi(W, host(EAX), X6, 0, 16),
+                        ubfx(W, X6, X11, 4, 1),
+                        bfi(X, X15, X6, 29, 1),
+                        msr_nzcv(X15),
+                    ]);
+                    self.state = State {
+                        sense: Sense::Addition,
+                        ..State::CANONICAL
+                    };
+                    return;
+                }
+                self.emit_all(&[
+                    adjust(W, X6, X13, 6, false),
+                    csel(W, X6, X6, X13, Cond::Hi),
+                    cmp_imm(W, X14, 0x99, false),
+                    adjust(W, X10, X6, 0x60, false),
+                    csel(W, X10, X10, X6, Cond::Hi),
+                    bfi(W, host(EAX), X10, 0, 8),
+                    // Only DAS can leave the low adjustment negative.
+                    cset(W, X14, Cond::Hi),
+                    orr(W, X14, X14, X6, Lsr, 31),
+                    adds(W, Reg::ZR, Reg::ZR, X10, Lsl, 24),
+                ]);
+                self.insert_flags(Some((X14, 0)), Some((X15, 28)));
+                self.state = State {
+                    sense: Sense::Addition,
+                    ..State::CANONICAL
+                };
+            }
             Integer::Bswap(index) => {
                 self.clobber(Operand::Guest(index));
                 if biased(index) {
