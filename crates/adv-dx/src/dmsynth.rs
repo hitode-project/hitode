@@ -15,7 +15,7 @@ use adv_device::{
     AudioControl,
     clock::Anchor,
     midi::{MidiEvent, SAMPLE_RATE, SoftLimiter, Synth as MidiSynth},
-    synth::{Engine, Producer},
+    synth::{self, Core, Engine},
 };
 use adv_machine::{Env, Machine, Outcome, layout::PAGE};
 
@@ -251,9 +251,8 @@ struct Synth {
     next_download: u32,
     downloads: BTreeMap<u32, u32>,
     priorities: BTreeMap<(u32, u32), u32>,
-    engines: Engines,
+    core: synth::Shared<Voice>,
     pcm_scratch: Vec<u8>,
-    producer: Producer,
     clock_anchor: Option<(u64, i64)>,
     /// Maps master clock reference times onto device time.
     anchor: Anchor,
@@ -418,7 +417,13 @@ pub fn stats<B: Backend>(machine: &Machine<B>) -> Stats {
     machine
         .ext
         .try_get::<State>()
-        .map_or(Stats::default(), |state| state.stats)
+        .map_or(Stats::default(), |state| {
+            let mut stats = state.stats;
+            for synth in state.synths.values() {
+                stats.rendered_frames += synth.core().rendered;
+            }
+            stats
+        })
 }
 
 /// Advance all active DirectMusic synthesizers on host time and push PCM blocks
@@ -442,16 +447,13 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
     }
     audio.sync_clock(now);
     let device_now = audio.device_time_us();
-    let mut any_active = false;
+    let mut again = false;
     for addr in active_ids {
-        let mut rendered = 0u64;
         if let Some(synth) = state.synths.get_mut(&addr) {
-            rendered = render_to_mixer(synth, &audio, device_now)?;
-            any_active = true;
+            again |= synth::pump(&synth.core, &audio, device_now)?;
         }
-        state.stats.rendered_frames += rendered;
     }
-    Ok(any_active.then_some(now + PUMP_INTERVAL_US))
+    Ok(again.then_some(now + PUMP_INTERVAL_US))
 }
 
 fn is_native_active_sink(sinks: &BTreeMap<u32, Sink>, sink: u32) -> bool {
@@ -481,9 +483,13 @@ fn device_now_us(env: &Env<'_>) -> u64 {
 }
 
 fn synth_gain_parts(synth: &Synth) -> (f32, f32) {
+    gain_parts(synth.volume_db, synth.volume_boost_db)
+}
+
+fn gain_parts(volume_db: i32, volume_boost_db: i32) -> (f32, f32) {
     let total_db = BASE_GAIN_DB
-        .saturating_add(synth.volume_db)
-        .saturating_add(synth.volume_boost_db);
+        .saturating_add(volume_db)
+        .saturating_add(volume_boost_db);
     let linear = db_to_gain(total_db);
     // Apply OxiSynth unity compensation and any positive boost before the soft
     // peak limiter so dense chords never hard-clip, while keeping <=0 dB
@@ -627,12 +633,22 @@ impl Engines {
 }
 
 /// A DirectMusic synthesizer's engines at the gains its volume gives.
-struct Voice<'a> {
-    engines: &'a mut Engines,
+struct Voice {
+    engines: Engines,
     pre_gain: f32,
     post_gain: f32,
 }
-impl Engine for Voice<'_> {
+impl Voice {
+    fn new(volume_db: i32, volume_boost_db: i32) -> Self {
+        let (pre_gain, post_gain) = gain_parts(volume_db, volume_boost_db);
+        Self {
+            engines: Engines::default(),
+            pre_gain,
+            post_gain,
+        }
+    }
+}
+impl Engine for Voice {
     fn event(&mut self, group: u32, event: MidiEvent) -> Result<(), String> {
         self.engines.apply(group, event)
     }
@@ -646,14 +662,10 @@ impl Engine for Voice<'_> {
     }
 }
 
-fn render_to_mixer(synth: &mut Synth, audio: &AudioControl, now_us: u64) -> Result<u64, String> {
-    let (pre_gain, post_gain) = synth_gain_parts(synth);
-    let mut voice = Voice {
-        engines: &mut synth.engines,
-        pre_gain,
-        post_gain,
-    };
-    synth.producer.render(&mut voice, audio, now_us)
+impl Synth {
+    fn core(&self) -> std::sync::MutexGuard<'_, Core<Voice>> {
+        self.core.lock().unwrap()
+    }
 }
 
 fn read_guid(env: &Env<'_>, at: u32) -> Result<[u8; 16], String> {
@@ -833,9 +845,8 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
             next_download: 1,
             downloads: BTreeMap::new(),
             priorities: BTreeMap::new(),
-            engines: Engines::default(),
+            core: Core::new(source_id(pid, id), Voice::new(0, DEFAULT_VOLUME_BOOST_DB)),
             pcm_scratch: Vec::new(),
-            producer: Producer::new(source_id(pid, id)),
             clock_anchor: None,
             anchor: Anchor::default(),
         },
@@ -945,6 +956,7 @@ fn synth_release(env: &mut Env<'_>, base: u32) -> Outcome {
             return Outcome::Return(synth.refs);
         }
         let synth = state.synths.remove(&base).unwrap();
+        state.stats.rendered_frames += synth.core().rendered;
         let stream = source_id(env.sys.pid, synth.id);
         let mut to_release = Vec::new();
         if synth.master_clock != 0 {
@@ -959,6 +971,7 @@ fn synth_release(env: &mut Env<'_>, base: u32) -> Outcome {
         (0u32, to_release, state.allocator.free, stream)
     };
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
+        // The core goes with the synthesizer; its lane closes first.
         audio.remove_pcm(stream);
     }
     free_fn(env, base);
@@ -1068,16 +1081,26 @@ fn synth_close(env: &mut Env<'_>, base: u32) -> Outcome {
         }
         synth.open = false;
         synth.active = false;
-        synth.producer.clear();
-        synth.engines = Engines::default();
+        let mut core = synth.core();
+        core.producer.clear();
+        core.engine.engines = Engines::default();
+        drop(core);
         synth.clock_anchor = None;
         synth.anchor = Anchor::default();
         source_id(env.sys.pid, synth.id)
     };
+    remove_stream(env, base, stream);
+    Outcome::Return(S_OK)
+}
+
+/// Remove a synthesizer's stream; its next activation starts a new one.
+fn remove_stream(env: &mut Env<'_>, base: u32, stream: u64) {
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
         audio.remove_pcm(stream);
     }
-    Outcome::Return(S_OK)
+    if let Some(synth) = env.ext.get::<State>().synths.get(&base) {
+        synth.core().detach();
+    }
 }
 
 fn synth_set_num_channel_groups(env: &mut Env<'_>, base: u32, groups: u32) -> Outcome {
@@ -1257,12 +1280,13 @@ fn enqueue_buffer(
             }
             if cb_event > 0 {
                 synth
+                    .core()
                     .producer
                     .event(target_us, group, MidiEvent::Short(packed));
                 state.stats.short_events += 1;
             }
         } else if let Some(sysex) = MidiEvent::sysex(payload) {
-            synth.producer.event(target_us, group, sysex);
+            synth.core().producer.event(target_us, group, sysex);
             state.stats.sysex_events += 1;
         }
         let stride = (20usize.saturating_add(cb_event).saturating_add(7)) & !7;
@@ -1401,34 +1425,37 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
     if enable {
         let now = device_now_us(env);
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
-        if let Err(error) = synth.engines.ensure_group(1) {
+        let mut core = synth.core();
+        if let Err(error) = core.engine.engines.ensure_group(1) {
             return Outcome::Fail(error);
         }
-        synth.producer.start(now);
+        core.producer.start(now);
+        core.engine.engines.limiter.reset();
+        drop(core);
         synth.clock_anchor = None;
         synth.anchor = Anchor::default();
-        synth.engines.limiter.reset();
         synth.active = true;
     } else {
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
         synth.active = false;
-        synth.producer.clear();
         synth.clock_anchor = None;
         synth.anchor = Anchor::default();
-        synth.engines.limiter.reset();
-        if let Some(engine) = synth.engines.primary_engine.as_mut() {
+        let mut core = synth.core();
+        core.producer.clear();
+        let engines = &mut core.engine.engines;
+        engines.limiter.reset();
+        if let Some(engine) = engines.primary_engine.as_mut() {
             let _ = engine.silence_all();
-            for &mut (_, ref mut running) in synth.engines.group_slots.values_mut() {
+            for &mut (_, ref mut running) in engines.group_slots.values_mut() {
                 *running = 0;
             }
         }
-        for gs in synth.engines.synths.values_mut() {
+        for gs in engines.synths.values_mut() {
             let _ = gs.engine.event(MidiEvent::Silence);
             gs.running = 0;
         }
-        if let Some(audio) = env.ext.try_get::<AudioControl>() {
-            audio.remove_pcm(stream);
-        }
+        drop(core);
+        remove_stream(env, base, stream);
     }
     if is_native_sink {
         return sink_activate(env, sink, u32::from(enable));
@@ -1517,25 +1544,24 @@ fn synth_render(
         if !synth.open {
             return Ok(DMUS_E_SYNTHNOTCONFIGURED);
         }
-        synth.engines.ensure_group(1)?;
         let frames = length as usize;
-        let (pre_gain, post_gain) = synth_gain_parts(synth);
-        let mut voice = Voice {
-            engines: &mut synth.engines,
-            pre_gain,
-            post_gain,
-        };
-        synth.producer.apply_due(&mut voice, now_us)?;
-        synth.engines.render_mixed(frames, pre_gain);
+        let mut guard = synth.core.lock().unwrap();
+        let Core {
+            producer, engine, ..
+        } = &mut *guard;
+        engine.engines.ensure_group(1)?;
+        producer.apply_due(engine, now_us)?;
+        engine.engines.render_mixed(frames, engine.pre_gain);
         synth.pcm_scratch.clear();
         synth
             .pcm_scratch
-            .reserve(synth.engines.mix_scratch.len() * 2);
-        for &s in &synth.engines.mix_scratch {
-            let scaled = (s * post_gain).clamp(-1.0, 1.0);
+            .reserve(engine.engines.mix_scratch.len() * 2);
+        for &s in &engine.engines.mix_scratch {
+            let scaled = (s * engine.post_gain).clamp(-1.0, 1.0);
             let i16_val = (scaled * 32767.0).round() as i16;
             synth.pcm_scratch.extend_from_slice(&i16_val.to_le_bytes());
         }
+        drop(guard);
         state.stats.rendered_frames += length as u64;
         let synth = state.synths.get(&base).unwrap();
         env.cpu
@@ -1737,9 +1763,12 @@ fn synth_ks_property(
                 } else {
                     synth.volume_db = clamped;
                 }
-                let post_gain = synth_gain_parts(synth).1;
+                let (pre_gain, post_gain) = synth_gain_parts(synth);
+                let mut core = synth.core();
+                core.engine.pre_gain = pre_gain;
+                core.engine.post_gain = post_gain;
                 if let Some(audio) = audio {
-                    synth.producer.set_gain([post_gain; 2], &audio);
+                    core.set_gain([post_gain; 2], &audio);
                 }
             } else if set == PROP_EFFECTS {
                 env.ext
@@ -2316,7 +2345,12 @@ mod tests {
             s.synths.get_mut(&synth_ptr).unwrap().open = true;
             s.synths.get_mut(&synth_ptr).unwrap().sink = sink_ptr;
             s.synths.get_mut(&synth_ptr).unwrap().active = true;
-            s.synths.get_mut(&synth_ptr).unwrap().producer.start(t0);
+            s.synths
+                .get_mut(&synth_ptr)
+                .unwrap()
+                .core()
+                .producer
+                .start(t0);
             s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
             s.sinks.get_mut(&sink_ptr).unwrap().active = true;
 
@@ -2474,7 +2508,7 @@ mod tests {
             synth.sink = sink_ptr;
             synth.active = true;
             synth.master_clock = fake_clock;
-            synth.producer.start(t0);
+            synth.core().producer.start(t0);
             synth.clock_anchor = Some((t0, 1_000_000));
             s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
             s.sinks.get_mut(&sink_ptr).unwrap().active = true;
@@ -2541,14 +2575,23 @@ mod tests {
                 .synths
                 .get_mut(&synth_ptr)
                 .unwrap();
-            synth.engines.apply(1, MidiEvent::Short(0xc0)).unwrap();
             synth
+                .core()
+                .engine
+                .engines
+                .apply(1, MidiEvent::Short(0xc0))
+                .unwrap();
+            synth
+                .core()
+                .engine
                 .engines
                 .apply(1, MidiEvent::Short(0x0064_4590))
                 .unwrap();
-            assert_eq!(synth.engines.group_slots[&1].1, 0x90);
+            assert_eq!(synth.core().engine.engines.group_slots[&1].1, 0x90);
             let mut active_pcm = Vec::new();
             synth
+                .core()
+                .engine
                 .engines
                 .primary_engine
                 .as_mut()
@@ -2566,16 +2609,20 @@ mod tests {
                 .synths
                 .get_mut(&synth_ptr)
                 .unwrap();
-            assert_eq!(synth.engines.group_slots[&1].1, 0);
+            assert_eq!(synth.core().engine.engines.group_slots[&1].1, 0);
             // Drain oxisynth's reverb tail (~0.5s), then verify the held note is
             // gone (an unsilenced held note would keep ringing well above 0.01).
             synth
+                .core()
+                .engine
                 .engines
                 .primary_engine
                 .as_mut()
                 .unwrap()
                 .render_into(22050, &mut active_pcm);
             synth
+                .core()
+                .engine
                 .engines
                 .primary_engine
                 .as_mut()
@@ -2629,7 +2676,7 @@ mod tests {
             // Match Wine dmusic.dll's unity volume setup (Id=0 -> -600, Id=1 -> 0).
             synth.volume_db = -600;
             synth.volume_boost_db = 0;
-            synth.producer.start(dev_now);
+            synth.core().producer.start(dev_now);
             s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
             s.sinks.get_mut(&sink_ptr).unwrap().active = true;
 

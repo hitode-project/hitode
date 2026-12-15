@@ -268,6 +268,7 @@ impl StreamSession {
             .device_channels
             .store(u64::from(channels), Ordering::Relaxed);
         let mut reader = self.source.device_reader(rate, channels)?;
+        self.source.feed_on_thread();
         let mut capture = self
             .capture
             .as_mut()

@@ -194,6 +194,7 @@ impl SimOutput {
     /// Open the stream at the current host time; its first callback is due now.
     pub fn open(&mut self) -> Result<(), String> {
         let reader = self.stream.device_reader(self.rate, self.channels)?;
+        self.stream.feed_after_callbacks();
         self.reader = Some(reader);
         self.next_callback_us = self.host.now_us();
         self.rendered_frames = 0;
@@ -251,6 +252,8 @@ impl SimOutput {
         let frames = self.frames[self.sequence % self.frames.len()];
         let samples = &mut self.scratch[..frames * usize::from(self.channels)];
         reader.read_with_clock(samples, delay_us, clock);
+        // Synthesizers rendering off the execution thread catch up at once.
+        self.stream.feed_now();
         if self.capture {
             self.captured.extend_from_slice(samples);
         }

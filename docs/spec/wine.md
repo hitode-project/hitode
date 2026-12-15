@@ -689,7 +689,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-6 MIDI synthesis
 
-**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM.
+**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM, and while a device plays, a stalled execution thread MUST NOT cut synthesized notes short.
 **Verification**: Test
 
 ### WINE-AUD-7 Native DirectSound

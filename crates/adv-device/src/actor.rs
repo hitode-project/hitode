@@ -473,6 +473,10 @@ pub(crate) struct Shared {
     /// More sources were touched than the touch queue held: the mixer looks
     /// at every source once.
     touch_overflow: AtomicBool,
+    /// Commands the execution thread has sent, for items handed off it.
+    sent: AtomicU64,
+    /// Synthesizers rendering off the execution thread.
+    pub(crate) feeds: crate::synth::Feeds,
     waker: OnceLock<WakeEvent>,
     counters: Counters,
     milestones: OnceLock<Arc<crate::Milestones>>,
@@ -532,7 +536,7 @@ impl Control {
         &mut self,
         command: Command,
         slot: Option<usize>,
-        pending: &AtomicU64,
+        shared: &Shared,
     ) -> Result<(), Command> {
         if !self.backlog.is_empty() && self.backlog.len() == self.backlog.capacity() {
             return Err(command);
@@ -552,13 +556,14 @@ impl Control {
             slot,
             items,
         };
-        pending.fetch_add(1, Ordering::Release);
+        shared.pending_commands.fetch_add(1, Ordering::Release);
         if !self.backlog.is_empty() {
             self.backlog.push_back(stamped);
         } else if let Err(stamped) = self.commands.push(stamped) {
             self.backlog.push_back(stamped);
         }
         self.sent += 1;
+        shared.sent.store(self.sent, Ordering::Release);
         Ok(())
     }
     /// Tell the mixer to look at `source`, once until it does.
@@ -593,13 +598,35 @@ enum Kind {
     /// A timed stream and its queue of PCM, pauses, rate changes and end.
     Owned {
         state: Arc<SourceState>,
-        input: Sender<OwnedItem>,
+        input: Input,
         gain: Arc<SourceShared>,
         /// Maps its guest timestamps onto device time.
         anchor: Anchor,
     },
     XAudio,
 }
+/// A timed stream's end of its lane: on the execution thread, or with a
+/// producer off it behind a gate.
+enum Input {
+    Here(Sender<OwnedItem>),
+    Away(Arc<Gate>),
+}
+impl Input {
+    fn handed(&self) -> u64 {
+        match self {
+            Input::Here(sender) => sender.handed(),
+            Input::Away(gate) => gate.handed.load(Ordering::Acquire),
+        }
+    }
+}
+/// Closes a timed stream's lane to its producer before the stream's removal
+/// is sent, so nothing is handed after it.
+#[derive(Default)]
+struct Gate {
+    open: std::sync::Mutex<bool>,
+    handed: AtomicU64,
+}
+
 impl Kind {
     fn gain(&self) -> Option<&Arc<SourceShared>> {
         match self {
@@ -646,6 +673,8 @@ impl AudioControl {
             waiting_since_us: AtomicU64::new(0),
             open_failed: AtomicBool::new(false),
             touch_overflow: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            feeds: crate::synth::Feeds::new(),
             waker: OnceLock::new(),
             counters: Counters {
                 min_lead_ratio_permille: AtomicU64::new(u64::MAX),
@@ -763,7 +792,7 @@ impl AudioControl {
         }
         self.local
             .borrow_mut()
-            .enqueue(command, slot, &self.stream.shared.pending_commands)?;
+            .enqueue(command, slot, &self.stream.shared)?;
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
@@ -837,11 +866,7 @@ impl AudioControl {
             if let Some(frequency) = frequency
                 && let Ok(converter) = Converter::new(frequency, rate)
             {
-                let _ = local.enqueue(
-                    Command::Prepare(source, converter),
-                    None,
-                    &shared.pending_commands,
-                );
+                let _ = local.enqueue(Command::Prepare(source, converter), None, shared);
             }
         }
     }
@@ -1282,7 +1307,11 @@ impl AudioControl {
         let after = local.sent;
         let result = match local.sources.get_mut(&source) {
             Some(Entry {
-                kind: Kind::Owned { input, .. },
+                kind:
+                    Kind::Owned {
+                        input: Input::Here(input),
+                        ..
+                    },
                 ..
             }) => input.push(after, item),
             _ => Err(item),
@@ -1300,7 +1329,22 @@ impl AudioControl {
         }
         Ok(())
     }
+    /// Close a timed stream's lane to a producer off the execution thread.
+    fn close_input(&self, source: u64) {
+        if let Some(Entry {
+            kind:
+                Kind::Owned {
+                    input: Input::Away(gate),
+                    ..
+                },
+            ..
+        }) = self.local.borrow().sources.get(&source)
+        {
+            *gate.open.lock().unwrap() = false;
+        }
+    }
     pub fn flush_pcm(&self, source: u64) -> bool {
+        self.close_input(source);
         if !self.send(Command::Remove(source)) {
             return false;
         }
@@ -1313,6 +1357,7 @@ impl AudioControl {
         true
     }
     pub fn remove_pcm(&self, source: u64) -> bool {
+        self.close_input(source);
         if !self.send(Command::Remove(source)) {
             return false;
         }
@@ -1429,7 +1474,7 @@ impl AudioControl {
             };
             let kind = Kind::Owned {
                 state,
-                input,
+                input: Input::Here(input),
                 gain,
                 anchor,
             };
@@ -1461,6 +1506,123 @@ impl AudioControl {
             .max_stream_queue_us
             .fetch_max(queue_us, Ordering::Relaxed);
         Ok(())
+    }
+    /// Hand a timed stream's lane to a producer off the execution thread,
+    /// woken when the stream's lead falls below `low_us`.
+    pub(crate) fn detach_stream(&self, source: u64, low_us: f64) -> Option<StreamSink> {
+        self.maintain();
+        let shared = &self.stream.shared;
+        let mut local = self.local.borrow_mut();
+        let after = local.sent;
+        let Some(Entry {
+            frequency,
+            kind: Kind::Owned {
+                state, input, gain, ..
+            },
+            ..
+        }) = local.sources.get_mut(&source)
+        else {
+            return None;
+        };
+        let feeder = Arc::new(crate::synth::Feeder::new(low_us, shared.feeds.wake()));
+        let Input::Here(sender) = input else {
+            return None;
+        };
+        shared.pending_commands.fetch_add(1, Ordering::Release);
+        if sender.push(after, OwnedItem::Feed(feeder.clone())).is_err() {
+            shared.pending_commands.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        let gate = Arc::new(Gate {
+            open: std::sync::Mutex::new(true),
+            handed: AtomicU64::new(sender.handed()),
+        });
+        let Input::Here(sender) = std::mem::replace(input, Input::Away(gate.clone())) else {
+            unreachable!("detached above")
+        };
+        Some(StreamSink {
+            input: sender,
+            gate,
+            frequency: *frequency,
+            state: state.clone(),
+            gain: gain.clone(),
+            shared: shared.clone(),
+            feeder,
+        })
+    }
+}
+
+/// A timed stream's lane in the hands of a producer off the execution
+/// thread, such as a synthesizer rendering on the mixer's low water.
+pub struct StreamSink {
+    input: Sender<OwnedItem>,
+    gate: Arc<Gate>,
+    frequency: u32,
+    state: Arc<SourceState>,
+    gain: Arc<SourceShared>,
+    shared: Arc<Shared>,
+    pub(crate) feeder: Arc<crate::synth::Feeder>,
+}
+impl StreamSink {
+    /// Hand a block whose timestamp is device time, at device time
+    /// `handed_us`; a full or closed lane returns it.
+    pub fn push(&mut self, block: PcmBlock, handed_us: u64) -> Result<(), PcmBlock> {
+        let duration = OwnedVoice::duration(&block);
+        let frames = block.samples.len() as u64 / u64::from(block.channels.max(1));
+        let open = self.gate.open.lock().unwrap();
+        let state = &self.state;
+        if !*open
+            || block.sample_rate != self.frequency
+            || block.samples.is_empty()
+            || state.queued_blocks.load(Ordering::Acquire) >= STREAM_BLOCKS
+            || state.queued_us.load(Ordering::Relaxed) + duration > 2_000_000
+        {
+            return Err(block);
+        }
+        let queue_us = state.queued_us.fetch_add(duration, Ordering::Relaxed) + duration;
+        state.queued_blocks.fetch_add(1, Ordering::Release);
+        let shared = &self.shared;
+        shared.pending_commands.fetch_add(1, Ordering::Release);
+        let after = shared.sent.load(Ordering::Acquire);
+        if let Err(item) = self.input.push(after, OwnedItem::Pcm(block, handed_us)) {
+            shared.pending_commands.fetch_sub(1, Ordering::Release);
+            state.queued_us.fetch_sub(duration, Ordering::Relaxed);
+            state.queued_blocks.fetch_sub(1, Ordering::Release);
+            let OwnedItem::Pcm(block, _) = item else {
+                unreachable!("PCM item")
+            };
+            return Err(block);
+        }
+        self.gate
+            .handed
+            .store(self.input.handed(), Ordering::Release);
+        drop(open);
+        let counters = &shared.counters;
+        counters.queued_blocks.fetch_add(1, Ordering::Relaxed);
+        counters
+            .queued_source_frames
+            .fetch_add(frames, Ordering::Relaxed);
+        counters
+            .max_stream_queue_us
+            .fetch_max(queue_us, Ordering::Relaxed);
+        Ok(())
+    }
+    /// Set the stream's gain behind the commands sent so far.
+    pub fn set_gain(&self, gain: [f32; 2]) {
+        self.gain
+            .set(gain, self.shared.sent.load(Ordering::Acquire));
+    }
+    /// Wake the execution thread.
+    pub(crate) fn wake(&self) {
+        if let Some(waker) = self.shared.waker.get() {
+            waker.signal();
+        }
+    }
+    /// Device time while a device renders, which the mixer's low water
+    /// follows; otherwise the execution thread renders by its own time.
+    pub fn device_now(&self) -> Option<u64> {
+        (self.shared.timeline() == Timeline::Live && self.shared.clock.uses_device_time())
+            .then(|| self.shared.clock.now_us(0))
     }
 }
 
@@ -1958,6 +2120,7 @@ impl Engine {
                 Voice::Owned { voice, .. } => {
                     let lead = voice.lead_us();
                     voice.lead.observe(lead, &shared.counters);
+                    voice.feed(lead);
                 }
                 Voice::Queue { .. } => {}
             }
@@ -2192,6 +2355,10 @@ impl Drop for crate::DeviceReader {
             // the render frontier, until a device runs again.
             if self.engine.any_active() {
                 self.shared.set_timeline(Timeline::Lost);
+                // Producers this device fed render on the execution thread.
+                if let Some(waker) = self.shared.waker.get() {
+                    waker.signal();
+                }
             } else {
                 self.shared.clock.clear_live_limit();
                 self.shared.set_timeline(Timeline::Idle);

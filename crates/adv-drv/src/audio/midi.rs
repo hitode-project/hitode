@@ -3,7 +3,7 @@
 use super::*;
 use adv_device::clock::Anchor;
 use adv_device::midi::MidiEvent;
-use adv_device::synth::{Engine, Producer};
+use adv_device::synth::{self, Core, Engine, Producer};
 
 const SOURCE: u32 = 0x4000_0000;
 const PREPARED: u32 = 2;
@@ -20,8 +20,8 @@ struct Midi {
     open: Option<Open>,
     volume: u32,
     running: u8,
-    synth: Option<adv_device::midi::Synth>,
-    producer: Producer,
+    /// The device synthesizer, kept across opens.
+    core: Option<synth::Shared<Native>>,
     /// Maps a stream's guest due times onto device time.
     anchor: Anchor,
 }
@@ -31,8 +31,7 @@ impl Default for Midi {
             open: None,
             volume: u32::MAX,
             running: 0,
-            synth: None,
-            producer: Producer::new(0),
+            core: None,
             anchor: Anchor::default(),
         }
     }
@@ -104,8 +103,12 @@ fn message(
     if msg == 11 {
         let midi = env.ext.get_or_default::<Midi>();
         midi.volume = p1;
-        if midi.open.is_some() {
-            midi.producer.refresh_gain(stereo_gain(p1), &audio);
+        if let Some(core) = &midi.core {
+            let mut core = core.lock().unwrap();
+            core.engine.volume = p1;
+            if midi.open.is_some() {
+                core.refresh_gain(stereo_gain(p1), &audio);
+            }
         }
         return Ok((0, None));
     }
@@ -128,12 +131,20 @@ fn message(
         let now = audio.device_time_us();
         let source = source(env);
         let midi = env.ext.get_mut::<Midi>();
-        if midi.synth.is_none() {
-            midi.synth = Some(adv_device::midi::Synth::new()?);
+        if midi.core.is_none() {
+            let engine = Native {
+                synth: adv_device::midi::Synth::new()?,
+                volume: midi.volume,
+            };
+            midi.core = Some(Core::new(source, engine));
         }
-        midi.synth.as_mut().unwrap().event(MidiEvent::Reset)?;
-        midi.producer = Producer::new(source);
-        midi.producer.start(now);
+        {
+            let mut core = midi.core.as_ref().unwrap().lock().unwrap();
+            core.engine.synth.event(MidiEvent::Reset)?;
+            core.engine.volume = midi.volume;
+            core.producer = Producer::new(source);
+            core.producer.start(now);
+        }
         midi.anchor = Anchor::default();
         midi.open = Some(open);
         midi.running = 0;
@@ -152,12 +163,16 @@ fn message(
     let now = audio.device_time_us();
     match msg {
         4 => {
-            if !audio.remove_pcm(source(env)) {
+            let source = source(env);
+            let midi = env.ext.get_mut::<Midi>();
+            let mut core = midi.core.as_ref().unwrap().lock().unwrap();
+            core.producer.clear();
+            if !audio.remove_pcm(source) {
                 return Err("MIDI audio command limit".into());
             }
-            let midi = env.ext.get_mut::<Midi>();
+            core.detach();
+            drop(core);
             midi.open = None;
-            midi.producer.clear();
             Ok((
                 0,
                 Some(Notify {
@@ -203,7 +218,7 @@ fn message(
                 let mut bytes = vec![0; read(env, p1 + 4)? as usize];
                 env.cpu.read(data, &mut bytes).map_err(|e| e.to_string())?;
                 if let Some(event) = MidiEvent::sysex(&bytes) {
-                    env.ext.get_mut::<Midi>().producer.event(now, 0, event);
+                    queue(env, now, event);
                 }
                 env.ext.get_mut::<Midi>().running = 0;
                 write(env, p1 + 16, (flags | 1) & !INQUEUE)?;
@@ -233,13 +248,12 @@ fn message(
             } else {
                 return Ok((0, None));
             };
-            midi.producer.event(now, 0, MidiEvent::Short(packed));
+            queue(env, now, MidiEvent::Short(packed));
             Ok((0, None))
         }
         9 => {
-            let midi = env.ext.get_mut::<Midi>();
-            midi.producer.event(now, 0, MidiEvent::Silence);
-            midi.running = 0;
+            queue(env, now, MidiEvent::Silence);
+            env.ext.get_mut::<Midi>().running = 0;
             Ok((0, None))
         }
         _ => Ok((8, None)),
@@ -305,11 +319,11 @@ pub(super) fn unix_output(env: &mut Env<'_>, args: u32) -> Result<(), String> {
 const PUMP_INTERVAL_US: u64 = 10_000;
 
 /// The device synthesizer and the volume its stream plays at.
-struct Voice<'a> {
-    synth: &'a mut adv_device::midi::Synth,
+struct Native {
+    synth: adv_device::midi::Synth,
     volume: u32,
 }
-impl Engine for Voice<'_> {
+impl Engine for Native {
     fn event(&mut self, _group: u32, event: MidiEvent) -> Result<(), String> {
         self.synth.event(event)
     }
@@ -321,17 +335,25 @@ impl Engine for Voice<'_> {
     }
 }
 
-fn pump(env: &mut Env<'_>) -> Result<(), String> {
+/// Queue an event at device time `at` on the open synthesizer.
+fn queue(env: &mut Env<'_>, at: u64, event: MidiEvent) {
+    let midi = env.ext.get_mut::<Midi>();
+    midi.core
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .producer
+        .event(at, 0, event);
+}
+
+/// Whether the execution thread still renders the synthesizer.
+fn pump(env: &mut Env<'_>) -> Result<bool, String> {
     let audio = env.ext.get::<AudioControl>().clone();
     audio.sync_clock(env.sys.clock.now_us());
     let now = audio.device_time_us();
-    let midi = env.ext.get_mut::<Midi>();
-    let mut voice = Voice {
-        synth: midi.synth.as_mut().unwrap(),
-        volume: midi.volume,
-    };
-    midi.producer.render(&mut voice, &audio, now)?;
-    Ok(())
+    let core = env.ext.get::<Midi>().core.clone().unwrap();
+    synth::pump(&core, &audio, now)
 }
 
 /// Queue an event for its guest timestamp, mapped to device playback time.
@@ -342,7 +364,7 @@ pub fn native_event(env: &mut Env<'_>, at: u64, event: MidiEvent) -> Result<(), 
     let device_now = audio.device_time_us();
     let midi = env.ext.get_mut::<Midi>();
     let at_device = midi.anchor.device_time(at, guest_now, device_now);
-    midi.producer.event(at_device, 0, event);
+    queue(env, at_device, event);
     Ok(())
 }
 
@@ -351,6 +373,5 @@ pub fn native_pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
     if env.ext.get_or_default::<Midi>().open.is_none() {
         return Ok(None);
     }
-    pump(env)?;
-    Ok(Some(env.sys.clock.now_us() + PUMP_INTERVAL_US))
+    Ok(pump(env)?.then(|| env.sys.clock.now_us() + PUMP_INTERVAL_US))
 }

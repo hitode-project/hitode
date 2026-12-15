@@ -23,6 +23,8 @@ pub(crate) enum OwnedItem {
     /// A new source rate and its converter.
     Retune(u32, Converter),
     End,
+    /// What wakes the producer that renders it off the execution thread.
+    Feed(Arc<crate::synth::Feeder>),
 }
 
 const EPS: f64 = 0.000001;
@@ -60,6 +62,7 @@ pub(crate) struct OwnedVoice {
     first_pts: Option<f64>,
     timeline_end: f64,
     rendered_until: f64,
+    feeder: Option<Arc<crate::synth::Feeder>>,
 }
 impl OwnedVoice {
     pub fn new(
@@ -100,6 +103,7 @@ impl OwnedVoice {
             first_pts,
             timeline_end,
             rendered_until: 0.0,
+            feeder: None,
         });
         Ok((voice, producer))
     }
@@ -159,6 +163,7 @@ impl OwnedVoice {
                     self.ended = true;
                     ends.fetch_add(1, Ordering::Relaxed);
                 }
+                OwnedItem::Feed(feeder) => self.feeder = Some(feeder),
             }
         }
         taken
@@ -226,6 +231,12 @@ impl OwnedVoice {
                 .map(|b| (b.end() - b.pts.max(self.rendered_until)).max(0.0))
                 .sum()
         })
+    }
+    /// Wake its producer once its lead falls below the low water.
+    pub(crate) fn feed(&self, lead_us: Option<f64>) {
+        if let (Some(feeder), Some(lead)) = (&self.feeder, lead_us) {
+            feeder.observe(lead);
+        }
     }
     pub fn set_gain(&mut self, gain: [f32; 2]) {
         self.target = gain;

@@ -2,10 +2,19 @@
 //! Native MIDI output and DirectMusic share it; each brings its own engine.
 use crate::{
     AudioControl,
+    actor::StreamSink,
     midi::{MidiEvent, SAMPLE_RATE},
     mixer::PcmBlock,
 };
-use std::{cmp::Ordering, collections::BinaryHeap};
+use adv_sync::WakeEvent;
+use std::{
+    cmp::Ordering,
+    collections::BinaryHeap,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering::AcqRel},
+    },
+};
 
 /// How far ahead of device time a synthesizer renders: host callback delay,
 /// one callback burst, the 44.1 to 48 kHz converter's lookahead and 10 ms of
@@ -15,6 +24,32 @@ pub const LEAD_US: u64 = 80_000;
 pub const BLOCK_FRAMES: usize = 441;
 /// A synthesizer this far behind device time starts again a lead ahead of it.
 pub const MAX_CATCHUP_US: u64 = 200_000;
+/// The lead below which the mixer wakes a synthesizer rendering off the
+/// execution thread, which renders back up to `LEAD_US`.
+pub const LOW_WATER_US: u64 = LEAD_US / 2;
+
+/// Where a producer hands its blocks and gain.
+pub trait Output {
+    /// Hand a block at device time `handed_us`; a full queue returns it.
+    fn push(&mut self, block: PcmBlock, handed_us: u64) -> Result<(), PcmBlock>;
+    fn set_gain(&mut self, stream: u64, gain: [f32; 2]);
+}
+impl Output for &AudioControl {
+    fn push(&mut self, block: PcmBlock, _handed_us: u64) -> Result<(), PcmBlock> {
+        self.push_device_pcm(block)
+    }
+    fn set_gain(&mut self, stream: u64, gain: [f32; 2]) {
+        self.set_stereo_gain(stream, gain);
+    }
+}
+impl Output for StreamSink {
+    fn push(&mut self, block: PcmBlock, handed_us: u64) -> Result<(), PcmBlock> {
+        StreamSink::push(self, block, handed_us)
+    }
+    fn set_gain(&mut self, _stream: u64, gain: [f32; 2]) {
+        StreamSink::set_gain(self, gain);
+    }
+}
 
 /// The sound generator behind a producer.
 pub trait Engine {
@@ -133,11 +168,11 @@ impl Producer {
     pub fn render(
         &mut self,
         engine: &mut impl Engine,
-        audio: &AudioControl,
+        out: &mut impl Output,
         device_now: u64,
     ) -> Result<u64, String> {
         if let Some(block) = self.pending.take()
-            && let Err(block) = audio.push_device_pcm(block)
+            && let Err(block) = out.push(block, device_now)
         {
             self.pending = Some(block);
             return Ok(0);
@@ -172,30 +207,279 @@ impl Producer {
                 channels: 2,
                 samples,
             };
-            if let Err(block) = audio.push_device_pcm(block) {
+            if let Err(block) = out.push(block, device_now) {
                 self.pending = Some(block);
                 break;
             }
             if self.gain != Some(gain) {
-                audio.set_stereo_gain(self.stream, gain);
+                out.set_gain(self.stream, gain);
                 self.gain = Some(gain);
             }
         }
         // Events right at the frontier.
         self.apply_reached(engine)?;
-        self.refresh_gain(gain, audio);
+        self.refresh_gain(gain, out);
         Ok(rendered)
     }
     /// Hands a gain to the mixer now.
-    pub fn set_gain(&mut self, gain: [f32; 2], audio: &AudioControl) {
-        audio.set_stereo_gain(self.stream, gain);
+    pub fn set_gain(&mut self, gain: [f32; 2], out: &mut impl Output) {
+        out.set_gain(self.stream, gain);
         self.gain = Some(gain);
     }
     /// Hands a changed gain to the mixer once the stream has sounded.
-    pub fn refresh_gain(&mut self, gain: [f32; 2], audio: &AudioControl) {
+    pub fn refresh_gain(&mut self, gain: [f32; 2], out: &mut impl Output) {
         if self.gain.is_some_and(|pushed| pushed != gain) {
-            audio.set_stereo_gain(self.stream, gain);
+            out.set_gain(self.stream, gain);
             self.gain = Some(gain);
         }
+    }
+}
+
+/// A synthesizer's producer and engine, rendered by the execution thread or,
+/// while a device renders, on the mixer's low water by its stream's feeder.
+/// Callers lock it to queue events or change the engine.
+pub struct Core<E> {
+    pub producer: Producer,
+    pub engine: E,
+    sink: Option<StreamSink>,
+    /// Whether its stream's feeder lists it.
+    listed: bool,
+    /// Frames rendered for the mixer.
+    pub rendered: u64,
+    /// An engine error off the execution thread, for its next pump.
+    error: Option<String>,
+}
+pub type Shared<E> = Arc<Mutex<Core<E>>>;
+
+impl<E: Engine + Send + 'static> Core<E> {
+    pub fn new(stream: u64, engine: E) -> Shared<E> {
+        Arc::new(Mutex::new(Self {
+            producer: Producer::new(stream),
+            engine,
+            sink: None,
+            listed: false,
+            rendered: 0,
+            error: None,
+        }))
+    }
+    /// Hand a gain now, through the stream's sink once it has one.
+    pub fn set_gain(&mut self, gain: [f32; 2], audio: &AudioControl) {
+        match &mut self.sink {
+            Some(sink) => self.producer.set_gain(gain, sink),
+            None => self.producer.set_gain(gain, &mut &*audio),
+        }
+    }
+    /// Hand a changed gain once the stream has sounded.
+    pub fn refresh_gain(&mut self, gain: [f32; 2], audio: &AudioControl) {
+        match &mut self.sink {
+            Some(sink) => self.producer.refresh_gain(gain, sink),
+            None => self.producer.refresh_gain(gain, &mut &*audio),
+        }
+    }
+    /// Forget the stream's lane, as when it is removed.
+    pub fn detach(&mut self) {
+        self.sink = None;
+        self.error = None;
+    }
+}
+
+/// On the execution thread: render through a lead past `device_now` unless
+/// a device renders and the stream's feeder does; whether the execution
+/// thread renders it, and so pumps it again. A device that stops wakes the
+/// execution thread to take over. The first block creates the stream, whose
+/// lane then goes to the feeder.
+pub fn pump<E: Engine + Send + 'static>(
+    core: &Shared<E>,
+    audio: &AudioControl,
+    device_now: u64,
+) -> Result<bool, String> {
+    let mut guard = core.lock().unwrap();
+    let Core {
+        producer,
+        engine,
+        sink,
+        listed,
+        rendered,
+        error,
+    } = &mut *guard;
+    if let Some(error) = error.take() {
+        return Err(error);
+    }
+    if let Some(sink) = sink {
+        if sink.device_now().is_some() && audio.stream().shared.feeds.driven() {
+            return Ok(false);
+        }
+        *rendered += producer.render(engine, sink, device_now)?;
+        return Ok(true);
+    }
+    *rendered += producer.render(engine, &mut &*audio, device_now)?;
+    if let Some(detached) = audio.detach_stream(producer.stream, LOW_WATER_US as f64) {
+        *sink = Some(detached);
+        if !std::mem::replace(listed, true) {
+            drop(guard);
+            audio
+                .stream()
+                .shared
+                .feeds
+                .register(Arc::downgrade(core) as Weak<dyn Fed>);
+        }
+    }
+    Ok(true)
+}
+
+/// Something its stream's feeder renders when the mixer finds it hungry.
+pub(crate) trait Fed: Send + Sync {
+    fn feed(&self);
+}
+impl<E: Engine + Send> Fed for Mutex<Core<E>> {
+    fn feed(&self) {
+        let mut guard = self.lock().unwrap();
+        let Core {
+            producer,
+            engine,
+            sink,
+            rendered,
+            error,
+            ..
+        } = &mut *guard;
+        let Some(sink) = sink else {
+            return;
+        };
+        if error.is_some() || !sink.feeder.take() {
+            return;
+        }
+        if let Some(now) = sink.device_now() {
+            match producer.render(engine, sink, now) {
+                Ok(frames) => *rendered += frames,
+                Err(failed) => {
+                    *error = Some(failed);
+                    // The execution thread reports it at its next pump.
+                    sink.wake();
+                }
+            }
+        }
+    }
+}
+
+/// What wakes a stream's producer off the execution thread: the mixer marks
+/// it hungry once its lead falls below the low water, and signals.
+pub(crate) struct Feeder {
+    low_us: f64,
+    hungry: AtomicBool,
+    wake: WakeEvent,
+}
+impl Feeder {
+    pub(crate) fn new(low_us: f64, wake: WakeEvent) -> Self {
+        Self {
+            low_us,
+            hungry: AtomicBool::new(false),
+            wake,
+        }
+    }
+    /// On the audio callback: signal once until the producer has rendered.
+    pub(crate) fn observe(&self, lead_us: f64) {
+        if lead_us < self.low_us && !self.hungry.swap(true, AcqRel) {
+            self.wake.notify();
+        }
+    }
+    fn take(&self) -> bool {
+        self.hungry.swap(false, AcqRel)
+    }
+}
+
+/// The producers an audio stream feeds off the execution thread, on its
+/// synthesizer thread or, under a simulated device, after each callback.
+pub(crate) struct Feeds {
+    wake: OnceLock<WakeEvent>,
+    fed: Mutex<Vec<Weak<dyn Fed>>>,
+    /// Whether any producer registered, read without the lock.
+    any: AtomicBool,
+    driven: OnceLock<()>,
+}
+impl Feeds {
+    pub(crate) fn new() -> Self {
+        Self {
+            wake: OnceLock::new(),
+            fed: Mutex::new(Vec::new()),
+            any: AtomicBool::new(false),
+            driven: OnceLock::new(),
+        }
+    }
+    pub(crate) fn wake(&self) -> WakeEvent {
+        self.wake
+            .get_or_init(|| WakeEvent::new().expect("synthesizer wake"))
+            .clone()
+    }
+    fn driven(&self) -> bool {
+        self.driven.get().is_some()
+    }
+    fn register(&self, fed: Weak<dyn Fed>) {
+        self.fed.lock().unwrap().push(fed);
+        self.any.store(true, std::sync::atomic::Ordering::Release);
+    }
+    /// Render every hungry producer.
+    pub(crate) fn feed(&self) {
+        if !self.any.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let fed: Vec<Arc<dyn Fed>> = {
+            let mut list = self.fed.lock().unwrap();
+            list.retain(|fed| fed.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        for fed in fed {
+            fed.feed();
+        }
+    }
+}
+
+impl Drop for Feeds {
+    fn drop(&mut self) {
+        if let Some(wake) = self.wake.get() {
+            wake.notify();
+        }
+    }
+}
+
+impl crate::AudioStream {
+    /// Feed this stream's synthesizers on their own thread, for a real device.
+    #[cfg(feature = "device")]
+    pub(crate) fn feed_on_thread(&self) {
+        if self.shared.feeds.driven.set(()).is_err() {
+            return;
+        }
+        let shared = Arc::downgrade(&self.shared);
+        let wake = self.shared.feeds.wake();
+        std::thread::Builder::new()
+            .name("adv-synth".into())
+            .spawn(move || {
+                #[cfg(target_vendor = "apple")]
+                // SAFETY: sets the QoS of this synthesizer thread only.
+                unsafe {
+                    unsafe extern "C" {
+                        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+                    }
+                    pthread_set_qos_class_self_np(0x21, 0);
+                }
+                loop {
+                    let _ = wake.wait(None);
+                    // The stream's end wakes this thread to exit.
+                    let Some(shared) = shared.upgrade() else {
+                        break;
+                    };
+                    shared.feeds.feed();
+                }
+            })
+            .expect("synthesizer thread");
+    }
+    /// Feed this stream's synthesizers after each simulated callback.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn feed_after_callbacks(&self) {
+        let _ = self.shared.feeds.driven.set(());
+    }
+    /// Render the hungry synthesizers now, as a simulated device does.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn feed_now(&self) {
+        self.shared.feeds.feed();
     }
 }
