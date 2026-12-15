@@ -112,9 +112,7 @@ fn message(
             midi.open.is_some() && midi.pushed_volume.is_some()
         };
         if should_push {
-            if !audio.set_stereo_gain(source(env), stereo_gain(p1)) {
-                return Err("MIDI audio command limit".into());
-            }
+            audio.set_stereo_gain(source(env), stereo_gain(p1));
             env.ext.get_mut::<Midi>().pushed_volume = Some(p1);
         }
         env.ext.get_mut::<Midi>().volume = p1;
@@ -375,9 +373,8 @@ fn flush_staged(midi: &mut Midi, audio: &AudioControl, source: u64, flush_partia
             midi.pending = Some(block);
             return;
         }
-        if midi.pushed_volume != Some(midi.volume)
-            && audio.set_stereo_gain(source, stereo_gain(midi.volume))
-        {
+        if midi.pushed_volume != Some(midi.volume) {
+            audio.set_stereo_gain(source, stereo_gain(midi.volume));
             midi.pushed_volume = Some(midi.volume);
         }
     }

@@ -344,9 +344,9 @@ impl AudioEvent {
 }
 pub(crate) enum Retired {
     XAudio(Box<crate::xaudio2::Graph>),
-    Ring(Box<RingVoice>, Arc<RingState>),
-    Owned(Box<OwnedVoice>),
-    Queue(Box<QueueVoice>),
+    Ring(Box<RingVoice>, Arc<RingState>, GainFollower),
+    Owned(Box<OwnedVoice>, GainFollower),
+    Queue(Box<QueueVoice>, GainFollower),
     Pcm(PcmBlock),
     Samples(Vec<f32>),
     Converter(Converter),
@@ -359,7 +359,6 @@ enum Command {
     Epoch(u64, u64),
     Stop(u64, Option<u64>),
     Position(u64, u32, Option<u64>),
-    Gain(u64, [f32; 2]),
     Retune(u64, u32, Converter, Option<u64>),
     Prepare(u64, Converter),
     Notices(u64, Vec<(u32, u32)>),
@@ -377,7 +376,6 @@ impl Command {
             | Command::Epoch(id, ..)
             | Command::Stop(id, ..)
             | Command::Position(id, ..)
-            | Command::Gain(id, ..)
             | Command::Retune(id, ..)
             | Command::Prepare(id, ..)
             | Command::Notices(id, ..)
@@ -387,6 +385,60 @@ impl Command {
             | Command::QueuePause(id, _) => Some(*id),
             Command::Suspend(_) => None,
         }
+    }
+}
+/// A source's gain, set by the execution thread without a command. The
+/// mixer takes it once it took every command sent before it, so it keeps
+/// its place among them.
+#[derive(Default)]
+struct SourceGain {
+    /// Both channels' gains as `f32` bits, the left one low.
+    bits: AtomicU64,
+    /// Commands sent before it.
+    after: AtomicU64,
+    writes: AtomicU64,
+}
+impl SourceGain {
+    fn set(&self, gain: [f32; 2], sent: u64) {
+        self.after.store(sent, Ordering::Relaxed);
+        self.bits.store(
+            u64::from(gain[0].to_bits()) | u64::from(gain[1].to_bits()) << 32,
+            Ordering::Release,
+        );
+        self.writes.fetch_add(1, Ordering::Release);
+    }
+}
+/// The mixer's end of a source's gain: the writes it has taken.
+pub(crate) struct GainFollower {
+    shared: Arc<SourceGain>,
+    seen: u64,
+}
+impl GainFollower {
+    fn new() -> (Self, Arc<SourceGain>) {
+        let shared = Arc::new(SourceGain::default());
+        (
+            Self {
+                shared: shared.clone(),
+                seen: 0,
+            },
+            shared,
+        )
+    }
+    /// The gain written since the last call, once `taken` commands cover it.
+    fn take(&mut self, taken: u64) -> Option<[f32; 2]> {
+        let writes = self.shared.writes.load(Ordering::Acquire);
+        if writes == self.seen {
+            return None;
+        }
+        let bits = self.shared.bits.load(Ordering::Acquire);
+        if self.shared.after.load(Ordering::Relaxed) > taken {
+            return None;
+        }
+        self.seen = writes;
+        Some([
+            f32::from_bits(bits as u32),
+            f32::from_bits((bits >> 32) as u32),
+        ])
     }
 }
 /// A command and the Locks and Unlocks its ring had handed over when it
@@ -406,17 +458,42 @@ pub(crate) enum Voice {
         state: Arc<RingState>,
         generation: u64,
         publish_epoch: u64,
+        gain: GainFollower,
     },
     Owned {
         source: u64,
         voice: Box<OwnedVoice>,
+        gain: GainFollower,
     },
     Queue {
         source: u64,
         voice: Box<QueueVoice>,
+        gain: GainFollower,
     },
 }
 impl Voice {
+    /// Apply the gain set since the last pass, once the commands sent before
+    /// it ran.
+    fn follow_gain(&mut self, taken: u64) {
+        match self {
+            Self::XAudio { .. } => {}
+            Self::Ring { voice, gain, .. } => {
+                if let Some(value) = gain.take(taken) {
+                    voice.set_gain(value)
+                }
+            }
+            Self::Owned { voice, gain, .. } => {
+                if let Some(value) = gain.take(taken) {
+                    voice.set_gain(value)
+                }
+            }
+            Self::Queue { voice, gain, .. } => {
+                if let Some(value) = gain.take(taken) {
+                    voice.set_gain(value)
+                }
+            }
+        }
+    }
     fn source(&self) -> u64 {
         match self {
             Self::Ring { source, .. }
@@ -444,9 +521,11 @@ impl Voice {
     fn retire(self) -> Retired {
         match self {
             Self::XAudio { graph, .. } => Retired::XAudio(graph),
-            Self::Ring { voice, state, .. } => Retired::Ring(voice, state),
-            Self::Owned { voice, .. } => Retired::Owned(voice),
-            Self::Queue { voice, .. } => Retired::Queue(voice),
+            Self::Ring {
+                voice, state, gain, ..
+            } => Retired::Ring(voice, state, gain),
+            Self::Owned { voice, gain, .. } => Retired::Owned(voice, gain),
+            Self::Queue { voice, gain, .. } => Retired::Queue(voice, gain),
         }
     }
 }
@@ -526,6 +605,10 @@ struct Control {
     rings: BTreeMap<u64, (u32, u32)>,
     /// Each ring's Lock and Unlock queue and the marks handed over.
     marks: BTreeMap<u64, (Producer<Mark>, u64)>,
+    /// Each ring, queue and timed stream's gain.
+    gains: BTreeMap<u64, Arc<SourceGain>>,
+    /// Commands sent so far.
+    sent: u64,
     voice_capacity: usize,
     output_rate: u32,
     pending_events: VecDeque<AudioEvent>,
@@ -550,6 +633,7 @@ impl Control {
         } else if let Err(stamped) = self.commands.push(stamped) {
             self.backlog.push_back(stamped);
         }
+        self.sent += 1;
         Ok(())
     }
 }
@@ -612,6 +696,7 @@ impl AudioControl {
             rate: 44100,
             channels: 2,
             notification_retry: None,
+            taken: 0,
             #[cfg(test)]
             observe_lead: true,
         });
@@ -627,6 +712,8 @@ impl AudioControl {
                 backlog: VecDeque::with_capacity(4096),
                 formats: BTreeMap::new(),
                 marks: BTreeMap::new(),
+                gains: BTreeMap::new(),
+                sent: 0,
                 rings: BTreeMap::new(),
                 voice_capacity: INITIAL_SOURCES,
                 output_rate: 44100,
@@ -689,25 +776,24 @@ impl AudioControl {
         while let Some(retired) = local.retired.pop() {
             // Destruction happens here, on the producer/execution thread.
             match retired {
-                Retired::Ring(mut v, s) => {
+                Retired::Ring(mut v, s, g) => {
                     let freed = v.discard_marks();
                     self.stream
                         .shared
                         .pending_commands
                         .fetch_sub(freed, Ordering::Release);
-                    drop(v);
-                    drop(s);
+                    drop((v, s, g));
                 }
                 Retired::XAudio(v) => drop(v),
-                Retired::Owned(mut v) => {
+                Retired::Owned(mut v, g) => {
                     let freed = v.discard_input();
                     self.stream
                         .shared
                         .pending_commands
                         .fetch_sub(freed, Ordering::Release);
-                    drop(v);
+                    drop((v, g));
                 }
-                Retired::Queue(v) => drop(v),
+                Retired::Queue(v, g) => drop((v, g)),
                 Retired::Pcm(v) => drop(v),
                 Retired::Samples(v) => drop(v),
                 Retired::Converter(v) => drop(v),
@@ -941,6 +1027,7 @@ impl AudioControl {
         let (marks, input) = channel(MARKS);
         voice.attach_marks(input);
         let state = Arc::new(RingState::default());
+        let (follower, shared) = GainFollower::new();
         if self
             .insert_voice(Voice::Ring {
                 source,
@@ -948,6 +1035,7 @@ impl AudioControl {
                 state: state.clone(),
                 generation: 0,
                 publish_epoch: 1,
+                gain: follower,
             })
             .is_err()
         {
@@ -956,6 +1044,7 @@ impl AudioControl {
         let mut local = self.local.borrow_mut();
         local.rings.insert(source, (frequency, align));
         local.marks.insert(source, (marks, 0));
+        local.gains.insert(source, shared);
         Ok(state)
     }
     pub fn play_ring(&self, source: u64, looping: bool, generation: u64) -> bool {
@@ -1082,11 +1171,16 @@ impl AudioControl {
         }
         Ok(())
     }
-    pub fn set_gain(&self, source: u64, gain: f32) -> bool {
+    pub fn set_gain(&self, source: u64, gain: f32) {
         self.set_stereo_gain(source, [gain; 2])
     }
-    pub fn set_stereo_gain(&self, source: u64, gain: [f32; 2]) -> bool {
-        self.send(Command::Gain(source, gain))
+    /// Takes effect after the commands sent before it; there is nothing to
+    /// set once the source is gone.
+    pub fn set_stereo_gain(&self, source: u64, gain: [f32; 2]) {
+        let local = self.local.borrow();
+        if let Some(shared) = local.gains.get(&source) {
+            shared.set(gain, local.sent);
+        }
     }
     /// Add a queue source playing `channels` interleaved channels at
     /// `frequency`, for PCM handed over whole such as waveOut headers.
@@ -1108,10 +1202,20 @@ impl AudioControl {
         }
         let rate = self.stream.shared.rate.load(Ordering::Acquire);
         let (voice, handle) = QueueVoice::new(frequency, channels, rate, gain)?;
-        if self.insert_voice(Voice::Queue { source, voice }).is_err() {
+        let (follower, shared) = GainFollower::new();
+        if self
+            .insert_voice(Voice::Queue {
+                source,
+                voice,
+                gain: follower,
+            })
+            .is_err()
+        {
             return Err("audio command limit".into());
         }
-        self.local.borrow_mut().rings.insert(source, (frequency, 0));
+        let mut local = self.local.borrow_mut();
+        local.rings.insert(source, (frequency, 0));
+        local.gains.insert(source, shared);
         Ok(handle)
     }
     /// Discard everything `queue` holds; its position restarts at zero.
@@ -1171,7 +1275,10 @@ impl AudioControl {
         if !self.send(Command::Remove(source)) {
             return false;
         }
-        self.local.borrow_mut().formats.remove(&source);
+        let mut local = self.local.borrow_mut();
+        local.formats.remove(&source);
+        local.gains.remove(&source);
+        drop(local);
         self.stream
             .shared
             .counters
@@ -1187,6 +1294,7 @@ impl AudioControl {
         local.formats.remove(&source);
         local.rings.remove(&source);
         local.marks.remove(&source);
+        local.gains.remove(&source);
         true
     }
     pub fn output_rate(&self) -> u32 {
@@ -1284,13 +1392,19 @@ impl AudioControl {
             };
             voice.lead.refill(refill_us);
             self.maintain();
-            if let Err(voice) = self.insert_voice(Voice::Owned { source, voice }) {
+            let (follower, gain) = GainFollower::new();
+            if let Err(voice) = self.insert_voice(Voice::Owned {
+                source,
+                voice,
+                gain: follower,
+            }) {
                 let Voice::Owned { mut voice, .. } = voice else {
                     unreachable!("owned PCM source")
                 };
                 return Err(voice.take_initial());
             }
-            self.local.borrow_mut().formats.insert(
+            let mut local = self.local.borrow_mut();
+            local.formats.insert(
                 source,
                 Owned {
                     frequency,
@@ -1298,6 +1412,8 @@ impl AudioControl {
                     input,
                 },
             );
+            local.gains.insert(source, gain);
+            drop(local);
             self.stream
                 .shared
                 .counters
@@ -1334,6 +1450,8 @@ pub(crate) struct Engine {
     rate: u32,
     channels: u16,
     notification_retry: Option<AudioEvent>,
+    /// Commands taken so far.
+    taken: u64,
     #[cfg(test)]
     observe_lead: bool,
 }
@@ -1354,6 +1472,7 @@ impl Engine {
                 break;
             };
             processed += 1;
+            self.taken += 1;
             let at = command.source().and_then(|id| {
                 self.voices
                     .iter()
@@ -1489,15 +1608,6 @@ impl Engine {
                                 let old = voice.set_notifications(entries);
                                 self.retire(Retired::Notices(old));
                             }
-                            (Voice::Ring { voice, .. }, Command::Gain(_, gain)) => {
-                                voice.set_gain(gain)
-                            }
-                            (Voice::Owned { voice, .. }, Command::Gain(_, gain)) => {
-                                voice.set_gain(gain)
-                            }
-                            (Voice::Queue { voice, .. }, Command::Gain(_, gain)) => {
-                                voice.set_gain(gain)
-                            }
                             (Voice::Queue { voice, .. }, Command::QueuePause(_, at)) => {
                                 voice.pause(at)
                             }
@@ -1549,6 +1659,7 @@ impl Engine {
         // Rings and timed streams take what their own SPSC holds after the
         // commands.
         for voice in self.voices.iter_mut().flatten() {
+            voice.follow_gain(self.taken);
             match voice {
                 Voice::XAudio { graph, .. } => graph.service(),
                 Voice::Ring { voice, .. } => processed += voice.take_marks(u64::MAX),
@@ -1676,6 +1787,7 @@ impl Engine {
                         state,
                         generation,
                         publish_epoch,
+                        ..
                     } => {
                         let before = voice.missing_frames;
                         let was_playing = voice.advancing();
@@ -1759,7 +1871,7 @@ impl Engine {
                             waker.signal();
                         }
                     }
-                    Voice::Queue { source, voice } => {
+                    Voice::Queue { source, voice, .. } => {
                         let was_advancing = voice.advancing();
                         let start_phase_q32 = voice.phase_q32();
                         let frames = output.len() / usize::from(channels);
@@ -2156,8 +2268,9 @@ mod tests {
                 .unwrap();
             assert!(control.play_ring(1, true, 1));
             let mut reader = control.stream().device_reader(1000, 2).unwrap();
+            // A loop break means nothing to a ring: it only takes a slot.
             for _ in 0..6143 {
-                assert!(control.set_gain(1, 1.0));
+                assert!(control.break_loop(1));
             }
             let submit = |epoch| match operation {
                 0 => control.seek_ring(1, 100, epoch),
@@ -2207,12 +2320,36 @@ mod tests {
 
     // spec: DEV-AUDIO-2
     #[test]
+    fn a_gain_waits_for_the_commands_sent_before_it() {
+        let control = AudioControl::new(false);
+        streaming_ring(&control);
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        drain(&control, &mut reader);
+        // A full command lane leaves one command behind in the backlog.
+        while control.break_loop(2) {}
+        control.set_stereo_gain(1, [0.25, 0.5]);
+        let seen = |reader: &crate::DeviceReader| match reader.engine.voices[0].as_ref() {
+            Some(Voice::Ring { gain, .. }) => gain.seen,
+            _ => panic!("ring"),
+        };
+        reader.read(&mut [], 0);
+        assert_eq!(seen(&reader), 0, "taken before the backlog it follows");
+        drain(&control, &mut reader);
+        assert_eq!(seen(&reader), 1);
+        // The same value set again is taken again, as its command was.
+        control.set_stereo_gain(1, [0.25, 0.5]);
+        reader.read(&mut [], 0);
+        assert_eq!(seen(&reader), 2);
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
     fn locks_keep_their_order_around_play_outside_the_command_queue() {
         let control = AudioControl::new(false);
         streaming_ring(&control);
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         // Saturate the command lane; Locks and Unlocks do not take its slots.
-        while control.set_gain(2, 1.0) {}
+        while control.break_loop(2) {}
         drain(&control, &mut reader);
         // A partial preload while stopped, Play, then a refill while playing.
         // Only that order makes the ring streaming, with a lead to report.
@@ -2226,7 +2363,7 @@ mod tests {
             panic!("ring")
         };
         assert!(voice.lead_us().is_some());
-        while control.set_gain(2, 1.0) {}
+        while control.break_loop(2) {}
         assert!(control.written(1, 750, 250));
         assert!(control.committed(1, 750, 250));
     }
@@ -2273,8 +2410,9 @@ mod tests {
                 .is_ok()
         );
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        // A loop break means nothing to a stream: it only takes a slot.
         for _ in 0..6144 {
-            assert!(control.set_gain(1, 1.0));
+            assert!(control.break_loop(1));
         }
         // The end travels behind the stream's own PCM, not in the full
         // command lane; it takes effect once the mixer takes it.
@@ -2471,7 +2609,7 @@ mod tests {
                 for control in [&observed, &reference] {
                     control.local.borrow_mut().guest_us = 300_000 + n * 137_000;
                     if n == 3 {
-                        assert!(control.set_stereo_gain(1, [0.3, 0.7]));
+                        control.set_stereo_gain(1, [0.3, 0.7]);
                     }
                     if n == 5 {
                         if ring {

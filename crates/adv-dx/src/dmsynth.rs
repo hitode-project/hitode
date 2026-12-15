@@ -727,9 +727,8 @@ fn render_to_mixer(
             synth.pending_pcm = Some(block);
             break;
         }
-        if synth.pushed_gain != Some(post_gain)
-            && audio.set_stereo_gain(stream, [post_gain, post_gain])
-        {
+        if synth.pushed_gain != Some(post_gain) {
+            audio.set_stereo_gain(stream, [post_gain, post_gain]);
             synth.pushed_gain = Some(post_gain);
         }
     }
@@ -748,10 +747,8 @@ fn render_to_mixer(
             break;
         }
     }
-    if synth.pushed_gain.is_some()
-        && synth.pushed_gain != Some(post_gain)
-        && audio.set_stereo_gain(stream, [post_gain, post_gain])
-    {
+    if synth.pushed_gain.is_some() && synth.pushed_gain != Some(post_gain) {
+        audio.set_stereo_gain(stream, [post_gain, post_gain]);
         synth.pushed_gain = Some(post_gain);
     }
     Ok(total_rendered)
@@ -1855,9 +1852,8 @@ fn synth_ks_property(
                     }
                     (source_id(env.sys.pid, synth.id), synth_gain_parts(synth).1)
                 };
-                if let Some(audio) = env.ext.try_get::<AudioControl>()
-                    && audio.set_stereo_gain(stream, [post_gain, post_gain])
-                {
+                if let Some(audio) = env.ext.try_get::<AudioControl>() {
+                    audio.set_stereo_gain(stream, [post_gain, post_gain]);
                     env.ext
                         .get_mut::<State>()
                         .synths

@@ -132,6 +132,7 @@ Started sources and the device position MUST hold while a real output has no run
 **Rule**: Audio command queues MUST be bounded without losing stop or release requests. Notifications MUST return through machine-owned events.
 DirectSound buffer creation and duplication MUST wait for capacity in the command queue. A duplicate MUST publish its initial frequency and gain with its voice.
 Locks and unlocks MUST reach the mixer in order with their buffer's commands, without taking command queue slots.
+A gain MUST take effect after the commands sent before it, without taking a command queue slot.
 A position notification MUST reach the guest only once the play cursor it reads, quantized or not, has passed the notification's offset.
 An explicit stop MUST discard that source's pending samples. A running source MUST NOT delay the start of another source at the same sample rate.
 **Verification**: Test

@@ -301,9 +301,7 @@ pub(super) fn call(
                     * f32::from_bits(read(env, volumes + offset)?)
                     * f32::from_bits(read(env, session + offset)?);
             }
-            if !audio.set_stereo_gain(source_id(env.sys.pid, id), gain) {
-                return Err("audio command limit".into());
-            }
+            audio.set_stereo_gain(source_id(env.sys.pid, id), gain);
             return Ok(());
         }
         25 => {

@@ -3996,8 +3996,9 @@ mod tests {
         m.sys.vm.free(&mut m.cpu, next_mapping).unwrap();
         let audio = m.ext.get::<Sound>().audio.clone();
         let _reader = audio.stream().device_reader(44100, 2).unwrap();
+        // A loop break means nothing to a ring: it only takes a command slot.
         for _ in 0..7000 {
-            audio.set_gain(0, 1.0);
+            audio.break_loop(0);
         }
         // Reject mixer insertion directly to exercise cleanup after allocation.
         for _ in 0..32 {
@@ -4726,10 +4727,11 @@ mod tests {
             .push((u32::MAX, event));
         let audio = sound.audio.clone();
         let mut reader = audio.stream().device_reader(1000, 2).unwrap();
+        // A loop break means nothing to a ring: it only takes a command slot.
         for _ in 0..6144 {
-            assert!(audio.set_gain(source, 1.0));
+            assert!(audio.break_loop(source));
         }
-        assert!(!audio.set_gain(source, 1.0));
+        assert!(!audio.break_loop(source));
         let before = {
             let buf = m.ext.get::<Sound>().buffer(&m.sys.objects, b).unwrap();
             (
@@ -4799,8 +4801,9 @@ mod tests {
         };
         let audio = m.ext.get::<Sound>().audio.clone();
         let mut reader = audio.stream().device_reader(1000, 2).unwrap();
+        // A loop break means nothing to a ring: it only takes a command slot.
         for _ in 0..6143 {
-            assert!(audio.set_gain(source, 1.0));
+            assert!(audio.break_loop(source));
         }
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::SetCurrentPosition", &[b, 100]),

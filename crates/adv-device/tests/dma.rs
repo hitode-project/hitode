@@ -531,9 +531,10 @@ fn saturated_commands_return_pcm_intact_and_pending_play_keeps_the_consumer_acti
     add(&control, 1, sine(44100, 1000.0, 44100), 44100, vec![]);
     control.play_ring(1, true, 1);
     let mut reader = control.stream().device_reader(44100, 2).unwrap();
+    // A loop break means nothing to a ring: it only takes a command slot.
     let mut accepted = 0;
     for _ in 0..7000 {
-        if control.set_gain(1, 0.5) {
+        if control.break_loop(1) {
             accepted += 1;
         }
     }
@@ -1253,7 +1254,7 @@ fn same_rate_ring_and_owned_match_linear_sum() {
             let control = AudioControl::new(false);
             if with_ring {
                 add(&control, 1, ring_view.clone(), 44_100, vec![]);
-                assert!(control.set_stereo_gain(1, [0.4, 0.7]));
+                control.set_stereo_gain(1, [0.4, 0.7]);
                 assert!(control.play_ring(1, true, 1));
             }
             if with_owned {
@@ -1266,7 +1267,7 @@ fn same_rate_ring_and_owned_match_linear_sum() {
                         samples: owned_samples.clone(),
                     })
                     .unwrap_or_else(|_| panic!("owned rejected"));
-                assert!(control.set_stereo_gain(2, [0.6, 0.3]));
+                control.set_stereo_gain(2, [0.6, 0.3]);
             }
             let mut reader = control.stream().device_reader(out_rate, 2).unwrap();
             let mut out = vec![0.0; frames * 2];
@@ -1459,7 +1460,7 @@ fn backlogged_voice_uses_new_dac_rate() {
     let reader = control.stream().device_reader(44_100, 2).unwrap();
     // Fill the 2048-slot SPSC ring so subsequent commands land in local.backlog.
     for _ in 0..2048 {
-        assert!(control.set_gain(999, 1.0));
+        assert!(control.break_loop(999));
     }
     // Queue a native-rate voice before switching to a different DAC rate.
     add(&control, 1, view, 44_100, vec![]);
@@ -1753,7 +1754,7 @@ fn ring_pcm_and_xaudio2_playing_together_read_without_allocation() {
                 ),
             );
             graph_control.send(0, Command::Playing(1, true));
-            assert!(control.set_gain(1, if step % 10 == 0 { 0.5 } else { 1.0 }));
+            control.set_gain(1, if step % 10 == 0 { 0.5 } else { 1.0 });
         }
         control.sync_clock(host.now_us());
         let _ = control.take_events();

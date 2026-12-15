@@ -347,10 +347,8 @@ fn i6_engine_calls_succeed_across_device_changes() {
             generation += 1;
             assert!(rig.control.play_ring(1, true, generation));
         }
-        assert!(
-            rig.control
-                .set_gain(1, if step % 2 == 0 { 0.5 } else { 1.0 })
-        );
+        rig.control
+            .set_gain(1, if step % 2 == 0 { 0.5 } else { 1.0 });
     });
 }
 
