@@ -1442,16 +1442,13 @@ fn ran(env: &mut Env<'_>, request: Transition, start: Option<u64>, then: Then) -
                         Some(start) => run_with(env, start),
                         // tStart is the reference time where this segment's
                         // stream time is zero, so a resume continues it.
-                        None => clock::time(env, graph, move |env, now| {
-                            let start = now
-                                .map(|now| {
-                                    let elapsed =
-                                        g(env, graph).stream_time(clock_sample(env)).max(0) as u64;
-                                    now.wrapping_sub(elapsed)
-                                })
-                                .unwrap_or(0);
-                            run_with(env, start)
-                        }),
+                        None => {
+                            let sample = clock_sample(env);
+                            let elapsed = g(env, graph).stream_time(sample).max(0) as u64;
+                            clock::time(env, graph, move |env, now| {
+                                run_with(env, now.map(|t| t.wrapping_sub(elapsed)).unwrap_or(0))
+                            })
+                        }
                     }
                 }),
             )
