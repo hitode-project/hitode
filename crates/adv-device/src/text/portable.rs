@@ -844,6 +844,19 @@ impl Backend {
         let mut ranks = BTreeMap::new();
         for (rank, family) in names.iter().enumerate() {
             for id in discovery.matching_faces(&self.store, &normalized_name(family)) {
+                // The catalog picks a substitute for the family's usual charset.
+                // A different CJK request may need the regional fallback instead.
+                if rank == 1
+                    && replacement.is_some()
+                    && is_cjk_encoding(request.encoding)
+                    && !load_face(&db, &self.store, id, None).is_ok_and(|face| {
+                        face.font().is_ok_and(|font| {
+                            replacements::covers_encoding(&font, request.encoding)
+                        })
+                    })
+                {
+                    continue;
+                }
                 ranks.entry(id).or_insert(rank);
             }
         }
