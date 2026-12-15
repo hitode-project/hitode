@@ -229,7 +229,35 @@ fn export(env: &Env<'_>, module: &str, name: &str) -> Result<u32, String> {
 }
 
 fn close(env: &mut Env<'_>, handle: u32) {
-    let _ = adv_nt::server::close(env, handle);
+    // A hooked read keeps the Wine handle until this release. Closing it here
+    // through the server would skip the guest's CloseHandle.
+    enum Close {
+        Server,
+        Guest(adv_machine::Handle),
+        Waiting,
+    }
+    let action = match env.ext.try_get_mut::<GuestReads>() {
+        Some(reads) => match reads.retained.get_mut(&handle) {
+            Some(retained) => {
+                if retained.release.swap(true, Ordering::AcqRel) {
+                    Close::Waiting
+                } else {
+                    Close::Guest(retained.wake)
+                }
+            }
+            None => Close::Server,
+        },
+        None => Close::Server,
+    };
+    match action {
+        Close::Waiting => {}
+        Close::Guest(wake) => {
+            env.sys.set_event(wake);
+        }
+        Close::Server => {
+            let _ = adv_nt::server::close(env, handle);
+        }
+    }
 }
 fn release(env: &mut Env<'_>, handle: Option<u32>) {
     if let Some(handle) = handle {
@@ -240,10 +268,10 @@ fn release(env: &mut Env<'_>, handle: Option<u32>) {
 type Contents = Box<dyn ReadSeek>;
 type FileOpened = Box<dyn FnOnce(&mut Env<'_>, Result<(Contents, Option<u32>), u32>) -> Outcome>;
 /// Opens `filename` as the guest does. Its contents come from the host
-/// descriptor, unless guest code hooked the file read path: a file
-/// virtualizer answers reads of a placeholder handle itself, so the
-/// contents are then read through the guest's ReadFile, and the handle is
-/// closed through the guest too, so the hooks that saw it open see it close.
+/// descriptor, unless guest code hooked the file read path or the handle
+/// has no host descriptor. Those contents are read through the guest's
+/// ReadFile. The handle stays open until the source releases it, and that
+/// release closes it through the guest's CloseHandle.
 fn file(env: &mut Env<'_>, filename: u32, then: FileOpened) -> Outcome {
     let target = match export(env, "kernel32.dll", "CreateFileW") {
         Ok(target) => target,
@@ -267,15 +295,14 @@ fn file(env: &mut Env<'_>, filename: u32, then: FileOpened) -> Outcome {
             if adv_nt::identity::reads_hooked(env.cpu, env.ext) {
                 return guest_contents(env, handle, then);
             }
-            let result = adv_nt::server::handle_fd(env, handle)
+            let Ok(fd) = adv_nt::server::handle_fd(env, handle) else {
+                return guest_contents(env, handle, then);
+            };
+            // SAFETY: the server owns this fd; duplication transfers only the clone.
+            let result = unsafe { BorrowedFd::borrow_raw(fd.fd) }
+                .try_clone_to_owned()
                 .map_err(|_| 0x8000_4005u32)
-                .and_then(|fd| {
-                    // SAFETY: the server owns this fd; duplication transfers only the clone.
-                    let fd = unsafe { BorrowedFd::borrow_raw(fd.fd) }
-                        .try_clone_to_owned()
-                        .map_err(|_| 0x8000_4005u32)?;
-                    Ok((Box::new(File::from(fd)) as Contents, Some(handle)))
-                });
+                .map(|fd| (Box::new(File::from(fd)) as Contents, Some(handle)));
             if result.is_err() {
                 close(env, handle);
             }
@@ -285,15 +312,40 @@ fn file(env: &mut Env<'_>, filename: u32, then: FileOpened) -> Outcome {
 }
 
 /// Keep the guest's sequential ReadFile contract while letting AVIO seek
-/// within bytes already read. Reads ahead are driven by AVIO, not by file size.
-const CHUNK: u32 = 256 << 10;
+/// within bytes already read. Smaller chunks keep guest ReadFile stalls brief,
+/// while read-ahead past the initial probe keeps AVIO fed asynchronously.
+const CHUNK: u32 = 64 << 10;
+const READAHEAD: u64 = 2 << 20;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Progress {
     written: u64,
     requested: u64,
     done: Option<bool>,
     closed: bool,
+}
+
+/// The read thread's next step. Finishing or failing the read keeps the guest
+/// handle; only the source's release closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadStep {
+    Fetch,
+    Pause,
+    Keep,
+    Release,
+}
+
+fn read_step(progress: &Progress, release: bool) -> ReadStep {
+    if release {
+        return ReadStep::Release;
+    }
+    if progress.done.is_some() || progress.closed {
+        return ReadStep::Keep;
+    }
+    if progress.written >= progress.requested {
+        return ReadStep::Pause;
+    }
+    ReadStep::Fetch
 }
 
 struct SharedRead {
@@ -318,14 +370,35 @@ struct GuestReader {
 impl GuestReader {
     fn require(&self, offset: u64, end: u64) -> io::Result<()> {
         let mut p = self.shared.progress.lock().unwrap();
-        if p.written <= offset && p.done.is_none() {
-            p.requested = p.requested.max(end);
-            self.shared.signal();
-            p = self
-                .shared
-                .changed
-                .wait_while(p, |p| p.written <= offset && p.done.is_none())
-                .unwrap();
+        if p.done.is_none() {
+            // A size probe passes u64::MAX and must reach a real end or failure.
+            // Any other read past the start asks for one read-ahead window.
+            let target = if offset == u64::MAX {
+                u64::MAX
+            } else if offset > 0 {
+                end.saturating_add(READAHEAD)
+            } else {
+                end
+            };
+            if p.requested < target {
+                p.requested = target;
+                if p.written < target {
+                    self.shared.signal();
+                }
+            }
+            if p.written <= offset && p.done.is_none() {
+                p = self
+                    .shared
+                    .changed
+                    .wait_while(p, |p| p.written <= offset && p.done.is_none())
+                    .unwrap();
+            }
+        }
+        // Bytes already in the backing file stay readable after a failed
+        // read-ahead. u64::MAX is never inside that prefix, so a size probe
+        // still reports the failure.
+        if offset < p.written {
+            return Ok(());
         }
         if p.done == Some(false) {
             return Err(io::Error::other("guest ReadFile failed"));
@@ -367,6 +440,12 @@ struct GuestWriter {
     handle: u32,
     read: u32,
     wake: adv_machine::Handle,
+    release: Arc<AtomicBool>,
+}
+
+struct RetainedFile {
+    wake: adv_machine::Handle,
+    release: Arc<AtomicBool>,
 }
 
 impl Drop for GuestWriter {
@@ -382,6 +461,9 @@ struct GuestReads {
     pending: HashMap<adv_machine::Handle, GuestWriter>,
     active: HashMap<adv_machine::Handle, Weak<SharedRead>>,
     worker_waits: HashMap<adv_machine::Handle, Arc<AtomicBool>>,
+    /// Guest file handles whose CloseHandle runs on the read thread when the
+    /// source releases them, not when the read reaches EOF.
+    retained: HashMap<u32, RetainedFile>,
 }
 
 fn buffer_file() -> io::Result<File> {
@@ -423,8 +505,16 @@ fn guest_contents(env: &mut Env<'_>, handle: u32, then: FileOpened) -> Outcome {
         manual_reset: false,
         signaled: false,
     });
+    let release = Arc::new(AtomicBool::new(false));
     let reads = env.ext.get_or_default::<GuestReads>();
     reads.active.insert(wake, Arc::downgrade(&shared));
+    reads.retained.insert(
+        handle,
+        RetainedFile {
+            wake,
+            release: Arc::clone(&release),
+        },
+    );
     reads.pending.insert(
         wake,
         GuestWriter {
@@ -433,17 +523,31 @@ fn guest_contents(env: &mut Env<'_>, handle: u32, then: FileOpened) -> Outcome {
             handle,
             read,
             wake,
+            release,
         },
     );
     guest_thread(env, READ_THREAD, wake, move |env, hr| {
         if hr != 0 {
-            let reads = env.ext.get_mut::<GuestReads>();
-            reads.active.remove(&wake);
-            reads.pending.remove(&wake);
+            {
+                let reads = env.ext.get_mut::<GuestReads>();
+                reads.active.remove(&wake);
+                reads.pending.remove(&wake);
+                if let Some(retained) = reads.retained.get(&handle) {
+                    retained.release.store(true, Ordering::Release);
+                }
+            }
             env.sys.objects.close(wake);
-            return guest_close(env, handle, move |env| then(env, Err(hr)));
+            return guest_close(env, handle, move |env| {
+                if let Some(reads) = env.ext.try_get_mut::<GuestReads>() {
+                    reads.retained.remove(&handle);
+                }
+                then(env, Err(hr))
+            });
         }
-        then(env, Ok((Box::new(GuestReader { file, shared }), None)))
+        then(
+            env,
+            Ok((Box::new(GuestReader { file, shared }), Some(handle))),
+        )
     })
 }
 
@@ -453,7 +557,11 @@ fn read_thread(env: &mut Env<'_>) -> Outcome {
         return Outcome::Return(E_FAIL);
     };
     let Some(buffer) = (super::allocator().allocate)(env, CHUNK + 4) else {
-        return close_writer(env, writer, false);
+        let mut progress = writer.shared.progress.lock().unwrap();
+        progress.done = Some(false);
+        writer.shared.changed.notify_all();
+        drop(progress);
+        return park(env, writer);
     };
     copy_requested(env, writer, buffer, vec![0; CHUNK as usize])
 }
@@ -466,9 +574,14 @@ pub(super) fn pump_reads<B: Backend>(machine: &mut Machine<B>) {
         for (&wake, shared) in &reads.active {
             if let Some(shared) = shared.upgrade() {
                 let p = shared.progress.lock().unwrap();
-                if p.closed || p.requested > p.written {
+                if p.done.is_none() && (p.closed || p.requested > p.written) {
                     to_signal.push(wake);
                 }
+            }
+        }
+        for retained in reads.retained.values() {
+            if retained.release.load(Ordering::Acquire) {
+                to_signal.push(retained.wake);
             }
         }
         for (&wake, done) in &reads.worker_waits {
@@ -482,15 +595,42 @@ pub(super) fn pump_reads<B: Backend>(machine: &mut Machine<B>) {
     }
 }
 
-fn close_writer(env: &mut Env<'_>, writer: GuestWriter, success: bool) -> Outcome {
+fn close_writer(env: &mut Env<'_>, writer: GuestWriter) -> Outcome {
+    writer.release.store(true, Ordering::Release);
     {
         let mut p = writer.shared.progress.lock().unwrap();
-        p.done = Some(success);
+        p.done.get_or_insert(true);
         writer.shared.changed.notify_all();
     }
     env.ext.get_mut::<GuestReads>().active.remove(&writer.wake);
     env.sys.objects.close(writer.wake);
-    guest_close(env, writer.handle, |_| Outcome::Return(0))
+    let handle = writer.handle;
+    guest_close(env, handle, move |env| {
+        if let Some(reads) = env.ext.try_get_mut::<GuestReads>() {
+            reads.retained.remove(&handle);
+        }
+        Outcome::Return(0)
+    })
+}
+
+/// Wait until the source releases the handle, then close it through the guest.
+fn park(env: &mut Env<'_>, writer: GuestWriter) -> Outcome {
+    if writer.release.load(Ordering::Acquire) {
+        return close_writer(env, writer);
+    }
+    let wake = writer.wake;
+    let deadline = writer
+        .shared
+        .wake
+        .is_none()
+        .then(|| env.sys.clock.now_us() + 1000);
+    Outcome::block(
+        Wait::Object {
+            handle: wake,
+            deadline,
+        },
+        move |env, _| park(env, writer),
+    )
 }
 
 fn copy_requested(
@@ -499,47 +639,61 @@ fn copy_requested(
     buffer: u32,
     mut scratch: Vec<u8>,
 ) -> Outcome {
-    let (offset, requested, closed) = {
-        let p = writer.shared.progress.lock().unwrap();
-        (p.written, p.requested, p.closed)
-    };
-    if closed {
-        (super::allocator().free)(env, buffer);
-        return close_writer(env, writer, true);
-    }
-    if offset >= requested {
-        let wake = writer.wake;
-        let deadline = writer
-            .shared
-            .wake
-            .is_none()
-            .then(|| env.sys.clock.now_us() + 1000);
-        return Outcome::block(
-            Wait::Object {
-                handle: wake,
-                deadline,
-            },
-            move |env, _| copy_requested(env, writer, buffer, scratch),
-        );
-    }
-    let args = [writer.handle, buffer, CHUNK, buffer + CHUNK, 0];
-    Outcome::call(writer.read, args, move |env, result| {
-        let count = env.cpu.read_u32(buffer + CHUNK).unwrap_or(0) as usize;
-        let success = result.value() != 0
-            && count <= scratch.len()
-            && env.cpu.read(buffer, &mut scratch[..count]).is_ok()
-            && writer.file.write_all_at(&scratch[..count], offset).is_ok();
-        if !success || count == 0 {
+    let release = writer.release.load(Ordering::Acquire);
+    let progress = *writer.shared.progress.lock().unwrap();
+    match read_step(&progress, release) {
+        ReadStep::Release => {
             (super::allocator().free)(env, buffer);
-            return close_writer(env, writer, success);
+            close_writer(env, writer)
         }
-        {
-            let mut p = writer.shared.progress.lock().unwrap();
-            p.written += count as u64;
-            writer.shared.changed.notify_all();
+        ReadStep::Keep => {
+            (super::allocator().free)(env, buffer);
+            {
+                let mut p = writer.shared.progress.lock().unwrap();
+                if p.done.is_none() {
+                    p.done = Some(true);
+                    writer.shared.changed.notify_all();
+                }
+            }
+            park(env, writer)
         }
-        copy_requested(env, writer, buffer, scratch)
-    })
+        ReadStep::Pause => {
+            let wake = writer.wake;
+            let deadline = writer
+                .shared
+                .wake
+                .is_none()
+                .then(|| env.sys.clock.now_us() + 1000);
+            Outcome::block(
+                Wait::Object {
+                    handle: wake,
+                    deadline,
+                },
+                move |env, _| copy_requested(env, writer, buffer, scratch),
+            )
+        }
+        ReadStep::Fetch => {
+            let offset = progress.written;
+            let args = [writer.handle, buffer, CHUNK, buffer + CHUNK, 0];
+            Outcome::call(writer.read, args, move |env, result| {
+                let count = env.cpu.read_u32(buffer + CHUNK).unwrap_or(0) as usize;
+                let success = result.value() != 0
+                    && count <= scratch.len()
+                    && env.cpu.read(buffer, &mut scratch[..count]).is_ok()
+                    && writer.file.write_all_at(&scratch[..count], offset).is_ok();
+                if success && count > 0 {
+                    let mut p = writer.shared.progress.lock().unwrap();
+                    p.written += count as u64;
+                    writer.shared.changed.notify_all();
+                } else {
+                    let mut p = writer.shared.progress.lock().unwrap();
+                    p.done = Some(success);
+                    writer.shared.changed.notify_all();
+                }
+                copy_requested(env, writer, buffer, scratch)
+            })
+        }
+    }
 }
 
 fn guest_close(
@@ -890,5 +1044,87 @@ mod tests {
         let progress = shared.progress.lock().unwrap();
         assert!(progress.closed);
         assert!(progress.done.is_none());
+    }
+
+    // spec: MEDIA-GRAPH-8
+    #[test]
+    fn failed_readahead_leaves_cached_bytes_readable() {
+        let file = buffer_file().unwrap();
+        let writer = file.try_clone().unwrap();
+        let cached = 64 * 1024;
+        writer.write_all_at(&vec![0x5a; cached], 0).unwrap();
+        let shared = Arc::new(SharedRead {
+            progress: Mutex::new(Progress {
+                written: cached as u64,
+                ..Progress::default()
+            }),
+            changed: Condvar::new(),
+            wake: None,
+        });
+        let mut reader = GuestReader {
+            file,
+            shared: shared.clone(),
+        };
+        reader.seek(SeekFrom::Start(32 * 1024)).unwrap();
+        let mut mid = [0u8; 32 * 1024];
+        reader.read_exact(&mut mid).unwrap();
+        assert!(mid.iter().all(|byte| *byte == 0x5a));
+        assert_eq!(
+            shared.progress.lock().unwrap().requested,
+            64 * 1024 + READAHEAD
+        );
+        shared.progress.lock().unwrap().done = Some(false);
+        reader.rewind().unwrap();
+        let mut head = [0u8; 4];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(head, [0x5a; 4]);
+        reader.seek(SeekFrom::Start(cached as u64 - 2)).unwrap();
+        let mut tail = [0u8; 8];
+        assert_eq!(reader.read(&mut tail).unwrap(), 2);
+        assert_eq!(&tail[..2], &[0x5a, 0x5a]);
+        let missing = reader.read(&mut tail).unwrap_err();
+        assert_eq!(missing.to_string(), "guest ReadFile failed");
+        let size = reader.seek(SeekFrom::End(0)).unwrap_err();
+        assert_eq!(size.to_string(), "guest ReadFile failed");
+    }
+
+    // spec: MEDIA-GRAPH-4, MEDIA-GRAPH-8
+    #[test]
+    fn finished_read_keeps_the_source_handle() {
+        let eof = Progress {
+            written: 128,
+            requested: u64::MAX,
+            done: Some(true),
+            closed: false,
+        };
+        assert_eq!(read_step(&eof, false), ReadStep::Keep);
+        let failed = Progress {
+            done: Some(false),
+            ..eof
+        };
+        assert_eq!(read_step(&failed, false), ReadStep::Keep);
+        assert_eq!(read_step(&eof, true), ReadStep::Release);
+        assert_eq!(read_step(&failed, true), ReadStep::Release);
+        let abandoned = Progress {
+            written: 32,
+            requested: 128,
+            done: None,
+            closed: true,
+        };
+        assert_eq!(read_step(&abandoned, false), ReadStep::Keep);
+        let reading = Progress {
+            written: 0,
+            requested: 4,
+            done: None,
+            closed: false,
+        };
+        assert_eq!(read_step(&reading, false), ReadStep::Fetch);
+        let caught_up = Progress {
+            written: 4,
+            requested: 4,
+            ..reading
+        };
+        assert_eq!(read_step(&caught_up, false), ReadStep::Pause);
+        assert_eq!(read_step(&caught_up, true), ReadStep::Release);
     }
 }

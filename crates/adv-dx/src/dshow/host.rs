@@ -2,8 +2,8 @@
 use super::*;
 
 /// A source opened by file name, with the handle that keeps its sharing lock,
-/// and its decoder unless the contents do not decode. Contents read out
-/// through the guest come without a handle: theirs was closed as it opened.
+/// and its decoder unless the contents do not decode. Hooked reads return
+/// that same handle and close it through the guest when the source releases it.
 pub type Opened = Box<
     dyn FnOnce(
         &mut Env<'_>,
