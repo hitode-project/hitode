@@ -1739,7 +1739,18 @@ impl crate::AudioStream {
         if rate == 0 || channels == 0 || channels > 8 {
             return Err("invalid device format".into());
         }
-        let mut reader = self.claim().ok_or("audio consumer already owned")?;
+        // Without a device, the execution thread holds the engine briefly to
+        // service commands or render by time; a stream opening meanwhile waits.
+        let started = std::time::Instant::now();
+        let mut reader = loop {
+            if let Some(reader) = self.claim() {
+                break reader;
+            }
+            if started.elapsed() > std::time::Duration::from_millis(100) {
+                return Err("audio consumer already owned".into());
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        };
         if self.shared.clock.uses_device_time() && self.shared.timeline() == Timeline::Idle {
             // Nothing played while the device was away: restart at the device
             // position. Started sources instead resume where they held.
@@ -2374,6 +2385,21 @@ mod tests {
             stream.active(),
             "stream must stay active while deep FIFO drains"
         );
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn a_stream_opening_while_the_execution_thread_holds_the_engine_waits_for_it() {
+        let control = AudioControl::new(true);
+        let stream = control.stream();
+        let held = stream.claim().unwrap();
+        let opening = std::thread::spawn({
+            let stream = stream.clone();
+            move || stream.device_reader(48_000, 2).map(drop)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(held);
+        assert_eq!(opening.join().unwrap(), Ok(()));
     }
 
     // spec: DEV-AUDIO-1
