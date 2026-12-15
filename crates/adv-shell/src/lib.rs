@@ -664,7 +664,9 @@ impl Options {
                     }
                     options.cdroms.push((letter, PathBuf::from(path)));
                 }
-                "--wine" => options.wine = Some(PathBuf::from(value()?)),
+                "--wine" => {
+                    options.wine = Some(std::path::absolute(value()?).map_err(|e| e.to_string())?)
+                }
                 "--wine-prefix" => options.wine_prefix = Some(PathBuf::from(value()?)),
                 "--install-dir" => options.install_dir = Some(PathBuf::from(value()?)),
                 "--no-time-skip" => options.time_skip = false,
