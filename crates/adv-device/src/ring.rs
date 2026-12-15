@@ -3,8 +3,19 @@
 //! ahead of playback so the write cursor leads the play cursor without exposing
 //! uncommitted guest bytes or rereading guest storage across `SetFrequency`.
 use crate::resample::Converter;
-use adv_sync::shared::SharedReadView;
+use adv_sync::{shared::SharedReadView, spsc::Consumer};
 use std::sync::Arc;
+
+/// A Lock (written) or an Unlock (committed) of `len` bytes at `offset`,
+/// handed over at device time `now_us`.
+pub(crate) struct Mark {
+    pub committed: bool,
+    pub offset: u32,
+    pub len: u32,
+    pub now_us: u64,
+}
+/// Locks and Unlocks a ring may hand over between two mixer passes.
+pub(crate) const MARKS: usize = 256;
 
 pub struct RingConfig {
     pub view: Arc<dyn SharedReadView>,
@@ -60,6 +71,8 @@ impl Coverage {
 }
 pub struct RingVoice {
     pub(crate) lead: crate::actor::Lead,
+    /// The front end's Locks and Unlocks, and how many were taken.
+    marks: Option<(Consumer<Mark>, u64)>,
     view: Arc<dyn SharedReadView>,
     pub bytes: u32,
     channels: u16,
@@ -137,6 +150,7 @@ impl RingVoice {
         let coverage_words = frames.div_ceil(64) as usize;
         Ok(Box::new(Self {
             lead: Default::default(),
+            marks: None,
             view: config.view,
             bytes: config.bytes,
             channels: config.channels,
@@ -568,6 +582,46 @@ impl RingVoice {
                 count -= run;
             }
         }
+    }
+    pub(crate) fn attach_marks(&mut self, marks: Consumer<Mark>) {
+        self.marks = Some((marks, 0));
+    }
+    /// Apply the Locks and Unlocks handed over before the `through`-th, in
+    /// order; returns the marks taken.
+    pub(crate) fn take_marks(&mut self, through: u64) -> u64 {
+        let mut count = 0;
+        loop {
+            let Some((marks, taken)) = self.marks.as_mut() else {
+                break;
+            };
+            if *taken >= through {
+                break;
+            }
+            let Some(mark) = marks.pop() else {
+                break;
+            };
+            *taken += 1;
+            count += 1;
+            if mark.committed {
+                self.committed(mark.offset, mark.len);
+            } else {
+                if mark.len != 0 {
+                    self.lead.refill(mark.now_us);
+                }
+                self.written(mark.offset, mark.len);
+            }
+        }
+        count
+    }
+    /// On the execution thread, drop the marks never taken; returns how many.
+    pub(crate) fn discard_marks(&mut self) -> u64 {
+        let mut freed = 0;
+        if let Some((marks, _)) = self.marks.as_mut() {
+            while marks.pop().is_some() {
+                freed += 1;
+            }
+        }
+        freed
     }
     /// Called at a successful Lock, including outstanding locks whose contents
     /// remain hardware-visible. Full preload stays a static loop; streaming is
