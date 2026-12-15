@@ -472,27 +472,34 @@ impl Buffer {
                 0
             }
     }
+    /// Whether the play cursor moves in 10 ms mixer blocks (matching Windows
+    /// DirectSound): a live looping buffer of at least 200 ms, so full-ring
+    /// writers such as Wine's DSoundRender see zero free space between ticks
+    /// and sleep instead of busy-spinning on microsecond cursor advances.
+    fn quantized(&self, device_connected: bool) -> bool {
+        let bytes_per_sec = u64::from(self.frequency) * u64::from(self.format.align().max(1));
+        device_connected
+            && self.playing
+            && self.looping
+            && bytes_per_sec > 0
+            && u64::from(self.len) * 5 >= bytes_per_sec
+    }
+    /// The device time a quantized play cursor is read at. Clamped against the
+    /// last observed play timestamp so enabling quantization on device attach
+    /// never rewinds an already-reported play cursor.
+    fn quantized_play_us(&self, now: u64) -> u64 {
+        (now - now % 10_000).max(self.last_play_us.load(std::sync::atomic::Ordering::Relaxed))
+    }
     fn cursors(&self, now: u64, device_connected: bool) -> (u32, u32) {
-        // Quantize live looping streaming play cursors to 10 ms mixer blocks
-        // (matching Windows DirectSound) so full-ring writers such as Wine's
-        // DSoundRender see zero free space between ticks and sleep instead of
-        // busy-spinning on microsecond cursor advances. Clamp against the last
-        // observed play timestamp so enabling quantization on device attach
-        // never rewinds an already-reported play cursor.
-        let play_now = if device_connected && self.playing && self.looping {
-            let bytes_per_sec = u64::from(self.frequency) * u64::from(self.format.align().max(1));
-            if bytes_per_sec > 0 && u64::from(self.len) * 5 >= bytes_per_sec {
-                let quantized = now - now % 10_000;
-                let prev = self.last_play_us.load(std::sync::atomic::Ordering::Relaxed);
-                let play_now = quantized.max(prev);
-                self.last_play_us
-                    .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
-                play_now
-            } else {
-                self.last_play_us
-                    .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-                now
-            }
+        let play_now = if self.quantized(device_connected) {
+            let play_now = self.quantized_play_us(now);
+            self.last_play_us
+                .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
+            play_now
+        } else if device_connected && self.playing && self.looping {
+            self.last_play_us
+                .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+            now
         } else {
             if self.playing {
                 self.last_play_us
@@ -648,7 +655,7 @@ pub struct Sound {
     next_storage_id: u64,
     storage_records: BTreeMap<u64, StorageRecord>,
     pending_release: BTreeMap<u64, (u64, bool)>,
-    pending_notices: Vec<(u64, u32, u64, u64)>,
+    pending_notices: Vec<(u64, u32, u64, u64, u64)>,
     ready_notices: Vec<u32>,
     pub queued_samples: u64,
     pub nonzero_samples: u64,
@@ -2873,9 +2880,11 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
                 generation,
                 event,
                 due_us,
+                crossed_us,
             } => {
                 if s.playback_clock.uses_device_time() {
-                    s.pending_notices.push((source, event, due_us, generation));
+                    s.pending_notices
+                        .push((source, event, due_us, crossed_us, generation));
                 }
             }
             AudioEvent::Released { source } => {
@@ -2936,17 +2945,30 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
         }
         fired.append(&mut s.ready_notices);
     }
+    let connected = s.audio.device_connected();
     s.pending_notices
-        .retain(|&(source, event, due, generation)| {
-            if !s
+        .retain(|&(source, event, due, crossed, generation)| {
+            let Some(buffer) = s
                 .buffer_ids
                 .get(&source)
                 .and_then(|&id| s.com.get_identity(&m.sys.objects, id)?.buffer.as_ref())
-                .is_some_and(|buffer| buffer.generation == generation)
-            {
+                .filter(|buffer| buffer.generation == generation)
+            else {
                 return false;
-            }
-            if due <= now {
+            };
+            // A quantized play cursor steps in 10 ms blocks. Signal at the
+            // first step past the crossing, so the cursor the guest reads has
+            // reached the notification and a refill keyed on
+            // GetCurrentPosition never picks the segment playing.
+            let (visible, due) = if buffer.quantized(connected) {
+                (
+                    buffer.quantized_play_us(now),
+                    crossed.div_ceil(10_000) * 10_000,
+                )
+            } else {
+                (now, due)
+            };
+            if due <= visible {
                 fired.push(event);
                 if let Some(trace) = s.trace.as_mut() {
                     let _ = writeln!(

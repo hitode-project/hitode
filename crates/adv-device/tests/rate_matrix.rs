@@ -202,6 +202,7 @@ fn common_dac_rates_preserve_pitch_channels_cursor_and_notifications() {
                                 event: 7,
                                 due_us,
                                 generation: 1,
+                                ..
                             } => Some(*due_us),
                             _ => None,
                         })

@@ -87,6 +87,10 @@ pub struct RingVoice {
     initial_partial: bool,
     notifications: Vec<(u32, u32)>,
     pending_notices: [u64; 16],
+    /// Start phase and per-output-frame step of the last rendered chunk,
+    /// which time each notification crossed in it.
+    chunk_phase: u64,
+    chunk_step: u64,
     gain: [f32; 2],
     target_gain: [f32; 2],
     gain_frames: u32,
@@ -156,6 +160,8 @@ impl RingVoice {
             initial_partial: false,
             notifications: config.notifications,
             pending_notices: [0; 16],
+            chunk_phase: 0,
+            chunk_step: 0,
             gain: [1.0; 2],
             target_gain: [1.0; 2],
             gain_frames: 0,
@@ -766,6 +772,7 @@ impl RingVoice {
         }
         self.stage_ahead();
         let first = self.phase >> 32;
+        (self.chunk_phase, self.chunk_step) = (self.phase, 1 << 32);
         let total = self.frames();
         let mut played_frames = 0;
         for (index, output) in out.chunks_exact_mut(usize::from(channels)).enumerate() {
@@ -848,6 +855,7 @@ impl RingVoice {
         self.stage_ahead();
         let first = self.phase >> 32;
         let step = (u64::from(self.frequency) << 32) / u64::from(rate);
+        (self.chunk_phase, self.chunk_step) = (self.phase, step);
         let total = self.frames();
         let mut played_frames = 0;
         for (index, output) in out.chunks_exact_mut(usize::from(channels)).enumerate() {
@@ -941,16 +949,38 @@ impl RingVoice {
             }
         }
     }
-    /// Returns pending notifications without allocation. A saturated event queue
-    /// leaves the bit set so a later callback can retry instead of losing it.
-    pub fn notifications(&mut self, mut send: impl FnMut(u32) -> bool) {
-        for (word, bits) in self.pending_notices.iter_mut().enumerate() {
-            while *bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                if !send(self.notifications[word * 64 + bit].1) {
+    /// Output frames into the last rendered chunk at which its play position
+    /// reached `offset`. A stop event, or a crossing left from an earlier chunk
+    /// whose event queue was full, counts from the chunk's start.
+    fn crossed_frames(&self, offset: u32) -> u32 {
+        let total = self.frames();
+        if offset == u32::MAX || self.chunk_step == 0 || total == 0 {
+            return 0;
+        }
+        let first = self.chunk_phase >> 32;
+        let occurrence = first / total * total + u64::from(offset / self.align());
+        let occurrence = if occurrence < first {
+            occurrence + total
+        } else {
+            occurrence
+        };
+        if occurrence >= self.phase >> 32 {
+            return 0;
+        }
+        ((occurrence << 32).saturating_sub(self.chunk_phase)).div_ceil(self.chunk_step) as u32
+    }
+    /// Returns pending notifications, each with the output frame of the last
+    /// chunk at which it was crossed, without allocation. A saturated event
+    /// queue leaves the bit set so a later callback can retry instead of losing it.
+    pub fn notifications(&mut self, mut send: impl FnMut(u32, u32) -> bool) {
+        for word in 0..self.pending_notices.len() {
+            while self.pending_notices[word] != 0 {
+                let bit = self.pending_notices[word].trailing_zeros() as usize;
+                let (offset, event) = self.notifications[word * 64 + bit];
+                if !send(event, self.crossed_frames(offset)) {
                     return;
                 }
-                *bits &= !(1 << bit);
+                self.pending_notices[word] &= !(1 << bit);
             }
         }
     }
@@ -988,14 +1018,14 @@ mod tests {
         voice.detach(1_000_000.0);
         voice.reanchor(1_120_000.0);
         let mut sent = Vec::new();
-        voice.notifications(|event| {
+        voice.notifications(|event, _| {
             sent.push(event);
             true
         });
         assert_eq!(sent, [1, 2]);
         sent.clear();
         voice.render(&mut [0.0; 20], 1, 1000, &mut [0]);
-        voice.notifications(|event| {
+        voice.notifications(|event, _| {
             sent.push(event);
             true
         });

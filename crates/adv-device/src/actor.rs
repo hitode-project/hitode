@@ -263,7 +263,10 @@ pub enum AudioEvent {
         source: u64,
         generation: u64,
         event: u32,
+        /// Device time once the mixed block that crossed the position has played.
         due_us: u64,
+        /// Device time the play position reached the notification's offset.
+        crossed_us: u64,
     },
     Released {
         source: u64,
@@ -1436,7 +1439,7 @@ impl Engine {
                         }
                         state.sequence.fetch_add(1, Ordering::Release);
                         let mut sent = false;
-                        voice.notifications(|event| {
+                        voice.notifications(|event, frames| {
                             let success = self
                                 .events
                                 .push(AudioEvent::Notification {
@@ -1444,6 +1447,7 @@ impl Engine {
                                     generation: *generation,
                                     event,
                                     due_us: state_pts,
+                                    crossed_us: (pts + f64::from(frames) * step).ceil() as u64,
                                 })
                                 .is_ok();
                             sent |= success;
@@ -2101,6 +2105,7 @@ mod tests {
                                 generation,
                                 event,
                                 due_us,
+                                ..
                             } => (source, generation, event, due_us),
                             AudioEvent::Released { source } => (source, 0, 0, 0),
                         })

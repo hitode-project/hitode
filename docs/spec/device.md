@@ -130,6 +130,7 @@ With live output, the mixer MUST stage up to 30 ms or half the buffer, and write
 **Rule**: Audio command queues MUST be bounded without losing stop or release requests. Notifications MUST return through machine-owned events.
 DirectSound buffer creation and duplication MUST wait for capacity in the command queue. A duplicate MUST publish its initial frequency and gain with its voice.
 Device reconnection MUST retain refill notifications crossed while reanchoring a playing PCM ring.
+A position notification MUST reach the guest only once the play cursor it reads, quantized or not, has passed the notification's offset.
 An explicit stop MUST discard that source's pending samples. A running source MUST NOT delay the start of another source at the same sample rate.
 **Verification**: Test
 
