@@ -72,6 +72,29 @@ fn frames(rig: &Rig) -> Vec<u32> {
         .collect()
 }
 
+// spec: DEV-AUDIO-1
+#[test]
+fn i1_a_ring_across_a_device_rate_change_resumes_without_replaying() {
+    let mut rig = Rig::new(true);
+    rig.ring(1, Vec::new());
+    rig.out.open().unwrap();
+    assert!(rig.control.play_ring(1, true, 1));
+    rig.run(50_000, |_| {});
+    let last = *frames(&rig).last().unwrap();
+    let rendered = rig.out.channel(0).len();
+    rig.out.reopen_as(44_100, 2).unwrap();
+    rig.run(50_000, |_| {});
+    let after: Vec<u32> = rig.out.channel(0)[rendered..]
+        .iter()
+        .filter_map(|&sample| source_index(sample))
+        .collect();
+    assert!(after.len() > 1_000);
+    // A new resampler rings around the first frames it reads for its filter
+    // length, then plays on from the last frame.
+    assert!(after.iter().all(|&frame| frame + 64 > last), "replayed");
+    assert!(after[64..].iter().all(|&frame| frame > last), "replayed");
+}
+
 // spec: DEV-AUDIO-2
 #[test]
 fn i3_a_ring_started_without_a_device_holds_and_keeps_its_notifications() {
