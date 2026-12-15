@@ -2203,29 +2203,23 @@ mod tests {
         crate::dsound::install_with_audio(&mut m, audio.clone()).unwrap();
         let control = query(&mut m, graph, IID_IMEDIACONTROL);
 
-        // Start Run before the audio device activates, then advance guest time 100 ms.
+        // Run before the audio device activates: the device position follows
+        // guest time until a device runs.
         assert_eq!(method(&mut m, "IMediaControl::Run", &[control]), S_OK);
         let guest_t0 = m.sys.clock.now_us();
         m.sys.clock.advance_to(guest_t0 + 100_000);
         assert_eq!(graph::stream_position(&env(&mut m), graph), 1_000_000);
 
-        // Activate live device time mid-run and re-anchor the graph onto it.
-        assert!(clock.start_device(5_000_000));
-        clock.set_live_limit(5_000_000);
-        clock.publish_device(5_000_000, 0);
-        let sample = graph::clock_sample(&env(&mut m));
-        m.ext
-            .get_mut::<State>()
-            .graphs
-            .get_mut(&graph)
-            .unwrap()
-            .sync_origin(sample);
+        // The device starts where the position is.
+        assert!(clock.start_device(guest_t0 + 100_000));
+        clock.set_live_limit(guest_t0 + 100_000);
+        clock.publish_device(guest_t0 + 100_000, 0);
         assert_eq!(graph::stream_position(&env(&mut m), graph), 1_000_000);
 
         // Simulate 1.5 s of real audio playback while clamped guest time only advances 0.4 s.
         m.sys.clock.advance_to(guest_t0 + 500_000);
-        clock.set_live_limit(6_500_000);
-        clock.publish_device(6_500_000, 0);
+        clock.set_live_limit(guest_t0 + 1_600_000);
+        clock.publish_device(guest_t0 + 1_600_000, 0);
         assert_eq!(graph::stream_position(&env(&mut m), graph), 16_000_000);
     }
 

@@ -124,13 +124,13 @@ Comparing against the last publication keeps every slot's damage history complet
 **Rule**: DirectSound and waveOut MUST share mixing and playback time. Stable PCM views, generations, and retirement acknowledgments MUST prevent reads from retired or reused storage.
 With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and a stopped or ended buffer's cursors MUST match.
 A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
+Started sources and the device position MUST hold while a real output has no running device. After 500 ms, or once a device fails to open, they MUST play out by time.
 **Verification**: Test
 
 ### DEV-AUDIO-2 Control delivery
 
 **Rule**: Audio command queues MUST be bounded without losing stop or release requests. Notifications MUST return through machine-owned events.
 DirectSound buffer creation and duplication MUST wait for capacity in the command queue. A duplicate MUST publish its initial frequency and gain with its voice.
-Device reconnection MUST retain refill notifications crossed while reanchoring a playing PCM ring.
 A position notification MUST reach the guest only once the play cursor it reads, quantized or not, has passed the notification's offset.
 An explicit stop MUST discard that source's pending samples. A running source MUST NOT delay the start of another source at the same sample rate.
 **Verification**: Test

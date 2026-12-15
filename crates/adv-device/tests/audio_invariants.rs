@@ -63,6 +63,100 @@ impl Rig {
     }
 }
 
+/// Source frames in the rendered output, in order, without silence.
+fn frames(rig: &Rig) -> Vec<u32> {
+    rig.out
+        .channel(0)
+        .into_iter()
+        .filter_map(source_index)
+        .collect()
+}
+
+// spec: DEV-AUDIO-2
+#[test]
+fn i3_a_ring_started_without_a_device_holds_and_keeps_its_notifications() {
+    let mut rig = Rig::new(true);
+    let quarter = FRAMES * 4 / 4;
+    rig.ring(1, (0..4).map(|i| (i * quarter, i + 1)).collect());
+    assert!(rig.control.play_ring(1, true, 1));
+    let mut seen = Vec::new();
+    let mut collect = |rig: &mut Rig| {
+        for event in rig.control.take_events() {
+            if let AudioEvent::Notification { event, .. } = event {
+                seen.push(event);
+            }
+        }
+    };
+    rig.run(120_000, &mut collect);
+    rig.out.open().unwrap();
+    rig.run(300_000, &mut collect);
+    let heard = frames(&rig);
+    assert_eq!(heard.first(), Some(&1), "the start was skipped");
+    assert!(
+        heard.windows(2).all(|pair| pair[1] == pair[0] % FRAMES + 1),
+        "frames skipped"
+    );
+    assert_eq!(seen[..3], [1, 2, 3], "{seen:?}");
+}
+
+// spec: DEV-AUDIO-2
+#[test]
+fn i3_a_ring_playing_across_a_device_gap_resumes_where_it_held() {
+    let mut rig = Rig::new(true);
+    rig.ring(1, Vec::new());
+    rig.out.open().unwrap();
+    assert!(rig.control.play_ring(1, true, 1));
+    rig.run(100_000, |_| {});
+    rig.out.close();
+    rig.run(120_000, |_| {});
+    rig.out.open().unwrap();
+    rig.run(100_000, |_| {});
+    let heard = frames(&rig);
+    assert_eq!(heard.first(), Some(&1));
+    assert!(
+        heard.windows(2).all(|pair| pair[1] == pair[0] % FRAMES + 1),
+        "frames skipped across the gap"
+    );
+}
+
+// spec: DEV-AUDIO-2
+#[test]
+fn i3_sources_waiting_too_long_for_a_device_play_out_by_time_without_a_jump() {
+    let mut rig = Rig::new(true);
+    let state = rig.ring(1, Vec::new());
+    assert!(rig.control.play_ring(1, true, 1));
+    let mut seen = Vec::new();
+    rig.run(800_000, |rig| {
+        let now = rig.now();
+        seen.push((now, state.cursors(now, 1).map_or(0, |(play, _)| play)));
+    });
+    let held = seen[0].0;
+    assert_eq!(seen[450].0, held, "stopped holding before the wait ran out");
+    for pair in seen.windows(2) {
+        assert!(pair[1].0 - pair[0].0 <= 1_000, "the position jumped");
+    }
+    let (end, play) = *seen.last().unwrap();
+    assert!(end >= held + 250_000, "{end} {held}");
+    assert!(play > 0);
+}
+
+// spec: DEV-AUDIO-2
+#[test]
+fn i3_stopping_every_waiting_source_releases_the_position_where_it_held() {
+    let mut rig = Rig::new(true);
+    rig.ring(1, Vec::new());
+    assert!(rig.control.play_ring(1, true, 1));
+    rig.run(100_000, |_| {});
+    let held = rig.now();
+    assert!(rig.control.stop_ring(1));
+    let mut seen = vec![held];
+    rig.run(100_000, |rig| seen.push(rig.now()));
+    for pair in seen.windows(2) {
+        assert!(pair[1] - pair[0] <= 1_000, "the position jumped: {seen:?}");
+    }
+    assert!(*seen.last().unwrap() >= held + 90_000, "{seen:?}");
+}
+
 // spec: DEV-AUDIO-1
 #[test]
 fn i1_a_looping_ring_renders_each_frame_once_per_lap_in_order() {

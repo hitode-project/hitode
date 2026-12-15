@@ -69,7 +69,6 @@ pub struct RingVoice {
     converter: Converter,
     phase: u64,
     minimum_position: u64,
-    detached_at: Option<f64>,
     staged: Vec<[f32; 2]>,
     staged_valid: Vec<u64>,
     staged_missing: Vec<u64>,
@@ -142,7 +141,6 @@ impl RingVoice {
             converter: Converter::new(config.frequency, config.output_rate)?,
             phase: 0,
             minimum_position: 0,
-            detached_at: None,
             staged: vec![[0.0; 2]; staged_cap],
             staged_valid: vec![0; staged_cap.div_ceil(64)],
             staged_missing: vec![0; staged_cap.div_ceil(64)],
@@ -316,23 +314,6 @@ impl RingVoice {
             self.try_freeze_frame(frame);
         }
     }
-    pub(crate) fn detach(&mut self, pts: f64) {
-        if self.playing && self.detached_at.is_none() {
-            self.detached_at = Some(pts);
-        }
-    }
-    pub(crate) fn reanchor(&mut self, now: f64) {
-        if let Some(at) = self.detached_at.take() {
-            let first = self.phase >> 32;
-            let delta = (now - at) * f64::from(self.frequency) * 4294967296.0 / 1_000_000.0;
-            let minimum = (self.minimum_position / u64::from(self.align())) << 32;
-            self.phase = ((self.phase as f64 + delta).max(minimum as f64)) as u64;
-            self.crossed_notifications(first, self.phase >> 32);
-            self.clear_staged(self.phase >> 32);
-            self.converter.reset();
-            self.stage_ahead();
-        }
-    }
     /// Contiguous coverage from the playback phase, bounded to one ring traversal.
     pub(crate) fn lead_us(&self) -> Option<f64> {
         if !self.streaming || !self.playing {
@@ -405,7 +386,6 @@ impl RingVoice {
         old
     }
     pub fn set_position(&mut self, bytes: u32) {
-        self.detached_at = None;
         self.draining = 0;
         self.pending_notices.fill(0);
         let frame = u64::from(bytes / self.align());
@@ -490,7 +470,6 @@ impl RingVoice {
         self.stage_ahead();
     }
     pub fn stop(&mut self) {
-        self.detached_at = None;
         self.playing = false;
         self.draining = 0;
         self.audible = false;
@@ -997,39 +976,6 @@ mod tests {
         fn load_u8(&self, _: usize) -> u8 {
             128
         }
-    }
-
-    // spec: DEV-AUDIO-2
-    #[test]
-    fn device_reanchoring_preserves_start_and_crossed_refill_notifications() {
-        let mut voice = RingVoice::new(RingConfig {
-            view: Arc::new(Silence),
-            bytes: 131,
-            channels: 1,
-            bits: 8,
-            float: false,
-            frequency: 1000,
-            output_rate: 1000,
-            notifications: vec![(0, 1), (64, 2), (130, 3)],
-        })
-        .unwrap();
-        voice.written(0, 131);
-        voice.play(true);
-        voice.detach(1_000_000.0);
-        voice.reanchor(1_120_000.0);
-        let mut sent = Vec::new();
-        voice.notifications(|event, _| {
-            sent.push(event);
-            true
-        });
-        assert_eq!(sent, [1, 2]);
-        sent.clear();
-        voice.render(&mut [0.0; 20], 1, 1000, &mut [0]);
-        voice.notifications(|event, _| {
-            sent.push(event);
-            true
-        });
-        assert_eq!(sent, [1, 3]);
     }
 
     // spec: MEDIA-AUDIO-4

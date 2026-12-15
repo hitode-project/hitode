@@ -67,18 +67,28 @@ impl PlaybackClock {
     pub fn uses_device_time(&self) -> bool {
         self.device_time.load(Ordering::Acquire)
     }
+    /// Whether a real output may drive this clock, rather than guest time alone.
+    pub fn device_allowed(&self) -> bool {
+        self.device_allowed
+    }
     pub fn now_us(&self, virtual_us: u64) -> u64 {
         self.now_at(virtual_us, self.host_now_us())
     }
-    fn host_now_us(&self) -> u64 {
+    pub(crate) fn host_now_us(&self) -> u64 {
         self.host.now_us()
     }
     fn now_at(&self, virtual_us: u64, host_us: u64) -> u64 {
         if !self.uses_device_time() {
-            if self.device_allowed {
-                self.observed_us.fetch_max(virtual_us, Ordering::Relaxed);
+            if !self.device_allowed {
+                return virtual_us;
             }
-            return virtual_us;
+            // Before the first device, guest time runs the clock up to a held
+            // render frontier.
+            let current = virtual_us.min(self.live_limit_us.load(Ordering::Acquire));
+            return self
+                .observed_us
+                .fetch_max(current, Ordering::Relaxed)
+                .max(current);
         }
         if self.paused.load(Ordering::Acquire) {
             return self.paused_us.load(Ordering::Relaxed);
@@ -135,16 +145,25 @@ impl PlaybackClock {
             self.publish_at(position_us, self.host_now_us().saturating_add(delay_us));
         }
     }
-    /// While a live device consumer owns the mixer, cap wall-time extrapolation
-    /// at the mixer's rendered frontier so a stalled callback cannot advance
-    /// guest play cursors past unmixed ring bytes.
+    /// Cap the device position at the mixer's rendered frontier: while a live
+    /// consumer owns the mixer, so a stalled callback cannot advance guest
+    /// play cursors past unmixed ring bytes, and while sources wait for a
+    /// device, so they and the position hold.
     pub fn set_live_limit(&self, limit_us: u64) {
         self.live_limit_us.store(limit_us, Ordering::Release);
     }
-    /// Lift the live extrapolation cap when the device consumer detaches so
-    /// playback time continues smoothly across device absence or reopen.
+    /// Lift the cap when nothing plays, so the position follows host time.
     pub fn clear_live_limit(&self) {
         self.live_limit_us.store(u64::MAX, Ordering::Release);
+    }
+    /// Give up waiting for a device: the position continues by host time
+    /// from where it held.
+    pub(crate) fn release_hold(&self) {
+        let host_us = self.host_now_us();
+        let held = self.now_at(0, host_us);
+        self.publish_at(held, host_us);
+        self.device_time.store(true, Ordering::Release);
+        self.clear_live_limit();
     }
     pub fn suspend_device(&self, suspended: bool) {
         self.suspend_at(suspended, self.host_now_us());

@@ -438,7 +438,12 @@ impl AudioBackend for StreamSession {
     }
 
     fn ensure_or_check(&mut self) -> Result<(), String> {
-        StreamSession::ensure_or_check(self, || cpal::default_host().default_output_device())
+        let result =
+            StreamSession::ensure_or_check(self, || cpal::default_host().default_output_device());
+        if result.is_err() {
+            self.source.report_open_failure();
+        }
+        result
     }
 }
 

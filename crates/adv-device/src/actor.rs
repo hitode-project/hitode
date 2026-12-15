@@ -23,6 +23,29 @@ use std::{
 };
 
 const INITIAL_SOURCES: usize = 256;
+/// How long started sources wait for a device before the execution thread
+/// plays them out by time (Fallback), so a guest waiting on them never hangs.
+/// Opening a device takes about 60 ms.
+const WAIT_FOR_DEVICE_US: u64 = 500_000;
+
+/// Who advances the mixer timeline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Timeline {
+    /// No real output: guest time renders synchronously.
+    Virtual,
+    /// An output may run but nothing plays and no device runs.
+    Idle,
+    /// Sources started with no device: they and the device position hold at
+    /// the render frontier until one runs.
+    Pending,
+    /// A device callback renders.
+    Live,
+    /// The device stopped while sources played: as Pending.
+    Lost,
+    /// Waiting gave up: the execution thread renders by time and discards.
+    Fallback,
+}
 /// Maximum lag between the mixer write head and the published guest playback
 /// clock when a native backend buffers a deep downstream FIFO (such as Android
 /// Legacy/Bluetooth AudioTrack). Keeping guest refill clocks within 10 ms of
@@ -338,10 +361,10 @@ pub(crate) enum Retired {
 enum Command {
     Insert(Voice, Option<Vec<Option<Voice>>>),
     Pcm(PcmBlock, u64),
-    Play(u64, bool, u64, u64, Option<u32>),
+    Play(u64, bool, u64, Option<u32>),
     Epoch(u64, u64),
     Stop(u64, Option<u64>),
-    Position(u64, u32, u64, Option<u64>),
+    Position(u64, u32, Option<u64>),
     Written(u64, u32, u32, u64),
     Committed(u64, u32, u32),
     Gain(u64, [f32; 2]),
@@ -429,10 +452,33 @@ pub(crate) struct Shared {
     desired_active: AtomicU64,
     pending_commands: AtomicU64,
     active_until_us: AtomicU64,
-    connected: AtomicBool,
+    timeline: std::sync::atomic::AtomicU8,
+    /// Host time Pending or Lost began.
+    waiting_since_us: AtomicU64,
+    /// The output could not open a device since the last one ran.
+    open_failed: AtomicBool,
     waker: OnceLock<WakeEvent>,
     counters: Counters,
     milestones: OnceLock<Arc<crate::Milestones>>,
+}
+impl Shared {
+    pub(crate) fn timeline(&self) -> Timeline {
+        match self.timeline.load(Ordering::Acquire) {
+            0 => Timeline::Virtual,
+            1 => Timeline::Idle,
+            2 => Timeline::Pending,
+            3 => Timeline::Live,
+            4 => Timeline::Lost,
+            _ => Timeline::Fallback,
+        }
+    }
+    fn set_timeline(&self, timeline: Timeline) {
+        if matches!(timeline, Timeline::Pending | Timeline::Lost) {
+            self.waiting_since_us
+                .store(self.clock.host_now_us(), Ordering::Relaxed);
+        }
+        self.timeline.store(timeline as u8, Ordering::Release);
+    }
 }
 impl Drop for Shared {
     fn drop(&mut self) {
@@ -493,6 +539,11 @@ impl AudioControl {
         let (events_tx, events_rx) = channel(4096);
         let (retired_tx, retired_rx) = channel(4096);
         let clock = Arc::new(PlaybackClock::with_host_time(device_allowed, host));
+        let timeline = if device_allowed {
+            Timeline::Idle
+        } else {
+            Timeline::Virtual
+        };
         let shared = Arc::new(Shared {
             milestones: OnceLock::new(),
             engine: AtomicPtr::new(std::ptr::null_mut()),
@@ -504,7 +555,9 @@ impl AudioControl {
             desired_active: AtomicU64::new(0),
             pending_commands: AtomicU64::new(0),
             active_until_us: AtomicU64::new(0),
-            connected: AtomicBool::new(false),
+            timeline: std::sync::atomic::AtomicU8::new(timeline as u8),
+            waiting_since_us: AtomicU64::new(0),
+            open_failed: AtomicBool::new(false),
             waker: OnceLock::new(),
             counters: Counters {
                 min_lead_ratio_permille: AtomicU64::new(u64::MAX),
@@ -709,21 +762,41 @@ impl AudioControl {
         self.stream.shared.clock.clone()
     }
     pub fn device_connected(&self) -> bool {
-        self.stream.shared.connected.load(Ordering::Acquire)
+        self.stream.shared.timeline() == Timeline::Live
     }
     pub fn sync_clock(&self, guest_us: u64) {
-        {
-            let mut local = self.local.borrow_mut();
-            local.guest_us = guest_us;
-            local.device_us = self.stream.shared.clock.now_us(guest_us);
-        }
         self.maintain();
         if let Some(mut reader) = self.stream.claim() {
-            if !reader.shared.clock.uses_device_time() {
-                reader.engine.advance_virtual(guest_us, &reader.shared);
+            let shared = &reader.shared;
+            match shared.timeline() {
+                Timeline::Virtual => reader.engine.advance_virtual(guest_us, shared),
+                Timeline::Idle if !shared.clock.uses_device_time() => {
+                    reader.engine.advance_virtual(guest_us, shared)
+                }
+                Timeline::Pending | Timeline::Lost
+                    if !shared.suspended.load(Ordering::Acquire)
+                        && (shared.open_failed.load(Ordering::Acquire)
+                            || shared.clock.host_now_us()
+                                >= shared.waiting_since_us.load(Ordering::Relaxed)
+                                    + WAIT_FOR_DEVICE_US) =>
+                {
+                    shared.clock.release_hold();
+                    shared.set_timeline(Timeline::Fallback);
+                }
+                _ => {}
             }
-            reader.engine.service(&reader.shared);
+            if shared.timeline() == Timeline::Fallback {
+                let now = shared.clock.now_us(guest_us);
+                reader.engine.advance_virtual(now, shared);
+                if !reader.engine.voices.iter().flatten().any(Voice::active) {
+                    shared.set_timeline(Timeline::Idle);
+                }
+            }
+            reader.engine.service(shared);
         }
+        let mut local = self.local.borrow_mut();
+        local.guest_us = guest_us;
+        local.device_us = self.stream.shared.clock.now_us(guest_us);
     }
     /// Device playback timestamp sampled by the latest `sync_clock`.
     pub fn device_time_us(&self) -> u64 {
@@ -740,11 +813,14 @@ impl AudioControl {
         local.backlog.len() < local.backlog.capacity()
     }
     pub fn suspend(&self, suspended: bool) -> bool {
-        self.stream.shared.clock.suspend_device(suspended);
-        self.stream
-            .shared
-            .suspended
-            .store(suspended, Ordering::Release);
+        let shared = &self.stream.shared;
+        shared.clock.suspend_device(suspended);
+        shared.suspended.store(suspended, Ordering::Release);
+        let timeline = shared.timeline();
+        if !suspended && matches!(timeline, Timeline::Pending | Timeline::Lost) {
+            // A session pause does not count as waiting for a device.
+            shared.set_timeline(timeline);
+        }
         self.send(Command::Suspend(suspended))
     }
     pub fn add_ring(&self, source: u64, config: RingConfig) -> Result<Arc<RingState>, String> {
@@ -820,12 +896,7 @@ impl AudioControl {
         generation: u64,
         position: Option<u32>,
     ) -> bool {
-        let now = self
-            .stream
-            .shared
-            .clock
-            .now_us(self.local.borrow().guest_us);
-        self.send(Command::Play(source, looping, generation, now, position))
+        self.send(Command::Play(source, looping, generation, position))
     }
     pub fn change_generation(&self, source: u64, generation: u64) -> bool {
         self.send(Command::Epoch(source, generation))
@@ -847,12 +918,7 @@ impl AudioControl {
         self.position(source, position, Some(generation))
     }
     fn position(&self, source: u64, position: u32, generation: Option<u64>) -> bool {
-        let now = self
-            .stream
-            .shared
-            .clock
-            .now_us(self.local.borrow().guest_us);
-        self.send(Command::Position(source, position, now, generation))
+        self.send(Command::Position(source, position, generation))
     }
     pub fn written(&self, source: u64, offset: u32, len: u32) -> bool {
         if let Some(&(_, align)) = self.local.borrow().rings.get(&source) {
@@ -991,7 +1057,7 @@ impl AudioControl {
         }
         let guest_now = self.local.borrow().guest_us;
         let refill_us = self.stream.shared.clock.now_us(guest_now);
-        if !device_pts && self.stream.shared.clock.uses_device_time() {
+        if !device_pts && self.stream.shared.clock.device_allowed() {
             // Both sides of the clock translation were sampled by sync_clock.
             // Sampling only device time here would add producer work to each PTS.
             block.guest_pts_us = (i128::from(self.local.borrow().device_us)
@@ -1194,7 +1260,7 @@ impl Engine {
                                     publish_epoch,
                                     ..
                                 },
-                                Command::Play(_, looping, epoch, issued, position),
+                                Command::Play(_, looping, epoch, position),
                             ) => {
                                 let reset =
                                     position.is_some() || *generation != epoch || !voice.playing;
@@ -1207,11 +1273,6 @@ impl Engine {
                                     *publish_epoch = publish_epoch.wrapping_add(1).max(1);
                                 }
                                 voice.play(looping);
-                                if shared.clock.uses_device_time()
-                                    && !shared.connected.load(Ordering::Acquire)
-                                {
-                                    voice.detach(issued as f64);
-                                }
                                 shared
                                     .counters
                                     .playback_starts
@@ -1252,18 +1313,13 @@ impl Engine {
                                     publish_epoch,
                                     ..
                                 },
-                                Command::Position(_, position, issued, epoch),
+                                Command::Position(_, position, epoch),
                             ) => {
                                 voice.set_position(position);
                                 if let Some(epoch) = epoch {
                                     *generation = epoch;
                                 }
                                 *publish_epoch = publish_epoch.wrapping_add(1).max(1);
-                                if shared.clock.uses_device_time()
-                                    && !shared.connected.load(Ordering::Acquire)
-                                {
-                                    voice.detach(issued as f64);
-                                }
                             }
                             (Voice::Ring { voice, .. }, Command::Written(_, offset, len, now)) => {
                                 if len != 0 {
@@ -1356,6 +1412,22 @@ impl Engine {
             .counters
             .active_sources
             .store(active, Ordering::Relaxed);
+        match shared.timeline() {
+            Timeline::Idle if active != 0 => {
+                // A source started without a device: it and the device
+                // position hold at the render frontier until a device runs.
+                let now = shared.clock.now_us(self.virtual_us);
+                self.cursor_us = self.cursor_us.max(now as f64);
+                shared.clock.set_live_limit(self.cursor_us as u64);
+                shared.set_timeline(Timeline::Pending);
+            }
+            Timeline::Pending | Timeline::Lost if active == 0 => {
+                // Every waiting source stopped.
+                shared.clock.release_hold();
+                shared.set_timeline(Timeline::Idle);
+            }
+            _ => {}
+        }
         shared
             .pending_commands
             .fetch_sub(processed, Ordering::Release);
@@ -1599,6 +1671,11 @@ impl Engine {
 }
 
 impl crate::AudioStream {
+    /// The output failed to open a device: sources waiting for one play out
+    /// by time instead.
+    pub(crate) fn report_open_failure(&self) {
+        self.shared.open_failed.store(true, Ordering::Release);
+    }
     pub fn rendered_samples(&self) -> (u64, u64) {
         (
             self.shared.counters.output_samples.load(Ordering::Relaxed),
@@ -1663,18 +1740,16 @@ impl crate::AudioStream {
             return Err("invalid device format".into());
         }
         let mut reader = self.claim().ok_or("audio consumer already owned")?;
-        if self.shared.clock.uses_device_time() {
+        if self.shared.clock.uses_device_time() && self.shared.timeline() == Timeline::Idle {
+            // Nothing played while the device was away: restart at the device
+            // position. Started sources instead resume where they held.
             let now = self.shared.clock.now_us(reader.engine.cursor_us as u64) as f64;
             let delta = (now - reader.engine.cursor_us).max(0.0);
             for voice in reader.engine.voices.iter_mut().flatten() {
-                match voice {
-                    Voice::XAudio { .. } => {}
-                    Voice::Ring { voice, .. } => voice.reanchor(now),
-                    Voice::Owned { voice, .. } => {
-                        if voice.paused {
-                            voice.shift_timeline(delta);
-                        }
-                    }
+                if let Voice::Owned { voice, .. } = voice
+                    && voice.paused
+                {
+                    voice.shift_timeline(delta);
                 }
             }
             reader.engine.cursor_us = now;
@@ -1698,7 +1773,8 @@ impl crate::AudioStream {
             self.shared
                 .clock
                 .set_live_limit(reader.engine.cursor_us as u64);
-            self.shared.connected.store(true, Ordering::Release);
+            self.shared.open_failed.store(false, Ordering::Release);
+            self.shared.set_timeline(Timeline::Live);
         } else {
             reader.device_time = false;
             reader.device_origin_us = reader.engine.cursor_us;
@@ -1798,14 +1874,14 @@ impl crate::DeviceReader {
 impl Drop for crate::DeviceReader {
     fn drop(&mut self) {
         if self.device_time {
-            let pts = self.engine.cursor_us;
-            for voice in self.engine.voices.iter_mut().flatten() {
-                if let Voice::Ring { voice, .. } = voice {
-                    voice.detach(pts);
-                }
+            // Sources still playing hold, with the device position capped at
+            // the render frontier, until a device runs again.
+            if self.engine.voices.iter().flatten().any(Voice::active) {
+                self.shared.set_timeline(Timeline::Lost);
+            } else {
+                self.shared.clock.clear_live_limit();
+                self.shared.set_timeline(Timeline::Idle);
             }
-            self.shared.clock.clear_live_limit();
-            self.shared.connected.store(false, Ordering::Release);
         }
         // Move the existing allocation, without allocating or dropping Engine.
         let engine = unsafe { std::mem::ManuallyDrop::take(&mut self.engine) };
