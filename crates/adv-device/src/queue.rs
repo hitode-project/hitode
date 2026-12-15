@@ -2,7 +2,8 @@
 //! played in order from the render frontier. Loop groups of several buffers
 //! repeat here, so a loop break takes effect at the end of the current pass.
 //! Buffers arrive through the source's own SPSC and retire to the execution
-//! thread; the callback never allocates or frees them.
+//! thread; the callback never allocates or frees them. One position counts
+//! both: the front end completes a buffer once the position passes its end.
 use crate::{
     actor::Retired,
     position::{Anchor, PositionMap},
@@ -19,7 +20,7 @@ use std::{
 
 /// Buffers a queue's SPSC holds before its front keeps the rest.
 pub const QUEUE_BUFFERS: usize = 64;
-/// Completions read ahead of the play position, or held while the event
+/// Completions settled ahead of the play position, or held while the event
 /// queue is full.
 const PENDING_DONE: usize = 1024;
 
@@ -67,7 +68,7 @@ pub struct QueueState {
 }
 impl QueueState {
     /// Source frames of `epoch` played by device time `now_us`. Zero until
-    /// the mixer renders that epoch; never past what it rendered.
+    /// the mixer renders that epoch; never past what is settled to play.
     pub fn frames(&self, now_us: u64, epoch: u64) -> u64 {
         let now_ns = i128::from(now_us) * 1_000;
         let (latest, anchor) =
@@ -129,7 +130,11 @@ struct Reader {
     loops: u32,
     /// Source frames read in this epoch.
     read: u64,
-    /// Completions as (frames read at the buffer's end, tag), in order.
+    /// Buffers from the front whose completion is settled, and the position
+    /// at the end of the last of them.
+    announced: usize,
+    known: u64,
+    /// Completions as (position at the buffer's end, tag), in play order.
     done: VecDeque<(u64, u32)>,
 }
 impl Reader {
@@ -190,20 +195,95 @@ impl Reader {
                 self.offset = 0;
                 return;
             }
-            for index in start..=self.at {
-                self.complete(self.buffers[index].tag);
-            }
+            // Settle the group on its last pass before leaving it.
+            self.announce();
             self.loop_start = None;
-        } else if self.loop_start.is_none() {
-            self.complete(buffer.tag);
         }
         self.at += 1;
         self.offset = 0;
     }
-    fn complete(&mut self, tag: u32) {
-        debug_assert!(self.done.len() < self.done.capacity());
-        if self.done.len() < self.done.capacity() {
-            self.done.push_back((self.read, tag));
+    /// Take every buffer handed over so far.
+    fn pull(&mut self) {
+        while self.buffers.len() < self.buffers.capacity()
+            && let Some(buffer) = self.input.pop()
+        {
+            self.buffers.push_back(buffer);
+        }
+    }
+    fn frames(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
+        self.buffers
+            .range(range)
+            .map(|buffer| (buffer.samples.len() / self.channels) as u64)
+            .sum()
+    }
+    /// The buffer ending the loop group that starts at `start`, once it was
+    /// handed over in this epoch.
+    fn group_end(&self, start: usize) -> Option<usize> {
+        self.buffers
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take_while(|(_, buffer)| buffer.epoch == self.epoch)
+            .find(|(_, buffer)| buffer.end_loop)
+            .map(|(index, _)| index)
+    }
+    /// Settle the completions of the buffers next in play order, up to a
+    /// loop group with passes left: the position at each one's end is known
+    /// before the mixer reaches it.
+    fn announce(&mut self) {
+        self.pull();
+        while let Some(buffer) = self.buffers.get(self.announced) {
+            if buffer.epoch != self.epoch {
+                return;
+            }
+            let current = self.loop_start == Some(self.announced);
+            let (end, passes) = if buffer.begin_loop {
+                let Some(end) = self.group_end(self.announced) else {
+                    return;
+                };
+                (end, if current { self.loops } else { buffer.loops })
+            } else {
+                (self.announced, 1)
+            };
+            let audible = self
+                .buffers
+                .range(self.announced..=end)
+                .any(|buffer| !buffer.samples.is_empty());
+            if passes > 1 && audible {
+                return;
+            }
+            let frames = self.frames(self.announced..=end);
+            self.known = if current {
+                // On its last pass: from where the pass started.
+                let progress = if self.at > self.announced {
+                    self.frames(self.announced..=self.at - 1)
+                } else {
+                    0
+                } + self.offset as u64;
+                self.read - progress + frames
+            } else {
+                self.known + frames
+            };
+            for index in self.announced..=end {
+                debug_assert!(self.done.len() < self.done.capacity());
+                if self.done.len() < self.done.capacity() {
+                    self.done.push_back((self.known, self.buffers[index].tag));
+                }
+            }
+            self.announced = end + 1;
+        }
+    }
+    /// The position up to which the play order is settled: what was read or
+    /// announced, and the rest of a loop pass being read.
+    fn settled(&self) -> u64 {
+        let settled = self.known.max(self.read);
+        match self.loop_start {
+            Some(start) if start == self.announced => {
+                self.group_end(start).map_or(settled, |end| {
+                    settled.max(self.read + self.frames(self.at..=end) - self.offset as u64)
+                })
+            }
+            _ => settled,
         }
     }
     /// When the buffer the next frame comes from was handed over.
@@ -225,6 +305,7 @@ impl Reader {
     }
     /// Retire buffers read past that no loop group returns to.
     fn retire(&mut self, retired: &mut Producer<Retired>) {
+        self.announce();
         let keep = self.loop_start.unwrap_or(self.at);
         let mut dropped = 0;
         while dropped < keep && !retired.is_full() {
@@ -234,6 +315,7 @@ impl Reader {
             dropped += 1;
         }
         self.at -= dropped;
+        self.announced -= dropped;
         if let Some(start) = self.loop_start.as_mut() {
             *start -= dropped;
         }
@@ -247,7 +329,10 @@ pub(crate) struct QueueVoice {
     frequency: u32,
     /// Source frames played, in 32.32 fixed point.
     phase: u64,
-    pub paused: bool,
+    paused: bool,
+    /// The position a pause takes effect at: where the front end reported
+    /// it, which may lie ahead of what was rendered.
+    pause_at: Option<u64>,
     /// Nothing was ready to play when the position reached the frames read.
     starved: bool,
     /// Starved because every frame handed over was played.
@@ -255,17 +340,13 @@ pub(crate) struct QueueVoice {
     /// Hand-over time of the buffer that restarted a dry queue, until the
     /// next publication turns it into `lead_us`.
     restart_us: Option<u64>,
-    /// How far position and completions run ahead of the output: from a
-    /// dry restart, they count from the hand-over, as Windows counts frames
-    /// taken by its engine.
+    /// How far the position runs ahead of the output: from a dry restart, it
+    /// counts from the hand-over, as Windows counts frames taken by its
+    /// engine, and moves on over what is settled to play next.
     lead_us: f64,
     gain: [f32; 2],
     target: [f32; 2],
     gain_frames: u32,
-    /// Start phase and per-output-frame step of the last rendered chunk,
-    /// which time each completion in it.
-    chunk_phase: u64,
-    chunk_step: u64,
 }
 impl QueueVoice {
     pub fn new(
@@ -291,6 +372,8 @@ impl QueueVoice {
                 loop_start: None,
                 loops: 0,
                 read: 0,
+                announced: 0,
+                known: 0,
                 done: VecDeque::with_capacity(PENDING_DONE),
             },
             state: state.clone(),
@@ -298,6 +381,7 @@ impl QueueVoice {
             frequency,
             phase: 0,
             paused: false,
+            pause_at: None,
             starved: true,
             dry: true,
             restart_us: None,
@@ -305,8 +389,6 @@ impl QueueVoice {
             gain,
             target: gain,
             gain_frames: 0,
-            chunk_phase: 0,
-            chunk_step: 0,
         });
         let handle = QueueHandle {
             input: input_tx,
@@ -344,6 +426,11 @@ impl QueueVoice {
             self.reader.loops = 0;
         }
     }
+    /// Pause once the position reaches `at`, or resume with `None`.
+    pub fn pause(&mut self, at: Option<u64>) {
+        self.paused = at.is_some_and(|at| self.phase >= at << 32);
+        self.pause_at = at.filter(|_| !self.paused);
+    }
     /// Discard everything queued before epoch `epoch` and start it at zero.
     pub fn flush(&mut self, epoch: u64, retired: &mut Producer<Retired>) {
         let reader = &mut self.reader;
@@ -373,9 +460,12 @@ impl QueueVoice {
         reader.loop_start = None;
         reader.loops = 0;
         reader.read = 0;
+        reader.announced = 0;
+        reader.known = 0;
         reader.done.clear();
         self.phase = 0;
         self.paused = false;
+        self.pause_at = None;
         self.starved = true;
         self.dry = true;
         self.restart_us = None;
@@ -400,7 +490,6 @@ impl QueueVoice {
         retired: &mut Producer<Retired>,
     ) -> usize {
         let step = (u64::from(self.frequency) << 32) / u64::from(rate.max(1));
-        (self.chunk_phase, self.chunk_step) = (self.phase, step);
         if self.paused || rate != self.converter.rate || channels == 0 {
             // Paused, or waiting for a converter at the new output rate.
             self.starved |= !self.paused;
@@ -415,6 +504,11 @@ impl QueueVoice {
         let mut played = 0;
         self.starved = false;
         for output in out.chunks_exact_mut(usize::from(channels)) {
+            if self.pause_at.is_some_and(|at| self.phase >= at << 32) {
+                self.paused = true;
+                self.pause_at = None;
+                break;
+            }
             let sample = if native {
                 match self.reader.next() {
                     Some(sample) => sample,
@@ -491,13 +585,22 @@ impl QueueVoice {
         } else {
             self.state.map.last_end_ns(epoch).unwrap_or(start_ns)
         };
+        let phase_q32 = if advancing {
+            // Ahead of the output by `lead_us`, the position may pass the
+            // frames rendered, but only over what is settled to play.
+            let lead_q32 =
+                (self.lead_us * f64::from(self.frequency) * 4_294_967_296.0 / 1_000_000.0) as u64;
+            (self.phase + lead_q32).min(self.reader.settled() << 32)
+        } else {
+            self.phase
+        };
         let anchor = Anchor {
             generation: epoch,
             publish_epoch: 1,
             start_ns,
             start_phase_q32,
             pts_ns: end_ns,
-            phase_q32: self.phase,
+            phase_q32,
             frequency: self.frequency,
             playing: advancing,
         };
@@ -525,23 +628,11 @@ impl QueueVoice {
         }
         sequence.fetch_add(1, Ordering::Release);
     }
-    /// Send the completions the position passed in the last block, each
-    /// with the device time it passed them. A full event queue keeps the
-    /// rest for a later block.
-    pub(crate) fn completions(
-        &mut self,
-        pts_us: f64,
-        step_us: f64,
-        mut send: impl FnMut(u64, u32, u64) -> bool,
-    ) {
+    /// Send the completions settled so far, each with the position at the
+    /// end of its buffer. A full event queue keeps the rest for later.
+    pub(crate) fn completions(&mut self, mut send: impl FnMut(u64, u32, u64) -> bool) {
         while let Some(&(end, tag)) = self.reader.done.front() {
-            if end << 32 > self.phase {
-                return;
-            }
-            let frames =
-                ((end << 32).saturating_sub(self.chunk_phase)).div_ceil(self.chunk_step.max(1));
-            let due_us = (pts_us + frames as f64 * step_us - self.lead_us).ceil() as u64;
-            if !send(self.reader.epoch, tag, due_us) {
+            if !send(self.reader.epoch, tag, end) {
                 return;
             }
             self.reader.done.pop_front();
@@ -586,8 +677,8 @@ mod tests {
             .collect();
         assert_eq!(out, expected);
         let mut done = Vec::new();
-        voice.completions(0.0, 1.0, |_, tag, due| {
-            done.push((tag, due));
+        voice.completions(|_, tag, end| {
+            done.push((tag, end));
             true
         });
         assert_eq!(done, [(1, 15), (4, 15), (10, 17)]);
@@ -634,7 +725,7 @@ mod tests {
         let mut done = Vec::new();
         for _ in 0..12 {
             voice.render(&mut out, 2, 44_100, &mut retired);
-            voice.completions(0.0, 1.0, |_, tag, _| {
+            voice.completions(|_, tag, _| {
                 done.push(tag);
                 true
             });
@@ -644,40 +735,112 @@ mod tests {
         assert!(!voice.active());
     }
 
+    /// Renders and publishes one 10 ms chunk at 48 kHz presented at `pts`,
+    /// returning the completions it sent as (tag, end position).
+    fn chunk(voice: &mut QueueVoice, retired: &mut Producer<Retired>, pts: f64) -> Vec<(u32, u64)> {
+        let step = 1_000_000.0 / 48_000.0;
+        let (was, start) = (voice.advancing(), voice.phase_q32());
+        let mut out = vec![0.0; 480 * 2];
+        let played = voice.render(&mut out, 2, 48_000, retired);
+        voice.publish(pts, step, 480, played, was, start);
+        let mut done = Vec::new();
+        voice.completions(|_, tag, end| {
+            done.push((tag, end));
+            true
+        });
+        done
+    }
+
     #[test]
     fn a_dry_queue_counts_position_and_completion_from_the_hand_over() {
         let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
         let (mut retired, _drop) = channel(64);
-        let step = 1_000_000.0 / 48_000.0;
-        let mut done = Vec::new();
-        let mut chunk = |voice: &mut QueueVoice, pts: f64| {
-            let (was, start) = (voice.advancing(), voice.phase_q32());
-            let mut out = vec![0.0; 480 * 2];
-            let played = voice.render(&mut out, 2, 48_000, &mut retired);
-            voice.publish(pts, step, 480, played, was, start);
-            voice.completions(pts, step, |_, tag, due| {
-                done.push((tag, due));
-                true
-            });
-        };
         // 10 ms handed over at 1 ms; the mixer reaches it at 21 ms.
         let mut first = buffer(1, 480);
         first.handed_us = 1_000;
         handle.push(first).ok().unwrap();
-        chunk(&mut voice, 21_000.0);
-        chunk(&mut voice, 31_000.0);
+        assert_eq!(chunk(&mut voice, &mut retired, 21_000.0), [(1, 480)]);
+        assert!(chunk(&mut voice, &mut retired, 31_000.0).is_empty());
         assert_eq!(handle.frames(6_000), 240);
         assert_eq!(handle.frames(40_000), 480);
         // Dry until a buffer handed over at 50 ms reaches the mixer at 71 ms.
         let mut second = buffer(481, 480);
         second.handed_us = 50_000;
         handle.push(second).ok().unwrap();
-        chunk(&mut voice, 71_000.0);
-        chunk(&mut voice, 81_000.0);
+        assert_eq!(chunk(&mut voice, &mut retired, 71_000.0), [(481, 960)]);
+        chunk(&mut voice, &mut retired, 81_000.0);
         assert_eq!(handle.frames(50_000), 480);
         assert_eq!(handle.frames(55_000), 720);
         assert_eq!(handle.frames(90_000), 960);
-        assert_eq!(done, [(1, 11_000), (481, 60_000)]);
+    }
+
+    #[test]
+    fn the_position_runs_past_the_frames_rendered_over_what_is_settled() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        // 20 ms handed over at 1 ms: the first chunk renders half of it at
+        // 21 ms, which the position shows from 1 ms.
+        let mut first = buffer(1, 960);
+        first.handed_us = 1_000;
+        handle.push(first).ok().unwrap();
+        chunk(&mut voice, &mut retired, 21_000.0);
+        assert_eq!(voice.phase_q32() >> 32, 480);
+        assert_eq!(handle.frames(15_000), 672);
+        // Never past what was handed over.
+        assert_eq!(handle.frames(30_000), 960);
+    }
+
+    #[test]
+    fn a_pause_takes_effect_at_the_position_reported() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        let mut first = buffer(1, 1_920);
+        first.handed_us = 1_000;
+        handle.push(first).ok().unwrap();
+        chunk(&mut voice, &mut retired, 21_000.0);
+        // Paused at 15 ms, ahead of the 480 frames rendered.
+        let at = handle.frames(15_000);
+        assert_eq!(at, 672);
+        voice.pause(Some(at));
+        chunk(&mut voice, &mut retired, 31_000.0);
+        assert!(!voice.advancing());
+        assert_eq!(voice.phase_q32() >> 32, 672);
+        assert_eq!(handle.frames(60_000), 672);
+        // Resumed, it goes on from there.
+        voice.pause(None);
+        chunk(&mut voice, &mut retired, 41_000.0);
+        assert_eq!(voice.phase_q32() >> 32, 1_152);
+        // A pause behind what was rendered stops at once.
+        voice.pause(Some(1_000));
+        assert!(!voice.advancing());
+        assert_eq!(voice.phase_q32() >> 32, 1_152);
+    }
+
+    #[test]
+    fn completions_settle_before_the_mixer_reaches_them() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        let mut looped = buffer(1, 4);
+        looped.begin_loop = true;
+        looped.end_loop = true;
+        looped.loops = 3;
+        handle.push(buffer(100, 2)).ok().unwrap();
+        handle.push(looped).ok().unwrap();
+        handle.push(buffer(200, 2)).ok().unwrap();
+        render(&mut voice, &mut retired, 1);
+        let take = |voice: &mut QueueVoice| {
+            let mut done = Vec::new();
+            voice.completions(|_, tag, end| {
+                done.push((tag, end));
+                true
+            });
+            done
+        };
+        // The group has passes left: what follows it is not settled yet.
+        assert_eq!(take(&mut voice), [(100, 2)]);
+        // Its last pass settles it and what follows.
+        render(&mut voice, &mut retired, 10);
+        assert_eq!(take(&mut voice), [(1, 14), (200, 16)]);
     }
 
     #[test]

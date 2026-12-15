@@ -321,13 +321,14 @@ pub enum AudioEvent {
     Released {
         source: u64,
     },
-    /// A queue buffer, or a loop group's buffers in order, played to the end.
+    /// A queue buffer, or a loop group's buffers in order, settled to end
+    /// at a position: done once the queue's position reaches it.
     Done {
         source: u64,
         epoch: u64,
         tag: u32,
-        /// Device time the play position passed the buffer's end.
-        due_us: u64,
+        /// Source frames of the epoch at the buffer's end.
+        frames: u64,
     },
 }
 impl AudioEvent {
@@ -362,11 +363,11 @@ enum Command {
     Retune(u64, u32, Converter, Option<u64>),
     Prepare(u64, Converter),
     Notices(u64, Vec<(u32, u32)>),
-    Pause(u64, bool),
     Remove(u64),
     Suspend(bool),
     QueueFlush(u64, u64),
     BreakLoop(u64),
+    QueuePause(u64, Option<u64>),
 }
 impl Command {
     fn source(&self) -> Option<u64> {
@@ -380,10 +381,10 @@ impl Command {
             | Command::Retune(id, ..)
             | Command::Prepare(id, ..)
             | Command::Notices(id, ..)
-            | Command::Pause(id, ..)
             | Command::Remove(id)
             | Command::QueueFlush(id, _)
-            | Command::BreakLoop(id) => Some(*id),
+            | Command::BreakLoop(id)
+            | Command::QueuePause(id, _) => Some(*id),
             Command::Suspend(_) => None,
         }
     }
@@ -1122,11 +1123,16 @@ impl AudioControl {
     pub fn break_loop(&self, source: u64) -> bool {
         self.send(Command::BreakLoop(source))
     }
+    /// Pause a queue once its position reaches `at` frames, as reported to
+    /// the guest, or resume it with `None`.
+    pub fn pause_queue(&self, source: u64, at: Option<u64>) -> bool {
+        self.send(Command::QueuePause(source, at))
+    }
+    /// Pause or resume the timed stream `source`; there is nothing to pause
+    /// once it is gone.
     pub fn pause_pcm(&self, source: u64, paused: bool, _guest_us: u64) -> bool {
-        if self.local.borrow().formats.contains_key(&source) {
-            return self.hand_over(source, OwnedItem::Pause(paused)).is_ok();
-        }
-        self.send(Command::Pause(source, paused))
+        !self.local.borrow().formats.contains_key(&source)
+            || self.hand_over(source, OwnedItem::Pause(paused)).is_ok()
     }
     /// All queued PCM has been consumed by the mixer.
     pub fn pcm_drained(&self, source: u64) -> bool {
@@ -1492,8 +1498,8 @@ impl Engine {
                             (Voice::Queue { voice, .. }, Command::Gain(_, gain)) => {
                                 voice.set_gain(gain)
                             }
-                            (Voice::Queue { voice, .. }, Command::Pause(_, paused)) => {
-                                voice.paused = paused
+                            (Voice::Queue { voice, .. }, Command::QueuePause(_, at)) => {
+                                voice.pause(at)
                             }
                             (Voice::Queue { voice, .. }, Command::QueueFlush(_, epoch)) => {
                                 voice.flush(epoch, &mut self.retired)
@@ -1760,14 +1766,14 @@ impl Engine {
                         let played = voice.render(output, channels, self.rate, &mut self.retired);
                         voice.publish(pts, step, frames, played, was_advancing, start_phase_q32);
                         let mut sent = false;
-                        voice.completions(pts, step, |epoch, tag, due_us| {
+                        voice.completions(|epoch, tag, frames| {
                             let success = self
                                 .events
                                 .push(AudioEvent::Done {
                                     source: *source,
                                     epoch,
                                     tag,
-                                    due_us,
+                                    frames,
                                 })
                                 .is_ok();
                             sent |= success;
@@ -2520,8 +2526,8 @@ mod tests {
                                 source,
                                 epoch,
                                 tag,
-                                due_us,
-                            } => (source, epoch, tag, due_us),
+                                frames,
+                            } => (source, epoch, tag, frames),
                         })
                         .collect::<Vec<_>>()
                 };

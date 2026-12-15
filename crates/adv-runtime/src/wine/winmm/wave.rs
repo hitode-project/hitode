@@ -77,7 +77,8 @@ struct Wave {
     queue: QueueHandle,
     /// Headers the queue had no room for yet, in order.
     waiting: VecDeque<QueueBuffer>,
-    /// Completions the mixer sent, as (device time due, header), in order.
+    /// Completions the mixer settled, as (position at the header's end,
+    /// header), in order.
     done: VecDeque<(u64, u32)>,
     /// The position when paused.
     paused: Option<u64>,
@@ -230,14 +231,15 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
         }
         "waveOutPause" => {
             if wave.paused.is_none() {
-                wave.paused = Some(wave.queue.frames(time));
-                audio.pause_pcm(id, true, env.sys.clock.now_us());
+                let frames = wave.queue.frames(time);
+                wave.paused = Some(frames);
+                audio.pause_queue(id, Some(frames));
             }
             0
         }
         "waveOutRestart" => {
             if wave.paused.take().is_some() {
-                audio.pause_pcm(id, false, env.sys.clock.now_us());
+                audio.pause_queue(id, None);
             }
             0
         }
@@ -347,32 +349,31 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
             source,
             epoch,
             tag,
-            due_us,
+            frames,
         } = event
             && let Some(wave) = waves.devices.get_mut(&(source as u32))
             && epoch == wave.queue.epoch()
         {
-            wave.done.push_back((due_us, tag));
+            wave.done.push_back((frames, tag));
         }
     }
     let mut next = None;
     for wave in waves.devices.values_mut() {
         wave.feed();
-        if wave.paused.is_some() {
-            continue;
-        }
-        while wave.done.front().is_some_and(|&(due, _)| due <= now) {
+        // A header is done once the position the guest reads passed its end.
+        let position = wave.paused.unwrap_or_else(|| wave.queue.frames(now));
+        while wave.done.front().is_some_and(|&(end, _)| end <= position) {
             let (_, at) = wave.done.pop_front().unwrap();
             complete(env, wave.callback, at)?;
             if let Some(index) = wave.headers.iter().position(|&header| header == at) {
                 wave.headers.remove(index);
             }
         }
-        if !wave.headers.is_empty() {
-            let due = wave
-                .done
-                .front()
-                .map_or(now + 10_000, |&(due, _)| due.min(now + 10_000));
+        if wave.paused.is_none() && !wave.headers.is_empty() {
+            let due = wave.done.front().map_or(now + 10_000, |&(end, _)| {
+                let rate = u64::from(wave.format.rate);
+                (now + ((end - position) * 1_000_000).div_ceil(rate)).min(now + 10_000)
+            });
             let deadline = guest + due.saturating_sub(now);
             next = Some(next.map_or(deadline, |n: u64| n.min(deadline)));
         }
