@@ -267,15 +267,14 @@ fn file(env: &mut Env<'_>, filename: u32, then: FileOpened) -> Outcome {
             if adv_nt::identity::reads_hooked(env.cpu, env.ext) {
                 return guest_contents(env, handle, then);
             }
-            let result = adv_nt::server::handle_fd(env, handle)
+            let Ok(fd) = adv_nt::server::handle_fd(env, handle) else {
+                return guest_contents(env, handle, then);
+            };
+            // SAFETY: the server owns this fd; duplication transfers only the clone.
+            let result = unsafe { BorrowedFd::borrow_raw(fd.fd) }
+                .try_clone_to_owned()
                 .map_err(|_| 0x8000_4005u32)
-                .and_then(|fd| {
-                    // SAFETY: the server owns this fd; duplication transfers only the clone.
-                    let fd = unsafe { BorrowedFd::borrow_raw(fd.fd) }
-                        .try_clone_to_owned()
-                        .map_err(|_| 0x8000_4005u32)?;
-                    Ok((Box::new(File::from(fd)) as Contents, Some(handle)))
-                });
+                .map(|fd| (Box::new(File::from(fd)) as Contents, Some(handle)));
             if result.is_err() {
                 close(env, handle);
             }
@@ -285,8 +284,10 @@ fn file(env: &mut Env<'_>, filename: u32, then: FileOpened) -> Outcome {
 }
 
 /// Keep the guest's sequential ReadFile contract while letting AVIO seek
-/// within bytes already read. Reads ahead are driven by AVIO, not by file size.
-const CHUNK: u32 = 256 << 10;
+/// within bytes already read. Smaller chunks keep guest ReadFile stalls brief,
+/// while read-ahead past the initial probe keeps AVIO fed asynchronously.
+const CHUNK: u32 = 64 << 10;
+const READAHEAD: u64 = 2 << 20;
 
 #[derive(Default)]
 struct Progress {
@@ -318,14 +319,25 @@ struct GuestReader {
 impl GuestReader {
     fn require(&self, offset: u64, end: u64) -> io::Result<()> {
         let mut p = self.shared.progress.lock().unwrap();
-        if p.written <= offset && p.done.is_none() {
-            p.requested = p.requested.max(end);
-            self.shared.signal();
-            p = self
-                .shared
-                .changed
-                .wait_while(p, |p| p.written <= offset && p.done.is_none())
-                .unwrap();
+        if p.done.is_none() {
+            let target = if offset > 0 {
+                end.saturating_add(READAHEAD)
+            } else {
+                end
+            };
+            if p.requested < target {
+                p.requested = target;
+                if p.written < target {
+                    self.shared.signal();
+                }
+            }
+            if p.written <= offset {
+                p = self
+                    .shared
+                    .changed
+                    .wait_while(p, |p| p.written <= offset && p.done.is_none())
+                    .unwrap();
+            }
         }
         if p.done == Some(false) {
             return Err(io::Error::other("guest ReadFile failed"));

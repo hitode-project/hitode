@@ -268,7 +268,11 @@ pub fn intact(
 }
 
 /// The functions every guest file read passes through, by module.
-const READ_PATH: &[(&str, &str)] = &[("kernelbase.dll", "ReadFile"), ("ntdll.dll", "NtReadFile")];
+const READ_PATH: &[(&str, &str)] = &[
+    ("kernel32.dll", "ReadFile"),
+    ("kernelbase.dll", "ReadFile"),
+    ("ntdll.dll", "NtReadFile"),
+];
 /// The bytes an inline hook rewrites: a jump at the entry, or a hot patch's
 /// jump in the five bytes before it.
 const HOOK_SPAN: u32 = 10;
@@ -295,6 +299,7 @@ const WATCHED_HOOKS: &[(&str, &str)] = &[
     ("gdi32.dll", "ExtTextOutW"),
     ("kernel32.dll", "CreateFileA"),
     ("kernel32.dll", "CreateFileW"),
+    ("kernel32.dll", "ReadFile"),
     ("kernel32.dll", "MultiByteToWideChar"),
     ("kernel32.dll", "WideCharToMultiByte"),
     ("kernelbase.dll", "CreateFileW"),
@@ -328,16 +333,25 @@ fn hook_form(entry: &[u8]) -> &'static str {
 /// Records the read path's entries and watched hook targets in `module`, a
 /// distribution image just mapped.
 pub(crate) fn note_read_path(cpu: &dyn Guest, ext: &mut Ext, module: &Module) {
-    let Some(table) = module.table() else {
+    if !module.is_distribution() {
         return;
+    }
+    let table = module.table();
+    let resolve = |name: &str| {
+        table
+            .as_ref()
+            .and_then(|table| table.named(name).map(|function| module.base + function.rva))
+            .or_else(|| crate::process::module_export(cpu, module.base, name))
     };
     {
         let path = ext.get_or_default::<ReadPath>();
         for &(_, name) in READ_PATH.iter().filter(|(owner, _)| *owner == module.name) {
-            let Some(function) = table.named(name) else {
+            let Some(entry) = resolve(name) else {
                 continue;
             };
-            let at = module.base + function.rva - 5;
+            let Some(at) = entry.checked_sub(5) else {
+                continue;
+            };
             let mut bytes = [0; HOOK_SPAN as usize];
             if cpu.read(at, &mut bytes).is_ok() {
                 path.0.push((at, bytes));
@@ -349,10 +363,10 @@ pub(crate) fn note_read_path(cpu: &dyn Guest, ext: &mut Ext, module: &Module) {
         .iter()
         .filter(|(owner, _)| *owner == module.name)
     {
-        let Some(function) = table.named(name) else {
+        let Some(entry) = resolve(name) else {
             continue;
         };
-        let Some(at) = (module.base + function.rva).checked_sub(5) else {
+        let Some(at) = entry.checked_sub(5) else {
             continue;
         };
         let mut bytes = [0; HOOK_SPAN as usize];
@@ -503,6 +517,61 @@ mod tests {
         assert_eq!(
             detect_hooks(&cpu, &ext),
             vec![("ntdll.dll!NtReadFile".into(), "jmp_rel32")]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    // spec: MEDIA-GRAPH-8
+    #[test]
+    fn hooks_on_kernel32_readfile_export_stub_are_seen() {
+        use adv_cpu::backend::{Guest, Prot};
+        const BASE: u32 = 0x7b60_0000;
+        let directory = std::env::temp_dir().join(format!("read-path-k32-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let table = directory.join("kernel32.dll.tsv");
+        // Empty function table: simulates Wine's kernel32.dll where ReadFile is a PE export stub.
+        std::fs::write(&table, format!("{:016x}\n", fnv1a64(b"MZ"))).unwrap();
+        let module = Module {
+            base: BASE,
+            size: 0x2000,
+            name: "kernel32.dll".into(),
+            header: fnv1a64(b"MZ"),
+            path: None,
+            table: Some(table),
+        };
+        let mut cpu = adv_cpu::Cpu::new(0x1000, false).unwrap();
+        cpu.map(BASE, 0x2000, Prot::RWX).unwrap();
+        // Minimal PE32 header with export directory at RVA 0x200 exporting ReadFile -> RVA 0x1010.
+        let pe_off: u32 = 0x80;
+        cpu.write(BASE + 0x3c, &pe_off.to_le_bytes()).unwrap();
+        cpu.write(BASE + pe_off + 0x78, &0x200u32.to_le_bytes())
+            .unwrap();
+        cpu.write(BASE + pe_off + 0x7c, &0x100u32.to_le_bytes())
+            .unwrap();
+        // NumberOfNames = 1, AddressOfFunctions = 0x240, AddressOfNames = 0x244, AddressOfNameOrdinals = 0x248
+        cpu.write(BASE + 0x218, &1u32.to_le_bytes()).unwrap();
+        cpu.write(BASE + 0x21c, &0x240u32.to_le_bytes()).unwrap();
+        cpu.write(BASE + 0x220, &0x244u32.to_le_bytes()).unwrap();
+        cpu.write(BASE + 0x224, &0x248u32.to_le_bytes()).unwrap();
+        cpu.write(BASE + 0x240, &0x1010u32.to_le_bytes()).unwrap();
+        cpu.write(BASE + 0x244, &0x250u32.to_le_bytes()).unwrap();
+        cpu.write(BASE + 0x248, &0u16.to_le_bytes()).unwrap();
+        cpu.write(BASE + 0x250, b"ReadFile\0").unwrap();
+        // Hotpatchable stub at 0x100b..0x101a: 5 NOPs + mov edi, edi; push ebp; mov ebp, esp
+        cpu.write(
+            BASE + 0x100b,
+            &[0x90, 0x90, 0x90, 0x90, 0x90, 0x8b, 0xff, 0x55, 0x8b, 0xec],
+        )
+        .unwrap();
+        let mut ext = Ext::default();
+        note_read_path(&cpu, &mut ext, &module);
+        assert!(!reads_hooked(&cpu, &ext));
+        cpu.write(BASE + 0x1010, &[0xe9, 0x11, 0x22, 0x33, 0x44])
+            .unwrap();
+        assert!(reads_hooked(&cpu, &ext));
+        assert_eq!(
+            detect_hooks(&cpu, &ext),
+            vec![("kernel32.dll!ReadFile".into(), "jmp_rel32")]
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }
