@@ -37,6 +37,12 @@ def timeline(path: Path) -> tuple[list[dict], list[dict]]:
             continue
         f = fields(line)
         if line.startswith("device "):
+            # A device can close before its first callback: such an epoch
+            # holds no samples, and the next one starts where it did.
+            if epochs and not (packets and packets[-1]["epoch"] == len(epochs) - 1):
+                if epochs[-1]["first_sample"] != int(f["first_file_sample"]):
+                    raise ValueError(f"epoch {len(epochs) - 1} has samples but no callback")
+                epochs.pop()
             epochs.append({"rate": int(f["rate"]), "channels": int(f["channels"]),
                            "first_sample": int(f["first_file_sample"]),
                            "muted": f.get("hardware_muted") == "true"})
@@ -46,6 +52,8 @@ def timeline(path: Path) -> tuple[list[dict], list[dict]]:
             packet = {k: int(v) if v.isdecimal() else v for k, v in f.items()}
             packet["epoch"] = len(epochs) - 1
             packets.append(packet)
+    if epochs and not (packets and packets[-1]["epoch"] == len(epochs) - 1):
+        epochs.pop()
     if not epochs or not packets:
         raise ValueError("empty callback timeline")
     return epochs, packets
