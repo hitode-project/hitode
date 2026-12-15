@@ -632,7 +632,12 @@ impl Jit<'_> {
         internal_links.clear();
         marks.clear();
         let (body, miss) = emit_version_prologue(asm, self.tier1.then_some(self.facts));
-        let mut entries = residency::entries(trace, self.checked, self.tier1.then_some(self.facts));
+        let mut entries = residency::entries(
+            trace,
+            self.checked,
+            self.tier1.then_some(self.facts),
+            computation,
+        );
         if self.tier1 {
             let mxcsr = self.facts.mxcsr();
             for (index, entry) in entries.iter_mut().enumerate() {

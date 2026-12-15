@@ -162,6 +162,7 @@ fn forward(env: &mut Env<'_>, request: u32) -> Result<u32, String> {
     let mut fixed = [0u8; FIXED_SIZE];
     env.cpu.read(request, &mut fixed).map_err(fault)?;
     let word = |offset| u32::from_le_bytes(fixed[offset..offset + 4].try_into().unwrap());
+    let redraw = crate::protocol::REQUEST_NAMES.get(word(0) as usize) == Some(&"redraw_window");
     let duplicate = (word(0) as i32 == DupHandleRequest::NUMBER)
         .then(|| [word(12), word(16), word(20), word(32)]);
     let close = (word(0) as i32 == CloseHandleRequest::NUMBER).then(|| word(12));
@@ -202,7 +203,12 @@ fn forward(env: &mut Env<'_>, request: u32) -> Result<u32, String> {
             crate::section::forget(env, handle);
         }
     }
-    crate::server::deliver(env);
+    if crate::server::deliver(env) && redraw {
+        // Invalidation queues WM_PAINT. An immediate handoff here can let
+        // BeginPaint validate the region before win32u sends a synchronous
+        // redraw, so UpdateWindow returns while painting is still in progress.
+        env.sys.note_queued_notification();
+    }
     env.cpu.write(request, &fixed).map_err(fault)?;
     // As ntdll.so: a request that takes no reply data leaves the pointer
     // unset, so it is touched only when data came back.

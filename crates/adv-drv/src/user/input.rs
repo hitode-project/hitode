@@ -27,26 +27,66 @@ const SEND_HARDWARE_INPUT: u32 = 26;
 /// extensions.
 #[derive(Default)]
 pub(super) struct Presentation {
-    candidate: Cell<Option<(u32, (i32, i32))>>,
-    last: Cell<Option<(u32, (i32, i32))>>,
+    candidate: Cell<Option<Frame>>,
+    last: Cell<Option<Frame>>,
     front: Cell<Option<(u32, u32)>>,
     shared_with_gdi: Cell<bool>,
 }
 
+#[derive(Clone, Copy)]
+struct Frame {
+    hwnd: u32,
+    origin: (i32, i32),
+    /// A stretched presentation maps back-buffer pixels to client pixels.
+    scale: Option<[(i32, u32); 2]>,
+}
+
+impl Frame {
+    fn screen_point(self, x: i32, y: i32) -> (i32, i32) {
+        let map = |p: i32, (client, buffer): (i32, u32)| {
+            (i64::from(p) * i64::from(client)).div_euclid(i64::from(buffer)) as i32
+        };
+        let (x, y) = match self.scale {
+            Some([sx, sy]) => (map(x, sx), map(y, sy)),
+            None => (x, y),
+        };
+        (self.origin.0 + x, self.origin.1 + y)
+    }
+}
+
 /// Associate the next presentation with this window and its screen origin.
 pub fn prepare(ext: &Ext, hwnd: u32, origin: (i32, i32)) {
-    ext.get::<Presentation>()
-        .candidate
-        .set(Some((hwnd, origin)));
+    ext.get::<Presentation>().candidate.set(Some(Frame {
+        hwnd,
+        origin,
+        scale: None,
+    }));
 }
 
 /// Associate a submitted front frame with its window (WINE-GFX-10).
 pub fn front_frame(ext: &Ext, hwnd: u32, source: u32) {
+    submit_front(ext, hwnd, source, None);
+}
+
+/// A D3D9 front fills the client even when its back buffer has a different size.
+pub fn scaled_front_frame(ext: &Ext, hwnd: u32, source: u32, size: (u32, u32)) {
+    submit_front(ext, hwnd, source, Some(size));
+}
+
+fn submit_front(ext: &Ext, hwnd: u32, source: u32, size: Option<(u32, u32)>) {
     let Some((origin, _)) = super::client_geometry(ext, hwnd) else {
         front_released(ext, source);
         return;
     };
-    prepare(ext, hwnd, origin);
+    let scale = size.and_then(|(w, h)| {
+        let [l, t, r, b] = window(ext, hwnd)?.client;
+        (r > l && b > t).then_some([(r - l, w), (b - t, h)])
+    });
+    ext.get::<Presentation>().candidate.set(Some(Frame {
+        hwnd,
+        origin,
+        scale,
+    }));
     ext.get::<Presentation>().shared_with_gdi.set(false);
     ext.get::<Presentation>()
         .front
@@ -207,7 +247,7 @@ pub(super) fn init(env: &mut Env<'_>) -> Result<(), String> {
 
 /// The window the last frame presented, if it still exists.
 pub fn presented_window(ext: &Ext) -> Option<u32> {
-    let (hwnd, _) = ext.get::<Presentation>().last.get()?;
+    let hwnd = ext.get::<Presentation>().last.get()?.hwnd;
     window(ext, hwnd).map(|_| hwnd)
 }
 
@@ -215,8 +255,12 @@ pub fn presented_window(ext: &Ext) -> Option<u32> {
 /// frame, if it still exists, and the frame's screen origin.
 pub(super) fn frame_window(ext: &Ext) -> Option<(u32, (i32, i32))> {
     let presentation = ext.get::<Presentation>();
-    let (hwnd, origin) = presentation.candidate.get().or(presentation.last.get())?;
-    window(ext, hwnd).map(|_| (hwnd, origin))
+    let frame = presentation.candidate.get().or(presentation.last.get())?;
+    window(ext, frame.hwnd).map(|_| (frame.hwnd, frame.origin))
+}
+
+pub(super) fn screen_point(ext: &Ext, x: i32, y: i32) -> Option<(i32, i32)> {
+    Some(ext.get::<Presentation>().last.get()?.screen_point(x, y))
 }
 
 /// The screen origin used by the last presented client frame.
@@ -224,7 +268,7 @@ pub(super) fn presented_origin(ext: &Ext) -> Option<(i32, i32)> {
     ext.get::<Presentation>()
         .last
         .get()
-        .map(|(_, origin)| origin)
+        .map(|frame| frame.origin)
 }
 
 /// Run `job` on the guest thread that owns `hwnd`, when it next looks at
@@ -397,9 +441,10 @@ pub fn post_queued(
     wparam: u32,
     lparam: u32,
 ) -> Result<bool, String> {
-    let Some((hwnd, (left, top))) = ext.get::<Presentation>().last.get() else {
+    let Some(frame) = ext.get::<Presentation>().last.get() else {
         return Ok(false);
     };
+    let hwnd = frame.hwnd;
     let held = &mut ext.get_or_default::<Held>().0;
     match message {
         0x100 | 0x104 => drop(held.insert(wparam & 0xff)),
@@ -439,17 +484,17 @@ pub fn post_queued(
             };
             // wineserver gives a mouse message to the window it names while
             // that is visible.
-            let (hwnd, (left, top)) = match pointer {
+            let x = i32::from(lparam as u16 as i16);
+            let y = i32::from((lparam >> 16) as u16 as i16);
+            let (hwnd, (x, y)) = match pointer {
                 Pointer::Window(plane) => {
                     let Some(shown) = super::surface::plane(ext, plane) else {
                         return Ok(false);
                     };
-                    (plane, (shown[0], shown[1]))
+                    (plane, (shown[0] + x, shown[1] + y))
                 }
-                _ => (hwnd, (left, top)),
+                _ => (hwnd, frame.screen_point(x, y)),
             };
-            let x = left + i32::from(lparam as u16 as i16);
-            let y = top + i32::from((lparam >> 16) as u16 as i16);
             let mask = if message == 0x200 {
                 QS_MOUSEMOVE
             } else {
@@ -592,6 +637,16 @@ mod tests {
             (input.hwnd, input.words[1], input.words[2]),
             (3, 958 + 125, 600 + 72)
         );
+
+        // A windowed flip fills the same client with a smaller back buffer.
+        scaled_front_frame(&ext, 3, 7, (1280, 720));
+        assert_eq!(screen_point(&ext, 640, 360), Some((125 + 640, 72 + 360)));
+        presented(&ext);
+        post(&mut ext, Pointer::Screen, 0x200, 0, 360 << 16 | 640).unwrap();
+        let Some(Event::Input(input)) = ext.get::<Queues>().0[&1].events.back() else {
+            panic!("no mouse input queued");
+        };
+        assert_eq!((input.words[1], input.words[2]), (125 + 960, 72 + 540));
     }
 
     // spec: HOST-LIFE-1

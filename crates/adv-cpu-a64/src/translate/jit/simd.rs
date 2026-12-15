@@ -2900,21 +2900,13 @@ impl Translator<'_> {
     }
 
     /// Before the cache loads MMX register `n`, while x16 and x17 are free:
-    /// refreshes the x87 alias for Tier-1 and refuses inadmissible worker
-    /// state. A merge may count a
-    /// loaded register dirty, and publishing sets that exponent.
+    /// refreshes the x87 alias before a read. A split block cannot return
+    /// to the owner to load a register with a non-MMX exponent.
     fn mmx_aliased(&mut self, n: u8) {
         self.aliased |= 1 << n;
         self.cpu();
         self.commit_pairs(1 << n);
-        let mut owner_alias = self.tier1;
-        #[cfg(native)]
-        {
-            owner_alias |= self
-                .computation_facts
-                .is_some_and(|facts| facts.scope_access.is_some() || facts.scope_mmx != 0);
-        }
-        if owner_alias {
+        if self.tier1 || self.computation {
             crate::facts::refresh_mmx_slot(self.asm, n);
             return;
         }

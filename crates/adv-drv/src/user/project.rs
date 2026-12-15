@@ -45,6 +45,7 @@ const WM_VSCROLL: u32 = 0x115;
 const WM_INITMENU: u32 = 0x116;
 const WM_INITMENUPOPUP: u32 = 0x117;
 const MN_GETHMENU: u32 = 0x1e1;
+const SC_CLOSE: u32 = 0xf060;
 const SC_RESTORE: u32 = 0xf120;
 const BM_GETCHECK: u32 = 0xf0;
 const BM_CLICK: u32 = 0xf5;
@@ -625,8 +626,7 @@ fn window_view(info: &Info) -> WindowView {
 /// The deepest visible window under a point of the presented frame.
 pub fn window_at(ext: &Ext, x: i32, y: i32) -> Option<WindowView> {
     let mut hwnd = input::presented_window(ext)?;
-    let (left, top) = info(ext, hwnd)?.origin;
-    let (x, y) = (x + left, y + top);
+    let (x, y) = input::screen_point(ext, x, y)?;
     loop {
         let child = windows(ext)
             .filter(|info| info.parent == hwnd && info.visible())
@@ -1048,8 +1048,13 @@ pub(super) fn close_when_ready(ext: &mut Ext) {
                     .is_some_and(|w| w.visible && w.parent == 0 && w.style & WS_CHILD == 0)
             })
     });
+    // Let the guest handle its close button before DefWindowProc sends WM_CLOSE.
     if let Some(hwnd) = target
-        && deliver(ext, hwnd, vec![Message::Post(hwnd, WM_CLOSE, 0, 0)])
+        && deliver(
+            ext,
+            hwnd,
+            vec![Message::Post(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)],
+        )
     {
         projection(ext).close_pending = false;
     }

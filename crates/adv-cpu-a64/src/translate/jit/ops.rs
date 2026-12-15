@@ -2040,7 +2040,8 @@ impl Translator<'_> {
         // AF needs left ^ right; no site follows, so the old recipe's
         // temporaries are free.
         let mixed = self.out.any(FlagSet::AF).then(|| {
-            let mixed = loaded.map_or_else(|| self.take_temp(), |t| 1 - t);
+            // take_temp can canonicalize both live temporaries and invert ADC's carry.
+            let mixed = loaded.map_or(0, |t| 1 - t);
             self.emit(eor(W, temp(mixed), left, right, Lsl, 0));
             mixed
         });

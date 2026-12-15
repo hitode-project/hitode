@@ -23,6 +23,8 @@ pub enum Integer {
     Xchg(Src, u8),
     CompareExchange8(Mem),
     Cbw,
+    AdjustBase(M, u8),
+    DecimalAdjust(M),
     Bswap(u8),
     /// `mul` or `imul` (true) of EAX into EDX:EAX.
     Multiply(Src, bool),
@@ -102,6 +104,9 @@ impl Integer {
             Integer::Xchg(dst, _) => (F::NONE, F::NONE, mem(dst)),
             Integer::CompareExchange8(..) => (F::NONE, F::ZF, true),
             Integer::Bswap(_) | Integer::Cbw => (F::NONE, F::NONE, false),
+            Integer::AdjustBase(..) => (F::NONE, F::PF.or(F::ZF).or(F::SF), false),
+            Integer::DecimalAdjust(M::Aaa | M::Aas) => (F::AF, F::AF.or(F::CF), false),
+            Integer::DecimalAdjust(_) => (F::AF.or(F::CF), F::ALL.minus(F::OF), false),
             Integer::Multiply(src, _) => (F::NONE, F::CF.or(F::OF), mem(src)),
             // The helper reads every flag.
             Integer::Divide(..) => (F::NONE, F::NONE, true),

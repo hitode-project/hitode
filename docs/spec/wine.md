@@ -442,6 +442,10 @@ A DIB is identified by its bits, stride, depth and rectangle origin, so every re
 **Rule**: A server wakeup MUST reach a waiting thread's context after every server run. A user APC queued to an alertable waiter MUST run on that thread before its wait returns.
 **Verification**: Test
 
+A `redraw_window` wake queues painting without forcing a context switch
+(PROC-MACH-5). This lets win32u request synchronous painting while the update
+region is still pending. Invalidation alone does not wait for painting.
+
 ### WINE-THR-3 Suspension
 
 **Rule**: Suspending a thread MUST stop its context before the caller next runs. Resuming it to a zero count MUST let it run. A suspend wait MUST NOT consume or lose a concurrent server select wake-up.
@@ -567,7 +571,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
-Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
+Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.
@@ -898,7 +902,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-AUD-8 Native wave output
 
-**Rule**: Native PCM and float wave output MUST consume queued headers on device time through the session mixer. Pausing, restarting, resetting and breaking loops MUST preserve Wine 11's header flags, ordering and positions. The wave mapper's preferred device MUST be the one device counted.
+**Rule**: Native PCM and float wave output MUST consume headers on device time through the session mixer and retain pending samples during mixer backpressure. Pausing, restarting, resetting and breaking loops MUST preserve Wine 11's header flags, ordering and positions. The wave mapper's preferred device MUST be the one device counted.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 

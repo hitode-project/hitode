@@ -4011,6 +4011,31 @@ mod tests {
         assert_eq!(cpu.x87.regs[1].sign_exponent(), 0xffff);
         assert_eq!(cpu.x87.regs[6].sign_exponent(), 0x3fff);
         assert_eq!(cpu.x87.regs[7].sign_exponent(), 0x3fff);
+
+        // A block must also finish when no optimized version accepts its entry.
+        reset(executor.memory_mut());
+        let mut blocks = stopped_blocks(&executor, &native, &start, 1);
+        blocks.code.optimized = None;
+        let mut drained = Drained::default();
+        blocks.run_block(
+            0,
+            0,
+            &mut Runtime::new(std::ptr::null_mut(), blocks.entry.window),
+            &mut ExecuteScratch::default(),
+            &blocks.signals,
+            &mut drained,
+        );
+        let (prefix, _) = blocks.finish(1, drained);
+        assert_eq!(prefix.retired, u64::from(blocks.size) * 13);
+        let bytes = blocks.size as usize * 4;
+        assert_eq!(
+            executor.memory().read(DST, bytes).unwrap(),
+            &expected[..bytes]
+        );
+        assert_eq!(
+            prefix.context.unwrap().cpu().x87.regs[7].sign_exponent(),
+            0x3fff
+        );
     }
 
     // spec: A64-OPT-1 A64-TR-9
