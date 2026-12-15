@@ -123,6 +123,7 @@ Comparing against the last publication keeps every slot's damage history complet
 
 **Rule**: DirectSound and waveOut MUST share mixing and playback time. Stable PCM views, generations, and retirement acknowledgments MUST prevent reads from retired or reused storage.
 With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and a stopped or ended buffer's cursors MUST match.
+A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
 **Verification**: Test
 
 ### DEV-AUDIO-2 Control delivery

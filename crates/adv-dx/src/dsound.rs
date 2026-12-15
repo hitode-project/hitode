@@ -472,6 +472,20 @@ impl Buffer {
                 0
             }
     }
+    /// Whether a playing one-shot buffer has played out by device time `now`:
+    /// once the mixer's end for this generation reached the device, so status
+    /// and cursors agree, or by the front's prediction until the mixer has
+    /// published the generation.
+    fn finished(&self, now: u64) -> bool {
+        if self.looping || self.len == 0 {
+            return false;
+        }
+        self.voice
+            .as_ref()
+            .filter(|_| self.playback_clock.uses_device_time())
+            .and_then(|voice| voice.ended(now, self.generation))
+            .unwrap_or_else(|| self.progress(now) >= u64::from(self.len))
+    }
     /// Whether the play cursor moves in 10 ms mixer blocks (matching Windows
     /// DirectSound): a live looping buffer of at least 200 ms, so full-ring
     /// writers such as Wine's DSoundRender see zero free space between ticks
@@ -517,9 +531,7 @@ impl Buffer {
                 play,
                 if device_connected {
                     write
-                } else if !self.playing
-                    || (!self.looping && self.progress(now) >= u64::from(self.len))
-                {
+                } else if !self.playing || self.finished(now) {
                     play
                 } else {
                     self.staged_lead(play, 0)
@@ -2141,12 +2153,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     .spatial
                     .map_or(buf.frequency, |source| source.applied.frequency),
                 _ => {
-                    u32::from(
-                        buf.playing
-                            && (buf.len == 0
-                                || buf.looping
-                                || buf.progress(now) < u64::from(buf.len)),
-                    ) | if buf.playing && buf.looping { 4 } else { 0 }
+                    u32::from(buf.playing && !buf.finished(now))
+                        | if buf.playing && buf.looping { 4 } else { 0 }
                         | if buf.acquired { 0x10 } else { 0 }
                 }
             };
@@ -2256,7 +2264,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
         "Play" => {
             buf.acquired |= buf.flags & LOC_DEFER != 0;
-            let ended = !buf.looping && buf.len != 0 && buf.progress(now) >= u64::from(buf.len);
+            let ended = buf.finished(now);
             let starting = !buf.playing || ended;
             let generation = if starting {
                 buf.generation.wrapping_add(1)
@@ -2992,11 +3000,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             .buffer
             .as_mut()
             .unwrap();
-        if buffer.playing
-            && !buffer.looping
-            && buffer.len != 0
-            && buffer.progress(now) >= u64::from(buffer.len)
-        {
+        if buffer.playing && buffer.finished(now) {
             buffer.playing = false;
             buffer.base = 0;
         }

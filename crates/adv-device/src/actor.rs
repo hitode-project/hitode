@@ -118,6 +118,51 @@ impl RingState {
         (epoch == generation).then_some(write)
     }
 
+    /// Whether a one-shot ring of `generation` has played out by device time
+    /// `now`: its position passed the end, or the mixer stopped at the end and
+    /// that end has reached the device. `None` until the mixer publishes that
+    /// generation.
+    pub fn ended(&self, now: u64, generation: u64) -> Option<bool> {
+        let (epoch, bytes, align, phase_q32, playing, looping, pts_ns, frequency) = loop {
+            let sequence = self.sequence.load(Ordering::Acquire);
+            if sequence & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snapshot = (
+                self.generation.load(Ordering::Relaxed),
+                self.bytes.load(Ordering::Relaxed),
+                self.align.load(Ordering::Relaxed),
+                self.phase_q32.load(Ordering::Relaxed),
+                self.playing.load(Ordering::Relaxed),
+                self.looping.load(Ordering::Relaxed),
+                self.pts_ns.load(Ordering::Relaxed),
+                self.frequency.load(Ordering::Relaxed),
+            );
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.sequence.load(Ordering::Relaxed) == sequence {
+                break snapshot;
+            }
+        };
+        if epoch != generation {
+            return None;
+        }
+        if looping || bytes == 0 {
+            return Some(false);
+        }
+        let now_ns = i128::from(now) * 1_000;
+        let frame = if playing {
+            let delta_q32 = (((now_ns - i128::from(pts_ns)) * i128::from(frequency)) << 32)
+                .div_euclid(1_000_000_000);
+            (i128::from(phase_q32) + delta_q32).div_euclid(1i128 << 32)
+        } else if now_ns < i128::from(pts_ns) {
+            return Some(false);
+        } else {
+            i128::from(phase_q32 >> 32)
+        };
+        Some(frame * i128::from(align.max(1)) >= i128::from(bytes))
+    }
+
     pub fn cursor(&self, now: u64, generation: u64) -> Option<u32> {
         self.cursors_at(now, now, generation).map(|(play, _)| play)
     }
