@@ -5,6 +5,7 @@ use crate::{
     clock::PlaybackClock,
     mixer::{PcmBlock, PcmMetrics},
     owned::OwnedVoice,
+    position::{Anchor, PositionMap},
     resample::Converter,
     ring::{RingConfig, RingVoice},
 };
@@ -103,37 +104,6 @@ const FRONTIER_FRAME_BITS: u32 = 48;
 const FRONTIER_FRAME_MASK: u64 = (1 << FRONTIER_FRAME_BITS) - 1;
 const FRONTIER_TAG_MASK: u64 = (1 << (63 - FRONTIER_FRAME_BITS)) - 1;
 
-/// Segments a ring's position map holds: one per mixed block covers more
-/// than the longest output delay while the rate changes every block.
-const MAP_SEGMENTS: usize = 64;
-
-/// A stretch of a ring's position map with one rate, play state, epoch and
-/// generation. Its end anchor is the source phase mixing reached at `end_ns`.
-#[derive(Default)]
-struct Segment {
-    generation: AtomicU64,
-    publish_epoch: AtomicU64,
-    start_ns: AtomicU64,
-    start_phase_q32: AtomicU64,
-    end_ns: AtomicU64,
-    phase_q32: AtomicU64,
-    frequency: AtomicU32,
-    playing: AtomicBool,
-}
-
-/// A segment as one evaluation reads it.
-#[derive(Clone, Copy, Default)]
-struct Anchor {
-    generation: u64,
-    publish_epoch: u64,
-    start_ns: u64,
-    start_phase_q32: u64,
-    pts_ns: u64,
-    phase_q32: u64,
-    frequency: u32,
-    playing: bool,
-}
-
 pub struct RingState {
     sequence: AtomicU64,
     write_position: AtomicU64,
@@ -142,9 +112,7 @@ pub struct RingState {
     align: AtomicU32,
     looping: AtomicBool,
     generation: AtomicU64,
-    /// Segments ever opened; the latest is `segments[(opened - 1) % MAP_SEGMENTS]`.
-    opened: AtomicU64,
-    segments: [Segment; MAP_SEGMENTS],
+    map: PositionMap,
     /// An exact ring's write frontier: [`FRONTIER_SET`], the low
     /// [`FRONTIER_TAG_BITS`] of its generation, then the source frame the
     /// client has written up to. Zero for rings that play what they hold.
@@ -160,8 +128,7 @@ impl Default for RingState {
             align: AtomicU32::new(0),
             looping: AtomicBool::new(false),
             generation: AtomicU64::new(0),
-            opened: AtomicU64::new(0),
-            segments: std::array::from_fn(|_| Segment::default()),
+            map: PositionMap::default(),
             frontier: AtomicU64::new(0),
         }
     }
@@ -169,100 +136,7 @@ impl Default for RingState {
 impl RingState {
     /// Run `read` until no publication overlapped it.
     fn snapshot<T>(&self, read: impl Fn() -> T) -> T {
-        loop {
-            let sequence = self.sequence.load(Ordering::Acquire);
-            if sequence & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let value = read();
-            std::sync::atomic::fence(Ordering::Acquire);
-            if self.sequence.load(Ordering::Relaxed) == sequence {
-                return value;
-            }
-        }
-    }
-    fn segment(&self, index: u64) -> Anchor {
-        let segment = &self.segments[(index % MAP_SEGMENTS as u64) as usize];
-        Anchor {
-            generation: segment.generation.load(Ordering::Relaxed),
-            publish_epoch: segment.publish_epoch.load(Ordering::Relaxed),
-            start_ns: segment.start_ns.load(Ordering::Relaxed),
-            start_phase_q32: segment.start_phase_q32.load(Ordering::Relaxed),
-            pts_ns: segment.end_ns.load(Ordering::Relaxed),
-            phase_q32: segment.phase_q32.load(Ordering::Relaxed),
-            frequency: segment.frequency.load(Ordering::Relaxed),
-            playing: segment.playing.load(Ordering::Relaxed),
-        }
-    }
-    /// The latest segment, and the segment of its epoch that device time
-    /// `at_ns` falls in, or the earliest of those still held. Earlier epochs
-    /// do not count: until a start, seek or stop is heard, its position holds
-    /// where the command put it.
-    fn anchors(&self, at_ns: i128) -> (Anchor, Anchor) {
-        let opened = self.opened.load(Ordering::Relaxed);
-        if opened == 0 {
-            return (Anchor::default(), Anchor::default());
-        }
-        let latest = self.segment(opened - 1);
-        let mut chosen = latest;
-        for index in (opened.saturating_sub(MAP_SEGMENTS as u64)..opened - 1).rev() {
-            if i128::from(chosen.start_ns) <= at_ns {
-                break;
-            }
-            let earlier = self.segment(index);
-            if earlier.generation != latest.generation
-                || earlier.publish_epoch != latest.publish_epoch
-            {
-                break;
-            }
-            chosen = earlier;
-        }
-        (latest, chosen)
-    }
-    /// Writer only, inside the sequence: move the latest segment's end anchor,
-    /// or open a segment at `start_ns` where rate, play state, epoch or
-    /// generation changed.
-    fn extend(&self, anchor: Anchor, start_ns: u64) {
-        let opened = self.opened.load(Ordering::Relaxed);
-        let same = opened > 0 && {
-            let latest = self.segment(opened - 1);
-            latest.generation == anchor.generation
-                && latest.publish_epoch == anchor.publish_epoch
-                && latest.frequency == anchor.frequency
-                && latest.playing == anchor.playing
-        };
-        let index = if same {
-            opened - 1
-        } else {
-            self.opened.store(opened + 1, Ordering::Relaxed);
-            opened
-        };
-        let segment = &self.segments[(index % MAP_SEGMENTS as u64) as usize];
-        if !same {
-            segment
-                .generation
-                .store(anchor.generation, Ordering::Relaxed);
-            segment
-                .publish_epoch
-                .store(anchor.publish_epoch, Ordering::Relaxed);
-            segment.start_ns.store(start_ns, Ordering::Relaxed);
-            segment
-                .start_phase_q32
-                .store(anchor.start_phase_q32, Ordering::Relaxed);
-            segment.frequency.store(anchor.frequency, Ordering::Relaxed);
-            segment.playing.store(anchor.playing, Ordering::Relaxed);
-        }
-        segment.end_ns.store(anchor.pts_ns, Ordering::Relaxed);
-        segment.phase_q32.store(anchor.phase_q32, Ordering::Relaxed);
-    }
-    /// The latest end anchor of `generation`, if the mixer published it.
-    fn last_end_ns(&self, generation: u64) -> Option<u64> {
-        let opened = self.opened.load(Ordering::Relaxed);
-        (opened > 0)
-            .then(|| self.segment(opened - 1))
-            .filter(|latest| latest.generation == generation)
-            .map(|latest| latest.pts_ns)
+        crate::position::snapshot(&self.sequence, read)
     }
     /// Publish that the client of an exact ring, such as a WASAPI render
     /// stream, has written up to absolute source frame `frame` for playback
@@ -317,7 +191,7 @@ impl RingState {
                 self.bytes.load(Ordering::Relaxed),
                 self.align.load(Ordering::Relaxed),
                 self.looping.load(Ordering::Relaxed),
-                self.anchors(now_ns),
+                self.map.anchors(now_ns),
             )
         });
         if epoch != generation {
@@ -361,7 +235,7 @@ impl RingState {
                     self.write_position.load(Ordering::Relaxed),
                     self.minimum_position.load(Ordering::Relaxed),
                     self.looping.load(Ordering::Relaxed),
-                    self.anchors(i128::from(play_now) * 1_000),
+                    self.map.anchors(i128::from(play_now) * 1_000),
                 )
             });
         if epoch != generation {
@@ -1633,7 +1507,7 @@ impl Engine {
                         } else if was_playing {
                             ((pts + played_frames as f64 * step) * 1_000.0).round() as u64
                         } else {
-                            state.last_end_ns(*generation).unwrap_or(start_ns)
+                            state.map.last_end_ns(*generation).unwrap_or(start_ns)
                         };
                         let state_pts = state_pts_ns / 1_000;
                         state.sequence.fetch_add(1, Ordering::AcqRel);
@@ -1650,14 +1524,14 @@ impl Engine {
                         };
                         if was_playing && !playing {
                             // Playing up to where it stopped, then stopped.
-                            state.extend(
+                            state.map.extend(
                                 Anchor {
                                     playing: true,
                                     ..anchor
                                 },
                                 start_ns,
                             );
-                            state.extend(
+                            state.map.extend(
                                 Anchor {
                                     start_phase_q32: anchor.phase_q32,
                                     ..anchor
@@ -1665,7 +1539,7 @@ impl Engine {
                                 state_pts_ns,
                             );
                         } else {
-                            state.extend(anchor, start_ns);
+                            state.map.extend(anchor, start_ns);
                         }
                         state
                             .write_position
