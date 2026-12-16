@@ -150,6 +150,22 @@ fn build_program(
     if stage_arguments || (second && fixed != 0) || legacy.is_some() {
         s = s.replace("switch a {case 0u:{return diffuse;}case 1u:{return current;}default:{return texel;}}", "var v=texel;switch (a&15u) {case 0u:{v=diffuse;}case 1u:{v=current;}case 3u:{v=bitcast<vec4<f32>>(draw_parameters.values[36]);}default:{}}if (a&32u)!=0u {v=vec4<f32>(v.a);}if (a&16u)!=0u {v=vec4<f32>(1.0)-v;}return v;");
     }
+    // Keep the compact single-stage shader and its pipeline cache key unchanged.
+    if ps.is_none() && legacy.is_none() && (stage_arguments || second) {
+        s.push_str(
+            r#"
+fn adv_apply_stage(op: u32, args: u32, current: vec4<f32>, diffuse: vec4<f32>, texel: vec4<f32>) -> vec4<f32> {
+    let a1 = adv_argument(args & 255u, diffuse, current, texel);
+    let a2 = adv_argument(args >> 8u, diffuse, current, texel);
+    switch op {
+        case 12u: { return mix(a2, a1, diffuse.a); }
+        case 13u: { return mix(a2, a1, texel.a); }
+        default: { return adv_stage(op, a1, a2, current); }
+    }
+}
+"#,
+        );
+    }
     if legacy.is_some() {
         // Keep the addressing helper shared. The taps below specialize the
         // resource per binding, as the portable border path does.
@@ -446,11 +462,11 @@ fn build_program(
     } else {
         s.push_str("var texel=ps_sample_0(input.t0,0u);if draw_parameters.values[2].x!=0u {texel.a=1.0;}\nlet rgb=adv_combine(draw_parameters.values[1].x,input.c0,texel).rgb;let alpha=adv_combine(draw_parameters.values[1].y,input.c0,texel).a;var color=vec4<f32>(rgb,alpha);\n");
         if stage_arguments {
-            s.push_str("{let stage=draw_parameters.values[37];let rgb=adv_stage(stage.x,adv_argument(stage.y&255u,input.c0,input.c0,texel),adv_argument(stage.y>>8u,input.c0,input.c0,texel),input.c0).rgb;let alpha=adv_stage(stage.z,adv_argument(stage.w&255u,input.c0,input.c0,texel),adv_argument(stage.w>>8u,input.c0,input.c0,texel),input.c0).a;color=vec4<f32>(rgb,alpha);if stage.x==1u {color=input.c0;}}\n");
+            s.push_str("{let stage=draw_parameters.values[37];let rgb=adv_apply_stage(stage.x,stage.y,input.c0,input.c0,texel).rgb;let alpha=adv_apply_stage(stage.z,stage.w,input.c0,input.c0,texel).a;color=vec4<f32>(rgb,alpha);if stage.x==1u {color=input.c0;}}\n");
         }
         if second {
             // Stage one: operation, arguments and coordinate set as D3D values.
-            s.push_str("{let stage=draw_parameters.values[13];var coords=array<vec4<f32>,8>(input.t0,input.t1,input.t2,input.t3,input.t4,input.t5,input.t6,input.t7);let texel=ps_sample_1(coords[stage.w&7u],0u);\nlet rgb=adv_stage(stage.x,adv_argument(stage.y&255u,input.c0,color,texel),adv_argument(stage.y>>8u,input.c0,color,texel),color).rgb;\nlet alpha=adv_stage(stage.z&255u,adv_argument((stage.z>>8u)&255u,input.c0,color,texel),adv_argument(stage.z>>16u,input.c0,color,texel),color).a;color=vec4<f32>(rgb,alpha);}\n");
+            s.push_str("{let stage=draw_parameters.values[13];var coords=array<vec4<f32>,8>(input.t0,input.t1,input.t2,input.t3,input.t4,input.t5,input.t6,input.t7);let texel=ps_sample_1(coords[stage.w&7u],0u);\nlet rgb=adv_apply_stage(stage.x,stage.y,color,input.c0,texel).rgb;\nlet alpha=adv_apply_stage(stage.z&255u,stage.z>>8u,color,input.c0,texel).a;color=vec4<f32>(rgb,alpha);}\n");
         }
     }
     if specular {

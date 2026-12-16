@@ -165,7 +165,7 @@ pub(in crate::d3d9) fn stage(
         let valid = match kind {
             1 | 4 => match value {
                 1 => true,
-                2..=7 | 10 if stage == 1 => true,
+                2..=7 | 10 | 12 | 13 if stage == 1 => true,
                 2..=26 => return Err(UNAVAILABLE),
                 _ => false,
             },
@@ -190,7 +190,7 @@ pub(in crate::d3d9) fn stage(
     // unavailable rather than invalid, so callers see them reported.
     let valid = match kind {
         1 | 4 => match value {
-            1..=7 | 10 => true,
+            1..=7 | 10 | 12 | 13 => true,
             8..=26 => return Err(UNAVAILABLE),
             _ => false,
         },

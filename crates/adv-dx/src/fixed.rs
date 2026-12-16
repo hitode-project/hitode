@@ -15,8 +15,7 @@ mod vertex;
 pub(crate) use block::{Block, Members};
 pub(crate) use defaults::{defaults, material};
 pub(crate) use lower::{
-    Layout, LowerError, Lowered, Rules, STAGE_ARGUMENTS, compact_stage_ops, features, lower,
-    second_stage,
+    Layout, LowerError, Lowered, Rules, STAGE_ARGUMENTS, features, lower, second_stage,
 };
 pub(crate) use registers::{Render, Sampler, Stage, StateMap};
 pub(crate) use vertex::{HELPERS, Input, VertexProgram, inputs};

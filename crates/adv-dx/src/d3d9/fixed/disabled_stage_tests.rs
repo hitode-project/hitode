@@ -115,7 +115,15 @@ mod disabled_stage_tests {
             second_stage(&current(env, pointer).unwrap(), [true, true]).map_err(|e| e.code)
         };
         assert_eq!(second(&env), Ok(None));
-        for op in [2, 3, 4, 7, 10] {
+        for op in [12, 13] {
+            for kind in [1, 4] {
+                assert_eq!(set_stage(&mut env, this, 0, kind, op), 0);
+            }
+            assert!(programmable::active(&env, pointer));
+        }
+        assert_eq!(set_stage(&mut env, this, 0, 1, 4), 0);
+        assert_eq!(set_stage(&mut env, this, 0, 4, 2), 0);
+        for op in [2, 3, 4, 7, 12, 13, 10] {
             assert_eq!(set_stage(&mut env, this, 1, 1, op), 0);
             assert_eq!(set_stage(&mut env, this, 1, 4, op), 0);
             assert_eq!(set_stage(&mut env, this, 2, 1, op), UNAVAILABLE);

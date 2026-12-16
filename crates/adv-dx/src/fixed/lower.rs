@@ -169,7 +169,7 @@ pub(crate) fn second_stage(
     ]))
 }
 
-pub(crate) fn compact_stage_ops(f: &State, rules: Rules) -> Option<(TextureOp, TextureOp)> {
+fn compact_stage_ops(f: &State, rules: Rules) -> Option<(TextureOp, TextureOp)> {
     Some((
         combine(
             rules.texture_op(f.stage[&Stage::ColorOp]),
