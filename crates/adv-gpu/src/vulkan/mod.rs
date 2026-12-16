@@ -2,6 +2,9 @@
 //! behind reference-counted handles. Android presentable images import GPU and
 //! composer-only AHardwareBuffers; submission transfers ownership to FOREIGN
 //! and exchanges sync fds through pooled binary semaphores.
+//! Android starts device and host-visible blocks at 32 and 8 MiB and grows
+//! them up to 128 and 64 MiB. On allocation pressure the queue releases all
+//! completed submissions before one retry, without waiting for in-flight work.
 
 use ash::vk;
 use gpu_allocator::MemoryLocation;
@@ -262,7 +265,7 @@ impl Context {
         if self.timeline_semaphore == vk::Semaphore::null() {
             return Ok(None);
         }
-        let completed = self.result(unsafe {
+        let completed = self.result("semaphore counter", unsafe {
             if self.api >= vk::API_VERSION_1_2 {
                 self.device
                     .get_semaphore_counter_value(self.timeline_semaphore)
@@ -274,10 +277,7 @@ impl Context {
         self.completed.fetch_max(completed, Ordering::Release);
         Ok(Some(completed))
     }
-    fn result<T>(&self, result: std::result::Result<T, vk::Result>) -> Result<T> {
-        self.result_in(result, "")
-    }
-    fn result_in<T>(&self, result: std::result::Result<T, vk::Result>, op: &str) -> Result<T> {
+    fn result<T>(&self, op: &str, result: std::result::Result<T, vk::Result>) -> Result<T> {
         result.map_err(|error| {
             if error == vk::Result::ERROR_DEVICE_LOST {
                 self.lost.store(true, Ordering::Relaxed);
@@ -478,10 +478,7 @@ impl Context {
                     linear,
                     allocation_scheme: AllocationScheme::GpuAllocatorManaged,
                 })
-                .map_err(|error| match error {
-                    gpu_allocator::AllocationError::OutOfMemory => Error::OutOfMemory,
-                    _ => Error::Unavailable(format!("memory allocation: {error}")),
-                })?;
+                .map_err(|error| allocation_error(error, linear, requirements.size))?;
             // A successful suballocation adds at most one block. Frees use the same lock.
             #[cfg(feature = "counters")]
             if allocator.capacity() > capacity {
@@ -490,9 +487,14 @@ impl Context {
             Ok(allocation)
         };
         match try_alloc(requirements) {
-            Err(Error::OutOfMemory) => {
-                // Drain any deferred retired allocations before reporting OOM.
-                self.reap(self.completed.load(Ordering::Acquire));
+            Err(Error::OutOfMemory(_)) => {
+                // Refresh fences or the timeline and release completed submissions
+                // before retrying. The allocator lock was dropped by try_alloc.
+                if let Some(queue) = self.queue.get().and_then(Weak::upgrade) {
+                    queue.poll_with_budget(None)?;
+                } else {
+                    self.reap(self.completed.load(Ordering::Acquire));
+                }
                 try_alloc(requirements)
             }
             other => other,
@@ -509,17 +511,32 @@ impl Context {
     }
 }
 
-fn vk_error(error: vk::Result) -> Error {
-    vk_error_at(error, "")
+fn allocation_error(error: gpu_allocator::AllocationError, linear: bool, bytes: u64) -> Error {
+    use gpu_allocator::AllocationError;
+    match error {
+        // The allocator also returns this before calling Vulkan for oversized requests.
+        AllocationError::OutOfMemory => {
+            let resource = if linear { "buffer" } else { "image" };
+            Error::OutOfMemory(Some(format!("{resource} allocation: {bytes}")))
+        }
+        // gpu-allocator 0.28 wraps host OOM in Internal at vkAllocateMemory.
+        AllocationError::Internal(message)
+            if message == "Unexpected error in vkAllocateMemory: ERROR_OUT_OF_HOST_MEMORY" =>
+        {
+            vk_error_at(vk::Result::ERROR_OUT_OF_HOST_MEMORY, "allocate memory")
+        }
+        _ => Error::Unavailable(format!("memory allocation: {error}")),
+    }
 }
 
 fn vk_error_at(error: vk::Result, op: &str) -> Error {
     match error {
         vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
-            Error::OutOfMemory
+            // Keep the call but omit resource labels from OOM reports.
+            let call = op.split(':').next().unwrap();
+            Error::OutOfMemory(Some(format!("Vulkan ({call}): {error:?}")))
         }
         vk::Result::ERROR_DEVICE_LOST => Error::DeviceLost(LOST.into()),
-        _ if op.is_empty() => Error::Unavailable(format!("Vulkan: {error:?}")),
         _ => Error::Unavailable(format!("Vulkan ({op}): {error:?}")),
     }
 }

@@ -191,7 +191,14 @@ impl Encoder {
         self.finish_blit();
         let (event, value) = match &mut self.timestamp_event {
             Some(barrier) => barrier,
-            slot => slot.insert((self.device.0.raw.newEvent().ok_or(Error::OutOfMemory)?, 0)),
+            slot => slot.insert((
+                self.device
+                    .0
+                    .raw
+                    .newEvent()
+                    .ok_or(Error::OutOfMemory(None))?,
+                0,
+            )),
         };
         *value += 1;
         // Stage-boundary samples can overlap across independent passes. A
@@ -1422,7 +1429,7 @@ impl Bindings {
                     encoder.encodedLength(),
                     MTLResourceOptions::StorageModeShared,
                 )
-                .ok_or(Error::OutOfMemory)?;
+                .ok_or(Error::OutOfMemory(None))?;
             unsafe { encoder.setArgumentBuffer_offset(Some(&arguments), 0) };
             for (id, &write) in layout.argument_writes.iter().enumerate() {
                 let mut usage = MTLResourceUsage::Read;

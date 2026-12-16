@@ -546,9 +546,13 @@ Input layout creation accepts either a vertex shader or a standalone DXBC input 
 Modern GPU bindings compact each stage's used registers. Metal binds constant
 buffers at their ring offsets, keeps storage images at index 95 and below,
 and places overflowing textures and buffers in a Tier 2 argument buffer.
-Vulkan uses cached sets when the heap indices exceed the push budget. Descriptor
-indexing provides the larger descriptor limits, and read-only storage buffers
+Vulkan uses cached sets when the heap indices exceed the push budget or a push
+layout exceeds `maxPushDescriptors`. Descriptor indexing provides the larger
+descriptor limits, and read-only storage buffers
 can share a packed window on devices without descriptor indexing.
+For compact shaders outside the bindless heap, Vulkan numbers descriptors
+consecutively after packing. Both stages, descriptor writes and dynamic offsets
+use the same pipeline-wide order.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 

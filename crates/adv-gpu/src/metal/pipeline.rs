@@ -361,7 +361,7 @@ impl Device {
                         .0
                         .raw
                         .newDepthStencilStateWithDescriptor(&d)
-                        .ok_or(Error::OutOfMemory)?;
+                        .ok_or(Error::OutOfMemory(None))?;
                     let mut pipelines = self.0.pipelines.lock().unwrap();
                     pipelines.depth.entry(depth_key).or_insert(raw).clone()
                 }

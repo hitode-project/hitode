@@ -68,7 +68,7 @@ impl Device {
             ));
         }
         let d = self.texture_descriptor(desc)?;
-        let raw = self.new_texture(&d).ok_or(Error::OutOfMemory)?;
+        let raw = self.new_texture(&d).ok_or(Error::OutOfMemory(None))?;
         Ok(self.wrap_image(raw, desc))
     }
     /// The texture descriptor for `desc`, after checking it against the caps.
@@ -197,7 +197,7 @@ impl Device {
                 desc.size as usize,
                 mode | MTLResourceOptions::HazardTrackingModeTracked,
             )
-            .ok_or(Error::OutOfMemory)?;
+            .ok_or(Error::OutOfMemory(None))?;
         raw.setLabel(Some(&NSString::from_str(desc.label)));
         Ok(crate::Buffer {
             inner: Buffer(
@@ -277,7 +277,7 @@ impl Device {
             .0
             .raw
             .newSamplerStateWithDescriptor(&d)
-            .ok_or(Error::OutOfMemory)?;
+            .ok_or(Error::OutOfMemory(None))?;
         let sampler = Sampler(Arc::new(raw));
         samplers.insert(*desc, sampler.clone());
         Ok(crate::Sampler { inner: sampler })

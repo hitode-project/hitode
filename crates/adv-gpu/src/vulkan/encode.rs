@@ -48,7 +48,7 @@ pub(super) struct Commands {
 }
 impl Commands {
     fn new(context: &Context) -> Result<Self> {
-        let pool = context.result(unsafe {
+        let pool = context.result("command pool", unsafe {
             context.device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(context.family),
                 None,
@@ -62,7 +62,7 @@ impl Commands {
     }
     fn next(&mut self, context: &Context) -> Result<vk::CommandBuffer> {
         if self.used == self.buffers.len() {
-            let buffer = context.result(unsafe {
+            let buffer = context.result("allocate command buffer", unsafe {
                 context.device.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(self.pool)
@@ -78,7 +78,7 @@ impl Commands {
     /// Returns every buffer to the initial state, keeping its memory.
     pub(super) fn reset(&mut self, context: &Context) -> Result<()> {
         self.used = 0;
-        context.result(unsafe {
+        context.result("reset command pool", unsafe {
             context
                 .device
                 .reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
@@ -233,7 +233,7 @@ impl Encoder {
             });
         }
         let buffer = self.pool.as_mut().unwrap().next(context)?;
-        context.result(unsafe {
+        context.result("begin command buffer", unsafe {
             context.device.begin_command_buffer(
                 buffer,
                 &vk::CommandBufferBeginInfo::default()
@@ -1025,7 +1025,7 @@ impl Encoder {
         }
         let subpasses = [subpass];
         let context = &self.shared.context;
-        let pass = context.result(unsafe {
+        let pass = context.result("render pass", unsafe {
             context.device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
                     .attachments(attachments)
@@ -1033,7 +1033,7 @@ impl Encoder {
                 None,
             )
         })?;
-        let framebuffer = match context.result(unsafe {
+        let framebuffer = match context.result("framebuffer", unsafe {
             context.device.create_framebuffer(
                 &vk::FramebufferCreateInfo::default()
                     .render_pass(pass)
@@ -1957,7 +1957,7 @@ impl Drop for RenderPass<'_> {
                         .cmd_reset_query_pool(preamble, pool, index, 1);
                 }
             }
-            if let Err(error) = self.encoder.shared.context.result(unsafe {
+            if let Err(error) = self.encoder.shared.context.result("end preamble", unsafe {
                 self.encoder
                     .shared
                     .context

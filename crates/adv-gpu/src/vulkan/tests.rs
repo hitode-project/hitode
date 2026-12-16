@@ -503,6 +503,33 @@ fn views_partial_clears_query_resets_and_resolves() {
     }
 }
 
+// spec: REPORT-FAIL-1 REPORT-FAIL-3
+#[test]
+fn allocation_failures_keep_the_vulkan_call_and_result_without_labels() {
+    for result in [
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    ] {
+        let error = vk_error_at(result, "graphics pipeline: label");
+        assert!(matches!(error, Error::OutOfMemory(_)));
+        assert_eq!(
+            error.to_string(),
+            format!("GPU out of memory: Vulkan (graphics pipeline): {result:?}")
+        );
+    }
+    let host = gpu_allocator::AllocationError::Internal(
+        "Unexpected error in vkAllocateMemory: ERROR_OUT_OF_HOST_MEMORY".into(),
+    );
+    assert_eq!(
+        allocation_error(host, true, 64),
+        vk_error_at(vk::Result::ERROR_OUT_OF_HOST_MEMORY, "allocate memory")
+    );
+    assert_eq!(
+        allocation_error(gpu_allocator::AllocationError::OutOfMemory, false, 4194304).to_string(),
+        "GPU out of memory: image allocation: 4194304"
+    );
+}
+
 #[test]
 fn ring_reservations_retire_in_order_and_loss_is_sticky() {
     let (device, mut queue) = gpu!(Modern::empty());
@@ -529,7 +556,7 @@ fn ring_reservations_retire_in_order_and_loss_is_sticky() {
     let error = device
         .inner
         .0
-        .result::<()>(Err(vk::Result::ERROR_DEVICE_LOST))
+        .result::<()>("queue submit", Err(vk::Result::ERROR_DEVICE_LOST))
         .unwrap_err();
     assert!(matches!(error, Error::DeviceLost(_)));
     assert!(device.lost().is_some());
@@ -540,6 +567,7 @@ fn ring_reservations_retire_in_order_and_loss_is_sticky() {
     ));
 }
 
+// spec: GFX-CAP-4
 #[test]
 fn binding_tiers_render_identical_pixels() {
     let mut results = Vec::new();
@@ -549,7 +577,7 @@ fn binding_tiers_render_identical_pixels() {
         (Modern::BINDLESS | Modern::PUSH_DESCRIPTORS, Modern::empty()),
     ]
     .into_iter()
-    .flat_map(|(disable, tier)| (0..3).map(move |source_kind| (disable, tier, source_kind)))
+    .flat_map(|(disable, tier)| (0..4).map(move |source_kind| (disable, tier, source_kind)))
     {
         let (device, mut queue) = gpu!(disable);
         // Devices without a tier compare the tiers they have.
@@ -584,7 +612,19 @@ fn binding_tiers_render_identical_pixels() {
         .validate(&module)
         .unwrap();
         let spirv = naga::back::spv::write_vec(&module, &info, &Default::default(), None).unwrap();
-        let source = if source_kind == 0 {
+        let compact = source_kind == 3;
+        let vertex_base = if compact { VERTEX_BINDING_BASES[3] } else { 0 };
+        let source = if compact {
+            let mut module = module;
+            for (_, global) in module.global_variables.iter_mut() {
+                if let Some(binding) = &mut global.binding
+                    && binding.group == 3
+                {
+                    binding.binding += vertex_base;
+                }
+            }
+            Source::CompactIr(Box::new(module))
+        } else if source_kind == 0 {
             Source::Wgsl(wgsl)
         } else if source_kind == 1 {
             Source::Ir(Box::new(module))
@@ -628,7 +668,7 @@ fn binding_tiers_render_identical_pixels() {
                     stages: Stages::FRAGMENT,
                 },
                 Binding {
-                    slot: 0,
+                    slot: vertex_base,
                     kind: BindingKind::StorageBuffer { writable: false },
                     stages: Stages::VERTEX,
                 },
@@ -656,10 +696,44 @@ fn binding_tiers_render_identical_pixels() {
         let extra: Vec<_> = desc
             .bindings
             .iter()
-            .map(|b| Binding { slot: 1, ..*b })
+            .map(|b| Binding {
+                slot: b.slot + 1,
+                ..*b
+            })
             .collect();
         desc.bindings.extend(extra);
+        if tier == Modern::PUSH_DESCRIPTORS && source_kind == 0 {
+            // A regular layout with sixteen texture/sampler pairs and four buffers.
+            let mut wide = desc.clone();
+            for slot in 2..16 {
+                wide.bindings
+                    .extend(desc.bindings[1..=2].iter().map(|b| Binding { slot, ..*b }));
+            }
+            let compiled = device.create_render_pipeline(&wide, None).unwrap();
+            assert_eq!(
+                compiled.inner.compiled.classic,
+                wide.bindings.len() as u32 > device.inner.0.max_push_descriptors
+            );
+        }
+        if compact && tier != Modern::BINDLESS {
+            // Warm the same shader entries with a different descriptor order.
+            let mut wider = desc.clone();
+            wider.bindings.push(Binding {
+                slot: 2,
+                ..desc.bindings[0]
+            });
+            device.create_render_pipeline(&wider, None).unwrap();
+        }
         let pipeline = device.create_render_pipeline(&desc, None).unwrap();
+        if compact && tier != Modern::BINDLESS {
+            let descriptors = &pipeline.inner.compiled.descriptors;
+            assert!(
+                descriptors
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &(number, _))| number == i as u32)
+            );
+        }
         let duplicate = device.create_render_pipeline(&desc, None).unwrap();
         let mut disabled = desc.clone();
         disabled.colors[0].write_mask = 0;
@@ -781,13 +855,13 @@ fn binding_tiers_render_identical_pixels() {
             render.bind(0, Bind::Sampler(&sampler));
             render.bind(1, Bind::Sampler(&sampler));
             render.bind(
-                0,
+                vertex_base,
                 Bind::StorageBuffer(
                     positions.slice(storage_stride as u64..storage_stride as u64 + 24),
                 ),
             );
             render.bind(
-                1,
+                vertex_base + 1,
                 Bind::StorageBuffer(
                     positions.slice(storage_stride as u64..storage_stride as u64 + 24),
                 ),
@@ -2321,4 +2395,46 @@ fn budgeted_reap_caps_per_poll_and_drains_all_on_wait_idle_and_trim() {
     assert_eq!(device.inner.0.retired.lock().unwrap().len(), total);
     queue.trim().unwrap();
     assert!(device.inner.0.retired.lock().unwrap().is_empty());
+}
+
+#[test]
+fn oom_reaps_completed_work_ahead_of_the_waiter() {
+    for disable in [Modern::empty(), Modern::TIMELINE_SEMAPHORES] {
+        let (device, mut queue) = gpu!(disable | Modern::BINDLESS);
+        let context = &device.inner.0;
+        // Hold the background waiter in the first callback so only the
+        // allocation path can observe completion of the second submission.
+        let (started, ready) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel::<()>();
+        queue.on_complete(
+            Token(context.next.load(Ordering::Acquire)),
+            Box::new(move || {
+                started.send(()).unwrap();
+                let _ = paused.recv();
+            }),
+        );
+        let encoder = queue.encoder("pause waiter");
+        queue.submit(encoder).unwrap();
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
+        let encoder = queue.encoder("pending retirement");
+        drop(device.ring(1024).unwrap());
+        let token = queue.submit(encoder).unwrap();
+        unsafe { context.device.device_wait_idle().unwrap() };
+        assert!(context.completed.load(Ordering::Acquire) < token.0);
+        assert!(!context.retired.lock().unwrap().is_empty());
+
+        // gpu-allocator rejects requests larger than the heap before vkAllocateMemory.
+        let heaps = context.memory.memory_heaps_as_slice();
+        let size = heaps.iter().map(|h| h.size).max().unwrap() + 1;
+        let requirements = vk::MemoryRequirements::default()
+            .size(size)
+            .alignment(1)
+            .memory_type_bits(u32::MAX);
+        let result = context.allocate(requirements, Memory::Device, true, false, "over heap");
+        let detail = format!("buffer allocation: {size}");
+        assert_eq!(result.err(), Some(Error::OutOfMemory(Some(detail))));
+        assert_eq!(context.completed.load(Ordering::Acquire), token.0);
+        assert!(context.retired.lock().unwrap().is_empty());
+        drop(resume);
+    }
 }

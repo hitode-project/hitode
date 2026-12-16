@@ -50,6 +50,9 @@ API 30+ grants direct access through `MANAGE_EXTERNAL_STORAGE`. API 29 uses lega
 
 SurfaceControl MUST retain its own window reference. Window replacement and loss MUST poke the owner without waiting for a guest frame. Replacement MUST rebuild only the compositor, retaining detached leases and display pools while presentation is suspended. Rebuilding MUST reattach the same images without encoding, and the owner MUST run at `PRIORITY_DISPLAY` without core affinity.
 
+If an RGB buffer allocation or import reports unavailability or memory exhaustion
+with Qualcomm UBWC enabled, the pool tries the same size once without UBWC.
+
 Choreographer callbacks MUST publish display refresh timestamps and periods to the shared vsync grid for guest pacing. When `AChoreographer_registerRefreshRateCallback` is unavailable on API 29, the loop MUST infer the display period from consecutive un-gapped callbacks instead of assuming 60 Hz.
 
 ### AND-APP-11 Touch input

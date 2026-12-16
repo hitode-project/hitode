@@ -106,7 +106,9 @@ impl HardwareBuffer {
             0 => Ok(Self(
                 NonNull::new(pointer).expect("allocated hardware buffer"),
             )),
-            -12 => Err(Error::OutOfMemory),
+            -12 => Err(Error::OutOfMemory(Some(
+                "AHardwareBuffer allocation: -12".into(),
+            ))),
             error => Err(Error::Unavailable(format!(
                 "AHardwareBuffer allocation: {error}"
             ))),
@@ -132,21 +134,14 @@ impl PresentBuffer {
         let context = &device.0;
         let yuv = desc.format == Format::Nv21;
         let want_ubwc = !yuv && context.ahb_ubwc;
-        let (handle, memory, buffer, format) = match allocate(
-            &context.device,
-            &context.ahb,
-            &HardwareBufferDesc::new(desc.width, desc.height, want_ubwc, yuv),
-            desc.storage,
-        ) {
-            Ok(imported) => imported,
-            Err(Error::Unavailable(_)) if want_ubwc => allocate(
+        let (handle, memory, buffer, format) = crate::health::allocate_ahb(want_ubwc, |ubwc| {
+            allocate(
                 &context.device,
                 &context.ahb,
-                &HardwareBufferDesc::new(desc.width, desc.height, false, false),
+                &HardwareBufferDesc::new(desc.width, desc.height, ubwc, yuv),
                 desc.storage,
-            )?,
-            Err(error) => return Err(error),
-        };
+            )
+        })?;
         #[cfg(feature = "counters")]
         context
             .creations
@@ -303,7 +298,7 @@ fn allocate(
         let mut properties =
             vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut format);
         ahb.get_android_hardware_buffer_properties(pointer, &mut properties)
-            .map_err(vk_error)?;
+            .map_err(|e| vk_error_at(e, "AHB properties"))?;
         let (allocation_size, memory_type_bits) =
             (properties.allocation_size, properties.memory_type_bits);
         let yuv = requested.format == 0x11;
@@ -348,7 +343,7 @@ fn allocate(
                     }),
                 None,
             )
-            .map_err(vk_error)?;
+            .map_err(|e| vk_error_at(e, "AHB image"))?;
         let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(pointer);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(handle);
         let memory = match device.allocate_memory(
@@ -362,13 +357,13 @@ fn allocate(
             Ok(memory) => memory,
             Err(error) => {
                 device.destroy_image(handle, None);
-                return Err(vk_error(error));
+                return Err(vk_error_at(error, "AHB import memory"));
             }
         };
         if let Err(error) = device.bind_image_memory(handle, memory, 0) {
             device.destroy_image(handle, None);
             device.free_memory(memory, None);
-            return Err(vk_error(error));
+            return Err(vk_error_at(error, "AHB bind memory"));
         }
         Ok((
             handle,
@@ -505,7 +500,9 @@ impl Semaphores {
         }
     }
     pub(super) fn wait_next(&mut self, context: &Context, fence: Fence) -> Result<()> {
-        let semaphore = self.semaphore(context).map_err(vk_error)?;
+        let semaphore = self
+            .semaphore(context)
+            .map_err(|e| vk_error_at(e, "acquire semaphore"))?;
         let result = unsafe {
             context.semaphore_fd.import_semaphore_fd(
                 &vk::ImportSemaphoreFdInfoKHR::default()
@@ -517,7 +514,7 @@ impl Semaphores {
         };
         if let Err(error) = result {
             self.free.push(semaphore);
-            return Err(vk_error(error));
+            return Err(vk_error_at(error, "import semaphore fd"));
         }
         let _ = fence.0.into_raw_fd(); // Vulkan owns it after a successful import.
         self.waits.push(semaphore);
@@ -551,7 +548,7 @@ impl Semaphores {
             }
             Err(error) => {
                 context.retire(Retired::Semaphore(semaphore));
-                Err(vk_error(error))
+                Err(vk_error_at(error, "export semaphore fd"))
             }
         }
     }

@@ -450,7 +450,7 @@ impl Display {
                 .create_query_set(adv_gpu::queue::QueryKind::Timestamp, TIMED_PASSES * 2)
             {
                 Ok(queries) => self.queries = Some(queries),
-                Err(adv_gpu::Error::OutOfMemory) => return Err(adv_gpu::Error::OutOfMemory),
+                Err(error @ adv_gpu::Error::OutOfMemory(_)) => return Err(error),
                 Err(_) => {}
             }
         }
