@@ -96,11 +96,12 @@ pub(super) struct Compiled {
     pub(super) bindings: Vec<Binding>,
     pub(super) push: binding::PushLayout,
     pub(super) storage_window: Vec<u32>,
-    /// On heap tiers, use cached descriptor sets for storage atomics or when
-    /// the heap indices exceed the push-constant budget.
+    /// Use cached sets when a pipeline cannot use the heap or exceeds
+    /// the device's push descriptor limit.
     pub(super) classic: bool,
     pub(super) indexed_set: bool,
-    pub(super) descriptor_types: Vec<vk::DescriptorType>,
+    /// Native binding number and type in the same order as `bindings`.
+    pub(super) descriptors: Vec<(u32, vk::DescriptorType)>,
     /// Indices into bindings, in Vulkan binding-number order.
     pub(super) dynamic_bindings: Vec<usize>,
     /// Bindless tier: uniform slots, one bit each.
@@ -260,7 +261,7 @@ impl Pipelines {
         if key.depth.is_some() {
             subpass = subpass.depth_stencil_attachment(&depth);
         }
-        let pass = context.result(unsafe {
+        let pass = context.result("render pass", unsafe {
             context.device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
                     .attachments(&attachments)
@@ -285,7 +286,7 @@ impl Pipelines {
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             })
             .collect();
-        let layout = context.result(unsafe {
+        let layout = context.result("input set layout", unsafe {
             context.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&inputs),
                 None,
@@ -528,7 +529,7 @@ fn pack_storage(
 fn layouts(
     context: &Context,
     bindings: &[Binding],
-    descriptor_types: &[vk::DescriptorType],
+    descriptors: &[(u32, vk::DescriptorType)],
     video: Option<&Arc<VideoPool>>,
     classic: bool,
     indexed_set: bool,
@@ -547,10 +548,10 @@ fn layouts(
     } else {
         let native: Vec<_> = bindings
             .iter()
-            .zip(descriptor_types)
-            .map(|(b, &ty)| {
+            .zip(descriptors)
+            .map(|(b, &(number, ty))| {
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(b.slot * 4 + binding::group(b.kind))
+                    .binding(number)
                     .descriptor_count(1)
                     .descriptor_type(ty)
                     .stage_flags(binding::stages(b.stages))
@@ -563,7 +564,7 @@ fn layouts(
         } else {
             vk::DescriptorSetLayoutCreateFlags::empty()
         };
-        let set = context.result(unsafe {
+        let set = context.result("descriptor set layout", unsafe {
             context.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default()
                     .flags(flags)
@@ -605,7 +606,9 @@ fn layouts(
     if !classic && context.heap.is_some() || ordered.is_some() {
         info = info.push_constant_ranges(&push);
     }
-    match context.result(unsafe { context.device.create_pipeline_layout(&info, None) }) {
+    match context.result("pipeline layout", unsafe {
+        context.device.create_pipeline_layout(&info, None)
+    }) {
         Ok(layout) => Ok((layout, own)),
         Err(e) => {
             if own != vk::DescriptorSetLayout::null() {
@@ -788,9 +791,9 @@ impl Device {
                                 .device
                                 .create_compute_pipelines(cache_handle, &[info], None)
                         };
-                        self.0.result_in(
-                            created.map(|h| h[0]).map_err(|(_, error)| error),
+                        self.0.result(
                             &format!("compute pipeline: {}", desc.label),
+                            created.map(|h| h[0]).map_err(|(_, error)| error),
                         )
                     })?;
                 let mut pipelines = self.0.pipelines.lock().unwrap();
@@ -905,22 +908,33 @@ impl Device {
         }
         let classic = !heap
             && (self.0.heap.is_some()
-                || (compact
-                    && self.0.caps.modern.contains(Modern::PUSH_DESCRIPTORS)
+                || (self.0.caps.modern.contains(Modern::PUSH_DESCRIPTORS)
                     && bindings.len() as u32 > self.0.max_push_descriptors));
-        let mut descriptor_types: Vec<_> = bindings
+        // Compact IR lowers after both stages and the packed window are known.
+        // Give it consecutive binding numbers so the driver need not allocate
+        // layout entries for the gaps between the guest's register banks.
+        let dense = compact && !heap;
+        let mut descriptors: Vec<_> = bindings
             .iter()
-            .map(|b| binding::descriptor(b.kind))
+            .enumerate()
+            .map(|(index, b)| {
+                let number = if dense {
+                    index as u32
+                } else {
+                    b.slot * 4 + binding::group(b.kind)
+                };
+                (number, binding::descriptor(b.kind))
+            })
             .collect();
         let mut dynamic_bindings = Vec::new();
         let cached_sets = classic || !self.0.caps.modern.contains(Modern::PUSH_DESCRIPTORS);
-        if compact && !heap && !indexed_set && cached_sets {
+        if dense && !indexed_set && cached_sets {
             // Dynamic offsets let ring windows share a descriptor while retaining
             // each binding's range. Push and indexed layouts use ordinary types.
             let limits = &self.0.native_limits;
             let mut uniforms = limits.max_descriptor_set_uniform_buffers_dynamic;
             let mut storage = limits.max_descriptor_set_storage_buffers_dynamic;
-            for (index, ty) in descriptor_types.iter_mut().enumerate() {
+            for (index, (_, ty)) in descriptors.iter_mut().enumerate() {
                 match *ty {
                     vk::DescriptorType::UNIFORM_BUFFER if uniforms != 0 => {
                         *ty = vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC;
@@ -934,10 +948,6 @@ impl Device {
                 }
                 dynamic_bindings.push(index);
             }
-            dynamic_bindings.sort_unstable_by_key(|&index| {
-                let binding = bindings[index];
-                binding.slot * 4 + super::binding::group(binding.kind)
-            });
         }
         let video = video.map(|pool| {
             let set = if heap {
@@ -957,9 +967,9 @@ impl Device {
             .map(|e| {
                 e.shader.inner.stage(
                     e,
-                    &push,
+                    heap.then_some(&push),
                     video.as_ref().map(|v| v.0),
-                    heap,
+                    if dense { &bindings } else { &[] },
                     &storage_window,
                     blend,
                 )
@@ -969,7 +979,7 @@ impl Device {
         let (layout, set_layout) = layouts(
             &self.0,
             &bindings,
-            &descriptor_types,
+            &descriptors,
             video.as_ref().map(|v| &v.1),
             classic,
             indexed_set,
@@ -1003,7 +1013,7 @@ impl Device {
             storage_window,
             classic,
             indexed_set,
-            descriptor_types,
+            descriptors,
             dynamic_bindings,
             uniforms,
             ordered: ordered_layout,
@@ -1141,9 +1151,9 @@ impl Device {
                 .device
                 .create_graphics_pipelines(cache, &[info], None)
         };
-        context.result_in(
-            created.map(|h| h[0]).map_err(|(_, error)| error),
+        context.result(
             &format!("graphics pipeline: {}", desc.label),
+            created.map(|h| h[0]).map_err(|(_, error)| error),
         )
     }
 }
@@ -1246,7 +1256,9 @@ impl PipelineCache {
             (context.clone(), *handle)
         };
         let mut data = context.cache_prefix.to_vec();
-        data.extend(context.result(unsafe { context.device.get_pipeline_cache_data(handle) })?);
+        data.extend(context.result("pipeline cache data", unsafe {
+            context.device.get_pipeline_cache_data(handle)
+        })?);
         Ok(data)
     }
 }
@@ -1296,20 +1308,17 @@ impl CacheState {
                 | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
             ) => {
                 return Err(context
-                    .result_in::<()>(Err(error), "pipeline cache")
+                    .result::<()>("pipeline cache", Err(error))
                     .unwrap_err());
             }
-            Err(_) if !data.is_empty() => context.result_in(
-                unsafe {
-                    context
-                        .device
-                        .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                },
-                "pipeline cache",
-            )?,
+            Err(_) if !data.is_empty() => context.result("pipeline cache", unsafe {
+                context
+                    .device
+                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+            })?,
             Err(error) => {
                 return Err(context
-                    .result_in::<()>(Err(error), "pipeline cache")
+                    .result::<()>("pipeline cache", Err(error))
                     .unwrap_err());
             }
         };

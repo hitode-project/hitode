@@ -219,7 +219,7 @@ impl Heap {
                         .push_next(&mut flags_info),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "heap layout"))?;
             let sizes: Vec<_> = kinds
                 .iter()
                 .enumerate()
@@ -236,14 +236,14 @@ impl Heap {
                         .pool_sizes(&sizes),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "heap pool"))?;
             heap.set = device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(heap.pool)
                         .set_layouts(&[heap.layout]),
                 )
-                .map_err(vk_error)?[0];
+                .map_err(|e| vk_error_at(e, "heap set"))?[0];
             // Uniforms use one dynamic descriptor written once per buffer/block size.
             // Separate uniform sets let offsets change without descriptor allocation or
             // updates; descriptor indexing forbids dynamic descriptors in the heap.
@@ -258,7 +258,7 @@ impl Heap {
                     ]),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "uniform layout"))?;
             heap.uniforms = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -270,7 +270,7 @@ impl Heap {
                         }]),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "uniform pool"))?;
             Ok(heap)
         }
     }
@@ -286,7 +286,9 @@ impl Heap {
         image: Option<vk::DescriptorImageInfo>,
     ) -> Result<u32> {
         let mut state = self.state.lock().unwrap();
-        let index = state.free[kind].pop().ok_or(Error::OutOfMemory)?;
+        let index = state.free[kind]
+            .pop()
+            .ok_or_else(|| Error::OutOfMemory(Some("bindless heap".into())))?;
         let mut write = vk::WriteDescriptorSet::default()
             .dst_set(self.set)
             .dst_binding(kind as u32)
@@ -331,7 +333,7 @@ impl Heap {
         size: u64,
     ) -> Result<vk::DescriptorSet> {
         let _lock = self.state.lock().unwrap();
-        let set = context.result(unsafe {
+        let set = context.result("uniform descriptor set", unsafe {
             context.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.uniforms)
@@ -955,10 +957,11 @@ impl Bindings {
             let writes: ArrayVec<_, 32> = batch
                 .iter()
                 .map(|&(index, b)| {
+                    let (number, ty) = compiled.descriptors[index];
                     let write = vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(b.slot * 4 + group(b.kind))
-                        .descriptor_type(compiled.descriptor_types[index]);
+                        .dst_binding(number)
+                        .descriptor_type(ty);
                     match b.kind {
                         BindingKind::UniformBuffer | BindingKind::StorageBuffer { .. } => {
                             nb += 1;
@@ -1015,7 +1018,7 @@ pub(super) struct DescriptorArena {
 impl DescriptorArena {
     pub(super) fn reset(&mut self, context: &Context) -> Result<()> {
         for &pool in self.pools.iter().flatten() {
-            context.result(unsafe {
+            context.result("reset descriptor pool", unsafe {
                 context
                     .device
                     .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
@@ -1056,7 +1059,7 @@ impl DescriptorArena {
                     return Ok((sets[0], true));
                 }
                 Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
-                Err(error) => return context.result(Err(error)),
+                Err(error) => return context.result("allocate descriptor sets", Err(error)),
             }
         }
         // Every pool holds every kind: a set may only come from a pool sized
@@ -1080,7 +1083,7 @@ impl DescriptorArena {
         } else {
             vk::DescriptorPoolCreateFlags::empty()
         };
-        let pool = context.result(unsafe {
+        let pool = context.result("descriptor pool", unsafe {
             context.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .flags(flags)
@@ -1090,7 +1093,7 @@ impl DescriptorArena {
             )
         })?;
         pools.push(pool);
-        let set = context.result(allocate(pool))?[0];
+        let set = context.result("allocate descriptor sets", allocate(pool))?[0];
         self.sets.insert(key.to_vec(), set);
         Ok((set, true))
     }

@@ -455,6 +455,19 @@ pub(crate) fn select_device_plan(
     })
 }
 
+/// The small UBWC probe cannot establish that a full-size compressed buffer
+/// fits. Try the same RGB allocation without the optional usage bit once.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn allocate_ahb<T>(
+    ubwc: bool,
+    mut allocate: impl FnMut(bool) -> Result<T>,
+) -> Result<T> {
+    match allocate(ubwc) {
+        Err(Error::Unavailable(_) | Error::OutOfMemory(_)) if ubwc => allocate(false),
+        result => result,
+    }
+}
+
 /// Computes the next strictly stronger mask after `step` fails or crashes, or
 /// `None` once the baseline Vulkan 1.1 floor is already reached.
 pub(crate) fn next_fallback(step: ProbeStep, active: Mask, disabled: Mask) -> Option<Mask> {
@@ -1274,6 +1287,35 @@ pub(crate) fn guard_guest_pipeline<T>(
 mod tests {
     use super::*;
 
+    // spec: AND-APP-10
+    #[test]
+    fn only_compressed_buffers_retry_without_ubwc_on_allocation_failure() {
+        let oom = Error::OutOfMemory(Some("AHardwareBuffer allocation: -12".into()));
+        for (ubwc, error, retry) in [
+            (true, oom.clone(), true),
+            (true, Error::Unavailable("allocation".into()), true),
+            (false, oom, false),
+            (true, Error::DeviceLost("lost".into()), false),
+        ] {
+            let mut attempts = Vec::new();
+            let result = allocate_ahb(ubwc, |compressed| {
+                attempts.push(compressed);
+                if attempts.len() == 1 {
+                    Err(error.clone())
+                } else {
+                    Ok(())
+                }
+            });
+            if retry {
+                assert_eq!(attempts, [true, false]);
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(attempts, [ubwc]);
+                assert_eq!(result, Err(error));
+            }
+        }
+    }
+
     fn adreno_730_1_1() -> QueriedSupport {
         QueriedSupport {
             api: VK_1_1,
@@ -1687,6 +1729,9 @@ mod tests {
         assert!(!demoted.load(Ordering::Relaxed));
 
         // OOM does not demote the adapter tier.
+        let failure = Error::OutOfMemory(Some(
+            "Vulkan (graphics pipeline): ERROR_OUT_OF_DEVICE_MEMORY".into(),
+        ));
         let oom: Result<()> = guard_guest_pipeline(
             Some(&dir),
             &prefix,
@@ -1694,9 +1739,9 @@ mod tests {
             active,
             Mask::empty(),
             &demoted,
-            || Err(Error::OutOfMemory),
+            || Err(failure.clone()),
         );
-        assert_eq!(oom, Err(Error::OutOfMemory));
+        assert_eq!(oom, Err(failure));
         assert!(!demoted.load(Ordering::Relaxed));
         assert!(
             load_health(Some(&dir), &prefix, Modern::empty())

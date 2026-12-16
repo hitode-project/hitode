@@ -47,7 +47,7 @@ impl PresentBuffer {
             &values.each_ref().map(|v| &**v),
         );
         let surface =
-            unsafe { IOSurfaceRef::new(properties.as_opaque()) }.ok_or(Error::OutOfMemory)?;
+            unsafe { IOSurfaceRef::new(properties.as_opaque()) }.ok_or(Error::OutOfMemory(None))?;
         #[cfg(feature = "counters")]
         device.count_device_memory();
         // Tagged sRGB, so Core Animation color-manages it as the old stack did.
@@ -55,7 +55,7 @@ impl PresentBuffer {
             objc2_core_graphics::kCGColorSpaceSRGB
         }))
         .and_then(|space| space.property_list())
-        .ok_or(Error::OutOfMemory)?;
+        .ok_or(Error::OutOfMemory(None))?;
         unsafe { surface.set_value(kIOSurfaceColorSpace, &srgb) };
         let image = ImageDesc {
             dimension: Dimension::D2,
@@ -85,7 +85,7 @@ impl PresentBuffer {
             .0
             .raw
             .newTextureWithDescriptor_iosurface_plane(&d, &surface, 0)
-            .ok_or(Error::OutOfMemory)?;
+            .ok_or(Error::OutOfMemory(None))?;
         Ok((device.wrap_image(raw, &image), Self(surface)))
     }
     fn nv12(device: &Device, desc: &PoolDesc) -> Result<(crate::Image, Self)> {
@@ -132,7 +132,7 @@ impl PresentBuffer {
             ],
         );
         let surface =
-            unsafe { IOSurfaceRef::new(properties.as_opaque()) }.ok_or(Error::OutOfMemory)?;
+            unsafe { IOSurfaceRef::new(properties.as_opaque()) }.ok_or(Error::OutOfMemory(None))?;
         #[cfg(feature = "counters")]
         device.count_device_memory();
         let color = desc.color.unwrap();
@@ -152,7 +152,7 @@ impl PresentBuffer {
             objc2_core_graphics::kCGColorSpaceITUR_709
         }))
         .and_then(|s| s.property_list())
-        .ok_or(Error::OutOfMemory)?;
+        .ok_or(Error::OutOfMemory(None))?;
         unsafe { surface.set_value(kIOSurfaceColorSpace, &space) };
         let textures: [_; 2] = std::array::from_fn(|i| {
             let d = MTLTextureDescriptor::new();

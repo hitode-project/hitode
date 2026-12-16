@@ -70,10 +70,10 @@
 //!   | extended dynamic state 1/2, color write enable | the state joins the pipeline key |
 //!   | load/store op none | load and store |
 //!
-//!   Pipelines whose heap indices exceed the push-constant budget bind
-//!   through cached descriptor sets. Compact shaders can use descriptor
-//!   indexing limits or one packed read-only storage window when the ordinary
-//!   descriptor layout fills.
+//!   Pipelines whose heap indices exceed the push-constant budget or whose
+//!   layouts exceed the push descriptor limit bind through cached descriptor
+//!   sets. Compact shaders can use descriptor indexing limits or one packed
+//!   read-only storage window when the ordinary descriptor layout fills.
 //!
 //!   Optional fast paths: cooperative matrices, int8 dot products, tile-local
 //!   reads (`dynamic_rendering_local_read`, `shader_tile_image`), descriptor
@@ -206,7 +206,7 @@ pub enum Error {
     /// the lost device stay inert.
     DeviceLost(String),
     /// Out of device or host memory for this request. Nothing was allocated.
-    OutOfMemory,
+    OutOfMemory(Option<String>),
     /// A bounded resource (ring, pool, frames in flight) is full now and will
     /// free when submissions complete. Nothing was written or encoded.
     Busy,
@@ -226,7 +226,8 @@ impl std::fmt::Display for Error {
         match self {
             Self::Unavailable(m) => write!(f, "GPU unavailable: {m}"),
             Self::DeviceLost(m) => write!(f, "GPU device lost: {m}"),
-            Self::OutOfMemory => f.write_str("GPU out of memory"),
+            Self::OutOfMemory(None) => f.write_str("GPU out of memory"),
+            Self::OutOfMemory(Some(detail)) => write!(f, "GPU out of memory: {detail}"),
             Self::Busy => f.write_str("GPU resource busy"),
             Self::Invalid(m) => write!(f, "invalid GPU request: {m}"),
             Self::Unsupported(m) => write!(f, "unsupported GPU request: {m}"),

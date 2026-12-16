@@ -12,13 +12,14 @@ const DISPLAY_PHASES: [&str; 7] = [
 /// The texts `adv_gpu::Error`, `adv_device::gpu::Error` and
 /// `adv_display::Error` display, and the GPU owner's fixed failures, each
 /// with its kind.
-const KINDS: [(&str, &str); 14] = [
+const KINDS: [(&str, &str); 15] = [
     ("GPU unavailable: ", "unavailable"),
     ("GPU device lost: ", "device_lost"),
     ("invalid GPU request: ", "invalid"),
     ("unsupported GPU request: ", "unsupported"),
     ("GPU compile failed: ", "compile"),
     ("compositor device lost: ", "compositor_lost"),
+    ("GPU out of memory: ", "out_of_memory"),
     ("GPU out of memory", "out_of_memory"),
     ("GPU resource busy", "busy"),
     ("GPU command resource budget exhausted", "busy"),
@@ -163,7 +164,7 @@ mod tests {
     // spec: REPORT-FAIL-3
     #[test]
     fn display_errors_carry_phase_kind_and_detail() {
-        let cases: [Case; 15] = [
+        let cases: [Case; 19] = [
             (
                 "display present: GPU unavailable: AHardwareBuffer allocation: -22",
                 (
@@ -211,6 +212,34 @@ mod tests {
             (
                 "display present: GPU out of memory",
                 ("display", "present:out_of_memory", None),
+            ),
+            (
+                "GPU out of memory: Vulkan (graphics pipeline): ERROR_OUT_OF_HOST_MEMORY",
+                (
+                    "gpu",
+                    "out_of_memory",
+                    Some("vk:graphics_pipeline:ERROR_OUT_OF_HOST_MEMORY"),
+                ),
+            ),
+            (
+                "display present: GPU out of memory: Vulkan (AHB import memory): ERROR_OUT_OF_DEVICE_MEMORY",
+                (
+                    "display",
+                    "present:out_of_memory",
+                    Some("vk:AHB_import_memory:ERROR_OUT_OF_DEVICE_MEMORY"),
+                ),
+            ),
+            (
+                "GPU out of memory: AHardwareBuffer allocation: -12",
+                (
+                    "gpu",
+                    "out_of_memory",
+                    Some("AHardwareBuffer_allocation:-12"),
+                ),
+            ),
+            (
+                "GPU out of memory: image allocation: 4194304",
+                ("gpu", "out_of_memory", Some("image_allocation:4194304")),
             ),
             (
                 "display surface: compositor surface lost",

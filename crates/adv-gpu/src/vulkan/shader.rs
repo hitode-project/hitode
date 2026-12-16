@@ -18,8 +18,9 @@ struct BlendKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct SpirvRemapKey {
     entry_index: u32,
-    heap: bool,
     layout: Option<binding::PushLayout>,
+    /// Pipeline-wide order. A different partner stage can shift this entry's bindings.
+    dense: Vec<(u32, u32)>,
     storage_window: Vec<u32>,
     video_set: Option<u32>,
     blend: Option<BlendKey>,
@@ -132,9 +133,9 @@ impl Shader {
     pub(super) fn stage<'a>(
         &'a self,
         entry: &'a Entry,
-        layout: &binding::PushLayout,
+        layout: Option<&binding::PushLayout>,
         video_set: Option<u32>,
-        heap: bool,
+        dense: &[Binding],
         storage_window: &[u32],
         blend: Option<crate::shader::blend::AttachmentBlend<'_>>,
     ) -> Result<ShaderStage<'a>> {
@@ -145,18 +146,18 @@ impl Shader {
                     "group 4 requires a video pool pipeline".into(),
                 ));
             }
+            let heap = layout.is_some();
             let blend = blend.filter(|_| entry.stage == Stage::Fragment);
             let cache_key = SpirvCacheKey {
                 shader_id: self.0.identity,
                 remap: SpirvRemapKey {
                     entry_index: entry.index,
-                    heap,
-                    layout: heap.then(|| layout.clone()),
-                    storage_window: if heap {
-                        Vec::new()
-                    } else {
-                        storage_window.to_vec()
-                    },
+                    layout: layout.cloned(),
+                    dense: dense
+                        .iter()
+                        .map(|b| (binding::group(b.kind), b.slot))
+                        .collect(),
+                    storage_window: storage_window.to_vec(),
                     video_set: has_video.then(|| video_set.unwrap()),
                     blend: blend.map(|b| BlendKey {
                         colors: b.colors.to_vec(),
@@ -174,7 +175,7 @@ impl Shader {
                 cached
             } else {
                 let mut module = shader.module.clone();
-                if heap {
+                if let Some(layout) = layout {
                     let patches = rewrite_heap(
                         &mut module,
                         self.0.context.caps.limits.push_constant_bytes / 4,
@@ -195,7 +196,7 @@ impl Shader {
                     if !storage_window.is_empty() {
                         rewrite_storage_window(&mut module, storage_window);
                     }
-                    rewrite_bindings(&mut module);
+                    rewrite_bindings(&mut module, &cache_key.remap.dense);
                 }
                 for &global in &shader.video {
                     module.global_variables[global]
@@ -245,15 +246,12 @@ impl Shader {
                 words
             };
             (
-                self.0.context.result_in(
-                    unsafe {
-                        self.0.context.device.create_shader_module(
-                            &vk::ShaderModuleCreateInfo::default().code(&words),
-                            None,
-                        )
-                    },
-                    "shader module",
-                )?,
+                self.0.context.result("shader module", unsafe {
+                    self.0.context.device.create_shader_module(
+                        &vk::ShaderModuleCreateInfo::default().code(&words),
+                        None,
+                    )
+                })?,
                 true,
             )
         } else {
@@ -443,12 +441,20 @@ fn storage_atomics(module: &naga::Module, info: &naga::valid::ModuleInfo) -> boo
             .any(|(i, e)| accesses(&e.function, info.get_entry_point(i)))
 }
 
-fn rewrite_bindings(module: &mut naga::Module) {
+fn rewrite_bindings(module: &mut naga::Module, dense: &[(u32, u32)]) {
     for (_, global) in module.global_variables.iter_mut() {
         if let Some(binding) = &mut global.binding
             && binding.group != 4
         {
-            binding.binding = binding.binding * 4 + binding.group;
+            binding.binding = if dense.is_empty() {
+                binding.binding * 4 + binding.group
+            } else {
+                let Ok(index) = dense.binary_search(&(binding.group, binding.binding)) else {
+                    // Storage packing leaves the original globals unused until compaction.
+                    continue;
+                };
+                index as u32
+            };
             binding.group = 0;
         }
     }
@@ -544,7 +550,7 @@ impl Device {
         let per_pipeline =
             !already_lowered && (compact || self.0.heap.is_some() || !video.is_empty());
         if !already_lowered && !per_pipeline {
-            rewrite_bindings(&mut module);
+            rewrite_bindings(&mut module, &[]);
         }
         let lowered: Vec<Vec<u32>> = if already_lowered {
             let mut words = precompiled.unwrap().to_vec();
@@ -580,7 +586,7 @@ impl Device {
         };
         // Dropping `core` on an error destroys the modules created so far.
         for words in &lowered {
-            core.modules.push(self.0.result(unsafe {
+            core.modules.push(self.0.result("shader module", unsafe {
                 self.0
                     .device
                     .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
@@ -1537,8 +1543,8 @@ mod video_tests {
             shader_id: id,
             remap: SpirvRemapKey {
                 entry_index: 0,
-                heap: true,
                 layout: Some(binding::PushLayout::default()),
+                dense: Vec::new(),
                 storage_window: Vec::new(),
                 video_set: None,
                 blend: None,

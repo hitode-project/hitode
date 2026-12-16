@@ -66,6 +66,10 @@ Classification follows REPORT-FAIL-1 from terminal exception, missing DLL, panic
 
 GPU and display errors are tagged by where they surfaced, what kind they are and what failed. The source is `display` when the presenter reports them and `gpu` otherwise. The op is the error kind, such as `unavailable`, `device_lost`, `out_of_memory`, `busy`, `invalid`, `unsupported`, `compile` or `surface_lost`. For display errors, the op is prefixed with the phase: `open`, `start`, `present`, `service`, `rebuild`, `settings` or `surface`. The GPU owner's fixed failures have their own kinds, such as `owner_stopped`. The code joins the words of the error's fixed leading phrase with `_`, such as `AHardwareBuffer_allocation:-22`. A Vulkan call failure becomes `vk:<call>:<result>`. A value after the phrase is kept only when it is a number, an identifier or an errno. Quoted values, structures, driver text and anything that could be a path are dropped.
 
+An `out_of_memory` failure retains the Vulkan call and result when available.
+Allocator failures without a Vulkan result report the resource kind and requested
+bytes. Android hardware buffer allocation failures retain the allocator status.
+
 A Wine server exit is tagged `wineserver`, `exited` and `exit:<status>`. A force close from the game's UI stops the run as `user_force_close` rather than as a host error. Only a UI that goes away for another reason yields `ui_stopped`.
 
 ### REPORT-GAP-1 API gaps

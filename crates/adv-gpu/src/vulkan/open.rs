@@ -142,7 +142,7 @@ impl Device {
             );
             let (device, mut queue) = match opened {
                 Ok(pair) => pair,
-                Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                Err(error @ Error::OutOfMemory(_)) => return Err(error),
                 Err(error) => match next_fallback(ProbeStep::OpenDevice, active, disabled) {
                     Some(next) => {
                         disabled = next;
@@ -164,7 +164,7 @@ impl Device {
                 );
                 match ok_4444 {
                     Ok(true) => {}
-                    Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                    Err(error @ Error::OutOfMemory(_)) => return Err(error),
                     Ok(false) | Err(_) => {
                         drop((device, queue));
                         if let Some(next) =
@@ -187,7 +187,7 @@ impl Device {
                 );
                 match ok_render {
                     Ok(true) => {}
-                    Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                    Err(error @ Error::OutOfMemory(_)) => return Err(error),
                     Ok(false) | Err(_) => {
                         drop((device, queue));
                         if let Some(next) = next_fallback(ProbeStep::CanaryRender, active, disabled)
@@ -209,7 +209,7 @@ impl Device {
                 );
                 match ok_compute {
                     Ok(true) => {}
-                    Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                    Err(error @ Error::OutOfMemory(_)) => return Err(error),
                     Ok(false) | Err(_) => {
                         drop((device, queue));
                         if let Some(next) =
@@ -234,7 +234,7 @@ impl Device {
                     );
                     match ok_present {
                         Ok(true) => {}
-                        Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                        Err(error @ Error::OutOfMemory(_)) => return Err(error),
                         Ok(false) | Err(_) => {
                             drop((device, queue));
                             if let Some(next) =
@@ -281,7 +281,7 @@ impl Device {
                     }
                     return Ok(value);
                 }
-                Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                Err(error @ Error::OutOfMemory(_)) => return Err(error),
                 Err(error @ Error::Invalid(_)) => return Err(error),
                 Err(error) => {
                     verified_cached = false;
@@ -342,7 +342,7 @@ impl Device {
                 .map_err(|e| Error::Unavailable(format!("Vulkan loader: {e}")))?;
             let api = entry
                 .try_enumerate_instance_version()
-                .map_err(vk_error)?
+                .map_err(|e| vk_error_at(e, "instance version"))?
                 .unwrap_or(vk::API_VERSION_1_0);
             if api < vk::API_VERSION_1_1 {
                 return Err(Error::Unavailable("Vulkan 1.1".into()));
@@ -365,7 +365,7 @@ impl Device {
             if options.validation {
                 if !entry
                     .enumerate_instance_layer_properties()
-                    .map_err(vk_error)?
+                    .map_err(|e| vk_error_at(e, "instance layers"))?
                     .iter()
                     .any(|p| {
                         CStr::from_ptr(p.layer_name.as_ptr()) == c"VK_LAYER_KHRONOS_validation"
@@ -397,7 +397,9 @@ impl Device {
             if options.validation {
                 info = info.push_next(&mut messenger_info);
             }
-            let instance = entry.create_instance(&info, None).map_err(vk_error)?;
+            let instance = entry
+                .create_instance(&info, None)
+                .map_err(|e| vk_error_at(e, "instance"))?;
             let mut opened = OpenedInstance {
                 entry: Some(entry),
                 instance: Some(instance),
@@ -411,7 +413,7 @@ impl Device {
                 );
                 let messenger = loader
                     .create_debug_utils_messenger(&messenger_info, None)
-                    .map_err(vk_error)?;
+                    .map_err(|e| vk_error_at(e, "debug messenger"))?;
                 opened.debug = Some((loader, messenger));
             }
             Ok(opened)
@@ -430,7 +432,7 @@ impl Device {
 
             for (order, physical) in instance
                 .enumerate_physical_devices()
-                .map_err(vk_error)?
+                .map_err(|e| vk_error_at(e, "physical devices"))?
                 .into_iter()
                 .enumerate()
             {
@@ -895,7 +897,7 @@ impl Device {
                         .push_next(&mut device_features),
                     None,
                 )
-                .map_err(vk_error)?;
+                .map_err(|e| vk_error_at(e, "device"))?;
             let device_guard = DeviceGuard::new(raw_device);
             let device = device_guard.get();
 
@@ -1212,7 +1214,15 @@ impl Device {
                 physical_device: physical,
                 debug_settings: Default::default(),
                 buffer_device_address: false,
-                allocation_sizes: Default::default(),
+                // Avoid reserving full-sized blocks for small initial resources
+                // on Android's shared memory heap.
+                allocation_sizes: if cfg!(target_os = "android") {
+                    gpu_allocator::AllocationSizes::new(32 << 20, 8 << 20)
+                        .with_max_device_memblock_size(128 << 20)
+                        .with_max_host_memblock_size(64 << 20)
+                } else {
+                    Default::default()
+                },
             })
             .map_err(|e| Error::Unavailable(format!("Vulkan allocator: {e}")))?;
 
@@ -1257,7 +1267,7 @@ impl Device {
                     .semaphore_type(vk::SemaphoreType::TIMELINE);
                 device
                     .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
-                    .map_err(vk_error)?
+                    .map_err(|e| vk_error_at(e, "timeline semaphore"))?
             } else {
                 vk::Semaphore::null()
             };
@@ -1432,7 +1442,7 @@ unsafe fn query_tile(
                     .subpasses(&subpasses),
                 None,
             )
-            .map_err(vk_error)?;
+            .map_err(|e| vk_error_at(e, "tile render pass"))?;
         if !qcom {
             let granularity = device.get_render_area_granularity(pass);
             device.destroy_render_pass(pass, None);
@@ -1460,7 +1470,7 @@ unsafe fn query_tile(
             Ok(value) => value,
             Err(error) => {
                 device.destroy_render_pass(pass, None);
-                return Err(vk_error(error));
+                return Err(vk_error_at(error, "tile framebuffer"));
             }
         };
         let loader = ash::qcom::tile_properties::Device::new(instance, device);
@@ -1474,7 +1484,9 @@ unsafe fn query_tile(
         );
         device.destroy_framebuffer(framebuffer, None);
         device.destroy_render_pass(pass, None);
-        result.result().map_err(vk_error)?;
+        result
+            .result()
+            .map_err(|e| vk_error_at(e, "tile properties"))?;
         Ok((properties.tile_size.width, properties.tile_size.height))
     }
 }

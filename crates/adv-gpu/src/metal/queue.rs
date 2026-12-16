@@ -36,12 +36,12 @@ impl Device {
             ));
         }
         let caps = caps::query(&raw);
-        let queue = raw.newCommandQueue().ok_or(Error::OutOfMemory)?;
+        let queue = raw.newCommandQueue().ok_or(Error::OutOfMemory(None))?;
         queue.setLabel(Some(&NSString::from_str(options.label)));
-        let event = raw.newSharedEvent().ok_or(Error::OutOfMemory)?;
+        let event = raw.newSharedEvent().ok_or(Error::OutOfMemory(None))?;
         let default_depth = raw
             .newDepthStencilStateWithDescriptor(&MTLDepthStencilDescriptor::new())
-            .ok_or(Error::OutOfMemory)?;
+            .ok_or(Error::OutOfMemory(None))?;
         let device = crate::Device {
             inner: Device(Arc::new(DeviceState {
                 #[cfg(feature = "counters")]
@@ -301,7 +301,7 @@ impl Device {
                     MTLResourceOptions::StorageModePrivate
                         | MTLResourceOptions::HazardTrackingModeTracked,
                 )
-                .ok_or(Error::OutOfMemory)?,
+                .ok_or(Error::OutOfMemory(None))?,
             ),
             QueryKind::Timestamp => {
                 if !self.caps().features.contains(Features::TIMESTAMPS) {
