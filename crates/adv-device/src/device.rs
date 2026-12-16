@@ -44,6 +44,9 @@ pub struct Metrics {
     pub native_clock_callbacks: AtomicU64,
     pub device_consumed_frames: AtomicU64,
     pub device_queued_frames: AtomicU64,
+    /// Presentation latency beyond the callback buffer (L_out), in µs; 0
+    /// while no stream runs or the platform cannot tell.
+    pub output_latency_us: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +202,7 @@ impl StreamSession {
         }
         self.drain_capture();
         self.device = None;
+        self.metrics.output_latency_us.store(0, Ordering::Relaxed);
         if clear_cache {
             self.clear_cache();
         }
@@ -228,6 +232,7 @@ impl StreamSession {
                 .zip(device.as_ref())
                 .is_some_and(|(old, new)| same_device(old, new))
             {
+                self.publish_latency();
                 return Ok(());
             } else {
                 self.metrics.device_changes.fetch_add(1, Ordering::Relaxed);
@@ -242,9 +247,28 @@ impl StreamSession {
         let stream = self.start(target)?;
         self.stream = Some(stream);
         self.device = device;
+        self.publish_latency();
         self.metrics.starts.fetch_add(1, Ordering::Relaxed);
         log::debug!("audio output started");
         Ok(())
+    }
+
+    /// Publish L_out on each open and periodic check, never on the
+    /// callback. The callback's own buffer is already in the device clock,
+    /// so only the latency beyond it counts.
+    fn publish_latency(&self) {
+        #[cfg(target_os = "macos")]
+        let frames = self.device.as_ref().and_then(|device| {
+            let cpal::platform::DeviceInner::CoreAudio(device) = device.as_inner();
+            device.output_latency_frames()
+        });
+        #[cfg(not(target_os = "macos"))]
+        let frames: Option<u32> = None;
+        let rate = self.metrics.device_sample_rate.load(Ordering::Relaxed);
+        self.metrics.output_latency_us.store(
+            frames.map_or(0, |frames| u64::from(frames) * 1_000_000 / rate),
+            Ordering::Relaxed,
+        );
     }
 
     fn start(&mut self, device: &cpal::Device) -> Result<cpal::Stream, String> {

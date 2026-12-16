@@ -132,6 +132,8 @@ A device block MUST visit only the sources it renders or still owes a pass, so s
 
 A process's first CoreAudio query takes 100 to 200 ms. On macOS, mounting a real output makes that query on a short-lived thread, keeping it out of the first device open.
 
+The device worker publishes the output latency beyond the callback buffer on each open and check, never from the callback. On macOS it sums the device latency, safety offset and output stream latency; elsewhere it is 0.
+
 ### DEV-AUDIO-2 Control delivery
 
 **Rule**: Sending an audio command MUST neither fail nor block. Notifications MUST return through machine-owned events.
