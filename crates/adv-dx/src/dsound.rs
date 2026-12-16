@@ -489,6 +489,11 @@ impl Buffer {
         (now - now % 10_000).max(self.last_play_us.load(std::sync::atomic::Ordering::Relaxed))
     }
     fn cursors(&self, now: u64, device_connected: bool) -> (u32, u32) {
+        // A stopped buffer's cursors stay where it stopped, write on play, as
+        // on Windows, while the mixer plays out what it already mixed.
+        if !self.playing {
+            return (self.base, self.base);
+        }
         let play_now = if self.quantized(device_connected) {
             let play_now = self.quantized_play_us(now);
             self.last_play_us
@@ -499,10 +504,8 @@ impl Buffer {
                 .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
             now
         } else {
-            if self.playing {
-                self.last_play_us
-                    .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-            }
+            self.last_play_us
+                .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
             now
         };
         if let Some((play, write)) = self
@@ -514,7 +517,7 @@ impl Buffer {
                 play,
                 if device_connected {
                     write
-                } else if !self.playing || self.finished(now) {
+                } else if self.finished(now) {
                     play
                 } else {
                     self.staged_lead(play)
@@ -531,9 +534,9 @@ impl Buffer {
     }
     /// Without a live mixer frontier (or before the first callback), a playing
     /// buffer's write cursor leads its play cursor by the staged source window
-    /// (up to 30 ms, capped at half the buffer); a stopped buffer's equals it.
+    /// (up to 30 ms, capped at half the buffer).
     fn staged_lead(&self, play: u32) -> u32 {
-        if !self.playing || self.len == 0 {
+        if self.len == 0 {
             return play;
         }
         let align = u64::from(self.format.align().max(1));
@@ -2275,8 +2278,10 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 }
             }
             let looping = args[3] & 1 != 0;
+            // A start resumes where the buffer stopped or was set, as on
+            // Windows, not where the mixer stopped mixing ahead of it.
             s.audio
-                .play_ring_at(buf.audio_id, looping, generation, ended.then_some(0));
+                .play_ring_at(buf.audio_id, looping, generation, starting.then_some(base));
             if starting {
                 buf.base = base;
                 buf.last_play_us

@@ -122,7 +122,8 @@ Comparing against the last publication keeps every slot's damage history complet
 ### DEV-AUDIO-1 Shared playback
 
 **Rule**: DirectSound and waveOut MUST share mixing and playback time. Stable PCM views, generations, and retirement acknowledgments MUST prevent reads from retired or reused storage.
-With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and a stopped or ended buffer's cursors MUST match.
+With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and an ended buffer's cursors MUST match.
+A stopped buffer's cursors MUST both hold where it stopped, and Play MUST resume there.
 A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
 DirectShow graph time and WASAPI's IAudioClock MUST follow the heard position: the device position less the output latency, never stepping back. IAudioClock MUST stay within the frames written.
 Started sources and the device position MUST hold while a real output has no running device. After 500 ms, or once a device fails to open, they MUST play out by time.
