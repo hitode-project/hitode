@@ -735,7 +735,7 @@ midiStream MUST hand sounding events to the synthesizer up to a lead before they
 **Rule**: The Wine recipe MUST build winegstreamer's PE module with the distribution's flags, install it, strip debug information, and register its classes. Adding the module MUST NOT change other distribution binaries.
 **Verification**: Review — distribution checksums and prefix regeneration are packaging checks.
 
-The recipe installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
+The recipe installs a patched `mciwave.dll` for the MCI position. It also installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
 
 ## Sessions
 
@@ -907,6 +907,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 **Rule**: Native PCM and float wave output MUST play every queued header whole and in order, on device time through the session mixer. Pausing, restarting and resetting MUST keep Wine 11's header flags, ordering, positions, and a loop break MUST end its group after the current pass. The wave mapper's preferred device MUST be the one device counted.
 After the queue ran dry, the position MUST count from when the next header was written, as Windows counts frames its engine took. A header MUST complete once the position passes its end, and a pause MUST hold the position it reported.
 An in-place rewrite of a queued header MUST sound from 30 ms past where the mixer reads, as winmm reads headers while playing.
+MCI waveaudio MUST report the position its wave output has played, and a stopped play MUST resume there.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 
