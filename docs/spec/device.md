@@ -125,7 +125,7 @@ Comparing against the last publication keeps every slot's damage history complet
 With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and a stopped or ended buffer's cursors MUST match.
 A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
 Started sources and the device position MUST hold while a real output has no running device. After 500 ms, or once a device fails to open, they MUST play out by time.
-A device stream opening MUST wait for the execution thread to release the mixer, without giving up.
+A device stream opening MUST wait for the execution thread to release the mixer, without giving up. A running stream whose callbacks stop for 500 ms MUST close as failed, returning the mixer to the execution thread.
 A device block MUST visit only the sources it renders or still owes a pass, so stopped buffers cost the callback nothing.
 **Verification**: Test
 

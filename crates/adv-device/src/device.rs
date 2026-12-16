@@ -20,6 +20,10 @@ const IDLE_GRACE: Duration = Duration::from_secs(8);
 const CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const FAULT_RETRY: Duration = Duration::from_millis(250);
 const ERROR_RETRY: Duration = Duration::from_secs(1);
+/// A running stream whose callbacks stop this long has failed: closing it
+/// returns the mixer to the execution thread, as a stream error does. The
+/// same time a source waits for a device before it plays out by time.
+const STALL: Duration = Duration::from_millis(500);
 /// Output attenuation while the host requests transient ducking (-12 dB).
 const DUCK_GAIN: f32 = 0.25;
 
@@ -62,6 +66,34 @@ struct Policy {
     idle_since: Option<Instant>,
     next_check: Option<Instant>,
     retry_at: Option<Instant>,
+}
+
+/// Notices a running stream whose callbacks stopped.
+#[derive(Default)]
+struct Watchdog {
+    callbacks: u64,
+    since: Option<Instant>,
+}
+
+impl Watchdog {
+    /// Whether `callbacks` stayed put for [`STALL`] while the stream ran.
+    /// Each stall is reported once, then timed afresh.
+    fn stalled(&mut self, now: Instant, running: bool, callbacks: u64) -> bool {
+        match self.since {
+            _ if !running => self.since = None,
+            Some(since) if callbacks == self.callbacks => {
+                if now.duration_since(since) >= STALL {
+                    self.since = Some(now);
+                    return true;
+                }
+            }
+            _ => {
+                self.callbacks = callbacks;
+                self.since = Some(now);
+            }
+        }
+        false
+    }
 }
 
 impl Policy {
@@ -700,6 +732,7 @@ pub struct Output {
     source: crate::AudioStream,
     fault: Arc<AtomicBool>,
     policy: Policy,
+    watchdog: Watchdog,
     metrics: Arc<Metrics>,
     pending_capture: Option<crate::capture::Capture>,
     mute: bool,
@@ -718,6 +751,7 @@ impl Output {
             source: source.into(),
             fault: Arc::default(),
             policy: Policy::default(),
+            watchdog: Watchdog::default(),
             metrics: Arc::default(),
             pending_capture: capture,
             volume: Arc::new(AtomicU8::new(100)),
@@ -786,7 +820,15 @@ impl Output {
             .worker
             .as_ref()
             .is_some_and(AudioWorker::is_running_or_opening);
-        let fault = self.fault.swap(false, Ordering::AcqRel);
+        let stalled = self.watchdog.stalled(
+            now,
+            self.is_running(),
+            self.metrics.callbacks.load(Ordering::Relaxed),
+        );
+        if stalled {
+            log::warn!("audio device callbacks stalled");
+        }
+        let fault = self.fault.swap(false, Ordering::AcqRel) || stalled;
         match self
             .policy
             .step(now, active, suspended, running_or_opening, fault)
@@ -1012,6 +1054,28 @@ mod tests {
                 },
             }
         }
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn a_running_stream_whose_callbacks_stop_stalls_once_per_stall() {
+        let mut watchdog = Watchdog::default();
+        let now = Instant::now();
+        let ms = |n| now + Duration::from_millis(n);
+        assert!(!watchdog.stalled(now, true, 0));
+        // Callbacks moving keep the stream healthy however long it runs.
+        for (n, callbacks) in (100..=1000).step_by(100).zip(1..) {
+            assert!(!watchdog.stalled(ms(n), true, callbacks));
+        }
+        assert!(!watchdog.stalled(ms(1499), true, 10));
+        assert!(watchdog.stalled(ms(1500), true, 10));
+        assert!(!watchdog.stalled(ms(1600), true, 10), "reported once");
+        assert!(watchdog.stalled(ms(2000), true, 10), "timed afresh");
+        // A stopped stream has no callbacks to wait for.
+        assert!(!watchdog.stalled(ms(5000), false, 10));
+        assert!(!watchdog.stalled(ms(5100), true, 10));
+        assert!(!watchdog.stalled(ms(5599), true, 10));
+        assert!(watchdog.stalled(ms(5600), true, 10));
     }
 
     #[test]
