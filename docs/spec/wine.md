@@ -735,7 +735,7 @@ midiStream MUST hand sounding events to the synthesizer up to a lead before they
 **Rule**: The Wine recipe MUST build winegstreamer's PE module with the distribution's flags, install it, strip debug information, and register its classes. Adding the module MUST NOT change other distribution binaries.
 **Verification**: Review — distribution checksums and prefix regeneration are packaging checks.
 
-The recipe installs a patched `mciwave.dll` for the MCI position. It also installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
+The recipe installs patched `mciwave.dll` and XAudio2 modules for the MCI position and the reserve engine's stream. It also installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
 
 ## Sessions
 
@@ -969,6 +969,7 @@ At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flush
 ### WINE-XAUDIO-5 Foreign effect compatibility
 
 **Rule**: An unsupported effect chain MUST select Wine's original engine before audio flows. Forwarded voices MUST preserve the engine's graph and submitted buffers.
+Wine's engine MUST run its host stream only while it runs, so an engine left in reserve keeps the device idle.
 **Verification**: Test
 
 ### WINE-XAUDIO-6 Source sequencing
