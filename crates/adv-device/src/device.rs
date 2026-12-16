@@ -259,14 +259,27 @@ impl StreamSession {
     /// so only the latency beyond it counts.
     fn publish_latency(&self) {
         #[cfg(target_os = "macos")]
-        let frames = self.device.as_ref().and_then(|device| {
+        let latency_us = self.device.as_ref().and_then(|device| {
             let cpal::platform::DeviceInner::CoreAudio(device) = device.as_inner();
-            device.output_latency_frames()
+            let rate = self.metrics.device_sample_rate.load(Ordering::Relaxed);
+            device
+                .output_latency_frames()
+                .map(|frames| u64::from(frames) * 1_000_000 / rate)
         });
-        #[cfg(not(target_os = "macos"))]
-        let frames: Option<u32> = None;
-        let rate = self.metrics.device_sample_rate.load(Ordering::Relaxed);
-        let latency_us = frames.map_or(0, |frames| u64::from(frames) * 1_000_000 / rate);
+        #[cfg(target_os = "ios")]
+        let latency_us = self.device.as_ref().and_then(|device| {
+            let cpal::platform::DeviceInner::CoreAudio(device) = device.as_inner();
+            device.output_latency_us()
+        });
+        // AAudio answers per stream, from the presented timestamp.
+        #[cfg(target_os = "android")]
+        let latency_us = self.stream.as_ref().and_then(|stream| {
+            let cpal::platform::StreamInner::AAudio(stream) = stream.as_inner();
+            stream.output_latency_us()
+        });
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+        let latency_us: Option<u64> = None;
+        let latency_us = latency_us.unwrap_or(0);
         self.metrics
             .output_latency_us
             .store(latency_us, Ordering::Relaxed);

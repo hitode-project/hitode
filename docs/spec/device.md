@@ -136,7 +136,7 @@ A process's first CoreAudio query takes 100 to 200 ms. On macOS, mounting a real
 
 DirectSound cursors, natural ends and notifications come from the mixer in every timeline, with or without a device. Until the mixer mixes a new generation, its play cursor holds at the generation's start.
 
-The device worker publishes the output latency beyond the callback buffer on each open and check, never from the callback. On macOS it sums the device latency, safety offset and output stream latency; elsewhere it is 0.
+The device worker publishes the output latency beyond the callback buffer on each open and check, never from the callback. On macOS it sums the device latency, safety offset and output stream latency. iOS reads the audio session's output latency. Android takes the frames AAudio read less its presented timestamp carried forward to now, and 0 until the stream has one.
 
 ### DEV-AUDIO-2 Control delivery
 

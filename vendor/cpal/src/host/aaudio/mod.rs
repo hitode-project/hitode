@@ -622,6 +622,33 @@ impl DeviceTrait for Device {
     }
 }
 
+impl Stream {
+    /// The output's presentation latency past what AAudio has read, in
+    /// microseconds: the frames read less the presented position, carried
+    /// forward from its timestamp to now. `None` until the stream has a
+    /// timestamp, such as before it starts.
+    pub fn output_latency_us(&self) -> Option<u64> {
+        let Self::Output(stream) = self else {
+            return None;
+        };
+        let stamp = stream.timestamp(ndk::audio::Clockid::Monotonic).ok()?;
+        let read = stream.frames_read();
+        let mut now = ndk_sys::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { ndk_sys::clock_gettime(ndk_sys::CLOCK_MONOTONIC as _, &mut now) } != 0 {
+            return None;
+        }
+        let rate = i128::from(stream.sample_rate().max(1));
+        let now_ns = i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec);
+        let since = (now_ns - i128::from(stamp.time_nanoseconds)).max(0);
+        let presented = i128::from(stamp.frame_position) + since * rate / 1_000_000_000;
+        let behind = (i128::from(read) - presented).max(0);
+        u64::try_from(behind * 1_000_000 / rate).ok()
+    }
+}
+
 impl StreamTrait for Stream {
     fn play(&self) -> Result<(), PlayStreamError> {
         match self {

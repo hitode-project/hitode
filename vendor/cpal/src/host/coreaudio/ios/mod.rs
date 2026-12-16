@@ -69,6 +69,14 @@ impl HostTrait for Host {
 }
 
 impl Device {
+    /// The session's hardware output latency in microseconds, beyond the IO
+    /// buffer the render callback already accounts for.
+    pub fn output_latency_us(&self) -> Option<u64> {
+        let session = unsafe { objc2_avf_audio::AVAudioSession::sharedInstance() };
+        let seconds = unsafe { session.outputLatency() };
+        (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1_000_000.0).round() as u64)
+    }
+
     #[inline]
     fn name(&self) -> Result<String, DeviceNameError> {
         Ok("Default Device".to_owned())
