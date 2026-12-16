@@ -22,7 +22,7 @@ fn probe(name: &str, expected: &str) {
     let case = thread.name().unwrap();
     if !std::env::args().any(|arg| arg == case) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([case, "--exact", "--nocapture"])
+            .args([case, "--exact", "--nocapture", "--include-ignored"])
             .output()
             .unwrap();
         assert!(
@@ -202,6 +202,13 @@ fn media_foundation_samples() {
     if std::panic::catch_unwind(|| probe("mf", "media mf ok")).is_err() {
         eprintln!("media_foundation_samples failed; allowed");
     }
+}
+
+// spec: WINE-MEDIA-1, WINE-MEDIA-2
+#[test]
+#[ignore = "requires a hitode-wine dist built with mfreadwrite-preserve-d3d-samples.patch"]
+fn media_foundation_d3d11_shared_samples() {
+    probe("mf_d3d11_shared", "media mf d3d11 shared ok");
 }
 
 // spec: WINE-MEDIA-1, WINE-MEDIA-2, WINE-MEDIA-6, WINE-MEDIA-8, WINE-MEDIA-11
