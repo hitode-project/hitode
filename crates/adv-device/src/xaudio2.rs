@@ -578,6 +578,8 @@ pub struct Graph {
     callbacks: Vec<u32>,
     running: bool,
     tail_hold: u8,
+    wake: crate::feed::Wake,
+    emitted: bool,
     render_pass: u64,
     device_rate: Arc<AtomicU32>,
     reported_rate: u32,
@@ -617,6 +619,8 @@ impl Graph {
                 callbacks: Vec::new(),
                 running: true,
                 tail_hold: 0,
+                wake: crate::feed::Wake::None,
+                emitted: false,
                 render_pass: 0,
                 device_rate,
                 reported_rate: rate,
@@ -628,6 +632,7 @@ impl Graph {
         )
     }
     fn emit(&mut self, notice: Notice) {
+        self.emitted = true;
         if self.pending_notices.is_empty() {
             if let Err(notice) = self.events.push(notice) {
                 self.pending_notices.push_back(notice);
@@ -973,6 +978,7 @@ impl Graph {
             .iter()
             .any(|v| v.stage == 0 && (v.playing || v.tails))
     }
+    /// Hand the notices on, waking the session for them.
     fn publish(&mut self) {
         while let Some(notice) = self.pending_notices.pop_front() {
             if let Err(notice) = self.events.push(notice) {
@@ -980,6 +986,13 @@ impl Graph {
                 break;
             }
         }
+        if std::mem::take(&mut self.emitted) {
+            self.wake.wake();
+        }
+    }
+    /// Who drains the notices; nobody until the session sets it.
+    pub fn set_wake(&mut self, wake: crate::feed::Wake) {
+        self.wake = wake;
     }
     pub fn render(&mut self, output: &mut [f32], channels: u16, rate: u32, pts: f64) {
         self.service();

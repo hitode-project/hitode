@@ -955,7 +955,8 @@ After the queue ran dry, the position MUST count from when the next header was w
 
 ### WINE-XAUDIO-3 Callback delivery
 
-**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes below streaming headroom, and late callbacks MUST NOT stall device consumption. At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flushing the next buffer before it starts.
+**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes below streaming headroom. Callbacks MUST reach the worker as the device reaches them, without fixed polling, and late ones MUST NOT stall device consumption.
+At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flushing the next buffer before it starts.
 **Verification**: Test
 
 ### WINE-XAUDIO-4 Native volume meter

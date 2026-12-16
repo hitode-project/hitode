@@ -594,6 +594,12 @@ fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
     let (control, mut graph) = device::Graph::new_with_rate(output_rate);
     graph.owner = object;
     graph.generation = generation;
+    graph.set_wake(
+        env.ext
+            .get::<adv_device::AudioControl>()
+            .stream()
+            .execution_wake(),
+    );
     let source = source(env, object);
     env.ext
         .get::<adv_device::AudioControl>()
@@ -2055,8 +2061,17 @@ fn worker(env: &mut Env<'_>) -> Outcome {
     )
 }
 
+/// Hand the graphs' callbacks to the worker once the device reaches them. A
+/// graph wakes the session when it emits, and a callback not yet due sets
+/// the deadline. Without a live device the mixer moves only when the session
+/// syncs it, so the session wakes each 10 ms pass while a graph has
+/// something to run.
 pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String> {
     let now = machine.sys.clock.now_us();
+    let connected = machine
+        .ext
+        .get::<adv_device::AudioControl>()
+        .device_connected();
     let device_now = machine
         .ext
         .get::<adv_device::AudioControl>()
@@ -2077,6 +2092,17 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
                 state.callbacks.push_back(callback);
             }
         }
+    }
+    let busy = |id: &u32, engine: &Engine| {
+        !engine.fallback
+            && engine.running
+            && (!engine.callbacks.is_empty()
+                || state
+                    .voices
+                    .values()
+                    .any(|voice| voice.engine == *id && voice.playing))
+    };
+    if !connected && state.engines.iter().any(|(id, engine)| busy(id, engine)) {
         deadline = Some(now + 10_000);
     }
     for voice in state.voices.values().filter(|voice| voice.playing) {

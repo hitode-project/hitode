@@ -13,6 +13,16 @@ pub enum Wake {
     /// Nobody: the producer looks when it next runs.
     None,
 }
+impl Wake {
+    /// Wake the producer; lock-free, so the audio callback may call it.
+    pub fn wake(&self) {
+        match self {
+            Wake::Thread(wake) => wake.notify(),
+            Wake::Execution(wake) => wake.signal(),
+            Wake::None => {}
+        }
+    }
+}
 
 /// A source's low-water event. The consumer marks it hungry once its lead
 /// falls below the low water and wakes the producer; the producer takes the
@@ -40,11 +50,7 @@ impl Feeder {
         if lead < f64::from_bits(self.low.load(Ordering::Relaxed))
             && !self.hungry.swap(true, Ordering::AcqRel)
         {
-            match &self.wake {
-                Wake::Thread(wake) => wake.notify(),
-                Wake::Execution(wake) => wake.signal(),
-                Wake::None => {}
-            }
+            self.wake.wake();
         }
     }
     /// For the producer: whether the event fired since it last took it.
