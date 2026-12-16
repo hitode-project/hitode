@@ -148,6 +148,28 @@ impl RingState {
         Some(frame * i128::from(align.max(1)) >= i128::from(bytes))
     }
 
+    /// The play position at device time `now` in bytes, unwrapped from the
+    /// generation's start as the write frontier is. `None` until the mixer
+    /// publishes that generation.
+    pub fn played(&self, now: u64, generation: u64) -> Option<u64> {
+        let (epoch, bytes, align, minimum, looping, (_, chosen)) = self.snapshot(|| {
+            (
+                self.generation.load(Ordering::Relaxed),
+                self.bytes.load(Ordering::Relaxed),
+                self.align.load(Ordering::Relaxed),
+                self.minimum_position.load(Ordering::Relaxed),
+                self.looping.load(Ordering::Relaxed),
+                self.map.anchors(i128::from(now) * 1_000),
+            )
+        });
+        (epoch == generation).then(|| {
+            interpolate(&chosen, now, align.max(1), bytes, looping)
+                .0
+                .max(i128::from(minimum))
+                .max(0) as u64
+        })
+    }
+
     pub fn cursor(&self, now: u64, generation: u64) -> Option<u32> {
         self.cursors_at(now, now, generation).map(|(play, _)| play)
     }
@@ -181,29 +203,8 @@ impl RingState {
         }
         let align = align.max(1);
         let base = |anchor: &Anchor| (anchor.phase_q32 >> 32) * u64::from(align);
-        let interp_bytes = |anchor: &Anchor, now_us: u64| -> (i128, bool) {
-            let now_ns = i128::from(now_us) * 1_000;
-            let draining_end =
-                !looping && base(anchor) >= u64::from(bytes) && now_ns < i128::from(anchor.pts_ns);
-            let pos = if anchor.playing || draining_end {
-                // A playing segment runs from its start anchor, which stays
-                // put while mixing extends it, so the position never steps
-                // back; a draining end runs back from where mixing stopped.
-                let (from_ns, from_phase) = if anchor.playing {
-                    (anchor.start_ns, anchor.start_phase_q32)
-                } else {
-                    (anchor.pts_ns, anchor.phase_q32)
-                };
-                let delta_ns = now_ns - i128::from(from_ns);
-                let delta_q32 =
-                    ((delta_ns * i128::from(anchor.frequency)) << 32).div_euclid(1_000_000_000);
-                let frame = (i128::from(from_phase) + delta_q32).div_euclid(1i128 << 32);
-                frame * i128::from(align)
-            } else {
-                i128::from(base(anchor))
-            };
-            (pos, draining_end)
-        };
+        let interp_bytes =
+            |anchor: &Anchor, now_us: u64| interpolate(anchor, now_us, align, bytes, looping);
         let (play_raw, draining_end) = interp_bytes(&chosen, play_now);
         if !looping && play_raw >= i128::from(bytes) {
             return Some((0, 0));
@@ -1434,6 +1435,37 @@ impl RingVoice {
             }
         }
     }
+}
+
+/// A segment's play position at `now_us` in bytes, and whether a one-shot
+/// end is still draining toward the device.
+fn interpolate(
+    anchor: &Anchor,
+    now_us: u64,
+    align: u32,
+    bytes: u32,
+    looping: bool,
+) -> (i128, bool) {
+    let now_ns = i128::from(now_us) * 1_000;
+    let base = (anchor.phase_q32 >> 32) * u64::from(align);
+    let draining_end = !looping && base >= u64::from(bytes) && now_ns < i128::from(anchor.pts_ns);
+    let pos = if anchor.playing || draining_end {
+        // A playing segment runs from its start anchor, which stays put while
+        // mixing extends it, so the position never steps back; a draining end
+        // runs back from where mixing stopped.
+        let (from_ns, from_phase) = if anchor.playing {
+            (anchor.start_ns, anchor.start_phase_q32)
+        } else {
+            (anchor.pts_ns, anchor.phase_q32)
+        };
+        let delta_ns = now_ns - i128::from(from_ns);
+        let delta_q32 = ((delta_ns * i128::from(anchor.frequency)) << 32).div_euclid(1_000_000_000);
+        let frame = (i128::from(from_phase) + delta_q32).div_euclid(1i128 << 32);
+        frame * i128::from(align)
+    } else {
+        i128::from(base)
+    };
+    (pos, draining_end)
 }
 
 #[cfg(test)]

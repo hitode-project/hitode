@@ -36,6 +36,8 @@ pub struct PlaybackClock {
     live_limit_us: AtomicU64,
     paused: AtomicBool,
     paused_us: AtomicU64,
+    output_latency_us: AtomicU64,
+    presented_us: AtomicU64,
 }
 
 impl Default for PlaybackClock {
@@ -62,6 +64,8 @@ impl PlaybackClock {
             live_limit_us: AtomicU64::new(u64::MAX),
             paused: AtomicBool::new(false),
             paused_us: AtomicU64::new(0),
+            output_latency_us: AtomicU64::new(0),
+            presented_us: AtomicU64::new(0),
         }
     }
     pub fn uses_device_time(&self) -> bool {
@@ -73,6 +77,25 @@ impl PlaybackClock {
     }
     pub fn now_us(&self, virtual_us: u64) -> u64 {
         self.now_at(virtual_us, self.host_now_us())
+    }
+    /// When what the device consumed by now is heard: device time less the
+    /// output latency beyond the callback buffer; guest time without a
+    /// device. It never steps back, so a device start or a latency rise holds
+    /// it until the device time catches up.
+    pub fn presented_us(&self, virtual_us: u64) -> u64 {
+        let consumed = self.now_us(virtual_us);
+        let current = if self.uses_device_time() {
+            consumed.saturating_sub(self.output_latency_us.load(Ordering::Relaxed))
+        } else {
+            consumed
+        };
+        self.presented_us
+            .fetch_max(current, Ordering::Relaxed)
+            .max(current)
+    }
+    /// The device worker publishes the output latency on each open and check.
+    pub(crate) fn set_output_latency(&self, latency_us: u64) {
+        self.output_latency_us.store(latency_us, Ordering::Relaxed);
     }
     pub(crate) fn host_now_us(&self) -> u64 {
         self.host.now_us()
@@ -254,6 +277,27 @@ mod tests {
         assert_eq!(clock.now_at(9_000_000, 200_000_000), 1_010_000);
         clock.suspend_at(false, 200_000_000);
         assert_eq!(clock.now_at(0, 200_005_000), 1_015_000);
+    }
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn presented_time_trails_the_device_by_the_output_latency_without_stepping_back() {
+        let host = Arc::new(AtomicU64::new(0));
+        let c = PlaybackClock::with_host_time(true, HostTime::Manual(host.clone()));
+        // Guest time runs it until a device starts.
+        assert_eq!(c.presented_us(40_000), 40_000);
+        c.set_output_latency(30_000);
+        assert!(c.start_device(50_000));
+        // The first 30 ms the device consumes are not heard yet.
+        host.store(10_000, Ordering::Release);
+        assert_eq!(c.now_us(0), 60_000);
+        assert_eq!(c.presented_us(0), 40_000);
+        host.store(25_000, Ordering::Release);
+        assert_eq!(c.presented_us(0), 45_000);
+        // A deeper route holds it rather than rewinding.
+        c.set_output_latency(60_000);
+        assert_eq!(c.presented_us(0), 45_000);
+        host.store(60_000, Ordering::Release);
+        assert_eq!(c.presented_us(0), 50_000);
     }
     #[test]
     fn virtual_device_is_deterministic_and_does_not_follow_host_time() {

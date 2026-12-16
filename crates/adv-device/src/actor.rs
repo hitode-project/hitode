@@ -464,7 +464,7 @@ struct Counters {
 }
 pub(crate) struct Shared {
     engine: AtomicPtr<Engine>,
-    clock: Arc<PlaybackClock>,
+    pub(crate) clock: Arc<PlaybackClock>,
     rate: AtomicU32,
     prepare_pending: AtomicBool,
     prepare_source: AtomicU64,

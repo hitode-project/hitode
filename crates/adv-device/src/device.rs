@@ -203,6 +203,7 @@ impl StreamSession {
         self.drain_capture();
         self.device = None;
         self.metrics.output_latency_us.store(0, Ordering::Relaxed);
+        self.source.shared.clock.set_output_latency(0);
         if clear_cache {
             self.clear_cache();
         }
@@ -265,10 +266,11 @@ impl StreamSession {
         #[cfg(not(target_os = "macos"))]
         let frames: Option<u32> = None;
         let rate = self.metrics.device_sample_rate.load(Ordering::Relaxed);
-        self.metrics.output_latency_us.store(
-            frames.map_or(0, |frames| u64::from(frames) * 1_000_000 / rate),
-            Ordering::Relaxed,
-        );
+        let latency_us = frames.map_or(0, |frames| u64::from(frames) * 1_000_000 / rate);
+        self.metrics
+            .output_latency_us
+            .store(latency_us, Ordering::Relaxed);
+        self.source.shared.clock.set_output_latency(latency_us);
     }
 
     fn start(&mut self, device: &cpal::Device) -> Result<cpal::Stream, String> {

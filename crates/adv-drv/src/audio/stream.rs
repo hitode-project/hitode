@@ -264,10 +264,19 @@ pub(super) fn call(
             if read(env, args + 8)? != 0 {
                 hr = 0x8000_4001;
             } else {
+                // The clock counts the frames heard: the mixer's play position
+                // when output reaches the speaker, never past those written.
+                let align = u64::from(s.format.mixer_align());
+                let presented = audio.playback_clock().presented_us(env.sys.clock.now_us());
+                let frontier = s.consumed + u64::from(s.held);
+                let heard = s
+                    .voice
+                    .played(presented, s.generation)
+                    .map_or(s.consumed, |bytes| (bytes / align).min(frontier));
                 wide(
                     env,
                     read(env, args + 16)?,
-                    (s.written - u64::from(s.held))
+                    (s.written - u64::from(s.held) + heard).saturating_sub(s.consumed)
                         * if s.share == 0 {
                             u64::from(s.format.align)
                         } else {

@@ -54,18 +54,18 @@ pub(crate) struct Origin {
     pub(crate) device_us: Option<u64>,
 }
 
-/// Sample guest time alongside audio playback time when a real output may
+/// Sample guest time alongside the time audio is heard when a real output may
 /// drive it, including while sources wait for a device. Running graphs follow
-/// audio playback time so >50 ms guest
-/// clock clamps during heavy video decoding do not permanently drift the graph
-/// behind audio hardware and starve DirectSound renderers.
+/// it so >50 ms guest clock clamps during heavy video decoding do not
+/// permanently drift the graph behind audio hardware and starve DirectSound
+/// renderers, and so video waits out the output latency with the sound.
 pub(crate) fn clock_sample(env: &Env<'_>) -> Origin {
     let guest_us = env.sys.clock.now_us();
     let device_us = env
         .ext
         .try_get::<crate::dsound::Sound>()
         .filter(|sound| sound.playback_clock.device_allowed())
-        .map(|sound| sound.playback_clock.now_us(guest_us));
+        .map(|sound| sound.playback_clock.presented_us(guest_us));
     Origin {
         guest_us,
         device_us,
