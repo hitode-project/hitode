@@ -28,10 +28,11 @@ const INITIAL_SOURCES: usize = 256;
 /// Touches queued between two mixer passes; more make it look at every
 /// source once.
 const TOUCHES: usize = 1024;
-/// Commands the queue to the mixer holds; the execution thread keeps up to
-/// `BACKLOG` more until it has room.
+/// Commands the queue to the mixer holds; the execution thread keeps the
+/// rest in order until it has room, however many, so sending never fails.
+/// They pile up only while a device's callbacks stall, which its output
+/// ends within a second.
 const COMMANDS: usize = 2048;
-const BACKLOG: usize = 4096;
 /// Events the mixer sends between two pumps of the execution thread.
 const EVENTS: usize = 4096;
 /// Objects the mixer hands back to be freed off the callback.
@@ -185,6 +186,10 @@ enum Command {
     /// A queue's loop break and the buffers it was handed before.
     BreakLoop(u64, u64),
     QueuePause(u64, Option<u64>),
+    /// A ring's item that found its lane full, in order with its commands.
+    RingItem(u64, RingItem),
+    /// A timed stream's item that found its lane full.
+    OwnedItem(u64, OwnedItem),
     /// Takes a command slot and changes nothing, as tests fill the queue.
     #[cfg(any(test, feature = "test-support"))]
     Nothing(u64),
@@ -202,7 +207,9 @@ impl Command {
             | Command::Remove(id)
             | Command::QueueFlush(id, _)
             | Command::BreakLoop(id, _)
-            | Command::QueuePause(id, _) => Some(*id),
+            | Command::QueuePause(id, _)
+            | Command::RingItem(id, _)
+            | Command::OwnedItem(id, _) => Some(*id),
             #[cfg(any(test, feature = "test-support"))]
             Command::Nothing(id) => Some(*id),
             Command::Suspend(_) => None,
@@ -535,16 +542,7 @@ struct Control {
     device_us: u64,
 }
 impl Control {
-    #[allow(clippy::result_large_err)] // SPSC transfers inline commands.
-    fn enqueue(
-        &mut self,
-        command: Command,
-        slot: Option<usize>,
-        shared: &Shared,
-    ) -> Result<(), Command> {
-        if !self.backlog.is_empty() && self.backlog.len() == self.backlog.capacity() {
-            return Err(command);
-        }
+    fn enqueue(&mut self, command: Command, slot: Option<usize>, shared: &Shared) {
         let entry = command
             .source()
             .and_then(|source| self.sources.get(&source));
@@ -568,7 +566,6 @@ impl Control {
         }
         self.sent += 1;
         shared.sent.store(self.sent, Ordering::Release);
-        Ok(())
     }
     /// Tell the mixer to look at `source`, once until it does.
     fn touch(&mut self, source: u64, overflow: &AtomicBool) {
@@ -712,7 +709,7 @@ impl AudioControl {
                 commands: commands_tx,
                 events: events_rx,
                 retired: retired_rx,
-                backlog: VecDeque::with_capacity(BACKLOG),
+                backlog: VecDeque::new(),
                 sources: BTreeMap::new(),
                 sent: 0,
                 free: (0..INITIAL_SOURCES).collect(),
@@ -733,13 +730,13 @@ impl AudioControl {
     pub fn stream(&self) -> crate::AudioStream {
         self.stream.clone()
     }
-    fn send(&self, command: Command) -> bool {
-        self.try_send(command).is_ok()
+    fn send(&self, command: Command) {
+        self.send_to(command, None);
     }
     /// Insert `voice` in its source's slot, or else the lowest free one,
     /// doubling the slots when none is free, and record it as `kind`
     /// converting from `frequency`.
-    fn insert_voice(&self, voice: Voice, frequency: u32, kind: Kind) -> Result<(), Voice> {
+    fn insert_voice(&self, voice: Voice, frequency: u32, kind: Kind) {
         let source = voice.source();
         let local = self.local.borrow_mut();
         let capacity = local.voice_capacity;
@@ -755,12 +752,7 @@ impl AudioControl {
             live: vec![0; capacity * 2 / 64],
         });
         drop(local);
-        if let Err(command) = self.try_send_to(Command::Insert(voice, growth), Some(slot)) {
-            let Command::Insert(voice, _) = command else {
-                unreachable!("source insertion command")
-            };
-            return Err(voice);
-        }
+        self.send_to(Command::Insert(voice, growth), Some(slot));
         let mut local = self.local.borrow_mut();
         local.free.remove(&slot);
         if grows {
@@ -777,7 +769,6 @@ impl AudioControl {
         );
         drop(local);
         self.warm();
-        Ok(())
     }
     /// After a removal was sent: forget the source; a later insertion may
     /// take its slot.
@@ -786,25 +777,19 @@ impl AudioControl {
             local.free.insert(entry.slot);
         }
     }
-    #[allow(clippy::result_large_err)] // SPSC transfers inline commands without allocating an envelope.
-    fn try_send(&self, command: Command) -> Result<(), Command> {
-        self.try_send_to(command, None)
-    }
     /// Send `command`, to `slot` when it inserts a source.
-    #[allow(clippy::result_large_err)]
-    fn try_send_to(&self, command: Command, slot: Option<usize>) -> Result<(), Command> {
+    fn send_to(&self, command: Command, slot: Option<usize>) {
         // Source admission has already serviced the lane. Preserve its checked slot.
         if !matches!(command, Command::Insert(..)) {
             self.maintain();
         }
         self.local
             .borrow_mut()
-            .enqueue(command, slot, &self.stream.shared)?;
+            .enqueue(command, slot, &self.stream.shared);
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
         self.want_device();
-        Ok(())
     }
     /// Open the real output's device ahead of playback, as a guest sets up
     /// audio: it creates a buffer, voice or stream, or opens an output.
@@ -883,15 +868,13 @@ impl AudioControl {
                 break;
             }
         }
-        if local.backlog.len() < local.backlog.capacity()
-            && shared.prepare_pending.swap(false, Ordering::AcqRel)
-        {
+        if shared.prepare_pending.swap(false, Ordering::AcqRel) {
             let source = shared.prepare_source.load(Ordering::Relaxed);
             let frequency = local.sources.get(&source).map(|entry| entry.frequency);
             if let Some(frequency) = frequency
                 && let Ok(converter) = Converter::new(frequency, rate)
             {
-                let _ = local.enqueue(Command::Prepare(source, converter), None, shared);
+                local.enqueue(Command::Prepare(source, converter), None, shared);
             }
         }
     }
@@ -929,9 +912,9 @@ impl AudioControl {
         events
     }
     /// Retire every source owned by an exiting process, including movie PCM.
-    /// A saturated command queue returns false; repeat before dropping the
-    /// process. Accepted removals and later events remain safe on every retry.
-    pub fn remove_owner(&self, owner: u32) -> bool {
+    /// Its events stop at once; its sources go as the mixer takes the
+    /// removals, and their storage is freed back on the execution thread.
+    pub fn remove_owner(&self, owner: u32) {
         self.maintain();
         let sources: Vec<u64> = {
             let mut local = self.local.borrow_mut();
@@ -947,12 +930,10 @@ impl AudioControl {
             sources.sort_unstable();
             sources.into_iter().map(|(_, source)| source).collect()
         };
-        let mut complete = true;
         for source in sources {
-            complete &= self.remove_pcm(source);
+            self.remove_pcm(source);
         }
         self.maintain();
-        complete
     }
     pub fn playback_clock(&self) -> Arc<PlaybackClock> {
         self.stream.shared.clock.clone()
@@ -1007,14 +988,7 @@ impl AudioControl {
     pub fn active(&self) -> bool {
         self.stream.active()
     }
-    /// A source insertion takes one command. The execution owner is the only
-    /// producer, so a guest can park before creating a buffer when this is full.
-    pub fn can_insert_source(&self) -> bool {
-        self.maintain();
-        let local = self.local.borrow();
-        local.backlog.len() < local.backlog.capacity()
-    }
-    pub fn suspend(&self, suspended: bool) -> bool {
+    pub fn suspend(&self, suspended: bool) {
         let shared = &self.stream.shared;
         shared.clock.suspend_device(suspended);
         shared.suspended.store(suspended, Ordering::Release);
@@ -1023,13 +997,12 @@ impl AudioControl {
             // A session pause does not count as waiting for a device.
             shared.set_timeline(timeline);
         }
-        self.send(Command::Suspend(suspended))
+        self.send(Command::Suspend(suspended));
     }
     pub fn add_ring(&self, source: u64, config: RingConfig) -> Result<Arc<RingState>, String> {
         self.maintain();
         self.add_ring_with_gain(source, config, [1.0; 2])
     }
-    /// Publish a prepared ring in the command slot checked by `can_insert_source`.
     pub fn add_ring_with_gain(
         &self,
         source: u64,
@@ -1080,48 +1053,37 @@ impl AudioControl {
             gain: follower,
         };
         let kind = Kind::Ring { align, items, gain };
-        if self.insert_voice(ring, frequency, kind).is_err() {
-            return Err("audio command limit".into());
-        }
+        self.insert_voice(ring, frequency, kind);
         Ok(state)
     }
-    pub fn play_ring(&self, source: u64, looping: bool, generation: u64) -> bool {
+    pub fn play_ring(&self, source: u64, looping: bool, generation: u64) {
         self.play_ring_at(source, looping, generation, None)
     }
-    /// Admission is atomic: a rejected restart changes neither cursor nor epoch.
-    #[must_use]
-    pub fn play_ring_at(
-        &self,
-        source: u64,
-        looping: bool,
-        generation: u64,
-        position: Option<u32>,
-    ) -> bool {
+    /// The start, position and notification epoch in one command.
+    pub fn play_ring_at(&self, source: u64, looping: bool, generation: u64, position: Option<u32>) {
         self.send(Command::Play(source, looping, generation, position))
     }
-    pub fn change_generation(&self, source: u64, generation: u64) -> bool {
+    pub fn change_generation(&self, source: u64, generation: u64) {
         self.send(Command::Epoch(source, generation))
     }
-    pub fn stop_ring(&self, source: u64) -> bool {
+    pub fn stop_ring(&self, source: u64) {
         self.send(Command::Stop(source, None))
     }
-    /// Commit the stop and notification epoch through a single queue slot.
-    #[must_use]
-    pub fn stop_ring_generation(&self, source: u64, generation: u64) -> bool {
+    /// The stop and notification epoch in one command.
+    pub fn stop_ring_generation(&self, source: u64, generation: u64) {
         self.send(Command::Stop(source, Some(generation)))
     }
-    pub fn set_position(&self, source: u64, position: u32) -> bool {
+    pub fn set_position(&self, source: u64, position: u32) {
         self.position(source, position, None)
     }
-    /// Commit the seek and notification epoch through a single queue slot.
-    #[must_use]
-    pub fn seek_ring(&self, source: u64, position: u32, generation: u64) -> bool {
+    /// The seek and notification epoch in one command.
+    pub fn seek_ring(&self, source: u64, position: u32, generation: u64) {
         self.position(source, position, Some(generation))
     }
-    fn position(&self, source: u64, position: u32, generation: Option<u64>) -> bool {
+    fn position(&self, source: u64, position: u32, generation: Option<u64>) {
         self.send(Command::Position(source, position, generation))
     }
-    pub fn written(&self, source: u64, offset: u32, len: u32) -> bool {
+    pub fn written(&self, source: u64, offset: u32, len: u32) {
         let align = match self.local.borrow().sources.get(&source) {
             Some(Entry {
                 kind: Kind::Ring { align, .. },
@@ -1156,7 +1118,7 @@ impl AudioControl {
             },
         )
     }
-    pub fn committed(&self, source: u64, offset: u32, len: u32) -> bool {
+    pub fn committed(&self, source: u64, offset: u32, len: u32) {
         self.mark(
             source,
             Mark {
@@ -1168,15 +1130,17 @@ impl AudioControl {
         )
     }
     /// Hand a Lock or an Unlock to ring `source` behind its earlier items.
-    fn mark(&self, source: u64, mark: Mark) -> bool {
-        self.hand_ring(source, RingItem::Mark(mark)).unwrap_or(true)
+    fn mark(&self, source: u64, mark: Mark) {
+        self.hand_ring(source, RingItem::Mark(mark));
     }
     /// Hand `item` to ring `source` behind its earlier ones and the commands
-    /// sent before it; `None` when `source` is no ring. Items count as
-    /// pending commands until the mixer takes them.
-    fn hand_ring(&self, source: u64, item: RingItem) -> Option<bool> {
+    /// sent before it; there is nothing to hand once it is gone. Items count
+    /// as pending commands until the mixer takes them. A full lane sends the
+    /// item as a command: lane items after it wait for the commands sent
+    /// before them, so the order holds.
+    fn hand_ring(&self, source: u64, item: RingItem) {
         self.maintain();
-        let pending = &self.stream.shared.pending_commands;
+        let shared = &self.stream.shared;
         let mut local = self.local.borrow_mut();
         let after = local.sent;
         let Some(Entry {
@@ -1184,22 +1148,21 @@ impl AudioControl {
             ..
         }) = local.sources.get_mut(&source)
         else {
-            return None;
+            return;
         };
-        pending.fetch_add(1, Ordering::Release);
-        if items.push(after, item).is_err() {
-            pending.fetch_sub(1, Ordering::Release);
-            return Some(false);
+        shared.pending_commands.fetch_add(1, Ordering::Release);
+        if let Err(item) = items.push(after, item) {
+            shared.pending_commands.fetch_sub(1, Ordering::Release);
+            local.enqueue(Command::RingItem(source, item), None, shared);
         }
-        local.touch(source, &self.stream.shared.touch_overflow);
+        local.touch(source, &shared.touch_overflow);
         drop(local);
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
         self.want_device();
-        Some(true)
     }
-    pub fn set_notifications(&self, source: u64, entries: Vec<(u32, u32)>) -> bool {
+    pub fn set_notifications(&self, source: u64, entries: Vec<(u32, u32)>) {
         self.send(Command::Notices(source, entries))
     }
     /// A ring takes the rate change in order with its Locks and commands,
@@ -1207,15 +1170,15 @@ impl AudioControl {
     /// same playback generation. A refused change leaves the rate.
     pub fn set_frequency(&self, source: u64, frequency: u32) -> Result<(), String> {
         let converter = Converter::new(frequency, self.stream.shared.rate.load(Ordering::Acquire))?;
-        let handed = if self.owned(source) {
-            self.hand_over(source, OwnedItem::Retune(frequency, converter))
-                .is_ok()
+        if self.owned(source) {
+            if self
+                .hand_over(source, OwnedItem::Retune(frequency, converter))
+                .is_some()
+            {
+                return Err("a timed stream fed off the execution thread keeps its rate".into());
+            }
         } else {
-            self.hand_ring(source, RingItem::Retune(frequency, converter))
-                .unwrap_or(true)
-        };
-        if !handed {
-            return Err("audio command limit".into());
+            self.hand_ring(source, RingItem::Retune(frequency, converter));
         }
         if let Some(entry) = self.local.borrow_mut().sources.get_mut(&source) {
             entry.frequency = frequency;
@@ -1265,38 +1228,33 @@ impl AudioControl {
             voice,
             gain: follower,
         };
-        if self
-            .insert_voice(queue, frequency, Kind::Queue { gain })
-            .is_err()
-        {
-            return Err("audio command limit".into());
-        }
+        self.insert_voice(queue, frequency, Kind::Queue { gain });
         Ok(handle)
     }
     /// Discard everything `queue` holds; its position restarts at zero.
-    pub fn flush_queue(&self, source: u64, queue: &mut QueueHandle) -> bool {
+    pub fn flush_queue(&self, source: u64, queue: &mut QueueHandle) {
         let epoch = queue.next_epoch();
         self.send(Command::QueueFlush(source, epoch))
     }
     /// End the loop group `queue` is playing after the pass being played.
-    pub fn break_loop(&self, source: u64, queue: &QueueHandle) -> bool {
+    pub fn break_loop(&self, source: u64, queue: &QueueHandle) {
         self.send(Command::BreakLoop(source, queue.pushed()))
     }
     /// Send `source` a command that changes nothing, taking a command slot
     /// behind what the source was handed.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn send_nothing(&self, source: u64) -> bool {
+    pub fn send_nothing(&self, source: u64) {
         self.send(Command::Nothing(source))
     }
     /// Pause a queue once its position reaches `at` frames, as reported to
     /// the guest, or resume it with `None`.
-    pub fn pause_queue(&self, source: u64, at: Option<u64>) -> bool {
+    pub fn pause_queue(&self, source: u64, at: Option<u64>) {
         self.send(Command::QueuePause(source, at))
     }
     /// Pause or resume the timed stream `source`; there is nothing to pause
-    /// once it is gone.
-    pub fn pause_pcm(&self, source: u64, paused: bool, _guest_us: u64) -> bool {
-        !self.owned(source) || self.hand_over(source, OwnedItem::Pause(paused)).is_ok()
+    /// once it is gone, nor on a stream fed off the execution thread.
+    pub fn pause_pcm(&self, source: u64, paused: bool, _guest_us: u64) {
+        let _ = self.hand_over(source, OwnedItem::Pause(paused));
     }
     /// All queued PCM has been consumed by the mixer.
     pub fn pcm_drained(&self, source: u64) -> bool {
@@ -1318,44 +1276,42 @@ impl AudioControl {
             })
         )
     }
-    pub fn end_pcm(&self, source: u64) -> bool {
-        if !self.owned(source) {
-            return true;
-        }
-        self.hand_over(source, OwnedItem::End).is_ok()
+    /// End the timed stream `source` after its PCM; there is nothing to end
+    /// once it is gone, nor on a stream fed off the execution thread.
+    pub fn end_pcm(&self, source: u64) {
+        let _ = self.hand_over(source, OwnedItem::End);
     }
-    /// Hand `item` to the timed stream `source` behind what it already has.
-    /// Items count as pending commands until the mixer takes them.
-    fn hand_over(&self, source: u64, item: OwnedItem) -> Result<(), OwnedItem> {
+    /// Hand `item` to the timed stream `source` behind what it already has,
+    /// as [`Self::hand_ring`] does; `item` comes back when the execution
+    /// thread does not feed such a stream.
+    fn hand_over(&self, source: u64, item: OwnedItem) -> Option<OwnedItem> {
         self.maintain();
-        let pending = &self.stream.shared.pending_commands;
-        pending.fetch_add(1, Ordering::Release);
+        let shared = &self.stream.shared;
         let mut local = self.local.borrow_mut();
         let after = local.sent;
-        let result = match local.sources.get_mut(&source) {
-            Some(Entry {
-                kind:
-                    Kind::Owned {
-                        input: Input::Here(input),
-                        ..
-                    },
-                ..
-            }) => input.push(after, item),
-            _ => Err(item),
+        let Some(Entry {
+            kind:
+                Kind::Owned {
+                    input: Input::Here(input),
+                    ..
+                },
+            ..
+        }) = local.sources.get_mut(&source)
+        else {
+            return Some(item);
         };
-        drop(local);
-        if result.is_err() {
-            pending.fetch_sub(1, Ordering::Release);
-            return result;
+        shared.pending_commands.fetch_add(1, Ordering::Release);
+        if let Err(item) = input.push(after, item) {
+            shared.pending_commands.fetch_sub(1, Ordering::Release);
+            local.enqueue(Command::OwnedItem(source, item), None, shared);
         }
-        self.local
-            .borrow_mut()
-            .touch(source, &self.stream.shared.touch_overflow);
+        local.touch(source, &shared.touch_overflow);
+        drop(local);
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
         self.want_device();
-        Ok(())
+        None
     }
     /// Close a timed stream's lane to a producer off the execution thread.
     fn close_input(&self, source: u64) {
@@ -1371,34 +1327,25 @@ impl AudioControl {
             *gate.open.lock().unwrap() = false;
         }
     }
-    pub fn flush_pcm(&self, source: u64) -> bool {
-        self.close_input(source);
-        if !self.send(Command::Remove(source)) {
-            return false;
-        }
-        Self::forget(&mut self.local.borrow_mut(), source);
+    pub fn flush_pcm(&self, source: u64) {
+        self.remove_pcm(source);
         self.stream
             .shared
             .counters
             .flushes
             .fetch_add(1, Ordering::Relaxed);
-        true
     }
-    pub fn remove_pcm(&self, source: u64) -> bool {
+    pub fn remove_pcm(&self, source: u64) {
         self.close_input(source);
-        if !self.send(Command::Remove(source)) {
-            return false;
-        }
+        self.send(Command::Remove(source));
         Self::forget(&mut self.local.borrow_mut(), source);
-        true
     }
     pub fn output_rate(&self) -> u32 {
         self.stream.shared.rate.load(Ordering::Acquire).max(1)
     }
-    pub fn add_xaudio(&self, source: u64, graph: Box<crate::xaudio2::Graph>) -> bool {
+    pub fn add_xaudio(&self, source: u64, graph: Box<crate::xaudio2::Graph>) {
         self.maintain();
-        self.insert_voice(Voice::XAudio { source, graph }, 0, Kind::XAudio)
-            .is_ok()
+        self.insert_voice(Voice::XAudio { source, graph }, 0, Kind::XAudio);
     }
     pub fn push_pcm(&self, block: PcmBlock) -> Result<(), PcmBlock> {
         self.push_pcm_inner(block, false)
@@ -1466,7 +1413,7 @@ impl AudioControl {
             }
             queue_us = state.queued_us.fetch_add(duration, Ordering::Relaxed) + duration;
             state.queued_blocks.fetch_add(1, Ordering::Release);
-            if let Err(item) = self.hand_over(source, OwnedItem::Pcm(block, refill_us)) {
+            if let Some(item) = self.hand_over(source, OwnedItem::Pcm(block, refill_us)) {
                 let OwnedItem::Pcm(block, _) = item else {
                     unreachable!("PCM item")
                 };
@@ -1506,12 +1453,7 @@ impl AudioControl {
                 gain,
                 anchor,
             };
-            if let Err(voice) = self.insert_voice(owned, frequency, kind) {
-                let Voice::Owned { mut voice, .. } = voice else {
-                    unreachable!("owned PCM source")
-                };
-                return Err(voice.take_initial());
-            }
+            self.insert_voice(owned, frequency, kind);
             self.stream
                 .shared
                 .counters
@@ -1876,15 +1818,20 @@ impl Engine {
                             (Voice::Queue { voice, .. }, Command::BreakLoop(_, handed)) => {
                                 voice.break_loop(handed)
                             }
-                            (_, Command::Notices(_, entries)) => {
-                                self.retire(Retired::Notices(entries))
+                            (Voice::Ring { voice, .. }, Command::RingItem(_, item)) => {
+                                voice.apply(item, &mut self.retired)
                             }
-                            _ => {}
+                            (Voice::Owned { voice, .. }, Command::OwnedItem(_, item)) => voice
+                                .apply(
+                                    item,
+                                    self.cursor_us,
+                                    &mut self.retired,
+                                    &shared.counters.ends,
+                                ),
+                            (_, command) => self.retire_command(command),
                         }
                     } else {
-                        if let Command::Notices(_, entries) = command {
-                            self.retire(Retired::Notices(entries))
-                        }
+                        self.retire_command(command);
                     }
                 }
             }
@@ -1970,6 +1917,19 @@ impl Engine {
         shared
             .pending_commands
             .fetch_sub(processed, Ordering::Release);
+    }
+    /// Free what a command that found no source for it carries, off the
+    /// callback.
+    fn retire_command(&mut self, command: Command) {
+        match command {
+            Command::Notices(_, entries) => self.retire(Retired::Notices(entries)),
+            Command::RingItem(_, RingItem::Retune(_, converter))
+            | Command::OwnedItem(_, OwnedItem::Retune(_, converter)) => {
+                self.retire(Retired::Converter(converter))
+            }
+            Command::OwnedItem(_, OwnedItem::Pcm(block, _)) => self.retire(Retired::Pcm(block)),
+            _ => {}
+        }
     }
     fn retire(&mut self, value: Retired) {
         let result = self.retired.push(value);
@@ -2437,7 +2397,7 @@ mod tests {
     }
 
     #[test]
-    fn last_command_slot_commits_ring_control_and_epoch_atomically() {
+    fn ring_control_and_epoch_past_the_queue_capacity_apply_in_order() {
         for operation in 0..3 {
             let control = AudioControl::new(false);
             control
@@ -2455,19 +2415,19 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert!(control.play_ring(1, true, 1));
+            control.play_ring(1, true, 1);
             let mut reader = control.stream().device_reader(1000, 2).unwrap();
             // A command that changes nothing only takes a command slot.
             for _ in 0..6143 {
-                assert!(control.send_nothing(1));
+                control.send_nothing(1);
             }
             let submit = |epoch| match operation {
                 0 => control.seek_ring(1, 100, epoch),
                 1 => control.stop_ring_generation(1, epoch),
                 _ => control.play_ring_at(1, true, epoch, Some(50)),
             };
-            assert!(submit(2), "one slot must admit the whole transaction");
-            assert!(!submit(3), "a rejected transaction must have no effect");
+            submit(2);
+            submit(3);
             drain(&control, &mut reader);
             let Voice::Ring {
                 voice, generation, ..
@@ -2475,7 +2435,7 @@ mod tests {
             else {
                 panic!("ring")
             };
-            assert_eq!(*generation, 2);
+            assert_eq!(*generation, 3);
             match operation {
                 0 => assert_eq!(voice.position(), 100),
                 1 => assert!(!voice.playing),
@@ -2518,7 +2478,7 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty(), "no audio call, no device");
         streaming_ring(&control);
         assert_eq!(*calls.lock().unwrap(), [true], "a buffer opens ahead");
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         assert_eq!(control.stream.shared.timeline(), Timeline::Pending);
         let calls = calls.lock().unwrap();
         assert!(calls.len() > 1 && !calls[1..].contains(&true));
@@ -2564,17 +2524,17 @@ mod tests {
         );
         assert_eq!(visited(&mut reader), 0);
         for source in [7, 150, 299] {
-            assert!(control.play_ring(source, true, 1));
+            control.play_ring(source, true, 1);
         }
         assert_eq!(visited(&mut reader), 3);
         assert_eq!(visited(&mut reader), 3);
         // A gain and a Lock on a stopped ring visit it for one block.
         control.set_gain(42, 0.5);
-        assert!(control.written(42, 0, 100));
+        control.written(42, 0, 100);
         assert_eq!(visited(&mut reader), 4);
         assert_eq!(visited(&mut reader), 3);
         // A stopped ring leaves after the block that publishes the stop.
-        assert!(control.stop_ring(150));
+        control.stop_ring(150);
         assert_eq!(visited(&mut reader), 3);
         assert_eq!(visited(&mut reader), 2);
     }
@@ -2593,14 +2553,14 @@ mod tests {
     fn a_rate_change_waits_for_the_commands_sent_before_it() {
         let control = AudioControl::new(false);
         streaming_ring(&control);
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         drain(&control, &mut reader);
         // The stop waits in the backlog behind a full command lane.
         for _ in 0..3000 {
-            assert!(control.send_nothing(1));
+            control.send_nothing(1);
         }
-        assert!(control.stop_ring_generation(1, 3));
+        control.stop_ring_generation(1, 3);
         control.set_frequency(1, 2000).unwrap();
         reader.read(&mut [], 0);
         assert_eq!(ring_state(&reader), (1000, 1, true));
@@ -2610,19 +2570,35 @@ mod tests {
 
     // spec: DEV-AUDIO-2
     #[test]
-    fn a_rate_change_keeps_the_generation_and_a_refused_one_the_rate() {
+    fn a_rate_change_past_a_full_lane_keeps_its_order_and_a_refused_one_the_rate() {
         let control = AudioControl::new(false);
         streaming_ring(&control);
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         drain(&control, &mut reader);
-        while control.committed(1, 0, 0) {}
-        assert!(control.set_frequency(1, 2000).is_err());
+        assert!(control.set_frequency(1, 0).is_err());
         drain(&control, &mut reader);
         assert_eq!(ring_state(&reader), (1000, 1, true));
+        // The lane is full: the change goes as a command, behind the Unlocks
+        // handed before it and ahead of those handed after.
+        for _ in 0..lane::ITEMS {
+            control.committed(1, 0, 0);
+        }
         control.set_frequency(1, 2000).unwrap();
+        control.set_frequency(1, 3000).unwrap();
+        control.committed(1, 0, 0);
+        reader.read(&mut [], 0);
+        assert_eq!(ring_state(&reader).0, 3000);
         drain(&control, &mut reader);
-        assert_eq!(ring_state(&reader), (2000, 1, true));
+        assert_eq!(ring_state(&reader), (3000, 1, true));
+        assert_eq!(
+            control
+                .stream
+                .shared
+                .pending_commands
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     // spec: DEV-AUDIO-2
@@ -2633,7 +2609,9 @@ mod tests {
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         drain(&control, &mut reader);
         // A full command lane leaves one command behind in the backlog.
-        while control.send_nothing(2) {}
+        for _ in 0..=COMMANDS {
+            control.send_nothing(2);
+        }
         control.set_stereo_gain(1, [0.25, 0.5]);
         let seen = |reader: &crate::DeviceReader| match reader.engine.voices[0].as_ref() {
             Some(Voice::Ring { gain, .. }) => gain.seen,
@@ -2662,9 +2640,9 @@ mod tests {
         drain(&control, &mut reader);
         // The break waits in the backlog behind a full command lane.
         while control.local.borrow().backlog.is_empty() {
-            assert!(control.send_nothing(2));
+            control.send_nothing(2);
         }
-        assert!(control.break_loop(1, &queue));
+        control.break_loop(1, &queue);
         queue.push(group(0.5, 3)).ok().unwrap();
         let tail = crate::queue::QueueBuffer::new(vec![0.75; 10], 0, false, false, 0, 0);
         queue.push(tail).ok().unwrap();
@@ -2691,23 +2669,27 @@ mod tests {
         streaming_ring(&control);
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         // Saturate the command lane; Locks and Unlocks do not take its slots.
-        while control.send_nothing(2) {}
+        for _ in 0..=COMMANDS {
+            control.send_nothing(2);
+        }
         drain(&control, &mut reader);
         // A partial preload while stopped, Play, then a refill while playing.
         // Only that order makes the ring streaming, with a lead to report.
-        assert!(control.written(1, 0, 500));
-        assert!(control.committed(1, 0, 500));
-        assert!(control.play_ring(1, true, 1));
-        assert!(control.written(1, 500, 250));
-        assert!(control.committed(1, 500, 250));
+        control.written(1, 0, 500);
+        control.committed(1, 0, 500);
+        control.play_ring(1, true, 1);
+        control.written(1, 500, 250);
+        control.committed(1, 500, 250);
         reader.read(&mut [0.0; 20], 0);
         let Some(Voice::Ring { voice, .. }) = reader.engine.voices[0].as_ref() else {
             panic!("ring")
         };
         assert!(voice.lead_us().is_some());
-        while control.send_nothing(2) {}
-        assert!(control.written(1, 750, 250));
-        assert!(control.committed(1, 750, 250));
+        for _ in 0..=COMMANDS {
+            control.send_nothing(2);
+        }
+        control.written(1, 750, 250);
+        control.committed(1, 750, 250);
     }
 
     // spec: DEV-AUDIO-2
@@ -2728,13 +2710,40 @@ mod tests {
                 .load(Ordering::Acquire)
         };
         assert_eq!(pending(), 3);
-        assert!(control.flush_pcm(1));
+        control.flush_pcm(1);
         reader.read(&mut [], 0);
         assert!(reader.engine.voices.iter().all(Option::is_none));
         // The untaken blocks are freed with the voice, on this thread.
         control.maintain();
         assert_eq!(pending(), 0);
         assert!(!control.stream().active());
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_timed_stream_past_a_full_lane_takes_its_items_in_order() {
+        let control = AudioControl::new(false);
+        assert!(control.push_pcm(pcm(1, 0, 100)).is_ok());
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        // The device holds the engine: the lane fills and the rest go as
+        // commands, the last pause leaving the stream paused.
+        for i in 0..lane::ITEMS + 9 {
+            control.pause_pcm(1, i % 2 == 0, 0);
+        }
+        control.end_pcm(1);
+        reader.read(&mut [], 0);
+        let Some(Voice::Owned { voice, .. }) = reader.engine.voices[0].as_ref() else {
+            panic!("PCM")
+        };
+        assert!(voice.paused && voice.ended);
+        assert_eq!(
+            control
+                .stream
+                .shared
+                .pending_commands
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     // spec: DEV-AUDIO-2
@@ -2753,9 +2762,9 @@ mod tests {
         drain(&control, &mut reader);
         // The stream's last command waits in the backlog behind a full lane.
         while control.local.borrow().backlog.is_empty() {
-            assert!(control.send_nothing(1));
+            control.send_nothing(1);
         }
-        assert!(control.pause_pcm(1, true, 0));
+        control.pause_pcm(1, true, 0);
         let paused = |reader: &crate::DeviceReader| match reader.engine.voices[0].as_ref() {
             Some(Voice::Owned { voice, .. }) => voice.paused,
             _ => panic!("PCM"),
@@ -2767,7 +2776,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_pcm_lifecycle_commands_keep_ownership_for_retry() {
+    fn pcm_lifecycle_commands_past_the_queue_capacity_take_effect_in_order() {
         let control = AudioControl::new(false);
         assert!(
             control
@@ -2783,25 +2792,18 @@ mod tests {
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         // A command that changes nothing only takes a command slot.
         for _ in 0..6144 {
-            assert!(control.send_nothing(1));
+            control.send_nothing(1);
         }
         // The end travels behind the stream's own PCM, not in the full
         // command lane; it takes effect once the mixer takes it.
-        assert!(control.end_pcm(1));
-        assert!(!control.flush_pcm(1));
-        assert!(!control.remove_pcm(1));
-        assert!(control.owned(1));
+        control.end_pcm(1);
+        control.flush_pcm(1);
+        assert!(!control.owned(1));
         let Voice::Owned { voice, .. } = reader.engine.voices[0].as_ref().unwrap() else {
             panic!("PCM")
         };
         assert!(!voice.ended);
         drain(&control, &mut reader);
-        let Voice::Owned { voice, .. } = reader.engine.voices[0].as_ref().unwrap() else {
-            panic!("PCM")
-        };
-        assert!(voice.ended);
-        assert!(control.flush_pcm(1));
-        reader.read(&mut [], 0);
         assert!(reader.engine.voices.iter().all(Option::is_none));
         assert!(!control.owned(1));
         assert_eq!(control.stream().metrics().ends, 1);
@@ -2852,9 +2854,9 @@ mod tests {
             let control = AudioControl::new(false);
             assert!(control.push_pcm(pcm(1, 0, 300)).is_ok());
             if end {
-                assert!(control.end_pcm(1));
+                control.end_pcm(1);
             } else {
-                assert!(control.pause_pcm(1, true, 0));
+                control.pause_pcm(1, true, 0);
             }
             let sink = control.detach_stream(1, 200_000.0).unwrap();
             let mut reader = control.stream().device_reader(1000, 2).unwrap();
@@ -2883,8 +2885,8 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert!(control.written(1, 0, 600));
-            assert!(control.play_ring(1, true, 1));
+            control.written(1, 0, 600);
+            control.play_ring(1, true, 1);
         } else {
             assert!(control.push_pcm(pcm(1, 0, 600)).is_ok());
         }
@@ -2893,7 +2895,7 @@ mod tests {
             reader.read(&mut [0.0; 200], 0);
             control.local.borrow_mut().guest_us = n * 100_000;
             if ring {
-                assert!(control.written(1, 500 + n as u32 * 100, 100));
+                control.written(1, 500 + n as u32 * 100, 100);
             } else {
                 assert!(control.push_pcm(pcm(1, 500_000 + n * 100_000, 100)).is_ok());
             }
@@ -2918,7 +2920,7 @@ mod tests {
             assert_eq!(control.stream().alarm_epoch(), 1);
             control.local.borrow_mut().guest_us = 751_000;
             if ring {
-                assert!(control.written(1, 900, 300));
+                control.written(1, 900, 300);
             } else {
                 assert!(control.push_pcm(pcm(1, 900_000, 300)).is_ok());
             }
@@ -2958,11 +2960,11 @@ mod tests {
     #[test]
     fn headroom_excludes_ended_paused_and_static_voices() {
         let (control, mut reader) = headroom_fixture(false);
-        assert!(control.pause_pcm(1, true, 300_000));
+        control.pause_pcm(1, true, 300_000);
         reader.read(&mut [0.0; 2000], 0);
         assert_eq!(control.stream().alarm_epoch(), 0);
-        assert!(control.pause_pcm(1, false, 1_300_000));
-        assert!(control.end_pcm(1));
+        control.pause_pcm(1, false, 1_300_000);
+        control.end_pcm(1);
         reader.read(&mut [0.0; 4000], 0);
         assert_eq!(control.stream().alarm_epoch(), 0);
         assert_eq!(control.stream().metrics().missing_stream_frames, 0);
@@ -2985,9 +2987,9 @@ mod tests {
             .unwrap();
         for now in [0, 100_000, 200_000, 300_000] {
             control.local.borrow_mut().guest_us = now;
-            assert!(control.written(1, 0, 1000));
+            control.written(1, 0, 1000);
         }
-        assert!(control.play_ring(1, false, 1));
+        control.play_ring(1, false, 1);
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
         reader.read(&mut [0.0; 4000], 0);
         assert_eq!(control.stream().alarm_epoch(), 0);
@@ -3025,7 +3027,7 @@ mod tests {
                     }
                     if n == 5 {
                         if ring {
-                            assert!(control.written(1, 900, 500));
+                            control.written(1, 900, 500);
                         } else {
                             assert!(control.push_pcm(pcm(1, 900_000, 500)).is_ok());
                         }
@@ -3035,9 +3037,9 @@ mod tests {
                     }
                     if n == 9 {
                         if ring {
-                            assert!(control.stop_ring(1));
+                            control.stop_ring(1);
                         } else {
-                            assert!(control.end_pcm(1));
+                            control.end_pcm(1);
                         }
                     }
                 }
@@ -3107,7 +3109,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         let mut reader = control.stream().device_reader(1000, 2).unwrap();
 
         // Mix 10 frames (40 bytes) starting at cursor 0 (due at 10_000 us, staged through 160).
@@ -3121,8 +3123,8 @@ mod tests {
         assert_eq!(state.cursors(20_000, 1), Some((80, 160)));
 
         // Non-looping seek clamps play at minimum before pts and resets to (0, 0) once ended.
-        assert!(control.stop_ring_generation(1, 2));
-        assert!(control.play_ring_at(1, false, 3, Some(48)));
+        control.stop_ring_generation(1, 2);
+        control.play_ring_at(1, false, 3, Some(48));
         reader.read(&mut [0.0; 20], 0);
         assert_eq!(state.cursors(0, 3), Some((48, 208)));
         reader.read(&mut [0.0; 200], 0);
@@ -3161,9 +3163,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(control.written(1, 0, RING_BYTES));
-        assert!(control.committed(1, 0, RING_BYTES));
-        assert!(control.play_ring(1, true, 1));
+        control.written(1, 0, RING_BYTES);
+        control.committed(1, 0, RING_BYTES);
+        control.play_ring(1, true, 1);
         let stream = control.stream();
         let clock = control.playback_clock();
         let mut reader = stream.device_reader(RATE, 2).unwrap();
@@ -3210,7 +3212,7 @@ mod tests {
         );
 
         // Stopping must keep AudioStream::active() true for the full downstream FIFO drain.
-        assert!(control.stop_ring_generation(1, 2));
+        control.stop_ring_generation(1, 2);
         reader.read_with_clock(
             &mut out,
             0,
@@ -3274,9 +3276,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(control.written(1, 0, RING_BYTES));
-        assert!(control.committed(1, 0, RING_BYTES));
-        assert!(control.play_ring(1, true, 1));
+        control.written(1, 0, RING_BYTES);
+        control.committed(1, 0, RING_BYTES);
+        control.play_ring(1, true, 1);
         let stream = control.stream();
         let clock = control.playback_clock();
         let mut reader = stream.device_reader(RATE, 2).unwrap();
@@ -3371,9 +3373,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(control.written(1, 0, RING_BYTES));
-        assert!(control.committed(1, 0, RING_BYTES));
-        assert!(control.play_ring(1, true, 1));
+        control.written(1, 0, RING_BYTES);
+        control.committed(1, 0, RING_BYTES);
+        control.play_ring(1, true, 1);
         let mut reader = control.stream().device_reader(OUT_RATE, 2).unwrap();
         let mut out = vec![0.0f32; CALLBACK_FRAMES * 2];
 
@@ -3399,7 +3401,7 @@ mod tests {
         }
 
         // An explicit seek without a new generation starts a new epoch at the seek.
-        assert!(control.set_position(1, 0));
+        control.set_position(1, 0);
         let after_seek = reader.read(&mut out, 0);
         let (play, _) = state
             .cursors_at(after_seek.first_pts_us, after_seek.first_pts_us, 1)
@@ -3445,7 +3447,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(control.play_ring_at(1, true, 1, Some(0)));
+        control.play_ring_at(1, true, 1, Some(0));
         assert_eq!(state.consumed(1), None);
 
         let mut reader = control.stream().device_reader(OUT_RATE, 2).unwrap();

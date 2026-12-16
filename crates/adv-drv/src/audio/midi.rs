@@ -168,9 +168,7 @@ fn message(
             let midi = env.ext.get_mut::<Midi>();
             let mut core = midi.core.as_ref().unwrap().lock().unwrap();
             core.producer.clear();
-            if !audio.remove_pcm(source) {
-                return Err("MIDI audio command limit".into());
-            }
+            audio.remove_pcm(source);
             core.detach();
             drop(core);
             midi.open = None;

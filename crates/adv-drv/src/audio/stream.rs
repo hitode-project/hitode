@@ -41,9 +41,7 @@ fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String
     }
     if stream.held == 0 {
         let audio = env.ext.get::<AudioControl>().clone();
-        if !audio.stop_ring(source_id(env.sys.pid, id)) {
-            return Err("audio command limit".into());
-        }
+        audio.stop_ring(source_id(env.sys.pid, id));
         stream.cursor = stream.write;
         stream.running = false;
     }
@@ -58,14 +56,12 @@ fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
         // and never replays what the ring held a turn earlier.
         stream.frontier = u64::from(stream.cursor) + u64::from(stream.held);
         stream.voice.set_frontier(generation, stream.frontier);
-        if !env.ext.get::<AudioControl>().play_ring_at(
+        env.ext.get::<AudioControl>().play_ring_at(
             source_id(env.sys.pid, id),
             true,
             generation,
             Some(position),
-        ) {
-            return Err("audio command limit".into());
-        }
+        );
         stream.generation = generation;
         stream.consumed = u64::from(stream.cursor);
         stream.running = true;
@@ -101,9 +97,7 @@ pub(super) fn call(
             } else {
                 s.playing = false;
                 if s.running {
-                    if !audio.stop_ring(source_id(env.sys.pid, id)) {
-                        return Err("audio command limit".into());
-                    }
+                    audio.stop_ring(source_id(env.sys.pid, id));
                     s.running = false;
                 }
             }
@@ -125,9 +119,7 @@ pub(super) fn call(
                     s.frames * s.format.mixer_align(),
                     if s.format.mixer_bits() == 8 { 128 } else { 0 },
                 )?;
-                if !audio.set_position(source_id(env.sys.pid, id), 0) {
-                    return Err("audio command limit".into());
-                }
+                audio.set_position(source_id(env.sys.pid, id), 0);
             }
         }
         10 => {
@@ -239,9 +231,7 @@ pub(super) fn call(
                         Ok(())
                     })?;
                 }
-                if !audio.written(source_id(env.sys.pid, id), s.write * align, frames * align) {
-                    return Err("audio command limit".into());
-                }
+                audio.written(source_id(env.sys.pid, id), s.write * align, frames * align);
                 s.write = (s.write + frames) % s.frames;
                 s.held += frames;
                 s.written += u64::from(frames);
@@ -383,13 +373,9 @@ pub(super) fn release(env: &mut Env<'_>, args: u32) -> Outcome {
                 .streams
                 .remove(&id)
                 .ok_or("unknown released stream")?;
-            if !env
-                .ext
+            env.ext
                 .get::<AudioControl>()
-                .remove_pcm(source_id(env.sys.pid, id))
-            {
-                return Err("audio command limit".into());
-            }
+                .remove_pcm(source_id(env.sys.pid, id));
             for at in [stream.ring, stream.temporary] {
                 env.sys.vm.free(env.cpu, at).map_err(|e| e.to_string())?;
             }

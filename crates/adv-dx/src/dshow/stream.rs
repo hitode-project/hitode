@@ -510,10 +510,7 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
         return deliver_compressed(env, id);
     }
     let paused = graph_state.is_some_and(|(_, paused)| paused);
-    if !sync_audio_pause(env, id, paused) {
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
-    }
+    sync_audio_pause(env, id, paused);
     if ended || (paused && prerolled) {
         return wait(env, id, None);
     }
@@ -599,24 +596,21 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
 }
 
 /// Pause or resume queued PCM with the graph; the mixer shifts the stream's
-/// timeline by the paused time. False means the command must be retried.
-fn sync_audio_pause(env: &mut Env<'_>, id: u32, paused: bool) -> bool {
+/// timeline by the paused time.
+fn sync_audio_pause(env: &mut Env<'_>, id: u32, paused: bool) {
     let s = session(env, id);
     let (Some(stream), current) = (s.audio, s.audio_paused) else {
-        return true;
+        return;
     };
     if current == paused {
-        return true;
+        return;
     }
     let now = env.sys.clock.now_us();
     let Some(sound) = env.ext.try_get_mut::<Sound>() else {
-        return true;
+        return;
     };
-    if !sound.audio.pause_pcm(stream, paused, now) {
-        return false;
-    }
+    sound.audio.pause_pcm(stream, paused, now);
     session(env, id).audio_paused = paused;
-    true
 }
 
 fn process_update(
@@ -747,13 +741,8 @@ fn wait(env: &mut Env<'_>, id: u32, deadline: Option<u64>) -> Outcome {
 
 fn finish(env: &mut Env<'_>, id: u32) -> Outcome {
     let audio = state(env).sessions.get(&id).and_then(|s| s.audio);
-    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>())
-        && !sound.audio.remove_pcm(stream)
-    {
-        // Retain ownership until the mixer accepts removal, including aborts.
-        session(env, id).stopping = true;
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
+    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>()) {
+        sound.audio.remove_pcm(stream);
     }
     feed_update(env, id, |feed| feed.stopping = true);
     if let Some(s) = state(env).sessions.remove(&id) {
@@ -789,11 +778,8 @@ fn begin_segment(env: &mut Env<'_>, id: u32) -> Outcome {
         (s.graph, s.splitter, s.video, s.audio, s.audio_guest);
     if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>())
         && flush
-        && !sound.audio.flush_pcm(stream)
     {
-        // Do not consume the generation or seek the decoder before admission.
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
+        sound.audio.flush_pcm(stream);
     }
     let direct: Vec<_> = match video {
         Some(VideoTarget::Guest(pin)) => Some(pin),
@@ -938,11 +924,8 @@ fn end_of_stream(env: &mut Env<'_>, id: u32) -> Outcome {
         let deadline = env.sys.clock.now_us() + POLL_US;
         return wait(env, id, Some(deadline));
     }
-    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>())
-        && !sound.audio.end_pcm(stream)
-    {
-        let deadline = env.sys.clock.now_us() + POLL_US;
-        return wait(env, id, Some(deadline));
+    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>()) {
+        sound.audio.end_pcm(stream);
     }
     if session(env, id).host
         && audio.is_some()
@@ -1421,9 +1404,7 @@ fn produce(env: &mut Env<'_>, id: u32) -> bool {
         session(env, id).next_video_deadline = None;
         return false;
     }
-    if !sync_audio_pause(env, id, paused) {
-        return false;
-    }
+    sync_audio_pause(env, id, paused);
     if !paused {
         push_audio(env, id);
     }
@@ -1975,16 +1956,36 @@ mod tests {
         let reader = audio.stream().device_reader(1000, 2).unwrap();
         // A command that changes nothing only takes a command slot.
         for _ in 0..6144 {
-            assert!(audio.send_nothing(1));
+            audio.send_nothing(1);
         }
-        assert!(!audio.send_nothing(1));
         (m, graph, audio, reader)
     }
 
-    /// Fill stream 1's own queue with no-op resumes. The test holds the
-    /// device reader, so the mixer takes nothing until `recover`.
+    /// Fill stream 1's data queue with one-frame blocks until it refuses
+    /// more. The test holds the device reader, so the mixer takes nothing
+    /// until `recover`.
     fn saturate_stream(audio: &adv_device::AudioControl) {
-        while audio.pause_pcm(1, false, 0) {}
+        let mut pts = 1_000_000;
+        while audio
+            .push_pcm(PcmBlock {
+                stream_id: 1,
+                guest_pts_us: pts,
+                sample_rate: 1000,
+                channels: 1,
+                samples: vec![0.5],
+            })
+            .is_ok()
+        {
+            pts += 1000;
+        }
+    }
+
+    /// Play out everything queued, two seconds at the test's 1000 Hz.
+    fn play_out(audio: &adv_device::AudioControl, reader: &mut adv_device::DeviceReader) {
+        for _ in 0..4 {
+            reader.read(&mut [0.0; 1000], 0);
+            audio.maintain();
+        }
     }
 
     fn recover(audio: &adv_device::AudioControl, reader: &mut adv_device::DeviceReader) {
@@ -1995,24 +1996,11 @@ mod tests {
     }
 
     #[test]
-    fn saturated_finish_keeps_session_until_removal_is_accepted() {
+    fn finish_past_a_full_command_queue_ends_the_session_at_once() {
         let (mut m, _, audio, mut reader) = audio_session();
         let wake = m.ext.get::<State>().sessions[&1].wake;
-        let outcome = finish(&mut env(&mut m), 1);
-        assert!(m.ext.get::<State>().sessions.contains_key(&1));
-        assert!(m.sys.objects.get(wake).is_some());
-        let Outcome::Block { then, .. } = outcome else {
-            panic!("removal must retry")
-        };
+        assert!(matches!(finish(&mut env(&mut m), 1), Outcome::Return(0)));
         recover(&audio, &mut reader);
-        assert!(matches!(
-            then(
-                &mut env(&mut m),
-                adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout)
-            ),
-            Outcome::Return(0)
-        ));
-        reader.read(&mut [0.0; 2], 0);
         assert!(!m.ext.get::<State>().sessions.contains_key(&1));
         assert!(m.sys.objects.get(wake).is_none());
         assert_eq!(audio.stream().metrics().removals, 1);
@@ -2022,25 +2010,23 @@ mod tests {
     #[test]
     fn graph_pause_holds_queued_pcm_and_resume_plays_it() {
         let (mut m, _, audio, mut reader) = audio_session();
-        // A full stream queue leaves the pause to the next pass.
+        // A full stream queue takes the pause behind its PCM.
         saturate_stream(&audio);
-        assert!(!sync_audio_pause(&mut env(&mut m), 1, true));
-        assert!(!m.ext.get::<State>().sessions[&1].audio_paused);
-        recover(&audio, &mut reader);
-        assert!(sync_audio_pause(&mut env(&mut m), 1, true));
+        sync_audio_pause(&mut env(&mut m), 1, true);
         assert!(m.ext.get::<State>().sessions[&1].audio_paused);
+        recover(&audio, &mut reader);
         let mut out = [1.0; 8];
         reader.read(&mut out, 0);
         audio.maintain();
         assert_eq!(out, [0.0; 8]);
-        assert!(sync_audio_pause(&mut env(&mut m), 1, false));
+        sync_audio_pause(&mut env(&mut m), 1, false);
         assert!(!m.ext.get::<State>().sessions[&1].audio_paused);
         reader.read(&mut out, 0);
         assert!(out.iter().any(|sample| *sample != 0.0), "{out:?}");
     }
 
     #[test]
-    fn saturated_seek_does_not_commit_segment_before_flush() {
+    fn seek_past_a_full_command_queue_flushes_the_stream_at_once() {
         let (mut m, _, audio, mut reader) = audio_session();
         let s = m.ext.get_mut::<State>().sessions.get_mut(&1).unwrap();
         s.generation = 2;
@@ -2053,42 +2039,19 @@ mod tests {
             channels: 1,
             samples: vec![0.25],
         });
-        let outcome = begin_segment(&mut env(&mut m), 1);
-        let s = &m.ext.get::<State>().sessions[&1];
-        assert_eq!(s.seen_generation, 1);
-        assert!(s.ended && s.prerolled && !s.discontinuity);
-        assert_eq!(s.pending_audio.len(), 1);
-        let Outcome::Block { then, .. } = outcome else {
-            panic!("flush must retry")
-        };
+        let _ = begin_segment(&mut env(&mut m), 1);
         recover(&audio, &mut reader);
-        let _ = then(
-            &mut env(&mut m),
-            adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout),
-        );
-        reader.read(&mut [0.0; 2], 0);
         assert_eq!(audio.stream().metrics().flushes, 1);
     }
 
     // spec: MEDIA-FAIL-3
     #[test]
-    fn saturated_end_retries_without_early_completion() {
+    fn end_past_a_full_command_queue_is_handed_at_once() {
         let (mut m, graph, audio, mut reader) = audio_session();
-        saturate_stream(&audio);
-        let outcome = end_of_stream(&mut env(&mut m), 1);
-        assert!(!m.ext.get::<State>().sessions[&1].ended);
-        assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 0);
-        let Outcome::Block { then, .. } = outcome else {
-            panic!("end must retry")
-        };
-        recover(&audio, &mut reader);
-        let _ = then(
-            &mut env(&mut m),
-            adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout),
-        );
-        reader.read(&mut [0.0; 2], 0);
+        let _ = end_of_stream(&mut env(&mut m), 1);
         assert!(m.ext.get::<State>().sessions[&1].ended);
         assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 1);
+        recover(&audio, &mut reader);
         assert_eq!(audio.stream().metrics().ends, 1);
     }
 
@@ -2117,7 +2080,7 @@ mod tests {
         let Outcome::Block { then, .. } = outcome else {
             panic!("PCM must retry")
         };
-        recover(&audio, &mut reader);
+        play_out(&audio, &mut reader);
         let _ = then(
             &mut env(&mut m),
             adv_machine::Resume::Woke(adv_machine::WakeReason::Timeout),
@@ -2125,7 +2088,8 @@ mod tests {
         reader.read(&mut [], 0);
         let s = &m.ext.get::<State>().sessions[&1];
         assert!(s.ended && s.pending_audio.is_empty());
-        assert_eq!(audio.stream().metrics().queued_blocks, 2);
+        // The first block, those filling the data queue, then the pending one.
+        assert_eq!(audio.stream().metrics().queued_blocks, 129);
         assert_eq!(audio.stream().metrics().ends, 1);
     }
 

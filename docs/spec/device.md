@@ -134,8 +134,8 @@ A process's first CoreAudio query takes 100 to 200 ms. On macOS, mounting a real
 
 ### DEV-AUDIO-2 Control delivery
 
-**Rule**: Audio command queues MUST be bounded without losing stop or release requests. Notifications MUST return through machine-owned events.
-DirectSound buffer creation and duplication MUST wait for capacity in the command queue. A duplicate MUST publish its initial frequency and gain with its voice.
+**Rule**: Sending an audio command MUST neither fail nor block. Notifications MUST return through machine-owned events.
+The execution thread MUST keep in order the commands the mixer's queue cannot hold. An item whose source's lane is full MUST follow as a command. A duplicate MUST publish its initial frequency and gain with its voice.
 Locks, unlocks and rate changes MUST reach the mixer in order with their buffer's commands, without taking command queue slots.
 A timed stream's PCM, pauses and end MUST reach the mixer in order with its commands.
 A loop break MUST end only a loop group handed over before the break.

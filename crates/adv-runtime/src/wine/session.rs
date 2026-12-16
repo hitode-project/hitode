@@ -1014,7 +1014,7 @@ impl Session {
     }
 
     /// Stop the host audio callback before suspending the family's clocks and PCM.
-    pub fn set_suspended(&mut self, suspended: bool) -> bool {
+    pub fn set_suspended(&mut self, suspended: bool) {
         let set = |machine: &mut Machine<Cpu>| {
             if suspended {
                 machine.sys.clock.pause();
@@ -1026,7 +1026,7 @@ impl Session {
         for machine in self.shared.driver.borrow_mut().parked.values_mut() {
             set(machine);
         }
-        self.audio.suspend(suspended)
+        self.audio.suspend(suspended);
     }
 
     fn run_family(&mut self, until: Instant, stop_frame: bool) -> Stop {
@@ -1131,9 +1131,7 @@ impl Session {
                     {
                         log::warn!("hot-patch slack: {error}");
                     }
-                    if !self.audio.remove_owner(self.machine.sys.pid) {
-                        return Stop::Failed("audio command limit".into());
-                    }
+                    self.audio.remove_owner(self.machine.sys.pid);
                     let shown = self.foreground == id && project::view(&self.machine.ext).top != 0;
                     let visible = self
                         .shared

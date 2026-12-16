@@ -144,29 +144,39 @@ impl OwnedVoice {
             && let Some(item) = self.input.next(through, commands)
         {
             taken += 1;
-            match item {
-                OwnedItem::Pcm(block, refill_us) => match self.push(block) {
-                    Ok(()) => self.lead.refill(refill_us),
-                    Err(block) => {
-                        self.return_credit(&block);
-                        let result = retired.push(Retired::Pcm(block));
-                        debug_assert!(result.is_ok());
-                    }
-                },
-                OwnedItem::Pause(paused) => self.pause(paused, now),
-                OwnedItem::Retune(frequency, converter) => {
-                    let old = self.retune(frequency, converter);
-                    let result = retired.push(Retired::Converter(old));
-                    debug_assert!(result.is_ok());
-                }
-                OwnedItem::End => {
-                    self.ended = true;
-                    ends.fetch_add(1, Ordering::Relaxed);
-                }
-                OwnedItem::Feed(feeder) => self.feeder = Some(feeder),
-            }
+            self.apply(item, now, retired, ends);
         }
         taken
+    }
+    /// Take one item, from the lane or sent as a command when it was full.
+    pub(crate) fn apply(
+        &mut self,
+        item: OwnedItem,
+        now: f64,
+        retired: &mut Producer<Retired>,
+        ends: &AtomicU64,
+    ) {
+        match item {
+            OwnedItem::Pcm(block, refill_us) => match self.push(block) {
+                Ok(()) => self.lead.refill(refill_us),
+                Err(block) => {
+                    self.return_credit(&block);
+                    let result = retired.push(Retired::Pcm(block));
+                    debug_assert!(result.is_ok());
+                }
+            },
+            OwnedItem::Pause(paused) => self.pause(paused, now),
+            OwnedItem::Retune(frequency, converter) => {
+                let old = self.retune(frequency, converter);
+                let result = retired.push(Retired::Converter(old));
+                debug_assert!(result.is_ok());
+            }
+            OwnedItem::End => {
+                self.ended = true;
+                ends.fetch_add(1, Ordering::Relaxed);
+            }
+            OwnedItem::Feed(feeder) => self.feeder = Some(feeder),
+        }
     }
     /// Mix one block into `mix`.
     pub(crate) fn mix(&mut self, mix: &mut Mix) {
@@ -273,9 +283,6 @@ impl OwnedVoice {
             self.shift_timeline((now - at).max(0.0));
         }
         self.paused = paused;
-    }
-    pub(crate) fn take_initial(&mut self) -> PcmBlock {
-        self.queue.pop_front().expect("prepared initial PCM").pcm
     }
     pub(crate) fn return_credit(&self, block: &PcmBlock) {
         self.state

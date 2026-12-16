@@ -244,9 +244,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             0
         }
         "waveOutReset" => {
-            if !audio.flush_queue(id, &mut wave.queue) {
-                return Err("audio command limit".into());
-            }
+            audio.flush_queue(id, &mut wave.queue);
             for &at in &wave.headers {
                 complete(env, wave.callback, at)?;
             }

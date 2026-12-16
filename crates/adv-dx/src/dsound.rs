@@ -3,7 +3,7 @@ use crate::argument::CallError;
 use adv_abi::{GuestPtr, Registry, guest::check_range, win32};
 use adv_cpu::backend::{Backend, Guest, GuestExt, Prot};
 use adv_device::{AudioControl, AudioEvent, RingState, ring::RingConfig};
-use adv_machine::{Conv, Env, Machine, Objects, Outcome, Wait};
+use adv_machine::{Conv, Env, Machine, Objects, Outcome};
 use adv_os::Heaps;
 use adv_os::com::{Com, ComIdentity, QueryError};
 use std::collections::BTreeMap;
@@ -651,7 +651,7 @@ pub struct Sound {
     next_audio_id: u64,
     next_storage_id: u64,
     storage_records: BTreeMap<u64, StorageRecord>,
-    pending_release: BTreeMap<u64, (u64, bool)>,
+    pending_release: BTreeMap<u64, u64>,
     pending_notices: Vec<(u64, u32, u64, u64, u64)>,
     ready_notices: Vec<u32>,
     pub queued_samples: u64,
@@ -928,15 +928,14 @@ fn install_audio<B: Backend>(
 }
 
 /// Queue source retirement before releasing an exiting machine's guest memory.
-/// The supervisor retries a false result after servicing the shared audio stream.
-pub fn shutdown(ext: &mut adv_machine::Ext) -> bool {
+pub fn shutdown(ext: &mut adv_machine::Ext) {
     let Some(sound) = ext.try_get_mut::<Sound>() else {
-        return true;
+        return;
     };
     sound.enabled = false;
     sound.pending_notices.clear();
     sound.ready_notices.clear();
-    sound.audio.remove_owner(sound.owner)
+    sound.audio.remove_owner(sound.owner);
 }
 
 fn create_class(e: &mut Env<'_>, iid: [u8; 16], outer: u32, output: u32) -> Outcome {
@@ -1057,9 +1056,8 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
     if let Some(buffer) = destroyed.value.buffer {
         s.buffer_ids.remove(&buffer.audio_id);
         if let Some(storage) = buffer.storage {
-            let queued = s.audio.remove_pcm(buffer.audio_id);
-            s.pending_release
-                .insert(buffer.audio_id, (storage.id, queued));
+            s.audio.remove_pcm(buffer.audio_id);
+            s.pending_release.insert(buffer.audio_id, storage.id);
             if let Some(record) = s.storage_records.get_mut(&storage.id) {
                 record.live_buffers = record.live_buffers.saturating_sub(1);
                 record.pending_voices.insert(buffer.audio_id);
@@ -2229,9 +2227,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             }
             let base = b / buf.format.align() * buf.format.align();
             let generation = buf.generation.wrapping_add(1);
-            if !s.audio.seek_ring(buf.audio_id, base, generation) {
-                return Ok(INVALID_CALL);
-            }
+            s.audio.seek_ring(buf.audio_id, base, generation);
             buf.base = base;
             buf.anchor = now;
             buf.last_play_us
@@ -2322,12 +2318,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 }
             }
             let looping = args[3] & 1 != 0;
-            if !s
-                .audio
-                .play_ring_at(buf.audio_id, looping, generation, ended.then_some(0))
-            {
-                return Ok(INVALID_CALL);
-            }
+            s.audio
+                .play_ring_at(buf.audio_id, looping, generation, ended.then_some(0));
             if starting {
                 buf.base = base;
                 buf.anchor = now;
@@ -2343,9 +2335,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
         "Stop" => {
             let generation = buf.generation.wrapping_add(1);
-            if !s.audio.stop_ring_generation(buf.audio_id, generation) {
-                return Ok(INVALID_CALL);
-            }
+            s.audio.stop_ring_generation(buf.audio_id, generation);
             buf.stop(now, s.audio.device_connected());
             buf.generation = generation;
             for &(offset, handle) in &buf.notifications {
@@ -2813,13 +2803,6 @@ fn call(e: &mut Env<'_>) -> Outcome {
     audio.sync_clock(now);
     let method = &e.sys.thunks.get(e.thunk).name;
     let create = method.ends_with("::CreateSoundBuffer");
-    if (create || method.ends_with("::DuplicateSoundBuffer")) && !audio.can_insert_source() {
-        return Outcome::Block {
-            wait: Wait::Until(now + 1000),
-            then: Box::new(|e, _| call(e)),
-            allow_time_skip: false,
-        };
-    }
     match result(e) {
         Ok(v) => Outcome::Return(v),
         Err(err) => {
@@ -2837,11 +2820,6 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     let mut fired = Vec::new();
     let s = m.ext.get_mut::<Sound>();
     s.audio.sync_clock(guest_now);
-    for (&source, (_, queued)) in &mut s.pending_release {
-        if !*queued {
-            *queued = s.audio.remove_pcm(source);
-        }
-    }
     (s.queued_samples, s.nonzero_samples) = s.audio.stream().rendered_samples();
     let now = s.playback_clock.now_us(guest_now);
     for event in s.audio.take_events_for_owner(s.owner) {
@@ -2861,7 +2839,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             // Queue completions are taken by waveOut.
             AudioEvent::Done { .. } => {}
             AudioEvent::Released { source } => {
-                if let Some((storage_id, _)) = s.pending_release.remove(&source) {
+                if let Some(storage_id) = s.pending_release.remove(&source) {
                     let should_free = if let Some(record) = s.storage_records.get_mut(&storage_id) {
                         record.pending_voices.remove(&source);
                         record.live_buffers == 0 && record.pending_voices.is_empty()
@@ -3094,7 +3072,7 @@ mod tests {
         let child_movie = child.ext.get_mut::<Sound>().allocate_audio_id().unwrap();
         assert_eq!(parent_movie, (0x1000_u64 << 32) | 2);
         assert_eq!(child_movie, (0x2000_u64 << 32) | 2);
-        assert!(shutdown(&mut parent.ext));
+        shutdown(&mut parent.ext);
         drop(parent);
         assert_eq!(
             invoke(
@@ -3957,13 +3935,10 @@ mod tests {
         let next_header = heap_next(&mut m);
         let next_mapping = m.sys.vm.alloc(&mut m.cpu, 4096, Prot::RW).unwrap();
         m.sys.vm.free(&mut m.cpu, next_mapping).unwrap();
-        let audio = m.ext.get::<Sound>().audio.clone();
-        let _reader = audio.stream().device_reader(44100, 2).unwrap();
-        // A command that changes nothing only takes a command slot.
-        for _ in 0..7000 {
-            audio.send_nothing(0);
-        }
-        // Reject mixer insertion directly to exercise cleanup after allocation.
+        // The mixer refuses an exited owner's sources: exercise cleanup
+        // after allocation.
+        let sound = m.ext.get::<Sound>();
+        sound.audio.remove_owner(sound.owner);
         for _ in 0..32 {
             assert_eq!(
                 invoke(
@@ -4652,7 +4627,7 @@ mod tests {
     }
     #[test]
     // spec: DEV-AUDIO-2
-    fn saturated_controls_preserve_buffer_state_and_stop_notifications() {
+    fn controls_past_a_full_queue_apply_in_order_and_stop_notifies() {
         let mut m = machine();
         let b = buffer(
             &mut m,
@@ -4692,23 +4667,17 @@ mod tests {
         let mut reader = audio.stream().device_reader(1000, 2).unwrap();
         // A command that changes nothing only takes a command slot.
         for _ in 0..6144 {
-            assert!(audio.send_nothing(source));
+            audio.send_nothing(source);
         }
-        assert!(!audio.send_nothing(source));
-        let before = {
+        let generation = {
             let buf = m.ext.get::<Sound>().buffer(&m.sys.objects, b).unwrap();
-            (
-                buf.playing,
-                buf.looping,
-                buf.base,
-                buf.anchor,
-                buf.frequency,
-                buf.generation,
-            )
+            buf.generation
         };
-        // A rate change takes no command slot; it waits behind the ring's
-        // Locks and Unlocks instead.
-        while audio.committed(source, 0, 0) {}
+        // The ring's lane of Locks and Unlocks is full too: the rate change
+        // follows them as a command.
+        for _ in 0..300 {
+            audio.committed(source, 0, 0);
+        }
         for (name, args) in [
             ("Stop", vec![b]),
             ("SetCurrentPosition", vec![b, 100]),
@@ -4717,23 +4686,13 @@ mod tests {
         ] {
             assert_eq!(
                 invoke(&mut m, &format!("IDirectSoundBuffer8::{name}"), &args),
-                INVALID_CALL,
-                "{name} must report backpressure"
-            );
-            let buf = m.ext.get::<Sound>().buffer(&m.sys.objects, b).unwrap();
-            assert_eq!(
-                (
-                    buf.playing,
-                    buf.looping,
-                    buf.base,
-                    buf.anchor,
-                    buf.frequency,
-                    buf.generation
-                ),
-                before
+                0,
+                "{name}"
             );
         }
-        assert!(m.ext.get::<Sound>().ready_notices.is_empty());
+        let buf = m.ext.get::<Sound>().buffer(&m.sys.objects, b).unwrap();
+        assert!(buf.playing && !buf.looping);
+        assert_eq!((buf.frequency, buf.generation), (2000, generation + 3));
         for _ in 0..4 {
             reader.read(&mut [0.0; 2], 0);
             audio.maintain();
@@ -4769,7 +4728,7 @@ mod tests {
         let mut reader = audio.stream().device_reader(1000, 2).unwrap();
         // A command that changes nothing only takes a command slot.
         for _ in 0..6143 {
-            assert!(audio.send_nothing(source));
+            audio.send_nothing(source);
         }
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::SetCurrentPosition", &[b, 100]),

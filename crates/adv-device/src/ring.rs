@@ -91,14 +91,12 @@ impl RingState {
     /// yet published that generation.
     fn limit(&self, generation: u64) -> Option<u64> {
         let frontier = self.frontier.load(Ordering::Acquire);
-        (frontier & FRONTIER_SET != 0).then(|| {
-            if (frontier >> FRONTIER_FRAME_BITS) & FRONTIER_TAG_MASK
-                == generation & FRONTIER_TAG_MASK
-            {
-                frontier & FRONTIER_FRAME_MASK
-            } else {
-                0
-            }
+        let exact =
+            (frontier >> FRONTIER_FRAME_BITS) & FRONTIER_TAG_MASK == generation & FRONTIER_TAG_MASK;
+        (frontier & FRONTIER_SET != 0).then_some(if exact {
+            frontier & FRONTIER_FRAME_MASK
+        } else {
+            0
         })
     }
     /// Monotonic source byte frontier already consumed from guest ring memory
@@ -1040,22 +1038,26 @@ impl RingVoice {
                 .and_then(|items| items.next(through, commands))
         {
             count += 1;
-            match item {
-                RingItem::Mark(mark) if mark.committed => self.committed(mark.offset, mark.len),
-                RingItem::Mark(mark) => {
-                    if mark.len != 0 {
-                        self.lead.refill(mark.now_us);
-                    }
-                    self.written(mark.offset, mark.len);
-                }
-                RingItem::Retune(frequency, converter) => {
-                    let old = self.retune(frequency, converter);
-                    let result = retired.push(Retired::Converter(old));
-                    debug_assert!(result.is_ok());
-                }
-            }
+            self.apply(item, retired);
         }
         count
+    }
+    /// Take one item, from the lane or sent as a command when it was full.
+    pub(crate) fn apply(&mut self, item: RingItem, retired: &mut Producer<Retired>) {
+        match item {
+            RingItem::Mark(mark) if mark.committed => self.committed(mark.offset, mark.len),
+            RingItem::Mark(mark) => {
+                if mark.len != 0 {
+                    self.lead.refill(mark.now_us);
+                }
+                self.written(mark.offset, mark.len);
+            }
+            RingItem::Retune(frequency, converter) => {
+                let old = self.retune(frequency, converter);
+                let result = retired.push(Retired::Converter(old));
+                debug_assert!(result.is_ok());
+            }
+        }
     }
     /// Mix one block into `mix`, then publish to `state` the position it
     /// reached and send the notifications it crossed.

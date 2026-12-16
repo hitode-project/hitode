@@ -102,8 +102,8 @@ fn source_capacity_grows_without_callback_allocation_or_destruction() {
     for source in 1..=513 {
         add(&control, source, view.clone(), 44100, vec![]);
     }
-    assert!(control.play_ring(1, true, 1));
-    assert!(control.play_ring(513, true, 1));
+    control.play_ring(1, true, 1);
+    control.play_ring(513, true, 1);
     let mut output = [0.0; 512];
     no_alloc(|| {
         reader.read(&mut output, 0);
@@ -128,8 +128,8 @@ fn shared_process_audio_keeps_notices_and_retires_only_the_exiting_owner() {
         vec![(0, 77)],
     );
     add(&child, child_id, child_view.clone(), 44100, vec![(0, 77)]);
-    assert!(parent.play_ring(parent_id, true, 1));
-    assert!(child.play_ring(child_id, true, 1));
+    parent.play_ring(parent_id, true, 1);
+    child.play_ring(child_id, true, 1);
     let mut reader = parent.stream().device_reader(44100, 2).unwrap();
     reader.read(&mut [0.0; 512], 0);
     let parent_events = parent.take_events_for_owner(0x1000);
@@ -153,7 +153,7 @@ fn shared_process_audio_keeps_notices_and_retires_only_the_exiting_owner() {
             })
             .is_ok()
     );
-    assert!(parent.remove_owner(0x1000));
+    parent.remove_owner(0x1000);
     no_alloc(|| {
         reader.read(&mut [0.0; 512], 0);
     });
@@ -173,7 +173,7 @@ fn shared_process_audio_keeps_notices_and_retires_only_the_exiting_owner() {
             })
             .is_err()
     );
-    assert!(child.remove_pcm(child_id));
+    child.remove_pcm(child_id);
     reader.read(&mut [0.0; 512], 0);
     assert!(parent.take_events_for_owner(0x1000).is_empty());
     assert!(
@@ -211,7 +211,7 @@ fn shared_movie_pcm_mixes_processes_and_child_keeps_playing_after_parent_exit() 
     });
     assert_eq!(output, [0.5; 20], "both movies must reach the same mixer");
 
-    assert!(parent.remove_owner(0x1000));
+    parent.remove_owner(0x1000);
     drop(parent);
     no_alloc(|| {
         reader.read(&mut output, 0);
@@ -224,7 +224,7 @@ fn shared_movie_pcm_mixes_processes_and_child_keeps_playing_after_parent_exit() 
     child
         .push_pcm(block(child_movie, 100_000, 0.25))
         .unwrap_or_else(|_| panic!("surviving movie PCM rejected"));
-    assert!(child.end_pcm(child_movie));
+    child.end_pcm(child_movie);
     let mut boundary = [0.0; 180];
     no_alloc(|| {
         reader.read(&mut boundary, 0);
@@ -526,33 +526,15 @@ fn reopening_after_a_long_idle_gap_reanchors_time_without_skipping_the_new_voice
 }
 
 #[test]
-fn saturated_commands_return_pcm_intact_and_pending_play_keeps_the_consumer_active() {
+fn commands_past_the_queue_capacity_wait_without_allocating_and_keep_the_consumer_active() {
     let control = AudioControl::new(false);
     add(&control, 1, sine(44100, 1000.0, 44100), 44100, vec![]);
     control.play_ring(1, true, 1);
     let mut reader = control.stream().device_reader(44100, 2).unwrap();
     // A command that changes nothing only takes a command slot.
-    let mut accepted = 0;
     for _ in 0..7000 {
-        if control.send_nothing(1) {
-            accepted += 1;
-        }
+        control.send_nothing(1);
     }
-    assert!(
-        accepted > 2048 && accepted < 7000,
-        "bounded queue must report saturation"
-    );
-    let block = adv_device::mixer::PcmBlock {
-        stream_id: 2,
-        guest_pts_us: 0,
-        sample_rate: 44100,
-        channels: 1,
-        samples: vec![0.125; 441],
-    };
-    let returned = control
-        .push_pcm(block)
-        .expect_err("saturated PCM must be returned, not panicked or lost");
-    assert_eq!(returned.samples, vec![0.125; 441]);
     let mut out = [0.0; 512];
     for _ in 0..5 {
         no_alloc(|| {
@@ -560,7 +542,7 @@ fn saturated_commands_return_pcm_intact_and_pending_play_keeps_the_consumer_acti
         });
         control.maintain();
     }
-    assert!(control.stop_ring(1));
+    control.stop_ring(1);
     assert!(
         control.stream().active(),
         "pending Stop must keep command consumption alive"
@@ -569,7 +551,7 @@ fn saturated_commands_return_pcm_intact_and_pending_play_keeps_the_consumer_acti
         reader.read(&mut out, 0);
     });
     assert!(!control.stream().active());
-    assert!(control.play_ring(1, true, 2));
+    control.play_ring(1, true, 2);
     assert!(
         control.stream().active(),
         "pending Play cannot be overwritten by consumer activity publication"
@@ -802,7 +784,7 @@ fn same_rate_new_epochs_and_channel_changes_reuse_prepared_storage_without_callb
                 .collect(),
         ));
         add(&control, 1, view, 48_000, vec![]);
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         assert!(
             control
                 .push_pcm(adv_device::mixer::PcmBlock {
@@ -870,8 +852,8 @@ fn guest_fast_forward_does_not_change_native_dma_samples_cursors_or_notification
                         },
                     )
                     .unwrap();
-                assert!(control.written(1, 0, bytes));
-                assert!(control.play_ring(1, true, 5));
+                control.written(1, 0, bytes);
+                control.play_ring(1, true, 5);
                 let stream = control.stream();
                 let clock = control.playback_clock();
                 let mut reader = stream.device_reader(rate, 2).unwrap();
@@ -1191,8 +1173,8 @@ fn headroom_callback_is_allocation_free_and_tracks_each_stream() {
     let control = AudioControl::new(false);
     let view = Arc::new(View((0..2000).map(|_| AtomicU8::new(0)).collect()));
     add(&control, 1, view, 1000, vec![(0, 1), (1000, 2)]);
-    assert!(control.written(1, 0, 1200));
-    assert!(control.play_ring(1, true, 1));
+    control.written(1, 0, 1200);
+    control.play_ring(1, true, 1);
     control
         .push_pcm(adv_device::mixer::PcmBlock {
             stream_id: 2,
@@ -1210,7 +1192,7 @@ fn headroom_callback_is_allocation_free_and_tracks_each_stream() {
             reader.read(&mut [0.0; 100], 0);
         });
         control.sync_clock(n * 100_000);
-        assert!(control.written(1, 1000 + n as u32 * 200, 200));
+        control.written(1, 1000 + n as u32 * 200, 200);
         control
             .push_pcm(adv_device::mixer::PcmBlock {
                 stream_id: 2,
@@ -1255,7 +1237,7 @@ fn same_rate_ring_and_owned_match_linear_sum() {
             if with_ring {
                 add(&control, 1, ring_view.clone(), 44_100, vec![]);
                 control.set_stereo_gain(1, [0.4, 0.7]);
-                assert!(control.play_ring(1, true, 1));
+                control.play_ring(1, true, 1);
             }
             if with_owned {
                 control
@@ -1302,7 +1284,7 @@ fn short_sources_start_without_waiting_for_an_existing_voice() {
             if with_peer {
                 let silent = Arc::new(View((0..2048).map(|_| AtomicU8::new(0)).collect()));
                 add(&control, 1, silent, 44_100, vec![]);
-                assert!(control.play_ring(1, true, 1));
+                control.play_ring(1, true, 1);
             }
             let mut reader = control.stream().device_reader(48_000, 2).unwrap();
             let mut first = [0.0; 32 * 2];
@@ -1320,7 +1302,7 @@ fn short_sources_start_without_waiting_for_an_existing_voice() {
                         samples: vec![0.5; 44],
                     })
                     .unwrap_or_else(|_| panic!("short owned source rejected"));
-                assert!(control.end_pcm(2));
+                control.end_pcm(2);
             } else {
                 let sfx = Arc::new(View(
                     (0..44)
@@ -1329,7 +1311,7 @@ fn short_sources_start_without_waiting_for_an_existing_voice() {
                         .collect(),
                 ));
                 add(&control, 2, sfx, 44_100, vec![]);
-                assert!(control.play_ring(2, false, 1));
+                control.play_ring(2, false, 1);
             }
             let mut out = [0.0; 2048 * 2];
             for chunk in out.chunks_mut(32 * 2) {
@@ -1338,7 +1320,7 @@ fn short_sources_start_without_waiting_for_an_existing_voice() {
                 });
             }
             if with_peer {
-                assert!(control.stop_ring(1));
+                control.stop_ring(1);
                 reader.read(&mut first, 0);
             }
             assert!(!control.active());
@@ -1364,7 +1346,7 @@ fn mid_block_stop_remove_and_retune_clear_cached_samples() {
         let control = AudioControl::new(false);
         let peer = sine(44_100, 997.0, 44_100);
         add(&control, 1, peer, 44_100, vec![]);
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         if stop_other {
             let short = Arc::new(View(
                 (0..96)
@@ -1373,13 +1355,13 @@ fn mid_block_stop_remove_and_retune_clear_cached_samples() {
                     .collect(),
             ));
             add(&control, 2, short, 44_100, vec![]);
-            assert!(control.play_ring(2, false, 1));
+            control.play_ring(2, false, 1);
         }
         let mut reader = control.stream().device_reader(48_000, 2).unwrap();
         let mut out = vec![0.0f32; 512 * 2];
         reader.read(&mut out[..32 * 2], 0);
         if stop_other {
-            assert!(control.stop_ring(2));
+            control.stop_ring(2);
         }
         reader.read(&mut out[32 * 2..], 0);
         out
@@ -1396,13 +1378,13 @@ fn mid_block_stop_remove_and_retune_clear_cached_samples() {
                 .collect(),
         ));
         add(&control, 1, loud, 44_100, vec![]);
-        assert!(control.play_ring(1, false, 1));
+        control.play_ring(1, false, 1);
         let mut reader = control.stream().device_reader(48_000, 2).unwrap();
         let mut mid = [0.0f32; 32 * 2];
         reader.read(&mut mid, 0);
         match action {
-            0 => assert!(control.stop_ring(1)),
-            1 => assert!(control.remove_pcm(1)),
+            0 => control.stop_ring(1),
+            1 => control.remove_pcm(1),
             _ => control.set_frequency(1, 22_050).unwrap(),
         }
         let mut after = [0.0f32; 256 * 2];
@@ -1427,7 +1409,7 @@ fn rapid_doppler_frequency_sweep_retires_converters_off_callback() {
     let control = AudioControl::new(false);
     let view = sine(44_100, 997.0, 44_100);
     add(&control, 1, view, 44_100, vec![]);
-    assert!(control.play_ring(1, true, 1));
+    control.play_ring(1, true, 1);
     let mut reader = control.stream().device_reader(48_000, 2).unwrap();
     let mut out = [0.0f32; 64 * 2];
 
@@ -1460,11 +1442,11 @@ fn backlogged_voice_uses_new_dac_rate() {
     let reader = control.stream().device_reader(44_100, 2).unwrap();
     // Fill the 2048-slot SPSC ring so subsequent commands land in local.backlog.
     for _ in 0..2048 {
-        assert!(control.send_nothing(999));
+        control.send_nothing(999);
     }
     // Queue a native-rate voice before switching to a different DAC rate.
     add(&control, 1, view, 44_100, vec![]);
-    assert!(control.play_ring(1, true, 1));
+    control.play_ring(1, true, 1);
     drop(reader);
 
     // Switch DAC to 96_000 Hz before backlog drains, then maintain and render.
@@ -1503,7 +1485,7 @@ fn mid_block_seek_and_restart_clear_cached_samples_without_disturbing_peers() {
     for restart in [false, true] {
         let control = AudioControl::new(false);
         add(&control, 1, split_view.clone(), 44_100, vec![]);
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         let mut reader = control.stream().device_reader(48_000, 2).unwrap();
 
         // Leave loud samples buffered in the converter.
@@ -1514,9 +1496,9 @@ fn mid_block_seek_and_restart_clear_cached_samples_without_disturbing_peers() {
         assert!(mid.iter().any(|&s| s.abs() > 0.05));
 
         if restart {
-            assert!(control.play_ring_at(1, true, 2, Some(half_byte_offset)));
+            control.play_ring_at(1, true, 2, Some(half_byte_offset));
         } else {
-            assert!(control.set_position(1, half_byte_offset));
+            control.set_position(1, half_byte_offset);
         }
 
         let mut after = [0.0f32; 256 * 2];
@@ -1534,7 +1516,7 @@ fn mid_block_seek_and_restart_clear_cached_samples_without_disturbing_peers() {
         let control = AudioControl::new(false);
         let peer = sine(44_100, 997.0, 44_100);
         add(&control, 1, peer, 44_100, vec![]);
-        assert!(control.play_ring(1, true, 1));
+        control.play_ring(1, true, 1);
         if with_seeker {
             let silent = Arc::new(View(
                 vec![0u8; 44_100 * 2]
@@ -1543,13 +1525,13 @@ fn mid_block_seek_and_restart_clear_cached_samples_without_disturbing_peers() {
                     .collect(),
             ));
             add(&control, 2, silent, 44_100, vec![]);
-            assert!(control.play_ring(2, true, 1));
+            control.play_ring(2, true, 1);
         }
         let mut reader = control.stream().device_reader(48_000, 2).unwrap();
         let mut out = vec![0.0f32; 512 * 2];
         reader.read(&mut out[..32 * 2], 0);
         if with_seeker {
-            assert!(control.set_position(2, 4410 * 2));
+            control.set_position(2, 4410 * 2);
         }
         reader.read(&mut out[32 * 2..], 0);
         out
@@ -1716,9 +1698,9 @@ fn ring_pcm_and_xaudio2_playing_together_read_without_allocation() {
             },
         )
         .unwrap();
-    assert!(control.play_ring(1, true, 1));
+    control.play_ring(1, true, 1);
     let (mut graph_control, graph) = Graph::new_with_rate(control.output_rate());
-    assert!(control.add_xaudio(3, graph));
+    control.add_xaudio(3, graph);
     let state = Arc::new(State::default());
     let master = Voice::new(2, 2, RATE, u64::MAX, 0, Arc::new(State::default()));
     let mut source = Voice::new(1, 2, 44_100, 0, 0x100, state.clone());
@@ -1736,7 +1718,7 @@ fn ring_pcm_and_xaudio2_playing_together_read_without_allocation() {
     while step < 200 {
         // Producer work happens outside the callback, as on the execution
         // thread: owned PCM, XAudio2 buffers and parameter changes.
-        if step % 5 == 0 {
+        if step.is_multiple_of(5) {
             let _ = control.push_pcm(PcmBlock {
                 stream_id: 2,
                 guest_pts_us: pts,
@@ -1754,7 +1736,7 @@ fn ring_pcm_and_xaudio2_playing_together_read_without_allocation() {
                 ),
             );
             graph_control.send(0, Command::Playing(1, true));
-            control.set_gain(1, if step % 10 == 0 { 0.5 } else { 1.0 });
+            control.set_gain(1, if step.is_multiple_of(10) { 0.5 } else { 1.0 });
         }
         control.sync_clock(host.now_us());
         let _ = control.take_events();

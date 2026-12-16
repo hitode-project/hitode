@@ -78,7 +78,7 @@ fn i1_a_ring_across_a_device_rate_change_resumes_without_replaying() {
     let mut rig = Rig::new(true);
     rig.ring(1, Vec::new());
     rig.out.open().unwrap();
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     rig.run(50_000, |_| {});
     let last = *frames(&rig).last().unwrap();
     let rendered = rig.out.channel(0).len();
@@ -101,7 +101,7 @@ fn i3_a_ring_started_without_a_device_holds_and_keeps_its_notifications() {
     let mut rig = Rig::new(true);
     let quarter = FRAMES * 4 / 4;
     rig.ring(1, (0..4).map(|i| (i * quarter, i + 1)).collect());
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     let mut seen = Vec::new();
     let mut collect = |rig: &mut Rig| {
         for event in rig.control.take_events() {
@@ -128,7 +128,7 @@ fn i3_a_ring_playing_across_a_device_gap_resumes_where_it_held() {
     let mut rig = Rig::new(true);
     rig.ring(1, Vec::new());
     rig.out.open().unwrap();
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     rig.run(100_000, |_| {});
     rig.out.close();
     rig.run(120_000, |_| {});
@@ -147,7 +147,7 @@ fn i3_a_ring_playing_across_a_device_gap_resumes_where_it_held() {
 fn i3_sources_waiting_too_long_for_a_device_play_out_by_time_without_a_jump() {
     let mut rig = Rig::new(true);
     let state = rig.ring(1, Vec::new());
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     let mut seen = Vec::new();
     rig.run(800_000, |rig| {
         let now = rig.now();
@@ -168,10 +168,10 @@ fn i3_sources_waiting_too_long_for_a_device_play_out_by_time_without_a_jump() {
 fn i3_stopping_every_waiting_source_releases_the_position_where_it_held() {
     let mut rig = Rig::new(true);
     rig.ring(1, Vec::new());
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     rig.run(100_000, |_| {});
     let held = rig.now();
-    assert!(rig.control.stop_ring(1));
+    rig.control.stop_ring(1);
     let mut seen = vec![held];
     rig.run(100_000, |rig| seen.push(rig.now()));
     for pair in seen.windows(2) {
@@ -186,7 +186,7 @@ fn i1_a_looping_ring_renders_each_frame_once_per_lap_in_order() {
     let mut rig = Rig::new(true);
     rig.ring(1, vec![]);
     rig.out.open().unwrap();
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     rig.run(650_000, |_| {});
     let rendered: Vec<u32> = rig
         .out
@@ -206,7 +206,7 @@ fn i2_play_cursor_is_monotonic_and_behind_the_write_cursor() {
     let mut rig = Rig::new(true);
     let state = rig.ring(1, vec![]);
     rig.out.open().unwrap();
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     let bytes = u64::from(FRAMES * 4);
     let mut last: Option<(u32, u64)> = None;
     let mut laps = 0u64;
@@ -242,7 +242,7 @@ fn i4_notifications_arrive_once_per_lap_in_position_order() {
     let quarter = FRAMES * 4 / 4;
     rig.ring(1, (0..4).map(|i| (i * quarter, i + 1)).collect());
     rig.out.open().unwrap();
-    assert!(rig.control.play_ring(1, true, 1));
+    rig.control.play_ring(1, true, 1);
     let mut seen = Vec::new();
     rig.run(700_000, |rig| {
         for event in rig.control.take_events() {
@@ -291,7 +291,7 @@ fn i5_an_exact_ring_holds_at_its_write_frontier_and_resumes_from_it() {
         .unwrap();
     let written = 2_205;
     state.set_frontier(1, written);
-    assert!(rig.control.play_ring_at(1, true, 1, Some(0)));
+    rig.control.play_ring_at(1, true, 1, Some(0));
     let mut consumed = 0;
     rig.run(200_000, |rig| {
         let frame = state.consumed(1).unwrap_or(0) / 4;
@@ -328,7 +328,7 @@ fn i6_engine_calls_succeed_across_device_changes() {
     let _state = rig.ring(1, vec![]);
     let mut generation = 1;
     rig.out.open().unwrap();
-    assert!(rig.control.play_ring(1, true, generation));
+    rig.control.play_ring(1, true, generation);
     let mut step = 0u32;
     rig.run(600_000, |rig| {
         step += 1;
@@ -336,19 +336,19 @@ fn i6_engine_calls_succeed_across_device_changes() {
             10 => rig.out.close(),
             30 => rig.out.open().unwrap(),
             50 => rig.out.reopen_as(44_100, 2).unwrap(),
-            70 => assert!(rig.control.suspend(true)),
-            80 => assert!(rig.control.suspend(false)),
+            70 => rig.control.suspend(true),
+            80 => rig.control.suspend(false),
             90 => rig.out.reopen_as(RATE, 2).unwrap(),
             _ => {}
         }
-        if step % 7 == 0 {
+        if step.is_multiple_of(7) {
             generation += 1;
-            assert!(rig.control.stop_ring_generation(1, generation));
+            rig.control.stop_ring_generation(1, generation);
             generation += 1;
-            assert!(rig.control.play_ring(1, true, generation));
+            rig.control.play_ring(1, true, generation);
         }
         rig.control
-            .set_gain(1, if step % 2 == 0 { 0.5 } else { 1.0 });
+            .set_gain(1, if step.is_multiple_of(2) { 0.5 } else { 1.0 });
     });
 }
 
@@ -358,7 +358,7 @@ fn i8_virtual_playback_is_reproducible() {
     let trace = || {
         let mut rig = Rig::new(false);
         let state = rig.ring(1, vec![(0, 1), (FRAMES * 2, 2)]);
-        assert!(rig.control.play_ring(1, true, 1));
+        rig.control.play_ring(1, true, 1);
         let mut log = Vec::new();
         rig.run(400_000, |rig| {
             let now = rig.now();
