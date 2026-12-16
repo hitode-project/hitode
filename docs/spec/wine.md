@@ -906,6 +906,7 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 **Rule**: Native PCM and float wave output MUST play every queued header whole and in order, on device time through the session mixer. Pausing, restarting and resetting MUST keep Wine 11's header flags, ordering, positions, and a loop break MUST end its group after the current pass. The wave mapper's preferred device MUST be the one device counted.
 After the queue ran dry, the position MUST count from when the next header was written, as Windows counts frames its engine took. A header MUST complete once the position passes its end, and a pause MUST hold the position it reported.
+An in-place rewrite of a queued header MUST sound from 30 ms past where the mixer reads, as winmm reads headers while playing.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 

@@ -162,7 +162,7 @@ pub(crate) enum Retired {
     Owned(Box<OwnedVoice>, GainFollower),
     Queue(Box<QueueVoice>, GainFollower),
     Pcm(PcmBlock),
-    Samples(Vec<f32>),
+    Samples(crate::queue::Samples),
     Converter(Converter),
     Notices(Vec<(u32, u32)>),
     Slots(Vec<Option<Voice>>, Vec<u64>),

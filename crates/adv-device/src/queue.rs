@@ -13,8 +13,8 @@ use adv_sync::spsc::{Consumer, Producer, channel};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -24,9 +24,13 @@ pub const QUEUE_BUFFERS: usize = 64;
 /// queue is full.
 const PENDING_DONE: usize = 1024;
 
+/// Interleaved samples as `f32` bits, which the execution thread may refresh
+/// while the mixer reads them.
+pub type Samples = Arc<[AtomicU32]>;
+
 /// One buffer of interleaved samples at the queue's rate and channel count.
 pub struct QueueBuffer {
-    pub samples: Vec<f32>,
+    pub samples: Samples,
     /// Returned in the buffer's completion.
     pub tag: u32,
     /// Starts a loop group that plays `loops` passes.
@@ -51,7 +55,10 @@ impl QueueBuffer {
         handed_us: u64,
     ) -> Self {
         Self {
-            samples,
+            samples: samples
+                .into_iter()
+                .map(|sample| AtomicU32::new(sample.to_bits()))
+                .collect(),
             tag,
             begin_loop,
             end_loop,
@@ -63,13 +70,63 @@ impl QueueBuffer {
     }
 }
 
-/// What the front end and the mixer share: the position map.
+/// What the front end and the mixer share: the position map, and for a
+/// mirrored queue where reading is.
 #[derive(Default)]
 pub struct QueueState {
     sequence: AtomicU64,
     map: PositionMap,
+    mirror: OnceLock<Mirror>,
+}
+
+/// A queue whose buffers the execution thread refreshes from guest memory
+/// ahead of the mixer, so in-place rewrites sound.
+pub struct Mirror {
+    /// The next frame read, as the buffer's hand-over index in the high half
+    /// and the frame in it in the low half.
+    cursor: AtomicU64,
+    /// Frames read in the epoch, and the count a refresh reaches.
+    read: AtomicU64,
+    refreshed: AtomicU64,
+    feeder: crate::feed::Feeder,
+}
+impl Mirror {
+    /// Where reading is: the buffer's hand-over index, the frame in it, and
+    /// the frames read in the epoch.
+    pub fn cursor(&self) -> (u64, usize, u64) {
+        let cursor = self.cursor.load(Ordering::Acquire);
+        (
+            cursor >> 32,
+            (cursor & u64::from(u32::MAX)) as usize,
+            self.read.load(Ordering::Acquire),
+        )
+    }
+    /// After refreshing `frames` past the frames read at `read`: wake again
+    /// once half of them are left.
+    pub fn refreshed(&self, read: u64, frames: u64) {
+        self.refreshed.store(read + frames, Ordering::Relaxed);
+        self.feeder.set_low((frames as f64 / 2.0).max(1.0));
+    }
+    /// Whether the mixer asked for a refresh since the last one.
+    pub fn take(&self) -> bool {
+        self.feeder.take()
+    }
 }
 impl QueueState {
+    /// The mirror, once the queue is mirrored.
+    pub fn mirrored(&self) -> Option<&Mirror> {
+        self.mirror.get()
+    }
+    /// Mirror this queue, waking `wake` for refreshes; the first call sets it.
+    pub fn mirror(&self, wake: crate::feed::Wake) -> &Mirror {
+        self.mirror.get_or_init(|| Mirror {
+            cursor: AtomicU64::new(0),
+            read: AtomicU64::new(0),
+            refreshed: AtomicU64::new(0),
+            // Nothing is refreshed yet: the first block asks.
+            feeder: crate::feed::Feeder::new(1.0, wake),
+        })
+    }
     /// Source frames of `epoch` played by device time `now_us`. Zero until
     /// the mixer renders that epoch; never past what is settled to play.
     pub fn frames(&self, now_us: u64, epoch: u64) -> u64 {
@@ -171,7 +228,9 @@ impl Reader {
             if self.offset < frames {
                 let at = self.offset * self.channels;
                 let sample = |channel: usize| {
-                    let value = buffer.samples[at + channel.min(self.channels - 1)];
+                    let value = f32::from_bits(
+                        buffer.samples[at + channel.min(self.channels - 1)].load(Ordering::Relaxed),
+                    );
                     if value.is_finite() { value } else { 0.0 }
                 };
                 let frame = [sample(0), sample(1)];
@@ -609,6 +668,24 @@ impl QueueVoice {
             self.dry = false;
             self.restart_us = restart_us;
         }
+        if let Some(mirror) = self.state.mirror.get() {
+            let reader = &self.reader;
+            let index = reader
+                .buffers
+                .get(reader.at)
+                .map_or(reader.buffers.back().map_or(0, |b| b.index + 1), |b| {
+                    b.index
+                });
+            mirror
+                .cursor
+                .store(index << 32 | reader.offset as u64, Ordering::Release);
+            mirror.read.store(reader.read, Ordering::Release);
+            let left = mirror
+                .refreshed
+                .load(Ordering::Relaxed)
+                .saturating_sub(reader.read);
+            mirror.feeder.observe(left as f64);
+        }
         self.reader.retire(retired);
         played
     }
@@ -740,6 +817,38 @@ mod tests {
             true
         });
         assert_eq!(done, [(1, 15), (4, 15), (10, 17)]);
+    }
+
+    // spec: WINE-AUD-8
+    #[test]
+    fn a_mirrored_queue_plays_refreshed_samples_and_asks_once_half_the_lead_is_left() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        let state = handle.state.clone();
+        let mirror = state.mirror(crate::feed::Wake::None);
+        let mut looped = buffer(1, 4);
+        looped.begin_loop = true;
+        looped.end_loop = true;
+        looped.loops = u32::MAX;
+        let samples = looped.samples.clone();
+        handle.push(looped).ok().unwrap();
+        // Nothing is refreshed yet: the first block asks.
+        assert_eq!(render(&mut voice, &mut retired, 3), [1., 2., 3.]);
+        assert!(mirror.take());
+        assert_eq!(mirror.cursor(), (0, 3, 3));
+        // The front end rewrites the samples in place, ahead of the reader
+        // and across the loop's wrap.
+        for (frame, value) in [(3, 40.), (0, 10.), (1, 20.)] {
+            for channel in 0..2 {
+                samples[frame * 2 + channel].store(f32::to_bits(value), Ordering::Relaxed);
+            }
+        }
+        mirror.refreshed(3, 6);
+        assert_eq!(render(&mut voice, &mut retired, 3), [40., 10., 20.]);
+        assert_eq!(mirror.cursor(), (0, 2, 6));
+        assert!(!mirror.take());
+        render(&mut voice, &mut retired, 1);
+        assert!(mirror.take());
     }
 
     #[test]

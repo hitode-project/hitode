@@ -1,5 +1,5 @@
 use super::*;
-use adv_device::queue::{QueueBuffer, QueueHandle};
+use adv_device::queue::{QueueBuffer, QueueHandle, Samples};
 use std::collections::BTreeMap;
 
 const DRVM_MAPPER_PREFERRED_GET: u32 = 0x2015;
@@ -83,6 +83,20 @@ struct Wave {
     /// The position when paused.
     paused: Option<u64>,
     volume: u32,
+    /// Written headers the mixer may still read, in play order, for
+    /// refreshing; none for PlaySound.
+    mirrored: VecDeque<Mirrored>,
+}
+/// A written header's samples and where the guest keeps them.
+struct Mirrored {
+    /// Its hand-over index in the queue.
+    index: u64,
+    header: u32,
+    data: u32,
+    frames: usize,
+    samples: Samples,
+    begin_loop: bool,
+    end_loop: bool,
 }
 impl Wave {
     /// Hand waiting headers to the queue, in order.
@@ -215,14 +229,26 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
                 let mut samples = Vec::new();
                 wave.format
                     .samples_into(&wave.read_scratch[..byte_len], &mut samples);
-                wave.waiting.push_back(QueueBuffer::new(
+                let buffer = QueueBuffer::new(
                     samples,
                     a[1],
                     flags & 4 != 0,
                     flags & 8 != 0,
                     read(env, a[1] + 20)?,
                     time,
-                ));
+                );
+                // The guest may rewrite the header in place as it plays,
+                // as winmm reads it while playing on Windows.
+                wave.mirrored.push_back(Mirrored {
+                    index: wave.queue.pushed() + wave.waiting.len() as u64,
+                    header: a[1],
+                    data: read(env, a[1])?,
+                    frames: byte_len / usize::from(wave.format.align),
+                    samples: buffer.samples.clone(),
+                    begin_loop: buffer.begin_loop,
+                    end_loop: buffer.end_loop,
+                });
+                wave.waiting.push_back(buffer);
                 wave.feed();
                 wave.headers.push_back(a[1]);
                 env.ext.get_mut::<Stats>().wave_headers += 1;
@@ -250,6 +276,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             }
             wave.headers.clear();
             wave.waiting.clear();
+            wave.mirrored.clear();
             wave.done.clear();
             wave.paused = None;
             0
@@ -366,7 +393,9 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
             if let Some(index) = wave.headers.iter().position(|&header| header == at) {
                 wave.headers.remove(index);
             }
+            wave.mirrored.retain(|mirrored| mirrored.header != at);
         }
+        refresh(env, wave)?;
         if wave.paused.is_none() && !wave.headers.is_empty() {
             let due = wave.done.front().map_or(now + 10_000, |&(end, _)| {
                 let rate = u64::from(wave.format.rate);
@@ -378,6 +407,66 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
     }
     *env.ext.get_mut::<Waves>() = waves;
     Ok(next)
+}
+
+/// Once the mixer asks, read the next 30 ms it will play from the headers'
+/// memory again, following loop groups back to their start, so an in-place
+/// rewrite sounds within about that lead.
+fn refresh(env: &mut Env<'_>, wave: &mut Wave) -> Result<(), String> {
+    let Some(mirror) = wave.queue.state.mirrored() else {
+        return Ok(());
+    };
+    if !mirror.take() {
+        return Ok(());
+    }
+    let (index, mut offset, read) = mirror.cursor();
+    let lead = (u64::from(wave.format.rate) * adv_device::xaudio2::LOOPING_REFRESH_US / 1_000_000)
+        .max(1) as usize;
+    let Some(mut at) = wave.mirrored.iter().position(|m| m.index == index) else {
+        // Nothing written is left to read: what comes is read when written.
+        mirror.refreshed(read, lead as u64);
+        return Ok(());
+    };
+    let align = usize::from(wave.format.align);
+    let channels = usize::from(wave.format.channels);
+    let mut left = lead;
+    let mut samples = Vec::new();
+    // Each buffer at most twice: a loop group wraps once within the lead.
+    for _ in 0..wave.mirrored.len() * 2 {
+        let mirrored = &wave.mirrored[at];
+        let frames = mirrored.frames.saturating_sub(offset).min(left);
+        if frames != 0 {
+            wave.read_scratch.resize(frames * align, 0);
+            env.cpu
+                .read(
+                    mirrored.data + (offset * align) as u32,
+                    &mut wave.read_scratch,
+                )
+                .map_err(|e| e.to_string())?;
+            wave.format.samples_into(&wave.read_scratch, &mut samples);
+            for (slot, sample) in mirrored.samples[offset * channels..].iter().zip(&samples) {
+                slot.store(sample.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            left -= frames;
+        }
+        if left == 0 {
+            break;
+        }
+        let start = mirrored.end_loop.then(|| {
+            (0..=at)
+                .rev()
+                .find(|&group| wave.mirrored[group].begin_loop)
+                .unwrap_or(at)
+        });
+        at = match start {
+            Some(start) => start,
+            None if at + 1 < wave.mirrored.len() => at + 1,
+            None => break,
+        };
+        offset = 0;
+    }
+    mirror.refreshed(read, (lead - left) as u64);
+    Ok(())
 }
 
 pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], looping: bool) -> u32 {
@@ -420,6 +509,7 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
         done: VecDeque::new(),
         paused: None,
         volume: u32::MAX,
+        mirrored: VecDeque::new(),
     };
     wave.feed();
     env.ext.get_mut::<Waves>().devices.insert(handle, wave);
@@ -481,6 +571,9 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
         Ok(queue) => queue,
         Err(_) => return Outcome::Return(7), // MMSYSERR_NOMEM
     };
+    // The pump runs at least every 10 ms while headers are out, within
+    // half the 30 ms refresh lead, so a refresh needs no wake of its own.
+    queue.state.mirror(adv_device::feed::Wake::None);
     env.ext.get_mut::<Waves>().devices.insert(
         handle,
         Wave {
@@ -494,6 +587,7 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
             done: VecDeque::new(),
             paused: None,
             volume: u32::MAX,
+            mirrored: VecDeque::new(),
         },
     );
     if let Err(error) = write(env, args[0], handle) {
