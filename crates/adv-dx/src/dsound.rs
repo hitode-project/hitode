@@ -470,21 +470,12 @@ impl Buffer {
             .and_then(|voice| voice.ended(now, self.generation))
             .unwrap_or(false)
     }
-    /// Whether the play cursor moves in 10 ms mixer blocks (matching Windows
-    /// DirectSound): a live looping buffer of at least 200 ms, so full-ring
-    /// writers such as Wine's DSoundRender see zero free space between ticks
-    /// and sleep instead of busy-spinning on microsecond cursor advances.
-    fn quantized(&self, device_connected: bool) -> bool {
-        let bytes_per_sec = u64::from(self.frequency) * u64::from(self.format.align().max(1));
-        device_connected
-            && self.playing
-            && self.looping
-            && bytes_per_sec > 0
-            && u64::from(self.len) * 5 >= bytes_per_sec
-    }
-    /// The device time a quantized play cursor is read at. Clamped against the
-    /// last observed play timestamp so enabling quantization on device attach
-    /// never rewinds an already-reported play cursor.
+    /// The device time the play cursor is read at. As on Windows, it moves in
+    /// 10 ms steps for every buffer, so full-ring writers such as Wine's
+    /// DSoundRender see no free space between steps and sleep instead of
+    /// spinning. The time is stepped before the position wraps, and a natural
+    /// end reads the unstepped time. Clamped against the last observed play
+    /// time so a cursor already reported never rewinds.
     fn quantized_play_us(&self, now: u64) -> u64 {
         (now - now % 10_000).max(self.last_play_us.load(std::sync::atomic::Ordering::Relaxed))
     }
@@ -494,20 +485,13 @@ impl Buffer {
         if !self.playing {
             return (self.base, self.base);
         }
-        let play_now = if self.quantized(device_connected) {
-            let play_now = self.quantized_play_us(now);
-            self.last_play_us
-                .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
-            play_now
-        } else if device_connected && self.playing && self.looping {
-            self.last_play_us
-                .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-            now
-        } else {
-            self.last_play_us
-                .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-            now
-        };
+        // A natural end reads the unstepped time, so status and cursors agree.
+        if self.finished(now) {
+            return (0, 0);
+        }
+        let play_now = self.quantized_play_us(now);
+        self.last_play_us
+            .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
         if let Some((play, write)) = self
             .voice
             .as_ref()
@@ -517,8 +501,6 @@ impl Buffer {
                 play,
                 if device_connected {
                     write
-                } else if self.finished(now) {
-                    play
                 } else {
                     self.staged_lead(play)
                 },
@@ -630,7 +612,8 @@ pub struct Sound {
     next_storage_id: u64,
     storage_records: BTreeMap<u64, StorageRecord>,
     pending_release: BTreeMap<u64, u64>,
-    pending_notices: Vec<(u64, u32, u64, u64, u64)>,
+    /// Mixer notifications as (source, event, crossed device time, generation).
+    pending_notices: Vec<(u64, u32, u64, u64)>,
     ready_notices: Vec<u32>,
     pub queued_samples: u64,
     pub nonzero_samples: u64,
@@ -2781,11 +2764,11 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
                 source,
                 generation,
                 event,
-                due_us,
                 crossed_us,
+                ..
             } => s
                 .pending_notices
-                .push((source, event, due_us, crossed_us, generation)),
+                .push((source, event, crossed_us, generation)),
             // Queue completions are taken by waveOut.
             AudioEvent::Done { .. } => {}
             AudioEvent::Released { source } => {
@@ -2809,7 +2792,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     let mut next = None;
     let connected = s.audio.device_connected();
     s.pending_notices
-        .retain(|&(source, event, due, crossed, generation)| {
+        .retain(|&(source, event, crossed, generation)| {
             let Some(buffer) = s
                 .buffer_ids
                 .get(&source)
@@ -2822,14 +2805,8 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             // first step past the crossing, so the cursor the guest reads has
             // reached the notification and a refill keyed on
             // GetCurrentPosition never picks the segment playing.
-            let (visible, due) = if buffer.quantized(connected) {
-                (
-                    buffer.quantized_play_us(now),
-                    crossed.div_ceil(10_000) * 10_000,
-                )
-            } else {
-                (now, due)
-            };
+            let visible = buffer.quantized_play_us(now);
+            let due = crossed.div_ceil(10_000) * 10_000;
             if due <= visible {
                 fired.push(event);
                 if let Some(trace) = s.trace.as_mut() {
@@ -4008,8 +3985,8 @@ mod tests {
             out, [0.5; 40],
             "outstanding Lock writes must be device-visible"
         );
-        advance(&mut m, 25_000);
-        assert_eq!(position(&mut m, b), 25);
+        advance(&mut m, 30_000);
+        assert_eq!(position(&mut m, b), 30);
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::Unlock", &[b, data, 100, 0, 0]),
             0
@@ -4037,18 +4014,21 @@ mod tests {
             invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]),
             0
         );
+        // The play cursor steps 10 ms at a time, as on Windows.
         advance(&mut m, 25_000);
-        assert_eq!(position(&mut m, b), 100);
+        assert_eq!(position(&mut m, b), 80);
+        advance(&mut m, 5_000);
+        assert_eq!(position(&mut m, b), 120);
         // Without live output the write cursor leads by 30 ms, as on Windows.
-        assert_eq!(write_cursor(&mut m, b), 220);
+        assert_eq!(write_cursor(&mut m, b), 240);
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::SetFrequency", &[b, 2000]),
             0
         );
-        advance(&mut m, 25_000);
+        advance(&mut m, 20_000);
         // The mixer takes the new rate at its next output frame.
         let at = position(&mut m, b);
-        assert!((296..=300).contains(&at), "{at}");
+        assert!((276..=280).contains(&at), "{at}");
         // At 2000 Hz this 100-frame buffer is 50 ms long, so the 30 ms lead caps at half the
         // buffer (50 frames = 200 bytes).
         assert_eq!(write_cursor(&mut m, b), (at + 200) % 400);
@@ -4057,10 +4037,10 @@ mod tests {
         assert_eq!(position(&mut m, b), at);
         assert_eq!(write_cursor(&mut m, b), at);
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]);
-        advance(&mut m, 25_000);
-        // 25 ms at 2000 Hz is 50 frames, 200 bytes, from where it stopped.
+        advance(&mut m, 20_000);
+        // 20 ms at 2000 Hz is 40 frames, 160 bytes, from where it stopped.
         let moved = (position(&mut m, b) + 400 - at) % 400;
-        assert!((196..=200).contains(&moved), "{moved}");
+        assert!((156..=160).contains(&moved), "{moved}");
         invoke(&mut m, "IDirectSoundBuffer8::SetCurrentPosition", &[b, 399]);
         assert_eq!(position(&mut m, b), 396);
     }

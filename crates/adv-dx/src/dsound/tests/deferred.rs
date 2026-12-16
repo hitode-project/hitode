@@ -93,8 +93,8 @@ fn deferred_buffers_preserve_caps_and_use_the_shared_software_voice_lifecycle() 
             let mut out = [0.0; 40];
             stream.read_stereo(&mut out, 1000);
             assert_eq!(out, [0.5; 40]);
-            advance(&mut m, 25_000);
-            assert_eq!(position(&mut m, b), 25);
+            advance(&mut m, 30_000);
+            assert_eq!(position(&mut m, b), 30);
             assert_eq!(invoke(&mut m, "IDirectSoundBuffer8::Stop", &[b]), 0);
             assert_eq!(status(&mut m, b), 0x10);
             assert_eq!(

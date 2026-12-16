@@ -94,6 +94,7 @@ impl PlaybackClock {
             .max(current)
     }
     /// The device worker publishes the output latency on each open and check.
+    #[cfg(any(feature = "device", test))]
     pub(crate) fn set_output_latency(&self, latency_us: u64) {
         self.output_latency_us.store(latency_us, Ordering::Relaxed);
     }
