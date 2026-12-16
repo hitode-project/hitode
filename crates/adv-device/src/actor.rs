@@ -2218,15 +2218,12 @@ impl crate::AudioStream {
         if rate == 0 || channels == 0 || channels > 8 {
             return Err("invalid device format".into());
         }
-        // Without a device, the execution thread holds the engine briefly to
-        // service commands or render by time; a stream opening meanwhile waits.
-        let started = std::time::Instant::now();
+        // Without a device, the execution thread holds the engine only while
+        // it services commands or renders by time; a stream opening meanwhile
+        // waits for it, however long the execution thread takes.
         let mut reader = loop {
             if let Some(reader) = self.claim() {
                 break reader;
-            }
-            if started.elapsed() > std::time::Duration::from_millis(100) {
-                return Err("audio consumer already owned".into());
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
         };
@@ -3185,7 +3182,8 @@ mod tests {
             let stream = stream.clone();
             move || stream.device_reader(48_000, 2).map(drop)
         });
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Longer than any bound a waiting stream could give up after.
+        std::thread::sleep(std::time::Duration::from_millis(150));
         drop(held);
         assert_eq!(opening.join().unwrap(), Ok(()));
     }
