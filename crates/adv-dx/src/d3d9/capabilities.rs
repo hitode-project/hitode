@@ -343,9 +343,8 @@ pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
         MaxActiveLights: 8,
         VertexProcessingCaps: 0x2 | 0x8 | 0x10 | 0x20,
         FVFCaps: 1,
-        // Do not advertise general modulation/add/subtract until all argument
-        // combinations work. Selected textured-quad combinations already draw.
-        TextureOpCaps: 1 | 2 | 4,
+        // DISABLE, SELECTARG1/2, MODULATE, ADD, BLENDDIFFUSEALPHA and BLENDTEXTUREALPHA.
+        TextureOpCaps: 1 | 2 | 4 | 8 | 0x40 | 0x800 | 0x1000,
         MaxTextureBlendStages: 2,
         MaxSimultaneousTextures: 2,
         MaxPointSize: if shader { 64.0 } else { 1.0 },
@@ -487,6 +486,7 @@ mod tests {
         .unwrap();
         let this = GuestPtr::new(pointer);
         let value = caps(&env).unwrap();
+        assert_eq!(value.TextureOpCaps & 0x184f, 0x184f);
         assert_eq!(
             value.DevCaps & (0x10000 | 0x100000),
             0,

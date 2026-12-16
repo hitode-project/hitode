@@ -231,6 +231,33 @@ fn every_declaration_type_is_fetched_by_the_gpu_with_d3d_component_defaults() {
 // spec: GFX-INPUT-1
 #[test]
 fn fixed_pixel_stages_combine_a_second_texture_stage() {
+    // Stage one multiplies CURRENT by TEXTURE and selects the texture alpha.
+    let second = [4, 1 | 2 << 8, 2 | 2 << 8 | 1 << 16, 0];
+    check_fixed_stages(0, 1., [0; 4], second, [32, 128, 128, 128]);
+}
+
+// spec: GFX-FIXED-2
+#[test]
+fn fixed_stages_blend_using_diffuse_and_stage_local_texture_alpha() {
+    // Diffuse alpha is 1/4, the texture alphas are 1 and 1/2. Swap the
+    // weights for RGB and alpha, preserving the argument order in each stage.
+    for (rgb, alpha, want) in [
+        (12, 13, [112, 192, 239, 160]),
+        (13, 12, [112, 160, 223, 120]),
+    ] {
+        let first = [rgb, 2, alpha, 2]; // TEXTURE, DIFFUSE
+        let second = [alpha, 1 | 2 << 8, rgb | 1 << 8 | 2 << 16, 0]; // CURRENT, TEXTURE
+        check_fixed_stages(crate::fixed::STAGE_ARGUMENTS, 0.25, first, second, want);
+    }
+}
+
+fn check_fixed_stages(
+    features: u32,
+    diffuse_alpha: f32,
+    first: [u32; 4],
+    second: [u32; 4],
+    want: [u8; 4],
+) {
     let mut gpu = adv_device::gpu::test_support::request_backend(
         !cfg!(any(target_os = "macos", target_os = "android")),
         GpuBackend::Automatic,
@@ -260,7 +287,7 @@ fn fixed_pixel_stages_combine_a_second_texture_stage() {
         None,
         &[],
         &[(false, 0), (false, 1)],
-        (true, 0, false, 0),
+        (true, 0, false, features),
     )
     .unwrap();
     let program = Program::new(source.into(), vec![false, false]);
@@ -268,17 +295,16 @@ fn fixed_pixel_stages_combine_a_second_texture_stage() {
     let state = DrawState::new(8, 8);
     let mut parameters = [[0; 4]; 40];
     parameters[0] = [8f32.to_bits(), 8f32.to_bits(), 0, 0];
-    // Stage zero modulates diffuse by its texel; alpha always passes.
+    // Compact stage zero modulates diffuse by its texel; alpha always passes.
     parameters[1] = [2, 2, 7, 0];
-    // Stage one: MODULATE(CURRENT, TEXTURE) for color, SELECTARG1(TEXTURE)
-    // for alpha, from coordinate set zero.
-    parameters[13] = [4, 1 | 2 << 8, 2 | 2 << 8 | 1 << 16, 0];
+    parameters[13] = second;
+    parameters[37] = first;
     for ordinal in 0..2 {
         parameters[16 + ordinal] = sampler_parameters(state.sampler);
     }
     let mut vertices = Vec::new();
     for position in [[-1f32, 1.], [-1., -3.], [3., 1.]] {
-        let diffuse = [1f32, 1., 0.5, 1.];
+        let diffuse = [1f32, 1., 0.5, diffuse_alpha];
         vertices.extend([position[0], position[1], 0.5, 1.]);
         vertices.extend(diffuse);
         vertices.extend([0.5, 0.5]);
@@ -319,8 +345,6 @@ fn fixed_pixel_stages_combine_a_second_texture_stage() {
     read.take_completion_job().unwrap()();
     let pixels = read.poll().unwrap().unwrap();
     let got = &pixels[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4];
-    // Current (0.5, 1, 0.5, 1) times (1, 0.5, 0.25): (0.5, 0.5, 0.125), alpha 0.5.
-    let want = [32u8, 128, 128, 128];
     assert!(
         got.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 2),
         "{got:?} expected {want:?}"
