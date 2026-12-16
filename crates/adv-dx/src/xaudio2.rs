@@ -1148,6 +1148,9 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
     let version = env.ext.get::<State>().engines[&engine].version;
     let original = env.ext.get::<State>().engines[&engine].original;
     let kind = (index - 5) as u32;
+    if kind == 0 {
+        env.ext.get::<adv_device::AudioControl>().warm();
+    }
     let argc = if version == 0 && index == 7 { 7 } else { 8 };
     let mut args: Vec<_> = (0..argc as u32).map(|i| env.arg(i)).collect();
     let saved = args.clone();

@@ -729,38 +729,97 @@ fn worker_loop<B: AudioBackend>(
 }
 
 pub struct Output {
+    inner: Arc<Mutex<Inner>>,
+    metrics: Arc<Metrics>,
+    volume: Arc<AtomicU8>,
+    ducked: Arc<AtomicBool>,
+}
+
+/// The device policy, run by the host's updates and, on the execution
+/// thread, by guest audio calls between them.
+struct Inner {
     source: crate::AudioStream,
     fault: Arc<AtomicBool>,
     policy: Policy,
     watchdog: Watchdog,
     metrics: Arc<Metrics>,
-    pending_capture: Option<crate::capture::Capture>,
-    mute: bool,
-    volume: Arc<AtomicU8>,
-    ducked: Arc<AtomicBool>,
+    /// Suspended by the host until its next update: guest calls open nothing.
+    held: bool,
+    spawn: Box<dyn FnMut() -> AudioWorker + Send>,
     worker: Option<AudioWorker>,
 }
 
 impl Output {
     pub fn new(source: impl Into<crate::AudioStream>) -> Self {
-        let capture = crate::capture::Capture::from_env().unwrap_or_else(|error| {
+        let source = source.into();
+        let mut capture = crate::capture::Capture::from_env().unwrap_or_else(|error| {
             log::warn!("cannot create diagnostic callback capture: {error}");
             None
         });
-        Self {
-            source: source.into(),
-            fault: Arc::default(),
+        let mute = std::env::var("ADV_AUDIO_MUTE_DEVICE")
+            .ok()
+            .is_some_and(|value| value == "1");
+        let fault = Arc::<AtomicBool>::default();
+        let metrics = Arc::<Metrics>::default();
+        let volume = Arc::new(AtomicU8::new(100));
+        let ducked = Arc::new(AtomicBool::new(false));
+        let spawn = {
+            let (source, fault, metrics) = (source.clone(), fault.clone(), metrics.clone());
+            let (volume, ducked) = (volume.clone(), ducked.clone());
+            Box::new(move || {
+                AudioWorker::spawn(
+                    source.clone(),
+                    fault.clone(),
+                    metrics.clone(),
+                    capture.take(),
+                    mute,
+                    volume.clone(),
+                    ducked.clone(),
+                )
+            })
+        };
+        Self::with_worker(source, fault, metrics, volume, ducked, spawn)
+    }
+
+    fn with_worker(
+        source: crate::AudioStream,
+        fault: Arc<AtomicBool>,
+        metrics: Arc<Metrics>,
+        volume: Arc<AtomicU8>,
+        ducked: Arc<AtomicBool>,
+        spawn: Box<dyn FnMut() -> AudioWorker + Send>,
+    ) -> Self {
+        let inner = Arc::new(Mutex::new(Inner {
+            source: source.clone(),
+            fault,
             policy: Policy::default(),
             watchdog: Watchdog::default(),
-            metrics: Arc::default(),
-            pending_capture: capture,
-            volume: Arc::new(AtomicU8::new(100)),
-            ducked: Arc::new(AtomicBool::new(false)),
-            mute: std::env::var("ADV_AUDIO_MUTE_DEVICE")
-                .ok()
-                .is_some_and(|value| value == "1"),
+            metrics: metrics.clone(),
+            held: false,
+            spawn,
             worker: None,
+        }));
+        let policy = Arc::downgrade(&inner);
+        source.set_output(Box::new(move |warm| {
+            // Guest calls and host updates share the execution thread.
+            if let Some(inner) = policy.upgrade()
+                && let Ok(mut inner) = inner.try_lock()
+                && !inner.held
+                && !inner.source.is_suspended()
+            {
+                inner.update(warm);
+            }
+        }));
+        Self {
+            inner,
+            metrics,
+            volume,
+            ducked,
         }
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_volume(&self, percent: u8) {
@@ -778,6 +837,38 @@ impl Output {
     }
 
     pub fn is_running(&self) -> bool {
+        self.inner().is_running()
+    }
+
+    /// Stop device callbacks while the application is in the background or sleeping.
+    /// The guest mixer and its queued PCM remain owned by the machine.
+    pub fn suspend(&mut self) {
+        let mut inner = self.inner();
+        inner.held = true;
+        inner.policy.reset();
+        inner.reap_exited_worker();
+        if let Some(worker) = inner.worker.as_mut() {
+            worker.stop_sync(false);
+        }
+        inner.reap_exited_worker();
+        inner.fault.store(false, Ordering::Release);
+    }
+
+    /// Maintenance only while PCM is active or within the idle grace period.
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.inner().policy.next_wake()
+    }
+
+    /// Call after the guest PCM pump. No worker thread is spawned while silent.
+    pub fn update(&mut self) {
+        let mut inner = self.inner();
+        inner.held = false;
+        inner.update(false);
+    }
+}
+
+impl Inner {
+    fn is_running(&self) -> bool {
         self.worker.as_ref().is_some_and(AudioWorker::is_running)
     }
 
@@ -790,31 +881,15 @@ impl Output {
         }
     }
 
-    /// Stop device callbacks while the application is in the background or sleeping.
-    /// The guest mixer and its queued PCM remain owned by the machine.
-    pub fn suspend(&mut self) {
-        self.policy.reset();
-        self.reap_exited_worker();
-        if let Some(worker) = self.worker.as_mut() {
-            worker.stop_sync(false);
-        }
-        self.reap_exited_worker();
-        self.fault.store(false, Ordering::Release);
-    }
-
-    /// Maintenance only while PCM is active or within the idle grace period.
-    pub fn next_wake(&self) -> Option<Instant> {
-        self.policy.next_wake()
-    }
-
-    /// Call after the guest PCM pump. No worker thread is spawned while silent.
-    pub fn update(&mut self) {
+    /// One policy step; `warm` counts the source active, so a device opens
+    /// ahead of playback and closes after the idle grace if none starts.
+    fn update(&mut self, warm: bool) {
         self.reap_exited_worker();
         if let Some(worker) = self.worker.as_mut() {
             worker.poll_outcomes(&mut self.policy);
         }
         let now = Instant::now();
-        let active = self.source.active();
+        let active = warm || self.source.active();
         let suspended = self.source.is_suspended();
         let running_or_opening = self
             .worker
@@ -851,18 +926,12 @@ impl Output {
                 }
             }
             Action::EnsureOrCheck => {
-                let worker = self.worker.get_or_insert_with(|| {
-                    AudioWorker::spawn(
-                        self.source.clone(),
-                        self.fault.clone(),
-                        self.metrics.clone(),
-                        self.pending_capture.take(),
-                        self.mute,
-                        self.volume.clone(),
-                        self.ducked.clone(),
-                    )
-                });
-                worker.request_open_or_check();
+                if self.worker.is_none() {
+                    self.worker = Some((self.spawn)());
+                }
+                if let Some(worker) = self.worker.as_mut() {
+                    worker.request_open_or_check();
+                }
             }
         }
     }
@@ -887,7 +956,7 @@ fn convert_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
 
 impl Drop for Output {
     fn drop(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
+        if let Some(mut worker) = self.inner().worker.take() {
             worker.shutdown();
         }
         log::debug!(
@@ -1213,7 +1282,7 @@ mod tests {
         let mut output = Output::new(mixer.stream());
         output.update();
         assert!(
-            output.worker.is_none(),
+            output.inner().worker.is_none(),
             "silent output must not spawn a worker thread"
         );
         assert!(!output.is_running());
@@ -1223,8 +1292,59 @@ mod tests {
         assert!(mixer.stream().is_suspended());
         assert!(!mixer.stream().active());
         output.update();
-        assert!(output.worker.is_none());
+        assert!(output.inner().worker.is_none());
         assert!(output.next_wake().is_none());
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn guest_audio_setup_opens_the_device_unless_the_host_suspended_it() {
+        struct Counting(Arc<(Mutex<u32>, Condvar)>, bool);
+        impl AudioBackend for Counting {
+            fn is_running(&self) -> bool {
+                self.1
+            }
+            fn drain_capture(&mut self) {}
+            fn clear_cache(&mut self) {}
+            fn stop(&mut self, _: bool) {
+                self.1 = false;
+            }
+            fn ensure_or_check(&mut self) -> Result<(), String> {
+                *self.0.0.lock().unwrap() += 1;
+                self.0.1.notify_all();
+                self.1 = true;
+                Ok(())
+            }
+        }
+        let mixer = crate::AudioControl::new(true);
+        let opens = Arc::new((Mutex::new(0), Condvar::new()));
+        let mut output = Output::with_worker(
+            mixer.stream(),
+            Arc::default(),
+            Arc::default(),
+            Arc::new(AtomicU8::new(100)),
+            Arc::new(AtomicBool::new(false)),
+            Box::new({
+                let opens = opens.clone();
+                move || {
+                    let opens = opens.clone();
+                    AudioWorker::spawn_with(move || Counting(opens, false))
+                }
+            }),
+        );
+        output.suspend();
+        mixer.add_queue(1, 48_000, 2, [1.0; 2]).unwrap();
+        assert!(output.inner().worker.is_none(), "suspended: nothing opens");
+        output.update();
+        assert!(output.inner().worker.is_none(), "nothing plays");
+        // Opening a waveOut device, between host updates.
+        mixer.add_queue(2, 48_000, 2, [1.0; 2]).unwrap();
+        let (count, opened) = &*opens;
+        let count = opened
+            .wait_timeout_while(count.lock().unwrap(), Duration::from_secs(10), |n| *n == 0)
+            .unwrap()
+            .0;
+        assert_eq!(*count, 1);
     }
 
     #[test]

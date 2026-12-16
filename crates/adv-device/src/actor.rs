@@ -478,6 +478,10 @@ pub(crate) struct Shared {
     /// Synthesizers rendering off the execution thread.
     pub(crate) feeds: crate::synth::Feeds,
     waker: OnceLock<WakeEvent>,
+    /// The real output's device policy, run on the execution thread when a
+    /// guest sets up audio (`true`: open ahead of playback) or a source
+    /// waits for a device.
+    output: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
     counters: Counters,
     milestones: OnceLock<Arc<crate::Milestones>>,
 }
@@ -676,6 +680,7 @@ impl AudioControl {
             sent: AtomicU64::new(0),
             feeds: crate::synth::Feeds::new(),
             waker: OnceLock::new(),
+            output: OnceLock::new(),
             counters: Counters {
                 min_lead_ratio_permille: AtomicU64::new(u64::MAX),
                 ..Counters::default()
@@ -770,6 +775,8 @@ impl AudioControl {
                 kind,
             },
         );
+        drop(local);
+        self.warm();
         Ok(())
     }
     /// After a removal was sent: forget the source; a later insertion may
@@ -796,7 +803,25 @@ impl AudioControl {
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
+        self.want_device();
         Ok(())
+    }
+    /// Open the real output's device ahead of playback, as a guest sets up
+    /// audio: it creates a buffer, voice or stream, or opens an output.
+    pub fn warm(&self) {
+        if let Some(output) = self.stream.shared.output.get() {
+            output(true);
+        }
+    }
+    /// Ask the real output for a device now, rather than at its next
+    /// update, once a source waits for one.
+    fn want_device(&self) {
+        let shared = &self.stream.shared;
+        if shared.timeline() == Timeline::Pending
+            && let Some(output) = shared.output.get()
+        {
+            output(false);
+        }
     }
     pub fn maintain(&self) {
         let mut local = self.local.borrow_mut();
@@ -970,6 +995,7 @@ impl AudioControl {
             }
             reader.engine.service(shared);
         }
+        self.want_device();
         let mut local = self.local.borrow_mut();
         local.guest_us = guest_us;
         local.device_us = self.stream.shared.clock.now_us(guest_us);
@@ -1170,6 +1196,7 @@ impl AudioControl {
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
+        self.want_device();
         Some(true)
     }
     pub fn set_notifications(&self, source: u64, entries: Vec<(u32, u32)>) -> bool {
@@ -1327,6 +1354,7 @@ impl AudioControl {
         if let Some(mut reader) = self.stream.claim() {
             reader.engine.service(&reader.shared);
         }
+        self.want_device();
         Ok(())
     }
     /// Close a timed stream's lane to a producer off the execution thread.
@@ -2192,6 +2220,12 @@ impl crate::AudioStream {
                 || self.shared.clock.now_us(0)
                     < self.shared.active_until_us.load(Ordering::Acquire))
     }
+    /// Run `output`'s device policy as guests set up audio; the first
+    /// output registered keeps it.
+    #[cfg(any(feature = "device", test))]
+    pub(crate) fn set_output(&self, output: Box<dyn Fn(bool) + Send + Sync>) {
+        let _ = self.shared.output.set(output);
+    }
     #[cfg(feature = "device")]
     pub(crate) fn is_suspended(&self) -> bool {
         self.shared.suspended.load(Ordering::Acquire)
@@ -2469,6 +2503,25 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn guest_audio_setup_and_a_waiting_source_run_the_device_policy_at_once() {
+        let control = AudioControl::new(true);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        control.stream().set_output(Box::new({
+            let calls = calls.clone();
+            move |warm| calls.lock().unwrap().push(warm)
+        }));
+        control.sync_clock(0);
+        assert!(calls.lock().unwrap().is_empty(), "no audio call, no device");
+        streaming_ring(&control);
+        assert_eq!(*calls.lock().unwrap(), [true], "a buffer opens ahead");
+        assert!(control.play_ring(1, true, 1));
+        assert_eq!(control.stream.shared.timeline(), Timeline::Pending);
+        let calls = calls.lock().unwrap();
+        assert!(calls.len() > 1 && !calls[1..].contains(&true));
     }
 
     // spec: DEV-AUDIO-1

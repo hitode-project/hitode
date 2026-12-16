@@ -148,6 +148,7 @@ fn message(
         midi.anchor = Anchor::default();
         midi.open = Some(open);
         midi.running = 0;
+        audio.warm();
         return Ok((
             0,
             Some(Notify {

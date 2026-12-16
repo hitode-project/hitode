@@ -1435,6 +1435,7 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
         synth.clock_anchor = None;
         synth.anchor = Anchor::default();
         synth.active = true;
+        env.ext.get::<AudioControl>().warm();
     } else {
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
         synth.active = false;
