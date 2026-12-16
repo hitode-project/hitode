@@ -62,6 +62,28 @@ impl Eight {
     }
 }
 
+// spec: GFX-D3D8-1, GFX-FIXED-2, GFX-RES-1
+#[test]
+fn validate_device_accepts_fixed_texture_stage_operations() {
+    let mut eight = Eight::new();
+    let device = eight.device();
+    let texture = eight.texture(1, 1, 1, 21, 0);
+    eight.okay("IDirect3DDevice8::SetTexture", &[device, 0, texture]);
+    for (op, arg2) in [(4, 2), (7, 2), (12, 1), (13, 1)] {
+        eight.okay(
+            "IDirect3DDevice8::SetTextureStageState",
+            &[device, 0, 1, op],
+        );
+        eight.okay(
+            "IDirect3DDevice8::SetTextureStageState",
+            &[device, 0, 3, arg2],
+        );
+        let passes = eight.packet(0u32);
+        eight.okay("IDirect3DDevice8::ValidateDevice", &[device, passes]);
+        assert_eq!(eight.read::<u32>(passes), 1);
+    }
+}
+
 // spec: GFX-D3D8-1
 #[test]
 fn every_direct3d8_slot_has_a_handler_and_shared_slots_keep_the_stack_contract() {

@@ -700,14 +700,14 @@ mod fixed_completion {
             .tables
             .insert("IDirect3DTexture9", 0);
         let owner = com(e).identity::<Payload>(&e.sys.objects, pointer).unwrap();
-        let (_, id) = resources::make(
+        let (texture, _) = resources::make(
             e,
             Resource {
                 pointer: 0,
                 device: owner,
                 kind: resources::Kind::Texture,
                 desc: adv_abi::types::D3DSURFACE_DESC {
-                    Pool: 1,
+                    Pool: 0,
                     Type: 3,
                     Format: 21,
                     Width: 1,
@@ -730,15 +730,15 @@ mod fixed_completion {
             },
         )
         .unwrap();
-        if let Some(Payload::Device(d)) = com(e).get_identity_mut(&mut e.sys.objects, owner) {
-            d.hot.borrow_mut().texture = Some(id);
-            d.touch(12);
-        }
         e.ext.get_mut::<State>().provider.target = |ext, key| match key {
             1 => Some(ext.get::<StencilTarget>().0.clone()),
             2 => Some(ext.get::<TextureTarget>().0.clone()),
             _ => None,
         };
+        assert!(matches!(
+            resources::set_texture(e, GuestPtr::new(pointer), 0, GuestPtr::new(texture)),
+            Outcome::Return(0)
+        ));
     }
     fn light(e: &mut Env<'_>, pointer: u32, kind: u32, diffuse: [f32; 3]) -> GuestPtr<[u32; 26]> {
         let mut value = state_map::default_light().words();
@@ -1182,7 +1182,41 @@ mod fixed_completion {
         assert_eq!(rgba, [96, 64, 32, 255]);
     }
 
-    // spec: GFX-FIXED-2
+    // spec: GFX-FIXED-2, GFX-RES-1
+    #[test]
+    fn alpha_texture_blends_validate_and_draw() {
+        let (mut m, p, target) = fixture();
+        let mut e = env(&mut m);
+        let this = GuestPtr::new(p);
+        assert_eq!(set_render(&mut e, this, 137, 0), 0);
+        texture(&mut e, p, [192, 160, 32, 192]);
+        // Both color and alpha blend from DIFFUSE to TEXTURE.
+        for (kind, arg) in [(2, 2), (3, 0), (5, 2), (6, 0)] {
+            assert_eq!(set_stage(&mut e, this, 0, kind, arg), 0);
+        }
+        let passes = store(&mut e, 0u32);
+        for (op, expected) in [(12, [72, 88, 152, 96]), (13, [152, 136, 72, 160])] {
+            assert_eq!(set_stage(&mut e, this, 0, 1, op), 0);
+            assert_eq!(set_stage(&mut e, this, 0, 4, op), 0);
+            passes.write(e.cpu, 0).unwrap();
+            assert_eq!(crate::d3d9::validate_device(&mut e, this, passes), 0);
+            assert_eq!(passes.read(e.cpu).unwrap(), 1);
+            close(
+                pixel(
+                    &mut e,
+                    p,
+                    &target,
+                    0x42,
+                    &[0, 0, 0.5f32.to_bits(), 0x40c0_4020],
+                    1,
+                    1,
+                ),
+                expected,
+            );
+        }
+    }
+
+    // spec: GFX-FIXED-2, GFX-RES-1
     #[test]
     fn alpha_modulate_accepts_diffuse_for_both_arguments() {
         let (mut m, p, target) = fixture();
@@ -1193,6 +1227,9 @@ mod fixed_completion {
         assert_eq!(set_stage(&mut e, this, 0, 5, 0), 0);
         assert_eq!(set_stage(&mut e, this, 0, 6, 0), 0);
         texture(&mut e, p, [128, 255, 64, 224]);
+        let passes = store(&mut e, 0u32);
+        assert_eq!(crate::d3d9::validate_device(&mut e, this, passes), 0);
+        assert_eq!(passes.read(e.cpu).unwrap(), 1);
         close(
             pixel(
                 &mut e,

@@ -189,9 +189,6 @@ impl Device {
 }
 #[cfg(test)]
 impl Device {
-    fn touch(&self, class: usize) {
-        self.hot.borrow_mut().touch(class);
-    }
     fn refresh_all(&self) {
         self.hot.borrow_mut().refresh_all();
     }
@@ -2274,34 +2271,21 @@ fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>)
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
-    let (second_err, stage_err) = {
+    let second_err = {
         let hot = d.hot.borrow();
         if hot.shaders.pixel.is_none() {
-            (
-                fixed::second_stage(
-                    &hot.fixed,
-                    [hot.texture.is_some(), hot.shaders.textures[1].is_some()],
-                )
-                .err(),
-                hot.texture.is_some()
-                    && crate::fixed::compact_stage_ops(&hot.fixed, fixed::state_map::rules(&hot))
-                        .is_none(),
+            fixed::second_stage(
+                &hot.fixed,
+                [hot.texture.is_some(), hot.shaders.textures[1].is_some()],
             )
+            .err()
         } else {
-            (None, false)
+            None
         }
     };
     if let Some(error) = second_err {
         adv_abi::warn_unavailable(env, "IDirect3DDevice9::ValidateDevice", error.reason);
         return error.code;
-    }
-    if stage_err {
-        adv_abi::warn_unavailable(
-            env,
-            "IDirect3DDevice9::ValidateDevice",
-            "texture stage combination is unsupported by drawing",
-        );
-        return UNAVAILABLE;
     }
     passes.write(env.cpu, 1).map_or(INVALID, |()| 0)
 }
