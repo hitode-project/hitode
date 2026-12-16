@@ -821,6 +821,7 @@ export const messages: Record<string, [string, string]> = {
   "调整画面高度": ["Adjust frame height", "画面高さを調整"],
   "原比例": ["Original", "元の比率"],
   "满屏": ["Fill", "全画面"],
+  "铺满": ["Fill (crop)", "画面いっぱい"],
   "目标比例": ["Aspect ratio", "アスペクト比"],
   "画面大小": ["Frame size", "画面サイズ"],
   "Wine 环境": ["Wine environment", "Wine 環境"],

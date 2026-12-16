@@ -408,6 +408,7 @@ impl Playback {
             "fit" => adv_shell::Scaling::Fit,
             "int" => adv_shell::Scaling::Integer,
             "stretch" => adv_shell::Scaling::Stretch,
+            "fill" => adv_shell::Scaling::Fill,
             "custom" => adv_shell::Scaling::Custom {
                 aspect: self.custom_aspect.unwrap_or(1778).clamp(500, 3000),
                 zoom: self.custom_zoom.unwrap_or(1000).clamp(500, 1000),

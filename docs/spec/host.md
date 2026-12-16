@@ -65,7 +65,7 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 **Rule**: The native frame size MUST use physical pixels: content points multiplied by `backingScaleFactor` on macOS. Native GPU presentation MUST default to preserving aspect ratio and black bars, using sharp-bilinear sampling unless the host selects an upscaler. Pointer positions MUST map back through the same letterbox.
 **Verification**: Test
 
-The planner MUST choose fit, integer, stretch or custom placement. The compositor MUST own the black letterbox. Pointer mapping MUST use the exact rectangle returned by presentation feedback.
+The planner MUST choose fit, integer, stretch, fill or custom placement. The compositor MUST own the black letterbox. Pointer mapping MUST use the exact rectangle returned by presentation feedback, except that fill maps through the scaled canvas rectangle whose overflow is cropped.
 Resizing a visible view MUST redraw retained content without waiting for a guest frame. Repeated redraws on a static frame MUST reuse the unresampled source without compounding resampling or repeating super-resolution. The display MUST use the next guest frame to replace the whole resampled output.
 
 ### HOST-VIEW-3 One composition path
@@ -332,7 +332,7 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-RUN-1 Presentation controls
 
-**Rule**: Host volume MUST scale device output without modifying source samples. Fit, integer, stretch and custom modes MUST use the same physical-pixel rectangle for presentation and pointer mapping. Integer mode and the command-line window MUST show each game pixel as the most whole device pixels that fit, else shrink proportionally.
+**Rule**: Host volume MUST scale device output without modifying source samples. Fit, integer, stretch, fill and custom modes MUST map pointer positions through the same physical-pixel transform used for presentation; fill crops the scaled canvas rather than changing its aspect ratio. Integer mode and the command-line window MUST show each game pixel as the most whole device pixels that fit, else shrink proportionally.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 

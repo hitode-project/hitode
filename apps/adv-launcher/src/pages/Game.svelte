@@ -94,7 +94,7 @@
   let backspaceHoldTimer: ReturnType<typeof setTimeout> | undefined;
   let backspaceRepeatTimer: ReturnType<typeof setInterval> | undefined;
 
-  type Scale = "int" | "fit" | "stretch" | "custom";
+  type Scale = "int" | "fit" | "stretch" | "fill" | "custom";
   let scale = $state<Scale>(untrack(() => playback(gameId).scale));
   let customAspect = $state<number>(untrack(() => playback(gameId).customAspect));
   let customZoom = $state<number>(untrack(() => playback(gameId).customZoom));
@@ -323,7 +323,7 @@
       cornerRadius: 20,
       gestures: { top: 0, right: 0, bottom: 21, left: 0 },
     };
-    if (scale === "stretch") {
+    if (scale === "stretch" || scale === "fill") {
       return { ...base, game: { x: 0, y: 0, width: vw, height: vh } };
     }
     if (scale === "custom") {
@@ -370,12 +370,14 @@
           { value: "int", label: t("整数倍") },
           { value: "fit", label: t("适应") },
           { value: "stretch", label: t("拉伸") },
+          { value: "fill", label: t("铺满") },
           { value: "custom", label: t("自定义") },
         ]
       : [
           { value: "int", label: t("整数倍") },
           { value: "fit", label: t("适应") },
           { value: "stretch", label: t("拉伸") },
+          { value: "fill", label: t("铺满") },
         ],
   );
 
@@ -1155,6 +1157,7 @@
       zoom={customZoom}
       {naturalAspect}
       onchange={updateCustomFrame}
+      onfill={() => { pickScale("fill"); editingFrame = false; }}
       ondone={() => (editingFrame = false)}
     />
   {:else if phone && editingKeys && activeProfile}
@@ -1392,6 +1395,10 @@
     height: 480px;
   }
   .f-stretch {
+    width: 100%;
+    height: 100%;
+  }
+  .f-fill {
     width: 100%;
     height: 100%;
   }

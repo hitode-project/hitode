@@ -5,7 +5,7 @@ export type Theme = "system" | "light" | "dark";
 export type Accent = "blue" | "green" | "graphite";
 export type Language = "auto" | "zh" | "ja" | "en";
 /** How the game frame fills the window; per-game settings may also stretch. */
-export type Scale = "fit" | "int";
+export type Scale = "fit" | "int" | "fill";
 export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
 /** Whether the fast-forward key works while held or toggles. */
 export type FastForward = "hold" | "toggle";

@@ -92,6 +92,7 @@
             options={[
               { value: "fit", label: t("适应") },
               { value: "int", label: t("整数倍") },
+              { value: "fill", label: t("铺满") },
             ]}
           />
         </div>

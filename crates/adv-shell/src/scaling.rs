@@ -10,6 +10,9 @@ pub enum Scaling {
     Fit,
     Integer,
     Stretch,
+    /// Fill the view with the canvas's own aspect ratio, cropping the overflow.
+    /// The rectangle may extend past the view on either axis.
+    Fill,
     Custom {
         aspect: u16,
         zoom: u16,
@@ -23,6 +26,15 @@ impl Scaling {
         }
         match self {
             Self::Stretch => [0.0, 0.0, cw, ch],
+            Self::Fill => {
+                if canvas.0 == 0 || canvas.1 == 0 {
+                    return [0.0, 0.0, 0.0, 0.0];
+                }
+                let scale = (cw / f64::from(canvas.0)).max(ch / f64::from(canvas.1));
+                let w = f64::from(canvas.0) * scale;
+                let h = f64::from(canvas.1) * scale;
+                [((cw - w) / 2.0).floor(), ((ch - h) / 2.0).floor(), w, h]
+            }
             Self::Fit | Self::Integer => {
                 let scale = (cw / f64::from(canvas.0)).min(ch / f64::from(canvas.1));
                 let scale = if self == Self::Integer && scale >= 1.0 {

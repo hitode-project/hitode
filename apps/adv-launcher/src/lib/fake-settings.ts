@@ -47,7 +47,7 @@ export const SAVES_GB = 0.128;
 export const CACHE_GB = 2.1;
 
 /** Per-game settings that can override a global value. */
-export type GameScale = "fit" | "int" | "stretch" | "custom";
+export type GameScale = "fit" | "int" | "stretch" | "fill" | "custom";
 export type GlyphSmoothing = "game" | "on" | "off";
 /** "auto", "sans", "serif", or "font:<name>" for a local or imported font. */
 export type FontChoice = string;

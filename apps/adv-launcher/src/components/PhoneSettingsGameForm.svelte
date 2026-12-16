@@ -137,12 +137,14 @@
                   { value: "fit", label: t("适应") },
                   { value: "int", label: t("整数倍") },
                   { value: "stretch", label: t("拉伸") },
+                  { value: "fill", label: t("铺满") },
                   { value: "custom", label: t("自定义") },
                 ]
               : [
                   { value: "fit", label: t("适应") },
                   { value: "int", label: t("整数倍") },
                   { value: "stretch", label: t("拉伸") },
+                  { value: "fill", label: t("铺满") },
                 ]}
           />
         </div>

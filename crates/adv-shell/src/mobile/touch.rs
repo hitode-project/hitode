@@ -121,4 +121,22 @@ mod tests {
             (2.25, 2.25)
         );
     }
+    #[test]
+    fn fill_maps_through_the_scaled_canvas_crop() {
+        // 4:3 in 20:9: the scaled canvas is 300 px taller than the view,
+        // so the top of the view is canvas row 48 and its centre is row 120.
+        assert_eq!(
+            position((2000, 900), (320, 240), Scaling::Fill, 1000., 0.),
+            160 | 48 << 16
+        );
+        assert_eq!(
+            position((2000, 900), (320, 240), Scaling::Fill, 1000., 450.),
+            160 | 120 << 16
+        );
+        let (x, y) = client_point((2000, 900), (320, 240), Scaling::Fill, 160., 120.);
+        assert_eq!(
+            position((2000, 900), (320, 240), Scaling::Fill, x, y),
+            160 | 120 << 16
+        );
+    }
 }

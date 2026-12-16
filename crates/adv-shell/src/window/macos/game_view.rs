@@ -105,6 +105,11 @@ impl GameView {
             .window()
             .map_or(1.0, |window| window.backingScaleFactor());
 
+        // Fill presents the whole view from a larger, cropped canvas image;
+        // pointer positions map through that larger image, not the view.
+        if hub.scaling.get() == crate::Scaling::Fill {
+            return Viewport::scaled(self.client(), canvas, hub.scaling.get(), scale);
+        }
         if let Some(p) = hub.placement.get() {
             let [x, y, width, height] = p.rectangle.map(|v| f64::from(v) / scale);
             return Viewport {

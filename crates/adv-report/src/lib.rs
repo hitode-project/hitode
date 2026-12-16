@@ -279,6 +279,7 @@ pub enum Scaling {
     Fit,
     Integer,
     Stretch,
+    Fill,
     Custom,
 }
 
