@@ -299,6 +299,17 @@ impl Link {
                 unsafe { &*(request as *const R).cast::<crate::protocol::GetApcResultRequest>() };
             self.inproc.remove(&result.handle);
         }
+        if R::NUMBER == crate::protocol::GetThreadContextRequest::NUMBER {
+            // The server closes `context` when retrieving a pending context.
+            // Its number can then name a new, still-pending context.
+            // SAFETY: NUMBER selects the generated repr(C) request layout.
+            let get = unsafe {
+                &*(request as *const R).cast::<crate::protocol::GetThreadContextRequest>()
+            };
+            if get.context != 0 {
+                self.inproc.remove(&get.context);
+            }
+        }
         let closing = if R::NUMBER == crate::protocol::DupHandleRequest::NUMBER {
             // SAFETY: NUMBER selects the generated repr(C) request layout.
             let duplicate =
@@ -353,6 +364,9 @@ impl Link {
         let word = |offset| u32::from_ne_bytes(fixed[offset..offset + 4].try_into().unwrap());
         if word(0) as i32 == crate::protocol::GetApcResultRequest::NUMBER {
             self.inproc.remove(&word(12));
+        }
+        if word(0) as i32 == crate::protocol::GetThreadContextRequest::NUMBER && word(16) != 0 {
+            self.inproc.remove(&word(16));
         }
         let closing = (word(0) as i32 == crate::protocol::DupHandleRequest::NUMBER
             && word(32) & 1 != 0
@@ -1496,5 +1510,110 @@ mod wake_tests {
         assert_eq!(thread.suspend_pending.take().unwrap().cookie, 0);
         let kill = thread.pending.take().unwrap();
         assert_eq!((kill.cookie, kill.signaled), (0, 7));
+    }
+
+    struct IdleProgress;
+    impl Progress for IdleProgress {
+        fn run_server(&mut self, _: Time) {}
+    }
+
+    fn fake_inproc_fd() -> InprocFd {
+        let (a, _b) = UnixStream::pair().unwrap();
+        InprocFd {
+            fd: Rc::new(crate::ntsync::Fd::from(OwnedFd::from(a))),
+            kind: 1,
+            access: 0x0010_0000,
+        }
+    }
+
+    // spec: SRV-SYNC-3
+    #[test]
+    fn get_thread_context_invalidates_pending_context_sync_cache() {
+        let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+        let (_req_r, req_w) = pipe().unwrap();
+        let (rep_r, rep_w) = pipe().unwrap();
+        let (wait_r, _wait_w) = pipe().unwrap();
+        let mut link = Link {
+            socket: sock_a,
+            progress: Box::new(IdleProgress),
+            time: Time::now(&mut adv_machine::Clock::virtual_time()),
+            fds: HashMap::new(),
+            files: Rc::new(crate::file::state::States::default()),
+            threads: HashMap::from([(
+                0,
+                Thread {
+                    tid: 0x1004,
+                    channel: Channel {
+                        request: req_w,
+                        reply: rep_r,
+                        wait: wait_r,
+                    },
+                    wake: 1,
+                    waiting: false,
+                    pending: None,
+                    suspend_waiting: false,
+                    suspend_pending: None,
+                    alert: None,
+                },
+            )]),
+            inproc_device: None,
+            inproc: HashMap::new(),
+            ready: Box::new(UnsafeCell::new(HashSet::new())),
+            requests: HashMap::new(),
+            diagnostics: false,
+        };
+        let mut cpu = adv_cpu::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap();
+
+        let thread_handle = 0x10;
+        let typed_context = 0x20;
+        let raw_context = 0x30;
+        link.inproc.insert(thread_handle, fake_inproc_fd());
+        link.inproc.insert(typed_context, fake_inproc_fd());
+        link.inproc.insert(raw_context, fake_inproc_fd());
+
+        let write_ok_reply = |fd: RawFd| {
+            let reply = [0u8; FIXED_SIZE];
+            // SAFETY: `fd` is the open write end of the test reply pipe.
+            let written = unsafe { pipes::write(fd, reply.as_ptr().cast(), reply.len()) };
+            assert_eq!(written, FIXED_SIZE as isize);
+        };
+
+        // Initial GetThreadContext (context == 0) does not close the thread handle.
+        write_ok_reply(rep_w.as_raw_fd());
+        let mut initial = crate::protocol::GetThreadContextRequest {
+            handle: thread_handle,
+            context: 0,
+            flags: 0x3f,
+            machine: 0x14c,
+            ..Default::default()
+        };
+        link.call(0, &mut cpu, &mut initial, &[], &mut []).unwrap();
+        assert!(link.inproc.contains_key(&thread_handle));
+        assert!(link.inproc.contains_key(&typed_context));
+        assert!(link.inproc.contains_key(&raw_context));
+
+        // Follow-up GetThreadContext (context != 0) closes `context` in the server.
+        write_ok_reply(rep_w.as_raw_fd());
+        let mut followup = crate::protocol::GetThreadContextRequest {
+            handle: thread_handle,
+            context: typed_context,
+            flags: 0x3f,
+            machine: 0x14c,
+            ..Default::default()
+        };
+        link.call(0, &mut cpu, &mut followup, &[], &mut []).unwrap();
+        assert!(link.inproc.contains_key(&thread_handle));
+        assert!(!link.inproc.contains_key(&typed_context));
+        assert!(link.inproc.contains_key(&raw_context));
+
+        // Raw protocol requests follow the same invalidation rule.
+        write_ok_reply(rep_w.as_raw_fd());
+        let mut raw = [0u8; FIXED_SIZE];
+        raw[..4].copy_from_slice(&crate::protocol::GetThreadContextRequest::NUMBER.to_ne_bytes());
+        raw[12..16].copy_from_slice(&thread_handle.to_ne_bytes());
+        raw[16..20].copy_from_slice(&raw_context.to_ne_bytes());
+        link.call_raw(0, &mut cpu, &mut raw, &[], &mut []).unwrap();
+        assert!(link.inproc.contains_key(&thread_handle));
+        assert!(!link.inproc.contains_key(&raw_context));
     }
 }
