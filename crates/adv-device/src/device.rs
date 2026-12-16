@@ -752,6 +752,17 @@ struct Inner {
 impl Output {
     pub fn new(source: impl Into<crate::AudioStream>) -> Self {
         let source = source.into();
+        // A process's first CoreAudio query loads the HAL, which takes 100 to
+        // 200 ms. Querying the default output once at mount keeps that wait
+        // out of the first sound; no stream opens and no callback runs.
+        #[cfg(target_os = "macos")]
+        let _ = std::thread::Builder::new()
+            .name("adv-audio-host".into())
+            .spawn(|| {
+                let _ = cpal::default_host()
+                    .default_output_device()
+                    .map(|device| device.default_output_config());
+            });
         let mut capture = crate::capture::Capture::from_env().unwrap_or_else(|error| {
             log::warn!("cannot create diagnostic callback capture: {error}");
             None

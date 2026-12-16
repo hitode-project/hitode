@@ -130,6 +130,8 @@ With a real output, creating a buffer, voice or stream, or opening an output, MU
 A device block MUST visit only the sources it renders or still owes a pass, so stopped buffers cost the callback nothing.
 **Verification**: Test
 
+A process's first CoreAudio query takes 100 to 200 ms. On macOS, mounting a real output makes that query on a short-lived thread, keeping it out of the first device open.
+
 ### DEV-AUDIO-2 Control delivery
 
 **Rule**: Audio command queues MUST be bounded without losing stop or release requests. Notifications MUST return through machine-owned events.
