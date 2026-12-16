@@ -2,7 +2,7 @@
 //! device. Only the invariants that hold today are asserted here; each stage
 //! of the audio model refactor adds the ones it makes true.
 use adv_device::ring::RingConfig;
-use adv_device::sim::{SimHost, SimMemory, SimOutput, Timing, indexed_pcm16, source_index};
+use adv_device::sim::{SimHost, SimMemory, SimOutput, indexed_pcm16, source_index};
 use adv_device::{AudioControl, AudioEvent, RingState};
 use std::sync::Arc;
 
@@ -19,14 +19,7 @@ impl Rig {
     fn new(device_allowed: bool) -> Self {
         let host = SimHost::new(1_000_000);
         let control = AudioControl::with_host_time(device_allowed, host.time());
-        let out = SimOutput::new(
-            control.stream(),
-            host.clone(),
-            RATE,
-            2,
-            480,
-            Timing::Delay { delay_us: 10_000 },
-        );
+        let out = SimOutput::new(control.stream(), host.clone(), RATE, 2, 480, 10_000);
         Self { host, control, out }
     }
     fn ring(&self, source: u64, notifications: Vec<(u32, u32)>) -> Arc<RingState> {

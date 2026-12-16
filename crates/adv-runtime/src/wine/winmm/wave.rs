@@ -512,4 +512,3 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
 pub(super) fn is_native(env: &Env<'_>, handle: u32) -> bool {
     env.ext.get::<Waves>().devices.contains_key(&handle)
 }
-

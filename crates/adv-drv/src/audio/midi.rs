@@ -386,12 +386,6 @@ pub fn retract_stream(env: &mut Env<'_>, owner: u32, after: u64) {
     }
 }
 
-/// Open the native MIDI output as `MODM_OPEN` does; the MMRESULT.
-#[cfg(feature = "test-support")]
-pub fn open_for_tests(env: &mut Env<'_>, descriptor: u32) -> Result<u32, String> {
-    message(env, 0, 3, descriptor, 0).map(|(result, _)| result)
-}
-
 /// The session owns this deadline even when all guest contexts are waiting.
 pub fn native_pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
     if env.ext.get_or_default::<Midi>().open.is_none() {

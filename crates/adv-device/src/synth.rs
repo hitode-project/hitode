@@ -459,16 +459,6 @@ impl crate::AudioStream {
             })
             .expect("synthesizer thread");
     }
-    /// Feed this stream's synthesizers after each simulated callback.
-    #[cfg(feature = "test-support")]
-    pub(crate) fn feed_after_callbacks(&self) {
-        let _ = self.shared.feeds.driven.set(());
-    }
-    /// Render the hungry synthesizers now, as a simulated device does.
-    #[cfg(feature = "test-support")]
-    pub(crate) fn feed_now(&self) {
-        self.shared.feeds.feed();
-    }
 }
 
 #[cfg(test)]

@@ -1662,19 +1662,12 @@ fn device_pcm_stays_continuous_across_guest_clock_clamp_and_skip() {
 #[test]
 fn ring_pcm_and_xaudio2_playing_together_read_without_allocation() {
     use adv_device::mixer::PcmBlock;
-    use adv_device::sim::{SimHost, SimMemory, SimOutput, Timing, indexed_pcm16};
+    use adv_device::sim::{SimHost, SimMemory, SimOutput, indexed_pcm16};
     use adv_device::xaudio2::{Buffer, Command, Graph, Send, State, Voice};
     const RATE: u32 = 48_000;
     let host = SimHost::new(1_000_000);
     let control = AudioControl::with_host_time(true, host.time());
-    let mut out = SimOutput::new(
-        control.stream(),
-        host.clone(),
-        RATE,
-        2,
-        480,
-        Timing::Delay { delay_us: 10_000 },
-    );
+    let mut out = SimOutput::new(control.stream(), host.clone(), RATE, 2, 480, 10_000);
     // Capturing would grow the output log inside the counted read.
     out.capture = false;
     out.open().unwrap();
