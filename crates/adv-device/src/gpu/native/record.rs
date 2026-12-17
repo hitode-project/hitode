@@ -289,6 +289,7 @@ pub(super) enum WorkerItem {
     DiscardDepth(Depth),
     PresentSwap {
         image: Image,
+        base_video: Option<(u32, u32)>,
         damage: Region,
         serial: u64,
         video: Arc<[crate::frame::VideoPlane]>,
@@ -1163,6 +1164,7 @@ impl WorkerState {
             }
             WorkerItem::PresentSwap {
                 image,
+                base_video,
                 damage,
                 serial,
                 video,
@@ -1172,6 +1174,7 @@ impl WorkerState {
                 // so the unbounded stream cannot accumulate frames ahead of display.
                 self.stream.push(Command::PresentSwap {
                     image,
+                    base_video,
                     damage,
                     serial,
                     video,
@@ -2598,6 +2601,10 @@ impl Gpu {
         );
         Ok(())
     }
+    /// Source size of video already drawn into the next swap image.
+    pub fn set_base_video(&mut self, size: Option<(u32, u32)>) {
+        self.base_video = size;
+    }
     pub fn present(
         &mut self,
         image: &Image,
@@ -2642,6 +2649,7 @@ impl Gpu {
     ) {
         self.execution.worker.push_present(WorkerItem::PresentSwap {
             image: image.clone(),
+            base_video: self.base_video.take(),
             damage,
             serial,
             video,

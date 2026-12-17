@@ -28,6 +28,8 @@ pub use host::{
 mod sample;
 mod stream;
 pub(crate) use stream::convert_bgra;
+#[cfg(feature = "gpu")]
+pub(crate) use stream::presented_video;
 mod video;
 mod vmr;
 pub use video::{VideoProvider, VideoWindowGeometry, pump_video, set_video_provider};

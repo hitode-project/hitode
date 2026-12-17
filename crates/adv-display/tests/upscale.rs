@@ -544,6 +544,7 @@ fn conservative_damage_matches_whole_frames_in_all_forms_and_buffer_ages() {
                         canvas: size,
                         base: BaseKind::Gpu { presentable: false },
                         damage,
+                        base_video: None,
                         video: Default::default(),
                         cursor_regions: Default::default(),
                         windows: Default::default(),

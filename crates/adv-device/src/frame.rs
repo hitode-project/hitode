@@ -48,6 +48,8 @@ pub enum Base {
     /// A D3D9 or DirectDraw swap buffer; its last write completes at `ready`.
     Gpu {
         image: SwapImage,
+        /// Source size when a guest renderer drew video into the image.
+        base_video: Option<(u32, u32)>,
         damage: Region,
         ready: Token,
     },

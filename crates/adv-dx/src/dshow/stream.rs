@@ -91,6 +91,9 @@ pub(crate) struct Session {
     free_us: Option<u64>,
     /// Reused RGB conversion scratch buffer for guest video delivery.
     video_scratch: Vec<u8>,
+    /// A guest renderer may submit the base image itself inside Receive.
+    receiving: Option<adv_machine::CtxId>,
+    video_device: Option<(u64, u64)>,
 }
 
 /// The delivery thread of one guest audio input.
@@ -232,6 +235,8 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
             compressed: None,
             free_us: None,
             video_scratch: Vec::new(),
+            receiving: None,
+            video_device: None,
         },
     );
     // Decoded audio for a guest renderer (not a guest decoder taking the
@@ -313,10 +318,11 @@ pub(crate) fn repreroll(env: &mut Env<'_>, id: u32) {
 }
 
 pub(crate) fn wake(env: &mut Env<'_>, id: u32) {
-    if let Some(stream) = state(env).sessions.get(&id) {
+    if let Some(stream) = state(env).sessions.get_mut(&id) {
+        stream.next_video_deadline = None;
+        stream.deadline = Some(0);
         let wake = stream.wake;
         env.sys.set_event(wake);
-        session(env, id).deadline = Some(0);
     }
 }
 
@@ -537,7 +543,8 @@ fn pump(env: &mut Env<'_>, id: u32) -> Outcome {
     let update = if native && !session(env, id).host {
         match session(env, id).updates.pop_front() {
             Some(update) => Some(update),
-            None => return wait(env, id, Some(env.sys.clock.now_us() + POLL_US)),
+            // The producer signals this event for samples, errors and EOF.
+            None => return wait(env, id, None),
         }
     } else {
         let update = state(env)
@@ -674,7 +681,6 @@ fn process_update(
             !session(env, id).pending_audio.is_empty(),
         );
         let s = session(env, id);
-        s.next_video_deadline = Some(next_deadline);
         if update.video.is_some() {
             s.video_rendered = true;
         }
@@ -859,6 +865,7 @@ fn begin_segment(env: &mut Env<'_>, id: u32) -> Outcome {
     s.ended = false;
     s.prerolled = false;
     s.video_rendered = false;
+    s.video_device = None;
     s.discontinuity = true;
     s.pending_audio.clear();
     s.updates.clear();
@@ -1215,22 +1222,35 @@ fn deliver(
         log::debug!("DirectShow: no free sample; dropping a frame");
         return then(env);
     };
-    let mut bytes = std::mem::take(&mut session(env, id).video_scratch);
-    convert_into(&frame, &mt, &mut bytes);
     let s = &state(env).samples[&sample];
-    let (buffer, length) = (s.buffer, bytes.len().min(mt.sample_size as usize));
-    let write_ok = env.cpu.write(buffer, &bytes[..length]).is_ok();
-    session(env, id).video_scratch = bytes;
-    if !write_ok {
-        release(env, sample);
-        return then(env);
-    }
+    let (buffer, capacity) = (s.buffer, s.size.min(mt.sample_size) as usize);
+    let length = if let Some(length) = convert_rgb(&frame, &mt, |len| {
+        if len > capacity {
+            return None;
+        }
+        env.cpu.writable_bytes(buffer, len)
+    }) {
+        length
+    } else {
+        let mut bytes = std::mem::take(&mut session(env, id).video_scratch);
+        convert_into(&frame, &mt, &mut bytes);
+        let length = bytes.len().min(capacity);
+        let write = env.cpu.write(buffer, &bytes[..length]);
+        session(env, id).video_scratch = bytes;
+        if write.is_err() {
+            release(env, sample);
+            return then(env);
+        }
+        length
+    };
     let frame_100ns = mt
         .format
         .get(40..48)
         .map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap()))
         .max(1);
+    let context = env.context;
     let session = session(env, id);
+    session.receiving = Some(context);
     let start = frame.pts_us as i64 * 10 - session.segment;
     let discontinuity = std::mem::take(&mut session.discontinuity);
     let s = state(env).samples.get_mut(&sample).unwrap();
@@ -1239,6 +1259,7 @@ fn deliver(
     s.sync_point = true;
     s.discontinuity = discontinuity;
     guest_call(env, mem, 6, vec![sample], move |env, hr| {
+        self::session(env, id).receiving = None;
         release(env, sample);
         if hr & 0x8000_0000 != 0 {
             log::debug!("DirectShow: Receive returned {hr:#x}");
@@ -1247,36 +1268,72 @@ fn deliver(
     })
 }
 
+/// Other threads can redraw the same video between Receive calls. Keep the
+/// association on the stream so it ends with this segment or graph.
+#[cfg(feature = "gpu")]
+pub(crate) fn presented_video(env: &mut Env<'_>, device: (u64, u64)) -> Option<(u32, u32)> {
+    let state = env.ext.try_get_mut::<State>()?;
+    for stream in state.sessions.values_mut() {
+        if stream.stopping || stream.ended {
+            continue;
+        }
+        if stream.receiving == Some(env.context) {
+            stream.video_device = Some(device);
+        }
+        if stream.video_device == Some(device)
+            && let Some(VideoTarget::Guest(pin)) = stream.video
+        {
+            let (w, h, _) = state.pins.get(&pin)?.mt.as_ref()?.video_geometry()?;
+            return Some((w, h.unsigned_abs()));
+        }
+    }
+    None
+}
+
 /// Top-down BGRA into the negotiated RGB layout (bottom-up for positive heights),
 /// reusing `out`'s existing allocation across frames.
 pub(crate) fn convert_into(frame: &VideoFrame, mt: &MediaType, out: &mut Vec<u8>) {
-    if let Some((width, height, bits)) = mt.video_geometry() {
-        let rows = height.unsigned_abs();
-        if width == frame.width && rows == frame.height {
-            let format = match bits {
-                32 => Some(adv_device::media::RgbFormat::Bgrx),
-                24 => Some(adv_device::media::RgbFormat::Bgr24),
-                16 if mt.sub == MEDIASUBTYPE_RGB565 => Some(adv_device::media::RgbFormat::Rgb565),
-                16 => Some(adv_device::media::RgbFormat::Rgb555),
-                _ => None,
-            };
-            if let Some(format) = format {
-                let stride = ((width as usize * format.bytes_per_pixel()) + 3) & !3;
-                let total = stride * rows as usize;
-                out.resize(total, 0);
-                let row_bytes = width as usize * format.bytes_per_pixel();
-                if stride > row_bytes {
-                    for row in out.chunks_mut(stride).take(rows as usize) {
-                        row[row_bytes..].fill(0);
-                    }
-                }
-                if frame.write_rgb(format, height > 0, stride, out) {
-                    return;
-                }
-            }
+    if convert_rgb(frame, mt, |len| {
+        out.resize(len, 0);
+        Some(out)
+    })
+    .is_none()
+    {
+        convert_bgra_into(frame.width, frame.height, &frame.bgra(), mt, out);
+    }
+}
+
+fn convert_rgb<'a>(
+    frame: &VideoFrame,
+    mt: &MediaType,
+    buffer: impl FnOnce(usize) -> Option<&'a mut [u8]>,
+) -> Option<usize> {
+    use adv_device::media::RgbFormat;
+
+    let (width, height, bits) = mt.video_geometry()?;
+    if width != frame.width || height.unsigned_abs() != frame.height {
+        return None;
+    }
+    let format = match bits {
+        32 => RgbFormat::Bgrx,
+        24 => RgbFormat::Bgr24,
+        16 if mt.sub == MEDIASUBTYPE_RGB565 => RgbFormat::Rgb565,
+        16 => RgbFormat::Rgb555,
+        _ => return None,
+    };
+    let row_bytes = width as usize * format.bytes_per_pixel();
+    let stride = (row_bytes + 3) & !3;
+    let total = stride * frame.height as usize;
+    let out = buffer(total)?;
+    if !frame.write_rgb(format, height > 0, stride, out) {
+        return None;
+    }
+    if stride > row_bytes {
+        for row in out.chunks_mut(stride) {
+            row[row_bytes..].fill(0);
         }
     }
-    convert_bgra_into(frame.width, frame.height, &frame.bgra(), mt, out);
+    Some(total)
 }
 
 pub(crate) fn convert_bgra_into(
@@ -1338,32 +1395,34 @@ pub(crate) fn convert_bgra(
 }
 
 /// Decode for guest filters at the host boundary; their thread delivers
-/// callbacks and samples through guest vtables.
-fn produce(env: &mut Env<'_>, id: u32) {
+/// callbacks and samples through guest vtables. Report newly signaled work so
+/// the owner resumes the consumer before sleeping on the next frame deadline.
+fn produce(env: &mut Env<'_>, id: u32) -> bool {
     let s = session(env, id);
     if s.stopping || s.decoded_end || s.generation != s.seen_generation {
         s.next_video_deadline = None;
-        return;
+        return false;
     }
     let (graph, splitter) = (s.graph, s.splitter);
     let Some(graph_state) = state(env).graphs.get(&graph) else {
         session(env, id).next_video_deadline = None;
-        return;
+        return false;
     };
     if graph_state.state == graph::STOPPED {
         session(env, id).next_video_deadline = None;
-        return;
+        return false;
     }
     let paused = graph_state.members_paused();
+    let clocked = !paused && !graph_state.free_running() && graph_state.rate == 1.0;
     if session(env, id).compressed.is_some() {
-        return;
+        return false;
     }
     if paused && session(env, id).prerolled {
         session(env, id).next_video_deadline = None;
-        return;
+        return false;
     }
     if !sync_audio_pause(env, id, paused) {
-        return;
+        return false;
     }
     if !paused {
         push_audio(env, id);
@@ -1374,6 +1433,10 @@ fn produce(env: &mut Env<'_>, id: u32) {
         s.audio_feed,
     );
     if queued
+        || (clocked
+            && !s.waiting_worker
+            && s.next_video_deadline
+                .is_some_and(|due| due > env.sys.clock.now_us()))
         || feed.is_some_and(|id| {
             state(env)
                 .audio_feeds
@@ -1381,7 +1444,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
                 .is_some_and(|f| f.queue.len() >= GUEST_AUDIO_QUEUE)
         })
     {
-        return;
+        return false;
     }
     let clock = graph::clock_sample(env);
     if let Some(g) = state(env).graphs.get_mut(&graph) {
@@ -1417,7 +1480,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
             );
             let s = session(env, id);
             s.waiting_worker = false;
-            s.next_video_deadline = Some(next_deadline);
+            s.next_video_deadline = update.next_video_us.map(|_| next_deadline);
             Some(Ok(update))
         }
         Some(Err(error)) => {
@@ -1425,6 +1488,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
             Some(Err(error))
         }
     };
+    let mut delivered = false;
     if let Some(mut result) = result {
         let mut host_audio = 0u64;
         let mut guest_audio = Vec::new();
@@ -1464,6 +1528,7 @@ fn produce(env: &mut Env<'_>, id: u32) {
         if !guest_audio.is_empty() {
             env.ext.get_or_default::<Playback>().audio_frames += guest_audio.len() as u64;
             feed_update(env, id, |feed| feed.queue.extend(guest_audio));
+            delivered = true;
         }
         let s = session(env, id);
         if match &result {
@@ -1477,11 +1542,13 @@ fn produce(env: &mut Env<'_>, id: u32) {
             s.updates.push_back(result);
             let wake = s.wake;
             env.sys.set_event(wake);
+            delivered = true;
         }
     }
     if !paused {
         push_audio(env, id);
     }
+    delivered
 }
 
 /// Service native renderers without scheduling a guest streaming thread.
@@ -1500,8 +1567,9 @@ pub(super) fn pump_host<B: adv_cpu::backend::Backend>(
             .flat_map(|s| s.sessions.iter())
             .filter_map(|(&id, s)| (!s.host).then_some(id))
             .collect();
-        for id in &guest {
-            produce(env, *id);
+        let mut delivered = false;
+        for id in guest {
+            delivered |= produce(env, id);
         }
         let ids: Vec<u32> = env
             .ext
@@ -1524,6 +1592,9 @@ pub(super) fn pump_host<B: adv_cpu::backend::Backend>(
                 Outcome::Fail(error) => return Err(error),
                 _ => return Err("native video service requested guest execution".into()),
             }
+        }
+        if delivered {
+            return Ok(Some(now));
         }
         let has_wake = env.sys.poll_wake.is_some();
         Ok(env
@@ -1608,6 +1679,8 @@ mod tests {
                 compressed: None,
                 free_us: None,
                 video_scratch: Vec::new(),
+                receiving: None,
+                video_device: None,
             },
         );
         (m, graph, events, wake)

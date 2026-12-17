@@ -756,6 +756,7 @@ impl State {
             }
             Command::PresentSwap {
                 image,
+                base_video,
                 damage,
                 serial,
                 video,
@@ -785,6 +786,7 @@ impl State {
                         serial,
                         base: Base::Gpu {
                             image: swap,
+                            base_video,
                             damage,
                             ready,
                         },
@@ -1421,6 +1423,7 @@ mod tests {
     fn present(image: &Image, damage: crate::frame::Region, serial: u64) -> Command {
         Command::PresentSwap {
             image: image.clone(),
+            base_video: None,
             damage,
             serial,
             video: Arc::from([]),
