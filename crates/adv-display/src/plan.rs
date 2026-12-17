@@ -59,6 +59,9 @@ pub struct FrameInfo {
     /// Damage since the previous published frame. A region of another size
     /// than the canvas means everything changed.
     pub damage: Region,
+    /// A video already composed into the base has no layer of its own.
+    #[serde(default)]
+    pub base_video: Option<(u32, u32)>,
     pub video: SmallVec<[VideoGeometry; 2]>,
     pub cursor_regions: SmallVec<[Rect; 2]>,
     /// Bottom first.
@@ -732,7 +735,9 @@ pub fn plan(
     let hd_video = frame
         .video
         .iter()
-        .any(|v| u64::from(v.source.0) * u64::from(v.source.1) >= 1280 * 720);
+        .map(|v| v.source)
+        .chain(frame.base_video.filter(|&size| size == canvas))
+        .any(|(w, h)| u64::from(w) * u64::from(h) >= 1280 * 720);
     let upscale = canvas_upscale && !hd_video;
     let needs_output = |upscaled: bool| {
         !upscaled

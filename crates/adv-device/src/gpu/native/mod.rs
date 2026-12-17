@@ -91,6 +91,7 @@ pub struct Gpu {
     draws: u64,
     /// The damage rectangle the next operations are limited to.
     clip: Option<Rect>,
+    base_video: Option<(u32, u32)>,
     readbacks: Arc<std::sync::atomic::AtomicUsize>,
     readback_limit: usize,
     staging: std::cell::RefCell<resources::StagingPool>,
@@ -230,6 +231,7 @@ impl Gpu {
             wake: std::cell::Cell::new(false),
             draws: 0,
             clip: None,
+            base_video: None,
             readbacks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             readback_limit: 8,
             staging: Default::default(),

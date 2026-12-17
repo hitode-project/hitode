@@ -1745,6 +1745,7 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             copy,
             ..
         } => {
+            gpu.set_base_video(crate::dshow::presented_video(env, owner.key()));
             let result = if let Some((device, copy)) = copy {
                 presentation::execute(env, &mut gpu, *device, *surface, *copy)
             } else {

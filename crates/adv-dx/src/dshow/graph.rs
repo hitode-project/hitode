@@ -122,7 +122,7 @@ pub(crate) struct Graph {
     pub stop: Option<i64>,
     /// The stop position members reported when the run started.
     stream_stop: Option<i64>,
-    rate: f64,
+    pub(super) rate: f64,
     pub volume: i32,
     pub balance: i32,
     /// Renderers expected and seen to report completion for the current run.

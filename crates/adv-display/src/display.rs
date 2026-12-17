@@ -668,6 +668,7 @@ impl Display {
             canvas,
             base: BaseKind::Gpu { presentable: true },
             damage: Region::empty(canvas),
+            base_video: None,
             video: Default::default(),
             cursor_regions: Default::default(),
             windows: Default::default(),

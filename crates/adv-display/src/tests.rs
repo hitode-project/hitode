@@ -24,6 +24,7 @@ fn frame() -> FrameInfo {
         canvas: (320, 240),
         base: BaseKind::Gpu { presentable: true },
         damage: all(),
+        base_video: None,
         video: Default::default(),
         cursor_regions: Default::default(),
         windows: Default::default(),
@@ -406,6 +407,32 @@ fn video_layers_or_canvas_composition() {
     );
     assert_eq!(p.stages.len(), 1); // Decode merges into canvas composition.
     assert!(matches!(p.stages[0], Stage::Video { .. }));
+}
+
+// spec: HOST-VIEW-7
+#[test]
+fn hd_video_drawn_into_the_swap_image_bypasses_only_its_own_frames() {
+    let settings = Settings {
+        view: (2560, 1440),
+        upscaler: Upscaler::Cunny,
+        ..settings()
+    };
+    let mut pools = PoolState::default();
+    for (base_video, upscale) in [(Some((1280, 720)), false), (None, true)] {
+        let f = FrameInfo {
+            canvas: (1280, 720),
+            base_video,
+            damage: Region::whole((1280, 720)),
+            ..frame()
+        };
+        let p = run(&f, &settings, &caps(), &pools);
+        assert!(p.layers.video.is_empty());
+        assert_eq!(
+            p.stages.iter().any(|s| matches!(s, Stage::Upscale { .. })),
+            upscale
+        );
+        pools.after_present(&p);
+    }
 }
 
 // spec: WINE-GFX-10
