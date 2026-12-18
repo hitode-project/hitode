@@ -101,7 +101,7 @@ struct ShaderCore {
     entries: Vec<(CString, Stage)>,
     /// Outer array layout by entry point and storage slot.
     storage_strides: Vec<HashMap<u32, binding::StorageLayout>>,
-    storage_atomics: bool,
+    requires_storage_sets: bool,
     compact: bool,
     pipeline: Option<PipelineShader>,
 }
@@ -285,8 +285,8 @@ impl Shader {
         })
     }
 
-    pub(super) fn storage_atomics(&self) -> bool {
-        self.0.storage_atomics
+    pub(super) fn requires_storage_sets(&self) -> bool {
+        self.0.requires_storage_sets
     }
 }
 pub(super) struct ShaderStage<'a> {
@@ -421,16 +421,24 @@ fn validate(
         .map_err(|e| Error::Compile(format!("shader validation: {e:?}")))
 }
 
-fn storage_atomics(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
+fn requires_storage_sets(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
     let accesses = |function: &naga::Function, info: &naga::valid::FunctionInfo| {
         function.expressions.iter().any(|(handle, _)| {
-            matches!(
-                info[handle].ty.inner_with(&module.types),
+            match info[handle].ty.inner_with(&module.types) {
                 TypeInner::Pointer {
                     base,
                     space: naga::AddressSpace::Storage { .. },
-                } if matches!(module.types[*base].inner, TypeInner::Atomic(_))
-            )
+                } => matches!(module.types[*base].inner, TypeInner::Atomic(_)),
+                // Adreno rejects heap-indexed stores to a single vector lane.
+                // Naga uses ValuePointer for a component and Pointer for an
+                // array element, so scalar arrays and whole vectors stay on the heap.
+                TypeInner::ValuePointer {
+                    size: None,
+                    space: naga::AddressSpace::Storage { access },
+                    ..
+                } => access.contains(naga::StorageAccess::STORE),
+                _ => false,
+            }
         })
     };
     module.functions.iter().any(|(h, f)| accesses(f, &info[h]))
@@ -476,7 +484,7 @@ impl Device {
             }
         };
         let info = validate(&module, naga::valid::ValidationFlags::all())?;
-        let storage_atomics = storage_atomics(&module, &info);
+        let requires_storage_sets = requires_storage_sets(&module, &info);
         let entries: Vec<_> = module
             .entry_points
             .iter()
@@ -589,7 +597,7 @@ impl Device {
             modules: Vec::with_capacity(lowered.len()),
             entries,
             storage_strides,
-            storage_atomics,
+            requires_storage_sets,
             compact,
             pipeline: per_pipeline.then_some(PipelineShader { module, video }),
         };

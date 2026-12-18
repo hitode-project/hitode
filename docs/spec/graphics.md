@@ -562,7 +562,9 @@ For compact shaders outside the bindless heap, Vulkan numbers descriptors
 consecutively after packing. Both stages, descriptor writes and dynamic offsets
 use the same pipeline-wide order. For compact shaders on the Vulkan heap,
 a runtime array length query uses the bound slice's element count, including
-when several slices share a descriptor.
+when several slices share a descriptor. Storage atomics and component pointers
+into writable storage vectors select classic descriptor sets for the pipeline.
+Whole-vector stores remain eligible for heap binding.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 

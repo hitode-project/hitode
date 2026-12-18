@@ -1543,14 +1543,23 @@ fn bindless_128_sampled_images_use_cached_sets_with_128_push_constant_bytes() {
 // spec: GFX-CAP-4
 #[test]
 fn compact_storage_length_tracks_the_bound_slice() {
-    for disable in [Modern::empty(), Modern::BINDLESS] {
+    for (disable, component) in [
+        (Modern::empty(), false),
+        (Modern::empty(), true),
+        (Modern::BINDLESS, false),
+    ] {
         let (device, mut queue) = gpu!(disable);
-        let module = naga::front::wgsl::parse_str(
+        let store = if component {
+            "data[0].x = arrayLength(&data);"
+        } else {
+            "data[0] = vec2<u32>(arrayLength(&data), 0u);"
+        };
+        let module = naga::front::wgsl::parse_str(&format!(
             "
             @group(3) @binding(0) var<storage,read_write> data:array<vec2<u32>>;
-            @compute @workgroup_size(1) fn main() { data[0].x = arrayLength(&data); }
-        ",
-        )
+            @compute @workgroup_size(1) fn main() {{ {store} }}
+        "
+        ))
         .unwrap();
         let shader = device
             .create_shader(ShaderDesc {
@@ -1573,6 +1582,9 @@ fn compact_storage_length_tracks_the_bound_slice() {
                 None,
             )
             .unwrap();
+        if device.caps().modern.contains(Modern::BINDLESS) {
+            assert_eq!(pipeline.inner.compiled.classic, component);
+        }
         let offset = u64::from(device.caps().limits.storage_offset_alignment).max(8);
         let buffer = device
             .create_buffer(&BufferDesc {

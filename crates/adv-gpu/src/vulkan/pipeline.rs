@@ -839,7 +839,11 @@ impl Device {
             .0
             .heap
             .as_ref()
-            .filter(|_| !entries.iter().any(|e| e.shader.inner.storage_atomics()))
+            .filter(|_| {
+                !entries
+                    .iter()
+                    .any(|e| e.shader.inner.requires_storage_sets())
+            })
             .filter(|_| {
                 let slots = self
                     .0
