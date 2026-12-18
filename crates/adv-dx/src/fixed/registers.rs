@@ -280,6 +280,7 @@ register_slots!(Render {
     ScissorEnable = 174,
     SlopeDepthBias = 175,
     AntialiasedLine = 176,
+    AdaptiveTessellation = 184,
     TwoSidedStencil = 185,
     BackStencilFail = 186,
     BackStencilDepthFail = 187,
