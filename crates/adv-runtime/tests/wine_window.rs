@@ -30,9 +30,31 @@ fn count(bgra: &[u8], stride: usize, width: usize, height: usize, color: [u8; 3]
         .count()
 }
 
+/// Runs a window probe test in its own process: the in-process Wine server is global.
+fn in_child_process(test: &str) -> bool {
+    if std::env::var_os("ADV_WINDOW_PROBE_CHILD").is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("ADV_WINDOW_PROBE_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 // spec: WINE-GFX-4, WINE-GFX-5
 #[test]
 fn gdi_painting_a_window_reaches_the_presenter() {
+    if !in_child_process("gdi_painting_a_window_reaches_the_presenter") {
+        return;
+    }
     let mut registry = Registry::default();
     adv_runtime::wine::register(&mut registry);
     let mut presented = None;
@@ -84,4 +106,32 @@ fn gdi_painting_a_window_reaches_the_presenter() {
     assert!(frames >= 1, "no frame was presented");
     assert_eq!(size, (64, 32));
     assert_eq!((inked, background), (43, 2005));
+}
+
+// spec: NAT-BODY-1
+#[test]
+fn default_ime_window_accepts_status_window_control_messages() {
+    if !in_child_process("default_ime_window_accepts_status_window_control_messages") {
+        return;
+    }
+    let mut registry = Registry::default();
+    adv_runtime::wine::register(&mut registry);
+    let Some((result, output)) = common::run_probe_inspect(
+        "ime_control.exe",
+        false,
+        adv_runtime::wine::GRAPHICS_DRIVER,
+        Platform(registry),
+        |machine, prefix| {
+            adv_unix::install(machine);
+            adv_runtime::wine::install(machine, &prefix.join("drive_c"), 640, 480).unwrap();
+        },
+        |_| {},
+    ) else {
+        return;
+    };
+    assert!(
+        matches!(result, RunResult::Exited(0)),
+        "{result:?}: {output}"
+    );
+    assert_eq!(output.lines().collect::<Vec<_>>(), ["close=0 open=0"]);
 }
