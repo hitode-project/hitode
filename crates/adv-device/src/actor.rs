@@ -124,6 +124,8 @@ pub enum AudioEvent {
         due_us: u64,
         /// Device time the play position reached the notification's offset.
         crossed_us: u64,
+        /// The buffer stopped at its end, rather than crossing an offset.
+        stop: bool,
     },
     Released {
         source: u64,

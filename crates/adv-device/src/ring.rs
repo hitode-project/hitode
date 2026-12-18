@@ -1132,13 +1132,14 @@ impl RingVoice {
         state.generation.store(generation, Ordering::Relaxed);
         state.sequence.fetch_add(1, Ordering::Release);
         let mut sent = false;
-        self.notifications(|event, frames| {
+        self.notifications(|event, frames, stop| {
             let success = mix.send(AudioEvent::Notification {
                 source,
                 generation,
                 event,
                 due_us: state_pts,
                 crossed_us: (pts + f64::from(frames) * step).ceil() as u64,
+                stop,
             });
             sent |= success;
             success
@@ -1430,14 +1431,15 @@ impl RingVoice {
         ((occurrence << 32).saturating_sub(self.chunk_phase)).div_ceil(self.chunk_step) as u32
     }
     /// Returns pending notifications, each with the output frame of the last
-    /// chunk at which it was crossed, without allocation. A saturated event
-    /// queue leaves the bit set so a later callback can retry instead of losing it.
-    pub fn notifications(&mut self, mut send: impl FnMut(u32, u32) -> bool) {
+    /// chunk at which it was crossed and whether it is the stop event, without
+    /// allocation. A saturated event queue leaves the bit set so a later
+    /// callback can retry instead of losing it.
+    pub fn notifications(&mut self, mut send: impl FnMut(u32, u32, bool) -> bool) {
         for word in 0..self.pending_notices.len() {
             while self.pending_notices[word] != 0 {
                 let bit = self.pending_notices[word].trailing_zeros() as usize;
                 let (offset, event) = self.notifications[word * 64 + bit];
-                if !send(event, self.crossed_frames(offset)) {
+                if !send(event, self.crossed_frames(offset), offset == u32::MAX) {
                     return;
                 }
                 self.pending_notices[word] &= !(1 << bit);
@@ -1528,7 +1530,8 @@ mod tests {
             voice.play(false);
             voice.render(&mut [0.0; 256], 1, output_rate, &mut [0; 4]);
             let mut sent = Vec::new();
-            voice.notifications(|event, frames| {
+            voice.notifications(|event, frames, stop| {
+                assert!(stop);
                 sent.push((event, frames));
                 true
             });

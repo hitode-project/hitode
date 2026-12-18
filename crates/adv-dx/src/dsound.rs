@@ -613,7 +613,8 @@ pub struct Sound {
     storage_records: BTreeMap<u64, StorageRecord>,
     pending_release: BTreeMap<u64, u64>,
     /// Mixer notifications as (source, event, crossed device time, generation).
-    pending_notices: Vec<(u64, u32, u64, u64)>,
+    /// (source, event, crossed_us, generation, stop)
+    pending_notices: Vec<(u64, u32, u64, u64, bool)>,
     ready_notices: Vec<u32>,
     pub queued_samples: u64,
     pub nonzero_samples: u64,
@@ -2765,10 +2766,11 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
                 generation,
                 event,
                 crossed_us,
+                stop,
                 ..
             } => s
                 .pending_notices
-                .push((source, event, crossed_us, generation)),
+                .push((source, event, crossed_us, generation, stop)),
             // Queue completions are taken by waveOut.
             AudioEvent::Done { .. } => {}
             AudioEvent::Released { source } => {
@@ -2792,7 +2794,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     let mut next = None;
     let connected = s.audio.device_connected();
     s.pending_notices
-        .retain(|&(source, event, crossed, generation)| {
+        .retain(|&(source, event, crossed, generation, stop)| {
             let Some(buffer) = s
                 .buffer_ids
                 .get(&source)
@@ -2806,10 +2808,6 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             // reached the notification and a refill keyed on
             // GetCurrentPosition never picks the segment playing. A natural
             // stop signals once the buffer ended, as GetStatus reports it.
-            let stop = buffer
-                .notifications
-                .iter()
-                .any(|&(offset, handle)| offset == u32::MAX && handle == event);
             let (visible, due) = if stop {
                 (now, crossed)
             } else {
