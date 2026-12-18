@@ -125,6 +125,9 @@ pub(crate) enum Transform {
 #[derive(Clone)]
 pub(crate) struct State {
     key: Cell<Option<u128>>,
+    draw_key: Cell<Option<u128>>,
+    class_keys: [Cell<Option<u128>>; 7],
+    lights_key: Cell<Option<u128>>,
     pub(crate) fvf: u32,
     pub(crate) render: StateMap,
     pub(crate) stage: StateMap,
@@ -226,6 +229,9 @@ impl State {
         };
         Self {
             key: Cell::new(None),
+            draw_key: Cell::new(None),
+            class_keys: Default::default(),
+            lights_key: Cell::new(None),
             fvf: 0,
             render,
             stage,
@@ -251,9 +257,55 @@ impl State {
         if let Some(key) = self.key.get() {
             return key;
         }
-        let key = self.fingerprint();
+        let key = hash((
+            self.fvf,
+            self.class_key(0),
+            self.class_key(1),
+            self.class_key(2),
+            self.class_key(3),
+            self.class_key(4),
+            self.class_key(5),
+            self.class_key(6),
+        ));
         self.key.set(Some(key));
         key
+    }
+
+    /// Draw-affecting fixed-state identity. When fixed-function lighting is
+    /// disabled, material and light registers cannot affect output pixels and
+    /// are excluded so unlit draws stay stable across unrelated lighting edits.
+    pub(crate) fn draw_key(&self) -> u128 {
+        if let Some(key) = self.draw_key.get() {
+            return key;
+        }
+        let key = hash((
+            self.fvf,
+            self.draw_class_0_key(),
+            self.class_key(1),
+            self.class_key(2),
+            self.class_key(3),
+            self.class_key(4),
+            self.class_key(5),
+            self.class_key(6),
+        ));
+        self.draw_key.set(Some(key));
+        key
+    }
+
+    pub(crate) fn draw_class_0_key(&self) -> u128 {
+        if self.lighting_enabled() {
+            self.class_key(0)
+        } else {
+            hash(&self.render)
+        }
+    }
+
+    fn lighting_enabled(&self) -> bool {
+        self.render
+            .get(&(Render::Lighting as i32))
+            .copied()
+            .unwrap_or(1)
+            != 0
     }
 
     #[cfg(test)]
@@ -263,57 +315,46 @@ impl State {
 
     pub(crate) fn invalidate_key(&mut self) {
         self.key.set(None);
+        self.draw_key.set(None);
+        for key in &self.class_keys {
+            key.set(None);
+        }
+        self.lights_key.set(None);
     }
 
-    pub(crate) fn fingerprint(&self) -> u128 {
-        let Self {
-            key: _,
-            fvf,
-            render,
-            stage,
-            stage_slots,
-            sampler,
-            sampler_slots,
-            viewport,
-            scissor,
-            transforms,
-            extra_transforms: _,
-            clip_planes,
-            material,
-            default_light: _,
-            lights,
-        } = self;
-        hash((
-            fvf,
-            render,
-            stage,
-            stage_slots,
-            sampler,
-            sampler_slots,
-            (
-                viewport.rect.x,
-                viewport.rect.y,
-                viewport.rect.w,
-                viewport.rect.h,
-                viewport.min_depth.to_bits(),
-                viewport.max_depth.to_bits(),
-            ),
-            (
-                scissor.x as i32,
-                scissor.y as i32,
-                (scissor.x + scissor.w) as i32,
-                (scissor.y + scissor.h) as i32,
-            ),
-            transforms.map(|m| m.map(f32::to_bits)),
-            clip_planes.map(|m| m.map(f32::to_bits)),
-            material.key(),
-            lights,
-        )) ^ self.extra_transform_key()
+    pub(crate) fn invalidate_classes(&mut self, classes: u16, lights: bool) {
+        self.key.set(None);
+        self.draw_key.set(None);
+        for (class, key) in self.class_keys.iter().enumerate() {
+            if classes & (1 << class) != 0 {
+                key.set(None);
+            }
+        }
+        if lights {
+            self.lights_key.set(None);
+        }
     }
 
-    pub(crate) fn class_key(&self, class: usize) -> u128 {
+    fn lights_key(&self) -> u128 {
+        if let Some(key) = self.lights_key.get() {
+            return key;
+        }
+        let key = hash(&self.lights);
+        self.lights_key.set(Some(key));
+        key
+    }
+
+    fn compute_class_key(&self, class: usize, cached_lights: bool) -> u128 {
         match class {
-            0 => hash((&self.render, self.material.key(), &self.lights)),
+            0 => hash((
+                &self.render,
+                self.material.key(),
+                if cached_lights {
+                    self.lights_key()
+                } else {
+                    hash(&self.lights)
+                },
+            )),
             1 => hash((&self.stage, &self.stage_slots)),
             2 => hash((&self.sampler, &self.sampler_slots)),
             3 => hash(self.viewport.key()),
@@ -327,6 +368,29 @@ impl State {
             6 => hash(self.clip_planes.map(|v| v.map(f32::to_bits))),
             _ => unreachable!(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fingerprint(&self) -> u128 {
+        hash((
+            self.fvf,
+            self.compute_class_key(0, false),
+            self.compute_class_key(1, false),
+            self.compute_class_key(2, false),
+            self.compute_class_key(3, false),
+            self.compute_class_key(4, false),
+            self.compute_class_key(5, false),
+            self.compute_class_key(6, false),
+        ))
+    }
+
+    pub(crate) fn class_key(&self, class: usize) -> u128 {
+        if let Some(key) = self.class_keys[class].get() {
+            return key;
+        }
+        let key = self.compute_class_key(class, true);
+        self.class_keys[class].set(Some(key));
+        key
     }
 
     pub(crate) fn apply(&mut self, setting: Setting) -> Changed {
@@ -397,7 +461,19 @@ impl State {
             }
         };
         if changed {
-            self.invalidate_key();
+            self.key.set(None);
+            let lighting_only =
+                matches!(slot, Slot::Material | Slot::Light(_) | Slot::LightEnable(_));
+            if !lighting_only || self.lighting_enabled() {
+                self.draw_key.set(None);
+            }
+            let class = slot.class();
+            if class < self.class_keys.len() {
+                self.class_keys[class].set(None);
+            }
+            if matches!(slot, Slot::Light(_) | Slot::LightEnable(_)) {
+                self.lights_key.set(None);
+            }
         }
         Changed { slot, changed }
     }

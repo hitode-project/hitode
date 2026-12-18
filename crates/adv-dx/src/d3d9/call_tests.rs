@@ -685,7 +685,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         assert_eq!(hot.shaders.textures[0], None);
         keys.push(hot.fixed.key());
         versions.push(hot.versions);
-        fingerprints.push(hot.fingerprints);
+        fingerprints.push(hot.fingerprints());
     }
 
     assert_eq!(results[0], results[1]);

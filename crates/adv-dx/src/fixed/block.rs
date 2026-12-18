@@ -130,6 +130,9 @@ impl Block {
     pub(crate) fn new(source: &State, members: Members) -> Self {
         let values = State {
             key: Default::default(),
+            draw_key: Default::default(),
+            class_keys: Default::default(),
+            lights_key: Default::default(),
             fvf: source.fvf,
             render: source.render.capture(members.render.iter()),
             stage: source.stage.capture(members.stage.iter()),
@@ -178,10 +181,14 @@ impl Block {
 }
 
 fn copy(target: &mut State, source: &State, members: &Members) {
-    if members.classes() == 0 {
+    let classes = members.classes();
+    if classes == 0 {
         return;
     }
-    target.invalidate_key();
+    target.invalidate_classes(
+        classes,
+        !members.lights.is_empty() || !members.light_enable.is_empty(),
+    );
     if members.material {
         target.material = source.material;
     }

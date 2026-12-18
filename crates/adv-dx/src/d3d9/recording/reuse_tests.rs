@@ -371,12 +371,12 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
             clear(&mut f, 0xff000000);
             for &n in sequence {
                 f.okay("IDirect3DStateBlock9::Capture", &[block]);
-                let fingerprints = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints;
+                let fingerprints = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints();
                 f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 2]);
                 f.okay("IDirect3DStateBlock9::Apply", &[block]);
                 assert_eq!(
-                    device(&env(&mut f), d).unwrap().hot.borrow().fingerprints,
+                    device(&env(&mut f), d).unwrap().hot.borrow().fingerprints(),
                     fingerprints
                 );
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 1]);
@@ -763,4 +763,69 @@ fn mixed_target_rests_churning_up_bucket_while_steady_draws_keep_reusing() {
         "steady particles should resume full reuse: {reused_per_frame:?}"
     );
     assert_eq!(*rested_per_frame.last().unwrap(), 0);
+}
+
+// spec: GFX-REC-2, GFX-REC-11
+#[test]
+fn unlit_draws_ignore_material_and_light_changes_for_draw_keys_and_reuse() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    f.okay("IDirect3DDevice9::SetRenderState", &[d, 137, 0]); // D3DRS_LIGHTING = FALSE
+    let vertex =
+        |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0u32, 1f32.to_bits(), color];
+    let addr = f.packet([
+        vertex(1., 1., 0xff00ff00),
+        vertex(5., 1., 0xff00ff00),
+        vertex(1., 5., 0xff00ff00),
+    ]);
+    let mat_a = f.packet([
+        1f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 4.,
+    ]);
+    let mat_b = f.packet([
+        0f32, 1., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 8.,
+    ]);
+    let block_out = f.packet(0u32);
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_a]);
+    f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, block_out]);
+    let block = f.m.cpu.read_u32(block_out).unwrap();
+    let unlit_key_a = draw_key(&env(&mut f), d);
+    let fp_a = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints();
+
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+
+    // Changing Material while lighting is disabled must preserve draw_key and reuse
+    // while still changing StateBlock fingerprints so Apply restores Material.
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_b]);
+    assert_eq!(draw_key(&env(&mut f), d), unlit_key_a);
+    assert_ne!(
+        device(&env(&mut f), d).unwrap().hot.borrow().fingerprints()[0],
+        fp_a[0]
+    );
+    let before = f.m.ext.get::<State>().frames;
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+    let after = f.m.ext.get::<State>().frames;
+    assert_eq!(after.reused_draws - before.reused_draws, 1);
+
+    // StateBlock::Apply must still detect the material change and restore mat_a.
+    f.okay("IDirect3DStateBlock9::Apply", &[block]);
+    assert_eq!(
+        device(&env(&mut f), d).unwrap().hot.borrow().fingerprints()[0],
+        fp_a[0]
+    );
+    f.okay("IDirect3DStateBlock9::Release", &[block]);
+
+    // When lighting is enabled, Material changes MUST change draw_key.
+    f.okay("IDirect3DDevice9::SetRenderState", &[d, 137, 1]);
+    let lit_key_a = draw_key(&env(&mut f), d);
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_b]);
+    assert_ne!(draw_key(&env(&mut f), d), lit_key_a);
 }

@@ -28,7 +28,7 @@ pub(super) fn draw_state_identity(env: &Env<'_>, pointer: u32) -> (u128, bool) {
 pub(super) fn draw_state_identity_of(env: &Env<'_>, d: &Device) -> (u128, bool) {
     let hot = d.hot.borrow();
     let identity = (
-        hot.fixed.key(),
+        hot.fixed.draw_key(),
         hot.shaders.vertex,
         hot.shaders.pixel,
         hot.buffers.declaration,

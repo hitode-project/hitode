@@ -9,7 +9,7 @@ use adv_abi::types::D3DVIEWPORT9;
 use adv_cpu::body;
 use adv_cpu::body::{EAX, Input, Mem, Ret, Stop};
 use rustc_hash::FxHashMap;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 
 #[derive(Default)]
@@ -64,7 +64,8 @@ pub(super) struct HotDevice {
     pub(super) texture: Option<Id>,
     pub(super) versions: [u64; 15],
     pub(super) target_version: u64,
-    pub(super) fingerprints: [u128; 15],
+    fingerprints: [Cell<u128>; 15],
+    dirty_fingerprints: Cell<u32>,
     pub(super) draw_key: std::cell::Cell<Option<(recording::DrawStateIdentity, u128)>>,
     pub(super) target_size: Option<(u32, u32)>,
     pub(super) recording: bool,
@@ -93,7 +94,8 @@ impl HotDevice {
             texture: None,
             versions: [0; 15],
             target_version: 0,
-            fingerprints: [0; 15],
+            fingerprints: std::array::from_fn(|_| Cell::new(0)),
+            dirty_fingerprints: Cell::new(0),
             draw_key: Default::default(),
             target_size: None,
             recording: false,
@@ -130,19 +132,34 @@ impl HotDevice {
             _ => unreachable!(),
         }
     }
+    pub(super) fn fingerprint(&self, class: usize) -> u128 {
+        let bit = 1u32 << class;
+        let dirty = self.dirty_fingerprints.get();
+        if dirty & bit != 0 {
+            let key = self.class_key(class);
+            self.fingerprints[class].set(key);
+            self.dirty_fingerprints.set(dirty & !bit);
+            key
+        } else {
+            self.fingerprints[class].get()
+        }
+    }
+    pub(super) fn fingerprints(&self) -> [u128; 15] {
+        std::array::from_fn(|class| self.fingerprint(class))
+    }
     pub(super) fn touch(&mut self, class: usize) {
         self.versions[class] += 1;
-        self.fingerprints[class] = self.class_key(class);
+        self.dirty_fingerprints
+            .set(self.dirty_fingerprints.get() | (1u32 << class));
     }
     pub(super) fn refresh_all(&mut self) {
-        self.fingerprints = std::array::from_fn(|class| self.class_key(class));
+        self.dirty_fingerprints
+            .set((1u32 << self.fingerprints.len()) - 1);
     }
     pub(super) fn refresh(&mut self, dirty: u32) {
-        for class in 0..self.fingerprints.len() {
-            if dirty & (1 << class) != 0 {
-                self.fingerprints[class] = self.class_key(class);
-            }
-        }
+        let mask = (1u32 << self.fingerprints.len()) - 1;
+        self.dirty_fingerprints
+            .set(self.dirty_fingerprints.get() | (dirty & mask));
     }
     pub(super) fn clear_texture_clean(&mut self, pointer: u32) {
         for (slot, &bound) in self.texture_ptrs.iter().enumerate() {
