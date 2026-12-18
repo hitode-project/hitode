@@ -435,17 +435,20 @@ fn has_ancestor(ext: &Ext, mut child: u32, ancestor: u32) -> bool {
 
 /// Whether changing position or visibility of `hwnd` can affect window planes.
 pub(super) fn needs_compose(ext: &Ext, hwnd: u32) -> bool {
-    ext.try_get::<Shown>().is_some_and(|shown| {
-        shown
-            .0
-            .iter()
-            .any(|&(child, _)| has_ancestor(ext, child, hwnd))
-    }) || ext.try_get::<Surfaces>().is_some_and(|surfaces| {
-        surfaces
-            .0
-            .values()
-            .any(|s| s.layered && has_ancestor(ext, s.hwnd, hwnd))
-    })
+    super::input::front_for(ext, super::input::top_level(ext, hwnd))
+        .is_some_and(|front| has_ancestor(ext, front.hwnd, hwnd))
+        || ext.try_get::<Shown>().is_some_and(|shown| {
+            shown
+                .0
+                .iter()
+                .any(|&(child, _)| has_ancestor(ext, child, hwnd))
+        })
+        || ext.try_get::<Surfaces>().is_some_and(|surfaces| {
+            surfaces
+                .0
+                .values()
+                .any(|s| s.layered && has_ancestor(ext, s.hwnd, hwnd))
+        })
 }
 
 /// The windows shown as planes, bottom first, with their screen rectangles
@@ -531,9 +534,17 @@ pub fn is_base_window(ext: &Ext, hwnd: u32, source: u32) -> bool {
     choose_base(ext, Some(top)) == Some(top)
 }
 
-/// Whether `hwnd`'s top-level window is currently shown as a window plane.
-pub fn is_shown_plane(ext: &Ext, hwnd: u32) -> bool {
-    plane(ext, super::input::top_level(ext, hwnd)).is_some()
+/// Lay out the previous base and its peers before the first frame of a new base.
+pub fn prepare_base(env: &mut Env<'_>, hwnd: u32) -> Result<(), String> {
+    let base = super::input::top_level(env.ext, hwnd);
+    if super::input::frame_window(env.ext)
+        .is_none_or(|(old, _)| super::input::top_level(env.ext, old) != base)
+        && window(env.ext, base).is_some()
+    {
+        env.ext.get_or_default::<Surfaces>();
+        place_planes(env, base, None)?;
+    }
+    Ok(())
 }
 
 /// Update a non-base window's graphics front and republish it as a plane over
@@ -590,8 +601,8 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
         super::input::front_released(env.ext, front.source);
         base_front = None;
     }
-    let moves = if let Some(front) = base_front {
-        let moves = place_planes(env, base, drawn)?;
+    if let Some(front) = base_front {
+        place_planes(env, base, drawn)?;
         let provider = *env.ext.get::<Provider>();
         let memory = (provider.memory)(env.cpu);
         if source != Some(front.source) {
@@ -609,14 +620,13 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
                 }
             }
         } else {
-            if Some(base) != current && super::input::prepare_front_for_base(env.ext, base) {
+            if super::input::prepare_front_for_base(env.ext, base) {
                 super::input::presented(env.ext);
             }
             env.ext
                 .get_mut::<SurfaceStore>()
                 .present_planes(env.context, &memory)?;
         }
-        moves
     } else {
         let view = if let Some(address) = address {
             // Wine can flush the replacement before reporting its binding.
@@ -633,7 +643,7 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
         } else {
             None
         };
-        let moves = place_planes(env, base, drawn)?;
+        place_planes(env, base, drawn)?;
         let provider = *env.ext.get::<Provider>();
         let memory = (provider.memory)(env.cpu);
         let store = env.ext.get_mut::<SurfaceStore>();
@@ -647,23 +657,6 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
         env.ext
             .get_mut::<SurfaceStore>()
             .present_planes(env.context, &memory)?;
-        moves
-    };
-    for (hwnd, x, y) in moves {
-        super::input::schedule(
-            env.ext,
-            hwnd,
-            Box::new(move |env, done| {
-                let target = adv_nt::process::module_base(env.cpu, env.sys.peb, "user32.dll")
-                    .and_then(|base| adv_nt::process::module_export(env.cpu, base, "SetWindowPos"));
-                let Some(target) = target else {
-                    return Outcome::Fail("user32: missing SetWindowPos".into());
-                };
-                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-                let args = [hwnd, 0, x as u32, y as u32, 0, 0, flags];
-                Outcome::call(target, args, move |env, _| done(env))
-            }),
-        );
     }
     Ok(())
 }
@@ -777,15 +770,12 @@ fn attach(env: &mut Env<'_>, address: u32, dirty: [i32; 4]) -> Result<Option<(u3
     Ok(Some((sid, damage)))
 }
 
-/// Record the planes over `base` and what `drawn` changed in them. Returns
-/// the planes outside the frame, with the positions that move
-/// them into it, as a window manager keeps windows on screen; the host shows
-/// nothing outside the base.
+/// Place the planes above `base` and move outlying windows back into its frame.
 fn place_planes(
     env: &mut Env<'_>,
     base: u32,
     drawn: Option<(u32, [i32; 4])>,
-) -> Result<Vec<(u32, i32, i32)>, String> {
+) -> Result<(), String> {
     let base_window = window(env.ext, base).ok_or("base window is unknown")?;
     let [base_left, base_top, base_right, base_bottom] = base_window.client;
     let canvas = (
@@ -836,21 +826,23 @@ fn place_planes(
     for (hwnd, kind) in emit {
         match kind {
             PlaneKind::Native(front) => {
-                let Some(w) = window(env.ext, hwnd) else {
+                let Some(((left, top), true)) = super::client_geometry(env.ext, front.hwnd) else {
                     continue;
                 };
-                let [left, top, right, bottom] = w.client;
-                let (width, height) = (right - left, bottom - top);
+                let [l, t, r, b] = window(env.ext, front.hwnd).unwrap().client;
+                let (width, height) = (r - l, b - t);
+                let (right, bottom) = (left + width, top + height);
                 if width <= 0 || height <= 0 {
                     continue;
                 }
                 let x = left.clamp(base_left, (base_right - width).max(base_left));
                 let y = top.clamp(base_top, (base_bottom - height).max(base_top));
                 if (x, y) != (left, top) {
-                    moves.push((hwnd, w.outer[0] + (x - left), w.outer[1] + (y - top)));
+                    let outer = window(env.ext, hwnd).unwrap().outer;
+                    moves.push((hwnd, outer[0] + (x - left), outer[1] + (y - top)));
                 }
                 let plane = Plane {
-                    id: hwnd,
+                    id: front.hwnd,
                     source: PlaneSource::Native {
                         surface: front.source,
                         generation: front.generation,
@@ -861,7 +853,7 @@ fn place_planes(
                     height: height as u32,
                     layered: false,
                 };
-                shown.push((hwnd, [left, top, right, bottom]));
+                shown.push((front.hwnd, [left, top, right, bottom]));
                 planes.push(plane);
             }
             PlaneKind::GdiTop | PlaneKind::GdiChild => {
@@ -922,7 +914,23 @@ fn place_planes(
     env.ext
         .get_mut::<SurfaceStore>()
         .set_planes(planes, &damage, canvas, &memory)?;
-    Ok(moves)
+    for (hwnd, x, y) in moves {
+        super::input::schedule(
+            env.ext,
+            hwnd,
+            Box::new(move |env, done| {
+                let target = adv_nt::process::module_base(env.cpu, env.sys.peb, "user32.dll")
+                    .and_then(|base| adv_nt::process::module_export(env.cpu, base, "SetWindowPos"));
+                let Some(target) = target else {
+                    return Outcome::Fail("user32: missing SetWindowPos".into());
+                };
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let args = [hwnd, 0, x as u32, y as u32, 0, 0, flags];
+                Outcome::call(target, args, move |env, _| done(env))
+            }),
+        );
+    }
+    Ok(())
 }
 
 fn destroy(env: &mut Env<'_>) -> Outcome {
@@ -1582,13 +1590,17 @@ mod tests {
         .unwrap();
         m.cpu.map(0x410000, 0x1000, Prot::RW).unwrap();
         m.cpu.map(0x500000, 0x10000, Prot::RW).unwrap();
+        let frames = adv_device::surface::PresentedFrames::new();
         let mut store = SurfaceStore::new(8, 6, 0x500000, 0x10000, Snapshot::default()).unwrap();
         let base_front = store
             .create(8, 6, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
             .unwrap();
-        let modal_front = store
-            .create(4, 2, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
-            .unwrap();
+        let native = frames.native_plane(&mut store, 4, 2);
+        let modal_front = native.unwrap_or_else(|| {
+            store
+                .create(4, 2, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
+                .unwrap()
+        });
         let base_pixels = [10, 20, 30, 255].repeat(48);
         memory(&mut m.cpu)
             .write(store[base_front].pixels, &base_pixels)
@@ -1603,9 +1615,10 @@ mod tests {
         });
         m.ext.insert(Presentation::default());
 
-        let base_hwnd = 0x1004e;
-        let modal_hwnd = 0x101dc;
-        let base_gdi = 0x6fecef0;
+        let base_hwnd = 1;
+        let modal_hwnd = 2;
+        let child = 3;
+        let base_gdi = 0x2000;
         let gdi_pixels = [255, 255, 255, 255].repeat(48);
         m.cpu.write(0x410000, &gdi_pixels).unwrap();
         m.ext.get_or_default::<super::Surfaces>().0.insert(
@@ -1641,11 +1654,19 @@ mod tests {
                 context: m.sys.current,
                 visible: true,
                 style: 0,
-                surface: 0x7850140,
                 extent: [2, 2, 6, 4],
                 outer: [2, 2, 6, 4],
                 client: [2, 2, 6, 4],
                 origin: (2, 2),
+                ..Default::default()
+            },
+        );
+        windows.insert(
+            child,
+            Window {
+                parent: modal_hwnd,
+                visible: true,
+                client: [1, 0, 3, 2],
                 ..Default::default()
             },
         );
@@ -1667,19 +1688,34 @@ mod tests {
                 ext: &mut m.ext,
                 thunk: 0,
             };
-            super::present_plane(&mut env, modal_hwnd, modal_front, Some((4, 2)), false).unwrap();
-        }
-        // Recomposition (e.g. from project::finish) must keep base_hwnd's front,
-        // never reverting to base_hwnd's stale white GDI surface.
-        {
-            let mut env = Env {
-                context: m.sys.current,
-                cpu: &mut m.cpu,
-                sys: &mut m.sys,
-                ext: &mut m.ext,
-                thunk: 0,
-            };
+            super::present_plane(&mut env, child, modal_front, Some((4, 2)), false).unwrap();
+            // A projection refresh must keep the submitted base over stale GDI pixels.
             super::compose(&mut env, None).unwrap();
+            if native.is_some() {
+                assert_eq!(super::plane(env.ext, child), Some([3, 2, 5, 4]));
+                assert_eq!(super::plane_at(env.ext, 3, 2), Some(child));
+                assert_eq!(super::plane_at(env.ext, 2, 2), None);
+                env.ext
+                    .get_mut::<Windows>()
+                    .0
+                    .get_mut(&child)
+                    .unwrap()
+                    .visible = false;
+                super::compose(&mut env, None).unwrap();
+                assert_eq!(super::plane(env.ext, child), None);
+                assert!(super::needs_compose(env.ext, child));
+                env.ext
+                    .get_mut::<Windows>()
+                    .0
+                    .get_mut(&child)
+                    .unwrap()
+                    .visible = true;
+                // A larger base's first Present must already carry the old base as a plane.
+                super::super::input::scaled_front_frame(env.ext, child, modal_front, (4, 2));
+                super::prepare_base(&mut env, base_hwnd).unwrap();
+                assert_eq!(super::plane(env.ext, child), Some([3, 2, 5, 4]));
+                super::super::input::scaled_front_frame(env.ext, base_hwnd, base_front, (8, 6));
+            }
         }
         assert_eq!(
             super::super::input::presented_window(&m.ext),

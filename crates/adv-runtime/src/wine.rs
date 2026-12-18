@@ -633,6 +633,7 @@ fn native_present(
         (surface.width, surface.height)
     };
     if adv_drv::user::is_base_window(env.ext, hwnd, id) {
+        adv_drv::user::prepare_base(env, hwnd).map_err(adv_device::gpu::Error::Invalid)?;
         let surfaces = env.ext.get_mut::<Surfaces<Snapshot>>();
         surfaces
             .present_native(id, damage, gpu)

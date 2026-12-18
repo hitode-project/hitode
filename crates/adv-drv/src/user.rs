@@ -22,7 +22,7 @@ pub mod project;
 mod surface;
 pub use display::DESKTOP;
 pub use surface::{
-    WindowPlane, flush_on_wait, is_base_window, is_shown_plane, present_plane, window_planes,
+    WindowPlane, flush_on_wait, is_base_window, prepare_base, present_plane, window_planes,
 };
 
 /// The driver's file name, the display device's `GraphicsDriver`.
