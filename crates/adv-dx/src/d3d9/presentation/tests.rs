@@ -536,8 +536,8 @@ fn install_surfaces(env: &mut Env<'_>) {
         copy(env, hwnd, surface, None, gpu)
     };
     state.provider.presentation_serial = |ext| Some(ext.get::<Surfaces>().serial);
-    state.provider.repeat = |env, _, _| {
-        let s = env.ext.get_mut::<Surfaces>();
+    state.provider.repeat = |ext, _| {
+        let s = ext.get_mut::<Surfaces>();
         s.serial += 1;
         Ok(s.serial)
     };
@@ -954,6 +954,30 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         pixels(&mut env, &target.image),
         [0u8, 255, 0, 255].repeat(16 * 12)
     );
+
+    // A repeated partial COPY must retain the composed front, including
+    // the pixels outside the requested rectangle.
+    #[derive(Default)]
+    struct Repeated(Option<u32>);
+    env.ext.get_mut::<State>().provider.repeat = |ext, id| {
+        ext.get_or_default::<Repeated>().0 = Some(id);
+        let surfaces = ext.get_mut::<Surfaces>();
+        surfaces.serial += 1;
+        Ok(surfaces.serial)
+    };
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            top,
+            top,
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(0)
+    ));
+    assert_eq!(env.ext.get::<Repeated>().0, Some(front));
+    assert_eq!(pixels(&mut env, &front_target.image), expected);
 
     let changed = (0..16 * 12)
         .flat_map(|i| [(i * 11) as u8, 23, (255 - i) as u8, 255])

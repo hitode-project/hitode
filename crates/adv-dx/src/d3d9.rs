@@ -91,13 +91,12 @@ pub struct SurfaceProvider {
     /// Snapshot a preserved COPY front without rotating its writable target.
     pub present_copy: PresentFn,
     /// Complete a guest Present without publishing or executing a GPU command.
-    pub repeat: fn(&mut Env<'_>, u32, u32) -> Result<u64, Error>,
+    pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
     /// Shared serial includes other devices, GDI, DirectDraw and video fronts.
     pub presentation_serial: fn(&Ext) -> Option<u64>,
     /// Client size, or the size restored by a windowed reset of the named device.
     pub window: WindowSizeQuery,
     pub visible: fn(&Ext, &Objects, u32, u32) -> Option<bool>,
-    pub window_presented: fn(&Ext, u32),
     /// Host input policy: bypass refresh pacing while physical Ctrl is held.
     pub fast_forward: fn(&Ext) -> bool,
     pub display: fn(&Ext) -> (u32, u32, u32),

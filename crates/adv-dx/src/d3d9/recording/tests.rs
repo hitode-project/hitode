@@ -60,8 +60,8 @@ fn fixture_with_limits(limits: adv_machine::ObjectLimits) -> Fixture {
         let copy = env.ext.get::<State>().provider.present_copy;
         copy(env, hwnd, surface, damage, gpu)
     };
-    state.provider.repeat = |env, _, _| {
-        let p = env.ext.get_mut::<Presents>();
+    state.provider.repeat = |ext, _| {
+        let p = ext.get_mut::<Presents>();
         p.serial += 1;
         Ok(p.serial)
     };

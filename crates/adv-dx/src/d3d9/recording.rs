@@ -1225,17 +1225,10 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
     crate::text::presented(env, source, p.hDeviceWindow, destination, map);
 }
 
-fn window_presented(env: &Env<'_>, owner: Id) {
-    if let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, owner) {
-        let provider = env.ext.get::<State>().provider;
-        (provider.window_presented)(env.ext, device.parameters.hDeviceWindow);
-    }
-}
-
 pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, Error> {
     let Operation::Present {
         owner,
-        hwnd,
+        hwnd: _,
         token,
         surface,
         deadline,
@@ -1260,8 +1253,17 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     let repeat = !flip && f.core.repeated(presentation, serial);
     if repeat && !verify {
         let provider = env.ext.get::<State>().provider;
-        let serial = (provider.repeat)(env, *hwnd, *surface)?;
-        window_presented(env, *owner);
+        // COPY presents the preserved destination, even on an elided frame.
+        let front = if copy.is_some() {
+            let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, *owner)
+            else {
+                unreachable!()
+            };
+            device.front.unwrap()
+        } else {
+            *surface
+        };
+        let serial = (provider.repeat)(env.ext, front)?;
         env.ext.get_mut::<State>().frames.eliminated_frames += 1;
         finish(
             env,
@@ -1328,7 +1330,6 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
             .ok_or_else(|| Error::Unavailable("D3D9 GPU is absent".into()))?
             .admit_present()?;
         let completion = Payload::encode(env, operation)?;
-        window_presented(env, *owner);
         let Completion::Presented(serial, _) = completion else {
             unreachable!()
         };
