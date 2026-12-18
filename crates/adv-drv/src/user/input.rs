@@ -1,7 +1,7 @@
 //! Host events wait in the owning guest thread's queue. Its pipe is Wine's
 //! queue fd: readability sets QS_DRIVER, and ProcessEvents sends hardware
 //! input through win32u on that thread, as the Mac driver does.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
@@ -21,16 +21,30 @@ const QS_ALLINPUT: u32 = 0x1cff;
 /// NtUserCallHwndParam_SendHardwareInput from Wine's ntuser.h.
 const SEND_HARDWARE_INPUT: u32 = 26;
 
+/// A graphics front (Direct3D 9, DirectDraw, DXGI) presenting a top-level window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrontSurface {
+    /// Target window presented by the front (may be a child of its top-level key).
+    pub hwnd: u32,
+    /// SurfaceStore surface id.
+    pub source: u32,
+    /// Back-buffer size for scaled coordinate mapping, if any.
+    pub scale_size: Option<(u32, u32)>,
+    /// DirectDraw/GDI shared-content flag (WINE-GFX-11).
+    pub shared_with_gdi: bool,
+    /// Monotonic counter bumped on every front present so planes detect updates.
+    pub generation: u64,
+}
+
 /// The window and screen origin of the frame being presented, then the
-/// last completed presentation, and the top-level window whose content a
-/// front (Direct3D 9, DirectDraw) presents. Geometry callbacks take shared
-/// extensions.
+/// last completed presentation, and the active graphics fronts by top-level
+/// window. Geometry callbacks take shared extensions.
 #[derive(Default)]
 pub(super) struct Presentation {
     candidate: Cell<Option<Frame>>,
     last: Cell<Option<Frame>>,
-    front: Cell<Option<(u32, u32)>>,
-    shared_with_gdi: Cell<bool>,
+    fronts: RefCell<HashMap<u32, FrontSurface>>,
+    generation: Cell<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,60 +79,144 @@ pub fn prepare(ext: &Ext, hwnd: u32, origin: (i32, i32)) {
 
 /// Associate a submitted front frame with its window (WINE-GFX-10).
 pub fn front_frame(ext: &Ext, hwnd: u32, source: u32) {
-    submit_front(ext, hwnd, source, None);
+    submit_front(ext, hwnd, source, None, false);
 }
 
 /// A D3D9 front fills the client even when its back buffer has a different size.
 pub fn scaled_front_frame(ext: &Ext, hwnd: u32, source: u32, size: (u32, u32)) {
-    submit_front(ext, hwnd, source, Some(size));
+    submit_front(ext, hwnd, source, Some(size), false);
 }
 
-fn submit_front(ext: &Ext, hwnd: u32, source: u32, size: Option<(u32, u32)>) {
-    let Some((origin, _)) = super::client_geometry(ext, hwnd) else {
-        front_released(ext, source);
-        return;
-    };
+fn build_frame(ext: &Ext, hwnd: u32, size: Option<(u32, u32)>) -> Option<Frame> {
+    let (origin, _) = super::client_geometry(ext, hwnd)?;
     let scale = size.and_then(|(w, h)| {
         let [l, t, r, b] = window(ext, hwnd)?.client;
         (r > l && b > t).then_some([(r - l, w), (b - t, h)])
     });
-    ext.get::<Presentation>().candidate.set(Some(Frame {
+    Some(Frame {
         hwnd,
         origin,
         scale,
-    }));
-    ext.get::<Presentation>().shared_with_gdi.set(false);
-    ext.get::<Presentation>()
-        .front
-        .set(Some((top_level(ext, hwnd), source)));
+    })
+}
+
+fn record_front(
+    ext: &Ext,
+    hwnd: u32,
+    source: u32,
+    size: Option<(u32, u32)>,
+    shared_with_gdi: bool,
+) -> Option<(u32, Frame)> {
+    let Some(frame) = build_frame(ext, hwnd, size) else {
+        front_released(ext, source);
+        return None;
+    };
+    let top = top_level(ext, hwnd);
+    let presentation = ext.get::<Presentation>();
+    let generation = presentation.generation.get().wrapping_add(1);
+    presentation.generation.set(generation);
+    let mut fronts = presentation.fronts.borrow_mut();
+    fronts.retain(|&other_top, entry| other_top == top || entry.source != source);
+    fronts.insert(
+        top,
+        FrontSurface {
+            hwnd,
+            source,
+            scale_size: size,
+            shared_with_gdi,
+            generation,
+        },
+    );
+    Some((top, frame))
+}
+
+fn submit_front(
+    ext: &Ext,
+    hwnd: u32,
+    source: u32,
+    size: Option<(u32, u32)>,
+    shared_with_gdi: bool,
+) {
+    if let Some((_, frame)) = record_front(ext, hwnd, source, size, shared_with_gdi) {
+        ext.get::<Presentation>().candidate.set(Some(frame));
+    }
+}
+
+/// Record a front frame for a non-base window plane without replacing the base
+/// presentation candidate (WINE-GFX-10).
+pub(super) fn record_plane_front(
+    ext: &Ext,
+    hwnd: u32,
+    source: u32,
+    size: Option<(u32, u32)>,
+    shared_with_gdi: bool,
+) -> bool {
+    record_front(ext, hwnd, source, size, shared_with_gdi).is_some()
+}
+
+/// Prepare `Presentation.candidate` for top-level window `top` from its recorded
+/// graphics front.
+pub(super) fn prepare_front_for_base(ext: &Ext, top: u32) -> bool {
+    let Some(front) = front_for(ext, top) else {
+        return false;
+    };
+    let Some(frame) = build_frame(ext, front.hwnd, front.scale_size) else {
+        return false;
+    };
+    ext.get::<Presentation>().candidate.set(Some(frame));
+    true
 }
 
 /// DirectDraw and GDI share screen content: a fresh window draw may replace it.
 pub fn shared_front_frame(ext: &Ext, hwnd: u32, source: u32) {
-    front_frame(ext, hwnd, source);
-    let presentation = ext.get::<Presentation>();
-    if presentation.front.get().is_some_and(|(_, id)| id == source) {
-        presentation.shared_with_gdi.set(true);
-    }
-}
-
-pub(super) fn front_shares_gdi(ext: &Ext) -> bool {
-    ext.get::<Presentation>().shared_with_gdi.get()
+    submit_front(ext, hwnd, source, None, true);
 }
 
 /// Release the association for this source, without affecting another front.
 pub fn front_released(ext: &Ext, source: u32) {
-    let front = &ext.get::<Presentation>().front;
-    if front.get().is_some_and(|(_, id)| id == source) {
-        front.set(None);
-        ext.get::<Presentation>().shared_with_gdi.set(false);
+    if let Some(presentation) = ext.try_get::<Presentation>() {
+        presentation
+            .fronts
+            .borrow_mut()
+            .retain(|_, entry| entry.source != source);
     }
 }
 
-/// The top-level window whose front supplies the submitted base.
+/// Forget any recorded front for a destroyed window.
+pub(super) fn forget_window(ext: &Ext, hwnd: u32) {
+    if let Some(presentation) = ext.try_get::<Presentation>() {
+        presentation
+            .fronts
+            .borrow_mut()
+            .retain(|&top, entry| top != hwnd && entry.hwnd != hwnd);
+    }
+}
+
+/// The active graphics front recorded for top-level window `top`, if any.
+pub(super) fn front_for(ext: &Ext, top: u32) -> Option<FrontSurface> {
+    ext.try_get::<Presentation>()?
+        .fronts
+        .borrow()
+        .get(&top)
+        .copied()
+}
+
+/// Every top-level window with a recorded graphics front.
+pub(super) fn front_hwnds(ext: &Ext) -> Vec<u32> {
+    ext.try_get::<Presentation>()
+        .map(|p| p.fronts.borrow().keys().copied().collect())
+        .unwrap_or_default()
+}
+
+/// The top-level window whose front supplies `source`, if any.
+#[cfg(test)]
 pub(super) fn front_window(ext: &Ext, source: Option<u32>) -> Option<u32> {
-    let (hwnd, id) = ext.get::<Presentation>().front.get()?;
-    (source == Some(id)).then_some(hwnd)
+    let id = source?;
+    ext.try_get::<Presentation>()?
+        .fronts
+        .borrow()
+        .iter()
+        .find_map(|(&top, entry)| (entry.source == id).then_some(top))
 }
 
 /// `hwnd`'s top-level ancestor.
@@ -512,9 +610,12 @@ pub fn post_queued(
         }
         _ => return Ok(false),
     };
+    let target_context = super::window(ext, hwnd)
+        .map(|target| target.context)
+        .unwrap_or(window.context);
     push(
         ext,
-        window.context,
+        target_context,
         Event::Input(Input { hwnd, mask, words }),
     )?;
     Ok(true)

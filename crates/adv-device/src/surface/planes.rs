@@ -6,13 +6,21 @@ use super::Rect;
 #[cfg(not(feature = "gpu"))]
 use super::{PixelFormat, Surface, SurfaceMemory, convert::decode_pixel, encode_pixel};
 
-/// A window's guest `Bgra32` rows at a signed position in base pixels.
+/// Where a window plane's pixels live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneSource {
+    /// Guest memory `Bgra32` rows at `pixels` with row stride `pitch`.
+    Guest { pixels: u32, pitch: u32 },
+    /// A native GPU surface in `SurfaceStore`, with a generation bumped on each present.
+    Native { surface: u32, generation: u64 },
+}
+
+/// A window's pixels at a signed position in base pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plane {
     /// The guest window.
     pub id: u32,
-    pub pixels: u32,
-    pub pitch: u32,
+    pub source: PlaneSource,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -64,8 +72,11 @@ pub(crate) fn compose_row(
         if left >= right {
             continue;
         }
-        let at = plane.pixels
-            + (i64::from(y) - i64::from(plane.y)) as u32 * plane.pitch
+        let PlaneSource::Guest { pixels, pitch } = plane.source else {
+            continue;
+        };
+        let at = pixels
+            + (i64::from(y) - i64::from(plane.y)) as u32 * pitch
             + (i64::from(left) - i64::from(plane.x)) as u32 * 4;
         let source = m.read(at, (right - left) as usize * 4)?;
         let out = &mut row[left as usize * bytes..right as usize * bytes];

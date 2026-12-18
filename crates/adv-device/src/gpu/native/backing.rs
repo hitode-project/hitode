@@ -49,6 +49,9 @@ pub(crate) struct Swap {
 pub(super) struct SwapBacking {
     current: Option<crate::frame::SwapImage>,
     previous: Option<crate::frame::SwapImage>,
+    /// Role changes may repair from an unfinished current buffer. Keep the
+    /// last publication separate until the next Present.
+    front: Option<adv_gpu::Image>,
     pool: Option<adv_gpu::PresentPool>,
     role: Option<bool>,
     /// Presents of this swap by serial, oldest first.
@@ -226,6 +229,10 @@ impl SwapBacking {
         raw(self.current.as_ref().unwrap())
     }
 
+    pub(super) fn front(&self) -> &adv_gpu::Image {
+        self.front.as_ref().unwrap()
+    }
+
     pub fn take_present(&mut self) -> SwapImage {
         self.current.take().unwrap()
     }
@@ -233,6 +240,7 @@ impl SwapBacking {
     pub fn presented(&mut self, image: &SwapImage, damage: &Region, serial: u64) {
         // Keep the latest allocation alive as the source of age repair. A
         // presentable lease itself goes to the compositor, never to this clone.
+        self.front = Some(raw(image).clone());
         self.previous = Some(SwapImage::Private(raw(image).clone()));
         if let SwapImage::Private(image) = image {
             self.spare = self.private.replace(image.clone());

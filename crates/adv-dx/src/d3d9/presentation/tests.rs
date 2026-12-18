@@ -523,17 +523,17 @@ fn install_surfaces(env: &mut Env<'_>) {
         ext.get_mut::<Surfaces>().targets.remove(&surface).unwrap();
         Ok(())
     };
-    state.provider.present_copy = |ext, surface, damage, gpu| {
-        let surfaces = ext.get_mut::<Surfaces>();
+    state.provider.present_copy = |env, _, surface, damage, gpu| {
+        let surfaces = env.ext.get_mut::<Surfaces>();
         let serial = surfaces.serial + 1;
         let frame = test_support::present(gpu, &surfaces.targets[&surface].image, damage, serial)?;
         surfaces.frames.push(frame);
         surfaces.serial = serial;
         Ok(serial)
     };
-    state.provider.present = |ext, surface, _, gpu| {
-        let copy = ext.get::<State>().provider.present_copy;
-        copy(ext, surface, None, gpu)
+    state.provider.present = |env, hwnd, surface, _, gpu| {
+        let copy = env.ext.get::<State>().provider.present_copy;
+        copy(env, hwnd, surface, None, gpu)
     };
     state.provider.presentation_serial = |ext| Some(ext.get::<Surfaces>().serial);
     state.provider.repeat = |ext, _| {
@@ -955,6 +955,30 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         [0u8, 255, 0, 255].repeat(16 * 12)
     );
 
+    // A repeated partial COPY must retain the composed front, including
+    // the pixels outside the requested rectangle.
+    #[derive(Default)]
+    struct Repeated(Option<u32>);
+    env.ext.get_mut::<State>().provider.repeat = |ext, id| {
+        ext.get_or_default::<Repeated>().0 = Some(id);
+        let surfaces = ext.get_mut::<Surfaces>();
+        surfaces.serial += 1;
+        Ok(surfaces.serial)
+    };
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            top,
+            top,
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(0)
+    ));
+    assert_eq!(env.ext.get::<Repeated>().0, Some(front));
+    assert_eq!(pixels(&mut env, &front_target.image), expected);
+
     let changed = (0..16 * 12)
         .flat_map(|i| [(i * 11) as u8, 23, (255 - i) as u8, 255])
         .collect::<Vec<_>>();
@@ -1073,14 +1097,14 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
     env.ext.insert(BaseSource::default());
     {
         let state = env.ext.get_mut::<State>();
-        state.provider.present_copy = |ext, surface, damage, gpu| {
-            let surfaces = ext.get_mut::<Surfaces>();
+        state.provider.present_copy = |env, _, surface, damage, gpu| {
+            let surfaces = env.ext.get_mut::<Surfaces>();
             let serial = surfaces.serial + 1;
             let frame =
                 test_support::present(gpu, &surfaces.targets[&surface].image, damage, serial)?;
             surfaces.frames.push(frame);
             surfaces.serial = serial;
-            ext.get_mut::<BaseSource>().id = Some(surface);
+            env.ext.get_mut::<BaseSource>().id = Some(surface);
             Ok(serial)
         };
         // Hidden device window whose published COPY front supplies the

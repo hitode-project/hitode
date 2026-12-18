@@ -265,6 +265,10 @@ pub(super) enum WorkerItem {
         filter: Filter,
         clip: Option<Rect>,
     },
+    CopyFront {
+        swap: Arc<backing::Swap>,
+        destination: adv_gpu::Image,
+    },
     Copy {
         facade: u64,
         source: Image,
@@ -1091,6 +1095,9 @@ impl WorkerState {
                     clip,
                 )
                 .map_err(|error| (facade, error))?;
+            }
+            WorkerItem::CopyFront { swap, destination } => {
+                self.stream.push(Command::CopyFront { swap, destination });
             }
             WorkerItem::Copy {
                 facade,
@@ -2503,6 +2510,34 @@ impl Gpu {
             ));
         }
         self.enqueue_blit(source, rectangle, destination, region, filter)
+    }
+
+    /// The swap's last publication is distinct from the writable image.
+    /// Resolve it in queue order, before the next Present can recycle it.
+    pub(crate) fn snapshot_front(&mut self, image: &mut Image) -> Result<(), Error> {
+        let Storage::Swap(swap) = &image.storage else {
+            return Ok(());
+        };
+        self.check()?;
+        self.execution.worker.admit_cmd(0, self.wake.get())?;
+        use adv_gpu::resource::Usage;
+        let destination = self
+            .device
+            .create_image(&backing::image_desc(
+                swap.size,
+                backing::swap_format(),
+                Usage::COPY_DST | Usage::COPY_SRC | Usage::SAMPLED,
+            ))
+            .map_err(gpu_error)?;
+        self.execution.worker.push(
+            WorkerItem::CopyFront {
+                swap: swap.clone(),
+                destination: destination.clone(),
+            },
+            0,
+        );
+        *image = Image::from_native(destination);
+        Ok(())
     }
 
     /// Copy an output image to a different extent with point sampling.

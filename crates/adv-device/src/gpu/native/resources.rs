@@ -120,6 +120,13 @@ impl Image {
         }
     }
 
+    pub(crate) fn native_image(&self) -> Option<adv_gpu::Image> {
+        match &self.storage {
+            Storage::Fixed { image, .. } => Some(image.clone()),
+            Storage::Swap(_) => None,
+        }
+    }
+
     pub(crate) fn packed_attachment_format(&self) -> Option<adv_gpu::Format> {
         let Storage::Fixed { image, .. } = &self.storage else {
             return None;

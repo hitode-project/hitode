@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use adv_abi::{Conv, Env, Outcome, Registry};
 use adv_cpu::backend::{GuestExt, Prot};
-use adv_device::surface::{PixelFormat, Plane, Rect, SurfaceStore};
+use adv_device::surface::{PixelFormat, Plane, PlaneSource, Rect, SurfaceStore};
 use adv_machine::Ext;
 use adv_machine::outcome::Resume;
 
@@ -435,17 +435,20 @@ fn has_ancestor(ext: &Ext, mut child: u32, ancestor: u32) -> bool {
 
 /// Whether changing position or visibility of `hwnd` can affect window planes.
 pub(super) fn needs_compose(ext: &Ext, hwnd: u32) -> bool {
-    ext.try_get::<Shown>().is_some_and(|shown| {
-        shown
-            .0
-            .iter()
-            .any(|&(child, _)| has_ancestor(ext, child, hwnd))
-    }) || ext.try_get::<Surfaces>().is_some_and(|surfaces| {
-        surfaces
-            .0
-            .values()
-            .any(|s| s.layered && has_ancestor(ext, s.hwnd, hwnd))
-    })
+    super::input::front_for(ext, super::input::top_level(ext, hwnd))
+        .is_some_and(|front| has_ancestor(ext, front.hwnd, hwnd))
+        || ext.try_get::<Shown>().is_some_and(|shown| {
+            shown
+                .0
+                .iter()
+                .any(|&(child, _)| has_ancestor(ext, child, hwnd))
+        })
+        || ext.try_get::<Surfaces>().is_some_and(|surfaces| {
+            surfaces
+                .0
+                .values()
+                .any(|s| s.layered && has_ancestor(ext, s.hwnd, hwnd))
+        })
 }
 
 /// The windows shown as planes, bottom first, with their screen rectangles
@@ -488,44 +491,100 @@ fn drawn_surface(ext: &Ext, hwnd: u32) -> Option<u32> {
         .map(|_| address)
 }
 
-/// Place every window by one rule (WINE-GFX-10). The base is the largest
-/// window that shows and has been drawn, or the current base, which wins a
-/// tie; owners and show order say nothing, as toolkits own every window by
-/// one hidden application window. A modal window disables the windows it
-/// stands over, so while one of them shows, only a disabled window is the
-/// base. Every other drawn window that shows in front of the base is a plane. `drawn` is the surface a flush changed and
-/// its changed part.
-pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Result<(), String> {
-    // A presenter may draw into a child window: its top-level window holds the base.
+/// Choose the base window by one rule (WINE-GFX-10): the largest shown
+/// top-level window that has been drawn (GDI surface or active graphics front)
+/// or is currently base, with disabled windows winning over enabled ones while
+/// any shown window is disabled.
+fn choose_base(ext: &Ext, include: Option<u32>) -> Option<u32> {
     let current =
-        super::input::frame_window(env.ext).map(|(hwnd, _)| super::input::top_level(env.ext, hwnd));
-    let source = env.ext.get::<SurfaceStore>().base_source();
-    let mut front = super::input::front_window(env.ext, source);
-    env.ext.get_or_default::<Surfaces>();
-    let ext = &*env.ext;
-    let base = ext
-        .get::<Surfaces>()
-        .0
-        .iter()
-        .filter_map(|(&address, surface)| {
+        super::input::frame_window(ext).map(|(hwnd, _)| super::input::top_level(ext, hwnd));
+    let store = ext.try_get::<SurfaceStore>();
+    let gdi = ext.try_get::<Surfaces>().into_iter().flat_map(|surfaces| {
+        surfaces.0.iter().filter_map(|(&address, surface)| {
             (surface.drawn && window(ext, surface.hwnd)?.surface == address).then_some(surface.hwnd)
         })
+    });
+    let fronts = super::input::front_hwnds(ext).into_iter().filter(|&hwnd| {
+        super::input::front_for(ext, hwnd)
+            .is_some_and(|front| store.is_none_or(|s| s.contains(front.source)))
+    });
+    gdi.chain(fronts)
         .chain(current)
+        .chain(include)
         .filter(|&hwnd| shows(ext, hwnd))
         .max_by_key(|&hwnd| {
             let window = window(ext, hwnd).unwrap();
             let disabled = window.style & WS_DISABLED != 0;
             (disabled, area(window.client), Some(hwnd) == current)
-        });
-    let Some(base) = base else {
+        })
+}
+
+/// Whether a graphics front presenting `source` for `hwnd` owns the base frame
+/// (rather than a plane over another base window) under WINE-GFX-10.
+pub fn is_base_window(ext: &Ext, hwnd: u32, source: u32) -> bool {
+    let top = super::input::top_level(ext, hwnd);
+    if !shows(ext, top) {
+        // Hidden swap chains supplying the presented base retain their pacing
+        // (WINE-GFX-6). A hidden window never steals the base from a shown one.
+        if ext.try_get::<SurfaceStore>().and_then(|s| s.base_source()) == Some(source) {
+            return true;
+        }
+        return choose_base(ext, None).is_none();
+    }
+    choose_base(ext, Some(top)) == Some(top)
+}
+
+/// Lay out the previous base and its peers before the first frame of a new base.
+pub fn prepare_base(env: &mut Env<'_>, hwnd: u32) -> Result<(), String> {
+    let base = super::input::top_level(env.ext, hwnd);
+    if super::input::frame_window(env.ext)
+        .is_none_or(|(old, _)| super::input::top_level(env.ext, old) != base)
+        && window(env.ext, base).is_some()
+    {
+        env.ext.get_or_default::<Surfaces>();
+        place_planes(env, base, None)?;
+    }
+    Ok(())
+}
+
+/// Update a non-base window's graphics front and republish it as a plane over
+/// the current base window (WINE-GFX-10). Returns the latest presentation serial.
+pub fn present_plane(
+    env: &mut Env<'_>,
+    hwnd: u32,
+    source: u32,
+    scale_size: Option<(u32, u32)>,
+    shared_with_gdi: bool,
+) -> Result<u64, String> {
+    super::input::record_plane_front(env.ext, hwnd, source, scale_size, shared_with_gdi);
+    compose(env, None)?;
+    Ok(env.ext.get::<SurfaceStore>().stats.presentations)
+}
+
+/// Place every window by one rule (WINE-GFX-10). The base is the largest
+/// window that shows and has been drawn, or the current base, which wins a
+/// tie; owners and show order say nothing, as toolkits own every window by
+/// one hidden application window. A modal window disables the windows it
+/// stands over, so while one of them shows, only a disabled window is the
+/// base. Every other drawn window that shows in front of the base is a plane.
+/// `drawn` is the surface a flush changed and its changed part.
+pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Result<(), String> {
+    // A presenter may draw into a child window: its top-level window holds the base.
+    let current =
+        super::input::frame_window(env.ext).map(|(hwnd, _)| super::input::top_level(env.ext, hwnd));
+    let source = env.ext.get::<SurfaceStore>().base_source();
+    env.ext.get_or_default::<Surfaces>();
+    let Some(base) = choose_base(env.ext, None) else {
         env.ext.get_or_default::<Shown>().0.clear();
         return Ok(());
     };
     let address = drawn_surface(env.ext, base);
+    let mut base_front = super::input::front_for(env.ext, base)
+        .filter(|front| env.ext.get::<SurfaceStore>().contains(front.source));
     // Only a fresh draw into shared screen content transfers ownership.
     // Plane/geometry recomposition and nonclient dirt keep the current frame.
-    if front == Some(base)
-        && super::input::front_shares_gdi(env.ext)
+    if let Some(front) = base_front
+        && front.shared_with_gdi
         && drawn.is_some_and(|(at, [left, top, right, bottom])| {
             Some(at) == address
                 && client_part(
@@ -539,53 +598,65 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
                 })
         })
     {
-        super::input::front_released(env.ext, source.unwrap());
-        front = None;
+        super::input::front_released(env.ext, front.source);
+        base_front = None;
     }
-    let view = if let Some(address) = address.filter(|_| Some(base) != front) {
-        // Wine can flush the replacement before reporting its binding.
-        let surface = &env.ext.get::<Surfaces>().0[&address];
-        match drawn {
-            _ if Some(base) != current
-                || surface.view.is_none_or(|(id, ..)| Some(id) != source) =>
-            {
-                attach(env, address, [0, 0, i32::MAX, i32::MAX])?
+    if let Some(front) = base_front {
+        place_planes(env, base, drawn)?;
+        let provider = *env.ext.get::<Provider>();
+        let memory = (provider.memory)(env.cpu);
+        if source != Some(front.source) {
+            super::input::prepare_front_for_base(env.ext, base);
+            let store = env.ext.get_mut::<SurfaceStore>();
+            if store.has_native_front(front.source) {
+                store.present_native_stored(front.source)?;
+                super::input::presented(env.ext);
+            } else {
+                let full = store[front.source].rect();
+                let before = store.stats.presentations;
+                store.present_from(env.context, front.source, &memory, full)?;
+                if store.stats.presentations != before || Some(base) == current {
+                    super::input::presented(env.ext);
+                }
             }
-            Some((at, dirty)) if at == address => attach(env, address, dirty)?,
-            _ => None,
+        } else {
+            if super::input::prepare_front_for_base(env.ext, base) {
+                super::input::presented(env.ext);
+            }
+            env.ext
+                .get_mut::<SurfaceStore>()
+                .present_planes(env.context, &memory)?;
         }
     } else {
-        None
-    };
-    let moves = place_planes(env, base, drawn)?;
-    let provider = *env.ext.get::<Provider>();
-    let memory = (provider.memory)(env.cpu);
-    let store = env.ext.get_mut::<SurfaceStore>();
-    if let Some((sid, damage)) = view {
-        let before = store.stats.presentations;
-        store.present_from(env.context, sid, &memory, damage)?;
-        if store.stats.presentations != before || Some(base) == current {
-            super::input::presented(env.ext);
+        let view = if let Some(address) = address {
+            // Wine can flush the replacement before reporting its binding.
+            let surface = &env.ext.get::<Surfaces>().0[&address];
+            match drawn {
+                _ if Some(base) != current
+                    || surface.view.is_none_or(|(id, ..)| Some(id) != source) =>
+                {
+                    attach(env, address, [0, 0, i32::MAX, i32::MAX])?
+                }
+                Some((at, dirty)) if at == address => attach(env, address, dirty)?,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        place_planes(env, base, drawn)?;
+        let provider = *env.ext.get::<Provider>();
+        let memory = (provider.memory)(env.cpu);
+        let store = env.ext.get_mut::<SurfaceStore>();
+        if let Some((sid, damage)) = view {
+            let before = store.stats.presentations;
+            store.present_from(env.context, sid, &memory, damage)?;
+            if store.stats.presentations != before || Some(base) == current {
+                super::input::presented(env.ext);
+            }
         }
-    }
-    env.ext
-        .get_mut::<SurfaceStore>()
-        .present_planes(env.context, &memory)?;
-    for (hwnd, x, y) in moves {
-        super::input::schedule(
-            env.ext,
-            hwnd,
-            Box::new(move |env, done| {
-                let target = adv_nt::process::module_base(env.cpu, env.sys.peb, "user32.dll")
-                    .and_then(|base| adv_nt::process::module_export(env.cpu, base, "SetWindowPos"));
-                let Some(target) = target else {
-                    return Outcome::Fail("user32: missing SetWindowPos".into());
-                };
-                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-                let args = [hwnd, 0, x as u32, y as u32, 0, 0, flags];
-                Outcome::call(target, args, move |env, _| done(env))
-            }),
-        );
+        env.ext
+            .get_mut::<SurfaceStore>()
+            .present_planes(env.context, &memory)?;
     }
     Ok(())
 }
@@ -699,15 +770,12 @@ fn attach(env: &mut Env<'_>, address: u32, dirty: [i32; 4]) -> Result<Option<(u3
     Ok(Some((sid, damage)))
 }
 
-/// Record the planes over `base` and what `drawn` changed in them. Returns
-/// the planes outside the frame, with the positions that move
-/// them into it, as a window manager keeps windows on screen; the host shows
-/// nothing outside the base.
+/// Place the planes above `base` and move outlying windows back into its frame.
 fn place_planes(
     env: &mut Env<'_>,
     base: u32,
     drawn: Option<(u32, [i32; 4])>,
-) -> Result<Vec<(u32, i32, i32)>, String> {
+) -> Result<(), String> {
     let base_window = window(env.ext, base).ok_or("base window is unknown")?;
     let [base_left, base_top, base_right, base_bottom] = base_window.client;
     let canvas = (
@@ -722,14 +790,20 @@ fn place_planes(
         .iter()
         .position(|&hwnd| hwnd == base)
         .map_or(order, |at| &order[..at]);
+    #[derive(Clone, Copy)]
+    enum PlaneKind {
+        GdiTop,
+        GdiChild,
+        Native(super::input::FrontSurface),
+    }
     let mut emit = Vec::new();
-    let layered_children = |root: u32, emit: &mut Vec<(u32, bool)>| {
+    let layered_children = |root: u32, emit: &mut Vec<(u32, PlaneKind)>| {
         for &child in order.iter().rev() {
             if child != root
                 && super::input::top_level(env.ext, child) == root
                 && shows_layered_child(env.ext, child)
             {
-                emit.push((child, false));
+                emit.push((child, PlaneKind::GdiChild));
             }
         }
     };
@@ -738,59 +812,101 @@ fn place_planes(
         if !shows(env.ext, hwnd) {
             continue;
         }
-        if drawn_surface(env.ext, hwnd).is_some() {
-            emit.push((hwnd, true));
+        let native_front = super::input::front_for(env.ext, hwnd)
+            .filter(|front| env.ext.get::<SurfaceStore>().has_native_front(front.source));
+        if let Some(front) = native_front {
+            emit.push((hwnd, PlaneKind::Native(front)));
+        } else if drawn_surface(env.ext, hwnd).is_some() {
+            emit.push((hwnd, PlaneKind::GdiTop));
         }
         layered_children(hwnd, &mut emit);
     }
     let (mut planes, mut damage, mut moves, mut shown) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (hwnd, top_level) in emit {
-        let Some(address) = drawn_surface(env.ext, hwnd) else {
-            continue;
-        };
-        let surface = &env.ext.get::<Surfaces>().0[&address];
-        let w = window(env.ext, hwnd).unwrap();
-        let [ex_l, ex_t, ex_r, ex_b] = w.extent;
-        let (width, height) = (ex_r - ex_l, ex_b - ex_t);
-        let (left, top) = if top_level {
-            (ex_l, ex_t)
-        } else if let Some((origin, _)) = super::client_geometry(env.ext, hwnd) {
-            (origin.0 + ex_l - w.client[0], origin.1 + ex_t - w.client[1])
-        } else {
-            continue;
-        };
-        let (right, bottom) = (left + width, top + height);
-        if top_level {
-            let x = left.clamp(base_left, (base_right - width).max(base_left));
-            let y = top.clamp(base_top, (base_bottom - height).max(base_top));
-            if (x, y) != (left, top) {
-                moves.push((hwnd, x, y));
+    for (hwnd, kind) in emit {
+        match kind {
+            PlaneKind::Native(front) => {
+                let Some(((left, top), true)) = super::client_geometry(env.ext, front.hwnd) else {
+                    continue;
+                };
+                let [l, t, r, b] = window(env.ext, front.hwnd).unwrap().client;
+                let (width, height) = (r - l, b - t);
+                let (right, bottom) = (left + width, top + height);
+                if width <= 0 || height <= 0 {
+                    continue;
+                }
+                let x = left.clamp(base_left, (base_right - width).max(base_left));
+                let y = top.clamp(base_top, (base_bottom - height).max(base_top));
+                if (x, y) != (left, top) {
+                    let outer = window(env.ext, hwnd).unwrap().outer;
+                    moves.push((hwnd, outer[0] + (x - left), outer[1] + (y - top)));
+                }
+                let plane = Plane {
+                    id: front.hwnd,
+                    source: PlaneSource::Native {
+                        surface: front.source,
+                        generation: front.generation,
+                    },
+                    x: left - base_left,
+                    y: top - base_top,
+                    width: width as u32,
+                    height: height as u32,
+                    layered: false,
+                };
+                shown.push((front.hwnd, [left, top, right, bottom]));
+                planes.push(plane);
+            }
+            PlaneKind::GdiTop | PlaneKind::GdiChild => {
+                let top_level = matches!(kind, PlaneKind::GdiTop);
+                let Some(address) = drawn_surface(env.ext, hwnd) else {
+                    continue;
+                };
+                let surface = &env.ext.get::<Surfaces>().0[&address];
+                let w = window(env.ext, hwnd).unwrap();
+                let [ex_l, ex_t, ex_r, ex_b] = w.extent;
+                let (width, height) = (ex_r - ex_l, ex_b - ex_t);
+                let (left, top) = if top_level {
+                    (ex_l, ex_t)
+                } else if let Some((origin, _)) = super::client_geometry(env.ext, hwnd) {
+                    (origin.0 + ex_l - w.client[0], origin.1 + ex_t - w.client[1])
+                } else {
+                    continue;
+                };
+                let (right, bottom) = (left + width, top + height);
+                if top_level {
+                    let x = left.clamp(base_left, (base_right - width).max(base_left));
+                    let y = top.clamp(base_top, (base_bottom - height).max(base_top));
+                    if (x, y) != (left, top) {
+                        moves.push((hwnd, x, y));
+                    }
+                }
+                let plane = Plane {
+                    id: hwnd,
+                    source: PlaneSource::Guest {
+                        pixels: surface.pixels,
+                        pitch: surface.width * 4,
+                    },
+                    x: left - base_left,
+                    y: top - base_top,
+                    width: (width.max(0) as u32).min(surface.width),
+                    height: (height.max(0) as u32).min(surface.height),
+                    layered: surface.layered,
+                };
+                if let Some((_, [l, t, r, b])) = drawn.filter(|&(at, _)| at == address) {
+                    let side = |at: i32, from: i32| (from + at).max(0) as u32;
+                    let (l, t) = (side(l, plane.x), side(t, plane.y));
+                    let (r, b) = (side(r, plane.x), side(b, plane.y));
+                    damage.push(Rect {
+                        x: l,
+                        y: t,
+                        w: r.saturating_sub(l),
+                        h: b.saturating_sub(t),
+                    });
+                }
+                shown.push((hwnd, [left, top, right, bottom]));
+                planes.push(plane);
             }
         }
-        let plane = Plane {
-            id: hwnd,
-            pixels: surface.pixels,
-            pitch: surface.width * 4,
-            x: left - base_left,
-            y: top - base_top,
-            width: (width.max(0) as u32).min(surface.width),
-            height: (height.max(0) as u32).min(surface.height),
-            layered: surface.layered,
-        };
-        if let Some((_, [l, t, r, b])) = drawn.filter(|&(at, _)| at == address) {
-            let side = |at: i32, from: i32| (from + at).max(0) as u32;
-            let (l, t) = (side(l, plane.x), side(t, plane.y));
-            let (r, b) = (side(r, plane.x), side(b, plane.y));
-            damage.push(Rect {
-                x: l,
-                y: t,
-                w: r.saturating_sub(l),
-                h: b.saturating_sub(t),
-            });
-        }
-        shown.push((hwnd, [left, top, right, bottom]));
-        planes.push(plane);
     }
     *env.ext.get_or_default::<Shown>() = Shown(shown);
     let provider = *env.ext.get::<Provider>();
@@ -798,7 +914,23 @@ fn place_planes(
     env.ext
         .get_mut::<SurfaceStore>()
         .set_planes(planes, &damage, canvas, &memory)?;
-    Ok(moves)
+    for (hwnd, x, y) in moves {
+        super::input::schedule(
+            env.ext,
+            hwnd,
+            Box::new(move |env, done| {
+                let target = adv_nt::process::module_base(env.cpu, env.sys.peb, "user32.dll")
+                    .and_then(|base| adv_nt::process::module_export(env.cpu, base, "SetWindowPos"));
+                let Some(target) = target else {
+                    return Outcome::Fail("user32: missing SetWindowPos".into());
+                };
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let args = [hwnd, 0, x as u32, y as u32, 0, 0, flags];
+                Outcome::call(target, args, move |env, _| done(env))
+            }),
+        );
+    }
+    Ok(())
 }
 
 fn destroy(env: &mut Env<'_>) -> Outcome {
@@ -1436,5 +1568,167 @@ mod tests {
                 expected
             );
         }
+    }
+
+    // spec: WINE-GFX-10 WINE-IN-1
+    #[test]
+    fn disabled_front_base_keeps_its_frame_when_modal_front_presents() {
+        use crate::user::{Order, Window, Windows, input::Presentation};
+        use adv_abi::{Env, Registry};
+        use adv_cpu::{
+            JitCpu,
+            backend::{Guest, Prot},
+        };
+        use adv_device::surface::{PixelFormat, Snapshot, SurfaceMemory, SurfaceStore};
+        use adv_machine::{Clock, Machine, layout::PARK_ADDR};
+
+        let mut m = Machine::new(
+            JitCpu::new(PARK_ADDR, false).unwrap(),
+            Registry::default(),
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        m.cpu.map(0x410000, 0x1000, Prot::RW).unwrap();
+        m.cpu.map(0x500000, 0x10000, Prot::RW).unwrap();
+        let frames = adv_device::surface::PresentedFrames::new();
+        let mut store = SurfaceStore::new(8, 6, 0x500000, 0x10000, Snapshot::default()).unwrap();
+        let base_front = store
+            .create(8, 6, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
+            .unwrap();
+        let native = frames.native_plane(&mut store, 4, 2);
+        let modal_front = native.unwrap_or_else(|| {
+            store
+                .create(4, 2, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
+                .unwrap()
+        });
+        let base_pixels = [10, 20, 30, 255].repeat(48);
+        memory(&mut m.cpu)
+            .write(store[base_front].pixels, &base_pixels)
+            .unwrap();
+        store
+            .present(base_front, &memory(&mut m.cpu), store[base_front].rect())
+            .unwrap();
+        m.ext.insert(store);
+        m.ext.insert(crate::Provider {
+            memory: |cpu| memory(cpu),
+            completed: |_, _| None,
+        });
+        m.ext.insert(Presentation::default());
+
+        let base_hwnd = 1;
+        let modal_hwnd = 2;
+        let child = 3;
+        let base_gdi = 0x2000;
+        let gdi_pixels = [255, 255, 255, 255].repeat(48);
+        m.cpu.write(0x410000, &gdi_pixels).unwrap();
+        m.ext.get_or_default::<super::Surfaces>().0.insert(
+            base_gdi,
+            super::Surface {
+                hwnd: base_hwnd,
+                pixels: 0x410000,
+                width: 8,
+                height: 6,
+                view: None,
+                drawn: true,
+                layered: false,
+            },
+        );
+        let windows = &mut m.ext.get_or_default::<Windows>().0;
+        windows.insert(
+            base_hwnd,
+            Window {
+                context: m.sys.current,
+                visible: true,
+                style: super::WS_DISABLED,
+                surface: base_gdi,
+                extent: [0, 0, 8, 6],
+                outer: [0, 0, 8, 6],
+                client: [0, 0, 8, 6],
+                origin: (0, 0),
+                ..Default::default()
+            },
+        );
+        windows.insert(
+            modal_hwnd,
+            Window {
+                context: m.sys.current,
+                visible: true,
+                style: 0,
+                extent: [2, 2, 6, 4],
+                outer: [2, 2, 6, 4],
+                client: [2, 2, 6, 4],
+                origin: (2, 2),
+                ..Default::default()
+            },
+        );
+        windows.insert(
+            child,
+            Window {
+                parent: modal_hwnd,
+                visible: true,
+                client: [1, 0, 3, 2],
+                ..Default::default()
+            },
+        );
+        // Z-order: modal_hwnd is in front of base_hwnd.
+        m.ext.insert(Order(vec![modal_hwnd, base_hwnd]));
+
+        // Base presents through its graphics front.
+        assert!(super::is_base_window(&m.ext, base_hwnd, base_front));
+        super::super::input::scaled_front_frame(&m.ext, base_hwnd, base_front, (8, 6));
+        super::super::input::presented(&m.ext);
+
+        // Modal window is not the base while the larger base is disabled.
+        assert!(!super::is_base_window(&m.ext, modal_hwnd, modal_front));
+        {
+            let mut env = Env {
+                context: m.sys.current,
+                cpu: &mut m.cpu,
+                sys: &mut m.sys,
+                ext: &mut m.ext,
+                thunk: 0,
+            };
+            super::present_plane(&mut env, child, modal_front, Some((4, 2)), false).unwrap();
+            // A projection refresh must keep the submitted base over stale GDI pixels.
+            super::compose(&mut env, None).unwrap();
+            if native.is_some() {
+                assert_eq!(super::plane(env.ext, child), Some([3, 2, 5, 4]));
+                assert_eq!(super::plane_at(env.ext, 3, 2), Some(child));
+                assert_eq!(super::plane_at(env.ext, 2, 2), None);
+                env.ext
+                    .get_mut::<Windows>()
+                    .0
+                    .get_mut(&child)
+                    .unwrap()
+                    .visible = false;
+                super::compose(&mut env, None).unwrap();
+                assert_eq!(super::plane(env.ext, child), None);
+                assert!(super::needs_compose(env.ext, child));
+                env.ext
+                    .get_mut::<Windows>()
+                    .0
+                    .get_mut(&child)
+                    .unwrap()
+                    .visible = true;
+                // A larger base's first Present must already carry the old base as a plane.
+                super::super::input::scaled_front_frame(env.ext, child, modal_front, (4, 2));
+                super::prepare_base(&mut env, base_hwnd).unwrap();
+                assert_eq!(super::plane(env.ext, child), Some([3, 2, 5, 4]));
+                super::super::input::scaled_front_frame(env.ext, base_hwnd, base_front, (8, 6));
+            }
+        }
+        assert_eq!(
+            super::super::input::presented_window(&m.ext),
+            Some(base_hwnd)
+        );
+        assert_eq!(m.ext.get::<SurfaceStore>().base_source(), Some(base_front));
+        assert_eq!(
+            super::super::input::front_for(&m.ext, base_hwnd).map(|f| f.source),
+            Some(base_front)
+        );
+        assert_eq!(
+            super::super::input::front_for(&m.ext, modal_hwnd).map(|f| f.source),
+            Some(modal_front)
+        );
     }
 }

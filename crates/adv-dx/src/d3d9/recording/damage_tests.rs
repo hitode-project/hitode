@@ -658,7 +658,8 @@ fn rotate(f: &mut Fixture, count: usize) {
         targets,
         ..Default::default()
     });
-    f.m.ext.get_mut::<State>().provider.present = |ext, surface, damage, gpu| {
+    f.m.ext.get_mut::<State>().provider.present = |env, _, surface, damage, gpu| {
+        let ext = &mut *env.ext;
         let provider = ext.get::<State>().provider;
         let image = (provider.target)(ext, surface).unwrap().image;
         let serial = ext.get::<Presents>().serial + 1;

@@ -22,6 +22,34 @@ pub struct Frame {
     pub published_at: Instant,
 }
 
+/// A window layer's pixel source: host-copied `Bgra32` bytes or a GPU snapshot image.
+#[derive(Clone)]
+pub enum WindowPixels {
+    /// Top-down `Bgra32` rows of `width * 4` bytes.
+    Software(Arc<[u8]>),
+    /// A snapshot GPU image owned by the shared device (WINE-GFX-10).
+    Gpu(adv_gpu::Image),
+}
+
+impl std::fmt::Debug for WindowPixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Software(bytes) => f.debug_tuple("Software").field(&bytes.len()).finish(),
+            Self::Gpu(image) => f.debug_tuple("Gpu").field(&image.id()).finish(),
+        }
+    }
+}
+
+impl PartialEq for WindowPixels {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Software(a), Self::Software(b)) => a == b,
+            (Self::Gpu(a), Self::Gpu(b)) => a.id() == b.id(),
+            _ => false,
+        }
+    }
+}
+
 /// A guest window shown over the frame as a layer of its own, as a native
 /// window shows over the game: the host draws it at its own scale, never
 /// through the base's scaling (WINE-GFX-10).
@@ -33,8 +61,8 @@ pub struct WindowLayer {
     pub at: (i32, i32),
     pub width: u32,
     pub height: u32,
-    /// Top-down `Bgra32` rows of `width * 4` bytes.
-    pub pixels: Arc<[u8]>,
+    /// Pixel source for this window layer.
+    pub pixels: WindowPixels,
     /// Premultiplied alpha in `pixels` instead of opaque fill.
     pub layered: bool,
     /// Changes whenever `pixels` do.
