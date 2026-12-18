@@ -149,7 +149,7 @@ A loop break MUST end only a loop group handed over before the break.
 A rate change MUST keep the playback generation, so the play cursor runs on and crossed notifications stay due.
 A refused rate change MUST keep the rate. A playing buffer's output MUST run on through a rate change, without a dip or skipped frames.
 A gain MUST take effect after the commands sent before it, without taking a command queue slot.
-A playing buffer's play cursor MUST move in 10 ms steps of device time, as on Windows, while natural ends read the unstepped time. A position notification MUST reach the guest only once the play cursor it reads has passed the notification's offset.
+A playing buffer's play cursor MUST move in 10 ms steps of device time, as on Windows, while natural ends read the unstepped time. A position notification MUST reach the guest only once the play cursor it reads has passed the notification's offset. A natural stop's notification MUST reach it once the buffer has played out, when its status reports it stopped, and no earlier.
 An explicit stop MUST discard that source's pending samples. A running source MUST NOT delay the start of another source at the same sample rate.
 **Verification**: Test
 

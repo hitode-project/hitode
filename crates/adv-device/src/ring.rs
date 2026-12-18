@@ -1401,23 +1401,32 @@ impl RingVoice {
         }
     }
     /// Output frames into the last rendered chunk at which its play position
-    /// reached `offset`. A stop event, or a crossing left from an earlier chunk
-    /// whose event queue was full, counts from the chunk's start.
+    /// reached `offset`, or for the stop event, the end of a one-shot buffer.
+    /// A crossing left from an earlier chunk whose event queue was full
+    /// counts from the chunk's start.
     fn crossed_frames(&self, offset: u32) -> u32 {
         let total = self.frames();
-        if offset == u32::MAX || self.chunk_step == 0 || total == 0 {
+        if self.chunk_step == 0 || total == 0 {
             return 0;
         }
         let first = self.chunk_phase >> 32;
-        let occurrence = first / total * total + u64::from(offset / self.align());
-        let occurrence = if occurrence < first {
-            occurrence + total
+        let occurrence = if offset == u32::MAX {
+            if self.source.looping || first >= total {
+                return 0;
+            }
+            total
         } else {
+            let occurrence = first / total * total + u64::from(offset / self.align());
+            let occurrence = if occurrence < first {
+                occurrence + total
+            } else {
+                occurrence
+            };
+            if occurrence >= self.phase >> 32 {
+                return 0;
+            }
             occurrence
         };
-        if occurrence >= self.phase >> 32 {
-            return 0;
-        }
         ((occurrence << 32).saturating_sub(self.chunk_phase)).div_ceil(self.chunk_step) as u32
     }
     /// Returns pending notifications, each with the output frame of the last
@@ -1498,6 +1507,32 @@ mod tests {
             };
             let sample = (value * 32767.0).round() as i16;
             sample.to_le_bytes()[index % 2]
+        }
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_stop_event_is_timed_where_a_one_shot_buffer_ends() {
+        for (frequency, output_rate, end) in [(22050, 22050, 100), (22050, 44100, 200)] {
+            let mut voice = RingVoice::new(RingConfig {
+                view: Arc::new(Tone { dc: true }),
+                bytes: 200,
+                channels: 1,
+                bits: 16,
+                float: false,
+                frequency,
+                output_rate,
+                notifications: vec![(u32::MAX, 7)],
+            })
+            .unwrap();
+            voice.play(false);
+            voice.render(&mut [0.0; 256], 1, output_rate, &mut [0; 4]);
+            let mut sent = Vec::new();
+            voice.notifications(|event, frames| {
+                sent.push((event, frames));
+                true
+            });
+            assert_eq!(sent, [(7, end)], "{output_rate} Hz output");
         }
     }
 

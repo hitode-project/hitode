@@ -2804,9 +2804,20 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             // A quantized play cursor steps in 10 ms blocks. Signal at the
             // first step past the crossing, so the cursor the guest reads has
             // reached the notification and a refill keyed on
-            // GetCurrentPosition never picks the segment playing.
-            let visible = buffer.quantized_play_us(now);
-            let due = crossed.div_ceil(10_000) * 10_000;
+            // GetCurrentPosition never picks the segment playing. A natural
+            // stop signals once the buffer ended, as GetStatus reports it.
+            let stop = buffer
+                .notifications
+                .iter()
+                .any(|&(offset, handle)| offset == u32::MAX && handle == event);
+            let (visible, due) = if stop {
+                (now, crossed)
+            } else {
+                (
+                    buffer.quantized_play_us(now),
+                    crossed.div_ceil(10_000) * 10_000,
+                )
+            };
             if due <= visible {
                 fired.push(event);
                 if let Some(trace) = s.trace.as_mut() {
