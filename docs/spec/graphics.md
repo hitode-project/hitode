@@ -552,7 +552,9 @@ descriptor limits, and read-only storage buffers
 can share a packed window on devices without descriptor indexing.
 For compact shaders outside the bindless heap, Vulkan numbers descriptors
 consecutively after packing. Both stages, descriptor writes and dynamic offsets
-use the same pipeline-wide order.
+use the same pipeline-wide order. For compact shaders on the Vulkan heap,
+a runtime array length query uses the bound slice's element count, including
+when several slices share a descriptor.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 

@@ -844,7 +844,10 @@ impl Device {
             .and_then(|heap| {
                 let mut strides = HashMap::new();
                 for entry in entries {
-                    strides.extend(entry.shader.inner.storage_strides(entry.index));
+                    for (&slot, &storage) in entry.shader.inner.storage_strides(entry.index) {
+                        let shared = strides.entry(slot).or_insert(storage);
+                        shared.query_length |= storage.query_length;
+                    }
                 }
                 let bytes = self.0.caps.limits.push_constant_bytes;
                 let bytes = if ordered.is_some() {
