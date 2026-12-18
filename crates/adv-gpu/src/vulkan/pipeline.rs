@@ -302,6 +302,14 @@ pub(crate) struct RenderPipeline {
     pub(super) dynamic: Dynamic,
 }
 impl RenderPipeline {
+    pub(crate) fn can_share_pass(&self, next: &Self) -> bool {
+        // Packed storage copies run once before rendering begins. Ordered
+        // blending requires a pass with its own input attachments.
+        self.compiled.storage_window.is_empty()
+            && self.compiled.ordered.is_none()
+            && Arc::ptr_eq(&self.compiled, &next.compiled)
+    }
+
     pub(crate) fn attachment_reads(&self) -> u8 {
         self.compiled.ordered.map_or(0, |ordered| ordered.reads)
     }

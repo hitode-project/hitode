@@ -265,6 +265,11 @@ A draw requiring depth/stencil MUST reopen a color-only pass without adding a su
 The executor MUST report passes, color loads, depth loads, and clears merged into draw passes.
 **Verification**: Test
 
+Consecutive programmable draws may share a pass when the attachment views,
+area, load and store actions, and backend setup are compatible. Each draw
+retains its own bindings and raster state. Queries, predication, storage
+writes, image aliases and packed Vulkan storage windows require separate passes.
+
 ### GFX-PASS-3 Deferred depth and stencil clears
 
 **Rule**: Depth and stencil clears MUST wait on their depth image until a pass attaches it. Whole-image clears MUST become that pass's load actions; partial clears MUST execute as bounded draws before the first draw that tests or writes depth or stencil.

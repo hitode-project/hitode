@@ -533,6 +533,9 @@ pub(super) fn layers(desc: &ImageDesc) -> u32 {
     }
 }
 impl ImageView {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn format(&self) -> Format {
         self.0.format
     }

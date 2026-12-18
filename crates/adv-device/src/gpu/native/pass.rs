@@ -243,6 +243,60 @@ fn settle_depth(ops: &[Op], passes: &mut [Pass], next: NextDepth, has_stencil: b
     }
 }
 
+/// Consecutive compact draws can share a pass only when removing the
+/// intervening stores and loads preserves every attachment.
+pub(super) fn modern_run(commands: &[super::stream::Command]) -> usize {
+    use super::stream::Command::DrawModern;
+    let [DrawModern(first, pipeline), DrawModern(..), ..] = commands else {
+        return 1;
+    };
+    let draw = &first.draw;
+    if !first.can_batch()
+        || draw
+            .colors
+            .iter()
+            .any(|c| c.load != Load::Load || c.store != Store::Store)
+        || draw.depth.as_ref().is_some_and(|d| {
+            !matches!(
+                d.depth,
+                (Load::Load, Store::Store) | (Load::None, Store::None)
+            ) || !matches!(
+                d.stencil,
+                (Load::Load, Store::Store) | (Load::None, Store::None)
+            )
+        })
+    {
+        return 1;
+    }
+    1 + commands[1..]
+        .iter()
+        .take_while(|cmd| {
+            let DrawModern(render, next) = cmd else {
+                return false;
+            };
+            let other = &render.draw;
+            pipeline.can_share_pass(next)
+                && draw.area == other.area
+                && draw.color_slots == other.color_slots
+                && draw.colors.len() == other.colors.len()
+                && draw.colors.iter().zip(&other.colors).all(|(a, b)| {
+                    a.load == b.load && a.store == b.store && a.view.same_view(&b.view)
+                })
+                && match (&draw.depth, &other.depth) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        a.read_only == b.read_only
+                            && a.depth == b.depth
+                            && a.stencil == b.stencil
+                            && a.view.same_view(&b.view)
+                    }
+                    _ => false,
+                }
+                && render.can_batch()
+        })
+        .count()
+}
+
 pub(super) fn modern_attachments(
     draw: &super::modern::ModernDraw,
     chunk: (bool, bool),

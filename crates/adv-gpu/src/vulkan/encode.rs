@@ -1803,8 +1803,8 @@ impl RenderPass<'_> {
         if !self.encoder.ready() {
             return false;
         }
-        // The programmable draw executor opens one pass per draw, after
-        // recording all its storage ranges. Copy them before rendering starts.
+        // A pipeline with packed storage always has a dedicated pass.
+        // Copy the draw's bound ranges before rendering starts.
         if let Some(pipeline) = self.pipeline.as_deref()
             && !pipeline.storage_window.is_empty()
         {

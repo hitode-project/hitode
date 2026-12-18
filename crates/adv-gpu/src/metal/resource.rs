@@ -558,6 +558,10 @@ fn alpha_swizzle() -> MTLTextureSwizzleChannels {
     }
 }
 impl ImageView {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        self.depth_plane == other.depth_plane
+            && std::ptr::eq(Retained::as_ptr(&self.raw), Retained::as_ptr(&other.raw))
+    }
     pub(crate) fn format(&self) -> Format {
         self.format
     }

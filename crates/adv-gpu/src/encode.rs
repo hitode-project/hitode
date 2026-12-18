@@ -168,7 +168,7 @@ impl Encoder {
         #[cfg(not(target_vendor = "apple"))]
         self.inner.render_pass(desc, slots, 0)
     }
-    /// Render one compact draw with the attachments required by its pipeline.
+    /// Begin a compact pass with the attachments required by its first pipeline.
     pub fn render_pass_for_pipeline<'e>(
         &'e mut self,
         desc: &RenderPassDesc<'_>,

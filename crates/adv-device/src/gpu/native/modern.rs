@@ -669,6 +669,48 @@ pub(crate) struct Render {
     pub fragment: BoundSlots,
 }
 
+impl Render {
+    pub(super) fn retain_uniforms(&self, windows: &mut Vec<UniformWindow>) {
+        for binding in self.vertex.iter().chain(&self.fragment) {
+            binding.retain_uniform(windows);
+        }
+        if let Some((index, _)) = &self.draw.index {
+            index.retain(windows);
+        }
+    }
+
+    /// A shared pass has no inter-draw barrier or per-draw preparation.
+    pub(super) fn can_batch(&self) -> bool {
+        let draw = &self.draw;
+        draw.samples == 1
+            && draw.predicate.is_none()
+            && draw.occlusion.is_none()
+            && self.statistics.is_none()
+            && matches!(draw.arguments, DrawArguments::Direct { .. })
+            && draw.vertex.writes.is_empty()
+            && draw
+                .fragment
+                .as_ref()
+                .is_none_or(|shader| shader.writes.is_empty())
+            && self
+                .vertex
+                .iter()
+                .chain(&self.fragment)
+                .all(|binding| match &binding.resource {
+                    Bound::ImageAlias(_) | Bound::StorageImage(_) => false,
+                    Bound::Sampled(view) => {
+                        let id = view.image().id();
+                        !draw.colors.iter().any(|c| c.view.image().id() == id)
+                            && draw
+                                .depth
+                                .as_ref()
+                                .is_none_or(|d| d.view.image().id() != id)
+                    }
+                    _ => true,
+                })
+    }
+}
+
 #[derive(Clone)]
 pub struct Dispatch {
     pub(super) pipeline: adv_gpu::ComputePipeline,
