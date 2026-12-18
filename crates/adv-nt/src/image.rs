@@ -39,7 +39,10 @@ pub fn map(
         }
     }
     cpu.map(base, size, Prot::RW)?;
-    cpu.write(base, &pe.image)?;
+    // Guest::map supplies zeroes for the gaps between initialized runs.
+    for range in pe.image.initialized_ranges() {
+        cpu.write(base + range.start as u32, &pe.image[range])?;
+    }
     let mut start = 0;
     while start < pages.len() {
         let protection = pages[start];
