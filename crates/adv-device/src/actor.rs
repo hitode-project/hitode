@@ -2684,6 +2684,53 @@ mod tests {
 
     // spec: DEV-AUDIO-2
     #[test]
+    fn a_write_during_a_drain_carries_on_without_losing_the_tail() {
+        // Audible output frames of 960 frames written at once, or as 480,
+        // a drain and 480 more before the tail played out.
+        let audible = |split: bool| {
+            let control = AudioControl::new(false);
+            let state = control
+                .add_ring(
+                    1,
+                    RingConfig {
+                        view: Arc::new(Samples),
+                        bytes: 1000,
+                        channels: 1,
+                        bits: 8,
+                        float: false,
+                        frequency: 44_100,
+                        output_rate: 48_000,
+                        notifications: vec![],
+                    },
+                )
+                .unwrap();
+            state.set_frontier(1, if split { 480 } else { 960 });
+            control.play_ring(1, true, 1);
+            let mut reader = control.stream().device_reader(48_000, 2).unwrap();
+            let mut out = Vec::new();
+            let mut read = |reader: &mut crate::DeviceReader, frames: usize| {
+                let mut block = vec![0.0; frames * 2];
+                reader.read(&mut block, 0);
+                out.extend(block.chunks(2).map(|frame| frame[0]));
+            };
+            if split {
+                while state.consumed(1).unwrap_or(0) < 480 {
+                    read(&mut reader, 32);
+                }
+                control.drain_ring(1);
+                state.set_frontier(1, 960);
+                control.play_ring_at(1, true, 1, None);
+            }
+            for _ in 0..8 {
+                read(&mut reader, 256);
+            }
+            out.iter().filter(|sample| sample.abs() > 0.01).count()
+        };
+        assert_eq!(audible(true), audible(false));
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
     fn a_rate_change_waits_for_the_commands_sent_before_it() {
         let control = AudioControl::new(false);
         streaming_ring(&control);

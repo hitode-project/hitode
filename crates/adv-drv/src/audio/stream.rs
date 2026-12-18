@@ -44,12 +44,29 @@ fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String
         audio.drain_ring(source_id(env.sys.pid, id));
         stream.cursor = stream.write;
         stream.running = false;
+        stream.draining = true;
     }
     Ok(())
 }
 
 fn play(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String> {
-    if stream.playing && !stream.running && stream.held != 0 {
+    if stream.playing && !stream.running && stream.held != 0 && stream.draining {
+        // Written while the mixer plays out its resampled tail: carry on from
+        // the frontier, which the write position matches around the ring, so
+        // the tail still sounds.
+        stream.frontier += u64::from(stream.held);
+        stream
+            .voice
+            .set_frontier(stream.generation, stream.frontier);
+        env.ext.get::<AudioControl>().play_ring_at(
+            source_id(env.sys.pid, id),
+            true,
+            stream.generation,
+            None,
+        );
+        stream.draining = false;
+        stream.running = true;
+    } else if stream.playing && !stream.running && stream.held != 0 {
         let generation = stream.generation + 1;
         let position = stream.cursor * stream.format.mixer_align();
         // The mixer plays silence past the frames written, as Windows does,
@@ -96,9 +113,10 @@ pub(super) fn call(
                 hr = 1;
             } else {
                 s.playing = false;
-                if s.running {
+                if s.running || s.draining {
                     audio.stop_ring(source_id(env.sys.pid, id));
                     s.running = false;
+                    s.draining = false;
                 }
             }
         }
@@ -113,6 +131,7 @@ pub(super) fn call(
                 s.write = 0;
                 s.cursor = 0;
                 s.consumed = 0;
+                s.draining = false;
                 silence(
                     env,
                     s.mix,
