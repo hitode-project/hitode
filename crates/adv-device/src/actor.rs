@@ -172,7 +172,7 @@ enum Command {
     Play(u64, bool, u64, Option<u32>),
     Epoch(u64, u64),
     Stop(u64, Option<u64>),
-    /// Stop a ring that played out what it was given, keeping what it
+    /// Stop a ring once it plays out what it was given, keeping what it
     /// played on the position map until it is heard.
     Drain(u64),
     Position(u64, u32, Option<u64>),
@@ -1068,8 +1068,9 @@ impl AudioControl {
     pub fn stop_ring(&self, source: u64) {
         self.send(Command::Stop(source, None))
     }
-    /// Stop a ring whose written frames all played, as a drained WASAPI
-    /// stream: the position still reaches them as they are heard.
+    /// Stop a ring once its written frames have played, as a drained WASAPI
+    /// stream whose last frames the resampler may still hold: the position
+    /// reaches them as they are heard.
     pub fn drain_ring(&self, source: u64) {
         self.send(Command::Drain(source))
     }
@@ -1794,7 +1795,7 @@ impl Engine {
                                 }
                                 *publish_epoch = publish_epoch.wrapping_add(1).max(1);
                             }
-                            (Voice::Ring { voice, .. }, Command::Drain(_)) => voice.stop(),
+                            (Voice::Ring { voice, .. }, Command::Drain(_)) => voice.drain(),
                             (
                                 Voice::Ring {
                                     voice,
@@ -2644,6 +2645,41 @@ mod tests {
         assert_eq!(drained.played(150_000, 1), Some(100));
         // A guest's stop holds where it put the position at once.
         assert_eq!(stopped.played(50_000, 1), Some(100));
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_drained_resampled_ring_plays_out_what_the_resampler_read_ahead() {
+        let control = AudioControl::new(false);
+        let state = control
+            .add_ring(
+                1,
+                RingConfig {
+                    view: Arc::new(Samples),
+                    bytes: 1000,
+                    channels: 1,
+                    bits: 8,
+                    float: false,
+                    frequency: 44_100,
+                    output_rate: 48_000,
+                    notifications: vec![],
+                },
+            )
+            .unwrap();
+        state.set_frontier(1, 480);
+        control.play_ring(1, true, 1);
+        let mut reader = control.stream().device_reader(48_000, 2).unwrap();
+        // The mixer reads the last written frame, ahead in its staging and
+        // resampler, before it plays it.
+        while state.consumed(1).unwrap_or(0) < 480 {
+            reader.read(&mut [0.0; 64], 0);
+        }
+        control.drain_ring(1);
+        for _ in 0..4 {
+            reader.read(&mut [0.0; 256], 0);
+        }
+        assert_eq!(state.played(1_000_000, 1), Some(480));
+        assert!(!ring_state(&reader).2, "stopped at the frontier");
     }
 
     // spec: DEV-AUDIO-2

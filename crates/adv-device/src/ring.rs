@@ -466,6 +466,8 @@ pub struct RingVoice {
     limit: Option<u64>,
     /// The position reached the write frontier.
     starved: bool,
+    /// Stop once the position reaches the write frontier.
+    drain: bool,
 }
 
 impl RingVoice {
@@ -543,6 +545,7 @@ impl RingVoice {
             missing_frames: 0,
             audible: false,
             limit: None,
+            drain: false,
             starved: false,
         }))
     }
@@ -863,6 +866,7 @@ impl RingVoice {
         self.stage_ahead();
     }
     pub fn play(&mut self, looping: bool) {
+        self.drain = false;
         let was_playing = self.playing;
         if !was_playing {
             self.minimum_position = self.total_position();
@@ -937,11 +941,26 @@ impl RingVoice {
         self.stage_ahead();
     }
     pub fn stop(&mut self) {
+        self.drain = false;
         self.playing = false;
         self.draining = 0;
         self.audible = false;
         self.clear_staged(self.phase >> 32);
         self.converter.reset();
+    }
+    /// Stop once the position reaches the write frontier, playing out what
+    /// the resampler read ahead; a ring with no frontier stops now.
+    pub fn drain(&mut self) {
+        if self.limit.is_some() {
+            self.drain = true;
+        } else {
+            self.stop();
+        }
+    }
+    fn finish_drain(&mut self) {
+        if self.drain && self.held(self.phase >> 32) {
+            self.stop();
+        }
     }
     pub fn set_gain(&mut self, gain: [f32; 2]) {
         self.target_gain = gain;
@@ -1286,6 +1305,7 @@ impl RingVoice {
             self.phase = self.phase.wrapping_add(1u64 << 32);
             self.converter_frame = self.phase >> 32;
         }
+        self.finish_drain();
         self.stage_ahead();
         self.crossed_notifications(first, self.phase >> 32);
         played_frames
@@ -1379,6 +1399,7 @@ impl RingVoice {
                 self.draining = self.draining.saturating_sub(1);
             }
         }
+        self.finish_drain();
         self.stage_ahead();
         self.crossed_notifications(first, self.phase >> 32);
         played_frames
