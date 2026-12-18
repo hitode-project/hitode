@@ -6,6 +6,8 @@ use super::*;
 use adv_device::gpu::{AttributeFormat, ImageId, Topology};
 use adv_device::surface::Rect;
 use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
+use std::hash::Hash;
 use std::ops::Range;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -13,7 +15,7 @@ use xxhash_rust::xxh3::Xxh3;
 struct Key {
     request: (i32, u32, u32),
     state: u128,
-    attachments: (Option<Id>, Option<Id>, ImageId, key::TargetKey),
+    attachments: (Option<Id>, Option<Id>, key::TargetKey),
     texture: Option<(Id, ImageId, u8, u32)>,
     samples: SmallVec<[Content; 4]>,
 }
@@ -36,15 +38,161 @@ struct Cached {
     source: Option<Content>,
 }
 
-#[derive(Default)]
-pub(super) struct Cache {
-    states: HashMap<Key, Cached>,
+const MAX_STATES: usize = 2048;
+const MAX_ENTRY_BYTES: usize = 64 * 1024;
+const MAX_GENERATION_BYTES: usize = 8 * 1024 * 1024;
+
+struct Slot<V> {
+    value: V,
+    bytes: usize,
 }
+
+struct GenerationalCache<K, V> {
+    states: HashMap<K, Slot<V>>,
+    previous: HashMap<K, Slot<V>>,
+    states_bytes: usize,
+    previous_bytes: usize,
+    max_states: usize,
+    max_generation_bytes: usize,
+}
+
+impl<K, V> Default for GenerationalCache<K, V> {
+    fn default() -> Self {
+        Self::with_limits(MAX_STATES, MAX_GENERATION_BYTES)
+    }
+}
+
+impl<K, V> GenerationalCache<K, V> {
+    fn with_limits(max_states: usize, max_generation_bytes: usize) -> Self {
+        Self {
+            states: HashMap::default(),
+            previous: HashMap::default(),
+            states_bytes: 0,
+            previous_bytes: 0,
+            max_states,
+            max_generation_bytes,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.states.clear();
+        self.previous.clear();
+        self.states_bytes = 0;
+        self.previous_bytes = 0;
+    }
+
+    fn rotate(&mut self) {
+        std::mem::swap(&mut self.previous, &mut self.states);
+        self.previous_bytes = self.states_bytes;
+        self.states.clear();
+        self.states_bytes = 0;
+    }
+}
+
+impl<K: Eq + Hash, V> GenerationalCache<K, V> {
+    fn get_current(&self, key: &K) -> Option<&V> {
+        self.states.get(key).map(|slot| &slot.value)
+    }
+
+    fn promote(&mut self, key: &K) -> Option<&V> {
+        if self.previous.is_empty() {
+            return None;
+        }
+        let (k, slot) = self.previous.remove_entry(key)?;
+        self.previous_bytes -= slot.bytes;
+        if self.states.len() >= self.max_states
+            || self.states_bytes.saturating_add(slot.bytes) > self.max_generation_bytes
+        {
+            self.rotate();
+        }
+        self.states_bytes += slot.bytes;
+        Some(&self.states.entry(k).or_insert(slot).value)
+    }
+
+    fn insert(&mut self, key: K, value: V, bytes: usize) -> bool {
+        if self.max_states == 0 || bytes > self.max_generation_bytes {
+            return false;
+        }
+        if !self.previous.is_empty()
+            && let Some(old) = self.previous.remove(&key)
+        {
+            self.previous_bytes -= old.bytes;
+        }
+        let len = self.states.len();
+        match self.states.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let next = self.states_bytes - entry.get().bytes + bytes;
+                if next <= self.max_generation_bytes {
+                    self.states_bytes = next;
+                    entry.insert(Slot { value, bytes });
+                    return true;
+                }
+                let (key, old) = entry.remove_entry();
+                self.states_bytes -= old.bytes;
+                self.rotate();
+                self.states_bytes = bytes;
+                self.states.insert(key, Slot { value, bytes });
+                true
+            }
+            Entry::Vacant(entry) => {
+                if len < self.max_states
+                    && self.states_bytes.saturating_add(bytes) <= self.max_generation_bytes
+                {
+                    self.states_bytes += bytes;
+                    entry.insert(Slot { value, bytes });
+                    return true;
+                }
+                let key = entry.into_key();
+                self.rotate();
+                self.states_bytes = bytes;
+                self.states.insert(key, Slot { value, bytes });
+                true
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cache(GenerationalCache<Key, Cached>);
 
 impl Cache {
     pub fn clear(&mut self) {
-        self.states.clear();
+        self.0.clear();
     }
+
+    fn get_current(&self, key: &Key) -> Option<&Cached> {
+        self.0.get_current(key)
+    }
+
+    fn promote(&mut self, key: &Key) -> Option<&Cached> {
+        self.0.promote(key)
+    }
+
+    fn insert(&mut self, key: Key, value: Cached, bytes: usize) {
+        self.0.insert(key, value, bytes);
+    }
+}
+
+fn base_retained_bytes(p: &key::Prepared, program: &adv_device::gpu::ProgrammableDraw) -> usize {
+    let constants: usize = program
+        .constant_ranges()
+        .map(|(_, bytes)| bytes.len())
+        .sum();
+    let indices = program
+        .indices
+        .as_ref()
+        .map_or(0, |indices| std::mem::size_of_val(indices.as_slice()));
+    let attributes = std::mem::size_of_val(program.streams[0].attributes.as_slice());
+    let textures = std::mem::size_of_val(program.textures.as_slice());
+    let hazards =
+        std::mem::size_of_val(p.reads.as_slice()) + std::mem::size_of_val(p.writes.as_slice());
+    std::mem::size_of::<Key>()
+        + std::mem::size_of::<Cached>()
+        + constants
+        + indices
+        + attributes
+        + textures
+        + hazards
 }
 
 pub(super) fn input(
@@ -134,7 +282,6 @@ pub(super) fn input(
     let attachments = (
         attachments_head.0,
         attachments_head.1,
-        target.image.id(),
         key::target_key(&target),
     );
     if hashed {
@@ -235,8 +382,22 @@ pub(super) fn remember(
                 )
         })
         .map(|(id, ..)| key::content(env, id, Some(0), 0));
+    let base_bytes = base_retained_bytes(p, program);
+    let index_bytes = program
+        .indices
+        .as_ref()
+        .map_or(0, |indices| std::mem::size_of_val(indices.as_slice()));
+    // Reject oversized payloads (such as large expanded triangle fans) before
+    // building the serialized suffix or cloning the prepared draw.
+    if base_bytes.saturating_add(index_bytes) > MAX_ENTRY_BYTES {
+        return;
+    }
     let prefix = key::fixed_prefix(draw, &p.writes);
     let suffix = key::fixed_suffix(draw);
+    let retained_bytes = base_bytes.saturating_add(suffix.len());
+    if retained_bytes > MAX_ENTRY_BYTES {
+        return;
+    }
     let bytes = stream.bytes.len() as u32;
     let mut prepared = p.clone();
     prepared.samples.clear();
@@ -244,11 +405,7 @@ pub(super) fn remember(
         unreachable!()
     };
     Arc::make_mut(draw.programmable.as_mut().unwrap()).streams[0].bytes = Default::default();
-    let states = &mut frame(env, owner).fast.states;
-    if states.len() == 256 {
-        states.clear();
-    }
-    states.insert(
+    frame(env, owner).fast.insert(
         input.key,
         Cached {
             prepared,
@@ -259,6 +416,7 @@ pub(super) fn remember(
             uv,
             source,
         },
+        retained_bytes,
     );
 }
 
@@ -272,17 +430,33 @@ pub(super) fn capture(
         return None;
     };
     let f = &mut d.frame;
-    let cached = f.fast.states.get(&input.key)?;
+    if let Some(cached) = f.fast.get_current(&input.key) {
+        return capture_cached(env.cpu, &mut f.vertices, &f.core.damage, input, cached);
+    }
+    let cached = f.fast.promote(&input.key)?;
+    capture_cached(env.cpu, &mut f.vertices, &f.core.damage, input, cached)
+}
+
+fn capture_cached(
+    cpu: &dyn adv_cpu::backend::Guest,
+    vertices: &mut Vec<u8>,
+    damage: &crate::record::damage::Analysis,
+    input: &Input,
+    cached: &Cached,
+) -> Option<(key::Prepared, Range<usize>)> {
     let Operation::Draw(draw) = &cached.prepared.operation else {
         unreachable!()
     };
-    if !draw.target.same_attachments(&input.target)
+    if draw
+        .image
+        .as_ref()
+        .is_some_and(|i| i.shares_storage(&input.target.image))
         || input.available < cached.bytes
-        || adv_abi::guest::check_range(env.cpu, input.address, cached.bytes, Prot::READ).is_err()
+        || adv_abi::guest::check_range(cpu, input.address, cached.bytes, Prot::READ).is_err()
     {
         return None;
     }
-    let raw = env.cpu.shared_bytes(input.address, cached.bytes as usize)?;
+    let raw = cpu.shared_bytes(input.address, cached.bytes as usize)?;
     let program = draw.programmable.as_ref().unwrap();
     let fixed = draw.fixed_vertex.as_ref().unwrap();
     let clip_count = program
@@ -295,14 +469,14 @@ pub(super) fn capture(
                 .prepared
                 .reads
                 .iter()
-                .any(|k| f.core.damage.tracked_source(k))
+                .any(|k| damage.tracked_source(k))
     });
     let mut fit = SmallVec::<[([f64; 2], [f64; 2]); 64]>::new();
     let mut bounds = (clip_count <= 64).then(damage::Bounds::default);
     let mut common_w = None;
     let mut samples_valid = sampling.is_some();
-    let from = f.vertices.len();
-    f.vertices.extend_from_slice(raw);
+    let from = vertices.len();
+    vertices.extend_from_slice(raw);
     let geometry = xxhash_rust::xxh3::xxh3_128(raw);
     if bounds.is_some() || samples_valid {
         for vertex in raw.chunks(input.key.request.2 as usize) {
@@ -358,6 +532,11 @@ pub(super) fn capture(
         }
     }
     let mut p = cached.prepared.clone();
+    if let Operation::Draw(draw) = &mut p.operation
+        && !draw.target.same_attachments(&input.target)
+    {
+        draw.target = input.target.clone();
+    }
     p.key = key::fixed_key(cached.prefix.clone(), geometry, &cached.suffix);
     #[cfg(feature = "d3d9-counters")]
     {
@@ -381,7 +560,7 @@ pub(super) fn capture(
             p.samples.push(damage::sampling::Read { source, mapping });
         }
     }
-    Some((p, from..f.vertices.len()))
+    Some((p, from..vertices.len()))
 }
 
 fn float(vertex: &[u8], offset: usize) -> f32 {
@@ -391,4 +570,112 @@ fn float(vertex: &[u8], offset: usize) -> f32 {
 pub(super) fn materialize(draw: &mut fixed::Draw, bytes: &[u8]) {
     let program = Arc::make_mut(draw.programmable.as_mut().unwrap());
     program.streams[0].bytes = bytes.to_vec().into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a, K: Eq + Hash, V>(
+        cache: &'a mut GenerationalCache<K, V>,
+        key: &K,
+    ) -> Option<&'a V> {
+        if cache.get_current(key).is_some() {
+            cache.get_current(key)
+        } else {
+            cache.promote(key)
+        }
+    }
+
+    fn assert_invariants<K, V>(cache: &GenerationalCache<K, V>) {
+        let states_sum: usize = cache.states.values().map(|slot| slot.bytes).sum();
+        let previous_sum: usize = cache.previous.values().map(|slot| slot.bytes).sum();
+        assert_eq!(cache.states_bytes, states_sum);
+        assert_eq!(cache.previous_bytes, previous_sum);
+        assert!(cache.states.len() <= cache.max_states);
+        assert!(cache.previous.len() <= cache.max_states);
+        assert!(cache.states_bytes <= cache.max_generation_bytes);
+        assert!(cache.previous_bytes <= cache.max_generation_bytes);
+    }
+
+    #[test]
+    // spec: GFX-REC-11
+    fn generational_cache_rotates_at_max_states_promotes_warm_and_evicts_cold() {
+        let mut cache = GenerationalCache::<u32, u32>::default();
+        let entry_bytes = 1024;
+        let max = MAX_STATES as u32;
+
+        // Fill generation 0 to exact MAX_STATES capacity.
+        for k in 0..max {
+            assert!(cache.insert(k, k * 10, entry_bytes));
+        }
+        assert_eq!(cache.states.len(), MAX_STATES);
+        assert_eq!(cache.previous.len(), 0);
+        assert_invariants(&cache);
+
+        // Inserting one more rotates generation 0 into `previous`.
+        assert!(cache.insert(max, max * 10, entry_bytes));
+        assert_eq!(cache.states.len(), 1);
+        assert_eq!(cache.previous.len(), MAX_STATES);
+        assert_invariants(&cache);
+
+        // Promote a hot entry from `previous` into `states`; leave `0` cold.
+        assert_eq!(cache.get_current(&42), None);
+        assert_eq!(cache.promote(&42), Some(&420));
+        assert_eq!(cache.get_current(&42), Some(&420));
+        assert_eq!(cache.states.len(), 2);
+        assert_eq!(cache.previous.len(), MAX_STATES - 1);
+        assert_invariants(&cache);
+
+        // Fill generation 1 to capacity and trigger a second rotation.
+        for k in (max + 1)..(2 * max) {
+            assert!(cache.insert(k, k * 10, entry_bytes));
+        }
+        assert_invariants(&cache);
+
+        // Cold entry `0` from generation 0 is evicted; promoted entry `42` survives in `previous`.
+        assert_eq!(lookup(&mut cache, &0), None);
+        assert_eq!(cache.get_current(&42), None);
+        assert_eq!(cache.promote(&42), Some(&420));
+        assert_eq!(cache.get_current(&42), Some(&420));
+        assert_invariants(&cache);
+    }
+
+    #[test]
+    // spec: GFX-REC-11
+    fn generational_cache_enforces_byte_budget_and_rejects_oversized_entries() {
+        let mut cache = GenerationalCache::<u32, u32>::with_limits(16, 100);
+
+        // Single entry larger than generation budget is rejected without disturbing state.
+        assert!(!cache.insert(99, 99, 101));
+        assert_eq!(cache.states.len(), 0);
+        assert_invariants(&cache);
+
+        // Two 40-byte entries fit (80 <= 100); a third triggers byte-budget rotation.
+        assert!(cache.insert(1, 10, 40));
+        assert!(cache.insert(2, 20, 40));
+        assert_eq!(cache.states_bytes, 80);
+        assert!(cache.insert(3, 30, 40));
+        assert_eq!(cache.states.len(), 1);
+        assert_eq!(cache.states_bytes, 40);
+        assert_eq!(cache.previous.len(), 2);
+        assert_eq!(cache.previous_bytes, 80);
+        assert_invariants(&cache);
+
+        // Re-inserting a key present in `previous` moves it cleanly without double-counting.
+        assert!(cache.insert(1, 11, 50));
+        assert_eq!(cache.states_bytes, 90);
+        assert_eq!(cache.previous_bytes, 40);
+        assert_invariants(&cache);
+
+        // Updating an existing key in `states` past the byte budget rotates cleanly.
+        assert!(cache.insert(1, 12, 80));
+        assert_eq!(cache.states.len(), 1);
+        assert_eq!(cache.states_bytes, 80);
+        assert_eq!(cache.previous.len(), 1);
+        assert_eq!(cache.previous_bytes, 40);
+        assert_eq!(cache.get_current(&1), Some(&12));
+        assert_eq!(cache.promote(&3), Some(&30));
+        assert_invariants(&cache);
+    }
 }

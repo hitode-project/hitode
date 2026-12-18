@@ -110,14 +110,14 @@ impl ResourceIdentity {
 pub(super) fn content(env: &Env<'_>, id: Id, level: Option<u32>, aspect: u8) -> Content {
     ResourceIdentity::resolve(env, id).content(level, aspect)
 }
-fn sample(env: &Env<'_>, id: Id, out: &mut Vec<Content>) {
+fn sample(env: &Env<'_>, id: Id, out: &mut SmallVec<[Content; 4]>) {
     let resource = ResourceIdentity::resolve(env, id);
     out.extend((0..resource.levels).map(|n| resource.content(Some(n), 0)));
 }
 pub(super) struct Bindings {
     signature: (Option<Id>, Option<Id>, u64, u64),
     pub(super) output: [Option<Content>; 3],
-    pub(super) samples: Vec<Content>,
+    pub(super) samples: SmallVec<[Content; 4]>,
 }
 pub(super) fn binding_matches(d: &Device) -> bool {
     let hot = d.hot.borrow();
@@ -153,7 +153,7 @@ pub(super) fn bind(env: &mut Env<'_>, owner: Id) -> Result<(), u32> {
     {
         return Ok(());
     }
-    let mut samples = Vec::new();
+    let mut samples = SmallVec::new();
     for id in std::iter::once(hot.texture)
         .chain(hot.shaders.textures)
         .flatten()
