@@ -132,18 +132,22 @@ fn signature(
         bindings.output[1].is_some_and(|c| d.frame.core.damage.independent(&c)),
         bindings.output[2].is_some_and(|c| d.frame.core.damage.independent(&c)),
     ];
-    let mut state = hot.fingerprints;
+    let mut state = [0u128; 15];
+    state[0] = hot.fixed.draw_class_0_key();
+    // UP ignores both bound buffers, including their offsets and strides.
+    let skip_buffers = matches!(request.2, Mode::Up(_));
+    for (class, slot) in state.iter_mut().enumerate().take(13).skip(1) {
+        if skip_buffers && matches!(class, 10 | 11) {
+            continue;
+        }
+        *slot = hot.fingerprint(class);
+    }
     state[13] = hot.shaders.vertex.map_or(0, |id| {
         constant_key(env, Some(id), &hot.shaders.vertex_constants)
     });
     state[14] = hot.shaders.pixel.map_or(0, |id| {
         constant_key(env, Some(id), &hot.shaders.pixel_constants)
     });
-    if matches!(request.2, Mode::Up(_)) {
-        // UP ignores both bound buffers, including their offsets and strides.
-        state[10] = 0;
-        state[11] = 0;
-    }
     let signature = Signature {
         request,
         state,
@@ -212,7 +216,7 @@ fn fixed_bucket(d: &Device, request: (i32, u32, Mode)) -> Option<u128> {
     }
     Some(hash((
         request,
-        hot.fixed.key(),
+        hot.fixed.draw_key(),
         hot.texture,
         d.depth_stencil,
     )))

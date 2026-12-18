@@ -645,6 +645,27 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
             ("IDirect3DDevice9::SetTexture", vec![this, 0, 0]),
             ("IDirect3DDevice9::SetTexture", vec![this, 0, tex]),
             ("IDirect3DDevice9::SetTexture", vec![this, 0, tex]), // redundant clean
+            (
+                "IDirect3DTexture9::GetLevelDesc",
+                vec![tex, 0, out_buf + 220],
+            ),
+            (
+                "IDirect3DTexture9::GetLevelDesc",
+                vec![tex, 9, out_buf + 220],
+            ),
+            ("IDirect3DTexture9::GetLevelDesc", vec![tex, 0, 0]),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, 0f32.to_bits()],
+            ),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, 2f32.to_bits()],
+            ),
+            (
+                "IDirect3DDevice9::SetNPatchMode",
+                vec![this, f32::NAN.to_bits()],
+            ),
             ("IDirect3DStateBlock9::Capture", vec![sb]),
             ("IDirect3DStateBlock9::Apply", vec![sb]),
             ("IDirect3DStateBlock9::Apply", vec![sb]), // unchanged apply
@@ -685,7 +706,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         assert_eq!(hot.shaders.textures[0], None);
         keys.push(hot.fixed.key());
         versions.push(hot.versions);
-        fingerprints.push(hot.fingerprints);
+        fingerprints.push(hot.fingerprints());
     }
 
     assert_eq!(results[0], results[1]);

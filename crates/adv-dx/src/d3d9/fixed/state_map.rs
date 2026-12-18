@@ -76,8 +76,9 @@ pub(in crate::d3d9) fn render(dialect: Dialect, state: i32, value: u32) -> Resul
             3 => return Err(UNAVAILABLE),
             _ => false,
         },
-        7 | 14 | 15 | 16 | 27 | 29 | 52 | 137 | 141 | 142 | 143 | 48 | 157 | 161 | 174 | 176
-        | 194 | 185 | 206 => value <= 1,
+        15 => true,
+        7 | 14 | 16 | 27 | 29 | 52 | 137 | 141 | 142 | 143 | 48 | 157 | 161 | 174 | 176 | 194
+        | 185 | 206 => value <= 1,
         26 => match value {
             0 => true,
             1 => return Err(UNAVAILABLE),
@@ -93,7 +94,7 @@ pub(in crate::d3d9) fn render(dialect: Dialect, state: i32, value: u32) -> Resul
         35 | 140 => value <= 3,
         36..=38 => f32::from_bits(value).is_finite(),
         154 | 155 | 166 => f32::from_bits(value).is_finite() && f32::from_bits(value) > 0.0,
-        167 => match value {
+        167 | 184 => match value {
             0 => true,
             1 => return Err(UNAVAILABLE),
             _ => false,

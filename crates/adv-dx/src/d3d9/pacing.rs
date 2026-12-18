@@ -146,9 +146,24 @@ impl RasterPoll {
     }
 }
 
-pub(super) fn raster_status(env: &mut Env<'_>, output: GuestPtr<[u32; 2]>) -> Outcome {
+fn raster_display(env: &Env<'_>, owner: Option<Id>) -> (u32, u32) {
+    if let Some(id) = owner
+        && let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id)
+    {
+        let (_, height, hz) = capabilities::effective_display(env, d.parameters);
+        return (height, hz);
+    }
+    let (_, height, hz) = (env.ext.get::<State>().provider.display)(env.ext);
+    (height, hz)
+}
+
+pub(super) fn raster_status(
+    env: &mut Env<'_>,
+    owner: Option<Id>,
+    output: GuestPtr<[u32; 2]>,
+) -> Outcome {
     let provider = env.ext.get::<State>().provider;
-    let (_, height, hz) = (provider.display)(env.ext);
+    let (height, hz) = raster_display(env, owner);
     let vsync = (provider.vsync)(env.ext);
     let now = env.sys.clock.now_us();
     let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
@@ -200,7 +215,7 @@ pub(super) fn raster_status(env: &mut Env<'_>, output: GuestPtr<[u32; 2]>) -> Ou
             return Outcome::Return(output.write(env.cpu, [1, 0]).map_or(INVALID, |()| 0));
         }
         let provider = env.ext.get::<State>().provider;
-        let (_, height, hz) = (provider.display)(env.ext);
+        let (height, hz) = raster_display(env, owner);
         let vsync = (provider.vsync)(env.ext);
         let (blank, line) = crate::pacing::scanline(height, hz, now, vsync);
         if blank {
@@ -652,7 +667,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
             let out = GuestPtr::new(env.arg(0));
-            raster_status(env, out)
+            raster_status(env, None, out)
         });
         registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
             Outcome::ExitProcess(0)
@@ -722,7 +737,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.add("test", "raster", Conv::Stdcall { argc: 1 }, |env| {
             let out = GuestPtr::new(env.arg(0));
-            raster_status(env, out)
+            raster_status(env, None, out)
         });
         registry.add("test", "done", Conv::Stdcall { argc: 0 }, |_| {
             Outcome::ExitProcess(0)

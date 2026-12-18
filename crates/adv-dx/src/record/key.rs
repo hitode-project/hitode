@@ -1,10 +1,12 @@
 use adv_device::surface::Rect;
 use std::hash::{Hash, Hasher};
+use std::mem::MaybeUninit;
 
 /// Small stack-buffered XXH3-128 hasher that avoids initializing the 576-byte
-/// streaming `Xxh3` state for the common <=128-byte keys in recording/damage.
+/// streaming `Xxh3` state or zero-initializing its inline buffer for the common
+/// <=256-byte keys in recording/damage.
 pub(crate) struct SmallXxh3 {
-    buf: [u8; 128],
+    buf: [MaybeUninit<u8>; 256],
     len: usize,
     stream: Option<Box<xxhash_rust::xxh3::Xxh3>>,
 }
@@ -13,17 +15,24 @@ impl SmallXxh3 {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            buf: [0; 128],
+            buf: [MaybeUninit::uninit(); 256],
             len: 0,
             stream: None,
         }
     }
 
     #[inline]
+    fn buffered(&self) -> &[u8] {
+        // SAFETY: `self.buf[..self.len]` is initialized by `Hasher::write`
+        // before `self.len` is advanced.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    #[inline]
     pub(crate) fn digest128(self) -> u128 {
         match self.stream {
             Some(stream) => stream.digest128(),
-            None => xxhash_rust::xxh3::xxh3_128(&self.buf[..self.len]),
+            None => xxhash_rust::xxh3::xxh3_128(self.buffered()),
         }
     }
 }
@@ -33,7 +42,7 @@ impl Hasher for SmallXxh3 {
     fn finish(&self) -> u64 {
         match &self.stream {
             Some(stream) => stream.digest(),
-            None => xxhash_rust::xxh3::xxh3_64(&self.buf[..self.len]),
+            None => xxhash_rust::xxh3::xxh3_64(self.buffered()),
         }
     }
 
@@ -45,11 +54,19 @@ impl Hasher for SmallXxh3 {
         }
         let end = self.len + bytes.len();
         if end <= self.buf.len() {
-            self.buf[self.len..end].copy_from_slice(bytes);
+            // SAFETY: `end <= self.buf.len()`, `bytes` is non-overlapping with
+            // `self.buf`, and `self.len` is updated immediately after the copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.buf.as_mut_ptr().add(self.len).cast::<u8>(),
+                    bytes.len(),
+                );
+            }
             self.len = end;
         } else {
             let mut stream = Box::new(xxhash_rust::xxh3::Xxh3::new());
-            stream.update(&self.buf[..self.len]);
+            stream.update(self.buffered());
             stream.update(bytes);
             self.stream = Some(stream);
         }
@@ -83,8 +100,10 @@ mod tests {
             hash((1u128, (2u32, 3u32, 4u32, 5u32), 7u8)),
             streaming_hash((1u128, (2u32, 3u32, 4u32, 5u32), 7u8))
         );
-        let exact = [0x5Au8; 128];
-        assert_eq!(hash(&exact[..]), streaming_hash(&exact[..]));
+        let exact_128 = [0x5Au8; 128];
+        assert_eq!(hash(&exact_128[..]), streaming_hash(&exact_128[..]));
+        let exact_256 = [0x3Cu8; 256];
+        assert_eq!(hash(&exact_256[..]), streaming_hash(&exact_256[..]));
         let spilled = [0xA5u8; 300];
         assert_eq!(hash(&spilled[..]), streaming_hash(&spilled[..]));
     }

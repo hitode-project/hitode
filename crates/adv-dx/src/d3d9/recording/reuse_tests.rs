@@ -371,12 +371,12 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
             clear(&mut f, 0xff000000);
             for &n in sequence {
                 f.okay("IDirect3DStateBlock9::Capture", &[block]);
-                let fingerprints = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints;
+                let fingerprints = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints();
                 f.okay("IDirect3DDevice9::SetRenderState", &[d, 22, 1]);
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 2]);
                 f.okay("IDirect3DStateBlock9::Apply", &[block]);
                 assert_eq!(
-                    device(&env(&mut f), d).unwrap().hot.borrow().fingerprints,
+                    device(&env(&mut f), d).unwrap().hot.borrow().fingerprints(),
                     fingerprints
                 );
                 f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 5, 1]);
@@ -763,4 +763,172 @@ fn mixed_target_rests_churning_up_bucket_while_steady_draws_keep_reusing() {
         "steady particles should resume full reuse: {reused_per_frame:?}"
     );
     assert_eq!(*rested_per_frame.last().unwrap(), 0);
+}
+
+// spec: GFX-REC-11
+#[test]
+fn fast_path_retains_more_than_256_distinct_states_without_thrashing() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let count = 300u32;
+    let vertex =
+        |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0u32, 1f32.to_bits(), color];
+    let addr = f.packet([[0u32; 5]; 3]);
+    let mut fast_per_frame = Vec::new();
+    // Frames 0..2 trigger whole-target rest; frame 3 warms the fast cache with
+    // 300 states; frames 4..5 re-probe reuse and rest again on frame 6.
+    for frame_idx in 0..7u32 {
+        let before = f.m.ext.get::<State>().frames;
+        let offset = (frame_idx % 7) as f32;
+        let tri = [
+            vertex(1. + offset, 1., 0xff000000 | (frame_idx + 1)),
+            vertex(4. + offset, 1., 0xff000000 | (frame_idx + 1)),
+            vertex(1. + offset, 4., 0xff000000 | (frame_idx + 1)),
+        ];
+        f.m.cpu.write(addr, bytemuck::cast_slice(&tri)).unwrap();
+        clear(&mut f, 0xff000000);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+        for i in 0..count {
+            // Distinct TEXTUREFACTOR values give 300 unique fast-path state keys per frame.
+            f.okay(
+                "IDirect3DDevice9::SetRenderState",
+                &[d, 60, 0xff00_0000 | i],
+            );
+            f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(&mut f);
+        let after = f.m.ext.get::<State>().frames;
+        fast_per_frame.push(after.fast_path_draws - before.fast_path_draws);
+    }
+    assert_eq!(
+        *fast_per_frame.last().unwrap(),
+        u64::from(count),
+        "rested target with 300 distinct states should hit fast path without thrashing: {fast_per_frame:?}"
+    );
+}
+
+// spec: GFX-REC-2, GFX-REC-11
+#[test]
+fn unlit_draws_ignore_material_and_light_changes_for_draw_keys_and_reuse() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    f.okay("IDirect3DDevice9::SetRenderState", &[d, 137, 0]); // D3DRS_LIGHTING = FALSE
+    let vertex =
+        |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0u32, 1f32.to_bits(), color];
+    let addr = f.packet([
+        vertex(1., 1., 0xff00ff00),
+        vertex(5., 1., 0xff00ff00),
+        vertex(1., 5., 0xff00ff00),
+    ]);
+    let mat_a = f.packet([
+        1f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 4.,
+    ]);
+    let mat_b = f.packet([
+        0f32, 1., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 8.,
+    ]);
+    let block_out = f.packet(0u32);
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_a]);
+    f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, block_out]);
+    let block = f.m.cpu.read_u32(block_out).unwrap();
+    let unlit_key_a = draw_key(&env(&mut f), d);
+    let fp_a = device(&env(&mut f), d).unwrap().hot.borrow().fingerprints();
+
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+
+    // Changing Material while lighting is disabled must preserve draw_key and reuse
+    // while still changing StateBlock fingerprints so Apply restores Material.
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_b]);
+    assert_eq!(draw_key(&env(&mut f), d), unlit_key_a);
+    assert_ne!(
+        device(&env(&mut f), d).unwrap().hot.borrow().fingerprints()[0],
+        fp_a[0]
+    );
+    let before = f.m.ext.get::<State>().frames;
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 4, 1, addr, 20]);
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+    let after = f.m.ext.get::<State>().frames;
+    assert_eq!(after.reused_draws - before.reused_draws, 1);
+
+    // StateBlock::Apply must still detect the material change and restore mat_a.
+    f.okay("IDirect3DStateBlock9::Apply", &[block]);
+    assert_eq!(
+        device(&env(&mut f), d).unwrap().hot.borrow().fingerprints()[0],
+        fp_a[0]
+    );
+    f.okay("IDirect3DStateBlock9::Release", &[block]);
+
+    // When lighting is enabled, Material changes MUST change draw_key.
+    f.okay("IDirect3DDevice9::SetRenderState", &[d, 137, 1]);
+    let lit_key_a = draw_key(&env(&mut f), d);
+    f.okay("IDirect3DDevice9::SetMaterial", &[d, mat_b]);
+    assert_ne!(draw_key(&env(&mut f), d), lit_key_a);
+}
+
+// spec: GFX-REC-11
+#[test]
+fn fast_path_skips_oversized_triangle_fan_while_caching_small_fans() {
+    let mut f = fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let vertex =
+        |x: f32, y: f32, color: u32| [x.to_bits(), y.to_bits(), 0u32, 1f32.to_bits(), color];
+    // 3000-triangle fan expands to 9000 u32 indices (~36 KiB) plus serialized suffix (~36 KiB),
+    // exceeding MAX_ENTRY_BYTES (64 KiB). A 2-triangle fan stays well under budget.
+    let big_primitives = 3000u32;
+    let big_vertices: Vec<[u32; 5]> = (0..big_primitives + 2)
+        .map(|i| vertex(1. + (i % 8) as f32, 1. + ((i / 8) % 8) as f32, 0xff204060))
+        .collect();
+    let big_addr = alloc(&mut env(&mut f), (big_vertices.len() * 20) as u32).unwrap();
+    f.m.cpu
+        .write(big_addr, bytemuck::cast_slice(&big_vertices))
+        .unwrap();
+    let small_addr = f.packet([[0u32; 5]; 4]);
+    let mut fast_per_frame = Vec::new();
+    for frame_idx in 0..7u32 {
+        let before = f.m.ext.get::<State>().frames;
+        let color = 0xff00_0000 | (frame_idx + 1);
+        let small = [
+            vertex(1., 1., color),
+            vertex(5., 1., color),
+            vertex(5., 5., color),
+            vertex(1., 5., color),
+        ];
+        f.m.cpu
+            .write(small_addr, bytemuck::cast_slice(&small))
+            .unwrap();
+        f.m.cpu
+            .write(big_addr, bytemuck::cast_slice(&[vertex(1., 1., color)]))
+            .unwrap();
+        clear(&mut f, 0xff000000);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+        // D3DPT_TRIANGLEFAN = 6
+        f.okay(
+            "IDirect3DDevice9::DrawPrimitiveUP",
+            &[d, 6, big_primitives, big_addr, 20],
+        );
+        f.okay(
+            "IDirect3DDevice9::DrawPrimitiveUP",
+            &[d, 6, 2, small_addr, 20],
+        );
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(&mut f);
+        let after = f.m.ext.get::<State>().frames;
+        fast_per_frame.push(after.fast_path_draws - before.fast_path_draws);
+    }
+    // Only the small fan enters and hits the fast cache; the oversized fan stays out of it.
+    assert_eq!(
+        *fast_per_frame.last().unwrap(),
+        1,
+        "only the small triangle fan should hit fast cache: {fast_per_frame:?}"
+    );
 }

@@ -104,7 +104,7 @@ pub(in crate::d3d9) struct HotStateBlock {
 }
 impl HotStateBlock {
     pub(in crate::d3d9) fn current(&self, d: &super::super::HotDevice) -> bool {
-        (0..15).all(|c| self.classes & (1 << c) == 0 || self.fingerprints[c] == d.fingerprints[c])
+        (0..15).all(|c| self.classes & (1 << c) == 0 || self.fingerprints[c] == d.fingerprint(c))
     }
 }
 pub(in crate::d3d9) struct StateBlock {
@@ -127,9 +127,10 @@ impl StateBlock {
         let mut fixed = snapshot.fixed.members.clone();
         let fingerprints = self.hot.borrow().fingerprints;
         let classes = self.hot.borrow().classes;
-        let changed = |class| fingerprints[class] != d.fingerprints[class];
+        let changed =
+            |class| classes & (1u16 << class) != 0 && fingerprints[class] != d.fingerprint(class);
         // Classes without members never transfer, so they stay clean.
-        m.dirty = (0..15).fold(0, |bits, c| bits | (u16::from(changed(c)) << c)) & classes;
+        m.dirty = (0..15).fold(0, |bits, c| bits | (u16::from(changed(c)) << c));
         fixed.retain_classes(m.dirty);
         m.declaration &= changed(7);
         m.vertex &= changed(8);
@@ -580,7 +581,11 @@ pub(in crate::d3d9) fn create(
     if !retain_snapshot(env, &snapshot) {
         return OUT_OF_MEMORY;
     }
-    let fingerprints = device(env, this.addr()).unwrap().hot.borrow().fingerprints;
+    let fingerprints = device(env, this.addr())
+        .unwrap()
+        .hot
+        .borrow()
+        .fingerprints();
     make(env, id, snapshot, output, fingerprints)
 }
 #[win32(d3d9,name="IDirect3DDevice9::BeginStateBlock",level=state)]
@@ -655,7 +660,7 @@ pub(in crate::d3d9) fn capture(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
         if b.current(&hot) {
             (true, (Mask::default(), Members::default()), [0; 15])
         } else {
-            (false, b.members(&hot), hot.fingerprints)
+            (false, b.members(&hot), hot.fingerprints())
         }
     };
     if unchanged {
@@ -741,7 +746,7 @@ pub(in crate::d3d9) fn apply(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
         if b.current(&hot) {
             (true, (Mask::default(), Members::default()), [0; 15])
         } else {
-            (false, b.members(&hot), hot.fingerprints)
+            (false, b.members(&hot), hot.fingerprints())
         }
     };
     if unchanged {
@@ -793,7 +798,7 @@ pub(in crate::d3d9) fn apply(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
             }
         }
         hot.refresh(u32::from(mask.dirty));
-        hot.fingerprints
+        hot.fingerprints()
     };
     if mask.dirty & ((1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12)) != 0 {
         super::super::sync_hot_bindings(env, id, u32::from(mask.dirty));
@@ -1104,7 +1109,7 @@ mod tests {
         assert_eq!(Rc::as_ptr(b.snapshot.as_ref().unwrap()), saved);
         assert_eq!(
             b.hot.borrow().fingerprints,
-            device(&env, pointer).unwrap().hot.borrow().fingerprints
+            device(&env, pointer).unwrap().hot.borrow().fingerprints()
         );
         assert_eq!(fixed::set_render(&mut env, this, 14, 1), 0);
         assert_eq!(apply(&mut env, this_block), 0);
@@ -1114,7 +1119,7 @@ mod tests {
                 .hot
                 .borrow()
                 .fingerprints,
-            device(&env, pointer).unwrap().hot.borrow().fingerprints
+            device(&env, pointer).unwrap().hot.borrow().fingerprints()
         );
         assert_eq!(fixed::set_render(&mut env, this, 22, 1), 0);
         assert_eq!(apply(&mut env, this_block), 0);

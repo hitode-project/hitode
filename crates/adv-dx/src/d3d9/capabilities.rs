@@ -38,6 +38,39 @@ fn available(env: &Env<'_>) -> bool {
         .as_ref()
         .is_some_and(|g| g.check().is_ok())
 }
+fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
+    let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
+    crate::ddraw::front::modes::sizes((width, height))
+        .into_iter()
+        .map(|(width, height)| D3DDISPLAYMODE {
+            Width: width,
+            Height: height,
+            RefreshRate: refresh,
+            Format: 22,
+        })
+        .collect()
+}
+/// Effective display mode for a device: exclusive fullscreen uses the active
+/// back-buffer dimensions and the advertised host refresh rate so
+/// GetDisplayMode, GetRasterStatus and Present pacing always agree.
+pub(super) fn effective_display(
+    env: &Env<'_>,
+    parameters: D3DPRESENT_PARAMETERS,
+) -> (u32, u32, u32) {
+    let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
+    if parameters.Windowed == 0
+        && parameters.BackBufferWidth != 0
+        && parameters.BackBufferHeight != 0
+    {
+        (
+            parameters.BackBufferWidth,
+            parameters.BackBufferHeight,
+            refresh,
+        )
+    } else {
+        (width, height, refresh)
+    }
+}
 fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     D3DDISPLAYMODE {
@@ -104,7 +137,10 @@ fn display(
 }
 #[win32(d3d9,name="IDirect3D9::GetAdapterModeCount",level=implement)]
 pub(super) fn mode_count(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32, format: u32) -> u32 {
-    u32::from(factory(env, this.addr(), adapter) && format == 22)
+    if !factory(env, this.addr(), adapter) || format != 22 {
+        return 0;
+    }
+    adapter_modes(env).len() as u32
 }
 #[win32(d3d9,name="IDirect3D9::EnumAdapterModes",level=implement)]
 pub(super) fn mode(
@@ -115,10 +151,13 @@ pub(super) fn mode(
     index: u32,
     output: GuestPtr<D3DDISPLAYMODE>,
 ) -> u32 {
-    if !factory(env, this.addr(), adapter) || format != 22 || index != 0 {
+    if !factory(env, this.addr(), adapter) || format != 22 {
         return INVALID;
     }
-    put(env, output, mode_value(env))
+    let Some(mode) = adapter_modes(env).get(index as usize).copied() else {
+        return INVALID;
+    };
+    put(env, output, mode)
 }
 #[win32(d3d9, name = "IDirect3D9::GetAdapterMonitor", level = implement)]
 fn adapter_monitor(env: &mut Env<'_>, this: GuestPtr<()>, adapter: u32) -> adv_abi::Handle {
@@ -134,10 +173,23 @@ pub(super) fn device_display(
     swap: u32,
     output: GuestPtr<D3DDISPLAYMODE>,
 ) -> u32 {
-    if device(env, this.addr()).is_none() || swap != 0 {
+    let Some(d) = device(env, this.addr()) else {
+        return INVALID;
+    };
+    if swap != 0 {
         return INVALID;
     }
-    put(env, output, mode_value(env))
+    let (width, height, refresh) = effective_display(env, d.parameters);
+    put(
+        env,
+        output,
+        D3DDISPLAYMODE {
+            Width: width,
+            Height: height,
+            RefreshRate: refresh,
+            Format: 22,
+        },
+    )
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceType",level=implement)]
 fn check_type(
@@ -672,6 +724,90 @@ mod tests {
         assert_eq!(
             factory_caps(&mut env, this, 0, 1, GuestPtr::new(0)),
             INVALID
+        );
+    }
+
+    // spec: GFX-CAP-1, WINE-GFX-9
+    #[test]
+    fn adapter_modes_expose_standard_resolutions_and_device_display_follows_fullscreen() {
+        let mut m = super::super::tests::machine();
+        let gpu = Gpu::request(!cfg!(any(target_os = "macos", target_os = "android")))
+            .expect("capability GPU fixture adapter");
+        set_gpu(&mut m.ext, gpu).unwrap();
+        let mut env = Env {
+            context: m.sys.current,
+            cpu: &mut m.cpu,
+            sys: &mut m.sys,
+            ext: &mut m.ext,
+            thunk: 0,
+        };
+        let (pointer, _) = object(
+            &mut env,
+            "IDirect3D9",
+            IID_FACTORY,
+            Payload::Factory(Dialect::D3D9),
+        )
+        .unwrap();
+        let this = GuestPtr::new(pointer);
+        let count = mode_count(&mut env, this, 0, 22);
+        assert!(count >= 7, "expected standard mode catalog, got {count}");
+        assert_eq!(mode_count(&mut env, this, 0, 21), 0);
+        let out = GuestPtr::<D3DDISPLAYMODE>::new(alloc(&mut env, 64).unwrap());
+        let mut sizes = Vec::new();
+        for index in 0..count {
+            assert_eq!(mode(&mut env, this, 0, 22, index, out), 0);
+            let item = out.read(env.cpu).unwrap();
+            assert_eq!((item.Format, item.RefreshRate), (22, 60));
+            sizes.push((item.Width, item.Height));
+        }
+        assert!(sizes.contains(&(1280, 720)));
+        assert!(sizes.contains(&(1600, 900)));
+        assert!(sizes.contains(&(1920, 1080)));
+        assert_eq!(mode(&mut env, this, 0, 22, count, out), INVALID);
+
+        let (dev_ptr, dev_id, _, _) = super::super::tests::setup(&mut env);
+        if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, dev_id) {
+            d.parameters.Windowed = 1;
+        }
+        assert_eq!(device_display(&mut env, GuestPtr::new(dev_ptr), 0, out), 0);
+        let windowed = out.read(env.cpu).unwrap();
+        assert_eq!((windowed.Width, windowed.Height), (16, 12));
+
+        if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, dev_id) {
+            d.parameters.Windowed = 0;
+            d.parameters.BackBufferWidth = 1600;
+            d.parameters.BackBufferHeight = 900;
+            // Unsupported fullscreen refresh requests must fall back to the
+            // advertised host refresh rate rather than drifting from pacing.
+            d.parameters.FullScreen_RefreshRateInHz = 75;
+        }
+        assert_eq!(device_display(&mut env, GuestPtr::new(dev_ptr), 0, out), 0);
+        let fullscreen = out.read(env.cpu).unwrap();
+        assert_eq!(
+            (
+                fullscreen.Width,
+                fullscreen.Height,
+                fullscreen.RefreshRate,
+                fullscreen.Format
+            ),
+            (1600, 900, 60, 22)
+        );
+
+        // GetRasterStatus must use the active fullscreen height rather than a
+        // larger desktop height.
+        env.ext.get_mut::<State>().provider.display = |_| (2560, 1440, 60);
+        let now = env.sys.clock.now_us();
+        env.sys.clock.advance_to(now + 12_000); // ~72% through a 16.67 ms 60 Hz frame
+        let raster_out = GuestPtr::<[u32; 2]>::new(alloc(&mut env, 16).unwrap());
+        assert!(matches!(
+            super::super::raster_status(&mut env, GuestPtr::new(dev_ptr), 0, raster_out),
+            Outcome::Return(0)
+        ));
+        let [in_vblank, scanline] = raster_out.read(env.cpu).unwrap();
+        assert_eq!(in_vblank, 0);
+        assert!(
+            scanline < 900,
+            "fullscreen 1600x900 scanline must stay below 900, got {scanline}"
         );
     }
 }

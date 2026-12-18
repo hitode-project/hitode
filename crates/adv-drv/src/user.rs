@@ -523,13 +523,14 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
         Some((
             export("CreateWindowExW")?,
             export("SetWindowPos")?,
+            export("SetCursorPos")?,
             export("GetMessageW")?,
             export("DispatchMessageW")?,
         ))
     })();
     let set_event = module_base(env.cpu, env.sys.peb, "ntdll.dll")
         .and_then(|base| module_export(env.cpu, base, "NtSetEvent"));
-    let (Some((create, position, get, dispatch)), Some(set_event), Ok(measure)) =
+    let (Some((create, position, set_cursor, get, dispatch)), Some(set_event), Ok(measure)) =
         (exports, set_event, win32u(env, "NtUserCallTwoParam"))
     else {
         return Outcome::Fail(format!(
@@ -570,15 +571,23 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
                         height,
                         SWP_SHOWWINDOW | SWP_NOACTIVATE,
                     ];
-                    Outcome::call(position, args, move |env, _| {
-                        if let Some((lock, owner)) = loan
-                            && let Err(error) =
-                                env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
-                        {
-                            return Outcome::Fail(format!("{MODULE}: {error}"));
-                        }
-                        Outcome::call(set_event, [event, 0], move |_, _| {
-                            dispatch_messages(scratch, get, dispatch)
+                    Outcome::call(position, args, move |_, _| {
+                        // Start the pointer at the desktop center as Windows does,
+                        // never at (0, 0) where fullscreen top-edge bars auto-open.
+                        let center = [
+                            (left + (width / 2) as i32) as u32,
+                            (top + (height / 2) as i32) as u32,
+                        ];
+                        Outcome::call(set_cursor, center, move |env, _| {
+                            if let Some((lock, owner)) = loan
+                                && let Err(error) =
+                                    env.cpu.write_u32(lock + CRITICAL_SECTION_OWNER, owner)
+                            {
+                                return Outcome::Fail(format!("{MODULE}: {error}"));
+                            }
+                            Outcome::call(set_event, [event, 0], move |_, _| {
+                                dispatch_messages(scratch, get, dispatch)
+                            })
                         })
                     })
                 },

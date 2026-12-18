@@ -11,22 +11,19 @@ pub(super) struct Copy {
 impl Copy {
     /// The window rectangle the copy writes and the back buffer one it reads.
     pub(super) fn rects(self) -> Option<(Rect, Rect)> {
-        self.transfer.map(|t| {
-            let destination = Rect {
-                x: t.x,
-                y: t.y,
-                ..t.source
-            };
-            (destination, t.source)
-        })
+        self.transfer.map(|t| (t.destination, t.source))
     }
 
     pub(super) fn key(self) -> u128 {
         super::recording::hash((
             self.width,
             self.height,
-            self.transfer
-                .map(|t| (super::recording::rect(t.source), t.x, t.y)),
+            self.transfer.map(|t| {
+                (
+                    super::recording::rect(t.source),
+                    super::recording::rect(t.destination),
+                )
+            }),
         ))
     }
 
@@ -44,24 +41,36 @@ impl Copy {
         let Some(t) = self.transfer else {
             return damage;
         };
+        if (t.source.w, t.source.h) != (t.destination.w, t.destination.h) {
+            let unchanged =
+                comparable && previous.transfer == Some(t) && delta.is_some_and(|d| d.is_empty());
+            if !unchanged {
+                damage.add(t.destination.into());
+            }
+            return damage;
+        }
         let map = |r: Rect| Rect {
-            x: t.x + (r.x - t.source.x),
-            y: t.y + (r.y - t.source.y),
+            x: t.destination.x + (r.x - t.source.x),
+            y: t.destination.y + (r.y - t.source.y),
             ..r
         };
         let offset = |t: Transfer| {
             (
-                i64::from(t.x) - i64::from(t.source.x),
-                i64::from(t.y) - i64::from(t.source.y),
+                i64::from(t.destination.x) - i64::from(t.source.x),
+                i64::from(t.destination.y) - i64::from(t.source.y),
             )
         };
         let overlap = previous
             .transfer
-            .filter(|p| comparable && offset(*p) == offset(t))
+            .filter(|p| {
+                comparable
+                    && (p.source.w, p.source.h) == (p.destination.w, p.destination.h)
+                    && offset(*p) == offset(t)
+            })
             .map(|p| t.source.clipped(p.source))
             .filter(|r| !r.empty());
         let Some(o) = overlap else {
-            damage.add(map(t.source).into());
+            damage.add(t.destination.into());
             return damage;
         };
         let s = t.source;
@@ -102,8 +111,7 @@ impl Copy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Transfer {
     source: Rect,
-    x: u32,
-    y: u32,
+    destination: Rect,
 }
 
 fn dirty_region(env: &Env<'_>, dirty: GuestPtr<()>) -> Result<(), u32> {
@@ -194,38 +202,109 @@ pub(super) fn validate(
     let destination = destination.unwrap_or_else(|| bounds(width, height));
     let source_width = i64::from(source.right) - i64::from(source.left);
     let source_height = i64::from(source.bottom) - i64::from(source.top);
-    if source_width != i64::from(destination.right) - i64::from(destination.left)
-        || source_height != i64::from(destination.bottom) - i64::from(destination.top)
-    {
-        adv_abi::warn_unavailable(
-            env,
-            "IDirect3DDevice9::Present",
-            "presentation with rectangle stretching is unavailable",
+    let dest_width = i64::from(destination.right) - i64::from(destination.left);
+    let dest_height = i64::from(destination.bottom) - i64::from(destination.top);
+    let transfer = if source_width == dest_width && source_height == dest_height {
+        // Equal-size rectangles are a translation. Clip both rectangles together,
+        // retaining the original source/destination pixel correspondence.
+        let dx = i64::from(destination.left) - i64::from(source.left);
+        let dy = i64::from(destination.top) - i64::from(source.top);
+        let left = i64::from(source.left).max(0).max(-dx);
+        let top = i64::from(source.top).max(0).max(-dy);
+        let right = i64::from(source.right)
+            .min(i64::from(parameters.BackBufferWidth))
+            .min(i64::from(width) - dx);
+        let bottom = i64::from(source.bottom)
+            .min(i64::from(parameters.BackBufferHeight))
+            .min(i64::from(height) - dy);
+        (left < right && top < bottom).then(|| {
+            let rect = Rect {
+                x: left as u32,
+                y: top as u32,
+                w: (right - left) as u32,
+                h: (bottom - top) as u32,
+            };
+            Transfer {
+                source: rect,
+                destination: Rect {
+                    x: (left + dx) as u32,
+                    y: (top + dy) as u32,
+                    ..rect
+                },
+            }
+        })
+    } else {
+        // Check whether the stretched mapping intersects both the back buffer
+        // and the destination window using exact i128 rational coordinates
+        // (scaled by `sw > 0`) so extreme i32 RECT spans cannot overflow or
+        // round away narrow overlaps.
+        let axis_visible =
+            |s0: i128, s1: i128, s_max: i128, d0: i128, d1: i128, d_max: i128| -> bool {
+                let s_lo = s0.max(0);
+                let s_hi = s1.min(s_max);
+                let d_lo = d0.max(0);
+                let d_hi = d1.min(d_max);
+                if s_lo >= s_hi || d_lo >= d_hi {
+                    return false;
+                }
+                let sw = s1 - s0;
+                let dw = d1 - d0;
+                let mapped_lo = d0 * sw + (s_lo - s0) * dw;
+                let mapped_hi = d0 * sw + (s_hi - s0) * dw;
+                mapped_lo.max(d_lo * sw) < mapped_hi.min(d_hi * sw)
+            };
+        let visible = axis_visible(
+            i128::from(source.left),
+            i128::from(source.right),
+            i128::from(parameters.BackBufferWidth),
+            i128::from(destination.left),
+            i128::from(destination.right),
+            i128::from(width),
+        ) && axis_visible(
+            i128::from(source.top),
+            i128::from(source.bottom),
+            i128::from(parameters.BackBufferHeight),
+            i128::from(destination.top),
+            i128::from(destination.bottom),
+            i128::from(height),
         );
-        return Err(UNAVAILABLE);
-    }
-    // Equal-size rectangles are a translation. Clip both rectangles together,
-    // retaining the original source/destination pixel correspondence.
-    let dx = i64::from(destination.left) - i64::from(source.left);
-    let dy = i64::from(destination.top) - i64::from(source.top);
-    let left = i64::from(source.left).max(0).max(-dx);
-    let top = i64::from(source.top).max(0).max(-dy);
-    let right = i64::from(source.right)
-        .min(i64::from(parameters.BackBufferWidth))
-        .min(i64::from(width) - dx);
-    let bottom = i64::from(source.bottom)
-        .min(i64::from(parameters.BackBufferHeight))
-        .min(i64::from(height) - dy);
-    let transfer = (left < right && top < bottom).then(|| Transfer {
-        source: Rect {
-            x: left as u32,
-            y: top as u32,
-            w: (right - left) as u32,
-            h: (bottom - top) as u32,
-        },
-        x: (left + dx) as u32,
-        y: (top + dy) as u32,
-    });
+        if !visible {
+            None
+        } else if source.left == 0
+            && source.top == 0
+            && i64::from(source.right) == i64::from(parameters.BackBufferWidth)
+            && i64::from(source.bottom) == i64::from(parameters.BackBufferHeight)
+            && destination.left >= 0
+            && destination.top >= 0
+            && i64::from(destination.right) <= i64::from(width)
+            && i64::from(destination.bottom) <= i64::from(height)
+        {
+            // Stretched gpu.blit maps the entire source onto destination without
+            // a separate clip rect, so only unclipped full-source stretches can
+            // preserve the exact sampling ratio.
+            Some(Transfer {
+                source: Rect {
+                    x: 0,
+                    y: 0,
+                    w: parameters.BackBufferWidth,
+                    h: parameters.BackBufferHeight,
+                },
+                destination: Rect {
+                    x: destination.left as u32,
+                    y: destination.top as u32,
+                    w: dest_width as u32,
+                    h: dest_height as u32,
+                },
+            })
+        } else {
+            adv_abi::warn_unavailable(
+                env,
+                "IDirect3DDevice9::Present",
+                "presentation with partial-source or clipped rectangle stretching is unavailable",
+            );
+            return Err(UNAVAILABLE);
+        }
+    };
     // RGNDATA is an optimization hint. D3D9 explicitly allows copying the whole
     // source rectangle instead of only the hinted pixels.
     Ok(Some(Copy {
@@ -348,21 +427,27 @@ pub(super) fn execute(
         (front, target)
     };
     if let Some(transfer) = copy.transfer {
-        if let Some(damage) = damage
+        if (transfer.source.w, transfer.source.h)
+            != (transfer.destination.w, transfer.destination.h)
+        {
+            gpu.blit(
+                &source.image,
+                transfer.source,
+                &target.image,
+                transfer.destination,
+                adv_device::gpu::Filter::Linear,
+            )?;
+        } else if let Some(damage) = damage
             .as_ref()
             .filter(|d| !env.ext.get::<State>().verify_frames && !d.is_whole())
         {
-            let destination = Rect {
-                x: transfer.x,
-                y: transfer.y,
-                ..transfer.source
-            };
+            let destination = transfer.destination;
             for part in damage.parts(8) {
                 let part = Rect::from(part).clipped(destination);
                 if !part.empty() {
                     let read = Rect {
-                        x: transfer.source.x + (part.x - transfer.x),
-                        y: transfer.source.y + (part.y - transfer.y),
+                        x: transfer.source.x + (part.x - destination.x),
+                        y: transfer.source.y + (part.y - destination.y),
                         ..part
                     };
                     gpu.copy(&source.image, read, &target.image, part.x, part.y)?;
@@ -373,8 +458,8 @@ pub(super) fn execute(
                 &source.image,
                 transfer.source,
                 &target.image,
-                transfer.x,
-                transfer.y,
+                transfer.destination.x,
+                transfer.destination.y,
             )?;
         }
     }

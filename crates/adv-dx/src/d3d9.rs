@@ -2170,10 +2170,11 @@ fn present(
                 && env.sys.has_frame_pacer()
                 && !env.sys.frame_pacer_input_held()
                 && !(provider.fast_forward)(env.ext);
+            let (_, _, refresh) = capabilities::effective_display(env, parameters);
             if cap_immediate {
                 match pacing::immediate_slot(
                     env.sys.clock.now_us(),
-                    (provider.display)(env.ext).2,
+                    refresh,
                     (provider.vsync)(env.ext),
                     previous,
                 ) {
@@ -2184,10 +2185,11 @@ fn present(
                 (None, None)
             }
         } else {
+            let (_, _, refresh) = capabilities::effective_display(env, parameters);
             match pacing::deadline(
                 env.sys.clock.now_us(),
                 parameters.PresentationInterval,
-                (provider.display)(env.ext).2,
+                refresh,
                 occluded,
                 (provider.vsync)(env.ext),
                 previous,
@@ -2278,7 +2280,8 @@ pub(super) fn raster_status(
         );
         return Outcome::Return(UNAVAILABLE);
     }
-    pacing::raster_status(env, output)
+    let owner = com(env).identity::<Payload>(&env.sys.objects, this.addr());
+    pacing::raster_status(env, owner, output)
 }
 #[win32(d3d9, name = "IDirect3DDevice9::ValidateDevice", level = implement)]
 fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>) -> u32 {

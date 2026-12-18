@@ -5,17 +5,19 @@
 use super::shaders::ConstantKind;
 use super::*;
 use crate::shader::Stage;
-use adv_abi::types::D3DVIEWPORT9;
+use adv_abi::types::{D3DSURFACE_DESC, D3DVIEWPORT9};
 use adv_cpu::body;
 use adv_cpu::body::{EAX, Input, Mem, Ret, Stop};
 use rustc_hash::FxHashMap;
-use std::cell::{RefCell, RefMut};
+use smallvec::SmallVec;
+use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 
 #[derive(Default)]
 pub(super) struct SharedD3D9 {
     devices: Vec<(u32, Rc<RefCell<HotDevice>>)>,
     state_blocks: FxHashMap<u32, Rc<RefCell<shaders::stateblocks::HotStateBlock>>>,
+    texture_descs: FxHashMap<u32, SmallVec<[D3DSURFACE_DESC; 1]>>,
 }
 
 impl SharedD3D9 {
@@ -41,6 +43,12 @@ impl SharedD3D9 {
     pub(super) fn remove_state_block(&mut self, pointer: u32) {
         self.state_blocks.remove(&pointer);
     }
+    pub(super) fn register_texture(&mut self, pointer: u32, descs: SmallVec<[D3DSURFACE_DESC; 1]>) {
+        self.texture_descs.insert(pointer, descs);
+    }
+    pub(super) fn remove_texture(&mut self, pointer: u32) {
+        self.texture_descs.remove(&pointer);
+    }
     fn device(&self, pointer: u32) -> Option<&Rc<RefCell<HotDevice>>> {
         self.devices
             .iter()
@@ -53,6 +61,11 @@ impl SharedD3D9 {
     ) -> Option<&Rc<RefCell<shaders::stateblocks::HotStateBlock>>> {
         self.state_blocks.get(&pointer)
     }
+    fn texture_desc(&self, pointer: u32, level: u32) -> Option<Option<D3DSURFACE_DESC>> {
+        self.texture_descs
+            .get(&pointer)
+            .map(|levels| levels.get(level as usize).copied())
+    }
 }
 
 pub(super) struct HotDevice {
@@ -64,7 +77,8 @@ pub(super) struct HotDevice {
     pub(super) texture: Option<Id>,
     pub(super) versions: [u64; 15],
     pub(super) target_version: u64,
-    pub(super) fingerprints: [u128; 15],
+    fingerprints: [Cell<u128>; 15],
+    dirty_fingerprints: Cell<u32>,
     pub(super) draw_key: std::cell::Cell<Option<(recording::DrawStateIdentity, u128)>>,
     pub(super) target_size: Option<(u32, u32)>,
     pub(super) recording: bool,
@@ -93,7 +107,8 @@ impl HotDevice {
             texture: None,
             versions: [0; 15],
             target_version: 0,
-            fingerprints: [0; 15],
+            fingerprints: std::array::from_fn(|_| Cell::new(0)),
+            dirty_fingerprints: Cell::new(0),
             draw_key: Default::default(),
             target_size: None,
             recording: false,
@@ -130,19 +145,34 @@ impl HotDevice {
             _ => unreachable!(),
         }
     }
+    pub(super) fn fingerprint(&self, class: usize) -> u128 {
+        let bit = 1u32 << class;
+        let dirty = self.dirty_fingerprints.get();
+        if dirty & bit != 0 {
+            let key = self.class_key(class);
+            self.fingerprints[class].set(key);
+            self.dirty_fingerprints.set(dirty & !bit);
+            key
+        } else {
+            self.fingerprints[class].get()
+        }
+    }
+    pub(super) fn fingerprints(&self) -> [u128; 15] {
+        std::array::from_fn(|class| self.fingerprint(class))
+    }
     pub(super) fn touch(&mut self, class: usize) {
         self.versions[class] += 1;
-        self.fingerprints[class] = self.class_key(class);
+        self.dirty_fingerprints
+            .set(self.dirty_fingerprints.get() | (1u32 << class));
     }
     pub(super) fn refresh_all(&mut self) {
-        self.fingerprints = std::array::from_fn(|class| self.class_key(class));
+        self.dirty_fingerprints
+            .set((1u32 << self.fingerprints.len()) - 1);
     }
     pub(super) fn refresh(&mut self, dirty: u32) {
-        for class in 0..self.fingerprints.len() {
-            if dirty & (1 << class) != 0 {
-                self.fingerprints[class] = self.class_key(class);
-            }
-        }
+        let mask = (1u32 << self.fingerprints.len()) - 1;
+        self.dirty_fingerprints
+            .set(self.dirty_fingerprints.get() | (dirty & mask));
     }
     pub(super) fn clear_texture_clean(&mut self, pointer: u32) {
         for (slot, &bound) in self.texture_ptrs.iter().enumerate() {
@@ -938,6 +968,48 @@ fn stateblock_apply<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
     state_block_body(mem, args, true)
 }
 
+body!(pub(super) SET_NPATCH_MODE = set_npatch_mode, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 8);
+fn set_npatch_mode<M: Mem>(mem: &mut M, [this, segments, ..]: [u32; 7]) -> Result<Ret, Stop> {
+    with_device(mem, this, |_| {
+        Ok(if f32::from_bits(segments) != 0.0 {
+            UNAVAILABLE.into()
+        } else {
+            0u32.into()
+        })
+    })
+}
+
+body!(pub(super) GET_LEVEL_DESC = get_level_desc, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
+fn get_level_desc<M: Mem>(mem: &mut M, [this, level, output, ..]: [u32; 7]) -> Result<Ret, Stop> {
+    const _: () = assert!(std::mem::size_of::<D3DSURFACE_DESC>() == 32);
+    let desc = {
+        let shared = shared(mem)?.borrow();
+        match shared.texture_desc(this, level) {
+            Some(Some(desc)) => desc,
+            Some(None) => return Ok(INVALID.into()),
+            None => return Err(Stop::Guest),
+        }
+    };
+    let out = mem.output(output, 32).map_err(|_| Stop::Slow)?;
+    // SAFETY: `mem.output(output, 32)` checked 32 writable bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(out, 32) };
+    let words = [
+        desc.Format,
+        desc.Type as u32,
+        desc.Usage,
+        desc.Pool as u32,
+        desc.MultiSampleType as u32,
+        desc.MultiSampleQuality,
+        desc.Width,
+        desc.Height,
+    ];
+    for (i, w) in words.iter().enumerate() {
+        dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    mem.commit()?;
+    Ok(0u32.into())
+}
+
 pub(super) fn lookup(method: &str) -> Option<adv_cpu::body::DirectBody> {
     Some(match method {
         "IDirect3DDevice9::SetRenderState" => SET_RENDER.direct,
@@ -987,6 +1059,8 @@ pub(super) fn lookup(method: &str) -> Option<adv_cpu::body::DirectBody> {
         "IDirect3DDevice9::EndScene" => END_SCENE.direct,
         "IDirect3DStateBlock9::Capture" => STATEBLOCK_CAPTURE.direct,
         "IDirect3DStateBlock9::Apply" => STATEBLOCK_APPLY.direct,
+        "IDirect3DDevice9::SetNPatchMode" => SET_NPATCH_MODE.direct,
+        "IDirect3DTexture9::GetLevelDesc" => GET_LEVEL_DESC.direct,
         _ => return None,
     })
 }

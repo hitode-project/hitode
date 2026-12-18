@@ -69,9 +69,8 @@ impl StateMap {
         if old == Some(value) {
             return Some(value);
         }
-        let fingerprint = self.fingerprint()
-            ^ old.map_or(0, |v| crate::record::key::hash((key, v)))
-            ^ crate::record::key::hash((key, value));
+        let fingerprint =
+            self.fingerprint() ^ old.map_or(0, |v| entry_hash(key, v)) ^ entry_hash(key, value);
         let contents = self.mutable();
         contents.key = OnceLock::from(fingerprint);
         let index = key as usize;
@@ -128,10 +127,17 @@ impl StateMap {
         key
     }
     fn recompute(&self) -> u128 {
-        self.iter().fold(0, |key, (slot, value)| {
-            key ^ crate::record::key::hash((slot, value))
-        })
+        self.iter()
+            .fold(0, |key, (&slot, &value)| key ^ entry_hash(slot, value))
     }
+}
+
+#[inline]
+fn entry_hash(slot: i32, value: u32) -> u128 {
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&slot.to_ne_bytes());
+    bytes[4..].copy_from_slice(&value.to_ne_bytes());
+    xxhash_rust::xxh3::xxh3_128(&bytes)
 }
 impl Hash for StateMap {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -146,6 +152,10 @@ mod tests {
     // spec: GFX-REC-2, GFX-SHADER-4
     #[test]
     fn captures_share_keys_and_mutations_detach_only_the_changed_category() {
+        assert_eq!(
+            entry_hash(22, 0x8000_0000),
+            crate::record::key::hash((22i32, 0x8000_0000u32))
+        );
         let mut state = StateMap::from(BTreeMap::from([(1, 0), (2, 0x8000_0000)]));
         let saved = state.capture(BTreeSet::from([1, 2]).into_iter());
         let before = crate::record::key::hash(&saved);
@@ -280,6 +290,7 @@ register_slots!(Render {
     ScissorEnable = 174,
     SlopeDepthBias = 175,
     AntialiasedLine = 176,
+    AdaptiveTessellation = 184,
     TwoSidedStencil = 185,
     BackStencilFail = 186,
     BackStencilDepthFail = 187,

@@ -1615,6 +1615,8 @@ mod fixed_completion {
             (173, 3),
             (175, 0.5f32.to_bits()),
             (176, 1),
+            (184, 0),
+            (15, 0xff),
             (190, 7),
             (191, 3),
             (192, 1),
@@ -1626,6 +1628,7 @@ mod fixed_completion {
             assert_eq!(get_render(&mut e, this, state, out), 0);
             assert_eq!(out.read(e.cpu).unwrap(), value);
         }
+        assert_eq!(set_render(&mut e, this, 184, 1), UNAVAILABLE);
         for state in 198..=205 {
             assert_eq!(get_render(&mut e, this, state, out), 0);
             assert_eq!(out.read(e.cpu).unwrap(), 0);

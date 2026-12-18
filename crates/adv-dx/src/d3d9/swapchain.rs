@@ -168,10 +168,10 @@ fn parameters(
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetRasterStatus", level = implement)]
 fn raster(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<[u32; 2]>) -> Outcome {
-    if owner(env, this.addr()).is_none() {
+    let Some(owner) = owner(env, this.addr()) else {
         return Outcome::Return(INVALID);
-    }
-    pacing::raster_status(env, output)
+    };
+    pacing::raster_status(env, Some(owner), output)
 }
 #[win32(d3d9, name = "IDirect3DSwapChain9::GetFrontBufferData", level = implement)]
 fn front(env: &mut Env<'_>, this: GuestPtr<()>, destination: GuestPtr<()>) -> Outcome {

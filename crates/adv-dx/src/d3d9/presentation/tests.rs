@@ -211,7 +211,7 @@ fn unavailable_creation_reports_requested_fields_and_absent_gpu_without_publicat
 
 // spec: GFX-D3D9-2
 #[test]
-fn copy_rectangles_and_dirty_hints_validate_permissions_and_reject_stretch_or_another_window() {
+fn copy_rectangles_and_dirty_hints_validate_permissions_and_stretch_support() {
     let mut machine = super::super::tests::machine();
     machine.cpu.map(0x550000, 8192, Prot::RW).unwrap();
     machine.cpu.protect(0x551000, 4096, Prot::READ).unwrap();
@@ -258,21 +258,91 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_reject_stretch_or_an
         ),
         Ok(())
     );
-    for (source, destination, window) in
-        [(partial, full, 0), (full, partial, 0), (full, full, 0x9999)]
-    {
-        assert_eq!(
-            validate(
-                &mut env,
-                parameters(),
-                source,
-                destination,
-                window,
-                GuestPtr::new(0)
-            ),
-            Err(UNAVAILABLE)
-        );
-    }
+    assert_eq!(
+        validate(&mut env, parameters(), full, partial, 0, GuestPtr::new(0)),
+        Ok(())
+    );
+    assert_eq!(
+        validate(&mut env, parameters(), partial, full, 0, GuestPtr::new(0)),
+        Err(UNAVAILABLE)
+    );
+    // Clipped stretched destination must be rejected rather than silently
+    // changing the sampling ratio to an equal-size copy.
+    let clipped_stretch = packet(
+        &mut env,
+        RECT {
+            left: -1,
+            top: 0,
+            right: 16,
+            bottom: 12,
+        },
+    );
+    assert_eq!(
+        validate(
+            &mut env,
+            parameters(),
+            full,
+            clipped_stretch,
+            0,
+            GuestPtr::new(0)
+        ),
+        Err(UNAVAILABLE)
+    );
+    // Extreme i32 stretched RECT spans must not overflow.
+    let huge_src = packet(
+        &mut env,
+        RECT {
+            left: i32::MIN,
+            top: 0,
+            right: i32::MAX - 1,
+            bottom: 12,
+        },
+    );
+    let huge_dst = packet(
+        &mut env,
+        RECT {
+            left: i32::MIN,
+            top: 0,
+            right: i32::MAX,
+            bottom: 12,
+        },
+    );
+    assert_eq!(
+        validate(
+            &mut env,
+            parameters(),
+            huge_src,
+            huge_dst,
+            0,
+            GuestPtr::new(0)
+        ),
+        Err(UNAVAILABLE)
+    );
+    // Completely off-screen stretched destination is a no-op rather than an error.
+    let offscreen_stretch = packet(
+        &mut env,
+        RECT {
+            left: 32,
+            top: 0,
+            right: 40,
+            bottom: 6,
+        },
+    );
+    assert_eq!(
+        validate(
+            &mut env,
+            parameters(),
+            full,
+            offscreen_stretch,
+            0,
+            GuestPtr::new(0)
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate(&mut env, parameters(), full, full, 0x9999, GuestPtr::new(0)),
+        Err(UNAVAILABLE)
+    );
     for (source, destination, dirty) in [
         (GuestPtr::new(1), full, GuestPtr::new(0)),
         (full, GuestPtr::new(0x552000), GuestPtr::new(0)),
@@ -384,8 +454,12 @@ fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels
                     w: 3,
                     h: 3,
                 },
-                x: 13,
-                y: 9,
+                destination: Rect {
+                    x: 13,
+                    y: 9,
+                    w: 3,
+                    h: 3,
+                },
             }),
         ),
         (
@@ -408,8 +482,12 @@ fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels
                     w: 3,
                     h: 2,
                 },
-                x: 0,
-                y: 0,
+                destination: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 3,
+                    h: 2,
+                },
             }),
         ),
         (
@@ -447,8 +525,40 @@ fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels
                     w: 16,
                     h: 12,
                 },
-                x: 0,
-                y: 0,
+                destination: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 12,
+                },
+            }),
+        ),
+        (
+            RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 12,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: 6,
+            },
+            Some(Transfer {
+                source: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 12,
+                },
+                destination: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                },
             }),
         ),
     ] {
@@ -1169,4 +1279,93 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
         matches!(outcome, Outcome::Block { wait: Wait::Until(at), .. } if at > env.sys.clock.now_us()),
         "COPY present with hidden HWND whose front is base_source must pace"
     );
+}
+
+// spec: GFX-D3D9-2
+#[test]
+fn stretched_copy_blits_full_back_buffer_into_destination_and_retains_back_buffer() {
+    let mut machine = super::super::tests::machine();
+    let mut env = env(&mut machine);
+    install_surfaces(&mut env);
+    let (factory, _) = object(
+        &mut env,
+        "IDirect3D9",
+        IID_FACTORY,
+        Payload::Factory(Dialect::D3D9),
+    )
+    .unwrap();
+    let input = packet(&mut env, parameters());
+    let output = packet(&mut env, 0u32);
+    assert!(matches!(
+        create_device(
+            &mut env,
+            GuestPtr::new(factory),
+            0,
+            1,
+            Handle(0x7788),
+            0x24,
+            input,
+            output
+        ),
+        Outcome::Return(0)
+    ));
+    let pointer = output.read(env.cpu).unwrap();
+    let back = device(&env, pointer).unwrap().surface;
+    let target = env.ext.get::<Surfaces>().targets[&back].clone();
+    // Fill back buffer with solid blue (BGRA: 255, 0, 0, 255) and stretch it into the top-left 8x6 quadrant.
+    let blue = [255u8, 0, 0, 255];
+    let back_pixels = blue.repeat(16 * 12);
+    env.ext
+        .get_mut::<State>()
+        .gpu
+        .as_mut()
+        .unwrap()
+        .upload(
+            &target.image,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 12,
+            },
+            64,
+            &back_pixels,
+        )
+        .unwrap();
+    let dest = packet(
+        &mut env,
+        RECT {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 6,
+        },
+    );
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            GuestPtr::new(0),
+            dest,
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(0)
+    ));
+    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front_target = env.ext.get::<Surfaces>().targets[&front].clone();
+    let front_pixels = pixels(&mut env, &front_target.image);
+    for y in 0..12 {
+        for x in 0..16 {
+            let offset = (y * 16 + x) * 4;
+            let expected = if x < 8 && y < 6 { blue } else { [0, 0, 0, 255] };
+            assert_eq!(
+                &front_pixels[offset..offset + 4],
+                &expected,
+                "mismatch at ({x}, {y})"
+            );
+        }
+    }
+    assert_eq!(pixels(&mut env, &target.image), back_pixels);
+    assert_eq!(super::super::release(&mut env, pointer), 0);
 }
