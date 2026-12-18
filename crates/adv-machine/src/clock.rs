@@ -30,6 +30,10 @@ struct RealProgress {
     elapsed_us: u64,
     clamps: u64,
     discarded_us: u64,
+    /// The scheduler is idle until a blocked clock read can observe this tick.
+    poll_deadline: Option<u64>,
+    /// Accepted wall time beyond that tick, shared by every clock consumer.
+    deferred_us: u64,
 }
 impl RealProgress {
     fn observe(&mut self, wall_us: u64, allowance: Allowance, origin_us: u64) -> u64 {
@@ -47,7 +51,18 @@ impl RealProgress {
             self.clamps = self.clamps.saturating_add(1);
             self.discarded_us = self.discarded_us.saturating_add(delta - accepted);
         }
-        self.elapsed_us = self.elapsed_us.saturating_add(accepted);
+        let mut advance = accepted;
+        if let Some(deadline) = self.poll_deadline {
+            let remaining = deadline.saturating_sub(origin_us + self.elapsed_us);
+            if accepted >= remaining {
+                self.poll_deadline = None;
+                if remaining > 0 && accepted - remaining >= crate::sched::TICK_US {
+                    advance = remaining;
+                    self.deferred_us = accepted - remaining;
+                }
+            }
+        }
+        self.elapsed_us = self.elapsed_us.saturating_add(advance);
         self.elapsed_us
     }
 }
@@ -80,6 +95,24 @@ struct ClockState {
     poll: Cell<ClockPoll>,
     #[cfg(target_arch = "aarch64")]
     host: CounterClock,
+}
+
+impl ClockState {
+    fn credit_deferred(&self, limit: u64) -> u64 {
+        let mut progress = self.real_progress.get();
+        let credit = progress.deferred_us.min(limit);
+        if credit != 0 {
+            progress.elapsed_us += credit;
+            progress.deferred_us -= credit;
+            self.real_progress.set(progress);
+        }
+        credit
+    }
+
+    fn work(&self) {
+        self.credit_deferred(u64::MAX);
+        self.activity.set(self.activity.get().wrapping_add(1));
+    }
 }
 
 /// The same monotonic hardware counter the native executor uses for deadlines.
@@ -255,16 +288,14 @@ impl Clock {
     }
 
     pub(crate) fn work(&self) {
-        self.state
-            .activity
-            .set(self.state.activity.get().wrapping_add(1));
+        self.state.work();
     }
 
     /// # Safety
     /// `state` must name the live execution owner's shared clock storage.
     pub unsafe fn body_work(state: *const std::ffi::c_void) {
         let state = unsafe { &*state.cast::<ClockState>() };
-        state.activity.set(state.activity.get().wrapping_add(1));
+        state.work();
     }
 
     /// Admit a clock read without changing clock or admission state on a wait.
@@ -283,7 +314,9 @@ impl Clock {
         }
         let mut poll = state.poll.get();
         let activity = state.activity.get();
-        if poll.next_streak(context, activity, now) >= POLL_STREAK {
+        if poll.next_streak(context, activity, now) >= POLL_STREAK
+            || progress.is_some_and(|p| p.deferred_us != 0)
+        {
             return None;
         }
         if let ClockMode::Virtual(time) = mode {
@@ -297,9 +330,21 @@ impl Clock {
         Some(now)
     }
 
+    /// Only idle host waits may defer a late wake. A runnable peer can
+    /// already have observed a later timestamp and must never be rewound.
+    pub(crate) fn idle_until_poll(&mut self, deadline: u64) {
+        self.begin_wait(Some(deadline));
+        let mut progress = self.state.real_progress.get();
+        progress.poll_deadline = Some(deadline);
+        self.state.real_progress.set(progress);
+    }
+
     /// Account the host's planned idle interval. An indefinite object/input
     /// wait permits elapsed wall time; no simulation was runnable in that time.
     pub fn begin_wait(&mut self, deadline: Option<u64>) {
+        if matches!(self.state.allowance.get(), Allowance::Working) {
+            self.state.credit_deferred(u64::MAX);
+        }
         self.now_us();
         self.state
             .allowance
@@ -310,6 +355,9 @@ impl Clock {
     /// consumes only actual elapsed time and leaves no future waiting credit.
     pub fn begin_work(&mut self) {
         self.now_us();
+        let mut progress = self.state.real_progress.get();
+        progress.poll_deadline = None;
+        self.state.real_progress.set(progress);
         self.state.allowance.set(Allowance::Working);
     }
 
@@ -429,11 +477,6 @@ pub struct ClockPoll {
     activity: u64,
     read_us: u64,
     streak: u32,
-    /// Last millisecond delivered when a `Wait::ClockPoll` wakeup overshot its
-    /// target millisecond. Stepped one millisecond per poll without sleeping
-    /// until real time is reached so exact-millisecond spin loops never skip a
-    /// tick.
-    catchup_ms: Option<u64>,
 }
 
 impl ClockPoll {
@@ -450,8 +493,7 @@ impl ClockPoll {
 
     fn record(&mut self, context: CtxId, activity: u64, now: u64) {
         self.streak = self.next_streak(context, activity, now);
-        (self.context, self.activity, self.read_us, self.catchup_ms) =
-            (Some(context), activity, now, None);
+        (self.context, self.activity, self.read_us) = (Some(context), activity, now);
     }
 }
 
@@ -468,47 +510,30 @@ pub fn poll_clock(
     let clock = &env.sys.clock;
     let mut poll = clock.state.poll.get();
     let activity = clock.activity();
-    let continued = poll.context == Some(env.context)
-        && poll.activity == activity
-        && now.saturating_sub(poll.read_us) <= POLL_GAP_US;
-    if continued && let Some(delivered_ms) = poll.catchup_ms {
-        let actual_ms = now / 1000;
-        if delivered_ms < actual_ms {
-            let step_ms = delivered_ms + 1;
-            poll.read_us = now;
-            poll.catchup_ms = (step_ms < actual_ms).then_some(step_ms);
-            clock.state.poll.set(poll);
-            let delivered_us = if step_ms == actual_ms {
-                now
-            } else {
-                step_ms * 1000
-            };
-            return finish(env, delivered_us);
-        }
-        poll.catchup_ms = None;
-    }
+    // An overslept idle tick is already paid for. Advance the machine clock
+    // before returning, so QPC, deadlines and other threads see the same time.
+    let next_ms = crate::sched::next_tick(now + 1);
+    let deferred = clock.state.real_progress.get().deferred_us != 0;
+    let same_tick = poll.read_us / crate::sched::TICK_US == now / crate::sched::TICK_US;
     poll.record(env.context, activity, now);
-    clock.state.poll.set(poll);
-    if poll.streak < POLL_STREAK {
-        return finish(env, now);
+    if deferred && same_tick {
+        poll.read_us += clock.state.credit_deferred(next_ms - now);
     }
-    let next_ms = (now / 1000 + 1) * 1000;
+    clock.state.poll.set(poll);
+    if deferred || poll.streak < POLL_STREAK {
+        return finish(env, poll.read_us);
+    }
     Outcome::block_timed(Wait::ClockPoll(next_ms), move |env, _| {
-        let actual = env.sys.clock.guest_now_us();
-        let target_ms = next_ms / 1000;
-        let actual_ms = actual / 1000;
+        let now = env.sys.clock.guest_now_us();
         let clock = &env.sys.clock;
         let mut poll = clock.state.poll.get();
-        let (delivered, catchup) = if actual_ms > target_ms {
-            poll.streak = poll.streak.max(POLL_STREAK);
-            (next_ms, Some(target_ms))
+        if poll.context == Some(env.context) && poll.activity == activity {
+            poll.read_us = now;
         } else {
-            (actual, None)
-        };
-        (poll.context, poll.activity, poll.read_us, poll.catchup_ms) =
-            (Some(env.context), clock.activity(), actual, catchup);
+            poll.record(env.context, clock.activity(), now);
+        }
         clock.state.poll.set(poll);
-        finish(env, delivered)
+        finish(env, now)
     })
 }
 
@@ -632,9 +657,7 @@ mod tests {
         assert!(clock.now_us() > stopped);
     }
 
-    // spec: PROC-CLOCK-3
-    #[test]
-    fn poll_clock_overshoot_steps_every_intermediate_millisecond_without_waiting() {
+    fn poll_machine(clock: Clock) -> crate::Machine<adv_cpu::JitCpu> {
         struct EmptyResolver;
         impl crate::Resolver for EmptyResolver {
             fn host_fn(&self, _: &str, _: &str) -> Option<crate::HostFn> {
@@ -644,12 +667,18 @@ mod tests {
                 false
             }
         }
-        let mut machine = crate::Machine::new(
+        crate::Machine::new(
             adv_cpu::JitCpu::new(crate::layout::PARK_ADDR, false).unwrap(),
             EmptyResolver,
-            Clock::virtual_time(),
+            clock,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    // spec: PROC-CLOCK-3
+    #[test]
+    fn a_peer_read_while_blocked_cannot_be_rewound_on_resume() {
+        let mut machine = poll_machine(Clock::virtual_time());
         let mut env = crate::Env {
             cpu: &mut machine.cpu,
             sys: &mut machine.sys,
@@ -677,36 +706,78 @@ mod tests {
                 }
                 _ => panic!("expected ClockPoll block"),
             };
-        // Simulate a 3 ms host wakeup overshoot past target_ms.
-        let overshoot_us = u64::from(target_ms + 3) * 1000 + 250;
-        env.sys.clock.advance_to(overshoot_us);
+        env.sys
+            .clock
+            .advance_to(u64::from(target_ms + 3) * 1000 + 250);
+        let peer =
+            unsafe { Clock::body_poll(env.sys.clock.body_pointer(), env.sys.clock.epoch_us, 1) }
+                .unwrap();
         let first = then(&mut env, crate::Resume::Woke(crate::WakeReason::Timeout));
-        assert!(matches!(first, crate::Outcome::Return(ms) if ms == target_ms));
-        // body_poll must still decline so the next calls step through every
-        // missed millisecond before parking again.
-        assert_eq!(
-            unsafe {
-                Clock::body_poll(
-                    env.sys.clock.body_pointer(),
-                    env.sys.clock.epoch_us,
-                    env.context,
-                )
-            },
-            None
-        );
-        for expected in [target_ms + 1, target_ms + 2, target_ms + 3] {
-            match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
-                crate::Outcome::Return(ms) => assert_eq!(ms, expected),
-                _ => panic!("expected immediate catch-up for {expected}"),
-            }
+        assert!(matches!(first, crate::Outcome::Return(ms) if ms == (peer / 1000) as u32));
+        assert_eq!(env.sys.clock.state.poll.get().streak, 1);
+    }
+
+    // spec: PROC-CLOCK-3, PROC-CLOCK-6
+    #[test]
+    fn late_idle_polls_advance_the_shared_clock_at_each_tick() {
+        // Freeze the host sample while injecting a deterministic late wake.
+        let mut machine = poll_machine(Clock::real());
+        let mut env = crate::Env {
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            context: 0,
+            thunk: 0,
+        };
+        env.sys.clock.pause();
+        let read = |env: &mut crate::Env<'_>| {
+            super::poll_clock(env, |_, us| crate::Outcome::Return((us / 1000) as u32))
+        };
+        for _ in 1..super::POLL_STREAK {
+            assert!(matches!(read(&mut env), crate::Outcome::Return(_)));
         }
-        // Once caught up, the next poll parks for the following millisecond.
-        match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
-            crate::Outcome::Block {
-                wait: crate::Wait::ClockPoll(at),
-                ..
-            } => assert_eq!(at, u64::from(target_ms + 4) * 1000),
-            _ => panic!("expected ClockPoll block after catch-up"),
+        let crate::Outcome::Block {
+            wait: crate::Wait::ClockPoll(deadline),
+            then,
+            ..
+        } = read(&mut env)
+        else {
+            panic!("expected a clock wait");
+        };
+        let advance = |clock: &Clock, delta| {
+            let mut progress = clock.state.real_progress.get();
+            progress.observe(
+                progress.observed_us + delta,
+                clock.state.allowance.get(),
+                clock.epoch_us,
+            );
+            clock.state.real_progress.set(progress);
+        };
+        let clock = &mut env.sys.clock;
+        clock.idle_until_poll(deadline);
+        advance(clock, deadline - clock.now_us() + 3250);
+        clock.begin_work();
+        let first = then(&mut env, crate::Resume::Woke(crate::WakeReason::Timeout));
+        assert!(matches!(first, crate::Outcome::Return(ms) if u64::from(ms) == deadline / 1000));
+        assert_eq!(env.sys.clock.qpc(), deadline * 10);
+        // The admission gap only proves a busy wait. It cannot discard time.
+        advance(&env.sys.clock, 60);
+        for tick in 1..=3 {
+            let clock = &env.sys.clock;
+            let before = clock.now_us();
+            assert_eq!(
+                unsafe { Clock::body_poll(clock.body_pointer(), clock.epoch_us, 0) },
+                None
+            );
+            assert_eq!(clock.now_us(), before);
+            let expected = deadline + tick * 1000;
+            assert!(
+                matches!(read(&mut env), crate::Outcome::Return(ms) if u64::from(ms) == expected / 1000)
+            );
+            assert_eq!(env.sys.clock.qpc(), expected * 10);
         }
+        env.sys.clock.work();
+        assert_eq!(env.sys.clock.now_us(), deadline + 3310);
+        assert_eq!(env.sys.clock.passive_stalls(), (0, 0));
     }
 }

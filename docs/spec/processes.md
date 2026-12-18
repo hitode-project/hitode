@@ -106,6 +106,8 @@ Held or executing computations MUST prevent idle and time skip.
 **Rule**: Clock-only polling MAY wait for the next millisecond after a streak exceeding bounded per-item loops, including two 256-key scans.
 The built-in and Wine stacks MUST share clock-poll admission and preserve their clock API results.
 Clock leaves MUST preserve guest polling observations and decline required waits before clock or poll changes.
+After a late idle wake, clock polls MAY advance the shared machine clock through elapsed ticks without sleeping again.
+A resumed poll MUST NOT report a time earlier than another context already observed on the machine clock.
 **Verification**: Test
 
 ### PROC-CLOCK-4 Frame spin
