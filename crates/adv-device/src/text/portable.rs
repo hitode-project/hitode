@@ -1695,6 +1695,14 @@ fn touch_file(order: &mut VecDeque<PathBuf>, path: &std::path::Path) {
         order.push_back(path.to_path_buf());
     }
 }
+fn file_bytes(path: &std::path::Path) -> Result<FontBytes, TextError> {
+    #[cfg(target_vendor = "apple")]
+    if let Some(bytes) = apple::system_font_bytes(path) {
+        return Ok(bytes);
+    }
+    Ok(Arc::new(std::fs::read(path).map_err(font_error)?))
+}
+
 /// A face source's bytes. Files come through the store's bounded cache, so a
 /// collection's faces and repeated lookups read the file once.
 fn source_bytes(store: &mut FaceStore, source: &Source) -> Result<FontBytes, TextError> {
@@ -1710,7 +1718,7 @@ fn source_bytes(store: &mut FaceStore, source: &Source) -> Result<FontBytes, Tex
     if length > MAX_SYSTEM_FONT_BYTES as u64 {
         return Err(TextError::Font("system font exceeds data limit".into()));
     }
-    let bytes: FontBytes = Arc::new(std::fs::read(path).map_err(font_error)?);
+    let bytes = file_bytes(path)?;
     let length = bytes.as_ref().as_ref().len();
     if length > MAX_SYSTEM_FONT_BYTES {
         return Err(TextError::Font("system font exceeds data limit".into()));

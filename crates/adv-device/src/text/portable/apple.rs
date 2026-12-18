@@ -1,6 +1,6 @@
-//! CoreText outline extraction for Apple font formats (such as hvgl) that
-//! skrifa cannot outline directly. Metrics, cell bounds, synthetic styles and
-//! rasterization stay in the shared portable pipeline.
+//! Apple system font data and CoreText outlines for formats (such as hvgl)
+//! that skrifa cannot outline directly. Metrics, cell bounds, synthetic styles
+//! and rasterization stay in the shared portable pipeline.
 use super::{Face, FontRequest, Pen, TextError};
 use fontdb::{FaceInfo, Source};
 use objc2_core_foundation::{
@@ -14,6 +14,38 @@ use objc2_core_text::{
 };
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag, outline::OutlinePen};
 use std::{ffi::c_void, ptr::NonNull};
+
+struct SystemFontData(CFRetained<CFData>);
+
+// SAFETY: Only immutable NSData returned by Foundation is retained here.
+// No mutable alias is exposed to the font cache or its readers.
+unsafe impl Send for SystemFontData {}
+unsafe impl Sync for SystemFontData {}
+
+impl AsRef<[u8]> for SystemFontData {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: The immutable data stays retained for the slice's lifetime.
+        unsafe { self.0.as_bytes_unchecked() }
+    }
+}
+
+pub(super) fn system_font_bytes(path: &std::path::Path) -> Option<super::FontBytes> {
+    use objc2_foundation::{NSData, NSDataReadingOptions, NSURL};
+    use std::sync::Arc;
+
+    // A file source may also come from an application. Resolve symlinks
+    // and parent components before handing a system asset to Foundation.
+    let path = path.canonicalize().ok()?;
+    if !path.starts_with("/System/Library") {
+        return None;
+    }
+    let url = NSURL::from_file_path(path)?;
+    let data =
+        NSData::dataWithContentsOfURL_options_error(&url, NSDataReadingOptions::MappedIfSafe)
+            .ok()?;
+    let bytes: &CFData = data.as_ref();
+    Some(Arc::new(SystemFontData(bytes.retain())))
+}
 
 #[derive(Clone)]
 pub(super) struct CoreDescriptor(CFRetained<CTFontDescriptor>);
