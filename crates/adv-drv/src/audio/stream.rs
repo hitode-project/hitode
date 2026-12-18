@@ -41,7 +41,7 @@ fn advance(env: &mut Env<'_>, id: u32, stream: &mut Stream) -> Result<(), String
     }
     if stream.held == 0 {
         let audio = env.ext.get::<AudioControl>().clone();
-        audio.stop_ring(source_id(env.sys.pid, id));
+        audio.drain_ring(source_id(env.sys.pid, id));
         stream.cursor = stream.write;
         stream.running = false;
     }

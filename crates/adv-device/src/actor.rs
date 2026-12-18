@@ -170,6 +170,9 @@ enum Command {
     Play(u64, bool, u64, Option<u32>),
     Epoch(u64, u64),
     Stop(u64, Option<u64>),
+    /// Stop a ring that played out what it was given, keeping what it
+    /// played on the position map until it is heard.
+    Drain(u64),
     Position(u64, u32, Option<u64>),
     Prepare(u64, Converter),
     Notices(u64, Vec<(u32, u32)>),
@@ -194,6 +197,7 @@ impl Command {
             Command::Play(id, ..)
             | Command::Epoch(id, ..)
             | Command::Stop(id, ..)
+            | Command::Drain(id)
             | Command::Position(id, ..)
             | Command::Prepare(id, ..)
             | Command::Notices(id, ..)
@@ -1062,6 +1066,11 @@ impl AudioControl {
     pub fn stop_ring(&self, source: u64) {
         self.send(Command::Stop(source, None))
     }
+    /// Stop a ring whose written frames all played, as a drained WASAPI
+    /// stream: the position still reaches them as they are heard.
+    pub fn drain_ring(&self, source: u64) {
+        self.send(Command::Drain(source))
+    }
     /// The stop and notification epoch in one command.
     pub fn stop_ring_generation(&self, source: u64, generation: u64) {
         self.send(Command::Stop(source, Some(generation)))
@@ -1783,6 +1792,7 @@ impl Engine {
                                 }
                                 *publish_epoch = publish_epoch.wrapping_add(1).max(1);
                             }
+                            (Voice::Ring { voice, .. }, Command::Drain(_)) => voice.stop(),
                             (
                                 Voice::Ring {
                                     voice,
@@ -2600,6 +2610,37 @@ mod tests {
             }) => (voice.frequency(), *generation, voice.playing),
             _ => panic!("ring"),
         }
+    }
+
+    // spec: DEV-AUDIO-2
+    #[test]
+    fn a_drained_ring_keeps_its_position_until_what_it_played_is_heard() {
+        let control = AudioControl::new(false);
+        let config = || RingConfig {
+            view: Arc::new(Samples),
+            bytes: 1000,
+            channels: 1,
+            bits: 8,
+            float: false,
+            frequency: 1000,
+            output_rate: 1000,
+            notifications: vec![],
+        };
+        let drained = control.add_ring(1, config()).unwrap();
+        let stopped = control.add_ring(2, config()).unwrap();
+        control.play_ring(1, true, 1);
+        control.play_ring(2, true, 1);
+        let mut reader = control.stream().device_reader(1000, 2).unwrap();
+        // 100 ms of output, of which 50 ms is heard.
+        reader.read(&mut [0.0; 200], 0);
+        assert_eq!(drained.played(50_000, 1), Some(50));
+        control.drain_ring(1);
+        control.stop_ring(2);
+        reader.read(&mut [0.0; 200], 0);
+        assert_eq!(drained.played(50_000, 1), Some(50));
+        assert_eq!(drained.played(150_000, 1), Some(100));
+        // A guest's stop holds where it put the position at once.
+        assert_eq!(stopped.played(50_000, 1), Some(100));
     }
 
     // spec: DEV-AUDIO-2
