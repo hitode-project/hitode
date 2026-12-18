@@ -985,6 +985,8 @@ impl Graph {
                 self.pending_notices.push_front(notice);
                 break;
             }
+            // A notice held back while the queue was full needs a wake too.
+            self.emitted = true;
         }
         if std::mem::take(&mut self.emitted) {
             self.wake.wake();

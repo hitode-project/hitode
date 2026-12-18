@@ -204,6 +204,7 @@ impl StreamSession {
         self.device = None;
         self.metrics.output_latency_us.store(0, Ordering::Relaxed);
         self.source.shared.clock.set_output_latency(0);
+        self.source.shared.clock.set_queued_latency(0);
         if clear_cache {
             self.clear_cache();
         }
