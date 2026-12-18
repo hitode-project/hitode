@@ -276,7 +276,10 @@ impl Reader {
                 if self.buffers.len() == self.buffers.capacity() {
                     return None;
                 }
-                self.buffers.push_back(self.input.pop()?);
+                if !self.take() {
+                    return None;
+                }
+                continue;
             }
             let buffer = &self.buffers[self.at];
             if buffer.epoch != self.epoch {
@@ -339,11 +342,25 @@ impl Reader {
     /// Take every buffer handed over so far.
     fn pull(&mut self) {
         self.grow();
-        while self.buffers.len() < self.buffers.capacity()
-            && let Some(buffer) = self.input.pop()
-        {
-            self.buffers.push_back(buffer);
+        while self.buffers.len() < self.buffers.capacity() && self.take() {}
+    }
+    /// Take the next buffer handed over, if any. One written before the last
+    /// flush joins those it discarded ahead of the play order, which retire
+    /// lets go of as the retirement queue has room; its completion is never
+    /// sent.
+    fn take(&mut self) -> bool {
+        let Some(buffer) = self.input.pop() else {
+            return false;
+        };
+        let stale = buffer.epoch < self.epoch;
+        self.buffers.push_back(buffer);
+        if stale {
+            // Every buffer before it is stale too, or it would not be last.
+            self.at = self.buffers.len();
+            self.announced = self.at;
+            self.state.settled.fetch_add(1, Ordering::Release);
         }
+        true
     }
     fn frames(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
         self.buffers
@@ -586,9 +603,8 @@ impl QueueVoice {
         self.pause_at = at.filter(|_| !self.paused);
     }
     /// Discard everything queued before epoch `epoch` and start it at zero.
-    pub fn flush(&mut self, epoch: u64, retired: &mut Producer<Retired>) {
+    pub fn flush(&mut self, epoch: u64) {
         let reader = &mut self.reader;
-        reader.epoch = epoch;
         let stale = reader
             .buffers
             .iter()
@@ -596,35 +612,24 @@ impl QueueVoice {
             .count();
         // Their completions will never be sent: those settled, and those of
         // buffers not yet settled.
-        let mut settled = (reader.done.len() + stale.saturating_sub(reader.announced)) as u64;
-        for _ in 0..stale {
-            let buffer = reader.buffers.pop_front().unwrap();
-            let result = retired.push(Retired::Samples(buffer.samples));
-            debug_assert!(result.is_ok());
-        }
-        let mut released = stale as u64;
-        while reader.buffers.len() < reader.buffers.capacity()
-            && let Some(buffer) = reader.input.pop()
-        {
-            if buffer.epoch < epoch {
-                let result = retired.push(Retired::Samples(buffer.samples));
-                debug_assert!(result.is_ok());
-                released += 1;
-                settled += 1;
-            } else {
-                reader.buffers.push_back(buffer);
-            }
-        }
-        reader.state.released.fetch_add(released, Ordering::Release);
-        reader.state.settled.fetch_add(settled, Ordering::Release);
-        reader.at = 0;
+        let settled = reader.done.len() + stale.saturating_sub(reader.announced);
+        reader
+            .state
+            .settled
+            .fetch_add(settled as u64, Ordering::Release);
+        reader.epoch = epoch;
+        // The discarded buffers stay ahead of the play order: retire lets go
+        // of them as the retirement queue has room, a block at a time when
+        // there are many, rather than freeing any here.
+        reader.at = stale;
         reader.offset = 0;
         reader.loop_start = None;
         reader.loops = 0;
         reader.read = 0;
-        reader.announced = 0;
+        reader.announced = stale;
         reader.known = 0;
         reader.done.clear();
+        reader.pull();
         self.phase = 0;
         self.paused = false;
         self.pause_at = None;
@@ -1156,8 +1161,32 @@ mod tests {
         // The new buffer waits until the mixer takes the reset.
         assert_eq!(render(&mut voice, &mut retired, 3), [3., 4., 5.]);
         assert_eq!(render(&mut voice, &mut retired, 2), [6., 0.]);
-        voice.flush(epoch, &mut retired);
+        voice.flush(epoch);
         assert_eq!(render(&mut voice, &mut retired, 3), [20., 21., 0.]);
         assert_eq!(voice.phase_q32() >> 32, 2);
+    }
+
+    #[test]
+    fn a_flush_lets_go_of_more_buffers_than_the_retirement_queue_holds() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, mut freed) = channel(8);
+        // A loop group the mixer holds whole, more than the queue takes.
+        for tag in 1..=60 {
+            let mut header = buffer(tag, 1);
+            header.begin_loop = tag == 1;
+            header.loops = 2;
+            handle.push(header).ok().unwrap();
+        }
+        render(&mut voice, &mut retired, 1);
+        let epoch = handle.next_epoch();
+        handle.push(buffer(100, 2)).ok().unwrap();
+        voice.flush(epoch);
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            out.extend(render(&mut voice, &mut retired, 2));
+            while freed.pop().is_some() {}
+        }
+        assert_eq!(&out[..2], [100., 101.]);
+        assert_eq!(handle.state.released.load(Ordering::Acquire), 61);
     }
 }

@@ -1819,7 +1819,7 @@ impl Engine {
                                 voice.pause(at)
                             }
                             (Voice::Queue { voice, .. }, Command::QueueFlush(_, epoch)) => {
-                                voice.flush(epoch, &mut self.retired)
+                                voice.flush(epoch)
                             }
                             (Voice::Queue { voice, .. }, Command::BreakLoop(_, handed)) => {
                                 voice.break_loop(handed)
