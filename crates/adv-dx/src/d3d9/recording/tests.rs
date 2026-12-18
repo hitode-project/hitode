@@ -37,7 +37,8 @@ fn fixture_with_limits(limits: adv_machine::ObjectLimits) -> Fixture {
     let mut f = Fixture::with_limits(limits);
     f.m.ext.insert(Presents::default());
     let state = f.m.ext.get_mut::<State>();
-    state.provider.present_copy = |ext, surface, damage, gpu| {
+    state.provider.present_copy = |env, _, surface, damage, gpu| {
+        let ext = &mut *env.ext;
         if ext.get::<Presents>().fail {
             return Err(Error::Device("authored presentation failure".into()));
         }
@@ -55,12 +56,12 @@ fn fixture_with_limits(limits: adv_machine::ObjectLimits) -> Fixture {
         p.latest = Some(frame);
         Ok(serial)
     };
-    state.provider.present = |ext, surface, damage, gpu| {
-        let copy = ext.get::<State>().provider.present_copy;
-        copy(ext, surface, damage, gpu)
+    state.provider.present = |env, hwnd, surface, damage, gpu| {
+        let copy = env.ext.get::<State>().provider.present_copy;
+        copy(env, hwnd, surface, damage, gpu)
     };
-    state.provider.repeat = |ext, _| {
-        let p = ext.get_mut::<Presents>();
+    state.provider.repeat = |env, _, _| {
+        let p = env.ext.get_mut::<Presents>();
         p.serial += 1;
         Ok(p.serial)
     };

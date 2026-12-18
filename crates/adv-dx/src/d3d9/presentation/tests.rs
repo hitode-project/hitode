@@ -523,21 +523,21 @@ fn install_surfaces(env: &mut Env<'_>) {
         ext.get_mut::<Surfaces>().targets.remove(&surface).unwrap();
         Ok(())
     };
-    state.provider.present_copy = |ext, surface, damage, gpu| {
-        let surfaces = ext.get_mut::<Surfaces>();
+    state.provider.present_copy = |env, _, surface, damage, gpu| {
+        let surfaces = env.ext.get_mut::<Surfaces>();
         let serial = surfaces.serial + 1;
         let frame = test_support::present(gpu, &surfaces.targets[&surface].image, damage, serial)?;
         surfaces.frames.push(frame);
         surfaces.serial = serial;
         Ok(serial)
     };
-    state.provider.present = |ext, surface, _, gpu| {
-        let copy = ext.get::<State>().provider.present_copy;
-        copy(ext, surface, None, gpu)
+    state.provider.present = |env, hwnd, surface, _, gpu| {
+        let copy = env.ext.get::<State>().provider.present_copy;
+        copy(env, hwnd, surface, None, gpu)
     };
     state.provider.presentation_serial = |ext| Some(ext.get::<Surfaces>().serial);
-    state.provider.repeat = |ext, _| {
-        let s = ext.get_mut::<Surfaces>();
+    state.provider.repeat = |env, _, _| {
+        let s = env.ext.get_mut::<Surfaces>();
         s.serial += 1;
         Ok(s.serial)
     };
@@ -1073,14 +1073,14 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
     env.ext.insert(BaseSource::default());
     {
         let state = env.ext.get_mut::<State>();
-        state.provider.present_copy = |ext, surface, damage, gpu| {
-            let surfaces = ext.get_mut::<Surfaces>();
+        state.provider.present_copy = |env, _, surface, damage, gpu| {
+            let surfaces = env.ext.get_mut::<Surfaces>();
             let serial = surfaces.serial + 1;
             let frame =
                 test_support::present(gpu, &surfaces.targets[&surface].image, damage, serial)?;
             surfaces.frames.push(frame);
             surfaces.serial = serial;
-            ext.get_mut::<BaseSource>().id = Some(surface);
+            env.ext.get_mut::<BaseSource>().id = Some(surface);
             Ok(serial)
         };
         // Hidden device window whose published COPY front supplies the

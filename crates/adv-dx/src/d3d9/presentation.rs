@@ -295,6 +295,7 @@ pub(super) fn execute(
     env: &mut Env<'_>,
     gpu: &mut Gpu,
     device: Id,
+    hwnd: u32,
     back_buffer: u32,
     copy: Copy,
 ) -> Result<u64, Error> {
@@ -379,7 +380,7 @@ pub(super) fn execute(
     }
     // COPY presentation preserves pixels outside its destination rectangle via
     // swap age-repair on the shared front surface.
-    (provider.present_copy)(env.ext, front, damage, gpu)
+    (provider.present_copy)(env, hwnd, front, damage, gpu)
 }
 
 pub(super) fn release(env: &mut Env<'_>, front: Option<u32>) {

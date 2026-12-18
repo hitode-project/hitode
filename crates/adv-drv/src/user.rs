@@ -21,7 +21,9 @@ pub mod input;
 pub mod project;
 mod surface;
 pub use display::DESKTOP;
-pub use surface::{WindowPlane, flush_on_wait, window_planes};
+pub use surface::{
+    WindowPlane, flush_on_wait, is_base_window, is_shown_plane, present_plane, window_planes,
+};
 
 /// The driver's file name, the display device's `GraphicsDriver`.
 pub const MODULE: &str = "wineadv.drv";
@@ -146,12 +148,26 @@ pub(super) fn register(registry: &mut Registry) {
     );
     registry.add(MODULE, "DestroyWindow", Conv::Cdecl { argc: 1 }, |env| {
         let hwnd = env.arg(0);
+        let affected = surface::plane(env.ext, hwnd).is_some()
+            || input::presented_window(env.ext) == Some(hwnd)
+            || input::front_for(env.ext, hwnd).is_some();
         env.ext.get_or_default::<Windows>().0.remove(&hwnd);
         env.ext
             .get_or_default::<Order>()
             .0
             .retain(|&window| window != hwnd);
+        input::forget_window(env.ext, hwnd);
         project::forget(env.ext, hwnd);
+        if affected
+            && env
+                .ext
+                .try_get::<adv_device::surface::SurfaceStore>()
+                .is_some()
+            && env.ext.try_get::<crate::Provider>().is_some()
+            && let Err(error) = surface::compose(env, None)
+        {
+            return Outcome::Fail(error);
+        }
         Outcome::Return(0)
     });
     registry.add(

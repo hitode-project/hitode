@@ -547,7 +547,14 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
         .map(|w| adv_display::windows::Window {
             id: w.id,
             size: (w.width, w.height),
-            pixels: w.pixels.clone(),
+            pixels: match &w.pixels {
+                frame::WindowPixels::Software(bytes) => {
+                    adv_display::windows::WindowPixels::Software(bytes.clone())
+                }
+                frame::WindowPixels::Gpu(image) => {
+                    adv_display::windows::WindowPixels::Gpu(image.clone())
+                }
+            },
             layered: w.layered,
             version: w.version,
         })

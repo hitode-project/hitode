@@ -45,7 +45,8 @@ fn capture(env: &mut Env<'_>) -> Outcome {
 fn fixture(traced: bool) -> Fixture {
     let mut f = Fixture::with_native(ObjectLimits::default(), true);
     let state = f.m.ext.get_mut::<State>();
-    state.provider.present_copy = |ext, surface, _, gpu| {
+    state.provider.present_copy = |env, _, surface, _, gpu| {
+        let ext = &mut *env.ext;
         let image = (ext.get::<State>().provider.target)(ext, surface)
             .unwrap()
             .image;
@@ -54,9 +55,9 @@ fn fixture(traced: bool) -> Fixture {
         ext.get_mut::<Evidence>().frames.push(frame);
         Ok(serial)
     };
-    state.provider.present = |ext, surface, _, gpu| {
-        let copy = ext.get::<State>().provider.present_copy;
-        copy(ext, surface, None, gpu)
+    state.provider.present = |env, hwnd, surface, _, gpu| {
+        let copy = env.ext.get::<State>().provider.present_copy;
+        copy(env, hwnd, surface, None, gpu)
     };
     state.provider.presentation_serial = |_| None;
     let registry = f.m.sys.thunks.resolver_mut::<Registry>().unwrap();
@@ -1039,9 +1040,9 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
             *ext.get_mut::<Surfaces>().targets.get_mut(&surface).unwrap() = target;
             Ok(())
         },
-        present: |_, _, _, _| Ok(0),
-        present_copy: |_, _, _, _| Ok(0),
-        repeat: |_, _| Ok(0),
+        present: |_, _, _, _, _| Ok(0),
+        present_copy: |_, _, _, _, _| Ok(0),
+        repeat: |_, _, _| Ok(0),
         presentation_serial: |_| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,

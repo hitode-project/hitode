@@ -1857,7 +1857,7 @@ fn window_layers_upload_once_capture_over_the_frame_and_leave() {
         f.windows.push(crate::windows::Window {
             id: 3,
             size: (4, 2),
-            pixels: red.clone().into(),
+            pixels: crate::windows::WindowPixels::Software(red.clone().into()),
             layered: false,
             version,
         });
@@ -1912,6 +1912,109 @@ fn window_layers_upload_once_capture_over_the_frame_and_leave() {
 
 // spec: WINE-GFX-10
 #[test]
+fn gpu_window_layers_upload_as_opaque_and_capture_over_the_frame() {
+    let (d, mut q, mut display, history) = setup();
+    let image = private(&d, &mut q);
+    // An X8R8G8B8-style GPU back buffer with alpha=0 must still composite opaquely.
+    let gpu_win = d
+        .create_image(&adv_gpu::resource::ImageDesc {
+            dimension: adv_gpu::resource::Dimension::D2,
+            size: adv_gpu::Extent {
+                width: 4,
+                height: 2,
+                depth_or_layers: 1,
+            },
+            format: adv_gpu::Format::Bgra8Unorm,
+            mips: 1,
+            samples: 1,
+            usage: adv_gpu::resource::Usage::SAMPLED | adv_gpu::resource::Usage::COPY_DST,
+            view_formats: &[],
+            label: "gpu window fixture",
+        })
+        .unwrap();
+    let upload = d
+        .create_buffer(&adv_gpu::resource::BufferDesc {
+            size: 32,
+            usage: adv_gpu::resource::BufferUsage::COPY_SRC,
+            memory: adv_gpu::resource::Memory::Upload,
+            label: "gpu window upload",
+        })
+        .unwrap();
+    // SAFETY: newly created upload buffer not submitted yet.
+    unsafe { upload.mapped().unwrap().as_mut() }.copy_from_slice(&[0u8, 255, 0, 0].repeat(8));
+    let mut enc = q.encoder("gpu window init");
+    enc.copy_buffer_to_image(
+        adv_gpu::encode::BufferCopy {
+            buffer: &upload,
+            offset: 0,
+            row_pitch: 16,
+            rows: 2,
+        },
+        adv_gpu::encode::ImageCopy {
+            image: &gpu_win,
+            mip: 0,
+            layer: 0,
+            origin: (0, 0, 0),
+        },
+        adv_gpu::Extent {
+            width: 4,
+            height: 2,
+            depth_or_layers: 1,
+        },
+    );
+    let init_token = q.submit(enc).unwrap();
+    assert!(
+        q.wait(init_token, std::time::Duration::from_secs(20))
+            .unwrap()
+    );
+    let windowed = |serial, version| {
+        let mut f = frame(serial, &image, if serial == 1 { all() } else { none() });
+        f.info.windows.push(WindowGeometry {
+            id: 5,
+            at: (12, 16),
+            size: (4, 2),
+            changed: false,
+        });
+        f.windows.push(crate::windows::Window {
+            id: 5,
+            size: (4, 2),
+            pixels: crate::windows::WindowPixels::Gpu(gpu_win.clone()),
+            layered: false,
+            version,
+        });
+        f
+    };
+    let shown = |display: &mut Display, q: &mut Queue, f| {
+        let token = display.present(q, f).unwrap();
+        assert!(q.wait(token, std::time::Duration::from_secs(20)).unwrap());
+        display.service(q).unwrap();
+        history.lock().unwrap().last().cloned().unwrap()
+    };
+    let first = shown(&mut display, &mut q, windowed(1, 1));
+    assert!(first.acquires.iter().any(|(l, _)| *l == LayerId::Window(5)));
+    let second = shown(&mut display, &mut q, windowed(2, 1));
+    assert!(
+        !second
+            .acquires
+            .iter()
+            .any(|(l, _)| *l == LayerId::Window(5))
+    );
+    let (send, done) = std::sync::mpsc::channel();
+    display.capture(&mut q, Box::new(move |r| send.send(r).unwrap()));
+    let captured = done
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    let at = |x: usize, y: usize| &captured.bgra[(y * 64 + x) * 4..][..4];
+    assert_eq!(at(12, 16), &[0, 255, 0, 255]);
+    assert_eq!(at(15, 17), &[0, 255, 0, 255]);
+    assert_eq!(at(16, 17), &[191, 128, 64, 255]);
+    let third = shown(&mut display, &mut q, frame(3, &image, none()));
+    assert!(third.layers.windows.is_empty());
+}
+
+// spec: WINE-GFX-10
+#[test]
 fn one_submission_can_publish_the_base_and_eight_windows() {
     let (d, mut q, mut display, history) = setup();
     let mut f = frame(1, &private(&d, &mut q), all());
@@ -1925,7 +2028,7 @@ fn one_submission_can_publish_the_base_and_eight_windows() {
         f.windows.push(crate::windows::Window {
             id,
             size: (4, 2),
-            pixels: vec![0; 32].into(),
+            pixels: crate::windows::WindowPixels::Software(vec![0; 32].into()),
             layered: false,
             version: 1,
         });

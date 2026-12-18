@@ -1167,6 +1167,7 @@ fn text_origin(operation: &Operation) -> crate::text::Origin {
 pub(super) fn present_operation(
     env: &mut Env<'_>,
     owner: Id,
+    hwnd: u32,
     surface: u32,
     deadline: Option<u64>,
     copy: Option<(Id, presentation::Copy)>,
@@ -1181,6 +1182,7 @@ pub(super) fn present_operation(
             owner,
             Operation::Present {
                 owner,
+                hwnd,
                 token,
                 surface,
                 deadline,
@@ -1233,6 +1235,7 @@ fn window_presented(env: &Env<'_>, owner: Id) {
 pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, Error> {
     let Operation::Present {
         owner,
+        hwnd,
         token,
         surface,
         deadline,
@@ -1257,7 +1260,7 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     let repeat = !flip && f.core.repeated(presentation, serial);
     if repeat && !verify {
         let provider = env.ext.get::<State>().provider;
-        let serial = (provider.repeat)(env.ext, *surface)?;
+        let serial = (provider.repeat)(env, *hwnd, *surface)?;
         window_presented(env, *owner);
         env.ext.get_mut::<State>().frames.eliminated_frames += 1;
         finish(

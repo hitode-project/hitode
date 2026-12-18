@@ -129,8 +129,10 @@ fn returning_from_software_to_native_publishes_whole_damage_once() {
     store.replace_native(native, replacement).unwrap();
     let plane = adv_device::surface::Plane {
         id: 9,
-        pixels: store[software].pixels,
-        pitch: store[software].pitch,
+        source: adv_device::surface::PlaneSource::Guest {
+            pixels: store[software].pixels,
+            pitch: store[software].pitch,
+        },
         x: 0,
         y: 0,
         width: 1,
@@ -2111,8 +2113,10 @@ fn window_planes_cover_the_base_and_expose_it_again_without_a_base_draw() {
     }
     let plane = adv_device::surface::Plane {
         id: 1,
-        pixels: window,
-        pitch: 16,
+        source: adv_device::surface::PlaneSource::Guest {
+            pixels: window,
+            pitch: 16,
+        },
         x: -2,
         y: 5,
         width: 4,
@@ -2186,8 +2190,10 @@ fn layered_planes_blend_premultiplied_alpha_over_base() {
         .unwrap();
     let plane = adv_device::surface::Plane {
         id: 2,
-        pixels: layer_pixels,
-        pitch: 8,
+        source: adv_device::surface::PlaneSource::Guest {
+            pixels: layer_pixels,
+            pitch: 8,
+        },
         x: 0,
         y: 0,
         width: 2,
@@ -2231,8 +2237,10 @@ fn layered_planes_blend_premultiplied_alpha_over_rgb565_base() {
         .unwrap();
     let plane = adv_device::surface::Plane {
         id: 2,
-        pixels: layer_pixels,
-        pitch: 8,
+        source: adv_device::surface::PlaneSource::Guest {
+            pixels: layer_pixels,
+            pitch: 8,
+        },
         x: 0,
         y: 0,
         width: 2,

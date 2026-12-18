@@ -512,18 +512,7 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             }
             adv_drv::user::window(ext, hwnd).map(|window| window.visible)
         },
-        window_presented: |ext, hwnd| {
-            let store = ext.get::<Surfaces<Snapshot>>();
-            if let Some(id) = store.base_source() {
-                let surface = &store[id];
-                adv_drv::user::input::scaled_front_frame(
-                    ext,
-                    hwnd,
-                    id,
-                    (surface.width, surface.height),
-                );
-            }
-        },
+        window_presented: |_, _| {},
         completed: frame_completed,
         fast_forward: |_| false,
         guest_frame_wait: winmm::frame_timer::take,
@@ -540,6 +529,7 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             Some(target)
         },
         remove: |ext, _, id| {
+            adv_drv::user::input::front_released(ext, id);
             if ext.get_mut::<Surfaces<Snapshot>>().delete(id) {
                 Ok(())
             } else {
@@ -556,7 +546,7 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
 
         present_copy: native_present,
 
-        repeat: |ext, id| ext.get_mut::<Surfaces<Snapshot>>().repeat_native_frame(id),
+        repeat: native_repeat,
         presentation_serial: |ext| ext.get::<Surfaces<Snapshot>>().output_serial(),
         vsync: |ext| {
             ext.try_get::<std::sync::Arc<adv_sync::vsync::Vsync>>()
@@ -631,16 +621,53 @@ fn d3d9_window_mode(
 
 #[cfg(feature = "gpu")]
 fn native_present(
-    ext: &mut adv_machine::Ext,
+    env: &mut Env<'_>,
+    hwnd: u32,
     id: u32,
     damage: Option<adv_device::surface::Region>,
     gpu: &mut adv_device::gpu::Gpu,
 ) -> Result<u64, adv_device::gpu::Error> {
-    let surfaces = ext.get_mut::<Surfaces<Snapshot>>();
-    surfaces
-        .present_native(id, damage, gpu)
-        .map_err(adv_device::gpu::Error::Invalid)?;
-    Ok(surfaces.stats.presentations)
+    let size = {
+        let surfaces = env.ext.get::<Surfaces<Snapshot>>();
+        let surface = &surfaces[id];
+        (surface.width, surface.height)
+    };
+    if adv_drv::user::is_base_window(env.ext, hwnd, id) {
+        let surfaces = env.ext.get_mut::<Surfaces<Snapshot>>();
+        surfaces
+            .present_native(id, damage, gpu)
+            .map_err(adv_device::gpu::Error::Invalid)?;
+        let serial = surfaces.stats.presentations;
+        adv_drv::user::input::scaled_front_frame(env.ext, hwnd, id, size);
+        Ok(serial)
+    } else {
+        adv_drv::user::present_plane(env, hwnd, id, Some(size), false)
+            .map_err(adv_device::gpu::Error::Invalid)
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn native_repeat(env: &mut Env<'_>, hwnd: u32, id: u32) -> Result<u64, adv_device::gpu::Error> {
+    let size = {
+        let surfaces = env.ext.get::<Surfaces<Snapshot>>();
+        let surface = &surfaces[id];
+        (surface.width, surface.height)
+    };
+    if adv_drv::user::is_base_window(env.ext, hwnd, id) {
+        let serial = env
+            .ext
+            .get_mut::<Surfaces<Snapshot>>()
+            .repeat_native_frame(id)?;
+        adv_drv::user::input::scaled_front_frame(env.ext, hwnd, id, size);
+        Ok(serial)
+    } else if adv_drv::user::is_shown_plane(env.ext, hwnd) {
+        env.ext
+            .get_mut::<Surfaces<Snapshot>>()
+            .repeat_native_frame(id)
+    } else {
+        adv_drv::user::present_plane(env, hwnd, id, Some(size), false)
+            .map_err(adv_device::gpu::Error::Invalid)
+    }
 }
 
 /// Memory DCs lent to the fronts' surfaces.

@@ -16,7 +16,7 @@ mod planes;
 #[cfg(feature = "gpu")]
 mod render;
 mod residency;
-pub use planes::Plane;
+pub use planes::{Plane, PlaneSource};
 #[cfg(feature = "gpu")]
 pub use residency::CpuReadback;
 use residency::Entry;
@@ -1834,31 +1834,75 @@ impl<P: Presenter> Surfaces<P> {
         let shown = &self.windows.layers;
         let mut windows = Vec::with_capacity(planes.len());
         for plane in planes {
-            let kept = shown
-                .iter()
-                .find(|w| w.id == plane.id)
-                .filter(|_| self.planes.contains(plane) && !drawn(plane));
-            windows.push(match kept {
+            let kept = shown.iter().find(|w| w.id == plane.id).filter(|_| {
+                self.planes.contains(plane)
+                    && (matches!(plane.source, PlaneSource::Native { .. }) || !drawn(plane))
+            });
+            let layer = match kept {
                 Some(window) => window.clone(),
                 None => {
-                    let row = plane.width as usize * 4;
-                    let mut pixels = Vec::with_capacity(row * plane.height as usize);
-                    for y in 0..plane.height {
-                        pixels.extend_from_slice(&m.read(plane.pixels + y * plane.pitch, row)?);
-                    }
-                    self.stats.copied_bytes += pixels.len() as u64;
+                    let pixels = match plane.source {
+                        PlaneSource::Guest { pixels, pitch } => {
+                            let row = plane.width as usize * 4;
+                            let mut bytes = Vec::with_capacity(row * plane.height as usize);
+                            for y in 0..plane.height {
+                                bytes.extend_from_slice(&m.read(pixels + y * pitch, row)?);
+                            }
+                            self.stats.copied_bytes += bytes.len() as u64;
+                            crate::frame::WindowPixels::Software(bytes.into())
+                        }
+                        PlaneSource::Native { surface, .. } => {
+                            let Some(target) = self.native_target(surface) else {
+                                continue;
+                            };
+                            if plane.width == 0 || plane.height == 0 {
+                                continue;
+                            }
+                            let src_rect = Rect {
+                                x: 0,
+                                y: 0,
+                                w: target.image.width(),
+                                h: target.image.height(),
+                            };
+                            let dst_rect = Rect {
+                                x: 0,
+                                y: 0,
+                                w: plane.width,
+                                h: plane.height,
+                            };
+                            let snapshot = self
+                                .gpu
+                                .target(plane.width, plane.height, false)
+                                .map_err(|error| error.to_string())?;
+                            self.gpu
+                                .blit(
+                                    &target.image,
+                                    src_rect,
+                                    &snapshot.image,
+                                    dst_rect,
+                                    crate::gpu::Filter::Linear,
+                                )
+                                .map_err(|error| error.to_string())?;
+                            let raw = snapshot
+                                .image
+                                .native_image()
+                                .ok_or_else(|| "snapshot target has no native image".to_string())?;
+                            crate::frame::WindowPixels::Gpu(raw)
+                        }
+                    };
                     self.windows.version += 1;
                     crate::frame::WindowLayer {
                         id: plane.id,
                         at: (plane.x, plane.y),
                         width: plane.width,
                         height: plane.height,
-                        pixels: pixels.into(),
+                        pixels,
                         layered: plane.layered,
                         version: self.windows.version,
                     }
                 }
-            });
+            };
+            windows.push(layer);
         }
         let key = |w: &crate::frame::WindowLayer| (w.id, w.at, w.layered, w.version);
         if !windows
@@ -2561,6 +2605,54 @@ impl<P: Presenter> Surfaces<P> {
         Ok(old)
     }
 
+    /// Whether `id` is a GPU-backed native surface in this store.
+    pub fn is_native_surface(&self, id: u32) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.is_native(id)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Present an existing native surface as the base using the store's GPU
+    /// handle, e.g. when window composition restores a native base (WINE-GFX-10).
+    pub fn present_native_stored(&mut self, id: u32) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        {
+            let image = self
+                .native_target(id)
+                .ok_or("unknown native surface")?
+                .image;
+            let extent = (image.width(), image.height());
+            let serial = self
+                .stats
+                .presentations
+                .checked_add(1)
+                .ok_or("presentation serial exhausted")?;
+            let damage = Region::whole(extent);
+            let video = self.native_video(extent);
+            let windows = self.window_layers(extent);
+            self.gpu
+                .present(&image, damage, serial, video, windows)
+                .map_err(|error| error.to_string())?;
+            self.software_pending = None;
+            self.software_source = None;
+            self.native_source = Some(id);
+            self.video_base = None;
+            self.stats.presentations = serial;
+            Ok(())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = id;
+            Err("native surface requires GPU presentation".into())
+        }
+    }
+
     /// Damage is relative to the preceding publication of this surface.
     #[cfg(feature = "gpu")]
     pub fn present_native(
@@ -2755,7 +2847,10 @@ impl<P: Presenter> Surfaces<P> {
             self.stats.presentations.checked_add(1).ok_or_else(|| {
                 crate::gpu::Error::Invalid("presentation serial exhausted".into())
             })?;
-        self.software_pending = None;
+        // Only a repeated base supersedes pending software work for the base.
+        if self.native_source == Some(id) {
+            self.software_pending = None;
+        }
         self.stats.presentations = serial;
         Ok(serial)
     }

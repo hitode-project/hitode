@@ -72,6 +72,8 @@ const IID_DEVICE: Iid = [
 ];
 
 type WindowSizeQuery = fn(&Ext, &Objects, u32, Option<u32>) -> Option<(u32, u32)>;
+type PresentFn =
+    fn(&mut Env<'_>, u32, u32, Option<adv_device::surface::Region>, &mut Gpu) -> Result<u64, Error>;
 
 /// Thin assembly operations; no higher-layer payload is owned by this frontend.
 #[derive(Clone, Copy)]
@@ -85,13 +87,11 @@ pub struct SurfaceProvider {
     pub remove: fn(&mut Ext, &mut dyn adv_cpu::backend::Guest, u32) -> Result<(), String>,
     pub replace: fn(&mut Ext, u32, Target) -> Result<(), String>,
     /// Rotates the surface's front; the region is what changed since its previous present.
-    pub present:
-        fn(&mut Ext, u32, Option<adv_device::surface::Region>, &mut Gpu) -> Result<u64, Error>,
+    pub present: PresentFn,
     /// Snapshot a preserved COPY front without rotating its writable target.
-    pub present_copy:
-        fn(&mut Ext, u32, Option<adv_device::surface::Region>, &mut Gpu) -> Result<u64, Error>,
+    pub present_copy: PresentFn,
     /// Complete a guest Present without publishing or executing a GPU command.
-    pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
+    pub repeat: fn(&mut Env<'_>, u32, u32) -> Result<u64, Error>,
     /// Shared serial includes other devices, GDI, DirectDraw and video fronts.
     pub presentation_serial: fn(&Ext) -> Option<u64>,
     /// Client size, or the size restored by a windowed reset of the named device.
@@ -432,6 +432,7 @@ enum Operation {
     },
     Present {
         owner: Id,
+        hwnd: u32,
         token: u64,
         surface: u32,
         deadline: Option<u64>,
@@ -1740,6 +1741,7 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             .map(|()| Completion::Command),
         Operation::Present {
             owner,
+            hwnd,
             surface,
             deadline,
             copy,
@@ -1747,16 +1749,16 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
         } => {
             gpu.set_base_video(crate::dshow::presented_video(env, owner.key()));
             let result = if let Some((device, copy)) = copy {
-                presentation::execute(env, &mut gpu, *device, *surface, *copy)
+                presentation::execute(env, &mut gpu, *device, *hwnd, *surface, *copy)
             } else {
                 let (rotate, damage) = match com(env).get_identity(&env.sys.objects, *owner) {
                     Some(Payload::Device(d)) => (d.frame.rotate, recording::changed(&d.frame)),
                     _ => (false, None),
                 };
                 if rotate {
-                    (provider.present)(env.ext, *surface, damage, &mut gpu)
+                    (provider.present)(env, *hwnd, *surface, damage, &mut gpu)
                 } else {
-                    (provider.present_copy)(env.ext, *surface, damage, &mut gpu)
+                    (provider.present_copy)(env, *hwnd, *surface, damage, &mut gpu)
                 }
             };
             result.map(|serial| Completion::Presented(serial, *deadline))
@@ -2205,7 +2207,19 @@ fn present(
     if device(env, this.addr()).unwrap().gpu_lost {
         return Outcome::Return(DEVICE_LOST);
     }
-    recording::present_operation(env, id, surface, deadline, copy.map(|copy| (id, copy)))
+    let target_hwnd = if override_window.0 != 0 {
+        override_window.0
+    } else {
+        parameters.hDeviceWindow
+    };
+    recording::present_operation(
+        env,
+        id,
+        target_hwnd,
+        surface,
+        deadline,
+        copy.map(|copy| (id, copy)),
+    )
 }
 
 struct Misc {
