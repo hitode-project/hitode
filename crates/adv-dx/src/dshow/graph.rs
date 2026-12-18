@@ -59,8 +59,9 @@ pub(crate) struct Origin {
 }
 /// Sample guest time alongside device time when a real output may drive it,
 /// including while sources wait for a device. Running graphs follow it so
-/// >50 ms guest clock clamps during heavy video decoding do not permanently
-/// drift the graph behind audio hardware and starve DirectSound renderers.
+/// guest clock clamps over 50 ms during heavy video decoding do not
+/// permanently drift the graph behind audio hardware and starve DirectSound
+/// renderers.
 pub(crate) fn clock_sample(env: &Env<'_>) -> Origin {
     let guest_us = env.sys.clock.now_us();
     let clock = env
