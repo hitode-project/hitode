@@ -1,4 +1,5 @@
 use super::*;
+use adv_device::queue::{QueueBuffer, QueueHandle, Samples};
 use std::collections::BTreeMap;
 
 const DRVM_MAPPER_PREFERRED_GET: u32 = 0x2015;
@@ -66,48 +67,44 @@ impl Format {
         }
     }
 }
-struct Header {
-    at: u32,
-    samples: Vec<f32>,
-    flags: u32,
-    loops: u32,
-}
-struct Span {
-    start: u64,
-    end: u64,
-    frames: u64,
-}
 struct Wave {
     format: Format,
     device: u32,
     callback: Callback,
-    headers: Vec<Header>,
+    /// Headers written and not yet done, in play order.
+    headers: VecDeque<u32>,
     read_scratch: Vec<u8>,
-    free_samples: Vec<Vec<f32>>,
-    index: usize,
-    offset: usize,
-    loop_start: Option<usize>,
-    loops: u32,
-    tail: u64,
-    tail_origin: u64,
-    tail_frames: u64,
-    spans: VecDeque<Span>,
+    queue: QueueHandle,
+    /// Headers the queue had no room for yet, in order.
+    waiting: VecDeque<QueueBuffer>,
+    /// Completions the mixer settled, as (position at the header's end,
+    /// header), in order.
     done: VecDeque<(u64, u32)>,
-    played: u64,
+    /// The position when paused.
     paused: Option<u64>,
     volume: u32,
+    /// Written headers the mixer may still read, in play order, for
+    /// refreshing; none for PlaySound.
+    mirrored: VecDeque<Mirrored>,
+}
+/// A written header's samples and where the guest keeps them.
+struct Mirrored {
+    /// Its hand-over index in the queue.
+    index: u64,
+    header: u32,
+    data: u32,
+    frames: usize,
+    samples: Samples,
+    begin_loop: bool,
+    end_loop: bool,
 }
 impl Wave {
-    fn recycle_headers(&mut self) {
-        const MAX_POOLED_BUFFERS: usize = 8;
-        const MAX_POOLED_SAMPLES: usize = 65_536;
-        for mut header in self.headers.drain(..) {
-            if self.free_samples.len() < MAX_POOLED_BUFFERS
-                && header.samples.capacity() > 0
-                && header.samples.capacity() <= MAX_POOLED_SAMPLES
-            {
-                header.samples.clear();
-                self.free_samples.push(header.samples);
+    /// Hand waiting headers to the queue, in order.
+    fn feed(&mut self) {
+        while let Some(buffer) = self.waiting.pop_front() {
+            if let Err(buffer) = self.queue.push(buffer) {
+                self.waiting.push_front(buffer);
+                break;
             }
         }
     }
@@ -169,7 +166,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
     let wave = waves.devices.get_mut(&a[0]).unwrap();
     let result = match name {
         "waveOutClose" => {
-            if wave.headers.iter().any(|h| h.at != 0) {
+            if !wave.headers.is_empty() {
                 33
             } else {
                 audio.remove_pcm(id);
@@ -222,70 +219,70 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
                 env.cpu
                     .read(read(env, a[1])?, &mut wave.read_scratch[..byte_len])
                     .map_err(|e| e.to_string())?;
-                if let Some(last) = wave.headers.last() {
-                    write(env, last.at + 24, a[1])?;
+                if let Some(&last) = wave.headers.back() {
+                    write(env, last + 24, a[1])?;
                 }
                 write(env, a[1] + 24, 0)?;
                 write(env, a[1] + 16, (flags | 16) & !1)?;
-                let mut samples = wave.free_samples.pop().unwrap_or_default();
+                // The whole header converts now, as it always has; the
+                // mixer plays it, and repeats loop groups, from here.
+                let mut samples = Vec::new();
                 wave.format
                     .samples_into(&wave.read_scratch[..byte_len], &mut samples);
-                wave.headers.push(Header {
-                    at: a[1],
+                let buffer = QueueBuffer::new(
                     samples,
-                    flags,
-                    loops: read(env, a[1] + 20)?,
+                    a[1],
+                    flags & 4 != 0,
+                    flags & 8 != 0,
+                    read(env, a[1] + 20)?,
+                    time,
+                );
+                // The guest may rewrite the header in place as it plays,
+                // as winmm reads it while playing on Windows.
+                wave.mirrored.push_back(Mirrored {
+                    index: wave.queue.pushed() + wave.waiting.len() as u64,
+                    header: a[1],
+                    data: read(env, a[1])?,
+                    frames: byte_len / usize::from(wave.format.align),
+                    samples: buffer.samples.clone(),
+                    begin_loop: buffer.begin_loop,
+                    end_loop: buffer.end_loop,
                 });
+                wave.waiting.push_back(buffer);
+                wave.feed();
+                wave.headers.push_back(a[1]);
                 env.ext.get_mut::<Stats>().wave_headers += 1;
                 0
             }
         }
         "waveOutPause" => {
             if wave.paused.is_none() {
-                wave.paused = Some(time);
-                audio.pause_pcm(id, true, env.sys.clock.now_us());
+                let frames = wave.queue.frames(time);
+                wave.paused = Some(frames);
+                audio.pause_queue(id, Some(frames));
             }
             0
         }
         "waveOutRestart" => {
-            if let Some(at) = wave.paused.take() {
-                let delta = time.saturating_sub(at);
-                wave.tail += delta;
-                wave.tail_origin += delta;
-                for span in &mut wave.spans {
-                    span.start += delta;
-                    span.end += delta;
-                }
-                for (due, _) in &mut wave.done {
-                    *due += delta;
-                }
-                audio.pause_pcm(id, false, env.sys.clock.now_us());
+            if wave.paused.take().is_some() {
+                audio.pause_queue(id, None);
             }
             0
         }
         "waveOutReset" => {
-            audio.remove_pcm(id);
-            for header in &wave.headers {
-                if header.at != 0 {
-                    complete(env, wave.callback, header.at)?;
-                }
+            audio.flush_queue(id, &mut wave.queue);
+            for &at in &wave.headers {
+                complete(env, wave.callback, at)?;
             }
-            wave.recycle_headers();
-            wave.spans.clear();
+            wave.headers.clear();
+            wave.waiting.clear();
+            wave.mirrored.clear();
             wave.done.clear();
-            wave.index = 0;
-            wave.offset = 0;
-            wave.loop_start = None;
-            wave.loops = 0;
-            wave.played = 0;
-            wave.tail = time;
-            wave.tail_origin = time;
-            wave.tail_frames = 0;
             wave.paused = None;
             0
         }
         "waveOutBreakLoop" => {
-            wave.loops = 0;
+            audio.break_loop(id, &wave.queue);
             0
         }
         "waveOutGetPosition" => {
@@ -294,21 +291,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
             } else if a[2] < 12 {
                 1
             } else {
-                let time = wave.paused.unwrap_or(time);
-                let frames = wave.played
-                    + wave
-                        .spans
-                        .iter()
-                        .map(|s| {
-                            if time >= s.end {
-                                s.frames
-                            } else if time > s.start {
-                                (time - s.start) * s.frames / (s.end - s.start).max(1)
-                            } else {
-                                0
-                            }
-                        })
-                        .sum::<u64>();
+                let frames = wave.paused.unwrap_or_else(|| wave.queue.frames(time));
                 let kind = read(env, a[1])?;
                 if kind == 2 {
                     write(env, a[1] + 4, frames as u32)?;
@@ -343,13 +326,7 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
         }
         "waveOutSetVolume" => {
             wave.volume = a[1];
-            audio.set_stereo_gain(
-                id,
-                [
-                    (a[1] & 65535) as f32 / 65535.0,
-                    (a[1] >> 16) as f32 / 65535.0,
-                ],
-            );
+            audio.set_stereo_gain(id, gain(a[1]));
             0
         }
         _ => 8,
@@ -360,6 +337,12 @@ fn result(env: &mut Env<'_>, name: &str, a: &[u32]) -> Result<(u32, Option<Notic
         pump(env)?;
     }
     Ok((result, None))
+}
+fn gain(volume: u32) -> [f32; 2] {
+    [
+        (volume & 65535) as f32 / 65535.0,
+        (volume >> 16) as f32 / 65535.0,
+    ]
 }
 fn complete(env: &mut Env<'_>, callback: Callback, at: u32) -> Result<(), String> {
     if at == 0 {
@@ -386,121 +369,38 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
     let now = now(env);
     let guest = env.sys.clock.now_us();
     let mut waves = std::mem::take(env.ext.get_mut::<Waves>());
+    for event in audio.take_queue_events(env.sys.pid) {
+        if let adv_device::AudioEvent::Done {
+            source,
+            epoch,
+            tag,
+            frames,
+        } = event
+            && let Some(wave) = waves.devices.get_mut(&(source as u32))
+            && epoch == wave.queue.epoch()
+        {
+            wave.done.push_back((frames, tag));
+        }
+    }
     let mut next = None;
-    for (&handle, wave) in &mut waves.devices {
-        if wave.paused.is_some() {
-            continue;
-        }
-        while wave.spans.front().is_some_and(|s| s.end <= now) {
-            wave.played += wave.spans.pop_front().unwrap().frames;
-        }
-        while wave.done.front().is_some_and(|&(due, _)| due <= now) {
+    for wave in waves.devices.values_mut() {
+        wave.feed();
+        // A header is done once the position the guest reads passed its end.
+        let position = wave.paused.unwrap_or_else(|| wave.queue.frames(now));
+        while wave.done.front().is_some_and(|&(end, _)| end <= position) {
             let (_, at) = wave.done.pop_front().unwrap();
             complete(env, wave.callback, at)?;
-            if let Some(header) = wave.headers.iter_mut().find(|h| h.at == at) {
-                header.at = 0;
+            if let Some(index) = wave.headers.iter().position(|&header| header == at) {
+                wave.headers.remove(index);
             }
+            wave.mirrored.retain(|mirrored| mirrored.header != at);
         }
-        if wave.spans.is_empty() && wave.done.is_empty() && wave.index == wave.headers.len() {
-            wave.recycle_headers();
-            wave.index = 0;
-        }
-        if wave.tail < now {
-            wave.tail = now;
-            wave.tail_origin = now;
-            wave.tail_frames = 0;
-        }
-        let channels = usize::from(wave.format.channels);
-        while wave.index < wave.headers.len() {
-            let header = &wave.headers[wave.index];
-            let lead = if wave.loop_start.is_some() || header.flags & 4 != 0 {
-                LOOP_LEAD
-            } else {
-                LEAD
-            };
-            if wave.tail >= now + lead {
-                break;
-            }
-            if wave.offset == 0 && header.flags & 4 != 0 && wave.loop_start.is_none() {
-                wave.loop_start = Some(wave.index);
-                wave.loops = header.loops;
-            }
-            let remaining = (header.samples.len() - wave.offset) / channels;
-            let frames = remaining.min(
-                ((now + lead - wave.tail) * u64::from(wave.format.rate) / 1_000_000).max(1)
-                    as usize,
-            );
-            if frames != 0 {
-                let end = wave.offset + frames * channels;
-                if audio
-                    .push_pcm(adv_device::mixer::PcmBlock {
-                        stream_id: source(env, handle),
-                        guest_pts_us: guest.saturating_add(wave.tail.saturating_sub(now)),
-                        sample_rate: wave.format.rate,
-                        channels: wave.format.channels,
-                        samples: header.samples[wave.offset..end].to_vec(),
-                    })
-                    .is_err()
-                {
-                    // The playback clock can outpace the mixer during a device change.
-                    if wave.spans.is_empty() && audio.pcm_drained(source(env, handle)) {
-                        return Err("waveOut PCM queue limit".into());
-                    }
-                    break;
-                }
-                audio.set_stereo_gain(
-                    source(env, handle),
-                    [
-                        (wave.volume & 65535) as f32 / 65535.0,
-                        (wave.volume >> 16) as f32 / 65535.0,
-                    ],
-                );
-                let (next_frames, next_tail) = advance_tail(
-                    wave.tail_origin,
-                    wave.tail_frames,
-                    frames as u64,
-                    wave.format.rate,
-                );
-                wave.spans.push_back(Span {
-                    start: wave.tail,
-                    end: next_tail,
-                    frames: frames as u64,
-                });
-                wave.tail_frames = next_frames;
-                wave.tail = next_tail;
-                wave.offset = end;
-            }
-            if wave.offset < header.samples.len() {
-                break;
-            }
-            if header.flags & 8 != 0
-                && let Some(start) = wave.loop_start
-            {
-                if wave.loops > 1
-                    && wave.headers[start..=wave.index]
-                        .iter()
-                        .any(|h| !h.samples.is_empty())
-                {
-                    wave.loops -= 1;
-                    wave.index = start;
-                    wave.offset = 0;
-                    continue;
-                }
-                for h in &wave.headers[start..=wave.index] {
-                    wave.done.push_back((wave.tail, h.at));
-                }
-                wave.loop_start = None;
-            } else if wave.loop_start.is_none() {
-                wave.done.push_back((wave.tail, header.at));
-            }
-            wave.index += 1;
-            wave.offset = 0;
-        }
-        if wave.index < wave.headers.len() || !wave.done.is_empty() {
-            let due = wave
-                .done
-                .front()
-                .map_or(now + 10_000, |&(due, _)| due.min(now + 10_000));
+        refresh(env, wave)?;
+        if wave.paused.is_none() && !wave.headers.is_empty() {
+            let due = wave.done.front().map_or(now + 10_000, |&(end, _)| {
+                let rate = u64::from(wave.format.rate);
+                (now + ((end - position) * 1_000_000).div_ceil(rate)).min(now + 10_000)
+            });
             let deadline = guest + due.saturating_sub(now);
             next = Some(next.map_or(deadline, |n: u64| n.min(deadline)));
         }
@@ -509,8 +409,67 @@ pub(super) fn pump(env: &mut Env<'_>) -> Result<Option<u64>, String> {
     Ok(next)
 }
 
+/// Once the mixer asks, read the next 30 ms it will play from the headers'
+/// memory again, following loop groups back to their start, so an in-place
+/// rewrite sounds within about that lead.
+fn refresh(env: &mut Env<'_>, wave: &mut Wave) -> Result<(), String> {
+    let Some(mirror) = wave.queue.state.mirrored() else {
+        return Ok(());
+    };
+    if !mirror.take() {
+        return Ok(());
+    }
+    let (index, mut offset, read) = mirror.cursor();
+    let lead = (u64::from(wave.format.rate) * adv_device::xaudio2::LOOPING_REFRESH_US / 1_000_000)
+        .max(1) as usize;
+    let Some(mut at) = wave.mirrored.iter().position(|m| m.index == index) else {
+        // Nothing written is left to read: what comes is read when written.
+        mirror.refreshed(read, lead as u64);
+        return Ok(());
+    };
+    let align = usize::from(wave.format.align);
+    let channels = usize::from(wave.format.channels);
+    let mut left = lead;
+    let mut samples = Vec::new();
+    // Each buffer at most twice: a loop group wraps once within the lead.
+    for _ in 0..wave.mirrored.len() * 2 {
+        let mirrored = &wave.mirrored[at];
+        let frames = mirrored.frames.saturating_sub(offset).min(left);
+        if frames != 0 {
+            wave.read_scratch.resize(frames * align, 0);
+            env.cpu
+                .read(
+                    mirrored.data + (offset * align) as u32,
+                    &mut wave.read_scratch,
+                )
+                .map_err(|e| e.to_string())?;
+            wave.format.samples_into(&wave.read_scratch, &mut samples);
+            for (slot, sample) in mirrored.samples[offset * channels..].iter().zip(&samples) {
+                slot.store(sample.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            left -= frames;
+        }
+        if left == 0 {
+            break;
+        }
+        let start = mirrored.end_loop.then(|| {
+            (0..=at)
+                .rev()
+                .find(|&group| wave.mirrored[group].begin_loop)
+                .unwrap_or(at)
+        });
+        at = match start {
+            Some(start) => start,
+            None if at + 1 < wave.mirrored.len() => at + 1,
+            None => break,
+        };
+        offset = 0;
+    }
+    mirror.refreshed(read, (lead - left) as u64);
+    Ok(())
+}
+
 pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], looping: bool) -> u32 {
-    let time = now(env);
     let waves = env.ext.get_mut::<Waves>();
     waves.next += 1;
     let handle = 0x6000_0000 | waves.next;
@@ -522,34 +481,38 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
     };
     let mut samples = Vec::new();
     format.samples_into(bytes, &mut samples);
-    waves.devices.insert(
-        handle,
-        Wave {
-            format,
-            device: u32::MAX,
-            callback,
-            headers: vec![Header {
-                at: 0,
-                samples,
-                flags: if looping { 12 } else { 0 },
-                loops: if looping { u32::MAX } else { 0 },
-            }],
-            index: 0,
-            offset: 0,
-            loop_start: None,
-            loops: 0,
-            tail: time,
-            tail_origin: time,
-            tail_frames: 0,
-            spans: VecDeque::new(),
-            done: VecDeque::new(),
-            played: 0,
-            paused: None,
-            volume: u32::MAX,
-            read_scratch: Vec::new(),
-            free_samples: Vec::new(),
-        },
-    );
+    let handed_us = now(env);
+    let source = source(env, handle);
+    let Ok(queue) =
+        env.ext
+            .get::<AudioControl>()
+            .add_queue(source, format.rate, format.channels, [1.0; 2])
+    else {
+        // No source: the sound is already finished.
+        return handle;
+    };
+    let mut wave = Wave {
+        format,
+        device: u32::MAX,
+        callback,
+        headers: VecDeque::from([0]),
+        read_scratch: Vec::new(),
+        queue,
+        waiting: VecDeque::from([QueueBuffer::new(
+            samples,
+            0,
+            looping,
+            looping,
+            if looping { u32::MAX } else { 0 },
+            handed_us,
+        )]),
+        done: VecDeque::new(),
+        paused: None,
+        volume: u32::MAX,
+        mirrored: VecDeque::new(),
+    };
+    wave.feed();
+    env.ext.get_mut::<Waves>().devices.insert(handle, wave);
     env.ext.get_mut::<Stats>().wave_headers += 1;
     handle
 }
@@ -558,7 +521,7 @@ pub(super) fn sound_finished(env: &Env<'_>, handle: u32) -> bool {
         .get::<Waves>()
         .devices
         .get(&handle)
-        .is_none_or(|w| w.index == w.headers.len() && w.done.is_empty())
+        .is_none_or(|w| w.headers.is_empty())
 }
 pub(super) fn discard_sound(env: &mut Env<'_>, handle: u32) {
     env.ext.get_mut::<Waves>().devices.remove(&handle);
@@ -589,7 +552,6 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
     if args[0] == 0 {
         return Outcome::Return(11);
     }
-    let now = now(env);
     let waves = env.ext.get_mut::<Waves>();
     waves.next += 1;
     let handle = 0x6000_0000 | waves.next;
@@ -599,27 +561,33 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
         instance: args[4],
         flags: args[5] & 0x70000,
     };
-    waves.devices.insert(
+    let source = source(env, handle);
+    let queue = match env.ext.get::<AudioControl>().add_queue(
+        source,
+        format.rate,
+        format.channels,
+        [1.0; 2],
+    ) {
+        Ok(queue) => queue,
+        Err(_) => return Outcome::Return(7), // MMSYSERR_NOMEM
+    };
+    // The pump runs at least every 10 ms while headers are out, within
+    // half the 30 ms refresh lead, so a refresh needs no wake of its own.
+    queue.state.mirror(adv_device::feed::Wake::None);
+    env.ext.get_mut::<Waves>().devices.insert(
         handle,
         Wave {
             format,
             device: if args[1] == 0 { 0 } else { u32::MAX },
             callback,
-            headers: Vec::new(),
+            headers: VecDeque::new(),
             read_scratch: Vec::new(),
-            free_samples: Vec::new(),
-            index: 0,
-            offset: 0,
-            loop_start: None,
-            loops: 0,
-            tail: now,
-            tail_origin: now,
-            tail_frames: 0,
-            spans: VecDeque::new(),
+            queue,
+            waiting: VecDeque::new(),
             done: VecDeque::new(),
-            played: 0,
             paused: None,
             volume: u32::MAX,
+            mirrored: VecDeque::new(),
         },
     );
     if let Err(error) = write(env, args[0], handle) {
@@ -637,75 +605,4 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
 
 pub(super) fn is_native(env: &Env<'_>, handle: u32) -> bool {
     env.ext.get::<Waves>().devices.contains_key(&handle)
-}
-
-fn advance_tail(origin: u64, pushed_frames: u64, frames: u64, rate: u32) -> (u64, u64) {
-    let next_frames = pushed_frames + frames;
-    let next_tail = origin + ((u128::from(next_frames) * 1_000_000) / u128::from(rate)) as u64;
-    (next_frames, next_tail)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // spec: WINE-AUD-8
-    #[test]
-    fn wave_resumes_when_the_mixer_catches_up() {
-        let mut machine = Machine::new(
-            adv_cpu::Cpu::new(adv_machine::layout::PARK_ADDR, false).unwrap(),
-            Registry::default(),
-            adv_machine::Clock::virtual_time(),
-        )
-        .unwrap();
-        let audio = AudioControl::new(false);
-        machine.ext.insert(audio.clone());
-        machine.ext.insert(Waves::default());
-        machine.ext.insert(Stats::default());
-        machine
-            .visit_context(None, |env| {
-                let format =
-                    Format::parse(&[1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x44, 0xac, 0, 0, 1, 0, 8, 0])
-                        .unwrap();
-                let handle = play_sound(env, format, &[192; 441], false);
-                // The previous audio is still in the mixer after the wave clock advanced.
-                for i in 0..128 {
-                    assert!(
-                        audio
-                            .push_pcm(adv_device::mixer::PcmBlock {
-                                stream_id: source(env, handle),
-                                guest_pts_us: i * 10_000,
-                                sample_rate: format.rate,
-                                channels: format.channels,
-                                samples: vec![0.0; 441],
-                            })
-                            .is_ok()
-                    );
-                }
-                assert!(pump(env).unwrap().is_some());
-                assert_eq!(env.ext.get::<Waves>().devices[&handle].index, 0);
-                audio.sync_clock(100_000);
-                pump(env).unwrap();
-                assert_eq!(env.ext.get::<Waves>().devices[&handle].index, 1);
-            })
-            .unwrap();
-    }
-
-    // spec: DEV-AUDIO-1
-    #[test]
-    fn cumulative_wave_tail_avoids_sub_microsecond_drift() {
-        let origin = 1_000_000;
-        let rate = 44_100;
-        let mut pushed = 0;
-        let mut tail = origin;
-        for _ in 0..2_500 {
-            (pushed, tail) = advance_tail(origin, pushed, 2048, rate);
-        }
-        let exact = origin + ((u128::from(2_500u64 * 2048) * 1_000_000) / u128::from(rate)) as u64;
-        assert_eq!(tail, exact);
-        const {
-            assert!(LEAD >= 100_000);
-            assert!(LOOP_LEAD < LEAD && LOOP_LEAD >= 50_000);
-        }
-    }
 }

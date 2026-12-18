@@ -3,7 +3,7 @@ use crate::argument::CallError;
 use adv_abi::{GuestPtr, Registry, guest::check_range, win32};
 use adv_cpu::backend::{Backend, Guest, GuestExt, Prot};
 use adv_device::{AudioControl, AudioEvent, RingState, ring::RingConfig};
-use adv_machine::{Conv, Env, Machine, Objects, Outcome, Wait};
+use adv_machine::{Conv, Env, Machine, Objects, Outcome};
 use adv_os::Heaps;
 use adv_os::com::{Com, ComIdentity, QueryError};
 use std::collections::BTreeMap;
@@ -428,13 +428,10 @@ struct Buffer {
     spatial: Option<Deferred<Source>>,
     playing: bool,
     looping: bool,
-    retuned: bool,
-    min_lead_bytes: u32,
+    /// Where the current generation starts, held as the play cursor until
+    /// the mixer publishes that generation's position.
     base: u32,
-    anchor: u64,
     last_play_us: std::sync::atomic::AtomicU64,
-    queued_frames: u64,
-    notice_bytes: u64,
     notifications: Vec<(u32, u32)>,
     /// Whether a deferred buffer has its voice, which it reports as
     /// DSBSTATUS_LOCSOFTWARE once AcquireResources or Play allocated it.
@@ -461,104 +458,73 @@ impl Buffer {
         let gain = db(self.volume);
         [gain * db(-self.pan.max(0)), gain * db(self.pan.min(0))]
     }
-    fn progress(&self, now: u64) -> u64 {
-        u64::from(self.base)
-            + if self.playing {
-                now.saturating_sub(self.anchor)
-                    .saturating_mul(u64::from(self.frequency))
-                    / 1_000_000
-                    * u64::from(self.format.align())
-            } else {
-                0
-            }
+    /// Whether a playing one-shot buffer has played out by `now`: once the
+    /// mixer's end for this generation reached the consumer, so status and
+    /// cursors agree.
+    fn finished(&self, now: u64) -> bool {
+        if self.looping || self.len == 0 {
+            return false;
+        }
+        self.voice
+            .as_ref()
+            .and_then(|voice| voice.ended(now, self.generation))
+            .unwrap_or(false)
+    }
+    /// The device time the play cursor is read at. As on Windows, it moves in
+    /// 10 ms steps for every buffer, so full-ring writers such as Wine's
+    /// DSoundRender see no free space between steps and sleep instead of
+    /// spinning. The time is stepped before the position wraps, and a natural
+    /// end reads the unstepped time. Clamped against the last observed play
+    /// time so a cursor already reported never rewinds.
+    fn quantized_play_us(&self, now: u64) -> u64 {
+        (now - now % 10_000).max(self.last_play_us.load(std::sync::atomic::Ordering::Relaxed))
     }
     fn cursors(&self, now: u64, device_connected: bool) -> (u32, u32) {
-        // Quantize live looping streaming play cursors to 10 ms mixer blocks
-        // (matching Windows DirectSound) so full-ring writers such as Wine's
-        // DSoundRender see zero free space between ticks and sleep instead of
-        // busy-spinning on microsecond cursor advances. Clamp against the last
-        // observed play timestamp so enabling quantization on device attach
-        // never rewinds an already-reported play cursor.
-        let play_now = if device_connected && self.playing && self.looping {
-            let bytes_per_sec = u64::from(self.frequency) * u64::from(self.format.align().max(1));
-            if bytes_per_sec > 0 && u64::from(self.len) * 5 >= bytes_per_sec {
-                let quantized = now - now % 10_000;
-                let prev = self.last_play_us.load(std::sync::atomic::Ordering::Relaxed);
-                let play_now = quantized.max(prev);
-                self.last_play_us
-                    .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
-                play_now
-            } else {
-                self.last_play_us
-                    .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-                now
-            }
-        } else {
-            if self.playing {
-                self.last_play_us
-                    .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
-            }
-            now
-        };
-        if self.playback_clock.uses_device_time()
-            && let Some((play, write)) = self
-                .voice
-                .as_ref()
-                .and_then(|voice| voice.cursors_at(play_now, now, self.generation))
+        // A stopped buffer's cursors stay where it stopped, write on play, as
+        // on Windows, while the mixer plays out what it already mixed.
+        if !self.playing {
+            return (self.base, self.base);
+        }
+        // A natural end reads the unstepped time, so status and cursors agree.
+        if self.finished(now) {
+            return (0, 0);
+        }
+        let play_now = self.quantized_play_us(now);
+        self.last_play_us
+            .fetch_max(play_now, std::sync::atomic::Ordering::Relaxed);
+        if let Some((play, write)) = self
+            .voice
+            .as_ref()
+            .and_then(|voice| voice.cursors_at(play_now, now, self.generation))
         {
             return (
                 play,
                 if device_connected {
                     write
-                } else if !self.playing
-                    || (!self.looping && self.progress(now) >= u64::from(self.len))
-                {
-                    play
                 } else {
-                    self.staged_lead(play, 0)
+                    self.staged_lead(play)
                 },
             );
         }
         if self.len == 0 {
             return (0, 0);
         }
-        if device_connected && self.playing && !self.retuned {
-            // A fresh Play or SetCurrentPosition has not been mixed yet; hold
-            // play at the start anchor and expose the initial staged lead so
-            // neither cursor jumps or inverts when the first callback runs.
-            let play = self.base;
-            return (play, self.staged_lead(play, 0));
-        }
-        let progress = self.progress(now);
-        if !self.looping && progress >= u64::from(self.len) {
-            return (0, 0);
-        }
-        let align = self.format.align().max(1);
-        let play = ((progress % u64::from(self.len)) as u32) / align * align;
-        let write = if !self.playing {
-            play
-        } else if device_connected {
-            let elapsed = progress.saturating_sub(u64::from(self.base));
-            let carried = u64::from(self.min_lead_bytes).saturating_sub(elapsed);
-            self.staged_lead(play, carried)
-        } else {
-            self.staged_lead(play, 0)
-        };
-        (play, write)
+        // The mixer has not mixed this generation yet: hold play at its start
+        // and expose the staged lead, so neither cursor jumps or inverts once
+        // it does.
+        (self.base, self.staged_lead(self.base))
     }
     /// Without a live mixer frontier (or before the first callback), a playing
     /// buffer's write cursor leads its play cursor by the staged source window
-    /// (up to 30 ms, capped at half the buffer); a stopped buffer's equals it.
-    fn staged_lead(&self, play: u32, min_bytes: u64) -> u32 {
-        if !self.playing || self.len == 0 {
+    /// (up to 30 ms, capped at half the buffer).
+    fn staged_lead(&self, play: u32) -> u32 {
+        if self.len == 0 {
             return play;
         }
         let align = u64::from(self.format.align().max(1));
         let frames = u64::from(self.len) / align;
         let lead = adv_device::ring::RingVoice::staged_lead_frames(frames, self.frequency) * align;
-        let lead = lead
-            .max(min_bytes)
-            .min(u64::from(self.len.saturating_sub(align as u32)));
+        let lead = lead.min(u64::from(self.len.saturating_sub(align as u32)));
         let write = if self.looping {
             u64::from(play) + lead
         } else {
@@ -574,8 +540,6 @@ impl Buffer {
             .cursor(now, device_connected)
             .min(self.len.saturating_sub(self.format.align()));
         self.playing = false;
-        self.retuned = false;
-        self.min_lead_bytes = 0;
         self.last_play_us
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
@@ -647,8 +611,10 @@ pub struct Sound {
     next_audio_id: u64,
     next_storage_id: u64,
     storage_records: BTreeMap<u64, StorageRecord>,
-    pending_release: BTreeMap<u64, (u64, bool)>,
-    pending_notices: Vec<(u64, u32, u64, u64)>,
+    pending_release: BTreeMap<u64, u64>,
+    /// Mixer notifications as (source, event, crossed device time, generation).
+    /// (source, event, crossed_us, generation, stop)
+    pending_notices: Vec<(u64, u32, u64, u64, bool)>,
     ready_notices: Vec<u32>,
     pub queued_samples: u64,
     pub nonzero_samples: u64,
@@ -712,7 +678,7 @@ impl Sound {
         for buffer in self.buffers(objects).filter(|buffer| buffer.len != 0) {
             status.buffers += 1;
             status.locked += u64::from(!buffer.locks.is_empty());
-            if buffer.playing && (buffer.looping || buffer.progress(now) < u64::from(buffer.len)) {
+            if buffer.playing && !buffer.finished(now) {
                 status.playing += 1;
                 status.looping += u64::from(buffer.looping);
             }
@@ -924,15 +890,14 @@ fn install_audio<B: Backend>(
 }
 
 /// Queue source retirement before releasing an exiting machine's guest memory.
-/// The supervisor retries a false result after servicing the shared audio stream.
-pub fn shutdown(ext: &mut adv_machine::Ext) -> bool {
+pub fn shutdown(ext: &mut adv_machine::Ext) {
     let Some(sound) = ext.try_get_mut::<Sound>() else {
-        return true;
+        return;
     };
     sound.enabled = false;
     sound.pending_notices.clear();
     sound.ready_notices.clear();
-    sound.audio.remove_owner(sound.owner)
+    sound.audio.remove_owner(sound.owner);
 }
 
 fn create_class(e: &mut Env<'_>, iid: [u8; 16], outer: u32, output: u32) -> Outcome {
@@ -1053,9 +1018,8 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
     if let Some(buffer) = destroyed.value.buffer {
         s.buffer_ids.remove(&buffer.audio_id);
         if let Some(storage) = buffer.storage {
-            let queued = s.audio.remove_pcm(buffer.audio_id);
-            s.pending_release
-                .insert(buffer.audio_id, (storage.id, queued));
+            s.audio.remove_pcm(buffer.audio_id);
+            s.pending_release.insert(buffer.audio_id, storage.id);
             if let Some(record) = s.storage_records.get_mut(&storage.id) {
                 record.live_buffers = record.live_buffers.saturating_sub(1);
                 record.pending_voices.insert(buffer.audio_id);
@@ -1226,10 +1190,8 @@ fn empty_fx(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, CallError>
         // caller's sentinel. No interface reference or COM header is allocated.
         return Ok(OBJECT_NOT_FOUND);
     }
-    let playing = buffer.playing
-        && (buffer.looping
-            || buffer.len == 0
-            || buffer.progress(e.sys.clock.now_us()) < u64::from(buffer.len));
+    let playing =
+        buffer.playing && !buffer.finished(buffer.playback_clock.now_us(e.sys.clock.now_us()));
     if playing || !buffer.locks.is_empty() {
         return Ok(INVALID_CALL);
     }
@@ -1331,15 +1293,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             Vec::new()
         };
         let s = e.ext.get_mut::<Sound>();
-        let snapshot = s.buffer(&e.sys.objects, a).map(|buf| {
-            (
-                buf.storage_addr(),
-                buf.len,
-                buf.playing,
-                buf.base,
-                buf.queued_frames,
-            )
-        });
+        let snapshot = s
+            .buffer(&e.sys.objects, a)
+            .map(|buf| (buf.storage_addr(), buf.len, buf.playing, buf.base));
         let connected = s.audio.device_connected();
         let cursor = s
             .buffer(&e.sys.objects, a)
@@ -1746,13 +1702,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     spatial,
                     playing: false,
                     looping: false,
-                    retuned: false,
-                    min_lead_bytes: 0,
                     base: 0,
-                    anchor: now,
                     last_play_us: std::sync::atomic::AtomicU64::new(0),
-                    queued_frames: 0,
-                    notice_bytes: 0,
                     notifications: Vec::new(),
                     acquired: false,
                     locks: Vec::new(),
@@ -1856,13 +1807,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     spatial: orig_spatial,
                     playing: false,
                     looping: false,
-                    retuned: false,
-                    min_lead_bytes: 0,
                     base: 0,
-                    anchor: now,
                     last_play_us: std::sync::atomic::AtomicU64::new(0),
-                    queued_frames: 0,
-                    notice_bytes: 0,
                     notifications: Vec::new(),
                     acquired: false,
                     locks: Vec::new(),
@@ -2003,7 +1949,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         return Ok(0);
     }
     if let Kind::Spatial(parent) = kind {
-        return spatial_call(e, name, parent, now);
+        return spatial_call(e, name, parent);
     }
     if matches!(name, "SetFX" | "GetObjectInPath") {
         return empty_fx(e, a, name);
@@ -2134,12 +2080,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     .spatial
                     .map_or(buf.frequency, |source| source.applied.frequency),
                 _ => {
-                    u32::from(
-                        buf.playing
-                            && (buf.len == 0
-                                || buf.looping
-                                || buf.progress(now) < u64::from(buf.len)),
-                    ) | if buf.playing && buf.looping { 4 } else { 0 }
+                    u32::from(buf.playing && !buf.finished(now))
+                        | if buf.playing && buf.looping { 4 } else { 0 }
                         | if buf.acquired { 0x10 } else { 0 }
                 }
             };
@@ -2154,7 +2096,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 return Ok(INVALID);
             }
             buf.volume = b as i32;
-            spatialize(&s.audio, &s.listener.applied, buf, now);
+            spatialize(&s.audio, &s.listener.applied, buf);
             0
         }
         "SetPan" => {
@@ -2170,7 +2112,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 return Ok(CONTROL_UNAVAILABLE);
             }
             buf.pan = b as i32;
-            spatialize(&s.audio, &s.listener.applied, buf, now);
+            spatialize(&s.audio, &s.listener.applied, buf);
             0
         }
         "SetFrequency" => {
@@ -2189,8 +2131,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 }
                 None => freq,
             };
-            if (buf.spatial.is_none() || rate != buf.frequency) && !retune(&s.audio, buf, rate, now)
-            {
+            if (buf.spatial.is_none() || rate != buf.frequency) && !retune(&s.audio, buf, rate) {
                 return Ok(INVALID_CALL);
             }
             0
@@ -2233,23 +2174,16 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             }
             let base = b / buf.format.align() * buf.format.align();
             let generation = buf.generation.wrapping_add(1);
-            if !s.audio.seek_ring(buf.audio_id, base, generation) {
-                return Ok(INVALID_CALL);
-            }
+            s.audio.seek_ring(buf.audio_id, base, generation);
             buf.base = base;
-            buf.anchor = now;
             buf.last_play_us
                 .store(0, std::sync::atomic::Ordering::Relaxed);
-            buf.retuned = false;
-            buf.min_lead_bytes = 0;
-            buf.queued_frames = 0;
-            buf.notice_bytes = u64::from(buf.base);
             buf.generation = generation;
             0
         }
         "Play" => {
             buf.acquired |= buf.flags & LOC_DEFER != 0;
-            let ended = !buf.looping && buf.len != 0 && buf.progress(now) >= u64::from(buf.len);
+            let ended = buf.finished(now);
             let starting = !buf.playing || ended;
             let generation = if starting {
                 buf.generation.wrapping_add(1)
@@ -2328,21 +2262,14 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 }
             }
             let looping = args[3] & 1 != 0;
-            if !s
-                .audio
-                .play_ring_at(buf.audio_id, looping, generation, ended.then_some(0))
-            {
-                return Ok(INVALID_CALL);
-            }
+            // A start resumes where the buffer stopped or was set, as on
+            // Windows, not where the mixer stopped mixing ahead of it.
+            s.audio
+                .play_ring_at(buf.audio_id, looping, generation, starting.then_some(base));
             if starting {
                 buf.base = base;
-                buf.anchor = now;
                 buf.last_play_us
                     .store(0, std::sync::atomic::Ordering::Relaxed);
-                buf.retuned = false;
-                buf.min_lead_bytes = 0;
-                buf.queued_frames = 0;
-                buf.notice_bytes = u64::from(base);
             }
             buf.generation = generation;
             buf.playing = true;
@@ -2351,9 +2278,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         }
         "Stop" => {
             let generation = buf.generation.wrapping_add(1);
-            if !s.audio.stop_ring_generation(buf.audio_id, generation) {
-                return Ok(INVALID_CALL);
-            }
+            s.audio.stop_ring_generation(buf.audio_id, generation);
             buf.stop(now, s.audio.device_connected());
             buf.generation = generation;
             for &(offset, handle) in &buf.notifications {
@@ -2540,7 +2465,7 @@ type SourceUpdate = Box<dyn Fn(&mut Source)>;
 
 /// `IDirectSound3DListener` on a primary buffer and `IDirectSound3DBuffer`
 /// on a secondary one; `parent` is the buffer's own interface.
-fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32, now: u64) -> Result<u32, CallError> {
+fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32) -> Result<u32, CallError> {
     let args: [u32; 8] = std::array::from_fn(|i| e.arg(i as u32));
     let float = |i: usize| f32::from_bits(args[i]);
     let vector = |i: usize| Vector::from_words([args[i], args[i + 1], args[i + 2]]);
@@ -2672,7 +2597,7 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32, now: u64) -> Result<u3
                     .and_then(|object| object.buffer.as_mut())
                     .filter(|buffer| buffer.spatial.is_some())
                 {
-                    spatialize(&s.audio, &s.listener.applied, buffer, now);
+                    spatialize(&s.audio, &s.listener.applied, buffer);
                 }
             }
         }
@@ -2771,7 +2696,7 @@ fn spatial_call(e: &mut Env<'_>, name: &str, parent: u32, now: u64) -> Result<u3
         .and_then(|object| object.buffer.as_mut())
         .unwrap();
     if buffer.spatial.as_mut().unwrap().set(apply, update) {
-        spatialize(&s.audio, &s.listener.applied, buffer, now);
+        spatialize(&s.audio, &s.listener.applied, buffer);
     }
     Ok(0)
 }
@@ -2789,40 +2714,20 @@ fn mix(listener: &Listener, buf: &Buffer) -> ([f32; 2], u32) {
 }
 /// Sends `buf`'s gains and rate to the mixer. A rate change the mixer
 /// refuses under backpressure keeps the previous rate.
-fn spatialize(audio: &AudioControl, listener: &Listener, buf: &mut Buffer, now: u64) {
+fn spatialize(audio: &AudioControl, listener: &Listener, buf: &mut Buffer) {
     let (gains, rate) = mix(listener, buf);
     audio.set_stereo_gain(buf.audio_id, gains);
     if rate != buf.frequency {
-        retune(audio, buf, rate, now);
+        retune(audio, buf, rate);
     }
 }
-/// Restarts `buf`'s playback clock at `rate` from its current position.
-fn retune(audio: &AudioControl, buf: &mut Buffer, rate: u32, now: u64) -> bool {
-    let connected = audio.device_connected();
-    let (base, write) = buf.cursors(now, connected);
-    let generation = buf.generation.wrapping_add(1);
-    if audio
-        .set_frequency_generation(buf.audio_id, rate, generation)
-        .is_err()
-    {
+/// Plays `buf` on at `rate`. The mixer's position runs on through the change
+/// in the same generation, so notifications already crossed stay due.
+fn retune(audio: &AudioControl, buf: &mut Buffer, rate: u32) -> bool {
+    if audio.set_frequency(buf.audio_id, rate).is_err() {
         return false;
     }
-    if buf.playing && buf.len != 0 {
-        buf.retuned = true;
-        buf.min_lead_bytes =
-            ((u64::from(write) + u64::from(buf.len) - u64::from(base)) % u64::from(buf.len)) as u32;
-    } else {
-        buf.retuned = false;
-        buf.min_lead_bytes = 0;
-    }
-    buf.base = base;
-    buf.anchor = now;
-    buf.last_play_us
-        .store(0, std::sync::atomic::Ordering::Relaxed);
     buf.frequency = rate;
-    buf.queued_frames = 0;
-    buf.notice_bytes = u64::from(buf.base);
-    buf.generation = generation;
     true
 }
 fn count_create_failure(e: &mut Env<'_>, reason: CreateFailure) {
@@ -2835,13 +2740,6 @@ fn call(e: &mut Env<'_>) -> Outcome {
     audio.sync_clock(now);
     let method = &e.sys.thunks.get(e.thunk).name;
     let create = method.ends_with("::CreateSoundBuffer");
-    if (create || method.ends_with("::DuplicateSoundBuffer")) && !audio.can_insert_source() {
-        return Outcome::Block {
-            wait: Wait::Until(now + 1000),
-            then: Box::new(|e, _| call(e)),
-            allow_time_skip: false,
-        };
-    }
     match result(e) {
         Ok(v) => Outcome::Return(v),
         Err(err) => {
@@ -2859,11 +2757,6 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
     let mut fired = Vec::new();
     let s = m.ext.get_mut::<Sound>();
     s.audio.sync_clock(guest_now);
-    for (&source, (_, queued)) in &mut s.pending_release {
-        if !*queued {
-            *queued = s.audio.remove_pcm(source);
-        }
-    }
     (s.queued_samples, s.nonzero_samples) = s.audio.stream().rendered_samples();
     let now = s.playback_clock.now_us(guest_now);
     for event in s.audio.take_events_for_owner(s.owner) {
@@ -2872,14 +2765,16 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
                 source,
                 generation,
                 event,
-                due_us,
-            } => {
-                if s.playback_clock.uses_device_time() {
-                    s.pending_notices.push((source, event, due_us, generation));
-                }
-            }
+                crossed_us,
+                stop,
+                ..
+            } => s
+                .pending_notices
+                .push((source, event, crossed_us, generation, stop)),
+            // Queue completions are taken by waveOut.
+            AudioEvent::Done { .. } => {}
             AudioEvent::Released { source } => {
-                if let Some((storage_id, _)) = s.pending_release.remove(&source) {
+                if let Some(storage_id) = s.pending_release.remove(&source) {
                     let should_free = if let Some(record) = s.storage_records.get_mut(&storage_id) {
                         record.pending_voices.remove(&source);
                         record.live_buffers == 0 && record.pending_voices.is_empty()
@@ -2897,56 +2792,31 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
         }
     }
     let mut next = None;
-    if !s.playback_clock.uses_device_time() {
-        for &identity in s.buffer_ids.values() {
-            let buffer = s
-                .com
-                .get_identity_mut(&mut m.sys.objects, identity)
-                .unwrap()
-                .buffer
-                .as_mut()
-                .unwrap();
-            if !buffer.playing || buffer.len == 0 {
-                continue;
-            }
-            let progress = buffer.progress(now).min(if buffer.looping {
-                u64::MAX
-            } else {
-                u64::from(buffer.len)
-            });
-            let total = u64::from(buffer.len);
-            for &(offset, event) in &buffer.notifications {
-                let signal = if offset == u32::MAX {
-                    !buffer.looping && progress >= total
-                } else {
-                    let at = buffer.notice_bytes / total * total + u64::from(offset);
-                    let at = if at < buffer.notice_bytes {
-                        at + total
-                    } else {
-                        at
-                    };
-                    at < progress
-                };
-                if signal {
-                    s.ready_notices.push(event);
-                    next = Some(guest_now);
-                }
-            }
-            buffer.notice_bytes = progress;
-        }
-        fired.append(&mut s.ready_notices);
-    }
+    let connected = s.audio.device_connected();
     s.pending_notices
-        .retain(|&(source, event, due, generation)| {
-            if !s
+        .retain(|&(source, event, crossed, generation, stop)| {
+            let Some(buffer) = s
                 .buffer_ids
                 .get(&source)
                 .and_then(|&id| s.com.get_identity(&m.sys.objects, id)?.buffer.as_ref())
-                .is_some_and(|buffer| buffer.generation == generation)
-            {
+                .filter(|buffer| buffer.generation == generation)
+            else {
                 return false;
-            }
-            if due <= now {
+            };
+            // A quantized play cursor steps in 10 ms blocks. Signal at the
+            // first step past the crossing, so the cursor the guest reads has
+            // reached the notification and a refill keyed on
+            // GetCurrentPosition never picks the segment playing. A natural
+            // stop signals once the buffer ended, as GetStatus reports it.
+            let (visible, due) = if stop {
+                (now, crossed)
+            } else {
+                (
+                    buffer.quantized_play_us(now),
+                    crossed.div_ceil(10_000) * 10_000,
+                )
+            };
+            if due <= visible {
                 fired.push(event);
                 if let Some(trace) = s.trace.as_mut() {
                     let _ = writeln!(
@@ -2970,30 +2840,26 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             .buffer
             .as_mut()
             .unwrap();
-        if buffer.playing
-            && !buffer.looping
-            && buffer.len != 0
-            && buffer.progress(now) >= u64::from(buffer.len)
-        {
+        if buffer.playing && buffer.finished(now) {
             buffer.playing = false;
             buffer.base = 0;
         }
     }
-    // A headless virtual device needs only the next source boundary. The real
-    // callback wakes execution when notifications/retirements are available.
-    if !s.playback_clock.uses_device_time() {
+    // Without a live device the mixer moves only when the session syncs it:
+    // wake at the next notification or end its play cursor reaches.
+    if !connected {
         for buffer in s
             .buffers(&m.sys.objects)
             .filter(|buffer| buffer.playing && buffer.len != 0)
         {
-            let progress = buffer.progress(now);
+            let progress = u64::from(buffer.cursor(now, connected));
             let total = u64::from(buffer.len);
             let mut boundary = if buffer.looping { None } else { Some(total) };
             for &(offset, _) in &buffer.notifications {
                 if offset == u32::MAX {
                     continue;
                 }
-                let at = progress / total * total + u64::from(offset);
+                let at = u64::from(offset);
                 let at = if at <= progress { at + total } else { at };
                 boundary = Some(boundary.map_or(at, |old| old.min(at)));
             }
@@ -3103,7 +2969,7 @@ mod tests {
         let child_movie = child.ext.get_mut::<Sound>().allocate_audio_id().unwrap();
         assert_eq!(parent_movie, (0x1000_u64 << 32) | 2);
         assert_eq!(child_movie, (0x2000_u64 << 32) | 2);
-        assert!(shutdown(&mut parent.ext));
+        shutdown(&mut parent.ext);
         drop(parent);
         assert_eq!(
             invoke(
@@ -3966,12 +3832,10 @@ mod tests {
         let next_header = heap_next(&mut m);
         let next_mapping = m.sys.vm.alloc(&mut m.cpu, 4096, Prot::RW).unwrap();
         m.sys.vm.free(&mut m.cpu, next_mapping).unwrap();
-        let audio = m.ext.get::<Sound>().audio.clone();
-        let _reader = audio.stream().device_reader(44100, 2).unwrap();
-        for _ in 0..7000 {
-            audio.set_gain(0, 1.0);
-        }
-        // Reject mixer insertion directly to exercise cleanup after allocation.
+        // The mixer refuses an exited owner's sources: exercise cleanup
+        // after allocation.
+        let sound = m.ext.get::<Sound>();
+        sound.audio.remove_owner(sound.owner);
         for _ in 0..32 {
             assert_eq!(
                 invoke(
@@ -4130,8 +3994,8 @@ mod tests {
             out, [0.5; 40],
             "outstanding Lock writes must be device-visible"
         );
-        advance(&mut m, 25_000);
-        assert_eq!(position(&mut m, b), 25);
+        advance(&mut m, 30_000);
+        assert_eq!(position(&mut m, b), 30);
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::Unlock", &[b, data, 100, 0, 0]),
             0
@@ -4159,26 +4023,33 @@ mod tests {
             invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]),
             0
         );
+        // The play cursor steps 10 ms at a time, as on Windows.
         advance(&mut m, 25_000);
-        assert_eq!(position(&mut m, b), 100);
+        assert_eq!(position(&mut m, b), 80);
+        advance(&mut m, 5_000);
+        assert_eq!(position(&mut m, b), 120);
         // Without live output the write cursor leads by 30 ms, as on Windows.
-        assert_eq!(write_cursor(&mut m, b), 220);
+        assert_eq!(write_cursor(&mut m, b), 240);
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::SetFrequency", &[b, 2000]),
             0
         );
-        advance(&mut m, 25_000);
-        assert_eq!(position(&mut m, b), 300);
+        advance(&mut m, 20_000);
+        // The mixer takes the new rate at its next output frame.
+        let at = position(&mut m, b);
+        assert!((276..=280).contains(&at), "{at}");
         // At 2000 Hz this 100-frame buffer is 50 ms long, so the 30 ms lead caps at half the
-        // buffer (50 frames = 200 bytes): (300 + 200) % 400 == 100.
-        assert_eq!(write_cursor(&mut m, b), 100);
+        // buffer (50 frames = 200 bytes).
+        assert_eq!(write_cursor(&mut m, b), (at + 200) % 400);
         invoke(&mut m, "IDirectSoundBuffer8::Stop", &[b]);
         advance(&mut m, 500_000);
-        assert_eq!(position(&mut m, b), 300);
-        assert_eq!(write_cursor(&mut m, b), 300);
+        assert_eq!(position(&mut m, b), at);
+        assert_eq!(write_cursor(&mut m, b), at);
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]);
-        advance(&mut m, 25_000);
-        assert_eq!(position(&mut m, b), 100);
+        advance(&mut m, 20_000);
+        // 20 ms at 2000 Hz is 40 frames, 160 bytes, from where it stopped.
+        let moved = (position(&mut m, b) + 400 - at) % 400;
+        assert!((156..=160).contains(&moved), "{moved}");
         invoke(&mut m, "IDirectSoundBuffer8::SetCurrentPosition", &[b, 399]);
         assert_eq!(position(&mut m, b), 396);
     }
@@ -4509,7 +4380,7 @@ mod tests {
         m.cpu.write(storage, &[192; 30]).unwrap();
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[voice, 0, 0, 0]);
         pump(&mut m).unwrap();
-        advance(&mut m, 30_000);
+        advance(&mut m, 31_000);
         // No callback has consumed the first generation and no pump has normalized
         // natural completion yet. The new Play must not inherit its queued PCM.
         m.cpu.write(storage, &[64; 30]).unwrap();
@@ -4660,7 +4531,7 @@ mod tests {
     }
     #[test]
     // spec: DEV-AUDIO-2
-    fn saturated_controls_preserve_buffer_state_and_stop_notifications() {
+    fn controls_past_a_full_queue_apply_in_order_and_stop_notifies() {
         let mut m = machine();
         let b = buffer(
             &mut m,
@@ -4698,21 +4569,19 @@ mod tests {
             .push((u32::MAX, event));
         let audio = sound.audio.clone();
         let mut reader = audio.stream().device_reader(1000, 2).unwrap();
+        // A command that changes nothing only takes a command slot.
         for _ in 0..6144 {
-            assert!(audio.set_gain(source, 1.0));
+            audio.send_nothing(source);
         }
-        assert!(!audio.set_gain(source, 1.0));
-        let before = {
+        let generation = {
             let buf = m.ext.get::<Sound>().buffer(&m.sys.objects, b).unwrap();
-            (
-                buf.playing,
-                buf.looping,
-                buf.base,
-                buf.anchor,
-                buf.frequency,
-                buf.generation,
-            )
+            buf.generation
         };
+        // The ring's lane of Locks and Unlocks is full too: the rate change
+        // follows them as a command.
+        for _ in 0..300 {
+            audio.committed(source, 0, 0);
+        }
         for (name, args) in [
             ("Stop", vec![b]),
             ("SetCurrentPosition", vec![b, 100]),
@@ -4721,23 +4590,13 @@ mod tests {
         ] {
             assert_eq!(
                 invoke(&mut m, &format!("IDirectSoundBuffer8::{name}"), &args),
-                INVALID_CALL,
-                "{name} must report backpressure"
-            );
-            let buf = m.ext.get::<Sound>().buffer(&m.sys.objects, b).unwrap();
-            assert_eq!(
-                (
-                    buf.playing,
-                    buf.looping,
-                    buf.base,
-                    buf.anchor,
-                    buf.frequency,
-                    buf.generation
-                ),
-                before
+                0,
+                "{name}"
             );
         }
-        assert!(m.ext.get::<Sound>().ready_notices.is_empty());
+        let buf = m.ext.get::<Sound>().buffer(&m.sys.objects, b).unwrap();
+        assert!(buf.playing && !buf.looping);
+        assert_eq!((buf.frequency, buf.generation), (2000, generation + 3));
         for _ in 0..4 {
             reader.read(&mut [0.0; 2], 0);
             audio.maintain();
@@ -4771,8 +4630,9 @@ mod tests {
         };
         let audio = m.ext.get::<Sound>().audio.clone();
         let mut reader = audio.stream().device_reader(1000, 2).unwrap();
+        // A command that changes nothing only takes a command slot.
         for _ in 0..6143 {
-            assert!(audio.set_gain(source, 1.0));
+            audio.send_nothing(source);
         }
         assert_eq!(
             invoke(&mut m, "IDirectSoundBuffer8::SetCurrentPosition", &[b, 100]),
@@ -4825,7 +4685,7 @@ mod tests {
             0
         );
         invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 0]);
-        advance(&mut m, 1_000);
+        advance(&mut m, 2_000);
         pump(&mut m).unwrap();
         assert!(matches!(
             m.sys.objects.get(at_zero),
@@ -5003,13 +4863,14 @@ mod tests {
         );
 
         // Seek on dup, orig cursor is unaffected
+        let stopped_at = position(&mut m, orig);
         invoke(
             &mut m,
             "IDirectSoundBuffer8::SetCurrentPosition",
             &[dup, 50],
         );
         assert_eq!(position(&mut m, dup), 50);
-        assert_eq!(position(&mut m, orig), 0);
+        assert_eq!(position(&mut m, orig), stopped_at);
 
         // Lock & Unlock on orig writes to shared storage and affects both
         invoke(
@@ -5401,9 +5262,10 @@ mod tests {
         assert_eq!(write_cursor(&mut m, b), 40);
         let mut half_rate = [0.0; 40];
         reader.read(&mut half_rate, 1_000_000);
+        // The new converter is primed with the frames already played, so
+        // its output runs on at +0.5 instead of rising from silence.
         assert!(
-            half_rate.iter().all(|&sample| sample > 0.2)
-                && half_rate[4..].iter().all(|&sample| sample > 0.45),
+            half_rate.iter().all(|&sample| sample > 0.45),
             "expected staged +0.5 frames after downward retune, got {half_rate:?}"
         );
 
@@ -5416,8 +5278,7 @@ mod tests {
         let mut double_rate = [0.0; 20];
         reader.read(&mut double_rate, 1_000_000);
         assert!(
-            double_rate.iter().all(|&sample| sample > 0.2)
-                && double_rate[4..].iter().all(|&sample| sample > 0.45),
+            double_rate.iter().all(|&sample| sample > 0.45),
             "expected staged +0.5 frames after upward retune, got {double_rate:?}"
         );
     }

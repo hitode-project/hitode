@@ -167,7 +167,6 @@ struct State {
     callbacks: VecDeque<device::Callback>,
     next_buffer: u32,
     next_generation: u64,
-    next_pcm_refresh: u64,
     pending_callbacks: VecDeque<device::Callback>,
     worker_started: bool,
     voice_state_poll: Option<VoiceStatePoll>,
@@ -595,6 +594,12 @@ fn wrap_engine(env: &mut Env<'_>, version: usize, out: u32) -> Outcome {
     let (control, mut graph) = device::Graph::new_with_rate(output_rate);
     graph.owner = object;
     graph.generation = generation;
+    graph.set_wake(
+        env.ext
+            .get::<adv_device::AudioControl>()
+            .stream()
+            .execution_wake(),
+    );
     let source = source(env, object);
     env.ext
         .get::<adv_device::AudioControl>()
@@ -1149,6 +1154,9 @@ fn create_voice(env: &mut Env<'_>, engine: u32, index: usize) -> Outcome {
     let version = env.ext.get::<State>().engines[&engine].version;
     let original = env.ext.get::<State>().engines[&engine].original;
     let kind = (index - 5) as u32;
+    if kind == 0 {
+        env.ext.get::<adv_device::AudioControl>().warm();
+    }
     let argc = if version == 0 && index == 7 { 7 } else { 8 };
     let mut args: Vec<_> = (0..argc as u32).map(|i| env.arg(i)).collect();
     let saved = args.clone();
@@ -1770,6 +1778,11 @@ fn native_change(
 fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
     let prepared = (|| {
         let descriptor: [u32; 9] = words(env, args[1], 9)?.try_into().unwrap();
+        let wake = env
+            .ext
+            .get::<adv_device::AudioControl>()
+            .stream()
+            .execution_wake();
         if env.ext.get::<State>().voices[&this]
             .state
             .queued
@@ -1877,7 +1890,7 @@ fn submit(env: &mut Env<'_>, this: u32, args: &[u32]) -> Outcome {
                 .as_ref()
                 .and_then(device::SourceDecoder::pcm_format)
         {
-            SubmittedData::LoopingPcm(buffer.share_looping_pcm(format, voice.channels))
+            SubmittedData::LoopingPcm(buffer.share_looping_pcm(format, voice.channels, wake))
         } else {
             SubmittedData::Owned(data)
         };
@@ -2048,8 +2061,17 @@ fn worker(env: &mut Env<'_>) -> Outcome {
     )
 }
 
+/// Hand the graphs' callbacks to the worker once the device reaches them. A
+/// graph wakes the session when it emits, and a callback not yet due sets
+/// the deadline. Without a live device the mixer moves only when the session
+/// syncs it, so the session wakes each 10 ms pass while a graph has
+/// something to run.
 pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String> {
     let now = machine.sys.clock.now_us();
+    let connected = machine
+        .ext
+        .get::<adv_device::AudioControl>()
+        .device_connected();
     let device_now = machine
         .ext
         .get::<adv_device::AudioControl>()
@@ -2070,11 +2092,18 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
                 state.callbacks.push_back(callback);
             }
         }
-        deadline = Some(now + 10_000);
     }
-    let refresh = now >= state.next_pcm_refresh;
-    if refresh {
-        state.next_pcm_refresh = now + 10_000;
+    let busy = |id: &u32, engine: &Engine| {
+        !engine.fallback
+            && engine.running
+            && (!engine.callbacks.is_empty()
+                || state
+                    .voices
+                    .values()
+                    .any(|voice| voice.engine == *id && voice.playing))
+    };
+    if !connected && state.engines.iter().any(|(id, engine)| busy(id, engine)) {
+        deadline = Some(now + 10_000);
     }
     for voice in state.voices.values().filter(|voice| voice.playing) {
         let engine = &state.engines[&voice.engine];
@@ -2084,15 +2113,17 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
         if let Some(buffer) = voice.buffers.front()
             && let SubmittedData::LoopingPcm(pcm) = &buffer.data
         {
-            if refresh {
-                pcm.refresh(voice.rate, voice.ratio, |offset, bytes| {
+            // The mixer asks for a refresh once half the refreshed lead is
+            // left, waking the session.
+            if pcm.wants_refresh() {
+                let played = voice.state.samples.load(Ordering::Relaxed);
+                pcm.refresh(voice.rate, voice.ratio, played, |offset, bytes| {
                     machine
                         .cpu
                         .read(buffer.descriptor[2] + offset, bytes)
                         .is_ok()
                 });
             }
-            deadline = Some(state.next_pcm_refresh);
         }
     }
     let mut ready = VecDeque::new();

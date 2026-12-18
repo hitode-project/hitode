@@ -7,14 +7,15 @@
 //! [`default_gm_dls`] supplies a minimal General MIDI metadata collection so
 //! `dmloader` resolves `GUID_DefaultGMCollection` without shipping an uncompressed
 //! SoundFont or DLS sample bank.
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BTreeMap;
 
 use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_device::{
     AudioControl,
+    clock::Anchor,
     midi::{MidiEvent, SAMPLE_RATE, SoftLimiter, Synth as MidiSynth},
-    mixer::PcmBlock,
+    synth::{self, Core, Engine},
 };
 use adv_machine::{Env, Machine, Outcome, layout::PAGE};
 
@@ -129,14 +130,8 @@ const DMUS_PORT_USER_MODE_SYNTH: u32 = 2;
 const DMUS_PC_SYSTEMMEMORY: u32 = 0x7fff_ffff;
 const DMUS_EVENT_STRUCTURED: u32 = 1;
 
-// Fixed output lead on device playback time covers host callback delay, one
-// callback burst, 44.1 -> 48 kHz sinc resampler lookahead, and 10 ms pump /
-// execution-slice jitter without starving the mixer.
-const LEAD_US: u64 = 80_000;
-const BLOCK_FRAMES: usize = 441;
 const LATENCY_100NS: i64 = 500_000;
 const PUMP_INTERVAL_US: u64 = 10_000;
-const MAX_CATCHUP_US: u64 = 200_000;
 /// Reuse the guest master clock reading across bursts of back-to-back `PlayBuffer`
 /// calls (such as 16-channel CC7 fade updates) to avoid per-message guest COM
 /// continuations while keeping external clock jumps bounded.
@@ -236,33 +231,6 @@ pub struct Stats {
     pub rendered_frames: u64,
 }
 
-#[derive(Clone, Copy)]
-struct QueuedEvent {
-    at_us: u64,
-    seq: u64,
-    group: u32,
-    event: MidiEvent,
-}
-impl PartialEq for QueuedEvent {
-    fn eq(&self, other: &Self) -> bool {
-        self.at_us == other.at_us && self.seq == other.seq
-    }
-}
-impl Eq for QueuedEvent {}
-impl PartialOrd for QueuedEvent {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for QueuedEvent {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .at_us
-            .cmp(&self.at_us)
-            .then_with(|| other.seq.cmp(&self.seq))
-    }
-}
-
 struct GroupSynth {
     engine: MidiSynth,
     running: u8,
@@ -283,20 +251,23 @@ struct Synth {
     next_download: u32,
     downloads: BTreeMap<u32, u32>,
     priorities: BTreeMap<(u32, u32), u32>,
+    core: synth::Shared<Voice>,
+    pcm_scratch: Vec<u8>,
+    clock_anchor: Option<(u64, i64)>,
+    /// Maps master clock reference times onto device time.
+    anchor: Anchor,
+}
+
+/// The synthesizers behind one DirectMusic synthesizer: up to 15 channel
+/// groups share a primary engine, more get one each.
+#[derive(Default)]
+struct Engines {
     primary_engine: Option<MidiSynth>,
     group_slots: BTreeMap<u32, (u8, u8)>,
     synths: BTreeMap<u32, GroupSynth>,
     mix_scratch: Vec<f32>,
     part_scratch: Vec<f32>,
-    pcm_scratch: Vec<u8>,
-    events: BinaryHeap<QueuedEvent>,
-    next_seq: u64,
-    origin_us: u64,
-    frames: u64,
-    clock_anchor: Option<(u64, i64)>,
     limiter: SoftLimiter,
-    pending_pcm: Option<PcmBlock>,
-    pushed_gain: Option<f32>,
 }
 
 struct Sink {
@@ -446,7 +417,13 @@ pub fn stats<B: Backend>(machine: &Machine<B>) -> Stats {
     machine
         .ext
         .try_get::<State>()
-        .map_or(Stats::default(), |state| state.stats)
+        .map_or(Stats::default(), |state| {
+            let mut stats = state.stats;
+            for synth in state.synths.values() {
+                stats.rendered_frames += synth.core().rendered;
+            }
+            stats
+        })
 }
 
 /// Advance all active DirectMusic synthesizers on host time and push PCM blocks
@@ -455,7 +432,6 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
     let Some(audio) = machine.ext.try_get::<AudioControl>().cloned() else {
         return Ok(None);
     };
-    let pid = machine.sys.pid;
     let now = machine.sys.clock.now_us();
     let Some(state) = machine.ext.try_get_mut::<State>() else {
         return Ok(None);
@@ -471,16 +447,13 @@ pub fn pump<B: Backend>(machine: &mut Machine<B>) -> Result<Option<u64>, String>
     }
     audio.sync_clock(now);
     let device_now = audio.device_time_us();
-    let mut any_active = false;
+    let mut again = false;
     for addr in active_ids {
-        let mut rendered = 0u64;
         if let Some(synth) = state.synths.get_mut(&addr) {
-            rendered = render_to_mixer(synth, &audio, pid, device_now)?;
-            any_active = true;
+            again |= synth::pump(&synth.core, &audio, device_now)?;
         }
-        state.stats.rendered_frames += rendered;
     }
-    Ok(any_active.then_some(now + PUMP_INTERVAL_US))
+    Ok(again.then_some(now + PUMP_INTERVAL_US))
 }
 
 fn is_native_active_sink(sinks: &BTreeMap<u32, Sink>, sink: u32) -> bool {
@@ -510,9 +483,13 @@ fn device_now_us(env: &Env<'_>) -> u64 {
 }
 
 fn synth_gain_parts(synth: &Synth) -> (f32, f32) {
+    gain_parts(synth.volume_db, synth.volume_boost_db)
+}
+
+fn gain_parts(volume_db: i32, volume_boost_db: i32) -> (f32, f32) {
     let total_db = BASE_GAIN_DB
-        .saturating_add(synth.volume_db)
-        .saturating_add(synth.volume_boost_db);
+        .saturating_add(volume_db)
+        .saturating_add(volume_boost_db);
     let linear = db_to_gain(total_db);
     // Apply OxiSynth unity compensation and any positive boost before the soft
     // peak limiter so dense chords never hard-clip, while keeping <=0 dB
@@ -526,53 +503,52 @@ fn synth_gain(synth: &Synth) -> f32 {
     pre * post
 }
 
-fn apply_event(synth: &mut Synth, group: u32, event: MidiEvent) -> Result<(), String> {
-    if group == 0 {
-        if synth.group_slots.is_empty() && synth.synths.is_empty() {
-            ensure_group(synth, 1)?;
-        }
-        if let Some(engine) = synth.primary_engine.as_mut() {
-            for &mut (slot, ref mut running) in synth.group_slots.values_mut() {
-                apply_slot_event(engine, slot, running, event)?;
+impl Engines {
+    fn apply(&mut self, group: u32, event: MidiEvent) -> Result<(), String> {
+        if group == 0 {
+            if self.group_slots.is_empty() && self.synths.is_empty() {
+                self.ensure_group(1)?;
             }
+            if let Some(engine) = self.primary_engine.as_mut() {
+                for &mut (slot, ref mut running) in self.group_slots.values_mut() {
+                    apply_slot_event(engine, slot, running, event)?;
+                }
+            }
+            for gs in self.synths.values_mut() {
+                apply_group_event(gs, event)?;
+            }
+            return Ok(());
         }
-        for gs in synth.synths.values_mut() {
-            apply_group_event(gs, event)?;
+        self.ensure_group(group)?;
+        if let Some(&mut (slot, ref mut running)) = self.group_slots.get_mut(&group) {
+            let engine = self.primary_engine.as_mut().unwrap();
+            return apply_slot_event(engine, slot, running, event);
         }
-        return Ok(());
+        let gs = self.synths.get_mut(&group).unwrap();
+        apply_group_event(gs, event)
     }
-    ensure_group(synth, group)?;
-    if let Some(&mut (slot, ref mut running)) = synth.group_slots.get_mut(&group) {
-        let engine = synth.primary_engine.as_mut().unwrap();
-        return apply_slot_event(engine, slot, running, event);
-    }
-    let gs = synth.synths.get_mut(&group).unwrap();
-    apply_group_event(gs, event)
-}
 
-fn ensure_group(synth: &mut Synth, group: u32) -> Result<(), String> {
-    if synth.group_slots.contains_key(&group) || synth.synths.contains_key(&group) {
-        return Ok(());
-    }
-    if synth.group_slots.len() < 15 {
-        let slot = synth.group_slots.len() as u8;
-        if synth.primary_engine.is_none() {
-            synth.primary_engine = Some(MidiSynth::new_groups(15)?);
+    fn ensure_group(&mut self, group: u32) -> Result<(), String> {
+        if self.group_slots.contains_key(&group) || self.synths.contains_key(&group) {
+            return Ok(());
         }
-        synth
-            .primary_engine
-            .as_mut()
-            .unwrap()
-            .event_group(slot, MidiEvent::Reset)?;
-        synth.group_slots.insert(group, (slot, 0));
-        return Ok(());
+        if self.group_slots.len() < 15 {
+            let slot = self.group_slots.len() as u8;
+            if self.primary_engine.is_none() {
+                self.primary_engine = Some(MidiSynth::new_groups(15)?);
+            }
+            self.primary_engine
+                .as_mut()
+                .unwrap()
+                .event_group(slot, MidiEvent::Reset)?;
+            self.group_slots.insert(group, (slot, 0));
+            return Ok(());
+        }
+        let mut engine = MidiSynth::new()?;
+        engine.event(MidiEvent::Reset)?;
+        self.synths.insert(group, GroupSynth { engine, running: 0 });
+        Ok(())
     }
-    let mut engine = MidiSynth::new()?;
-    engine.event(MidiEvent::Reset)?;
-    synth
-        .synths
-        .insert(group, GroupSynth { engine, running: 0 });
-    Ok(())
 }
 
 fn apply_slot_event(
@@ -630,131 +606,66 @@ fn apply_group_event(gs: &mut GroupSynth, event: MidiEvent) -> Result<(), String
     }
 }
 
-fn render_mixed_into_scratch(synth: &mut Synth, frames: usize, pre_gain: f32) {
-    if synth.primary_engine.is_none() && synth.synths.is_empty() {
-        synth.mix_scratch.clear();
-        synth.mix_scratch.resize(frames * 2, 0.0);
-        return;
-    }
-    if let Some(engine) = synth.primary_engine.as_mut() {
-        engine.render_into(frames, &mut synth.mix_scratch);
-    } else {
-        synth.mix_scratch.clear();
-        synth.mix_scratch.resize(frames * 2, 0.0);
-    }
-    for gs in synth.synths.values_mut() {
-        gs.engine.render_into(frames, &mut synth.part_scratch);
-        for (dst, &src) in synth.mix_scratch.iter_mut().zip(&synth.part_scratch) {
-            *dst += src;
+impl Engines {
+    fn render_mixed(&mut self, frames: usize, pre_gain: f32) {
+        if self.primary_engine.is_none() && self.synths.is_empty() {
+            self.mix_scratch.clear();
+            self.mix_scratch.resize(frames * 2, 0.0);
+            return;
         }
+        if let Some(engine) = self.primary_engine.as_mut() {
+            engine.render_into(frames, &mut self.mix_scratch);
+        } else {
+            self.mix_scratch.clear();
+            self.mix_scratch.resize(frames * 2, 0.0);
+        }
+        for gs in self.synths.values_mut() {
+            gs.engine.render_into(frames, &mut self.part_scratch);
+            for (dst, &src) in self.mix_scratch.iter_mut().zip(&self.part_scratch) {
+                *dst += src;
+            }
+        }
+        for sample in &mut self.mix_scratch {
+            *sample *= pre_gain;
+        }
+        self.limiter.process_interleaved(&mut self.mix_scratch);
     }
-    for sample in &mut synth.mix_scratch {
-        *sample *= pre_gain;
-    }
-    synth.limiter.process_interleaved(&mut synth.mix_scratch);
 }
 
-fn render_to_mixer(
-    synth: &mut Synth,
-    audio: &AudioControl,
-    pid: u32,
-    now_us: u64,
-) -> Result<u64, String> {
-    let stream = source_id(pid, synth.id);
-    if let Some(block) = synth.pending_pcm.take()
-        && let Err(block) = audio.push_device_pcm(block)
-    {
-        synth.pending_pcm = Some(block);
-        return Ok(0);
-    }
-    let until = now_us + LEAD_US;
-    let frontier = synth.origin_us + synth.frames * 1_000_000 / u64::from(SAMPLE_RATE);
-    if frontier + MAX_CATCHUP_US < now_us {
-        while let Some(&ev) = synth.events.peek() {
-            if ev.at_us > now_us {
-                break;
-            }
-            let ev = synth.events.pop().unwrap();
-            apply_event(synth, ev.group, ev.event)?;
-        }
-        synth.origin_us = now_us + LEAD_US;
-        synth.frames = 0;
-    }
-    let end = until.saturating_sub(synth.origin_us) * u64::from(SAMPLE_RATE) / 1_000_000;
-    let (pre_gain, post_gain) = synth_gain_parts(synth);
-    let mut total_rendered = 0u64;
-    while synth.frames < end {
-        let block_start = synth.frames;
-        let block_end = (synth.frames + BLOCK_FRAMES as u64).min(end);
-        let mut samples = Vec::with_capacity((block_end - block_start) as usize * 2);
-        while synth.frames < block_end {
-            let mut sub_end = block_end;
-            while let Some(&ev) = synth.events.peek() {
-                let ev_frame = ev
-                    .at_us
-                    .saturating_add(LEAD_US)
-                    .saturating_sub(synth.origin_us)
-                    * u64::from(SAMPLE_RATE)
-                    / 1_000_000;
-                if ev_frame <= synth.frames {
-                    let ev = synth.events.pop().unwrap();
-                    apply_event(synth, ev.group, ev.event)?;
-                } else {
-                    sub_end = sub_end.min(ev_frame);
-                    break;
-                }
-            }
-            let sub_frames = (sub_end - synth.frames) as usize;
-            if sub_frames == 0 {
-                continue;
-            }
-            render_mixed_into_scratch(synth, sub_frames, pre_gain);
-            samples.extend_from_slice(&synth.mix_scratch);
-            synth.frames += sub_frames as u64;
-            total_rendered += sub_frames as u64;
-        }
-        if samples.is_empty() {
-            break;
-        }
-        let pts = synth.origin_us + block_start * 1_000_000 / u64::from(SAMPLE_RATE);
-        if let Err(block) = audio.push_device_pcm(PcmBlock {
-            stream_id: stream,
-            guest_pts_us: pts,
-            sample_rate: SAMPLE_RATE,
-            channels: 2,
-            samples,
-        }) {
-            synth.pending_pcm = Some(block);
-            break;
-        }
-        if synth.pushed_gain != Some(post_gain)
-            && audio.set_stereo_gain(stream, [post_gain, post_gain])
-        {
-            synth.pushed_gain = Some(post_gain);
+/// A DirectMusic synthesizer's engines at the gains its volume gives.
+struct Voice {
+    engines: Engines,
+    pre_gain: f32,
+    post_gain: f32,
+}
+impl Voice {
+    fn new(volume_db: i32, volume_boost_db: i32) -> Self {
+        let (pre_gain, post_gain) = gain_parts(volume_db, volume_boost_db);
+        Self {
+            engines: Engines::default(),
+            pre_gain,
+            post_gain,
         }
     }
-    // Drain any events scheduled right at `end`.
-    while let Some(&ev) = synth.events.peek() {
-        let ev_frame = ev
-            .at_us
-            .saturating_add(LEAD_US)
-            .saturating_sub(synth.origin_us)
-            * u64::from(SAMPLE_RATE)
-            / 1_000_000;
-        if ev_frame <= synth.frames {
-            let ev = synth.events.pop().unwrap();
-            apply_event(synth, ev.group, ev.event)?;
-        } else {
-            break;
-        }
+}
+impl Engine for Voice {
+    fn event(&mut self, group: u32, event: MidiEvent) -> Result<(), String> {
+        self.engines.apply(group, event)
     }
-    if synth.pushed_gain.is_some()
-        && synth.pushed_gain != Some(post_gain)
-        && audio.set_stereo_gain(stream, [post_gain, post_gain])
-    {
-        synth.pushed_gain = Some(post_gain);
+    fn render(&mut self, frames: usize, out: &mut Vec<f32>) {
+        self.engines.render_mixed(frames, self.pre_gain);
+        out.clear();
+        out.extend_from_slice(&self.engines.mix_scratch);
     }
-    Ok(total_rendered)
+    fn gain(&self) -> [f32; 2] {
+        [self.post_gain; 2]
+    }
+}
+
+impl Synth {
+    fn core(&self) -> std::sync::MutexGuard<'_, Core<Voice>> {
+        self.core.lock().unwrap()
+    }
 }
 
 fn read_guid(env: &Env<'_>, at: u32) -> Result<[u8; 16], String> {
@@ -913,6 +824,7 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
     let base = (alloc.allocate)(env, 8).ok_or("dmsynth: guest allocation failed")?;
     write_u32(env, base, synth_vtbl)?;
     write_u32(env, base + 4, ks_vtbl)?;
+    let pid = env.sys.pid;
     let state = env.ext.get_mut::<State>();
     state.next_id += 1;
     let id = state.next_id;
@@ -933,20 +845,10 @@ fn create_synth(env: &mut Env<'_>, iid: [u8; 16], out_ptr: u32) -> Result<u32, S
             next_download: 1,
             downloads: BTreeMap::new(),
             priorities: BTreeMap::new(),
-            primary_engine: None,
-            group_slots: BTreeMap::new(),
-            synths: BTreeMap::new(),
-            mix_scratch: Vec::new(),
-            part_scratch: Vec::new(),
+            core: Core::new(source_id(pid, id), Voice::new(0, DEFAULT_VOLUME_BOOST_DB)),
             pcm_scratch: Vec::new(),
-            events: BinaryHeap::new(),
-            next_seq: 0,
-            origin_us: 0,
-            frames: 0,
             clock_anchor: None,
-            limiter: SoftLimiter::new(),
-            pending_pcm: None,
-            pushed_gain: None,
+            anchor: Anchor::default(),
         },
     );
     write_u32(env, out_ptr, base + iface_offset)?;
@@ -1054,6 +956,7 @@ fn synth_release(env: &mut Env<'_>, base: u32) -> Outcome {
             return Outcome::Return(synth.refs);
         }
         let synth = state.synths.remove(&base).unwrap();
+        state.stats.rendered_frames += synth.core().rendered;
         let stream = source_id(env.sys.pid, synth.id);
         let mut to_release = Vec::new();
         if synth.master_clock != 0 {
@@ -1068,6 +971,7 @@ fn synth_release(env: &mut Env<'_>, base: u32) -> Outcome {
         (0u32, to_release, state.allocator.free, stream)
     };
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
+        // The core goes with the synthesizer; its lane closes first.
         audio.remove_pcm(stream);
     }
     free_fn(env, base);
@@ -1177,20 +1081,26 @@ fn synth_close(env: &mut Env<'_>, base: u32) -> Outcome {
         }
         synth.open = false;
         synth.active = false;
-        synth.events.clear();
-        synth.primary_engine = None;
-        synth.group_slots.clear();
-        synth.synths.clear();
+        let mut core = synth.core();
+        core.producer.clear();
+        core.engine.engines = Engines::default();
+        drop(core);
         synth.clock_anchor = None;
-        synth.pending_pcm = None;
-        synth.pushed_gain = None;
-        synth.limiter.reset();
+        synth.anchor = Anchor::default();
         source_id(env.sys.pid, synth.id)
     };
+    remove_stream(env, base, stream);
+    Outcome::Return(S_OK)
+}
+
+/// Remove a synthesizer's stream; its next activation starts a new one.
+fn remove_stream(env: &mut Env<'_>, base: u32, stream: u64) {
     if let Some(audio) = env.ext.try_get::<AudioControl>() {
         audio.remove_pcm(stream);
     }
-    Outcome::Return(S_OK)
+    if let Some(synth) = env.ext.get::<State>().synths.get(&base) {
+        synth.core().detach();
+    }
 }
 
 fn synth_set_num_channel_groups(env: &mut Env<'_>, base: u32, groups: u32) -> Outcome {
@@ -1351,33 +1261,32 @@ fn enqueue_buffer(
         } else {
             rt.saturating_add(rt_delta)
         };
-        let delta_100ns = event_rt.saturating_sub(now_rt).max(0) as u64;
-        let target_us = now_us.saturating_add(delta_100ns / 10);
+        let target_us = if rt == 0 {
+            now_us.saturating_add(rt_delta.max(0) as u64 / 10)
+        } else {
+            synth
+                .anchor
+                .device_time(
+                    event_rt.max(0) as u64 / 10,
+                    now_rt.max(0) as u64 / 10,
+                    now_us,
+                )
+                .max(now_us)
+        };
         if flags & DMUS_EVENT_STRUCTURED != 0 {
             let mut packed = 0u32;
             for (i, &b) in payload.iter().take(4).enumerate() {
                 packed |= u32::from(b) << (i * 8);
             }
             if cb_event > 0 {
-                let seq = synth.next_seq;
-                synth.next_seq += 1;
-                synth.events.push(QueuedEvent {
-                    at_us: target_us,
-                    seq,
-                    group,
-                    event: MidiEvent::Short(packed),
-                });
+                synth
+                    .core()
+                    .producer
+                    .event(target_us, group, MidiEvent::Short(packed));
                 state.stats.short_events += 1;
             }
         } else if let Some(sysex) = MidiEvent::sysex(payload) {
-            let seq = synth.next_seq;
-            synth.next_seq += 1;
-            synth.events.push(QueuedEvent {
-                at_us: target_us,
-                seq,
-                group,
-                event: sysex,
-            });
+            synth.core().producer.event(target_us, group, sysex);
             state.stats.sysex_events += 1;
         }
         let stride = (20usize.saturating_add(cb_event).saturating_add(7)) & !7;
@@ -1450,6 +1359,7 @@ fn synth_set_master_clock(env: &mut Env<'_>, base: u32, clock: u32) -> Outcome {
         let old = synth.master_clock;
         synth.master_clock = clock;
         synth.clock_anchor = None;
+        synth.anchor = Anchor::default();
         let sink = synth.sink;
         let is_native = state.sinks.contains_key(&sink);
         (old, sink, is_native)
@@ -1515,37 +1425,38 @@ fn synth_activate(env: &mut Env<'_>, base: u32, enable: u32) -> Outcome {
     if enable {
         let now = device_now_us(env);
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
-        if let Err(error) = ensure_group(synth, 1) {
+        let mut core = synth.core();
+        if let Err(error) = core.engine.engines.ensure_group(1) {
             return Outcome::Fail(error);
         }
-        synth.origin_us = now + LEAD_US;
-        synth.frames = 0;
+        core.producer.start(now);
+        core.engine.engines.limiter.reset();
+        drop(core);
         synth.clock_anchor = None;
-        synth.pending_pcm = None;
-        synth.pushed_gain = None;
-        synth.limiter.reset();
+        synth.anchor = Anchor::default();
         synth.active = true;
+        env.ext.get::<AudioControl>().warm();
     } else {
         let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
         synth.active = false;
-        synth.events.clear();
         synth.clock_anchor = None;
-        synth.pending_pcm = None;
-        synth.pushed_gain = None;
-        synth.limiter.reset();
-        if let Some(engine) = synth.primary_engine.as_mut() {
+        synth.anchor = Anchor::default();
+        let mut core = synth.core();
+        core.producer.clear();
+        let engines = &mut core.engine.engines;
+        engines.limiter.reset();
+        if let Some(engine) = engines.primary_engine.as_mut() {
             let _ = engine.silence_all();
-            for &mut (_, ref mut running) in synth.group_slots.values_mut() {
+            for &mut (_, ref mut running) in engines.group_slots.values_mut() {
                 *running = 0;
             }
         }
-        for gs in synth.synths.values_mut() {
+        for gs in engines.synths.values_mut() {
             let _ = gs.engine.event(MidiEvent::Silence);
             gs.running = 0;
         }
-        if let Some(audio) = env.ext.try_get::<AudioControl>() {
-            audio.remove_pcm(stream);
-        }
+        drop(core);
+        remove_stream(env, base, stream);
     }
     if is_native_sink {
         return sink_activate(env, sink, u32::from(enable));
@@ -1634,24 +1545,24 @@ fn synth_render(
         if !synth.open {
             return Ok(DMUS_E_SYNTHNOTCONFIGURED);
         }
-        ensure_group(synth, 1)?;
-        while let Some(&ev) = synth.events.peek() {
-            if ev.at_us > now_us {
-                break;
-            }
-            let ev = synth.events.pop().unwrap();
-            apply_event(synth, ev.group, ev.event)?;
-        }
         let frames = length as usize;
-        let (pre_gain, post_gain) = synth_gain_parts(synth);
-        render_mixed_into_scratch(synth, frames, pre_gain);
+        let mut guard = synth.core.lock().unwrap();
+        let Core {
+            producer, engine, ..
+        } = &mut *guard;
+        engine.engines.ensure_group(1)?;
+        producer.apply_due(engine, now_us)?;
+        engine.engines.render_mixed(frames, engine.pre_gain);
         synth.pcm_scratch.clear();
-        synth.pcm_scratch.reserve(synth.mix_scratch.len() * 2);
-        for &s in &synth.mix_scratch {
-            let scaled = (s * post_gain).clamp(-1.0, 1.0);
+        synth
+            .pcm_scratch
+            .reserve(engine.engines.mix_scratch.len() * 2);
+        for &s in &engine.engines.mix_scratch {
+            let scaled = (s * engine.post_gain).clamp(-1.0, 1.0);
             let i16_val = (scaled * 32767.0).round() as i16;
             synth.pcm_scratch.extend_from_slice(&i16_val.to_le_bytes());
         }
+        drop(guard);
         state.stats.rendered_frames += length as u64;
         let synth = state.synths.get(&base).unwrap();
         env.cpu
@@ -1846,24 +1757,19 @@ fn synth_ks_property(
                     return Ok(DMUS_E_UNKNOWN_PROPERTY);
                 }
                 let clamped = (val as i32).clamp(-20_000, 2_000);
-                let (stream, post_gain) = {
-                    let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
-                    if id == 1 {
-                        synth.volume_boost_db = clamped;
-                    } else {
-                        synth.volume_db = clamped;
-                    }
-                    (source_id(env.sys.pid, synth.id), synth_gain_parts(synth).1)
-                };
-                if let Some(audio) = env.ext.try_get::<AudioControl>()
-                    && audio.set_stereo_gain(stream, [post_gain, post_gain])
-                {
-                    env.ext
-                        .get_mut::<State>()
-                        .synths
-                        .get_mut(&base)
-                        .unwrap()
-                        .pushed_gain = Some(post_gain);
+                let audio = env.ext.try_get::<AudioControl>().cloned();
+                let synth = env.ext.get_mut::<State>().synths.get_mut(&base).unwrap();
+                if id == 1 {
+                    synth.volume_boost_db = clamped;
+                } else {
+                    synth.volume_db = clamped;
+                }
+                let (pre_gain, post_gain) = synth_gain_parts(synth);
+                let mut core = synth.core();
+                core.engine.pre_gain = pre_gain;
+                core.engine.post_gain = post_gain;
+                if let Some(audio) = audio {
+                    core.set_gain([post_gain; 2], &audio);
                 }
             } else if set == PROP_EFFECTS {
                 env.ext
@@ -2440,7 +2346,12 @@ mod tests {
             s.synths.get_mut(&synth_ptr).unwrap().open = true;
             s.synths.get_mut(&synth_ptr).unwrap().sink = sink_ptr;
             s.synths.get_mut(&synth_ptr).unwrap().active = true;
-            s.synths.get_mut(&synth_ptr).unwrap().origin_us = t0 + LEAD_US;
+            s.synths
+                .get_mut(&synth_ptr)
+                .unwrap()
+                .core()
+                .producer
+                .start(t0);
             s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
             s.sinks.get_mut(&sink_ptr).unwrap().active = true;
 
@@ -2598,7 +2509,7 @@ mod tests {
             synth.sink = sink_ptr;
             synth.active = true;
             synth.master_clock = fake_clock;
-            synth.origin_us = t0 + LEAD_US;
+            synth.core().producer.start(t0);
             synth.clock_anchor = Some((t0, 1_000_000));
             s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
             s.sinks.get_mut(&sink_ptr).unwrap().active = true;
@@ -2665,11 +2576,24 @@ mod tests {
                 .synths
                 .get_mut(&synth_ptr)
                 .unwrap();
-            apply_event(synth, 1, MidiEvent::Short(0xc0)).unwrap();
-            apply_event(synth, 1, MidiEvent::Short(0x0064_4590)).unwrap();
-            assert_eq!(synth.group_slots[&1].1, 0x90);
+            synth
+                .core()
+                .engine
+                .engines
+                .apply(1, MidiEvent::Short(0xc0))
+                .unwrap();
+            synth
+                .core()
+                .engine
+                .engines
+                .apply(1, MidiEvent::Short(0x0064_4590))
+                .unwrap();
+            assert_eq!(synth.core().engine.engines.group_slots[&1].1, 0x90);
             let mut active_pcm = Vec::new();
             synth
+                .core()
+                .engine
+                .engines
                 .primary_engine
                 .as_mut()
                 .unwrap()
@@ -2686,15 +2610,21 @@ mod tests {
                 .synths
                 .get_mut(&synth_ptr)
                 .unwrap();
-            assert_eq!(synth.group_slots[&1].1, 0);
+            assert_eq!(synth.core().engine.engines.group_slots[&1].1, 0);
             // Drain oxisynth's reverb tail (~0.5s), then verify the held note is
             // gone (an unsilenced held note would keep ringing well above 0.01).
             synth
+                .core()
+                .engine
+                .engines
                 .primary_engine
                 .as_mut()
                 .unwrap()
                 .render_into(22050, &mut active_pcm);
             synth
+                .core()
+                .engine
+                .engines
                 .primary_engine
                 .as_mut()
                 .unwrap()
@@ -2747,7 +2677,7 @@ mod tests {
             // Match Wine dmusic.dll's unity volume setup (Id=0 -> -600, Id=1 -> 0).
             synth.volume_db = -600;
             synth.volume_boost_db = 0;
-            synth.origin_us = dev_now + LEAD_US;
+            synth.core().producer.start(dev_now);
             s.sinks.get_mut(&sink_ptr).unwrap().synth = synth_ptr;
             s.sinks.get_mut(&sink_ptr).unwrap().active = true;
 

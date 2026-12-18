@@ -1,0 +1,143 @@
+faudio: run the platform stream only while the engine runs
+
+The WASAPI stream started at mastering voice creation and wrote silence
+while the engine was stopped, keeping the device awake. Start and stop
+the stream with the engine.
+
+--- a/libs/faudio/src/FAudio_internal.h
++++ b/libs/faudio/src/FAudio_internal.h
+@@ -802,6 +802,7 @@
+ 	void** platformDevice
+ );
+ void FAudio_PlatformQuit(void* platformDevice);
++void FAudio_PlatformActivate(void* platformDevice);
+ 
+ uint32_t FAudio_PlatformGetDeviceCount(void);
+ uint32_t FAudio_PlatformGetDeviceDetails(
+--- a/libs/faudio/src/FAudio.c
++++ b/libs/faudio/src/FAudio.c
+@@ -856,6 +856,10 @@
+ {
+ 	LOG_API_ENTER(audio)
+ 	audio->active = 1;
++	if (audio->platform != NULL)
++	{
++		FAudio_PlatformActivate(audio->platform);
++	}
+ 	LOG_API_EXIT(audio)
+ 	return 0;
+ }
+@@ -866,6 +870,10 @@
+ 	audio->active = 0;
+ 	FAudio_OPERATIONSET_CommitAll(audio);
+ 	FAudio_OPERATIONSET_Execute(audio);
++	if (audio->platform != NULL)
++	{
++		FAudio_PlatformActivate(audio->platform);
++	}
+ 	LOG_API_EXIT(audio)
+ }
+ 
+--- a/libs/faudio/src/FAudio_platform_win32.c
++++ b/libs/faudio/src/FAudio_platform_win32.c
+@@ -52,13 +52,14 @@
+ 	IAudioClient *client;
+ 	HANDLE audioThread;
+ 	HANDLE stopEvent;
++	HANDLE activeEvent;
+ };
+ 
+ struct FAudioAudioClientThreadArgs
+ {
+ 	WAVEFORMATEXTENSIBLE format;
+ 	IAudioClient *client;
+-	HANDLE events[2];
++	HANDLE events[3];
+ 	FAudio *audio;
+ 	UINT updateSize;
+ };
+@@ -162,6 +163,8 @@
+ 	IAudioRenderClient *render_client;
+ 	HRESULT hr = S_OK;
+ 	UINT frames, padding = 0;
++	DWORD wait;
++	uint8_t started = 0;
+ 
+ 	FAudio_set_thread_name(__func__);
+ 
+@@ -178,11 +181,21 @@
+ 	hr = FAudio_FillAudioClientBuffer(args, render_client, frames, 0);
+ 	FAudio_assert(!FAILED(hr) && "Failed to initialize IAudioClient buffer!");
+ 
+-	hr = IAudioClient_Start(args->client);
+-	FAudio_assert(!FAILED(hr) && "Failed to start IAudioClient!");
+-
+-	while (WaitForMultipleObjects(2, args->events, FALSE, INFINITE) == WAIT_OBJECT_0)
++	/* The stream runs only while the engine does: a stopped engine
++	 * renders silence, so a running stream would only keep the device
++	 * awake.
++	 */
++	for (;;)
+ 	{
++		if (started != !!args->audio->active)
++		{
++			hr = started ? IAudioClient_Stop(args->client) : IAudioClient_Start(args->client);
++			FAudio_assert(!FAILED(hr) && "Failed to start or stop IAudioClient!");
++			started = !started;
++		}
++		wait = WaitForMultipleObjects(3, args->events, FALSE, INFINITE);
++		if (wait == WAIT_OBJECT_0 + 2) continue;
++		if (wait != WAIT_OBJECT_0) break;
+ 		hr = IAudioClient_GetCurrentPadding(args->client, &padding);
+ 		if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+ 		{
+@@ -195,8 +208,11 @@
+ 		FAudio_assert(!FAILED(hr) && "Failed to fill IAudioClient buffer!");
+ 	}
+ 
+-	hr = IAudioClient_Stop(args->client);
+-	FAudio_assert(!FAILED(hr) && "Failed to stop IAudioClient!");
++	if (started)
++	{
++		hr = IAudioClient_Stop(args->client);
++		FAudio_assert(!FAILED(hr) && "Failed to stop IAudioClient!");
++	}
+ 
+ 	IAudioRenderClient_Release(render_client);
+ 	FAudio_free(args);
+@@ -398,6 +414,8 @@
+ 
+ 	data->stopEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+ 	FAudio_assert(!!data->stopEvent && "Failed to create FAudio thread stop event!");
++	data->activeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
++	FAudio_assert(!!data->activeEvent && "Failed to create FAudio thread active event!");
+ 
+ 	hr = FAudio_OpenDevice(deviceIndex, &device);
+ 	FAudio_assert(!FAILED(hr) && "Failed to get audio device!");
+@@ -455,6 +473,7 @@
+ 	args->client = data->client;
+ 	args->events[0] = audioEvent;
+ 	args->events[1] = data->stopEvent;
++	args->events[2] = data->activeEvent;
+ 	args->audio = audio;
+ 	if (flags & FAUDIO_1024_QUANTUM) args->updateSize = (UINT)(args->format.Format.nSamplesPerSec / (1000.0 / (64.0 / 3.0)));
+ 	else args->updateSize = args->format.Format.nSamplesPerSec / 100;
+@@ -467,10 +486,18 @@
+ 	return;
+ }
+ 
++void FAudio_PlatformActivate(void* platformDevice)
++{
++	struct FAudioWin32PlatformData *data = platformDevice;
++
++	SetEvent(data->activeEvent);
++}
++
+ void FAudio_PlatformQuit(void* platformDevice)
+ {
+ 	struct FAudioWin32PlatformData *data = platformDevice;
+ 
+ 	SetEvent(data->stopEvent);
+ 	WaitForSingleObject(data->audioThread, INFINITE);
++	CloseHandle(data->activeEvent);
+ 	if (data->client) IAudioClient_Release(data->client);

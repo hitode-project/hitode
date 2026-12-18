@@ -19,6 +19,8 @@ use objc2_audio_toolbox::{
 use objc2_core_audio::{
     kAudioDevicePropertyAvailableNominalSampleRates, kAudioDevicePropertyBufferFrameSize,
     kAudioDevicePropertyBufferFrameSizeRange, kAudioDevicePropertyDeviceIsAlive,
+    kAudioDevicePropertyLatency, kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreams,
+    kAudioStreamPropertyLatency,
     kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreamConfiguration,
     kAudioDevicePropertyStreamFormat, kAudioObjectPropertyElementMaster,
     kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
@@ -161,6 +163,48 @@ pub struct Device {
 }
 
 impl Device {
+    /// The output's presentation latency beyond its IO buffer, in frames:
+    /// the device latency, its safety offset and its first output stream's
+    /// latency. `None` when the device cannot answer.
+    pub fn output_latency_frames(&self) -> Option<u32> {
+        fn get<T: Default>(
+            object: AudioObjectID,
+            selector: u32,
+            scope: AudioObjectPropertyScope,
+        ) -> Option<T> {
+            let address = AudioObjectPropertyAddress {
+                mSelector: selector,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMaster,
+            };
+            let mut value = T::default();
+            let mut size = mem::size_of::<T>() as u32;
+            let status = unsafe {
+                AudioObjectGetPropertyData(
+                    object,
+                    NonNull::from(&address),
+                    0,
+                    null(),
+                    NonNull::from(&mut size),
+                    NonNull::from(&mut value).cast(),
+                )
+            };
+            (status == 0 && size as usize == mem::size_of::<T>()).then_some(value)
+        }
+        let device = self.audio_device_id;
+        let output = kAudioObjectPropertyScopeOutput;
+        let latency: u32 = get(device, kAudioDevicePropertyLatency, output)?;
+        let safety: u32 = get(device, kAudioDevicePropertySafetyOffset, output)?;
+        // The HAL fills as many stream IDs as fit: this is the first one.
+        let stream: AudioObjectID = get(device, kAudioDevicePropertyStreams, output)?;
+        let stream: u32 = get(
+            stream,
+            kAudioStreamPropertyLatency,
+            kAudioObjectPropertyScopeGlobal,
+        )?;
+        Some(latency + safety + stream)
+    }
+
     fn name(&self) -> Result<String, DeviceNameError> {
         get_device_name(self.audio_device_id).map_err(|err| DeviceNameError::BackendSpecific {
             err: BackendSpecificError {

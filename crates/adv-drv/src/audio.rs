@@ -97,6 +97,9 @@ struct Stream {
     event: u32,
     playing: bool,
     running: bool,
+    /// Every frame written was taken and the mixer plays out what it read
+    /// ahead: a write continues the generation rather than restarting it.
+    draining: bool,
     generation: u64,
     voice: Arc<RingState>,
     write: u32,
@@ -104,6 +107,8 @@ struct Stream {
     written: u64,
     cursor: u32,
     consumed: u64,
+    /// Absolute source frame the mixer may play up to in this generation.
+    frontier: u64,
     pending: i32,
     quit: bool,
 }
@@ -374,6 +379,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                     event: 0,
                     playing: false,
                     running: false,
+                    draining: false,
                     generation: 0,
                     voice,
                     write: 0,
@@ -381,6 +387,7 @@ fn execute(env: &mut Env<'_>, code: u32, args: u32) -> Result<(), String> {
                     written: 0,
                     cursor: 0,
                     consumed: 0,
+                    frontier: 0,
                     pending: 0,
                     quit: false,
                 },

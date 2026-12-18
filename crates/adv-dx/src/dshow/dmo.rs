@@ -771,23 +771,19 @@ pub(crate) fn state_changed(env: &mut Env<'_>, filter: u32, value: u32) {
     }
 }
 
-/// Remove the mixer stream; a busy mixer keeps it until the next attempt.
+/// Remove the mixer stream.
 fn close_audio(env: &mut Env<'_>, filter: u32) {
-    let Some(stream) = dmo(env, filter).and_then(|d| d.audio) else {
+    let Some(stream) = dmo(env, filter).and_then(|d| d.audio.take()) else {
         return;
     };
-    if env
-        .ext
-        .try_get_mut::<Sound>()
-        .is_none_or(|sound| sound.audio.remove_pcm(stream))
-    {
-        dmo(env, filter).unwrap().audio = None;
+    if let Some(sound) = env.ext.try_get_mut::<Sound>() {
+        sound.audio.remove_pcm(stream);
     }
 }
 
 pub(crate) fn destroyed(env: &mut Env<'_>, dmo: Dmo) {
     if let (Some(stream), Some(sound)) = (dmo.audio, env.ext.try_get_mut::<Sound>()) {
-        let _ = sound.audio.remove_pcm(stream);
+        sound.audio.remove_pcm(stream);
     }
     if let Some(worker) = dmo.worker {
         env.sys.objects.close(worker.wake);
@@ -1381,10 +1377,11 @@ fn push_audio(
         }
     };
     let clock = graph::clock_sample(env);
-    let position = state(env).graphs[&graph].position(clock);
+    let position = state(env).graphs[&graph].mixed_position(clock);
     let media_us = ((frame.pts_us as i64 * 10 + segment).max(0) / 10) as u64;
     let block = PcmBlock {
         stream_id: stream,
+        // Timed by where sound mixed now lands, as push_audio does.
         guest_pts_us: (now as i64 + media_us as i64 - position.max(0) / 10).max(0) as u64,
         sample_rate: frame.sample_rate,
         channels: frame.channels,
@@ -1487,7 +1484,7 @@ pub(crate) fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Ou
             }
             let (wake, audio) = (d.wake, d.audio);
             if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>()) {
-                let _ = sound.audio.flush_pcm(stream);
+                sound.audio.flush_pcm(stream);
             }
             env.sys.set_event(wake);
             if let Some(wake) = worker_wake {
@@ -1598,9 +1595,10 @@ fn finish_stream(
     if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>())
         && {
             if !end_queued {
-                end_queued = sound.audio.end_pcm(stream);
+                sound.audio.end_pcm(stream);
+                end_queued = true;
             }
-            !end_queued || !sound.audio.pcm_drained(stream)
+            !sound.audio.pcm_drained(stream)
         }
     {
         let wake = dmo(env, filter).map(|d| d.wake);

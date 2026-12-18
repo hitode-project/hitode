@@ -1,15 +1,31 @@
 //! Bounded owned PCM source for host decoders and movies. Buffers are retired to
 //! the execution thread; their allocation and destruction never run in a callback.
+use crate::lane::{ITEMS, Lane, Sender, lane};
 use crate::{
-    actor::{Retired, SourceState},
+    actor::{Mix, Retired, SourceState},
     mixer::PcmBlock,
     resample::Converter,
 };
 use adv_sync::spsc::Producer;
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// What the front end hands a timed stream through its own SPSC, in order.
+pub(crate) enum OwnedItem {
+    /// A block and the device time it was handed over.
+    Pcm(PcmBlock, u64),
+    Pause(bool),
+    /// A new source rate and its converter.
+    Retune(u32, Converter),
+    End,
+    /// What wakes the producer that renders it off the execution thread.
+    Feed(Arc<crate::feed::Feeder>),
+}
 
 const EPS: f64 = 0.000001;
 
@@ -30,6 +46,7 @@ impl Queued {
 }
 pub(crate) struct OwnedVoice {
     pub lead: crate::actor::Lead,
+    input: Lane<OwnedItem>,
     queue: VecDeque<Queued>,
     pub state: Arc<SourceState>,
     converter: Converter,
@@ -45,13 +62,14 @@ pub(crate) struct OwnedVoice {
     first_pts: Option<f64>,
     timeline_end: f64,
     rendered_until: f64,
+    feeder: Option<Arc<crate::feed::Feeder>>,
 }
 impl OwnedVoice {
     pub fn new(
         state: Arc<SourceState>,
         rate: u32,
         block: PcmBlock,
-    ) -> Result<Box<Self>, (String, PcmBlock)> {
+    ) -> Result<(Box<Self>, Sender<OwnedItem>), (String, PcmBlock)> {
         let frequency = block.sample_rate;
         let converter = match Converter::new(frequency, rate) {
             Ok(converter) => converter,
@@ -66,8 +84,10 @@ impl OwnedVoice {
         };
         let timeline_end = queued.end();
         queue.push_back(queued);
-        Ok(Box::new(Self {
+        let (producer, input) = lane(ITEMS);
+        let voice = Box::new(Self {
             lead: Default::default(),
+            input,
             queue,
             state,
             converter,
@@ -83,7 +103,9 @@ impl OwnedVoice {
             first_pts,
             timeline_end,
             rendered_until: 0.0,
-        }))
+            feeder: None,
+        });
+        Ok((voice, producer))
     }
     pub(crate) fn frequency(&self) -> u32 {
         self.frequency
@@ -106,16 +128,90 @@ impl OwnedVoice {
         self.initialized = false;
         std::mem::replace(&mut self.converter, converter)
     }
-    pub fn push(&mut self, block: PcmBlock) -> Result<(), PcmBlock> {
+    /// Apply at engine time `now`, in order, the items handed over before
+    /// the `through`-th whose earlier commands are among the `commands`
+    /// taken; returns the items taken.
+    pub(crate) fn take(
+        &mut self,
+        now: f64,
+        retired: &mut Producer<Retired>,
+        ends: &AtomicU64,
+        through: u64,
+        commands: u64,
+    ) -> u64 {
+        let mut taken = 0;
+        while !retired.is_full()
+            && let Some(item) = self.input.next(through, commands)
+        {
+            taken += 1;
+            self.apply(item, now, retired, ends);
+        }
+        taken
+    }
+    /// Take one item, from the lane or sent as a command when it was full.
+    pub(crate) fn apply(
+        &mut self,
+        item: OwnedItem,
+        now: f64,
+        retired: &mut Producer<Retired>,
+        ends: &AtomicU64,
+    ) {
+        match item {
+            OwnedItem::Pcm(block, refill_us) => match self.push(block) {
+                Ok(()) => self.lead.refill(refill_us),
+                Err(block) => {
+                    self.return_credit(&block);
+                    let result = retired.push(Retired::Pcm(block));
+                    debug_assert!(result.is_ok());
+                }
+            },
+            OwnedItem::Pause(paused) => self.pause(paused, now),
+            OwnedItem::Retune(frequency, converter) => {
+                let old = self.retune(frequency, converter);
+                let result = retired.push(Retired::Converter(old));
+                debug_assert!(result.is_ok());
+            }
+            OwnedItem::End => {
+                self.ended = true;
+                ends.fetch_add(1, Ordering::Relaxed);
+            }
+            OwnedItem::Feed(feeder) => self.feeder = Some(feeder),
+        }
+    }
+    /// Mix one block into `mix`.
+    pub(crate) fn mix(&mut self, mix: &mut Mix) {
+        let missed = self.render(
+            mix.output,
+            mix.rate,
+            mix.channels,
+            mix.pts,
+            mix.retired,
+            mix.missing,
+        );
+        mix.missed(missed);
+    }
+    /// Whether each block must visit it: a running stream reads by time and
+    /// an ended one may be revived, while a paused one renders nothing; what
+    /// it was handed and has not taken owes a pass.
+    pub(crate) fn needs_pass(&self) -> bool {
+        !self.paused || self.input.pending()
+    }
+    /// On the execution thread, free what was handed over and never taken;
+    /// returns the items freed.
+    pub(crate) fn discard_input(&mut self) -> u64 {
+        self.input.discard()
+    }
+    fn push(&mut self, block: PcmBlock) -> Result<(), PcmBlock> {
         if self.queue.len() == self.queue.capacity() {
             return Err(block);
         }
         let mut pts = block.guest_pts_us as f64;
         let mut first_frame = 0;
-        // Host media decoders commonly expose millisecond PTS. Preserve the
-        // historical two-ms rounding tolerance without accumulating per-packet
-        // rounding drift. Larger overlaps keep only the unqueued suffix.
-        if (pts - self.timeline_end).abs() <= 2_000.0 {
+        // Host media decoders commonly expose millisecond PTS, and a stream's
+        // clock may drift from the device's within its anchor's bound: splice
+        // without accumulating either. Larger overlaps keep only the unqueued
+        // suffix.
+        if (pts - self.timeline_end).abs() <= crate::clock::DRIFT_US as f64 {
             pts = self.timeline_end;
         } else if pts < self.timeline_end {
             first_frame = ((self.timeline_end - pts) * f64::from(block.sample_rate) / 1_000_000.0)
@@ -145,6 +241,12 @@ impl OwnedVoice {
                 .map(|b| (b.end() - b.pts.max(self.rendered_until)).max(0.0))
                 .sum()
         })
+    }
+    /// Wake its producer once its lead falls below the low water.
+    pub(crate) fn feed(&self, lead_us: Option<f64>) {
+        if let (Some(feeder), Some(lead)) = (&self.feeder, lead_us) {
+            feeder.observe(lead);
+        }
     }
     pub fn set_gain(&mut self, gain: [f32; 2]) {
         self.target = gain;
@@ -181,9 +283,6 @@ impl OwnedVoice {
             self.shift_timeline((now - at).max(0.0));
         }
         self.paused = paused;
-    }
-    pub(crate) fn take_initial(&mut self) -> PcmBlock {
-        self.queue.pop_front().expect("prepared initial PCM").pcm
     }
     pub(crate) fn return_credit(&self, block: &PcmBlock) {
         self.state
@@ -390,7 +489,7 @@ mod tests {
                 .collect(),
         };
         let block_us = 220 * 1_000_000 / 22_050; // ~9977 us
-        let mut voice = OwnedVoice::new(state, 48_000, block(0, 0))
+        let (mut voice, _input) = OwnedVoice::new(state, 48_000, block(0, 0))
             .ok()
             .expect("initial voice");
         // Push 16 blocks with an intentional gap after block 4.

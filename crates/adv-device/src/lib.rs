@@ -12,26 +12,34 @@ pub mod codec_workers;
 pub mod constants;
 #[cfg(feature = "device")]
 mod device;
+pub mod feed;
 #[cfg(feature = "gpu")]
 pub mod frame;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod lane;
 pub mod media;
 pub mod midi;
 pub mod mixer;
 mod owned;
+mod position;
+pub mod queue;
 mod resample;
 pub mod ring;
+#[cfg(feature = "test-support")]
+pub mod sim;
 pub mod surface;
+pub mod synth;
 pub mod text;
 pub mod theora;
 pub mod ui;
 pub mod vorbis;
 pub mod xaudio2;
-pub use actor::{AudioControl, AudioEvent, RingState};
+pub use actor::{AudioControl, AudioEvent};
 #[cfg(feature = "device")]
 pub use device::{Metrics, Output};
 pub use mixer::PcmMetrics;
+pub use ring::RingState;
 
 /// Sendable frontend/callback handle. All mutable DSP state has a single owner.
 #[derive(Clone)]
@@ -46,11 +54,14 @@ pub struct DeviceReader {
     pub(crate) device_origin_us: f64,
     pub(crate) native_clock: bool,
     pub(crate) native_drain_us: f64,
+    /// The largest callback this stream has asked for, in frames.
+    pub(crate) native_window: usize,
+    /// The last native position published and the host time it was read at.
+    pub(crate) native_published: Option<(f64, u64)>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceRead {
     pub first_pts_us: u64,
-    pub lock_miss: bool,
     pub missing_output_frames: u64,
     pub missing_stream_frames: u64,
 }

@@ -50,7 +50,7 @@ fn software_buffers_can_exceed_the_old_mixer_source_limit() {
 
 // spec: DEV-AUDIO-1, DEV-AUDIO-2
 #[test]
-fn retuned_duplicate_waits_for_space_and_needs_only_one_command() {
+fn retuned_duplicate_past_a_full_queue_keeps_its_rate() {
     let mut m = machine();
     let device = device(&mut m);
     let baseline = m.sys.objects.object_count();
@@ -82,27 +82,13 @@ fn retuned_duplicate_waits_for_space_and_needs_only_one_command() {
         )
     };
     let mut reader = audio.stream().device_reader(44100, 2).unwrap();
-    let capacity = (0..).take_while(|_| audio.set_gain(source, 1.0)).count();
+    // A command that changes nothing only takes a command slot; the queue
+    // to the mixer is long full.
+    for _ in 0..7000 {
+        audio.send_nothing(source);
+    }
     let duplicate = "IDirectSound::DuplicateSoundBuffer";
     let args = [device, original, DATA + 132];
-    for (method, args) in [
-        ("IDirectSound::CreateSoundBuffer", create_args.as_slice()),
-        (duplicate, args.as_slice()),
-    ] {
-        assert!(matches!(
-            with_call(&mut m, method, args, call),
-            Outcome::Block { .. }
-        ));
-        assert_eq!(m.sys.objects.object_count(), baseline + 1);
-    }
-    // Return the reader's command lane and the producer's backlog to empty.
-    while audio.active() {
-        reader.read(&mut [], 0);
-        audio.maintain();
-    }
-    for _ in 1..capacity {
-        assert!(audio.set_gain(source, 1.0));
-    }
     assert!(matches!(
         with_call(&mut m, duplicate, &args, call),
         Outcome::Return(0)

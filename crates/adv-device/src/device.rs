@@ -20,13 +20,16 @@ const IDLE_GRACE: Duration = Duration::from_secs(8);
 const CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const FAULT_RETRY: Duration = Duration::from_millis(250);
 const ERROR_RETRY: Duration = Duration::from_secs(1);
+/// A running stream whose callbacks stop this long has failed: closing it
+/// returns the mixer to the execution thread, as a stream error does. The
+/// same time a source waits for a device before it plays out by time.
+const STALL: Duration = Duration::from_millis(500);
 /// Output attenuation while the host requests transient ducking (-12 dB).
 const DUCK_GAIN: f32 = 0.25;
 
 #[derive(Default)]
 pub struct Metrics {
     pub callbacks: AtomicU64,
-    pub lock_misses: AtomicU64,
     pub starts: AtomicU64,
     pub stops: AtomicU64,
     pub non_silent_samples: AtomicU64,
@@ -41,6 +44,9 @@ pub struct Metrics {
     pub native_clock_callbacks: AtomicU64,
     pub device_consumed_frames: AtomicU64,
     pub device_queued_frames: AtomicU64,
+    /// Presentation latency beyond the callback buffer (L_out), in µs; 0
+    /// while no stream runs or the platform cannot tell.
+    pub output_latency_us: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +69,34 @@ struct Policy {
     idle_since: Option<Instant>,
     next_check: Option<Instant>,
     retry_at: Option<Instant>,
+}
+
+/// Notices a running stream whose callbacks stopped.
+#[derive(Default)]
+struct Watchdog {
+    callbacks: u64,
+    since: Option<Instant>,
+}
+
+impl Watchdog {
+    /// Whether `callbacks` stayed put for [`STALL`] while the stream ran.
+    /// Each stall is reported once, then timed afresh.
+    fn stalled(&mut self, now: Instant, running: bool, callbacks: u64) -> bool {
+        match self.since {
+            _ if !running => self.since = None,
+            Some(since) if callbacks == self.callbacks => {
+                if now.duration_since(since) >= STALL {
+                    self.since = Some(now);
+                    return true;
+                }
+            }
+            _ => {
+                self.callbacks = callbacks;
+                self.since = Some(now);
+            }
+        }
+        false
+    }
 }
 
 impl Policy {
@@ -168,6 +202,9 @@ impl StreamSession {
         }
         self.drain_capture();
         self.device = None;
+        self.metrics.output_latency_us.store(0, Ordering::Relaxed);
+        self.source.shared.clock.set_output_latency(0);
+        self.source.shared.clock.set_queued_latency(0);
         if clear_cache {
             self.clear_cache();
         }
@@ -197,6 +234,7 @@ impl StreamSession {
                 .zip(device.as_ref())
                 .is_some_and(|(old, new)| same_device(old, new))
             {
+                self.publish_latency();
                 return Ok(());
             } else {
                 self.metrics.device_changes.fetch_add(1, Ordering::Relaxed);
@@ -211,9 +249,42 @@ impl StreamSession {
         let stream = self.start(target)?;
         self.stream = Some(stream);
         self.device = device;
+        self.publish_latency();
         self.metrics.starts.fetch_add(1, Ordering::Relaxed);
         log::debug!("audio output started");
         Ok(())
+    }
+
+    /// Publish L_out on each open and periodic check, never on the
+    /// callback. The callback's own buffer is already in the device clock,
+    /// so only the latency beyond it counts.
+    fn publish_latency(&self) {
+        #[cfg(target_os = "macos")]
+        let latency_us = self.device.as_ref().and_then(|device| {
+            let cpal::platform::DeviceInner::CoreAudio(device) = device.as_inner();
+            let rate = self.metrics.device_sample_rate.load(Ordering::Relaxed);
+            device
+                .output_latency_frames()
+                .map(|frames| u64::from(frames) * 1_000_000 / rate)
+        });
+        #[cfg(target_os = "ios")]
+        let latency_us = self.device.as_ref().and_then(|device| {
+            let cpal::platform::DeviceInner::CoreAudio(device) = device.as_inner();
+            device.output_latency_us()
+        });
+        // AAudio answers per stream, from the presented timestamp.
+        #[cfg(target_os = "android")]
+        let latency_us = self.stream.as_ref().and_then(|stream| {
+            let cpal::platform::StreamInner::AAudio(stream) = stream.as_inner();
+            stream.output_latency_us()
+        });
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+        let latency_us: Option<u64> = None;
+        let clock = &self.source.shared.clock;
+        clock.set_output_latency(latency_us.unwrap_or(0));
+        self.metrics
+            .output_latency_us
+            .store(clock.output_latency_us(), Ordering::Relaxed);
     }
 
     fn start(&mut self, device: &cpal::Device) -> Result<cpal::Stream, String> {
@@ -269,6 +340,7 @@ impl StreamSession {
             .device_channels
             .store(u64::from(channels), Ordering::Relaxed);
         let mut reader = self.source.device_reader(rate, channels)?;
+        self.source.feed_on_thread();
         let mut capture = self
             .capture
             .as_mut()
@@ -319,9 +391,6 @@ impl StreamSession {
                             delay + offset,
                             clock.filter(|_| frame_offset == 0),
                         );
-                        metrics
-                            .lock_misses
-                            .fetch_add(u64::from(read.lock_miss), Ordering::Relaxed);
                         offset +=
                             block.len() as u64 / u64::from(channels) * 1_000_000 / u64::from(rate);
                         if let Some(capture) = capture.as_mut() {
@@ -333,7 +402,6 @@ impl StreamSession {
                                     playback_delay_us: delay,
                                     host_us: started.elapsed().as_micros() as u64,
                                     samples: block.len(),
-                                    lock_miss: read.lock_miss,
                                     missing_output_frames: read.missing_output_frames,
                                     missing_stream_frames: read.missing_stream_frames,
                                     device_consumed_frames: clock
@@ -438,7 +506,12 @@ impl AudioBackend for StreamSession {
     }
 
     fn ensure_or_check(&mut self) -> Result<(), String> {
-        StreamSession::ensure_or_check(self, || cpal::default_host().default_output_device())
+        let result =
+            StreamSession::ensure_or_check(self, || cpal::default_host().default_output_device());
+        if result.is_err() {
+            self.source.report_open_failure();
+        }
+        result
     }
 }
 
@@ -696,36 +769,108 @@ fn worker_loop<B: AudioBackend>(
 }
 
 pub struct Output {
+    inner: Arc<Mutex<Inner>>,
+    metrics: Arc<Metrics>,
+    volume: Arc<AtomicU8>,
+    ducked: Arc<AtomicBool>,
+}
+
+/// The device policy, run by the host's updates and, on the execution
+/// thread, by guest audio calls between them.
+struct Inner {
     source: crate::AudioStream,
     fault: Arc<AtomicBool>,
     policy: Policy,
+    watchdog: Watchdog,
     metrics: Arc<Metrics>,
-    pending_capture: Option<crate::capture::Capture>,
-    mute: bool,
-    volume: Arc<AtomicU8>,
-    ducked: Arc<AtomicBool>,
+    /// Suspended by the host until its next update: guest calls open nothing.
+    held: bool,
+    spawn: Box<dyn FnMut() -> AudioWorker + Send>,
     worker: Option<AudioWorker>,
 }
 
 impl Output {
     pub fn new(source: impl Into<crate::AudioStream>) -> Self {
-        let capture = crate::capture::Capture::from_env().unwrap_or_else(|error| {
+        let source = source.into();
+        // A process's first CoreAudio query loads the HAL, which takes 100 to
+        // 200 ms. Querying the default output once at mount keeps that wait
+        // out of the first sound; no stream opens and no callback runs.
+        #[cfg(target_os = "macos")]
+        let _ = std::thread::Builder::new()
+            .name("adv-audio-host".into())
+            .spawn(|| {
+                let _ = cpal::default_host()
+                    .default_output_device()
+                    .map(|device| device.default_output_config());
+            });
+        let mut capture = crate::capture::Capture::from_env().unwrap_or_else(|error| {
             log::warn!("cannot create diagnostic callback capture: {error}");
             None
         });
-        Self {
-            source: source.into(),
-            fault: Arc::default(),
+        let mute = std::env::var("ADV_AUDIO_MUTE_DEVICE")
+            .ok()
+            .is_some_and(|value| value == "1");
+        let fault = Arc::<AtomicBool>::default();
+        let metrics = Arc::<Metrics>::default();
+        let volume = Arc::new(AtomicU8::new(100));
+        let ducked = Arc::new(AtomicBool::new(false));
+        let spawn = {
+            let (source, fault, metrics) = (source.clone(), fault.clone(), metrics.clone());
+            let (volume, ducked) = (volume.clone(), ducked.clone());
+            Box::new(move || {
+                AudioWorker::spawn(
+                    source.clone(),
+                    fault.clone(),
+                    metrics.clone(),
+                    capture.take(),
+                    mute,
+                    volume.clone(),
+                    ducked.clone(),
+                )
+            })
+        };
+        Self::with_worker(source, fault, metrics, volume, ducked, spawn)
+    }
+
+    fn with_worker(
+        source: crate::AudioStream,
+        fault: Arc<AtomicBool>,
+        metrics: Arc<Metrics>,
+        volume: Arc<AtomicU8>,
+        ducked: Arc<AtomicBool>,
+        spawn: Box<dyn FnMut() -> AudioWorker + Send>,
+    ) -> Self {
+        let inner = Arc::new(Mutex::new(Inner {
+            source: source.clone(),
+            fault,
             policy: Policy::default(),
-            metrics: Arc::default(),
-            pending_capture: capture,
-            volume: Arc::new(AtomicU8::new(100)),
-            ducked: Arc::new(AtomicBool::new(false)),
-            mute: std::env::var("ADV_AUDIO_MUTE_DEVICE")
-                .ok()
-                .is_some_and(|value| value == "1"),
+            watchdog: Watchdog::default(),
+            metrics: metrics.clone(),
+            held: false,
+            spawn,
             worker: None,
+        }));
+        let policy = Arc::downgrade(&inner);
+        source.set_output(Box::new(move |warm| {
+            // Guest calls and host updates share the execution thread.
+            if let Some(inner) = policy.upgrade()
+                && let Ok(mut inner) = inner.try_lock()
+                && !inner.held
+                && !inner.source.is_suspended()
+            {
+                inner.update(warm);
+            }
+        }));
+        Self {
+            inner,
+            metrics,
+            volume,
+            ducked,
         }
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_volume(&self, percent: u8) {
@@ -743,6 +888,38 @@ impl Output {
     }
 
     pub fn is_running(&self) -> bool {
+        self.inner().is_running()
+    }
+
+    /// Stop device callbacks while the application is in the background or sleeping.
+    /// The guest mixer and its queued PCM remain owned by the machine.
+    pub fn suspend(&mut self) {
+        let mut inner = self.inner();
+        inner.held = true;
+        inner.policy.reset();
+        inner.reap_exited_worker();
+        if let Some(worker) = inner.worker.as_mut() {
+            worker.stop_sync(false);
+        }
+        inner.reap_exited_worker();
+        inner.fault.store(false, Ordering::Release);
+    }
+
+    /// Maintenance only while PCM is active or within the idle grace period.
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.inner().policy.next_wake()
+    }
+
+    /// Call after the guest PCM pump. No worker thread is spawned while silent.
+    pub fn update(&mut self) {
+        let mut inner = self.inner();
+        inner.held = false;
+        inner.update(false);
+    }
+}
+
+impl Inner {
+    fn is_running(&self) -> bool {
         self.worker.as_ref().is_some_and(AudioWorker::is_running)
     }
 
@@ -755,37 +932,29 @@ impl Output {
         }
     }
 
-    /// Stop device callbacks while the application is in the background or sleeping.
-    /// The guest mixer and its queued PCM remain owned by the machine.
-    pub fn suspend(&mut self) {
-        self.policy.reset();
-        self.reap_exited_worker();
-        if let Some(worker) = self.worker.as_mut() {
-            worker.stop_sync(false);
-        }
-        self.reap_exited_worker();
-        self.fault.store(false, Ordering::Release);
-    }
-
-    /// Maintenance only while PCM is active or within the idle grace period.
-    pub fn next_wake(&self) -> Option<Instant> {
-        self.policy.next_wake()
-    }
-
-    /// Call after the guest PCM pump. No worker thread is spawned while silent.
-    pub fn update(&mut self) {
+    /// One policy step; `warm` counts the source active, so a device opens
+    /// ahead of playback and closes after the idle grace if none starts.
+    fn update(&mut self, warm: bool) {
         self.reap_exited_worker();
         if let Some(worker) = self.worker.as_mut() {
             worker.poll_outcomes(&mut self.policy);
         }
         let now = Instant::now();
-        let active = self.source.active();
+        let active = warm || self.source.active();
         let suspended = self.source.is_suspended();
         let running_or_opening = self
             .worker
             .as_ref()
             .is_some_and(AudioWorker::is_running_or_opening);
-        let fault = self.fault.swap(false, Ordering::AcqRel);
+        let stalled = self.watchdog.stalled(
+            now,
+            self.is_running(),
+            self.metrics.callbacks.load(Ordering::Relaxed),
+        );
+        if stalled {
+            log::warn!("audio device callbacks stalled");
+        }
+        let fault = self.fault.swap(false, Ordering::AcqRel) || stalled;
         match self
             .policy
             .step(now, active, suspended, running_or_opening, fault)
@@ -808,18 +977,12 @@ impl Output {
                 }
             }
             Action::EnsureOrCheck => {
-                let worker = self.worker.get_or_insert_with(|| {
-                    AudioWorker::spawn(
-                        self.source.clone(),
-                        self.fault.clone(),
-                        self.metrics.clone(),
-                        self.pending_capture.take(),
-                        self.mute,
-                        self.volume.clone(),
-                        self.ducked.clone(),
-                    )
-                });
-                worker.request_open_or_check();
+                if self.worker.is_none() {
+                    self.worker = Some((self.spawn)());
+                }
+                if let Some(worker) = self.worker.as_mut() {
+                    worker.request_open_or_check();
+                }
             }
         }
     }
@@ -844,14 +1007,13 @@ fn convert_output<T: cpal::SizedSample + cpal::FromSample<f32>>(
 
 impl Drop for Output {
     fn drop(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
+        if let Some(mut worker) = self.inner().worker.take() {
             worker.shutdown();
         }
         log::debug!(
-            "audio metrics: callbacks={} non_silent_samples={} lock_misses={} starts={} stops={} device_errors={} device_changes={}",
+            "audio metrics: callbacks={} non_silent_samples={} starts={} stops={} device_errors={} device_changes={}",
             self.metrics.callbacks.load(Ordering::Relaxed),
             self.metrics.non_silent_samples.load(Ordering::Relaxed),
-            self.metrics.lock_misses.load(Ordering::Relaxed),
             self.metrics.starts.load(Ordering::Relaxed),
             self.metrics.stops.load(Ordering::Relaxed),
             self.metrics.device_errors.load(Ordering::Relaxed),
@@ -1014,6 +1176,28 @@ mod tests {
         }
     }
 
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn a_running_stream_whose_callbacks_stop_stalls_once_per_stall() {
+        let mut watchdog = Watchdog::default();
+        let now = Instant::now();
+        let ms = |n| now + Duration::from_millis(n);
+        assert!(!watchdog.stalled(now, true, 0));
+        // Callbacks moving keep the stream healthy however long it runs.
+        for (n, callbacks) in (100..=1000).step_by(100).zip(1..) {
+            assert!(!watchdog.stalled(ms(n), true, callbacks));
+        }
+        assert!(!watchdog.stalled(ms(1499), true, 10));
+        assert!(watchdog.stalled(ms(1500), true, 10));
+        assert!(!watchdog.stalled(ms(1600), true, 10), "reported once");
+        assert!(watchdog.stalled(ms(2000), true, 10), "timed afresh");
+        // A stopped stream has no callbacks to wait for.
+        assert!(!watchdog.stalled(ms(5000), false, 10));
+        assert!(!watchdog.stalled(ms(5100), true, 10));
+        assert!(!watchdog.stalled(ms(5599), true, 10));
+        assert!(watchdog.stalled(ms(5600), true, 10));
+    }
+
     #[test]
     fn missing_device_retries_with_backoff_and_suspend_cancels_wakes() {
         let mut output = SyncOutput::new(source());
@@ -1149,7 +1333,7 @@ mod tests {
         let mut output = Output::new(mixer.stream());
         output.update();
         assert!(
-            output.worker.is_none(),
+            output.inner().worker.is_none(),
             "silent output must not spawn a worker thread"
         );
         assert!(!output.is_running());
@@ -1159,8 +1343,59 @@ mod tests {
         assert!(mixer.stream().is_suspended());
         assert!(!mixer.stream().active());
         output.update();
-        assert!(output.worker.is_none());
+        assert!(output.inner().worker.is_none());
         assert!(output.next_wake().is_none());
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn guest_audio_setup_opens_the_device_unless_the_host_suspended_it() {
+        struct Counting(Arc<(Mutex<u32>, Condvar)>, bool);
+        impl AudioBackend for Counting {
+            fn is_running(&self) -> bool {
+                self.1
+            }
+            fn drain_capture(&mut self) {}
+            fn clear_cache(&mut self) {}
+            fn stop(&mut self, _: bool) {
+                self.1 = false;
+            }
+            fn ensure_or_check(&mut self) -> Result<(), String> {
+                *self.0.0.lock().unwrap() += 1;
+                self.0.1.notify_all();
+                self.1 = true;
+                Ok(())
+            }
+        }
+        let mixer = crate::AudioControl::new(true);
+        let opens = Arc::new((Mutex::new(0), Condvar::new()));
+        let mut output = Output::with_worker(
+            mixer.stream(),
+            Arc::default(),
+            Arc::default(),
+            Arc::new(AtomicU8::new(100)),
+            Arc::new(AtomicBool::new(false)),
+            Box::new({
+                let opens = opens.clone();
+                move || {
+                    let opens = opens.clone();
+                    AudioWorker::spawn_with(move || Counting(opens, false))
+                }
+            }),
+        );
+        output.suspend();
+        mixer.add_queue(1, 48_000, 2, [1.0; 2]).unwrap();
+        assert!(output.inner().worker.is_none(), "suspended: nothing opens");
+        output.update();
+        assert!(output.inner().worker.is_none(), "nothing plays");
+        // Opening a waveOut device, between host updates.
+        mixer.add_queue(2, 48_000, 2, [1.0; 2]).unwrap();
+        let (count, opened) = &*opens;
+        let count = opened
+            .wait_timeout_while(count.lock().unwrap(), Duration::from_secs(10), |n| *n == 0)
+            .unwrap()
+            .0;
+        assert_eq!(*count, 1);
     }
 
     #[test]

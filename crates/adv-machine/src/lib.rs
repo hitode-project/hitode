@@ -240,6 +240,8 @@ pub struct Sys {
     peer_woke: bool,
     /// This trap queued work for a peer without requesting a handoff.
     queued_wake: bool,
+    /// Waits a signal released: host work that moves it woke a guest.
+    released_waits: u64,
     /// Whether the current `cpu.run` has a periodic quantum armed.
     quantum_armed: bool,
     #[cfg(test)]
@@ -806,6 +808,11 @@ impl Sys {
         self.active_contexts().any(|c| c.is_ready())
     }
 
+    /// Waits released by a signal so far, such as host work setting an event.
+    pub fn released_waits(&self) -> u64 {
+        self.released_waits
+    }
+
     fn retire_context(&mut self, id: CtxId) {
         self.objects.context_finished(id);
         if self.wakes.retire(id) {
@@ -1157,6 +1164,7 @@ impl Sys {
                 });
                 self.release_waiter(i, reason, now, signaler);
                 self.wakes.wake_as(id, now, None, priority);
+                self.released_waits += 1;
                 if self.current != id {
                     woke_peer = true;
                 }
@@ -2589,6 +2597,7 @@ impl<B: Backend> Machine<B> {
             peer_handoff: false,
             peer_woke: false,
             queued_wake: false,
+            released_waits: 0,
             quantum_armed: true,
             rr_last: None,
             #[cfg(test)]

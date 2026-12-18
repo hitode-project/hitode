@@ -51,23 +51,28 @@ pub(crate) struct Member {
 #[derive(Clone, Copy)]
 pub(crate) struct Origin {
     pub(crate) guest_us: u64,
+    /// The device position, where sound mixed now is placed.
     pub(crate) device_us: Option<u64>,
+    /// When the sound heard now was mixed: the device position less the
+    /// output latency.
+    pub(crate) presented_us: Option<u64>,
 }
-
-/// Sample guest time alongside live audio playback time when a real device
-/// clock is active. Running graphs follow audio playback time so >50 ms guest
-/// clock clamps during heavy video decoding do not permanently drift the graph
-/// behind audio hardware and starve DirectSound renderers.
+/// Sample guest time alongside device time when a real output may drive it,
+/// including while sources wait for a device. Running graphs follow it so
+/// guest clock clamps over 50 ms during heavy video decoding do not
+/// permanently drift the graph behind audio hardware and starve DirectSound
+/// renderers.
 pub(crate) fn clock_sample(env: &Env<'_>) -> Origin {
     let guest_us = env.sys.clock.now_us();
-    let device_us = env
+    let clock = env
         .ext
         .try_get::<crate::dsound::Sound>()
-        .filter(|sound| sound.playback_clock.uses_device_time())
-        .map(|sound| sound.playback_clock.now_us(guest_us));
+        .map(|sound| &sound.playback_clock)
+        .filter(|clock| clock.device_allowed());
     Origin {
         guest_us,
-        device_us,
+        device_us: clock.map(|clock| clock.now_us(guest_us)),
+        presented_us: clock.map(|clock| clock.presented_us(guest_us)),
     }
 }
 
@@ -185,7 +190,19 @@ impl Graph {
     }
 }
 
+/// Graph time runs from where sound mixed at the origin is placed to when
+/// the sound heard now was mixed, so video starts, and restarts after a seek,
+/// with the sound it was cued with, once the output latency has passed.
 fn elapsed_us(origin: Origin, now: Origin) -> u64 {
+    match (origin.device_us, now.presented_us) {
+        (Some(origin_dev), Some(now_presented)) => now_presented.saturating_sub(origin_dev),
+        _ => now.guest_us.saturating_sub(origin.guest_us),
+    }
+}
+
+/// Device time since the origin: where sound mixed now lands, a latency
+/// ahead of graph time.
+fn mixed_elapsed_us(origin: Origin, now: Origin) -> u64 {
     match (origin.device_us, now.device_us) {
         (Some(origin_dev), Some(now_dev)) => now_dev.saturating_sub(origin_dev),
         _ => now.guest_us.saturating_sub(origin.guest_us),
@@ -197,6 +214,17 @@ impl Graph {
         match self.origin {
             Some(origin) if self.state == RUNNING && !self.ended => Some(elapsed_us(origin, now)),
             _ => None,
+        }
+    }
+
+    /// The media position of sound mixed now, which is heard as graph time
+    /// reaches it: host-rendered audio is timed by it.
+    pub fn mixed_position(&self, now: Origin) -> i64 {
+        match self.origin {
+            Some(origin) if self.state == RUNNING && !self.ended => {
+                self.position + (mixed_elapsed_us(origin, now) as f64 * 10.0 * self.rate) as i64
+            }
+            _ => self.position,
         }
     }
 
@@ -2495,6 +2523,23 @@ mod tests {
 
     // spec: MEDIA-GRAPH-27
     #[test]
+    fn graph_time_waits_out_the_output_latency_of_a_running_device() {
+        let at = |device: u64, presented: u64| Origin {
+            guest_us: 0,
+            device_us: Some(device),
+            presented_us: Some(presented),
+        };
+        // 100 ms of output latency on a device already playing: sound mixed
+        // from the origin on is heard 100 ms later, when graph time starts.
+        let origin = at(1_000_000, 900_000);
+        assert_eq!(elapsed_us(origin, at(1_050_000, 950_000)), 0);
+        assert_eq!(mixed_elapsed_us(origin, at(1_050_000, 950_000)), 50_000);
+        assert_eq!(elapsed_us(origin, at(1_150_000, 1_050_000)), 50_000);
+        assert_eq!(mixed_elapsed_us(origin, at(1_150_000, 1_050_000)), 150_000);
+    }
+
+    // spec: MEDIA-GRAPH-27
+    #[test]
     fn pause_freezes_segment_stream_time() {
         let mut m = machine();
         let graph = activate(&mut m, CLSID_FILTERGRAPH, IID_IGRAPHBUILDER);
@@ -2507,6 +2552,7 @@ mod tests {
             graph_state.origin = Some(Origin {
                 guest_us: start,
                 device_us: None,
+                presented_us: None,
             });
         }
         e.sys.clock.advance_to(start + 5_000_000);

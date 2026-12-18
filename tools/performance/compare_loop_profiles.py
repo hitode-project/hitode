@@ -62,7 +62,7 @@ def load(directory, window):
         for name in ("frames", "elapsed_seconds", "first_frame_seconds",
                      "native_entries", "interpreter_entries", "compile_seconds"):
             metrics[name] = numeric(report.get(name), name)
-        for name in ("device_errors", "lock_misses", "device_sample_rate"):
+        for name in ("device_errors", "device_sample_rate"):
             metrics["audio." + name] = numeric(report.get("audio", {}).get(name), name)
         performance = report.get("performance", {})
         for label, name in HISTOGRAMS.items():

@@ -65,7 +65,14 @@ impl Buffer {
         }
     }
 
-    pub fn share_looping_pcm(&mut self, format: PcmFormat, channels: usize) -> Arc<LoopingPcm> {
+    /// Share the samples with the execution thread, which refreshes them
+    /// from guest memory when `wake` reports the refreshed lead low.
+    pub fn share_looping_pcm(
+        &mut self,
+        format: PcmFormat,
+        channels: usize,
+        wake: crate::feed::Wake,
+    ) -> Arc<LoopingPcm> {
         let Samples::Owned(samples) =
             std::mem::replace(&mut self.samples, Samples::Owned(Vec::new()))
         else {
@@ -81,6 +88,9 @@ impl Buffer {
             loop_region: self.loop_begin..self.loop_end,
             format,
             channels,
+            refreshed: AtomicU64::new(0),
+            // Nothing is refreshed yet: the first pass asks for a refresh.
+            feeder: crate::feed::Feeder::new(1.0, wake),
         });
         self.samples = Samples::Looping(pcm.clone());
         pcm
@@ -110,13 +120,44 @@ pub struct LoopingPcm {
     loop_region: Range<u32>,
     format: PcmFormat,
     channels: usize,
+    /// The voice's played-sample count the refreshed samples reach.
+    refreshed: AtomicU64,
+    feeder: crate::feed::Feeder,
 }
 
+/// How far ahead of the device cursor a refresh reads, so a guest's in-place
+/// rewrite sounds within it.
+pub const LOOPING_REFRESH_US: u64 = 30_000;
+
 impl LoopingPcm {
-    pub fn refresh(&self, rate: u32, ratio: f32, mut read: impl FnMut(u32, &mut [u8]) -> bool) {
-        // The session services audio every 10 ms. Read three periods ahead
-        // plus the adjacent sample needed for interpolation.
-        let lead = (f64::from(rate) * f64::from(ratio) * 0.03).ceil() as u32;
+    /// On the mixer, after a pass: ask for a refresh once less than half the
+    /// refreshed lead is left.
+    fn observe(&self, played: u64) {
+        let left = self
+            .refreshed
+            .load(Ordering::Relaxed)
+            .saturating_sub(played);
+        self.feeder.observe(left as f64);
+    }
+    /// Whether the mixer asked for a refresh since the last one.
+    pub fn wants_refresh(&self) -> bool {
+        self.feeder.take()
+    }
+    /// Re-read the samples a refresh lead ahead of the cursor, `played`
+    /// being the voice's played-sample count.
+    pub fn refresh(
+        &self,
+        rate: u32,
+        ratio: f32,
+        played: u64,
+        mut read: impl FnMut(u32, &mut [u8]) -> bool,
+    ) {
+        // Plus the adjacent sample needed for interpolation.
+        let lead =
+            (f64::from(rate) * f64::from(ratio) * LOOPING_REFRESH_US as f64 / 1e6).ceil() as u32;
+        self.refreshed
+            .store(played + u64::from(lead), Ordering::Relaxed);
+        self.feeder.set_low(f64::from(lead) / 2.0);
         let lead = lead.saturating_add(1);
         let cursor = self.cursor.load(Ordering::Relaxed).min(self.end);
         self.refresh_range(cursor..cursor.saturating_add(lead).min(self.end), &mut read);
@@ -537,6 +578,8 @@ pub struct Graph {
     callbacks: Vec<u32>,
     running: bool,
     tail_hold: u8,
+    wake: crate::feed::Wake,
+    emitted: bool,
     render_pass: u64,
     device_rate: Arc<AtomicU32>,
     reported_rate: u32,
@@ -576,6 +619,8 @@ impl Graph {
                 callbacks: Vec::new(),
                 running: true,
                 tail_hold: 0,
+                wake: crate::feed::Wake::None,
+                emitted: false,
                 render_pass: 0,
                 device_rate,
                 reported_rate: rate,
@@ -587,6 +632,7 @@ impl Graph {
         )
     }
     fn emit(&mut self, notice: Notice) {
+        self.emitted = true;
         if self.pending_notices.is_empty() {
             if let Err(notice) = self.events.push(notice) {
                 self.pending_notices.push_back(notice);
@@ -932,13 +978,23 @@ impl Graph {
             .iter()
             .any(|v| v.stage == 0 && (v.playing || v.tails))
     }
+    /// Hand the notices on, waking the session for them.
     fn publish(&mut self) {
         while let Some(notice) = self.pending_notices.pop_front() {
             if let Err(notice) = self.events.push(notice) {
                 self.pending_notices.push_front(notice);
                 break;
             }
+            // A notice held back while the queue was full needs a wake too.
+            self.emitted = true;
         }
+        if std::mem::take(&mut self.emitted) {
+            self.wake.wake();
+        }
+    }
+    /// Who drains the notices; nobody until the session sets it.
+    pub fn set_wake(&mut self, wake: crate::feed::Wake) {
+        self.wake = wake;
     }
     pub fn render(&mut self, output: &mut [f32], channels: u16, rate: u32, pts: f64) {
         self.service();
@@ -1100,6 +1156,7 @@ impl Graph {
                     && let Samples::Looping(pcm) = &buffer.samples
                 {
                     pcm.cursor.store(voice.position as u32, Ordering::Relaxed);
+                    pcm.observe(voice.state.samples.load(Ordering::Relaxed));
                 }
                 self.emit_callback(
                     id,

@@ -122,14 +122,34 @@ Comparing against the last publication keeps every slot's damage history complet
 ### DEV-AUDIO-1 Shared playback
 
 **Rule**: DirectSound and waveOut MUST share mixing and playback time. Stable PCM views, generations, and retirement acknowledgments MUST prevent reads from retired or reused storage.
-With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and a stopped or ended buffer's cursors MUST match.
+With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and an ended buffer's cursors MUST match.
+A stopped buffer's cursors MUST both hold where it stopped, and Play MUST resume there.
+A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
+DirectShow graph time and WASAPI's IAudioClock MUST follow the heard position: the device position less the output latency, never stepping back. Graph time MUST count from the device position at its start or seek, so video waits out the output latency. Host-rendered graph audio MUST be timed by the device position since that start, a latency ahead of graph time. IAudioClock MUST stay within the frames written.
+On every platform the device position MUST trail the mixed frames by one callback buffer, the largest the stream has asked for; frames a native clock reports queued beyond it count as output latency. The position MUST follow the device's steady rate, not the bursts in which a native clock reads.
+Started sources and the device position MUST hold while a real output has no running device. After 500 ms, or once a device fails to open, they MUST play out by time. Without a real output, such as in a headless run, they MUST play on guest time at once.
+A device stream opening MUST wait for the execution thread to release the mixer, without giving up. A running stream whose callbacks stop for 500 ms MUST close as failed, returning the mixer to the execution thread.
+With a real output, creating a buffer, voice or stream, or opening an output, MUST open the device ahead of playback. A source waiting for a device MUST request it at once, and without audio calls the device MUST stay closed.
+A device block MUST visit only the sources it renders or still owes a pass, so stopped buffers cost the callback nothing.
 **Verification**: Test
+
+A process's first CoreAudio query takes 100 to 200 ms. On macOS, mounting a real output makes that query on a short-lived thread, keeping it out of the first device open.
+
+DirectSound cursors, natural ends and notifications come from the mixer in every timeline, with or without a device. Until the mixer mixes a new generation, its play cursor holds at the generation's start.
+
+The device worker publishes the output latency beyond the callback buffer on each open and check, never from the callback. On macOS it sums the device latency, safety offset and output stream latency. iOS reads the audio session's output latency. Android takes the frames AAudio read less its presented timestamp carried forward to now, and 0 until the stream has one; each callback adds the frames AAudio holds beyond its own buffer.
 
 ### DEV-AUDIO-2 Control delivery
 
-**Rule**: Audio command queues MUST be bounded without losing stop or release requests. Notifications MUST return through machine-owned events.
-DirectSound buffer creation and duplication MUST wait for capacity in the command queue. A duplicate MUST publish its initial frequency and gain with its voice.
-Device reconnection MUST retain refill notifications crossed while reanchoring a playing PCM ring.
+**Rule**: Sending an audio command MUST neither fail nor block. Notifications MUST return through machine-owned events.
+The execution thread MUST keep in order the commands the mixer's queue cannot hold. An item whose source's lane is full MUST follow as a command. A duplicate MUST publish its initial frequency and gain with its voice.
+Locks, unlocks and rate changes MUST reach the mixer in order with their buffer's commands, without taking command queue slots.
+A timed stream's PCM, pauses and end MUST reach the mixer in order with its commands.
+A loop break MUST end only a loop group handed over before the break.
+A rate change MUST keep the playback generation, so the play cursor runs on and crossed notifications stay due.
+A refused rate change MUST keep the rate. A playing buffer's output MUST run on through a rate change, without a dip or skipped frames.
+A gain MUST take effect after the commands sent before it, without taking a command queue slot.
+A playing buffer's play cursor MUST move in 10 ms steps of device time, as on Windows, while natural ends read the unstepped time. A position notification MUST reach the guest only once the play cursor it reads has passed the notification's offset. A natural stop's notification MUST reach it once the buffer has played out, when its status reports it stopped, and no earlier.
 An explicit stop MUST discard that source's pending samples. A running source MUST NOT delay the start of another source at the same sample rate.
 **Verification**: Test
 
@@ -214,6 +234,8 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 ### DEV-AUDIO-5 Owned PCM timing
 
 **Rule**: Owned PCM clock conversion MUST use guest and device readings from the same synchronization point. Decode duration MUST NOT shift a continuous audio stream's presentation timestamps. Queue-depth metrics MUST measure total queued duration per stream.
+A stream's PCM, pause and end MUST reach the mixer in the order handed over, outside the shared command queue.
+Timed streams, MIDI stream events and DirectMusic reference times MUST map onto device time through one offset each. The offset MUST change only when the clocks drift apart past the mixer's splice tolerance. While a device plays, a synthesizer stream MUST render on its mixer's low water, off the execution thread. Otherwise the execution thread MUST render it.
 **Verification**: Test
 
 ## Fonts

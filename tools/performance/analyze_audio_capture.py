@@ -37,6 +37,12 @@ def timeline(path: Path) -> tuple[list[dict], list[dict]]:
             continue
         f = fields(line)
         if line.startswith("device "):
+            # A device can close before its first callback: such an epoch
+            # holds no samples, and the next one starts where it did.
+            if epochs and not (packets and packets[-1]["epoch"] == len(epochs) - 1):
+                if epochs[-1]["first_sample"] != int(f["first_file_sample"]):
+                    raise ValueError(f"epoch {len(epochs) - 1} has samples but no callback")
+                epochs.pop()
             epochs.append({"rate": int(f["rate"]), "channels": int(f["channels"]),
                            "first_sample": int(f["first_file_sample"]),
                            "muted": f.get("hardware_muted") == "true"})
@@ -46,6 +52,8 @@ def timeline(path: Path) -> tuple[list[dict], list[dict]]:
             packet = {k: int(v) if v.isdecimal() else v for k, v in f.items()}
             packet["epoch"] = len(epochs) - 1
             packets.append(packet)
+    if epochs and not (packets and packets[-1]["epoch"] == len(epochs) - 1):
+        epochs.pop()
     if not epochs or not packets:
         raise ValueError("empty callback timeline")
     return epochs, packets
@@ -309,8 +317,7 @@ def analyze(args: argparse.Namespace) -> dict:
                "duration_ms": (b - a) / epoch["rate"] * 1000,
                "rms": rms(x[a:b]), "peak": peak(x[a:b]),
                "nonfinite_samples": int(np.count_nonzero(~np.isfinite(x[a:b]))),
-               "exact_zero_frames": int(np.all(x[a:b] == 0, axis=1).sum()),
-               "lock_miss": packet.get("lock_miss")}
+               "exact_zero_frames": int(np.all(x[a:b] == 0, axis=1).sum())}
         for counter in ("missing_output_frames", "missing_stream_frames"):
             if counter in packet:
                 value = int(packet[counter])
@@ -416,7 +423,6 @@ def analyze(args: argparse.Namespace) -> dict:
     result = {"capture": str(capture), "sha256": digest,
               "waveform": stats, "epochs": epochs, "timeline": {"packets": len(packets),
               "continuity_max_abs_pts_error_us": max(map(abs, pts_errors), default=0),
-              "lock_miss_packets": sum(p.get("lock_miss") == "true" for p in packets),
               "callback_missing_counters_available": bool(callback_counters),
               "callback_missing_output_frame_deltas": missing_counter_frames if callback_counters else None,
               "callback_missing_coverage_ms": counter_duration_ms if callback_counters else None,

@@ -669,7 +669,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-2 Shared mixer
 
-**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow the mixer's consumed source frontier, including resampler lookahead, rather than trailing downstream playback delay.
+**Rule**: Wine render streams MUST play guest ring buffers through `adv-device`'s mixer. Padding and position MUST follow the mixer's consumed source frontier, including resampler lookahead, rather than trailing downstream playback delay. Past the frames the guest has written, the mixer MUST play silence and hold the position, never replaying an earlier turn of the ring.
 **Verification**: Test
 
 ### WINE-AUD-3 Period waits
@@ -689,7 +689,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-6 MIDI synthesis
 
-**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM.
+**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM, and while a device plays, a stalled execution thread MUST NOT cut synthesized notes short.
+midiStream MUST hand sounding events to the synthesizer up to a lead before they are due. Pause, stop and tempo changes MUST take back those still ahead of their due time.
 **Verification**: Test
 
 ### WINE-AUD-7 Native DirectSound
@@ -734,7 +735,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 **Rule**: The Wine recipe MUST build winegstreamer's PE module with the distribution's flags, install it, strip debug information, and register its classes. Adding the module MUST NOT change other distribution binaries.
 **Verification**: Review — distribution checksums and prefix regeneration are packaging checks.
 
-The recipe installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
+The recipe installs patched `mciwave.dll` and XAudio2 modules for the MCI position and the reserve engine's stream. It also installs the patched `msadp32.acm` driver. At the same sample rate, it can decode mono Microsoft ADPCM into 16-bit stereo PCM with identical left and right samples.
 
 ## Sessions
 
@@ -754,6 +755,7 @@ Wine modules whose graphics backend Hitode does not serve (such as `dxgi.dll`) s
 ### WINE-SES-2 Host wakes
 
 **Rule**: While every guest context waits, a session MUST serve finished host work before it blocks. A host wake MUST end the block. The run loop MUST take the wake's interrupt before it drains host work.
+A guest wait that served host work released, such as for an audio callback or notification, MUST run before the session blocks again.
 UI projection refreshes MUST wake execution only when they queue new guest work.
 A front end input wake MUST return control to the front end at the next session loop boundary.
 **Verification**: Test
@@ -902,7 +904,10 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-AUD-8 Native wave output
 
-**Rule**: Native PCM and float wave output MUST consume headers on device time through the session mixer and retain pending samples during mixer backpressure. Pausing, restarting, resetting and breaking loops MUST preserve Wine 11's header flags, ordering and positions. The wave mapper's preferred device MUST be the one device counted.
+**Rule**: Native PCM and float wave output MUST play every queued header whole and in order, on device time through the session mixer. Pausing, restarting and resetting MUST keep Wine 11's header flags, ordering, positions, and a loop break MUST end its group after the current pass. The wave mapper's preferred device MUST be the one device counted.
+After the queue ran dry, the position MUST count from when the next header was written, as Windows counts frames its engine took. A header MUST complete once the position passes its end, and a pause MUST hold the position it reported.
+An in-place rewrite of a queued header MUST sound from 30 ms past where the mixer reads, as winmm reads headers while playing.
+MCI waveaudio MUST report the position its wave output has played, and a stopped play MUST resume there.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/waveform.c`.
 
@@ -952,7 +957,8 @@ Each retained media module MUST match the active Wine distribution and MUST only
 
 ### WINE-XAUDIO-3 Callback delivery
 
-**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes below streaming headroom, and late callbacks MUST NOT stall device consumption. At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flushing the next buffer before it starts.
+**Rule**: Engine and voice callbacks MUST execute on one guest worker in Wine's order, with submitted buffer contexts. Voice processing-pass starts MUST report nonzero required source bytes below streaming headroom. Callbacks MUST reach the worker as the device reaches them, without fixed polling, and late ones MUST NOT stall device consumption.
+At an exact unit-rate mixing pass boundary, Wine's end callback MUST allow flushing the next buffer before it starts.
 **Verification**: Test
 
 ### WINE-XAUDIO-4 Native volume meter
@@ -963,12 +969,13 @@ Each retained media module MUST match the active Wine distribution and MUST only
 ### WINE-XAUDIO-5 Foreign effect compatibility
 
 **Rule**: An unsupported effect chain MUST select Wine's original engine before audio flows. Forwarded voices MUST preserve the engine's graph and submitted buffers.
+Wine's engine MUST run its host stream only while it runs, so an engine left in reserve keeps the device idle.
 **Verification**: Test
 
 ### WINE-XAUDIO-6 Source sequencing
 
 **Rule**: Native sources MUST honor play ranges, loops, frequency ratios, start, stop, flush, discontinuity and loop exit. Operation sets MUST apply together when committed.
-Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances.
+Looping PCM sources MUST consume guest refills of their submitted sample storage as playback advances. The mixer MUST ask for a refresh when half the refreshed lead is left, instead of the session refreshing on a fixed period.
 A real-time source state query MAY wait until the next millisecond after a burst of consecutive identical reads by one caller. A parked query MUST read the live state again on resumption.
 **Verification**: Test
 

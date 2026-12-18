@@ -1,9 +1,32 @@
 //! Playback time published by the device consumer. No guest memory is shared.
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::time::Instant;
 
+/// Host time that device timestamps and wall-time extrapolation are read
+/// against. A simulated device steps a manual source, so every published
+/// cursor and extrapolation is a function of the simulation script alone.
+#[derive(Clone)]
+pub enum HostTime {
+    Monotonic(Instant),
+    Manual(Arc<AtomicU64>),
+}
+
+impl HostTime {
+    pub fn monotonic() -> Self {
+        Self::Monotonic(Instant::now())
+    }
+    /// Microseconds since this source's origin.
+    pub fn now_us(&self) -> u64 {
+        match self {
+            Self::Monotonic(started) => started.elapsed().as_micros() as u64,
+            Self::Manual(now) => now.load(Ordering::Acquire),
+        }
+    }
+}
+
 pub struct PlaybackClock {
-    started: Instant,
+    host: HostTime,
     device_allowed: bool,
     device_time: AtomicBool,
     sequence: AtomicU64,
@@ -13,6 +36,9 @@ pub struct PlaybackClock {
     live_limit_us: AtomicU64,
     paused: AtomicBool,
     paused_us: AtomicU64,
+    output_latency_us: AtomicU64,
+    queued_latency_us: AtomicU64,
+    presented_us: AtomicU64,
 }
 
 impl Default for PlaybackClock {
@@ -25,8 +51,11 @@ impl PlaybackClock {
     /// Virtual/headless consumers leave device time disabled. A real output
     /// opts in and publishes its consumed-frame timeline before each callback.
     pub fn new(device_allowed: bool) -> Self {
+        Self::with_host_time(device_allowed, HostTime::monotonic())
+    }
+    pub fn with_host_time(device_allowed: bool, host: HostTime) -> Self {
         Self {
-            started: Instant::now(),
+            host,
             device_allowed,
             device_time: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
@@ -36,23 +65,66 @@ impl PlaybackClock {
             live_limit_us: AtomicU64::new(u64::MAX),
             paused: AtomicBool::new(false),
             paused_us: AtomicU64::new(0),
+            output_latency_us: AtomicU64::new(0),
+            queued_latency_us: AtomicU64::new(0),
+            presented_us: AtomicU64::new(0),
         }
     }
     pub fn uses_device_time(&self) -> bool {
         self.device_time.load(Ordering::Acquire)
     }
+    /// Whether a real output may drive this clock, rather than guest time alone.
+    pub fn device_allowed(&self) -> bool {
+        self.device_allowed
+    }
     pub fn now_us(&self, virtual_us: u64) -> u64 {
         self.now_at(virtual_us, self.host_now_us())
     }
-    fn host_now_us(&self) -> u64 {
-        self.started.elapsed().as_micros() as u64
+    /// When what the device consumed by now is heard: device time less the
+    /// output latency beyond the callback buffer; guest time without a
+    /// device. It never steps back, so a device start or a latency rise holds
+    /// it until the device time catches up.
+    pub fn presented_us(&self, virtual_us: u64) -> u64 {
+        let consumed = self.now_us(virtual_us);
+        let current = if self.uses_device_time() {
+            consumed.saturating_sub(self.output_latency_us())
+        } else {
+            consumed
+        };
+        self.presented_us
+            .fetch_max(current, Ordering::Relaxed)
+            .max(current)
+    }
+    /// The device worker publishes the output latency on each open and check.
+    #[cfg(any(feature = "device", test))]
+    pub(crate) fn set_output_latency(&self, latency_us: u64) {
+        self.output_latency_us.store(latency_us, Ordering::Relaxed);
+    }
+    /// Frames a native clock reports queued beyond the callback window.
+    pub(crate) fn set_queued_latency(&self, latency_us: u64) {
+        self.queued_latency_us.store(latency_us, Ordering::Relaxed);
+    }
+    /// L_out: the device's reported latency plus any native queue beyond
+    /// the callback window.
+    pub fn output_latency_us(&self) -> u64 {
+        self.output_latency_us.load(Ordering::Relaxed)
+            + self.queued_latency_us.load(Ordering::Relaxed)
+    }
+    pub(crate) fn host_now_us(&self) -> u64 {
+        self.host.now_us()
     }
     fn now_at(&self, virtual_us: u64, host_us: u64) -> u64 {
         if !self.uses_device_time() {
-            if self.device_allowed {
-                self.observed_us.fetch_max(virtual_us, Ordering::Relaxed);
+            if !self.device_allowed {
+                return virtual_us;
             }
-            return virtual_us;
+            // Before the first device, guest time runs the clock up to a held
+            // render frontier.
+            let current = virtual_us.min(self.live_limit_us.load(Ordering::Acquire));
+            return self
+                .observed_us
+                .fetch_max(current, Ordering::Relaxed)
+                .max(current);
         }
         if self.paused.load(Ordering::Acquire) {
             return self.paused_us.load(Ordering::Relaxed);
@@ -109,16 +181,25 @@ impl PlaybackClock {
             self.publish_at(position_us, self.host_now_us().saturating_add(delay_us));
         }
     }
-    /// While a live device consumer owns the mixer, cap wall-time extrapolation
-    /// at the mixer's rendered frontier so a stalled callback cannot advance
-    /// guest play cursors past unmixed ring bytes.
+    /// Cap the device position at the mixer's rendered frontier: while a live
+    /// consumer owns the mixer, so a stalled callback cannot advance guest
+    /// play cursors past unmixed ring bytes, and while sources wait for a
+    /// device, so they and the position hold.
     pub fn set_live_limit(&self, limit_us: u64) {
         self.live_limit_us.store(limit_us, Ordering::Release);
     }
-    /// Lift the live extrapolation cap when the device consumer detaches so
-    /// playback time continues smoothly across device absence or reopen.
+    /// Lift the cap when nothing plays, so the position follows host time.
     pub fn clear_live_limit(&self) {
         self.live_limit_us.store(u64::MAX, Ordering::Release);
+    }
+    /// Give up waiting for a device: the position continues by host time
+    /// from where it held.
+    pub(crate) fn release_hold(&self) {
+        let host_us = self.host_now_us();
+        let held = self.now_at(0, host_us);
+        self.publish_at(held, host_us);
+        self.device_time.store(true, Ordering::Release);
+        self.clear_live_limit();
     }
     pub fn suspend_device(&self, suspended: bool) {
         self.suspend_at(suspended, self.host_now_us());
@@ -158,9 +239,48 @@ impl PlaybackClock {
     }
 }
 
+/// How far a producer's clock may drift from device time before its stream
+/// takes a new offset; the mixer splices timed stream blocks this close.
+pub const DRIFT_US: i64 = 2_000;
+
+/// Maps a producer's own clock (guest time, a MIDI stream's due times, a
+/// DirectMusic reference clock) onto device time. The offset between them is
+/// taken once and kept while the two clocks agree within `DRIFT_US`, so the
+/// times a stream hands over do not carry the jitter of each reading.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Anchor {
+    offset: Option<i64>,
+}
+
+impl Anchor {
+    /// The device time of `at` on the producer clock, which reads `now`
+    /// while the device reads `device_now`.
+    pub fn device_time(&mut self, at: u64, now: u64, device_now: u64) -> u64 {
+        let current = device_now as i64 - now as i64;
+        let offset = match self.offset {
+            Some(offset) if (offset - current).abs() <= DRIFT_US => offset,
+            _ => *self.offset.insert(current),
+        };
+        (at as i64 + offset).max(0) as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_anchor_keeps_its_offset_until_the_clocks_drift_apart() {
+        let mut anchor = Anchor::default();
+        assert_eq!(anchor.device_time(1_000, 1_000, 5_000), 5_000);
+        // Reading jitter within the drift bound keeps the first offset.
+        assert_eq!(anchor.device_time(3_000, 2_000, 7_900), 7_000);
+        assert_eq!(anchor.device_time(3_000, 2_000, 4_100), 7_000);
+        // A clock that fell behind past it takes the new offset.
+        assert_eq!(anchor.device_time(3_000, 2_000, 8_100), 9_100);
+        assert_eq!(anchor.device_time(0, 2_000, 0), 0);
+    }
+
     #[test]
     fn explicit_session_pause_freezes_device_time_without_an_idle_gap_jump() {
         let clock = PlaybackClock::new(true);
@@ -170,6 +290,27 @@ mod tests {
         assert_eq!(clock.now_at(9_000_000, 200_000_000), 1_010_000);
         clock.suspend_at(false, 200_000_000);
         assert_eq!(clock.now_at(0, 200_005_000), 1_015_000);
+    }
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn presented_time_trails_the_device_by_the_output_latency_without_stepping_back() {
+        let host = Arc::new(AtomicU64::new(0));
+        let c = PlaybackClock::with_host_time(true, HostTime::Manual(host.clone()));
+        // Guest time runs it until a device starts.
+        assert_eq!(c.presented_us(40_000), 40_000);
+        c.set_output_latency(30_000);
+        assert!(c.start_device(50_000));
+        // The first 30 ms the device consumes are not heard yet.
+        host.store(10_000, Ordering::Release);
+        assert_eq!(c.now_us(0), 60_000);
+        assert_eq!(c.presented_us(0), 40_000);
+        host.store(25_000, Ordering::Release);
+        assert_eq!(c.presented_us(0), 45_000);
+        // A deeper route holds it rather than rewinding.
+        c.set_output_latency(60_000);
+        assert_eq!(c.presented_us(0), 45_000);
+        host.store(60_000, Ordering::Release);
+        assert_eq!(c.presented_us(0), 50_000);
     }
     #[test]
     fn virtual_device_is_deterministic_and_does_not_follow_host_time() {
@@ -216,6 +357,18 @@ mod tests {
         // Detaching lifts the cap so playback time advances across device absence.
         c.clear_live_limit();
         assert_eq!(c.now_at(0, 550_000), 1_050_000);
+    }
+    #[test]
+    fn manual_host_time_drives_device_extrapolation() {
+        let host = Arc::new(AtomicU64::new(500_000));
+        let c = PlaybackClock::with_host_time(true, HostTime::Manual(host.clone()));
+        assert!(c.start_device(1_000_000));
+        c.publish_device(1_020_000, 0);
+        assert_eq!(c.now_us(0), 1_020_000);
+        host.store(507_000, Ordering::Release);
+        assert_eq!(c.now_us(0), 1_027_000);
+        c.publish_device(1_040_000, 3_000);
+        assert_eq!(c.now_us(0), 1_037_000);
     }
     #[test]
     fn start_device_does_not_rewind_observed_virtual_time() {

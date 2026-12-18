@@ -67,7 +67,7 @@ fn voices(control: &AudioControl, count: usize) {
                 },
             )
             .unwrap();
-        assert!(control.play_ring(id, true, 1));
+        control.play_ring(id, true, 1);
     }
 }
 

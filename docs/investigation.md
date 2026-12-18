@@ -74,7 +74,7 @@ Authored fixtures and generators for one area:
 | Fixed core exports, ordinals and API set forwarders | `tools/abi/system_exports.py` | Reads PE export and namespace metadata only. |
 | SDK ordinal import identity | `tools/abi/import_ordinals.py --check` | |
 
-The local `--report` audio section counts `CreateSoundBuffer` failures by reason.
+The local `--report` audio section counts `CreateSoundBuffer` failures by reason. Its `pcm` section holds the session mixer's counters: queued and started PCM, flushes, ends and removals, and `missing_stream_frames` and `missing_output_frames` for PCM a stream lacked when the device needed it.
 
 ### Traces
 

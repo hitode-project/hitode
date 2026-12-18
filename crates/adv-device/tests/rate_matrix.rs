@@ -63,8 +63,8 @@ fn source(control: &AudioControl, rate: u32, channels: u16) -> Arc<RingState> {
             },
         )
         .unwrap();
-    assert!(control.written(1, 0, len));
-    assert!(control.play_ring(1, true, 1));
+    control.written(1, 0, len);
+    control.play_ring(1, true, 1);
     state
 }
 
@@ -202,6 +202,7 @@ fn common_dac_rates_preserve_pitch_channels_cursor_and_notifications() {
                                 event: 7,
                                 due_us,
                                 generation: 1,
+                                ..
                             } => Some(*due_us),
                             _ => None,
                         })
@@ -333,7 +334,7 @@ fn same_dac_format_reacquisition_preserves_ring_and_owned_samples() {
                     .into_iter()
                     .filter_map(|event| match event {
                         AudioEvent::Notification { event, due_us, .. } => Some((event, due_us)),
-                        AudioEvent::Released { .. } => None,
+                        AudioEvent::Released { .. } | AudioEvent::Done { .. } => None,
                     })
                     .collect();
                 assert_eq!(stream.metrics().missing_output_frames, 0);
@@ -392,8 +393,8 @@ fn unsigned_eight_bit_pcm_has_no_dc_offset_at_different_dac_rates() {
                 },
             )
             .unwrap();
-        assert!(control.written(1, 0, input_rate));
-        assert!(control.play_ring(1, true, 1));
+        control.written(1, 0, input_rate);
+        control.play_ring(1, true, 1);
         let mut reader = control.stream().device_reader(rate, 2).unwrap();
         let output = render(&mut reader, rate as usize, 2);
         let stable: Vec<_> = output
@@ -465,8 +466,8 @@ fn finite_pcm_keeps_its_resampler_tail_at_every_dac_rate() {
                     },
                 )
                 .unwrap();
-            assert!(control.written(1, 0, bytes));
-            assert!(control.play_ring(1, false, 1));
+            control.written(1, 0, bytes);
+            control.play_ring(1, false, 1);
             let mut reader = control.stream().device_reader(rate, 2).unwrap();
             let output = render(&mut reader, rate as usize / 10, 2);
             assert_eq!(control.stream().metrics().missing_output_frames, 0);
@@ -497,7 +498,7 @@ fn queued_new_loop_does_not_report_the_previous_turn_before_it_becomes_audible()
         reader.read(&mut silence, 0);
         let state = source(&control, 44_100, 2);
         if start_frame != 0 {
-            assert!(control.set_position(1, start_frame * 4));
+            control.set_position(1, start_frame * 4);
         }
         let mut output = [0.0; 882];
         reader.read(&mut output, 20_000);

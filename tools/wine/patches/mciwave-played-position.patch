@@ -1,0 +1,84 @@
+mciwave: report the played position while playing
+
+MCI status position read the bytes handed to waveOut, up to two
+third-second buffers ahead of what was heard. Report the open waveOut
+position past where play started, and leave a stopped play there; a
+stop keeps it before its reset returns the waveOut position to zero.
+
+--- a/dlls/mciwave/mciwave.c
++++ b/dlls/mciwave/mciwave.c
+@@ -51,6 +51,7 @@
+     volatile WORD		dwStatus;	/* one from MCI_MODE_xxxx */
+     DWORD			dwMciTimeFormat;/* One of the supported MCI_FORMAT_xxxx */
+     DWORD			dwPosition;	/* position in bytes in chunk */
++    DWORD			dwPlayStart;	/* byte position the open waveOut started from */
+     HANDLE			hEvent;		/* for synchronization */
+     LONG			dwEventCount;	/* for synchronization */
+     MMCKINFO                   	ckMainRIFF;     /* main RIFF chunk */
+@@ -222,6 +223,26 @@
+ }
+ 
+ /**************************************************************************
++ * 				WAVE_PlayedPosition		[internal]
++ *
++ * While playing, the position is what the open waveOut has played past
++ * where it started; dwPosition runs up to two buffers ahead of that.
++ */
++static DWORD WAVE_PlayedPosition(WINE_MCIWAVE* wmw)
++{
++    HWAVEOUT hWave = wmw->hWave;
++    MMTIME mmt;
++    DWORD played;
++
++    if (wmw->fInput || !hWave) return wmw->dwPosition;
++    mmt.wType = TIME_BYTES;
++    if (waveOutGetPosition(hWave, &mmt, sizeof(mmt)) || mmt.wType != TIME_BYTES)
++        return wmw->dwPosition;
++    played = wmw->dwPlayStart + mmt.u.cb / wmw->lpWaveFormat->nBlockAlign * wmw->lpWaveFormat->nBlockAlign;
++    return min(played, wmw->dwPosition);
++}
++
++/**************************************************************************
+  * 				WAVE_ConvertByteToTimeFormat	[internal]
+  */
+ static	DWORD 	WAVE_ConvertByteToTimeFormat(WINE_MCIWAVE* wmw, DWORD val)
+@@ -631,6 +652,10 @@
+     case MCI_MODE_PAUSE:
+     case MCI_MODE_PLAY:
+     case MCI_MODE_RECORD:
++        /* A reset returns the waveOut position to zero: keep where play was
++         * heard first, so a stopped play resumes there. */
++        wmw->dwPosition = WAVE_PlayedPosition(wmw);
++        wmw->dwPlayStart = wmw->dwPosition;
+         wmw->dwStatus = MCI_MODE_NOT_READY;
+         dwRet = (wmw->fInput) ? waveInReset(wmw->hWave) : waveOutReset(wmw->hWave);
+ 	while (wmw->dwStatus != MCI_MODE_STOP)
+@@ -834,6 +859,7 @@
+      */
+     mmioSeek(wmw->hFile, wmw->ckWaveData.dwDataOffset + wmw->dwPosition, SEEK_SET); /* >= 0 */
+ 
++    wmw->dwPlayStart = wmw->dwPosition;
+     dwRet = waveOutOpen((HWAVEOUT *)&wmw->hWave, wmw->wOutput, wmw->lpWaveFormat,
+ 			(DWORD_PTR)WAVE_mciPlayCallback, (DWORD_PTR)wmw, CALLBACK_FUNCTION);
+ 
+@@ -899,6 +925,11 @@
+     }
+ 
+     WAVE_mciPlayWaitDone(wmw); /* to balance first buffer */
++
++    /* A stopped play resumes where it was heard, not where reading got to;
++     * after a stop's reset that is where the stop kept it. */
++    wmw->dwPosition = WAVE_PlayedPosition(wmw);
++    wmw->dwPlayStart = wmw->dwPosition;
+ 
+     /* just to get rid of some race conditions between play, stop and pause */
+     waveOutReset(wmw->hWave);
+@@ -1508,7 +1539,7 @@
+ 	    }
+ 	    /* only one track in file is currently handled, so don't take care of MCI_TRACK flag */
+ 	    lpParms->dwReturn = WAVE_ConvertByteToTimeFormat(wmw,
+-							     (dwFlags & MCI_STATUS_START) ? 0 : wmw->dwPosition);
++							     (dwFlags & MCI_STATUS_START) ? 0 : WAVE_PlayedPosition(wmw));
+             TRACE("MCI_STATUS_POSITION %s => %Iu\n",
+ 		  (dwFlags & MCI_STATUS_START) ? "start" : "current", lpParms->dwReturn);
+ 	    break;
