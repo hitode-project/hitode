@@ -37,6 +37,7 @@ pub struct PlaybackClock {
     paused: AtomicBool,
     paused_us: AtomicU64,
     output_latency_us: AtomicU64,
+    queued_latency_us: AtomicU64,
     presented_us: AtomicU64,
 }
 
@@ -65,6 +66,7 @@ impl PlaybackClock {
             paused: AtomicBool::new(false),
             paused_us: AtomicU64::new(0),
             output_latency_us: AtomicU64::new(0),
+            queued_latency_us: AtomicU64::new(0),
             presented_us: AtomicU64::new(0),
         }
     }
@@ -85,7 +87,7 @@ impl PlaybackClock {
     pub fn presented_us(&self, virtual_us: u64) -> u64 {
         let consumed = self.now_us(virtual_us);
         let current = if self.uses_device_time() {
-            consumed.saturating_sub(self.output_latency_us.load(Ordering::Relaxed))
+            consumed.saturating_sub(self.output_latency_us())
         } else {
             consumed
         };
@@ -97,6 +99,16 @@ impl PlaybackClock {
     #[cfg(any(feature = "device", test))]
     pub(crate) fn set_output_latency(&self, latency_us: u64) {
         self.output_latency_us.store(latency_us, Ordering::Relaxed);
+    }
+    /// Frames a native clock reports queued beyond the callback window.
+    pub(crate) fn set_queued_latency(&self, latency_us: u64) {
+        self.queued_latency_us.store(latency_us, Ordering::Relaxed);
+    }
+    /// L_out: the device's reported latency plus any native queue beyond
+    /// the callback window.
+    pub fn output_latency_us(&self) -> u64 {
+        self.output_latency_us.load(Ordering::Relaxed)
+            + self.queued_latency_us.load(Ordering::Relaxed)
     }
     pub(crate) fn host_now_us(&self) -> u64 {
         self.host.now_us()

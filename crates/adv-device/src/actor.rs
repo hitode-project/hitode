@@ -70,13 +70,6 @@ pub(crate) enum Timeline {
     /// Waiting gave up: the execution thread renders by time and discards.
     Fallback,
 }
-/// Maximum lag between the mixer write head and the published guest playback
-/// clock when a native backend buffers a deep downstream FIFO (such as Android
-/// Legacy/Bluetooth AudioTrack). Keeping guest refill clocks within 10 ms of
-/// mixer consumption prevents DirectSound cursor/notification starvation,
-/// WASAPI ring wrap collisions, and waveOut lead exhaustion.
-const MAX_NATIVE_CLOCK_LAG_US: f64 = 10_000.0;
-
 /// Callback-owned observation only; refill timestamps are sampled by the producer.
 #[derive(Default)]
 pub(crate) struct Lead {
@@ -2296,12 +2289,19 @@ impl crate::DeviceReader {
                 self.device_origin_us -= consumed - self.engine.cursor_us;
                 consumed = self.engine.cursor_us;
             }
+            // The device trails the mixer by one callback, as on every
+            // platform; frames queued beyond it, such as a deep Legacy or
+            // Bluetooth FIFO, are output latency (C12).
+            let window_us = (out.len() / usize::from(self.channels)) as f64 * 1_000_000.0
+                / f64::from(self.engine.rate);
             let lag_us = (self.engine.cursor_us - consumed).max(0.0);
-            let extra_lag_us = (lag_us - MAX_NATIVE_CLOCK_LAG_US).max(0.0);
-            self.native_drain_us = extra_lag_us;
+            let queued_us = (lag_us - window_us).max(0.0);
+            self.native_drain_us = queued_us;
+            self.shared.clock.set_queued_latency(queued_us as u64);
             if self.device_time {
-                let published = consumed + extra_lag_us;
-                self.shared.clock.publish_device(published as u64, 0);
+                self.shared
+                    .clock
+                    .publish_device((consumed + queued_us) as u64, 0);
             }
         }
         self.read(out, delay_us)
@@ -3196,9 +3196,14 @@ mod tests {
             consumed += BURST as u64;
         }
 
-        // Guest clock trails the mixer frontier by at most 10 ms + one burst
-        // (~43.4 ms) rather than the full 133.6 ms downstream FIFO.
+        // The guest clock trails the mixer frontier by one burst, not the
+        // full 133.6 ms downstream FIFO, which counts as output latency.
         let now = clock.now_us(0);
+        assert_eq!(
+            clock.output_latency_us() / 1_000,
+            66,
+            "two bursts queued beyond the window"
+        );
         let (play, write) = state.cursors(now, 1).expect("live ring cursors");
         let gap_bytes = (write + RING_BYTES - play) % RING_BYTES;
         let staged_bytes = (RATE * 30 / 1_000) * 4;

@@ -279,11 +279,11 @@ impl StreamSession {
         });
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         let latency_us: Option<u64> = None;
-        let latency_us = latency_us.unwrap_or(0);
+        let clock = &self.source.shared.clock;
+        clock.set_output_latency(latency_us.unwrap_or(0));
         self.metrics
             .output_latency_us
-            .store(latency_us, Ordering::Relaxed);
-        self.source.shared.clock.set_output_latency(latency_us);
+            .store(clock.output_latency_us(), Ordering::Relaxed);
     }
 
     fn start(&mut self, device: &cpal::Device) -> Result<cpal::Stream, String> {
