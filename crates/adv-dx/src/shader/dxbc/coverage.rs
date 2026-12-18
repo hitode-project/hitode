@@ -449,8 +449,8 @@ fn standalone_vertex_input_signature_matches_shader() {
 
 #[cfg(feature = "gpu")]
 pub(crate) fn geometry_routing_fixture() -> Vec<u8> {
-    let bytes = fixture("gs_5_0");
-    let original = Container::decode(&bytes).unwrap();
+    let bytes = include_bytes!("../../../tests/fixtures/shader-core/gs_5_0.dxbc");
+    let original = Container::decode(bytes).unwrap();
     let tokens = words(original.chunks().find(|(tag, _)| tag == b"SHEX").unwrap().1);
     let mut program = Program::decode(&tokens).unwrap();
     let output = |slot| {

@@ -26,7 +26,7 @@ struct Raster {
 impl Raster {
     fn new() -> Self {
         let mut machine = machine();
-        let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+        let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
         let level = FeatureLevel::L11_0;
         machine.ext.get_mut::<State>().devices.reports[level.column()] =
             Some(Arc::new(crate::d3d11::caps::tests::fixture_report(level)));
