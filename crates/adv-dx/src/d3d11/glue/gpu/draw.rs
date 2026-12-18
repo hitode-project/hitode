@@ -407,6 +407,46 @@ fn captures_shadow(env: &Env<'_>, pointer: u32, desc: Resource) -> bool {
     desc.usage() == Usage::Dynamic && !context::owned(env, pointer).unwrap().dynamic_shadow_stale()
 }
 
+fn capture_shadow(
+    env: &Env<'_>,
+    pointer: u32,
+    resource: ResourceKey,
+    range: Range<u32>,
+) -> Result<CapturedWindow, Error> {
+    let shadow = context::owned(env, pointer).unwrap().shadow();
+    let revision = shadow.capture_revision();
+    let address = shadow.pointer() + range.start;
+    let size = range.end - range.start;
+    let key = (resource, range);
+    let mut cache = device_state(env)?.captures.borrow_mut();
+    let exec = env
+        .ext
+        .get::<State>()
+        .execution
+        .as_ref()
+        .ok_or(Error::Device)?;
+    let reused = cache
+        .get(&key)
+        .filter(|(version, _)| revision == Some(*version));
+    if let Some((_, window)) = reused {
+        #[cfg(feature = "d3d9-counters")]
+        exec.count_capture_reuse();
+        Ok(window.clone())
+    } else {
+        let window = exec.gpu.capture_window(size, |bytes| {
+            env.cpu
+                .read(address, bytes)
+                .map_err(|_| Error::InvalidArgument)
+        })?;
+        #[cfg(feature = "d3d9-counters")]
+        exec.count_capture_bytes(u64::from(size));
+        if let Some(revision) = revision {
+            cache.insert(key, (revision, window.clone()));
+        }
+        Ok(window)
+    }
+}
+
 fn capture_buffer(
     env: &mut Env<'_>,
     pointer: u32,
@@ -418,41 +458,10 @@ fn capture_buffer(
         return Err(Error::InvalidArgument);
     };
     if captures_shadow(env, pointer, desc) {
-        let shadow = context::owned(env, pointer).unwrap().shadow();
-        let revision = shadow.capture_revision();
-        let address = shadow.pointer() + range.start;
-        let size = range.end - range.start;
-        let key = (key(env, pointer, 0), range);
-        let mut cache = device_state(env)?.captures.borrow_mut();
-        let exec = env
-            .ext
-            .get::<State>()
-            .execution
-            .as_ref()
-            .ok_or(Error::Device)?;
-        let reused = cache
-            .get(&key)
-            .filter(|(version, _)| revision == Some(*version));
-        let window = if let Some((_, window)) = reused {
-            #[cfg(feature = "d3d9-counters")]
-            exec.count_capture_reuse();
-            window.clone()
-        } else {
-            let window = exec.gpu.capture_window(size, |bytes| {
-                env.cpu
-                    .read(address, bytes)
-                    .map_err(|_| Error::InvalidArgument)
-            })?;
-            #[cfg(feature = "d3d9-counters")]
-            exec.count_capture_bytes(u64::from(size));
-            if let Some(revision) = revision {
-                cache.insert(key.clone(), (revision, window.clone()));
-            }
-            window
-        };
+        let window = capture_shadow(env, pointer, key(env, pointer, 0), range.clone())?;
         // IA captures are bound for GPU reads only.
         let bytes = unsafe { window.bytes() };
-        capture.record(pointer, &key.1, &bytes[..size as usize]);
+        capture.record(pointer, &range, &bytes[..range.len()]);
         return Ok(BufferWindow::Captured(window));
     }
     let Backing::Buffer(native) = backing(env, pointer, desc)? else {
@@ -561,6 +570,7 @@ fn slots_for(
     stage: Stage,
     (reflection, locations, counters): (&Reflection, &[BindingLocation], &[(u32, u32)]),
     reads: &mut Vec<ResourceKey>,
+    retained_bytes: &mut usize,
 ) -> Result<SlotBindings, Error> {
     let state = &snapshot.stages[stage as usize];
     let mut slots = SlotBindings::default();
@@ -683,7 +693,44 @@ fn slots_for(
                 .ok_or(Error::InvalidArgument)?;
                 let view = snapshot.view(view_slot).ok_or(Error::InvalidArgument)?;
                 let desc = description(env, view.resource)?;
-                reads.push(key(env, view.resource, view.desc.subresources().mips.start));
+                let resource = key(env, view.resource, view.desc.subresources().mips.start);
+                reads.push(resource);
+                if let super::Resource::Buffer(buffer) = desc {
+                    let unit = if view.desc.format() == 0 {
+                        buffer.stride()
+                    } else {
+                        let layout =
+                            crate::dxgi::formats::format_layout(view.desc.format()).unwrap();
+                        u32::from(layout.aligned_unit_bytes)
+                    };
+                    let elements = view.desc.elements();
+                    let range = elements.start * unit..elements.end * unit;
+                    // SRV reads leave the shadow authoritative. A later copy or
+                    // writable binding still acquires the native backing in order.
+                    let storage = if location.register == Resource
+                        && range.len().is_multiple_of(4)
+                        && captures_shadow(env, view.resource, desc)
+                    {
+                        *retained_bytes += range.len();
+                        let window = capture_shadow(env, view.resource, resource, range)?;
+                        StorageBinding::Window(BufferWindow::Captured(window))
+                    } else {
+                        let backing = if desc.usage() == Usage::Dynamic {
+                            Location::new(env, view.resource, 0)?.acquire(env, true)?
+                        } else {
+                            backing(env, view.resource, desc)?
+                        };
+                        let Backing::Buffer(buffer) = backing else {
+                            unreachable!()
+                        };
+                        StorageBinding::Buffer(BufferRange {
+                            buffer,
+                            range: u64::from(range.start)..u64::from(range.end),
+                        })
+                    };
+                    slots.storage.set(binding, storage);
+                    continue;
+                }
                 let backing = match desc {
                     super::Resource::Texture(texture)
                         if desc.usage() == Usage::Dynamic
@@ -692,9 +739,6 @@ fn slots_for(
                                 .dynamic_cpu_newer() =>
                     {
                         capture_texture(env, view.resource, desc, texture)?
-                    }
-                    super::Resource::Buffer(_) if desc.usage() == Usage::Dynamic => {
-                        Location::new(env, view.resource, 0)?.acquire(env, true)?
                     }
                     _ => backing(env, view.resource, desc)?,
                 };
@@ -734,21 +778,6 @@ fn slots_for(
                         } else {
                             slots.storage.set(binding, StorageBinding::Image(view));
                         }
-                    }
-                    (Backing::Buffer(buffer), super::Resource::Buffer(desc)) => {
-                        let unit = (view.desc.format() != 0)
-                            .then(|| crate::dxgi::formats::format_layout(view.desc.format()))
-                            .flatten()
-                            .map_or(desc.stride().max(4), |layout| {
-                                u32::from(layout.aligned_unit_bytes).max(1)
-                            });
-                        let elements = view.desc.elements();
-                        let range = u64::from(elements.start) * u64::from(unit)
-                            ..u64::from(elements.end) * u64::from(unit);
-                        slots.storage.set(
-                            binding,
-                            StorageBinding::Buffer(BufferRange { buffer, range }),
-                        );
                     }
                     _ => unreachable!(),
                 }
@@ -2222,30 +2251,29 @@ fn render(env: &mut Env<'_>, indexed: bool, mut args: DrawRange) -> Result<(), E
             )
         };
         drop(cache);
-        let vertex_bindings = slots_for(env, &snapshot, Stage::Vertex, vertex_slots, &mut reads)?;
+        let mut bind = |stage, layout| {
+            slots_for(
+                env,
+                &snapshot,
+                stage,
+                layout,
+                &mut reads,
+                &mut capture.bytes,
+            )
+        };
+        let vertex_bindings = bind(Stage::Vertex, vertex_slots)?;
         let geometry_bindings = gs_slots
-            .map(|layout| slots_for(env, &snapshot, Stage::Geometry, layout, &mut reads))
+            .map(|layout| bind(Stage::Geometry, layout))
             .transpose()?
             .unwrap_or_default();
         let (hull, domain) = if let Some((hull, domain)) = tessellation_bindings {
-            (
-                slots_for(env, &snapshot, Stage::Hull, hull, &mut reads)?,
-                slots_for(env, &snapshot, Stage::Domain, domain, &mut reads)?,
-            )
+            (bind(Stage::Hull, hull)?, bind(Stage::Domain, domain)?)
         } else {
             (SlotBindings::default(), SlotBindings::default())
         };
         let fragment = pixel_code
             .as_ref()
-            .map(|code| {
-                slots_for(
-                    env,
-                    &snapshot,
-                    Stage::Pixel,
-                    bindings(&code.code),
-                    &mut reads,
-                )
-            })
+            .map(|code| bind(Stage::Pixel, bindings(&code.code)))
             .transpose()?
             .unwrap_or_default();
         (
@@ -2729,12 +2757,14 @@ fn compute(
     )?;
     let mut reads = Vec::new();
     reads.extend(indirect_read);
+    let mut retained_bytes = 0;
     let bindings = slots_for(
         env,
         &snapshot,
         Stage::Compute,
         bindings(&code.code),
         &mut reads,
+        &mut retained_bytes,
     )?;
     let mut arguments = arguments;
     if let Some(buffer) = queries::predicate(env, snapshot.predication.predicate) {
@@ -2787,7 +2817,7 @@ fn compute(
             key: 0,
             reads: &reads,
             writes: &writes,
-            retained_bytes: 0,
+            retained_bytes,
         },
     )?;
     Ok(())

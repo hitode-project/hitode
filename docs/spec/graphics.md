@@ -357,8 +357,11 @@ through GPU completion. A binding shorter than the shader's block uses a
 zero-padded window in that ring.
 
 Direct3D 11 captures the dynamic index range and the vertex and instance
-ranges determined at draw admission in aligned upload ring windows. A device
-reuses a window for the same shadow revision and byte range until Present.
+ranges determined at draw admission in aligned upload ring windows. Read-only
+dynamic buffer views with whole-word lengths use the same windows for draws
+and dispatches when the shadow is current. Capturing a view leaves pending
+native uploads intact. A device reuses a window for the same shadow revision
+and byte range until Present.
 Recorded commands and submissions hold their own leases through GPU completion.
 GPU-resident index buffers and indirect arguments with resource bounds stay on
 the GPU. Expanded indirect draws read arguments at an ordered boundary when one
