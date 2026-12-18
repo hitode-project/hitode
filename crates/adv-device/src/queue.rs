@@ -713,6 +713,8 @@ impl QueueVoice {
         let pts_us = pts_us - self.lead_us;
         let start_ns = (pts_us * 1_000.0).round() as u64;
         let advancing = self.advancing();
+        // A buffer may start and finish inside one block.
+        let was_advancing = was_advancing || played > 0;
         let end_ns = if advancing {
             ((pts_us + frames as f64 * step_us) * 1_000.0).round() as u64
         } else if was_advancing {
@@ -939,6 +941,19 @@ mod tests {
         assert_eq!(handle.frames(50_000), 480);
         assert_eq!(handle.frames(55_000), 720);
         assert_eq!(handle.frames(90_000), 960);
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_a_block_plays_through_its_time() {
+        let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
+        let (mut retired, _drop) = channel(64);
+        let mut first = buffer(1, 240);
+        first.handed_us = 21_000;
+        handle.push(first).ok().unwrap();
+        chunk(&mut voice, &mut retired, 21_000.0);
+        assert_eq!(handle.frames(21_000), 0);
+        assert_eq!(handle.frames(23_500), 120);
+        assert_eq!(handle.frames(30_000), 240);
     }
 
     #[test]

@@ -1996,7 +1996,11 @@ impl Engine {
             self.render(&mut scratch[..count * 2], 2, 0.0, shared);
             frames -= count as u64;
         }
-        self.cursor_us = now as f64;
+        // Rendering moved the cursor over whole frames; the time short of
+        // the next frame carries over to the next call.
+        if self.suspended {
+            self.cursor_us = now as f64;
+        }
     }
     fn render(&mut self, out: &mut [f32], channels: u16, extra_drain_us: f64, shared: &Shared) {
         out.fill(0.0);
