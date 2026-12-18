@@ -127,7 +127,7 @@ A stopped buffer's cursors MUST both hold where it stopped, and Play MUST resume
 A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
 DirectShow graph time and WASAPI's IAudioClock MUST follow the heard position: the device position less the output latency, never stepping back. IAudioClock MUST stay within the frames written.
 On every platform the device position MUST trail the mixed frames by one callback buffer, the largest the stream has asked for; frames a native clock reports queued beyond it count as output latency. The position MUST follow the device's steady rate, not the bursts in which a native clock reads.
-Started sources and the device position MUST hold while a real output has no running device. After 500 ms, or once a device fails to open, they MUST play out by time.
+Started sources and the device position MUST hold while a real output has no running device. After 500 ms, or once a device fails to open, they MUST play out by time. Without a real output, such as in a headless run, they MUST play on guest time at once.
 A device stream opening MUST wait for the execution thread to release the mixer, without giving up. A running stream whose callbacks stop for 500 ms MUST close as failed, returning the mixer to the execution thread.
 With a real output, creating a buffer, voice or stream, or opening an output, MUST open the device ahead of playback. A source waiting for a device MUST request it at once, and without audio calls the device MUST stay closed.
 A device block MUST visit only the sources it renders or still owes a pass, so stopped buffers cost the callback nothing.

@@ -1892,9 +1892,11 @@ impl Engine {
             .active_sources
             .store(active, Ordering::Relaxed);
         match shared.timeline() {
-            Timeline::Idle if active != 0 => {
+            Timeline::Idle if active != 0 && shared.output.get().is_some() => {
                 // A source started without a device: it and the device
                 // position hold at the render frontier until a device runs.
+                // With no real output, such as a headless run, guest time
+                // plays it.
                 let now = shared.clock.now_us(self.virtual_us);
                 self.cursor_us = self.cursor_us.max(now as f64);
                 shared.clock.set_live_limit(self.cursor_us as u64);
@@ -2174,8 +2176,8 @@ impl crate::AudioStream {
                     < self.shared.active_until_us.load(Ordering::Acquire))
     }
     /// Run `output`'s device policy as guests set up audio; the first
-    /// output registered keeps it.
-    #[cfg(any(feature = "device", test))]
+    /// output registered keeps it. A stream with no output runs on guest
+    /// time.
     pub(crate) fn set_output(&self, output: Box<dyn Fn(bool) + Send + Sync>) {
         let _ = self.shared.output.set(output);
     }
@@ -2518,6 +2520,18 @@ mod tests {
         assert_eq!(control.stream.shared.timeline(), Timeline::Pending);
         let calls = calls.lock().unwrap();
         assert!(calls.len() > 1 && !calls[1..].contains(&true));
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn a_stream_without_an_output_plays_on_guest_time_at_once() {
+        let control = AudioControl::new(true);
+        streaming_ring(&control);
+        control.play_ring(1, true, 1);
+        control.sync_clock(0);
+        control.sync_clock(20_000);
+        assert_eq!(control.stream.shared.timeline(), Timeline::Idle);
+        assert_eq!(control.playback_clock().now_us(20_000), 20_000);
     }
 
     // spec: DEV-AUDIO-1

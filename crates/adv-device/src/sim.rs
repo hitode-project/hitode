@@ -62,6 +62,8 @@ impl SimOutput {
         period_frames: usize,
         delay_us: u64,
     ) -> Self {
+        // Opened by the test when it chooses, as a real output's policy would.
+        stream.set_output(Box::new(|_| {}));
         Self {
             stream,
             host,
