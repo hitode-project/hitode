@@ -381,7 +381,7 @@ impl<'a> Writer<'a> {
         if !self.options.exact_unorm.is_empty() || !self.options.depth24_textures.is_empty() {
             self.source.push_str(memory::EXACT_UNORM);
         }
-        if reflection.lod_queries || !self.options.manual_filter.is_empty() {
+        if reflection.lod_queries || !self.options.manual_samplers.is_empty() {
             self.source.push_str(memory::LOD_HELPERS);
         }
         if reflection.sample_positions || reflection.interpolation_queries {

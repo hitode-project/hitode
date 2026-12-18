@@ -42,7 +42,7 @@ impl Writer<'_> {
         module: &Module,
         reflection: &Reflection,
     ) -> Result<(), Error> {
-        if !self.options.manual_filter.is_empty() || !self.options.color_comparison.is_empty() {
+        if !self.options.manual_samplers.is_empty() {
             self.source.push_str(filter::CUBE);
         }
         let mut storage_slot = reflection
@@ -1050,20 +1050,23 @@ impl Writer<'_> {
         };
         let extra = |idx: usize| format!("bitcast<f32>({}.x)", args[idx]);
         let (function, arguments, scalar) = match op.opcode {
-            Sample if bias.is_some() => (
-                "textureSampleBias",
-                format!(", bitcast<f32>({}u)", bias.unwrap().to_bits()),
-                false,
-            ),
+            // Vulkan clamps the sum of sampler and instruction bias. Scaling
+            // both derivatives by 2^bias shifts LOD without using either bias.
+            Sample | SampleB if bias.is_some() => {
+                let bias = bias.unwrap();
+                let scale = if op.opcode == SampleB {
+                    format!("exp2({} + bitcast<f32>({}u))", extra(1), bias.to_bits())
+                } else {
+                    format!("bitcast<f32>({}u)", bias.exp2().to_bits())
+                };
+                (
+                    "textureSampleGrad",
+                    format!(", dpdxCoarse({coord}) * {scale}, dpdyCoarse({coord}) * {scale}"),
+                    false,
+                )
+            }
             Sample => ("textureSample", String::new(), false),
-            SampleB => (
-                "textureSampleBias",
-                match bias {
-                    Some(bias) => format!(", {} + bitcast<f32>({}u)", extra(1), bias.to_bits()),
-                    None => format!(", {}", extra(1)),
-                },
-                false,
-            ),
+            SampleB => ("textureSampleBias", format!(", {}", extra(1)), false),
             SampleL => ("textureSampleLevel", format!(", {}", extra(1)), false),
             SampleD
                 if mip.is_some()
