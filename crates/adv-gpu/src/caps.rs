@@ -145,6 +145,9 @@ pub struct Limits {
     pub tile: (u32, u32),
     /// Push-constant bytes per draw (Vulkan); bindless indices live there.
     pub push_constant_bytes: u32,
+    /// Maximum absolute `SamplerDesc::lod_bias` supported in hardware (`0.0`
+    /// when hardware sampler LOD bias is unavailable).
+    pub max_sampler_lod_bias: f32,
 }
 
 bitflags::bitflags! {

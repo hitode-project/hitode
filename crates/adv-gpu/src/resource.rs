@@ -132,6 +132,11 @@ pub struct ImageView {
 
 #[cfg(feature = "backend")]
 impl ImageView {
+    /// True for views of the same native attachment, including its depth plane.
+    pub fn same_view(&self, other: &Self) -> bool {
+        self.inner.same_view(&other.inner)
+    }
+
     pub fn format(&self) -> Format {
         self.inner.format()
     }

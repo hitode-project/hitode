@@ -4,7 +4,7 @@
 //! [`Pe::parse`] builds the image as the Windows loader would lay it out in memory
 //! (headers + section raw data at their RVAs, zero-filled to `SizeOfImage`), and all
 //! directory parsing reads from that mapped buffer by RVA. The loader then relocates and
-//! binds the same buffer and copies it into guest memory in one write.
+//! binds the same buffer. A zeroed guest mapping needs only the initialized pages.
 
 mod resource;
 pub mod write;
@@ -155,6 +155,104 @@ pub struct Export {
     pub target: ExportTarget,
 }
 
+/// Mutable RVA-addressed bytes. Anonymous storage keeps virtual tails
+/// demand-zero and releases them on drop even when the heap caches large blocks.
+#[derive(Debug)]
+pub struct Image {
+    storage: Storage,
+    initialized: Vec<bool>,
+}
+
+#[derive(Debug)]
+enum Storage {
+    Bytes(Vec<u8>),
+    Mapped(memmap2::MmapMut),
+}
+
+impl Image {
+    const PAGE: usize = 0x1000;
+
+    fn new(len: usize) -> Result<Self> {
+        let storage = memmap2::MmapMut::map_anon(len)
+            .map_err(|_| PeError::Malformed("PE allocation failed".into()))?;
+        let count = len.div_ceil(Self::PAGE);
+        let mut initialized = Vec::new();
+        reserve(&mut initialized, count)?;
+        initialized.resize(count, false);
+        Ok(Self {
+            storage: Storage::Mapped(storage),
+            initialized,
+        })
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match &mut self.storage {
+            Storage::Bytes(bytes) => bytes,
+            Storage::Mapped(map) => map,
+        }
+    }
+
+    fn write(&mut self, offset: usize, bytes: &[u8]) {
+        let end = offset + bytes.len();
+        self.bytes_mut()[offset..end].copy_from_slice(bytes);
+        self.initialized[offset / Self::PAGE..end.div_ceil(Self::PAGE)].fill(true);
+    }
+
+    /// Contiguous runs to copy into a zeroed destination, including fixups
+    /// outside section raw data and a possibly partial last page.
+    pub fn initialized_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut start = 0;
+        self.initialized
+            .chunk_by(|a, b| a == b)
+            .filter_map(move |run| {
+                let end = (start + run.len() * Self::PAGE).min(self.len());
+                let range = start..end;
+                start = end;
+                run[0].then_some(range)
+            })
+    }
+}
+
+impl From<Vec<u8>> for Image {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            initialized: vec![true; bytes.len().div_ceil(Self::PAGE)],
+            storage: Storage::Bytes(bytes),
+        }
+    }
+}
+
+impl std::ops::Deref for Image {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.storage {
+            Storage::Bytes(bytes) => bytes,
+            Storage::Mapped(map) => map,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Image {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // A caller borrowing the whole slice may patch any byte.
+        self.initialized.fill(true);
+        self.bytes_mut()
+    }
+}
+
+impl Clone for Image {
+    fn clone(&self) -> Self {
+        self.to_vec().into()
+    }
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Pe {
     pub machine: u16,
@@ -176,8 +274,8 @@ pub struct Pe {
     pub nt_headers: u32,
     pub dirs: [DataDir; 16],
     pub sections: Vec<Section>,
-    /// The mapped image, `size_of_image` bytes.
-    pub image: Vec<u8>,
+    /// The mapped image including any final page padding.
+    pub image: Image,
 }
 
 fn le16(b: &[u8], off: usize) -> Result<u16> {
@@ -278,7 +376,7 @@ impl Pe {
             nt_headers: nt as u32,
             dirs,
             sections: Vec::new(),
-            image: Vec::new(),
+            image: Vec::new().into(),
         };
         if pe.size_of_image == 0 || pe.size_of_image > 0x4000_0000 {
             return Err(PeError::Malformed(format!(
@@ -361,13 +459,11 @@ impl Pe {
                 )));
             }
         }
-        let mut image = Vec::new();
-        reserve(&mut image, mapped_size as usize)?;
-        image.resize(mapped_size as usize, 0);
+        let mut image = Image::new(mapped_size as usize)?;
         let hdr = (pe.size_of_headers as usize)
             .min(file.len())
             .min(image.len());
-        image[..hdr].copy_from_slice(&file[..hdr]);
+        image.write(0, &file[..hdr]);
         for s in &pe.sections {
             let mapped = section_size(s)?;
             // Windows rounds the raw pointer down to 512 when FileAlignment is at least that.
@@ -385,7 +481,7 @@ impl Pe {
                 )));
             }
             if len != 0 {
-                image[va..va + len].copy_from_slice(&file[off..off + len]);
+                image.write(va, &file[off..off + len]);
             }
         }
         pe.image = image;
@@ -414,11 +510,8 @@ impl Pe {
     }
 
     pub fn set_u32(&mut self, rva: u32, v: u32) -> Result<()> {
-        let s = self
-            .image
-            .get_mut(rva as usize..add(rva, 4)? as usize)
-            .ok_or(PeError::OutOfImage { rva, len: 4 })?;
-        s.copy_from_slice(&v.to_le_bytes());
+        self.slice(rva, 4)?;
+        self.image.write(rva as usize, &v.to_le_bytes());
         Ok(())
     }
 

@@ -373,6 +373,17 @@ impl State {
                 self.recycle(chunk, consumer);
             }
             let (chunk, at) = self.cursor;
+            let count = pass::modern_run(&self.chunks[chunk].commands[at..]);
+            if count > 1 {
+                self.encoder();
+                draw_modern_run(
+                    self.encoder.as_mut().unwrap(),
+                    &self.chunks[chunk].commands[at..at + count],
+                    &mut self.uniforms,
+                );
+                self.cursor.1 += count;
+                continue;
+            }
             let command = std::mem::replace(&mut self.chunks[chunk].commands[at], Command::Submit);
             if matches!(
                 command,
@@ -853,12 +864,7 @@ impl State {
         pipeline: &adv_gpu::RenderPipeline,
     ) -> adv_gpu::Result<()> {
         let draw = &render.draw;
-        for binding in render.vertex.iter().chain(&render.fragment) {
-            binding.retain_uniform(&mut self.uniforms);
-        }
-        if let Some((index, _)) = &draw.index {
-            index.retain(&mut self.uniforms);
-        }
+        render.retain_uniforms(&mut self.uniforms);
         let predicated = draw
             .predicate
             .as_ref()
@@ -1191,6 +1197,43 @@ fn extent(rect: Rect) -> Extent {
         depth_or_layers: 1,
     }
 }
+fn draw_modern_run(
+    encoder: &mut Encoder,
+    commands: &[Command],
+    windows: &mut Vec<super::UniformWindow>,
+) {
+    let Command::DrawModern(first, pipeline) = &commands[0] else {
+        unreachable!()
+    };
+    let mut pass = begin_modern_pass(encoder, &first.draw, pipeline, (true, true));
+    for command in commands {
+        let Command::DrawModern(render, pipeline) = command else {
+            unreachable!()
+        };
+        render.retain_uniforms(windows);
+        encode_modern_draw(
+            &mut pass,
+            (&render.draw, pipeline),
+            (&render.vertex, &render.fragment),
+            &render.draw.arguments,
+            None,
+        );
+    }
+}
+
+fn begin_modern_pass<'a>(
+    encoder: &'a mut Encoder,
+    draw: &modern::ModernDraw,
+    pipeline: &adv_gpu::RenderPipeline,
+    chunk: (bool, bool),
+) -> adv_gpu::RenderPass<'a> {
+    let desc = pass::modern_attachments(draw, chunk);
+    let slots = draw
+        .color_slots
+        .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
+    encoder.render_pass_for_pipeline(&desc, slots, pipeline)
+}
+
 pub(super) fn draw_modern_pass(
     encoder: &mut Encoder,
     (draw, pipeline): (&modern::ModernDraw, &adv_gpu::RenderPipeline),
@@ -1199,17 +1242,33 @@ pub(super) fn draw_modern_pass(
     statistics: Option<&modern::QuerySlot>,
     chunk: (bool, bool),
 ) {
-    #[cfg(target_vendor = "apple")]
-    let _ = statistics;
     let aliases = || fragment.iter().filter_map(modern::BoundSlot::image_alias);
     for alias in aliases() {
         alias.copy(encoder, false);
     }
-    let desc = pass::modern_attachments(draw, chunk);
-    let slots = draw
-        .color_slots
-        .unwrap_or_else(|| ((1u16 << desc.colors.len()) - 1) as u8);
-    let mut pass = encoder.render_pass_for_pipeline(&desc, slots, pipeline);
+    let mut pass = begin_modern_pass(encoder, draw, pipeline, chunk);
+    encode_modern_draw(
+        &mut pass,
+        (draw, pipeline),
+        (vertex, fragment),
+        arguments,
+        statistics,
+    );
+    drop(pass);
+    for alias in aliases() {
+        alias.copy(encoder, true);
+    }
+}
+
+fn encode_modern_draw(
+    pass: &mut adv_gpu::RenderPass<'_>,
+    (draw, pipeline): (&modern::ModernDraw, &adv_gpu::RenderPipeline),
+    (vertex, fragment): (&[modern::BoundSlot], &[modern::BoundSlot]),
+    arguments: &modern::DrawArguments,
+    statistics: Option<&modern::QuerySlot>,
+) {
+    #[cfg(target_vendor = "apple")]
+    let _ = statistics;
     pass.set_pipeline(pipeline);
     let [x, y, w, h, min, max] = draw.viewport;
     pass.set_viewport(x, y, w, h, min, max);
@@ -1259,10 +1318,6 @@ pub(super) fn draw_modern_pass(
     }
     if draw.occlusion.is_some() {
         pass.end_occlusion();
-    }
-    drop(pass);
-    for alias in aliases() {
-        alias.copy(encoder, true);
     }
 }
 

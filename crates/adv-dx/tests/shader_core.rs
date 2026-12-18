@@ -270,3 +270,71 @@ fn scalar_vertex_position_from_constant_bytes() {
         [0.75, 0.25, 0.0, 0.0]
     );
 }
+
+// spec: GFX-CAP-5
+#[test]
+fn shader_bias_uses_gradients_and_supplies_depth_filter_helpers() {
+    let lod = wgsl::LodSampler {
+        bias: 4.,
+        min: 0.,
+        max: 16.,
+        max_anisotropy: 4,
+        round_mip: false,
+        shader_bias: true,
+        point: false,
+        linear_comparison: false,
+    };
+    let sampler = |slot| wgsl::BorderSampler {
+        slot,
+        axes: [false; 3],
+        color: [0.; 4],
+        linear: [true; 3],
+        lod,
+        comparison: 3,
+    };
+    let options = wgsl::Options {
+        lod_samplers: &[(0, lod), (1, lod)],
+        manual_samplers: &[sampler(0), sampler(1)],
+        depth_textures: &[1],
+        ..Default::default()
+    };
+    let modes = dxbc::parse(&fixture("sample_modes", "dxbc")).unwrap();
+    let source = wgsl::emit(&modes, options).unwrap().source;
+    Shader::validate_wgsl(&source).unwrap();
+    assert!(!source.contains("textureSampleBias("));
+    assert_eq!(source.matches("textureSampleGrad(").count(), 3);
+    assert!(source.contains(&format!("bitcast<f32>({}u)", 16f32.to_bits())));
+
+    let mut grad = dxbc::parse(include_bytes!("fixtures/d3d11/guest_sample_grad.dxbc")).unwrap();
+    for dimension in [
+        ir::ResourceDimension::Texture2D,
+        ir::ResourceDimension::TextureCube,
+    ] {
+        for statement in &mut grad.body {
+            match statement {
+                ir::Statement::Declare(decl) => {
+                    if let Some(ir::Binding {
+                        kind: ir::BindingKind::Typed { dimension: dim, .. },
+                        ..
+                    }) = &mut decl.binding
+                    {
+                        *dim = dimension;
+                    }
+                }
+                ir::Statement::Execute(op) if op.opcode == ir::Opcode::SampleD => {
+                    op.resource.dimension = Some((dimension, 0));
+                }
+                _ => {}
+            }
+        }
+        let shader = wgsl::emit(
+            &grad,
+            wgsl::Options {
+                depth_textures: &[0],
+                ..options
+            },
+        )
+        .unwrap();
+        Shader::validate_wgsl(&shader.source).unwrap();
+    }
+}

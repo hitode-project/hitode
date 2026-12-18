@@ -302,6 +302,14 @@ pub(crate) struct RenderPipeline {
     pub(super) dynamic: Dynamic,
 }
 impl RenderPipeline {
+    pub(crate) fn can_share_pass(&self, next: &Self) -> bool {
+        // Packed storage copies run once before rendering begins. Ordered
+        // blending requires a pass with its own input attachments.
+        self.compiled.storage_window.is_empty()
+            && self.compiled.ordered.is_none()
+            && Arc::ptr_eq(&self.compiled, &next.compiled)
+    }
+
     pub(crate) fn attachment_reads(&self) -> u8 {
         self.compiled.ordered.map_or(0, |ordered| ordered.reads)
     }
@@ -831,7 +839,11 @@ impl Device {
             .0
             .heap
             .as_ref()
-            .filter(|_| !entries.iter().any(|e| e.shader.inner.storage_atomics()))
+            .filter(|_| {
+                !entries
+                    .iter()
+                    .any(|e| e.shader.inner.requires_storage_sets())
+            })
             .filter(|_| {
                 let slots = self
                     .0
@@ -844,7 +856,10 @@ impl Device {
             .and_then(|heap| {
                 let mut strides = HashMap::new();
                 for entry in entries {
-                    strides.extend(entry.shader.inner.storage_strides(entry.index));
+                    for (&slot, &storage) in entry.shader.inner.storage_strides(entry.index) {
+                        let shared = strides.entry(slot).or_insert(storage);
+                        shared.query_length |= storage.query_length;
+                    }
                 }
                 let bytes = self.0.caps.limits.push_constant_bytes;
                 let bytes = if ordered.is_some() {

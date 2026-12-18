@@ -312,12 +312,9 @@ pub(crate) struct FlagRecipe {
 }
 
 /// The leaf that supplies flags an arithmetic recipe never changes.
-pub(crate) fn flag_base(mut flags: Host, recipes: &[Option<FlagRecipe>]) -> Host {
+pub(crate) fn flag_base(mut flags: Host, recipes: &[FlagRecipe]) -> Host {
     while let Host::Flags(i) = flags {
-        flags = recipes[i as usize]
-            .unwrap()
-            .prior
-            .unwrap_or(Host::Constant(0));
+        flags = recipes[i as usize].prior.unwrap_or(Host::Constant(0));
     }
     flags
 }
@@ -327,7 +324,7 @@ pub(crate) type Dump = crate::runtime::RegisterDump;
 struct Locations<'a> {
     dump: &'a Dump,
     spills: &'a [u128],
-    flags: &'a [Option<FlagRecipe>],
+    flags: &'a [FlagRecipe],
 }
 
 impl Locations<'_> {
@@ -348,7 +345,7 @@ impl Locations<'_> {
     }
 
     fn flags(&self, index: u32) -> u32 {
-        let r = self.flags[index as usize].unwrap();
+        let r = self.flags[index as usize];
         let a = self.get(r.a);
         let b = if r.kind.reads_b() { self.get(r.b) } else { 0 };
         let prior = r.prior.map_or(0, |p| self.get(p) as u32);
@@ -474,7 +471,7 @@ pub(crate) fn materialize(
     record: &Record<Host>,
     dump: &Dump,
     spills: &[u128],
-    flags: &[Option<FlagRecipe>],
+    flags: &[FlagRecipe],
     cpu: &mut adv_cpu_core::CpuState,
     mut frame: impl FnMut(i32, &[u8]),
 ) -> (u32, u32) {
@@ -657,19 +654,25 @@ pub(crate) fn lower_record(record: &IrRecord, locations: &[Host]) -> Record<Host
 }
 
 pub(crate) fn lower_flags(
+    flag_defs: &[usize],
     defs: &[Option<super::ir::Op>],
     locations: &[Host],
-) -> Vec<Option<FlagRecipe>> {
+) -> Vec<FlagRecipe> {
     use super::ir::Op;
-    defs.iter()
-        .map(|op| match *op {
-            Some(Op::Flags {
+    flag_defs
+        .iter()
+        .map(|&i| {
+            let Some(Op::Flags {
                 kind,
                 width,
                 a,
                 b,
                 prior,
-            }) => Some(FlagRecipe {
+            }) = defs[i]
+            else {
+                unreachable!()
+            };
+            FlagRecipe {
                 kind,
                 width,
                 a: locations[a.0 as usize],
@@ -679,8 +682,7 @@ pub(crate) fn lower_flags(
                     Some(Op::Constant(_, bits)) => Some(bits as u64),
                     _ => None,
                 },
-            }),
-            _ => None,
+            }
         })
         .collect()
 }

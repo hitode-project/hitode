@@ -1512,6 +1512,24 @@ impl Sys {
             .all(|c| c.progress.settled())
     }
 
+    fn begin_idle(&mut self, deadline: Option<u64>) {
+        if let Some(at) = deadline
+            && self
+                .wait_deadlines
+                .range((at, 0)..=(at, CtxId::MAX))
+                .any(|&(_, id)| {
+                    matches!(
+                        self.contexts[id as usize].waiting_on(),
+                        Some(Wait::ClockPoll(_))
+                    )
+                })
+        {
+            self.clock.idle_until_poll(at);
+        } else {
+            self.clock.begin_wait(deadline);
+        }
+    }
+
     fn next_deadline(&self) -> Option<u64> {
         self.wait_deadlines
             .first()
@@ -3269,7 +3287,7 @@ impl<B: Backend> Machine<B> {
                 }
                 self.sys.trace.flush();
                 let next_deadline = self.sys.next_deadline();
-                self.sys.clock.begin_wait(next_deadline);
+                self.sys.begin_idle(next_deadline);
                 return SliceResult::Complete(RunResult::Idle { next_deadline });
             };
             let id = selection.id;
@@ -3676,7 +3694,7 @@ impl<B: Backend> Machine<B> {
             SliceResult::Yielded
         } else {
             let next_deadline = self.sys.next_deadline();
-            self.sys.clock.begin_wait(next_deadline);
+            self.sys.begin_idle(next_deadline);
             SliceResult::Complete(RunResult::Idle { next_deadline })
         }
     }

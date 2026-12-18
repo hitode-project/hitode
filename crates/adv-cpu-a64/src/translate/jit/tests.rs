@@ -4873,7 +4873,8 @@ pub(in crate::translate) mod opt_back {
                     (0x1234_5678, 33),
                 ] {
                     for prior in [0x202, 0xed7] {
-                        compare(&f, &[x, y, prior], &mut h);
+                        let got = compare(&f, &[x, y, prior], &mut h);
+                        assert_eq!(got.lowered.flags.len(), 1);
                     }
                 }
             }

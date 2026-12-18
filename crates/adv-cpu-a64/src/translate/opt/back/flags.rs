@@ -50,7 +50,9 @@ impl Emitter<'_> {
     }
 
     pub(super) fn condition(&mut self, flags: Host, cc: CC) -> Cond {
-        if let Some(cond) = self.native(flags, cc) {
+        if let Host::Flags(n) = flags
+            && let Some(cond) = self.native(self.flags[n as usize], cc)
+        {
             return cond;
         }
         let (bits, invert) = match cc {
@@ -82,13 +84,10 @@ impl Emitter<'_> {
         if invert { Cond::Eq } else { Cond::Ne }
     }
 
-    fn native(&mut self, flags: Host, cc: CC) -> Option<Cond> {
-        let Host::Flags(n) = flags else {
-            return None;
-        };
+    fn native(&mut self, r: FlagRecipe, cc: CC) -> Option<Cond> {
         let FlagRecipe {
             kind, width, a, b, ..
-        } = self.flags[n as usize]?;
+        } = r;
         if cc == CC::None {
             return None;
         }
@@ -103,7 +102,7 @@ impl Emitter<'_> {
         if kind.floating() {
             self.compare_floats(kind, width, a, b);
         } else {
-            self.arithmetic(flags, Reg::ZR);
+            self.arithmetic(r, Reg::ZR);
         }
         Some(if cc as u8 & 1 == 0 {
             row[column].invert()
@@ -112,12 +111,8 @@ impl Emitter<'_> {
         })
     }
 
-    fn arithmetic(&mut self, flags: Host, d: Reg) {
+    fn arithmetic(&mut self, r: FlagRecipe, d: Reg) {
         use FlagKind::*;
-        let Host::Flags(n) = flags else {
-            unreachable!()
-        };
-        let r = self.flags[n as usize].unwrap();
         let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
         let immediate = r.immediate;
         let subtract = matches!(kind, Sub | SubBorrow | Decrement | Negate);
@@ -193,7 +188,10 @@ impl Emitter<'_> {
             self.asm.emit(ubfx(W, T, r, bit, 1));
             return;
         };
-        let r = self.flags[n as usize].unwrap();
+        self.recipe_bit(self.flags[n as usize], bit);
+    }
+
+    pub(super) fn recipe_bit(&mut self, r: FlagRecipe, bit: u32) {
         let (kind, width, a, b, prior) = (r.kind, r.width, r.a, r.b, r.prior);
         use FlagKind::*;
         if matches!(kind, Increment | Decrement) && bit == 0
@@ -229,7 +227,7 @@ impl Emitter<'_> {
                 Logic | UnorderedCompare | OrderedCompare => self.imm(T, 0),
                 X87CompareFold => self.imm(T, u64::from(width & 1)),
                 _ => {
-                    self.arithmetic(flags, T);
+                    self.arithmetic(r, T);
                     let ar = self.gp_at(a, U);
                     self.asm.emit(eor(W, T, T, ar, Lsl, 0));
                     match kind {
@@ -256,7 +254,7 @@ impl Emitter<'_> {
             11 => CC::o,
             _ => CC::p,
         };
-        if let Some(c) = self.native(flags, cc) {
+        if let Some(c) = self.native(r, cc) {
             self.asm.emit(cset(W, T, c));
             return;
         }
@@ -289,7 +287,7 @@ impl Emitter<'_> {
         }
         // Arithmetic places the numeric result in T only for parity or a
         // narrow carrying operation's zero test; no guest flags are assembled.
-        self.arithmetic(flags, T);
+        self.arithmetic(r, T);
         self.result_bit(bits, bit);
     }
 

@@ -242,7 +242,7 @@ pub(crate) struct Lowered {
     pub sites: Vec<(usize, Site)>,
     pub marks: Vec<Mark>,
     pub records: Vec<Record<Host>>,
-    pub flags: Vec<Option<FlagRecipe>>,
+    pub flags: Vec<FlagRecipe>,
     /// 16-byte cells at the captured SP, discarded by `opt_exit`.
     pub spill_cells: usize,
     /// Register-pressure spills in this form (excluding `Op::Snapshot`).
@@ -514,7 +514,11 @@ fn emit<'a>(
     (resident, count_entries, domain): (bool, bool, Option<(&'a Domain, bool)>),
     batches: &[loops::Batch],
 ) -> (Emitter<'a>, Label, Option<Label>, Option<Label>) {
-    let flags = super::recovery::lower_flags(&allocation.defs, &allocation.locations);
+    let flags = super::recovery::lower_flags(
+        &allocation.flag_defs,
+        &allocation.defs,
+        &allocation.locations,
+    );
     let blocks = func.blocks.iter().map(|_| asm.label()).collect();
     let cold = func.records.iter().map(|_| asm.label()).collect();
     let cold_detail = resident.then(|| func.records.iter().map(|_| asm.label()).collect());
@@ -1533,7 +1537,7 @@ struct Emitter<'a> {
     guest_eip: u32,
     locations: Vec<Host>,
     defs: Vec<Option<Op>>,
-    flags: Vec<Option<FlagRecipe>>,
+    flags: Vec<FlagRecipe>,
     sites: Vec<(usize, Site)>,
     marks: Vec<Mark>,
     region: RecordId,

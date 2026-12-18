@@ -173,6 +173,11 @@ pub(super) fn query(raw: &ProtocolObject<dyn MTLDevice>) -> Caps {
             sample_counts,
             tile: if apple { (32, 32) } else { (0, 0) },
             push_constant_bytes: 0,
+            max_sampler_lod_bias: if raw.supportsFamily(MTLGPUFamily::Apple10) {
+                16.0
+            } else {
+                0.0
+            },
         },
         adapter: raw.name().to_string(),
         driver: NSProcessInfo::processInfo()

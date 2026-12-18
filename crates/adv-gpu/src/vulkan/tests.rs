@@ -1540,6 +1540,81 @@ fn bindless_128_sampled_images_use_cached_sets_with_128_push_constant_bytes() {
     }
 }
 
+// spec: GFX-CAP-4
+#[test]
+fn compact_storage_length_tracks_the_bound_slice() {
+    for (disable, component) in [
+        (Modern::empty(), false),
+        (Modern::empty(), true),
+        (Modern::BINDLESS, false),
+    ] {
+        let (device, mut queue) = gpu!(disable);
+        let store = if component {
+            "data[0].x = arrayLength(&data);"
+        } else {
+            "data[0] = vec2<u32>(arrayLength(&data), 0u);"
+        };
+        let module = naga::front::wgsl::parse_str(&format!(
+            "
+            @group(3) @binding(0) var<storage,read_write> data:array<vec2<u32>>;
+            @compute @workgroup_size(1) fn main() {{ {store} }}
+        "
+        ))
+        .unwrap();
+        let shader = device
+            .create_shader(ShaderDesc {
+                source: Source::CompactIr(Box::new(module)),
+                identity: 114,
+                label: "slice length",
+            })
+            .unwrap();
+        let pipeline = device
+            .create_compute_pipeline(
+                &ComputePipelineDesc {
+                    entry: shader.entry("main", Stage::Compute).unwrap(),
+                    bindings: vec![Binding {
+                        slot: 0,
+                        kind: BindingKind::StorageBuffer { writable: true },
+                        stages: Stages::COMPUTE,
+                    }],
+                    label: "slice length",
+                },
+                None,
+            )
+            .unwrap();
+        if device.caps().modern.contains(Modern::BINDLESS) {
+            assert_eq!(pipeline.inner.compiled.classic, component);
+        }
+        let offset = u64::from(device.caps().limits.storage_offset_alignment).max(8);
+        let buffer = device
+            .create_buffer(&BufferDesc {
+                size: offset + 64,
+                usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+                memory: Memory::Device,
+                label: "storage slices",
+            })
+            .unwrap();
+        let output = readback(&device, 8);
+        let mut encoder = queue.encoder("slice lengths");
+        for (i, size) in [8, 24].into_iter().enumerate() {
+            let mut pass = encoder.compute_pass(&ComputePassDesc {
+                timestamps: None,
+                label: "slice length",
+            });
+            pass.set_pipeline(&pipeline);
+            pass.bind(0, Bind::StorageBuffer(buffer.slice(offset..offset + size)));
+            pass.dispatch(1, 1, 1);
+            drop(pass);
+            encoder.copy_buffer(buffer.slice(offset..offset + 4), &output, 4 * i as u64);
+        }
+        finish(&mut queue, encoder);
+        assert_eq!(
+            bytes(&output),
+            [1u32.to_ne_bytes(), 3u32.to_ne_bytes()].concat()
+        );
+    }
+}
+
 #[test]
 fn bindless_storage_offsets_index_by_array_stride() {
     let (device, mut queue) = gpu!(Modern::empty());

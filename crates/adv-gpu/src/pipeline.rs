@@ -279,6 +279,20 @@ pub struct RenderPipeline {
 }
 
 #[cfg(feature = "backend")]
+impl RenderPipeline {
+    /// Whether two compact draws can share the backend's pass setup.
+    pub fn can_share_pass(&self, next: &Self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            let _ = next;
+            true
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        self.inner.can_share_pass(&next.inner)
+    }
+}
+
+#[cfg(feature = "backend")]
 #[derive(Clone)]
 pub struct ComputePipeline {
     #[allow(dead_code)] // read by the backends

@@ -42,6 +42,13 @@ pub(super) fn stages(stages: Stages) -> vk::ShaderStageFlags {
     }
     flags
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct StorageLayout {
+    pub stride: u32,
+    pub header: u32,
+    pub query_length: bool,
+}
+
 /// Where a heap binding's index, and a storage buffer's element offset, live
 /// in the push block. Resolved once per compiled pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,14 +56,12 @@ pub(super) struct Field {
     pub(super) word: u32,
     pub(super) shift: u32,
     pub(super) mask: u32,
-    pub(super) offset: Option<u32>,
-    pub(super) stride: u32,
-    /// Struct members precede the outer array: they read from the buffer
-    /// start, so the binding offset must be zero.
-    pub(super) header: bool,
+    /// Push word for the element offset and the shader's array layout.
+    pub(super) storage: Option<(u32, StorageLayout)>,
 }
 /// Heap indices share words when they fit in 16 bits. Each storage offset
-/// has its own full word; register numbers do not consume gaps.
+/// has its own full word, followed by the element count for compact shaders
+/// that query it. Register numbers do not consume gaps.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PushLayout {
     /// By group, indexed by slot.
@@ -65,12 +70,12 @@ pub(super) struct PushLayout {
 }
 impl PushLayout {
     /// `bindings` sorted by `(group, slot)`; `strides` are the storage array
-    /// strides the shaders declare, by slot, with their header flags.
+    /// layouts the shaders declare, by slot.
     pub(super) fn new(
         bindings: &[Binding],
         heap: &Heap,
         bytes: u32,
-        strides: &HashMap<u32, (u32, bool)>,
+        strides: &HashMap<u32, StorageLayout>,
     ) -> Option<Self> {
         let mut layout = Self::default();
         let mut half = None;
@@ -101,22 +106,20 @@ impl PushLayout {
             if fields.len() <= slot {
                 fields.resize(slot + 1, None);
             }
-            // A slot no shader reads has no stride; its offset is unused.
-            let (stride, header) = strides.get(&binding.slot).copied().unwrap_or((1, false));
             fields[slot] = Some(Field {
                 word,
                 shift,
                 mask: if packed { 65535 } else { u32::MAX },
-                offset: None,
-                stride,
-                header,
+                storage: None,
             });
         }
         for binding in bindings {
-            if matches!(binding.kind, BindingKind::StorageBuffer { .. }) {
+            if matches!(binding.kind, BindingKind::StorageBuffer { .. })
+                && let Some(&storage) = strides.get(&binding.slot)
+            {
                 let field = layout.fields[3][binding.slot as usize].as_mut().unwrap();
-                field.offset = Some(layout.words as u32);
-                layout.words += 1;
+                field.storage = Some((layout.words as u32, storage));
+                layout.words += 1 + usize::from(storage.query_length);
             }
         }
         (layout.words * 4 <= bytes as usize).then_some(layout)
@@ -530,19 +533,24 @@ impl Bindings {
             word,
             (self.push[word] & !(field.mask << field.shift)) | (bound.index << field.shift),
         );
-        if let Some(word) = field.offset {
-            let stride = u64::from(field.stride);
+        if let Some((word, storage)) = field.storage {
+            let word = word as usize;
+            let stride = u64::from(storage.stride);
             debug_assert!(
                 bound.offset.is_multiple_of(stride),
                 "storage offset {} is not a multiple of the array stride {stride}",
                 bound.offset
             );
             debug_assert!(
-                bound.offset == 0 || !field.header,
+                bound.offset == 0 || storage.header == 0,
                 "storage offset {} on a struct whose members precede its array",
                 bound.offset
             );
-            self.set_word(word as usize, (bound.offset / stride) as u32);
+            self.set_word(word, (bound.offset / stride) as u32);
+            if storage.query_length {
+                let bytes = bound.size.saturating_sub(u64::from(storage.header));
+                self.set_word(word + 1, (bytes / stride) as u32);
+            }
         }
     }
     pub(super) fn bind(

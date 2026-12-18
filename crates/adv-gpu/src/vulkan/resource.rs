@@ -533,6 +533,9 @@ pub(super) fn layers(desc: &ImageDesc) -> u32 {
     }
 }
 impl ImageView {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub(crate) fn format(&self) -> Format {
         self.0.format
     }
@@ -873,6 +876,13 @@ impl Device {
             Address::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
             Address::MirrorOnce => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
         };
+        let lod_bias = f32::from(desc.lod_bias) / 256.0;
+        if lod_bias != 0.0 && lod_bias.abs() > self.0.native_limits.max_sampler_lod_bias {
+            return Err(Error::Invalid(format!(
+                "sampler LOD bias {lod_bias} exceeds limit {}",
+                self.0.native_limits.max_sampler_lod_bias
+            )));
+        }
         let info = vk::SamplerCreateInfo::default()
             .min_filter(filter(desc.min))
             .mag_filter(filter(desc.mag))
@@ -884,7 +894,7 @@ impl Device {
             .address_mode_u(address(desc.address[0]))
             .address_mode_v(address(desc.address[1]))
             .address_mode_w(address(desc.address[2]))
-            .mip_lod_bias(f32::from(desc.lod_bias) / 256.0)
+            .mip_lod_bias(lod_bias)
             .min_lod(f32::from(desc.lod_min) / 256.0)
             .max_lod(f32::from(desc.lod_max) / 256.0)
             .anisotropy_enable(desc.anisotropy > 1)

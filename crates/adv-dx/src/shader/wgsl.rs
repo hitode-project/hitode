@@ -117,6 +117,7 @@ pub struct LodSampler {
     pub max: f32,
     pub max_anisotropy: u16,
     pub round_mip: bool,
+    pub shader_bias: bool,
     pub point: bool,
     pub linear_comparison: bool,
 }
@@ -183,6 +184,7 @@ option_key!(LodSampler, |s| (
     s.max.to_bits(),
     s.max_anisotropy,
     s.round_mip,
+    s.shader_bias,
     s.point,
     s.linear_comparison,
 ));
@@ -379,7 +381,7 @@ impl<'a> Writer<'a> {
         if !self.options.exact_unorm.is_empty() || !self.options.depth24_textures.is_empty() {
             self.source.push_str(memory::EXACT_UNORM);
         }
-        if reflection.lod_queries || !self.options.manual_filter.is_empty() {
+        if reflection.lod_queries || !self.options.manual_samplers.is_empty() {
             self.source.push_str(memory::LOD_HELPERS);
         }
         if reflection.sample_positions || reflection.interpolation_queries {

@@ -167,6 +167,114 @@ fn read_image(gpu: &mut Gpu, image: &Image, mip: u32, bpp: u32) -> Vec<u8> {
     mapped(&buffer)[..(pitch * rows) as usize].to_vec()
 }
 
+// spec: GFX-PASS-2 GFX-CAP-4
+#[test]
+fn modern_runs_stop_at_attachment_changes_clears_and_queries() {
+    use crate::gpu::native::{pass, resources::tests::open, stream};
+
+    let Some((mut gpu, _queue, consumer)) = open() else {
+        return;
+    };
+    let texture = image(&gpu, 4, 4, Format::Rgba8Unorm, 1, 2, Usage::COLOR);
+    let view = |mip| {
+        texture
+            .create_view(&ViewDesc {
+                format: None,
+                dimension: None,
+                mips: mip..mip + 1,
+                layers: 0..1,
+                plane: 0,
+            })
+            .unwrap()
+    };
+    let mut attachment = color(&texture, Load::Load);
+    attachment.view = view(0);
+    let mut first = draw(
+        2,
+        2,
+        shader(TRIANGLE, Stage::Vertex),
+        shader(WHITE, Stage::Fragment),
+        [attachment],
+    );
+    simple(&mut gpu, first.clone());
+    first.scissor.w = 1;
+    simple(&mut gpu, first.clone());
+    first.colors[0].view = view(1);
+    simple(&mut gpu, first.clone());
+    first.colors[0].load = Load::Clear([0.; 4]);
+    simple(&mut gpu, first.clone());
+    first.colors[0].load = Load::Load;
+    simple(&mut gpu, first.clone());
+    first.occlusion = Some(QuerySlot {
+        set: Arc::new(
+            gpu.device()
+                .create_query_set(QueryKind::Occlusion, 1)
+                .unwrap(),
+        ),
+        index: 0,
+    });
+    simple(&mut gpu, first);
+    gpu.flush().unwrap();
+    let stream::Next::Chunk(chunk) = consumer.next() else {
+        panic!("expected draws")
+    };
+    // Device setup may have queued the default texture upload first.
+    let start = chunk
+        .commands
+        .iter()
+        .position(|c| matches!(c, stream::Command::DrawModern(..)))
+        .unwrap();
+    let commands = &chunk.commands[start..];
+    assert_eq!(pass::modern_run(commands), 2);
+    for start in 1..5 {
+        assert_eq!(pass::modern_run(&commands[start..]), 1);
+    }
+}
+
+// spec: GFX-REC-7 GFX-CAP-4
+#[test]
+fn modern_run_rebinds_captured_storage_ranges_and_scissors() {
+    let Some(mut gpu) = executor() else { return };
+    let image = target(&gpu, 2, 1, Format::Rgba8Unorm);
+    let fragment = shader(
+        "
+        @group(3) @binding(0) var<storage, read> data: array<u32>;
+        @fragment fn main() -> @location(0) vec4<f32> {
+            return vec4(f32(data[0]) / 255., f32(arrayLength(&data)) / 255., 0., 1.);
+        }
+    ",
+        Stage::Fragment,
+    );
+    let mut render = draw(
+        2,
+        1,
+        shader(TRIANGLE, Stage::Vertex),
+        fragment,
+        [color(&image, Load::Load)],
+    );
+    render.scissor.w = 1;
+    for x in 0..2 {
+        render.scissor.x = x;
+        let window = gpu
+            .capture_window(4 * (x + 1), |bytes| {
+                bytes.fill(0);
+                bytes[..4].copy_from_slice(&(17 + x).to_ne_bytes());
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        let mut bindings = SlotBindings::default();
+        bindings
+            .storage
+            .set(0, StorageBinding::Window(BufferWindow::Captured(window)));
+        gpu.draw_modern(render.clone(), &SlotBindings::default(), &bindings)
+            .unwrap();
+    }
+    assert_eq!(
+        read_image(&mut gpu, &image, 0, 4),
+        [17, 1, 0, 255, 18, 2, 0, 255]
+    );
+}
+
 // spec: GFX-CAP-5
 #[test]
 fn image_filter_downsamples_and_resolves_with_point_loads() {

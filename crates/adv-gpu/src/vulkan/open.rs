@@ -1201,6 +1201,7 @@ impl Device {
                     sample_counts,
                     tile,
                     push_constant_bytes: l.max_push_constants_size,
+                    max_sampler_lod_bias: l.max_sampler_lod_bias,
                 },
             };
 

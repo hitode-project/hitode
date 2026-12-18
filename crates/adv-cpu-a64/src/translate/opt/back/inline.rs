@@ -745,20 +745,20 @@ impl Emitter<'_> {
             a = Host::Register(S3);
         }
         let b = flag_operand(b);
-        let flags = Host::Flags(self.flags.len() as u32);
-        self.flags.push(Some(FlagRecipe {
-            kind: *kind,
-            width: *width,
-            a,
-            b,
-            prior,
-            immediate: match b {
-                Host::Constant(n) => Some(n as u64),
-                _ => None,
+        self.recipe_bit(
+            FlagRecipe {
+                kind: *kind,
+                width: *width,
+                a,
+                b,
+                prior,
+                immediate: match b {
+                    Host::Constant(n) => Some(n as u64),
+                    _ => None,
+                },
             },
-        }));
-        self.bit(flags, bit);
-        self.flags.pop();
+            bit,
+        );
     }
 
     fn write_mmx(&mut self, record: &Record<Host>, refresh: bool) {

@@ -62,6 +62,7 @@ impl Fixture {
                 sample_counts: 7,
                 tile: (0, 0),
                 push_constant_bytes: 0,
+                max_sampler_lod_bias: 0.0,
                 max_viewports: 16,
                 max_buffer_size: 1 << 32,
                 max_color_bytes_per_sample: 128,

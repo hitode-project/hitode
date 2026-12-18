@@ -26,7 +26,7 @@ struct Raster {
 impl Raster {
     fn new() -> Self {
         let mut machine = machine();
-        let gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+        let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
         let level = FeatureLevel::L11_0;
         machine.ext.get_mut::<State>().devices.reports[level.column()] =
             Some(Arc::new(crate::d3d11::caps::tests::fixture_report(level)));
@@ -1181,21 +1181,21 @@ fn structure_count_copy_refreshes_a_dynamic_constant_shadow() {
 
 // spec: GFX-REC-7
 #[test]
-fn dynamic_buffer_srv_uploads_keep_dispatches_in_order() {
+fn dynamic_buffer_srv_windows_preserve_ranges_and_dispatch_order() {
     let mut r = Raster::new();
     r.shader(
         18,
         69,
         include_bytes!("../../../../../tests/fixtures/shader-core/packed_buffer.dxbc"),
     );
-    let input = buffer(&mut r.machine, r.device, Bind::SHADER, 8);
+    let input = buffer(&mut r.machine, r.device, Bind::SHADER, 16);
     write_value(
         &mut r.machine,
         DESCRIPTOR,
         adv_abi::types::D3D11_SHADER_RESOURCE_VIEW_DESC {
             Format: 42,
             ViewDimension: 1,
-            Anonymous: bytemuck::cast([0u32, 2, 0, 0]),
+            Anonymous: bytemuck::cast([1u32, 2, 0, 0]),
         },
     );
     let srv = create_object(&mut r.machine, r.device, 7, &[input, DESCRIPTOR]);
@@ -1203,7 +1203,12 @@ fn dynamic_buffer_srv_uploads_keep_dispatches_in_order() {
     r.call(67, &[0, 1, ARRAY]);
     let mut outputs = Vec::new();
     for words in [[11u32, 22], [33, 44]] {
-        update_dynamic(&mut r.machine, r.context, input, &words);
+        update_dynamic(
+            &mut r.machine,
+            r.context,
+            input,
+            &[99, words[0], words[1], 88],
+        );
         write_value(
             &mut r.machine,
             DESCRIPTOR,
@@ -1226,7 +1231,16 @@ fn dynamic_buffer_srv_uploads_keep_dispatches_in_order() {
         let uav = create_object(&mut r.machine, r.device, 8, &[output, DESCRIPTOR]);
         write_value(&mut r.machine, ARRAY, uav);
         r.call(68, &[0, 1, ARRAY, 0]);
+        #[cfg(feature = "d3d9-counters")]
+        let before = gpu::capture_counters(&r.machine.ext).unwrap();
         r.call(41, &[1, 1, 1]);
+        r.call(41, &[1, 1, 1]);
+        #[cfg(feature = "d3d9-counters")]
+        {
+            let after = gpu::capture_counters(&r.machine.ext).unwrap();
+            assert_eq!(after.ring_bytes - before.ring_bytes, 8);
+            assert_eq!(after.captures_reused - before.captures_reused, 1);
+        }
         outputs.push((output, words));
     }
     write_value(
@@ -1243,6 +1257,19 @@ fn dynamic_buffer_srv_uploads_keep_dispatches_in_order() {
     for (output, words) in outputs {
         assert_eq!(r.read(output, staging, 2, 4), words);
     }
+    // Reading the native buffer after the SRV still sees the last map.
+    write_value(
+        &mut r.machine,
+        DESCRIPTOR,
+        D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: 3,
+            CPUAccessFlags: 0x20000,
+            ..Default::default()
+        },
+    );
+    let full = create_object(&mut r.machine, r.device, 3, &[DESCRIPTOR, 0]);
+    assert_eq!(r.read(input, full, 4, 4), [99, 33, 44, 88]);
 }
 
 // spec: GFX-INTEROP-2

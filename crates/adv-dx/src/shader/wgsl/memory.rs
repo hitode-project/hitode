@@ -42,7 +42,7 @@ impl Writer<'_> {
         module: &Module,
         reflection: &Reflection,
     ) -> Result<(), Error> {
-        if !self.options.manual_filter.is_empty() || !self.options.color_comparison.is_empty() {
+        if !self.options.manual_samplers.is_empty() {
             self.source.push_str(filter::CUBE);
         }
         let mut storage_slot = reflection
@@ -1015,7 +1015,22 @@ impl Writer<'_> {
             }
             return Ok(format!("bitcast<vec4<u32>>({call})"));
         }
-        if manual || (color_comparison && matches!(op.opcode, SampleC | SampleCLz)) {
+        let sampling = self
+            .options
+            .lod_samplers
+            .iter()
+            .find_map(|(slot, mode)| (*slot == sampler).then_some(*mode));
+        let mip = sampling.filter(|mode| mode.round_mip);
+        let bias = sampling
+            .filter(|mode| mode.shader_bias && mode.bias != 0.)
+            .map(|mode| mode.bias);
+        let depth = self.options.depth_textures.contains(&slot);
+        if manual
+            || (color_comparison && matches!(op.opcode, SampleC | SampleCLz))
+            || (bias.is_some()
+                && (op.opcode == SampleC
+                    || (depth && matches!(op.opcode, Sample | SampleB | SampleD))))
+        {
             return self.filter_sample(filter::FilterSample {
                 op,
                 arguments: args,
@@ -1028,12 +1043,6 @@ impl Writer<'_> {
                 lod,
             });
         }
-        let sampling = self
-            .options
-            .lod_samplers
-            .iter()
-            .find_map(|(slot, mode)| (*slot == sampler).then_some(*mode));
-        let mip = sampling.filter(|mode| mode.round_mip);
         let sampler = if let Some(lod) = lod {
             self.sampler_variant(sampler, Some(lod.minimum.to_bits()), false)
         } else {
@@ -1041,20 +1050,23 @@ impl Writer<'_> {
         };
         let extra = |idx: usize| format!("bitcast<f32>({}.x)", args[idx]);
         let (function, arguments, scalar) = match op.opcode {
-            Sample if mip.is_some_and(|mip| mip.bias != 0.) => (
-                "textureSampleBias",
-                format!(", bitcast<f32>({}u)", mip.unwrap().bias.to_bits()),
-                false,
-            ),
+            // Vulkan clamps the sum of sampler and instruction bias. Scaling
+            // both derivatives by 2^bias shifts LOD without using either bias.
+            Sample | SampleB if bias.is_some() => {
+                let bias = bias.unwrap();
+                let scale = if op.opcode == SampleB {
+                    format!("exp2({} + bitcast<f32>({}u))", extra(1), bias.to_bits())
+                } else {
+                    format!("bitcast<f32>({}u)", bias.exp2().to_bits())
+                };
+                (
+                    "textureSampleGrad",
+                    format!(", dpdxCoarse({coord}) * {scale}, dpdyCoarse({coord}) * {scale}"),
+                    false,
+                )
+            }
             Sample => ("textureSample", String::new(), false),
-            SampleB => (
-                "textureSampleBias",
-                match mip {
-                    Some(mip) => format!(", {} + bitcast<f32>({}u)", extra(1), mip.bias.to_bits()),
-                    None => format!(", {}", extra(1)),
-                },
-                false,
-            ),
+            SampleB => ("textureSampleBias", format!(", {}", extra(1)), false),
             SampleL => ("textureSampleLevel", format!(", {}", extra(1)), false),
             SampleD
                 if mip.is_some()
@@ -1088,8 +1100,8 @@ impl Writer<'_> {
             }
             SampleD => (
                 "textureSampleGrad",
-                if let Some(mip) = mip {
-                    let scale = format!("exp2(bitcast<f32>({}u))", mip.bias.to_bits());
+                if let Some(bias) = bias {
+                    let scale = format!("bitcast<f32>({}u)", bias.exp2().to_bits());
                     format!(
                         ", {} * {scale}, {} * {scale}",
                         cast(&args[1], "f32"),
@@ -1284,6 +1296,7 @@ impl Writer<'_> {
                 max: f32::MAX,
                 max_anisotropy: 1,
                 round_mip: false,
+                shader_bias: false,
                 point: false,
                 linear_comparison: false,
             });

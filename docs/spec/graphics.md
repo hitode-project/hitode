@@ -265,6 +265,11 @@ A draw requiring depth/stencil MUST reopen a color-only pass without adding a su
 The executor MUST report passes, color loads, depth loads, and clears merged into draw passes.
 **Verification**: Test
 
+Consecutive programmable draws may share a pass when the attachment views,
+area, load and store actions, and backend setup are compatible. Each draw
+retains its own bindings and raster state. Queries, predication, storage
+writes, image aliases and packed Vulkan storage windows require separate passes.
+
 ### GFX-PASS-3 Deferred depth and stencil clears
 
 **Rule**: Depth and stencil clears MUST wait on their depth image until a pass attaches it. Whole-image clears MUST become that pass's load actions; partial clears MUST execute as bounded draws before the first draw that tests or writes depth or stencil.
@@ -357,8 +362,11 @@ through GPU completion. A binding shorter than the shader's block uses a
 zero-padded window in that ring.
 
 Direct3D 11 captures the dynamic index range and the vertex and instance
-ranges determined at draw admission in aligned upload ring windows. A device
-reuses a window for the same shadow revision and byte range until Present.
+ranges determined at draw admission in aligned upload ring windows. Read-only
+dynamic buffer views with whole-word lengths use the same windows for draws
+and dispatches when the shadow is current. Capturing a view leaves pending
+native uploads intact. A device reuses a window for the same shadow revision
+and byte range until Present.
 Recorded commands and submissions hold their own leases through GPU completion.
 GPU-resident index buffers and indirect arguments with resource bounds stay on
 the GPU. Expanded indirect draws read arguments at an ordered boundary when one
@@ -552,7 +560,11 @@ descriptor limits, and read-only storage buffers
 can share a packed window on devices without descriptor indexing.
 For compact shaders outside the bindless heap, Vulkan numbers descriptors
 consecutively after packing. Both stages, descriptor writes and dynamic offsets
-use the same pipeline-wide order.
+use the same pipeline-wide order. For compact shaders on the Vulkan heap,
+a runtime array length query uses the bound slice's element count, including
+when several slices share a descriptor. Storage atomics and component pointers
+into writable storage vectors select classic descriptor sets for the pipeline.
+Whole-vector stores remain eligible for heap binding.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 

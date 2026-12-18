@@ -96,6 +96,7 @@ mod d3dx_math;
 mod dib;
 mod fonts;
 pub use fonts::FontFrontend;
+mod imm;
 mod input;
 pub use input::{
     UserServices, WINDOW_SURFACE_ALPHA_MASK, WINDOW_SURFACE_BOUNDS, WINDOW_SURFACE_COLOR_KEY,
@@ -468,6 +469,7 @@ static BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
 static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(|| {
     let mut bodies = d3dx_frame::bodies();
     bodies.extend(d3dcompiler::bodies());
+    bodies.extend(imm::bodies());
     bodies.extend(profile::bodies());
     bodies
 });
@@ -929,7 +931,10 @@ fn bind_one(
         sys.required_redirects.insert(entry);
         ext.get_or_default::<CreateKeyGuard>()
             .register(index, entry, entry.saturating_add(size));
-    } else if d3dx_frame::is_required_wrap(name) || d3dcompiler::is_required_wrap(name) {
+    } else if d3dx_frame::is_required_wrap(name)
+        || d3dcompiler::is_required_wrap(name)
+        || imm::is_required_wrap(name)
+    {
         sys.required_redirects.insert(entry);
     }
     Ok(())
