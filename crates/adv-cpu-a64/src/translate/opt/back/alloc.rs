@@ -23,6 +23,8 @@ pub(super) struct Allocation {
     /// Vector/FP (`F64`/`V128`) values spilled due to register pressure.
     pub vector_spills: usize,
     pub defs: Vec<Option<Op>>,
+    /// SSA definitions in Host::Flags index order.
+    pub flag_defs: Vec<usize>,
 }
 
 // spec: A64-OPT-6, A64-OPT-7
@@ -278,6 +280,7 @@ pub(super) fn allocate(
     let mut active: Vec<(usize, Host, usize)> = Vec::new();
     let mut cells: Vec<(usize, u32)> = Vec::new();
     let mut locations = vec![Host::Constant(0); n];
+    let mut flag_defs = Vec::new();
     let mut slots = 0;
     let mut spills = 0usize;
     let mut vector_spills = 0usize;
@@ -299,7 +302,8 @@ pub(super) fn allocate(
             continue;
         }
         if matches!(operations[i], Some(Op::Flags { .. })) {
-            locations[i] = Host::Flags(i as u32);
+            locations[i] = Host::Flags(flag_defs.len() as u32);
+            flag_defs.push(i);
             continue;
         }
         if let Some(bits) = constants[i]
@@ -395,6 +399,7 @@ pub(super) fn allocate(
         spills,
         vector_spills,
         defs: operations,
+        flag_defs,
     }
 }
 

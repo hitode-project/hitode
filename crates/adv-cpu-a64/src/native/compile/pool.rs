@@ -98,7 +98,7 @@ impl ResidentForm {
 pub(in crate::native) struct ResidentRecovery {
     pub records:
         Vec<crate::translate::opt::recovery::Record<crate::translate::opt::recovery::Host>>,
-    pub flags: Vec<Option<crate::translate::opt::recovery::FlagRecipe>>,
+    pub flags: Vec<crate::translate::opt::recovery::FlagRecipe>,
     pub mmx: bool,
 }
 

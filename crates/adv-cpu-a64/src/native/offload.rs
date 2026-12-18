@@ -84,7 +84,7 @@ pub(super) struct Optimized {
     pub entry: Vec<Source>,
     pub assumed: Assumed,
     pub records: Vec<Record<Host>>,
-    pub flags: Vec<Option<FlagRecipe>>,
+    pub flags: Vec<FlagRecipe>,
     pub cells: usize,
     previous: Option<Arc<Optimized>>,
 }
