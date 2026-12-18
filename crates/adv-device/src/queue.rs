@@ -78,8 +78,10 @@ impl QueueBuffer {
 #[derive(Default)]
 pub struct QueueState {
     sequence: AtomicU64,
-    /// Buffers the mixer let go of, in every epoch.
+    /// Buffers the mixer let go of, and buffers whose completion it sent or
+    /// discarded, in every epoch.
     released: AtomicU64,
+    settled: AtomicU64,
     map: PositionMap,
     mirror: OnceLock<Mirror>,
 }
@@ -163,22 +165,39 @@ pub struct QueueHandle {
     epoch: u64,
     /// Buffers handed to the mixer so far.
     pushed: u64,
-    /// Larger storage for the mixer's buffers, and the storage it outgrew.
-    spare: Producer<VecDeque<QueueBuffer>>,
-    outgrown: Consumer<VecDeque<QueueBuffer>>,
-    /// The buffers the mixer's storage holds, once it takes the spare.
-    capacity: usize,
+    /// Larger storage for the mixer's buffers and completions, and the
+    /// storage it outgrew.
+    spare: Producer<Storage>,
+    outgrown: Consumer<Storage>,
+    /// The buffers and completions the mixer's storage holds, once it takes
+    /// the spare.
+    capacity: (usize, usize),
 }
+/// A queue's buffers, and the completions settled and not yet sent.
+type Storage = (VecDeque<QueueBuffer>, VecDeque<(u64, u32)>);
 impl QueueHandle {
     /// Hand `buffer` to the mixer; a full SPSC returns it to retry later.
     pub fn push(&mut self, mut buffer: QueueBuffer) -> Result<(), QueueBuffer> {
-        // The mixer keeps a loop group whole until its last pass, so its
-        // storage must hold every buffer handed over and not let go of.
+        // The mixer keeps a loop group whole until its last pass, and settles
+        // its completions together, so its storage must hold every buffer
+        // handed over and not let go of, and every completion not yet sent.
         drop(self.outgrown.pop());
-        let held = self.pushed + 1 - self.state.released.load(Ordering::Acquire);
-        if held > self.capacity as u64 && !self.spare.is_full() {
-            self.capacity = (held as usize).next_power_of_two() * 2;
-            let _ = self.spare.push(VecDeque::with_capacity(self.capacity));
+        let pushed = self.pushed as usize + 1;
+        let held = pushed - self.state.released.load(Ordering::Acquire) as usize;
+        let unsent = pushed - self.state.settled.load(Ordering::Acquire) as usize;
+        if (held > self.capacity.0 || unsent > self.capacity.1) && !self.spare.is_full() {
+            let grow = |held: usize, capacity: usize| {
+                if held > capacity {
+                    held.next_power_of_two() * 2
+                } else {
+                    capacity
+                }
+            };
+            self.capacity = (grow(held, self.capacity.0), grow(unsent, self.capacity.1));
+            let _ = self.spare.push((
+                VecDeque::with_capacity(self.capacity.0),
+                VecDeque::with_capacity(self.capacity.1),
+            ));
         }
         buffer.epoch = self.epoch;
         buffer.index = self.pushed;
@@ -209,8 +228,8 @@ struct Reader {
     buffers: VecDeque<QueueBuffer>,
     /// Larger storage from the execution thread, and where the outgrown
     /// storage goes back to it.
-    spare: Consumer<VecDeque<QueueBuffer>>,
-    outgrown: Producer<VecDeque<QueueBuffer>>,
+    spare: Consumer<Storage>,
+    outgrown: Producer<Storage>,
     state: Arc<QueueState>,
     channels: usize,
     epoch: u64,
@@ -235,14 +254,18 @@ impl Reader {
         if self.outgrown.is_full() {
             return;
         }
-        let Some(mut buffers) = self.spare.pop() else {
+        let Some((mut buffers, mut done)) = self.spare.pop() else {
             return;
         };
         if buffers.capacity() > self.buffers.capacity() {
             buffers.extend(self.buffers.drain(..));
             std::mem::swap(&mut self.buffers, &mut buffers);
         }
-        let _ = self.outgrown.push(buffers);
+        if done.capacity() > self.done.capacity() {
+            done.extend(self.done.drain(..));
+            std::mem::swap(&mut self.done, &mut done);
+        }
+        let _ = self.outgrown.push((buffers, done));
     }
     fn next(&mut self) -> Option<[f32; 2]> {
         loop {
@@ -344,6 +367,7 @@ impl Reader {
     /// before the mixer reaches it.
     fn announce(&mut self) {
         self.pull();
+        self.grow();
         while let Some(buffer) = self.buffers.get(self.announced) {
             if buffer.epoch != self.epoch {
                 return;
@@ -364,6 +388,10 @@ impl Reader {
             if passes > 1 && audible {
                 return;
             }
+            if self.done.capacity() - self.done.len() < end + 1 - self.announced {
+                // Sent ones make room, or the execution thread gives more.
+                return;
+            }
             let frames = self.frames(self.announced..=end);
             self.known = if current {
                 // On its last pass: from where the pass started.
@@ -377,10 +405,7 @@ impl Reader {
                 self.known + frames
             };
             for index in self.announced..=end {
-                debug_assert!(self.done.len() < self.done.capacity());
-                if self.done.len() < self.done.capacity() {
-                    self.done.push_back((self.known, self.buffers[index].tag));
-                }
+                self.done.push_back((self.known, self.buffers[index].tag));
             }
             self.announced = end + 1;
         }
@@ -517,7 +542,7 @@ impl QueueVoice {
             pushed: 0,
             spare: spare_tx,
             outgrown,
-            capacity: READER_BUFFERS,
+            capacity: (READER_BUFFERS, PENDING_DONE),
         };
         Ok((voice, handle))
     }
@@ -569,6 +594,9 @@ impl QueueVoice {
             .iter()
             .take_while(|buffer| buffer.epoch < epoch)
             .count();
+        // Their completions will never be sent: those settled, and those of
+        // buffers not yet settled.
+        let mut settled = (reader.done.len() + stale.saturating_sub(reader.announced)) as u64;
         for _ in 0..stale {
             let buffer = reader.buffers.pop_front().unwrap();
             let result = retired.push(Retired::Samples(buffer.samples));
@@ -582,11 +610,13 @@ impl QueueVoice {
                 let result = retired.push(Retired::Samples(buffer.samples));
                 debug_assert!(result.is_ok());
                 released += 1;
+                settled += 1;
             } else {
                 reader.buffers.push_back(buffer);
             }
         }
         reader.state.released.fetch_add(released, Ordering::Release);
+        reader.state.settled.fetch_add(settled, Ordering::Release);
         reader.at = 0;
         reader.offset = 0;
         reader.loop_start = None;
@@ -828,6 +858,7 @@ impl QueueVoice {
                 return;
             }
             self.reader.done.pop_front();
+            self.state.settled.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -881,7 +912,8 @@ mod tests {
     fn a_loop_group_longer_than_the_mixer_first_holds_plays_whole() {
         let (mut voice, mut handle) = QueueVoice::new(48_000, 2, 48_000, [1.0; 2]).unwrap();
         let (mut retired, mut freed) = channel(1024);
-        let headers = READER_BUFFERS as u32 * 3;
+        // Past both the buffers and the completions the mixer first holds.
+        let headers = PENDING_DONE as u32 + 1;
         let mut out = Vec::new();
         for tag in 1..=headers {
             let mut header = buffer(tag, 1);
@@ -893,7 +925,7 @@ mod tests {
                 out.extend(render(&mut voice, &mut retired, 1));
             }
         }
-        for _ in 0..4 {
+        for _ in 0..16 {
             out.extend(render(&mut voice, &mut retired, 256));
             while freed.pop().is_some() {}
         }
