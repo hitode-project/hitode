@@ -54,6 +54,10 @@ pub struct DeviceReader {
     pub(crate) device_origin_us: f64,
     pub(crate) native_clock: bool,
     pub(crate) native_drain_us: f64,
+    /// The largest callback this stream has asked for, in frames.
+    pub(crate) native_window: usize,
+    /// The last native position published and the host time it was read at.
+    pub(crate) native_published: Option<(f64, u64)>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceRead {

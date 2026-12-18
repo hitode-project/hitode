@@ -2199,6 +2199,8 @@ impl crate::AudioStream {
             device_origin_us: 0.0,
             native_clock: false,
             native_drain_us: 0.0,
+            native_window: 0,
+            native_published: None,
         })
     }
     pub fn device_reader(&self, rate: u32, channels: u16) -> Result<crate::DeviceReader, String> {
@@ -2265,6 +2267,30 @@ impl crate::AudioStream {
         }
     }
 }
+/// A native clock reads its position a burst at a time: AAudio's hardware
+/// takes larger bursts than the callbacks, so the reading saws by up to a
+/// burst against host time while the device plays steadily. Follow it a
+/// quarter at a time, which keeps the device rate and filters the saw, and
+/// take a reading more than two callbacks away as it is, such as after an
+/// xrun.
+fn smooth_native_position(
+    previous: Option<(f64, u64)>,
+    position_us: f64,
+    host_us: u64,
+    window_us: f64,
+) -> f64 {
+    let Some((published, at)) = previous else {
+        return position_us;
+    };
+    let predicted = published + host_us.saturating_sub(at) as f64;
+    let error = position_us - predicted;
+    if error.abs() > 2.0 * window_us {
+        position_us
+    } else {
+        predicted + error / 4.0
+    }
+}
+
 impl crate::DeviceReader {
     /// Native DAC consumption and mixer write position are separate. Padding
     /// is the existing queue before this callback, not its writable frame count.
@@ -2291,17 +2317,27 @@ impl crate::DeviceReader {
             }
             // The device trails the mixer by one callback, as on every
             // platform; frames queued beyond it, such as a deep Legacy or
-            // Bluetooth FIFO, are output latency (C12).
-            let window_us = (out.len() / usize::from(self.channels)) as f64 * 1_000_000.0
-                / f64::from(self.engine.rate);
+            // Bluetooth FIFO, are output latency (C12). AAudio sometimes
+            // splits a burst into shorter callbacks, so the window is the
+            // largest callback the stream has asked for.
+            self.native_window = self
+                .native_window
+                .max(out.len() / usize::from(self.channels));
+            let window_us = self.native_window as f64 * 1_000_000.0 / f64::from(self.engine.rate);
             let lag_us = (self.engine.cursor_us - consumed).max(0.0);
             let queued_us = (lag_us - window_us).max(0.0);
             self.native_drain_us = queued_us;
             self.shared.clock.set_queued_latency(queued_us as u64);
             if self.device_time {
-                self.shared
-                    .clock
-                    .publish_device((consumed + queued_us) as u64, 0);
+                let host_us = self.shared.clock.host_now_us();
+                let position = smooth_native_position(
+                    self.native_published,
+                    consumed + queued_us,
+                    host_us,
+                    window_us,
+                );
+                self.native_published = Some((position, host_us));
+                self.shared.clock.publish_device(position as u64, 0);
             }
         }
         self.read(out, delay_us)
@@ -3147,7 +3183,9 @@ mod tests {
                 0
             }
         }
-        let control = AudioControl::new(true);
+        let host = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let control =
+            AudioControl::with_host_time(true, crate::clock::HostTime::Manual(host.clone()));
         let state = control
             .add_ring(
                 1,
@@ -3185,6 +3223,10 @@ mod tests {
         }
         let mut consumed = 0u64;
         for _ in 0..10 {
+            host.fetch_add(
+                BURST as u64 * 1_000_000 / u64::from(RATE),
+                Ordering::Relaxed,
+            );
             reader.read_with_clock(
                 &mut out,
                 0,
@@ -3246,6 +3288,69 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         drop(held);
         assert_eq!(opening.join().unwrap(), Ok(()));
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn a_native_position_follows_the_device_without_its_burst_saw() {
+        const WINDOW: f64 = 4_000.0;
+        let mut published = None;
+        let mut worst = 0.0f64;
+        for k in 0..2_000u64 {
+            // Callbacks every 4 ms; every few the reading runs 2.6 ms ahead
+            // for one callback, and the device runs 35 ppm fast.
+            let host = k * 4_000;
+            let saw = [0.0, 0.0, 0.0, 2_600.0, 0.0, 1_300.0][(k % 6) as usize];
+            let position = host as f64 * 1.000_035 + saw;
+            let p = super::smooth_native_position(published, position, host, WINDOW);
+            published = Some((p, host));
+            if k > 200 {
+                worst = worst.max((p - host as f64 * 1.000_035).abs());
+            }
+        }
+        // A timed stream re-anchors once device time strays past DRIFT_US.
+        assert!(
+            worst < crate::clock::DRIFT_US as f64 / 2.0,
+            "smoothed position strays {worst} us from the device"
+        );
+        // A reading more than two callbacks off, as after an xrun, is taken as it is.
+        let (p, host) = published.unwrap();
+        assert_eq!(
+            super::smooth_native_position(published, p + 9_000.0, host, WINDOW),
+            p + 9_000.0
+        );
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn a_short_native_callback_keeps_the_device_one_burst_behind() {
+        const BURST: usize = 192;
+        let host = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let control =
+            AudioControl::with_host_time(true, crate::clock::HostTime::Manual(host.clone()));
+        let clock = control.playback_clock();
+        let mut reader = control.stream().device_reader(48_000, 2).unwrap();
+        let mut consumed = 0u64;
+        let mut callback = |frames: usize, consumed: u64| {
+            host.fetch_add(4_000, Ordering::Relaxed);
+            reader.read_with_clock(
+                &mut vec![0.0f32; frames * 2],
+                0,
+                Some(crate::DeviceClock {
+                    consumed_frames: consumed,
+                    queued_frames: BURST as u32,
+                }),
+            );
+            clock.now_us(0)
+        };
+        for _ in 0..10 {
+            callback(BURST, consumed);
+            consumed += BURST as u64;
+        }
+        let before = callback(BURST, consumed);
+        consumed += BURST as u64;
+        // AAudio split the next burst; the device still played 4 ms.
+        assert_eq!(callback(64, consumed) - before, 4_000);
     }
 
     // spec: DEV-AUDIO-1
