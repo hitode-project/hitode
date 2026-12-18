@@ -693,6 +693,24 @@ impl State {
                     self.retain_upload(staged);
                 }
             }
+            Command::CopyFront { swap, destination } => {
+                let backing = swap.owner.lock().unwrap();
+                self.encoder().copy_image(
+                    ImageCopy {
+                        image: backing.front(),
+                        mip: 0,
+                        layer: 0,
+                        origin: (0, 0, 0),
+                    },
+                    ImageCopy {
+                        image: &destination,
+                        mip: 0,
+                        layer: 0,
+                        origin: (0, 0, 0),
+                    },
+                    destination.desc().size,
+                );
+            }
             Command::Copy {
                 source,
                 rect,

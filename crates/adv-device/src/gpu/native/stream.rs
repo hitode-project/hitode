@@ -132,6 +132,10 @@ pub(crate) enum Command {
         mip: u32,
         rect: Rect,
     },
+    CopyFront {
+        swap: Arc<super::backing::Swap>,
+        destination: adv_gpu::Image,
+    },
     Copy {
         source: Image,
         rect: Rect,

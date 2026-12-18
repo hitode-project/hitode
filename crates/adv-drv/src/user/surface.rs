@@ -597,7 +597,7 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
         if source != Some(front.source) {
             super::input::prepare_front_for_base(env.ext, base);
             let store = env.ext.get_mut::<SurfaceStore>();
-            if store.is_native_surface(front.source) {
+            if store.has_native_front(front.source) {
                 store.present_native_stored(front.source)?;
                 super::input::presented(env.ext);
             } else {
@@ -822,11 +822,8 @@ fn place_planes(
         if !shows(env.ext, hwnd) {
             continue;
         }
-        let native_front = super::input::front_for(env.ext, hwnd).filter(|front| {
-            env.ext
-                .get::<SurfaceStore>()
-                .is_native_surface(front.source)
-        });
+        let native_front = super::input::front_for(env.ext, hwnd)
+            .filter(|front| env.ext.get::<SurfaceStore>().has_native_front(front.source));
         if let Some(front) = native_front {
             emit.push((hwnd, PlaneKind::Native(front)));
         } else if drawn_surface(env.ext, hwnd).is_some() {

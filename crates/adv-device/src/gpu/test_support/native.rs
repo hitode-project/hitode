@@ -302,29 +302,18 @@ mod tests {
         let mut gpu = request(!cfg!(any(target_vendor = "apple", target_os = "android"))).unwrap();
         let mut store =
             crate::surface::SurfaceStore::new(8, 4, 16, 65520, Default::default()).unwrap();
-        let base_target = gpu.target(8, 4, false).unwrap();
-        let whole_base = crate::surface::Rect {
-            x: 0,
-            y: 0,
-            w: 8,
-            h: 4,
-        };
-        gpu.upload(&base_target.image, whole_base, 32, &BLUE.repeat(32))
+        let base_target = gpu.presentation_target(8, 4, false).unwrap();
+        gpu.clear(&base_target, Some([0., 0., 1., 1.]), None)
             .unwrap();
-        let base = store.insert_native(base_target).unwrap();
+        let base = store.insert_native(base_target.clone()).unwrap();
 
-        let dialog_target = gpu.target(4, 2, false).unwrap();
-        let whole_dialog = crate::surface::Rect {
-            x: 0,
-            y: 0,
-            w: 4,
-            h: 2,
-        };
-        gpu.upload(&dialog_target.image, whole_dialog, 16, &RED.repeat(8))
+        let dialog_target = gpu.presentation_target(4, 2, false).unwrap();
+        gpu.clear(&dialog_target, Some([1., 0., 0., 1.]), None)
             .unwrap();
-        let dialog = store.insert_native(dialog_target).unwrap();
+        let dialog = store.insert_native(dialog_target.clone()).unwrap();
         let memory = Flat(Vec::new());
 
+        store.snapshot_plane(dialog).unwrap();
         let plane_v1 = crate::surface::Plane {
             id: 20,
             source: crate::surface::PlaneSource::Native {
@@ -365,7 +354,40 @@ mod tests {
         store.present_planes(0, &memory).unwrap();
         assert_eq!(store.stats.presentations, before);
 
+        // Drawing the next frame must not change either published window.
+        gpu.clear(&dialog_target, Some([0., 1., 0., 1.]), None)
+            .unwrap();
+        gpu.clear(&base_target, Some([0., 1., 0., 1.]), None)
+            .unwrap();
+        let moved = crate::surface::Plane { x: 3, ..plane_v1 };
+        store.set_planes(vec![moved], &[], (8, 4), &memory).unwrap();
+        store.present_planes(0, &memory).unwrap();
+        let shown = frames.get(1);
+        assert_eq!(shown.pixels.bgra, BLUE.repeat(32));
+        assert_eq!(shown.windows[0].at, (3, 1));
+        assert_eq!(shown.windows[0].version, first_version);
+        assert!(
+            matches!(&shown.windows[0].pixels, crate::frame::WindowPixels::Gpu(i) if i.id() == first_id)
+        );
+        drop(shown);
+        let resized = crate::surface::Plane { width: 2, ..moved };
+        store
+            .set_planes(vec![resized], &[], (8, 4), &memory)
+            .unwrap();
+        store.present_planes(0, &memory).unwrap();
+        let shown = frames.get(2);
+        let crate::frame::WindowPixels::Gpu(image) = &shown.windows[0].pixels else {
+            panic!()
+        };
+        let mut read = gpu
+            .readback(&Image::from_native(image.clone()), None)
+            .unwrap();
+        read.take_completion_job().unwrap()();
+        assert_eq!(read.poll().unwrap().unwrap(), RED.repeat(4));
+        drop(shown);
+
         // Bumping generation snapshots a fresh GPU image and republishes over the base.
+        store.snapshot_plane(dialog).unwrap();
         let plane_v2 = crate::surface::Plane {
             source: crate::surface::PlaneSource::Native {
                 surface: dialog,
@@ -377,7 +399,7 @@ mod tests {
             .set_planes(vec![plane_v2], &[], (8, 4), &memory)
             .unwrap();
         store.present_planes(0, &memory).unwrap();
-        let shown = frames.get(1);
+        let shown = frames.get(3);
         let [window] = &shown.windows[..] else {
             panic!("expected updated native window layer")
         };
@@ -391,9 +413,17 @@ mod tests {
         // Removing the plane leaves the base intact with no window layers.
         store.set_planes(Vec::new(), &[], (8, 4), &memory).unwrap();
         store.present_planes(0, &memory).unwrap();
-        let shown = frames.get(2);
+        let shown = frames.get(4);
         assert!(shown.windows.is_empty());
         assert_eq!(shown.pixels.bgra, BLUE.repeat(32));
+        drop(shown);
+        store.present_native_stored(dialog).unwrap();
+        assert_eq!(frames.get(5).pixels.bgra, [0, 255, 0, 255].repeat(8));
+        store
+            .replace_native(dialog, gpu.presentation_target(4, 2, false).unwrap())
+            .unwrap();
+        assert!(store.present_native_stored(dialog).is_err());
+        assert_eq!(store.base_source(), None);
     }
 
     // spec: MEDIA-VIDEO-4

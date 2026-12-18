@@ -537,8 +537,9 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
         },
         replace: |ext, id, target| {
             ext.get_mut::<Surfaces<Snapshot>>()
-                .replace_native(id, target)
-                .map(|_| ())
+                .replace_native(id, target)?;
+            adv_drv::user::input::front_released(ext, id);
+            Ok(())
         },
 
         present: native_present,
@@ -640,6 +641,10 @@ fn native_present(
         adv_drv::user::input::scaled_front_frame(env.ext, hwnd, id, size);
         Ok(serial)
     } else {
+        env.ext
+            .get_mut::<Surfaces<Snapshot>>()
+            .snapshot_plane(id)
+            .map_err(adv_device::gpu::Error::Invalid)?;
         adv_drv::user::present_plane(env, hwnd, id, Some(size), false)
             .map_err(adv_device::gpu::Error::Invalid)
     }
