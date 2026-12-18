@@ -464,17 +464,21 @@ fn is_dialog<'a>(info: &Info, children: &impl Fn(u32) -> Vec<&'a Info>) -> bool 
     }
     if info.is("#32770") {
         // A dialog shows natively only whole: one control the host cannot
-        // show leaves the dialog to its own painting, as a plane.
+        // show, or no visible controls at all (such as a custom-painted
+        // overlay or detached menu bar), leaves it to its own painting.
         let mut pending = children(info.hwnd);
+        let mut has_control = false;
         while let Some(child) = pending.pop() {
             if child.visible() {
-                if child.kind() == ControlKind::Unavailable {
-                    return false;
+                match child.kind() {
+                    ControlKind::Unavailable => return false,
+                    ControlKind::Container => {}
+                    _ => has_control = true,
                 }
                 pending.extend(children(child.hwnd));
             }
         }
-        return true;
+        return has_control;
     }
     // A custom top-level window built only from standard controls, with a
     // push button to answer it, is a dialog in all but class: engines create
@@ -2053,6 +2057,7 @@ mod tests {
                         style: 0,
                         ..window(11, 0, "#32770", 0)
                     },
+                    window(12, 0, "#32770", 0),
                 ],
                 ..Default::default()
             },
@@ -2063,7 +2068,7 @@ mod tests {
         assert!(snapshot.dialogs[1].modal);
         let set: Vec<u32> = snapshot.dialogs.iter().map(|d| d.target.hwnd).collect();
         assert_eq!(set, [4, 2]);
-        for hwnd in 1..=11 {
+        for hwnd in 1..=12 {
             assert_eq!(
                 projected(&ext, hwnd),
                 set.contains(&hwnd) || hwnd == 10,
