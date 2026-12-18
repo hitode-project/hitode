@@ -296,13 +296,13 @@ fn imports_delay_imports_and_tls_check_actual_records_not_advisory_sizes() {
     assert!(image_pe(dir::DELAY_IMPORT, 31).delay_imports().is_ok());
     assert!(image_pe(dir::TLS, 1).tls().is_ok());
     let mut pe = image_pe(dir::IMPORT, 20);
-    pe.image.truncate(DIRECTORY as usize + 19);
+    pe.image = pe.image[..DIRECTORY as usize + 19].to_vec().into();
     assert!(pe.imports().is_err());
     let mut pe = image_pe(dir::DELAY_IMPORT, 32);
-    pe.image.truncate(DIRECTORY as usize + 31);
+    pe.image = pe.image[..DIRECTORY as usize + 31].to_vec().into();
     assert!(pe.delay_imports().is_err());
     let mut pe = image_pe(dir::TLS, 24);
-    pe.image.truncate(DIRECTORY as usize + 19);
+    pe.image = pe.image[..DIRECTORY as usize + 19].to_vec().into();
     assert!(pe.tls().is_err());
 }
 

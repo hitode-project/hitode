@@ -81,6 +81,44 @@ fn rebase_updates_the_mapped_header_and_highlow_target() {
 
 #[test]
 // spec: WIN32-IMAGE-1
+fn sparse_image_includes_fixups_across_zero_fill_pages() {
+    let mut bytes = file(true);
+    // The HIGHLOW word straddles two pages beyond the section's raw data.
+    put32(&mut bytes, OPTIONAL + 56, 0x5000);
+    put32(&mut bytes, OPTIONAL + 224 + 8, 0x4000);
+    put32(&mut bytes, 0x300, 0x3000);
+    put16(&mut bytes, 0x308, 0x3ffe);
+    let base = LOADED + 0x1234;
+    let mut pe = Pe::parse(&bytes).unwrap();
+    assert!(pe.image.initialized_ranges().eq(std::iter::once(0..0x2000)));
+    pe.rebase(base).unwrap();
+    assert!(
+        pe.image
+            .initialized_ranges()
+            .eq([0..0x2000, 0x3000..0x5000])
+    );
+    let mut mapped = vec![0; pe.image.len()];
+    for range in pe.image.initialized_ranges() {
+        mapped[range.clone()].copy_from_slice(&pe.image[range]);
+    }
+    assert_eq!(mapped, pe.image[..]);
+    assert_eq!(pe.u32_at(0x3ffe).unwrap(), base - PREFERRED);
+    assert_eq!(pe.u32_at(IMAGE_BASE_FIELD).unwrap(), base);
+}
+
+#[test]
+fn direct_patches_in_a_partial_zero_fill_page_reach_the_guest() {
+    let mut bytes = file(false);
+    put32(&mut bytes, OPTIONAL + 32, 0x200);
+    put32(&mut bytes, OPTIONAL + 56, 0x2800);
+    put32(&mut bytes, OPTIONAL + 224 + 8, 0x1800);
+    let mut pe = Pe::parse(&bytes).unwrap();
+    pe.image[0x27ff] = 42;
+    assert!(pe.image.initialized_ranges().eq(std::iter::once(0..0x2800)));
+}
+
+#[test]
+// spec: WIN32-IMAGE-1
 fn rebase_without_a_directory_still_updates_the_header() {
     let mut pe = Pe::parse(&file(false)).unwrap();
     assert_eq!(pe.characteristics & file_flags::RELOCS_STRIPPED, 0);
