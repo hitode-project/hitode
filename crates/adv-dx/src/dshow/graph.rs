@@ -57,17 +57,6 @@ pub(crate) struct Origin {
     /// output latency.
     pub(crate) presented_us: Option<u64>,
 }
-impl Origin {
-    /// The output latency at this sample: how long sound mixed now takes to
-    /// be heard.
-    pub(crate) fn latency_us(&self) -> u64 {
-        match (self.device_us, self.presented_us) {
-            (Some(device), Some(presented)) => device.saturating_sub(presented),
-            _ => 0,
-        }
-    }
-}
-
 /// Sample guest time alongside device time when a real output may drive it,
 /// including while sources wait for a device. Running graphs follow it so
 /// >50 ms guest clock clamps during heavy video decoding do not permanently
@@ -210,11 +199,31 @@ fn elapsed_us(origin: Origin, now: Origin) -> u64 {
     }
 }
 
+/// Device time since the origin: where sound mixed now lands, a latency
+/// ahead of graph time.
+fn mixed_elapsed_us(origin: Origin, now: Origin) -> u64 {
+    match (origin.device_us, now.device_us) {
+        (Some(origin_dev), Some(now_dev)) => now_dev.saturating_sub(origin_dev),
+        _ => now.guest_us.saturating_sub(origin.guest_us),
+    }
+}
+
 impl Graph {
     fn advancing(&self, now: Origin) -> Option<u64> {
         match self.origin {
             Some(origin) if self.state == RUNNING && !self.ended => Some(elapsed_us(origin, now)),
             _ => None,
+        }
+    }
+
+    /// The media position of sound mixed now, which is heard as graph time
+    /// reaches it: host-rendered audio is timed by it.
+    pub fn mixed_position(&self, now: Origin) -> i64 {
+        match self.origin {
+            Some(origin) if self.state == RUNNING && !self.ended => {
+                self.position + (mixed_elapsed_us(origin, now) as f64 * 10.0 * self.rate) as i64
+            }
+            _ => self.position,
         }
     }
 
@@ -2519,11 +2528,13 @@ mod tests {
             device_us: Some(device),
             presented_us: Some(presented),
         };
-        // 100 ms of output latency on a device already playing.
+        // 100 ms of output latency on a device already playing: sound mixed
+        // from the origin on is heard 100 ms later, when graph time starts.
         let origin = at(1_000_000, 900_000);
-        assert_eq!(origin.latency_us(), 100_000);
         assert_eq!(elapsed_us(origin, at(1_050_000, 950_000)), 0);
+        assert_eq!(mixed_elapsed_us(origin, at(1_050_000, 950_000)), 50_000);
         assert_eq!(elapsed_us(origin, at(1_150_000, 1_050_000)), 50_000);
+        assert_eq!(mixed_elapsed_us(origin, at(1_150_000, 1_050_000)), 150_000);
     }
 
     // spec: MEDIA-GRAPH-27

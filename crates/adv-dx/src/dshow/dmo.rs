@@ -1377,15 +1377,12 @@ fn push_audio(
         }
     };
     let clock = graph::clock_sample(env);
-    let position = state(env).graphs[&graph].position(clock);
+    let position = state(env).graphs[&graph].mixed_position(clock);
     let media_us = ((frame.pts_us as i64 * 10 + segment).max(0) / 10) as u64;
     let block = PcmBlock {
         stream_id: stream,
-        // Mixed ahead of graph time by the output latency, as push_audio does.
-        guest_pts_us: (now as i64 + media_us as i64
-            - position.max(0) / 10
-            - clock.latency_us() as i64)
-            .max(0) as u64,
+        // Timed by where sound mixed now lands, as push_audio does.
+        guest_pts_us: (now as i64 + media_us as i64 - position.max(0) / 10).max(0) as u64,
         sample_rate: frame.sample_rate,
         channels: frame.channels,
         samples: frame.samples,
