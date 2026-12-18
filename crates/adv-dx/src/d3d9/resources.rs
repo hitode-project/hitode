@@ -410,6 +410,13 @@ pub(super) fn parent_on_first_public_retain(env: &Env<'_>, pointer: u32) -> Opti
     (com(env).references(&env.sys.objects, id)? == 0).then_some(r.device)
 }
 pub(super) fn destroy(env: &mut Env<'_>, r: Resource) {
+    if r.kind == Kind::Texture && r.pointer != 0 {
+        env.ext
+            .get::<State>()
+            .shared
+            .borrow_mut()
+            .remove_texture(r.pointer);
+    }
     for level in &r.levels {
         if let Some(interface) = level.interface
             && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, interface)
@@ -463,12 +470,23 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
         let _ = com(env).release_identity(&mut env.sys.objects, parent);
         return None;
     };
+    let mut texture_descs = None;
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         r.pointer = pointer;
+        if interface == "IDirect3DTexture9" {
+            texture_descs = Some(r.levels.iter().map(|l| l.desc).collect());
+        }
     }
     assert!(register_base(env, id, IID_RESOURCE, pointer));
     if interface == "IDirect3DTexture9" {
         assert!(register_base(env, id, IID_BASE_TEXTURE, pointer));
+        if let Some(descs) = texture_descs {
+            env.ext
+                .get::<State>()
+                .shared
+                .borrow_mut()
+                .register_texture(pointer, descs);
+        }
     }
     Some((pointer, id))
 }

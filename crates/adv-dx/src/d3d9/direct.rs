@@ -5,10 +5,11 @@
 use super::shaders::ConstantKind;
 use super::*;
 use crate::shader::Stage;
-use adv_abi::types::D3DVIEWPORT9;
+use adv_abi::types::{D3DSURFACE_DESC, D3DVIEWPORT9};
 use adv_cpu::body;
 use adv_cpu::body::{EAX, Input, Mem, Ret, Stop};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
 
@@ -16,6 +17,7 @@ use std::rc::Rc;
 pub(super) struct SharedD3D9 {
     devices: Vec<(u32, Rc<RefCell<HotDevice>>)>,
     state_blocks: FxHashMap<u32, Rc<RefCell<shaders::stateblocks::HotStateBlock>>>,
+    texture_descs: FxHashMap<u32, SmallVec<[D3DSURFACE_DESC; 1]>>,
 }
 
 impl SharedD3D9 {
@@ -41,6 +43,12 @@ impl SharedD3D9 {
     pub(super) fn remove_state_block(&mut self, pointer: u32) {
         self.state_blocks.remove(&pointer);
     }
+    pub(super) fn register_texture(&mut self, pointer: u32, descs: SmallVec<[D3DSURFACE_DESC; 1]>) {
+        self.texture_descs.insert(pointer, descs);
+    }
+    pub(super) fn remove_texture(&mut self, pointer: u32) {
+        self.texture_descs.remove(&pointer);
+    }
     fn device(&self, pointer: u32) -> Option<&Rc<RefCell<HotDevice>>> {
         self.devices
             .iter()
@@ -52,6 +60,11 @@ impl SharedD3D9 {
         pointer: u32,
     ) -> Option<&Rc<RefCell<shaders::stateblocks::HotStateBlock>>> {
         self.state_blocks.get(&pointer)
+    }
+    fn texture_desc(&self, pointer: u32, level: u32) -> Option<Option<D3DSURFACE_DESC>> {
+        self.texture_descs
+            .get(&pointer)
+            .map(|levels| levels.get(level as usize).copied())
     }
 }
 
@@ -955,6 +968,48 @@ fn stateblock_apply<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
     state_block_body(mem, args, true)
 }
 
+body!(pub(super) SET_NPATCH_MODE = set_npatch_mode, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 8);
+fn set_npatch_mode<M: Mem>(mem: &mut M, [this, segments, ..]: [u32; 7]) -> Result<Ret, Stop> {
+    with_device(mem, this, |_| {
+        Ok(if f32::from_bits(segments) != 0.0 {
+            UNAVAILABLE.into()
+        } else {
+            0u32.into()
+        })
+    })
+}
+
+body!(pub(super) GET_LEVEL_DESC = get_level_desc, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
+fn get_level_desc<M: Mem>(mem: &mut M, [this, level, output, ..]: [u32; 7]) -> Result<Ret, Stop> {
+    const _: () = assert!(std::mem::size_of::<D3DSURFACE_DESC>() == 32);
+    let desc = {
+        let shared = shared(mem)?.borrow();
+        match shared.texture_desc(this, level) {
+            Some(Some(desc)) => desc,
+            Some(None) => return Ok(INVALID.into()),
+            None => return Err(Stop::Guest),
+        }
+    };
+    let out = mem.output(output, 32).map_err(|_| Stop::Slow)?;
+    // SAFETY: `mem.output(output, 32)` checked 32 writable bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(out, 32) };
+    let words = [
+        desc.Format,
+        desc.Type as u32,
+        desc.Usage,
+        desc.Pool as u32,
+        desc.MultiSampleType as u32,
+        desc.MultiSampleQuality,
+        desc.Width,
+        desc.Height,
+    ];
+    for (i, w) in words.iter().enumerate() {
+        dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    mem.commit()?;
+    Ok(0u32.into())
+}
+
 pub(super) fn lookup(method: &str) -> Option<adv_cpu::body::DirectBody> {
     Some(match method {
         "IDirect3DDevice9::SetRenderState" => SET_RENDER.direct,
@@ -1004,6 +1059,8 @@ pub(super) fn lookup(method: &str) -> Option<adv_cpu::body::DirectBody> {
         "IDirect3DDevice9::EndScene" => END_SCENE.direct,
         "IDirect3DStateBlock9::Capture" => STATEBLOCK_CAPTURE.direct,
         "IDirect3DStateBlock9::Apply" => STATEBLOCK_APPLY.direct,
+        "IDirect3DDevice9::SetNPatchMode" => SET_NPATCH_MODE.direct,
+        "IDirect3DTexture9::GetLevelDesc" => GET_LEVEL_DESC.direct,
         _ => return None,
     })
 }
