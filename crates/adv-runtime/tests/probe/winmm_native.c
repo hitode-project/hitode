@@ -4,6 +4,7 @@
 #include <mmsystem.h>
 #include <mmreg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static WAVEHDR headers[3];
@@ -245,6 +246,12 @@ static void named_sound(void)
         check("memory-acm", PlaySoundW((LPCWSTR)&compressed,NULL,SND_MEMORY|SND_SYNC));
     }
     check("mci-wave-open", !mciSendStringA("open native-probe.wav type waveaudio alias sample",NULL,0,NULL));
+    /* A stopped play keeps where it was heard and resumes there. */
+    check("mci-wave-format", !mciSendStringA("set sample time format milliseconds",NULL,0,NULL));
+    check("mci-wave-start", !mciSendStringA("play sample",NULL,0,NULL));
+    Sleep(40);
+    check("mci-wave-stop", !mciSendStringA("stop sample wait",NULL,0,NULL));
+    check("mci-wave-stopped-at", !mciSendStringA("status sample position",status,sizeof(status),NULL) && atoi(status)>0 && atoi(status)<100);
     error=mciSendStringA("play sample wait",NULL,0,NULL);
     printf("mci-wave-result=%lu\n",error);
     check("mci-wave-play", !error);
