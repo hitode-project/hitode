@@ -323,6 +323,36 @@ fn windows_sampler_lod_and_resource_clamp_through_guest_vtables() {
     assert_eq!(output.draw(&mut r, [0., 0., 0., 6.], 1)[0], [0; 4]);
 }
 
+#[test]
+fn linear_and_anisotropic_sampler_lod_bias_through_guest_vtables() {
+    const TOLERANCE: f32 = 1. / 255.;
+    let mut r = Raster::new();
+    let output = SampleOutput::new(&mut r);
+    let levels: Vec<_> = (0..7)
+        .map(|mip| vec![0xff000000 | (mip * 32 + 16); (64usize >> mip).pow(2)])
+        .collect();
+    sampled(&mut r, 28, [64, 64], &levels, 0);
+    r.shader(15, 9, SAMPLE_GRAD);
+    for (filter, bias, expected_i16, expected_i24) in [
+        (0x15, -1.5f32, 32. / 255., 64. / 255.),
+        (0x15, 1.0f32, 112. / 255., 144. / 255.),
+        (0x55, -1.5f32, 32. / 255., 64. / 255.),
+    ] {
+        sampler(&mut r, filter, 3, [bias, -f32::MAX, f32::MAX]);
+        let pixels = output.draw(&mut r, [0.5, 0.5, 0., 0.], 32);
+        let actual_i16 = f32::from_bits(pixels[16][0]);
+        let actual_i24 = f32::from_bits(pixels[24][0]);
+        assert!(
+            (actual_i16 - expected_i16).abs() <= TOLERANCE,
+            "filter={filter:#x} bias={bias}: i=16 got {actual_i16}, expected {expected_i16}"
+        );
+        assert!(
+            (actual_i24 - expected_i24).abs() <= TOLERANCE,
+            "filter={filter:#x} bias={bias}: i=24 got {actual_i24}, expected {expected_i24}"
+        );
+    }
+}
+
 const DEPTH_WRITE: &[u8] =
     include_bytes!("../../../../../../tests/fixtures/d3d11/guest_depth_write.dxbc");
 const DEPTH_VERTEX: &[u8] =

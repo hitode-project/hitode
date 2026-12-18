@@ -33,6 +33,7 @@ fn caps() -> Caps {
             sample_counts: 5,
             tile: (0, 0),
             push_constant_bytes: 0,
+            max_sampler_lod_bias: 0.0,
         },
         Features::empty(),
         formats

@@ -117,6 +117,7 @@ pub struct LodSampler {
     pub max: f32,
     pub max_anisotropy: u16,
     pub round_mip: bool,
+    pub shader_bias: bool,
     pub point: bool,
     pub linear_comparison: bool,
 }
@@ -183,6 +184,7 @@ option_key!(LodSampler, |s| (
     s.max.to_bits(),
     s.max_anisotropy,
     s.round_mip,
+    s.shader_bias,
     s.point,
     s.linear_comparison,
 ));

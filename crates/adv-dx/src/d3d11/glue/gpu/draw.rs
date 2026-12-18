@@ -643,7 +643,8 @@ fn slots_for(
             }
             Sampler => {
                 let mut desc = sampler_description(env, state.samplers[index]);
-                let shader_bias = location.point_sampler || round_point_mip(desc);
+                let gpu_caps = caps(env.ext).ok_or(Error::Device)?;
+                let shader_bias = location.point_sampler || needs_shader_bias(gpu_caps, desc);
                 if location.point_sampler {
                     desc.Filter = 0;
                     desc.MinLOD = 0.;
@@ -945,6 +946,7 @@ struct Sampling {
 impl Sampling {
     fn new(env: &Env<'_>, snapshot: &Snapshot, stage: Stage, reflection: &Reflection) -> Self {
         use crate::dxgi::formats::{Channel, Interpretation};
+        let gpu_caps = caps(env.ext).unwrap();
         let mut state = Self::default();
         for binding in &reflection.bindings {
             if binding.register != Register::Sampler {
@@ -953,6 +955,8 @@ impl Sampling {
             let slot = binding.slot;
             let sampler =
                 sampler_description(env, snapshot.stages[stage as usize].samplers[slot as usize]);
+            let round_mip = round_point_mip(sampler);
+            let shader_bias = needs_shader_bias(gpu_caps, sampler);
             let lod = LodSampler {
                 bias: sampler.MipLODBias,
                 min: sampler.MinLOD,
@@ -962,11 +966,17 @@ impl Sampling {
                 } else {
                     sampler.MaxAnisotropy as u16
                 },
-                round_mip: round_point_mip(sampler),
+                round_mip,
+                shader_bias,
                 point: sampler.Filter == 0,
                 linear_comparison: sampler.Filter & 0x184 == 0x84,
             };
-            if reflection.lod_queries || lod.round_mip || lod.point || lod.linear_comparison {
+            if reflection.lod_queries
+                || lod.round_mip
+                || (lod.shader_bias && lod.bias != 0.)
+                || lod.point
+                || lod.linear_comparison
+            {
                 state.samplers.push((slot, lod));
             }
             let filter = BorderSampler {
@@ -983,6 +993,10 @@ impl Sampling {
                 state.border_samplers.push(filter);
             }
         }
+        let has_shader_bias = state
+            .samplers
+            .iter()
+            .any(|(_, lod)| lod.shader_bias && lod.bias != 0.);
         for binding in &reflection.bindings {
             if binding.register != Register::Resource {
                 continue;
@@ -1041,7 +1055,9 @@ impl Sampling {
             }
             if (color_comparison
                 || !state.border_samplers.is_empty()
-                || state.manual_filter.contains(&binding.slot))
+                || state.manual_filter.contains(&binding.slot)
+                || (has_shader_bias
+                    && (depth || reflection.comparison_textures.contains(&binding.slot))))
                 && let Some(format) = format
             {
                 let channels = std::array::from_fn(|lane| {
@@ -1080,6 +1096,13 @@ impl Sampling {
                 });
             }
         }
+        if state.manual_filter.is_empty()
+            && state.color_comparison.is_empty()
+            && !(has_shader_bias
+                && (!state.depths.is_empty() || !reflection.comparison_textures.is_empty()))
+        {
+            state.manual_samplers.clear();
+        }
         state
     }
 
@@ -1107,6 +1130,14 @@ fn custom_border(desc: D3D11_SAMPLER_DESC) -> bool {
 
 fn round_point_mip(desc: D3D11_SAMPLER_DESC) -> bool {
     matches!(desc.Filter, 0 | 0x14) && desc.MinLOD.fract() == 0. && desc.MaxLOD.fract() == 0.
+}
+
+fn needs_shader_bias(caps: &adv_gpu::Caps, desc: D3D11_SAMPLER_DESC) -> bool {
+    round_point_mip(desc)
+        || (desc.MipLODBias != 0.0
+            && (desc.MipLODBias.abs() > caps.limits.max_sampler_lod_bias
+                || f32::from((desc.MipLODBias * 256.).round() as i16).abs() / 256.0
+                    > caps.limits.max_sampler_lod_bias))
 }
 
 fn sampler_desc(desc: D3D11_SAMPLER_DESC, mode: BindingKind, shader_bias: bool) -> r::SamplerDesc {
