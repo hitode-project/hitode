@@ -429,6 +429,11 @@ pub struct ClockPoll {
     activity: u64,
     read_us: u64,
     streak: u32,
+    /// Last millisecond delivered when a `Wait::ClockPoll` wakeup overshot its
+    /// target millisecond. Stepped one millisecond per poll without sleeping
+    /// until real time is reached so exact-millisecond spin loops never skip a
+    /// tick.
+    catchup_ms: Option<u64>,
 }
 
 impl ClockPoll {
@@ -445,7 +450,8 @@ impl ClockPoll {
 
     fn record(&mut self, context: CtxId, activity: u64, now: u64) {
         self.streak = self.next_streak(context, activity, now);
-        (self.context, self.activity, self.read_us) = (Some(context), activity, now);
+        (self.context, self.activity, self.read_us, self.catchup_ms) =
+            (Some(context), activity, now, None);
     }
 }
 
@@ -461,19 +467,48 @@ pub fn poll_clock(
     let now = env.sys.clock.guest_now_us();
     let clock = &env.sys.clock;
     let mut poll = clock.state.poll.get();
-    poll.record(env.context, clock.activity(), now);
+    let activity = clock.activity();
+    let continued = poll.context == Some(env.context)
+        && poll.activity == activity
+        && now.saturating_sub(poll.read_us) <= POLL_GAP_US;
+    if continued && let Some(delivered_ms) = poll.catchup_ms {
+        let actual_ms = now / 1000;
+        if delivered_ms < actual_ms {
+            let step_ms = delivered_ms + 1;
+            poll.read_us = now;
+            poll.catchup_ms = (step_ms < actual_ms).then_some(step_ms);
+            clock.state.poll.set(poll);
+            let delivered_us = if step_ms == actual_ms {
+                now
+            } else {
+                step_ms * 1000
+            };
+            return finish(env, delivered_us);
+        }
+        poll.catchup_ms = None;
+    }
+    poll.record(env.context, activity, now);
     clock.state.poll.set(poll);
     if poll.streak < POLL_STREAK {
         return finish(env, now);
     }
     let next_ms = (now / 1000 + 1) * 1000;
     Outcome::block_timed(Wait::ClockPoll(next_ms), move |env, _| {
-        let now = env.sys.clock.guest_now_us();
+        let actual = env.sys.clock.guest_now_us();
+        let target_ms = next_ms / 1000;
+        let actual_ms = actual / 1000;
         let clock = &env.sys.clock;
         let mut poll = clock.state.poll.get();
-        (poll.activity, poll.read_us) = (clock.activity(), now);
+        let (delivered, catchup) = if actual_ms > target_ms {
+            poll.streak = poll.streak.max(POLL_STREAK);
+            (next_ms, Some(target_ms))
+        } else {
+            (actual, None)
+        };
+        (poll.context, poll.activity, poll.read_us, poll.catchup_ms) =
+            (Some(env.context), clock.activity(), actual, catchup);
         clock.state.poll.set(poll);
-        finish(env, now)
+        finish(env, delivered)
     })
 }
 
@@ -595,5 +630,83 @@ mod tests {
         clock.resume();
         std::thread::sleep(std::time::Duration::from_millis(2));
         assert!(clock.now_us() > stopped);
+    }
+
+    // spec: PROC-CLOCK-3
+    #[test]
+    fn poll_clock_overshoot_steps_every_intermediate_millisecond_without_waiting() {
+        struct EmptyResolver;
+        impl crate::Resolver for EmptyResolver {
+            fn host_fn(&self, _: &str, _: &str) -> Option<crate::HostFn> {
+                None
+            }
+            fn provides(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let mut machine = crate::Machine::new(
+            adv_cpu::JitCpu::new(crate::layout::PARK_ADDR, false).unwrap(),
+            EmptyResolver,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        let mut env = crate::Env {
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            context: 0,
+            thunk: 0,
+        };
+        let mut last = 0;
+        for _ in 0..super::POLL_STREAK - 1 {
+            match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
+                crate::Outcome::Return(ms) => last = ms,
+                _ => panic!("expected immediate return before streak"),
+            }
+        }
+        let target_ms = last + 1;
+        let then =
+            match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
+                crate::Outcome::Block {
+                    wait: crate::Wait::ClockPoll(at),
+                    then,
+                    ..
+                } => {
+                    assert_eq!(at, u64::from(target_ms) * 1000);
+                    then
+                }
+                _ => panic!("expected ClockPoll block"),
+            };
+        // Simulate a 3 ms host wakeup overshoot past target_ms.
+        let overshoot_us = u64::from(target_ms + 3) * 1000 + 250;
+        env.sys.clock.advance_to(overshoot_us);
+        let first = then(&mut env, crate::Resume::Woke(crate::WakeReason::Timeout));
+        assert!(matches!(first, crate::Outcome::Return(ms) if ms == target_ms));
+        // body_poll must still decline so the next calls step through every
+        // missed millisecond before parking again.
+        assert_eq!(
+            unsafe {
+                Clock::body_poll(
+                    env.sys.clock.body_pointer(),
+                    env.sys.clock.epoch_us,
+                    env.context,
+                )
+            },
+            None
+        );
+        for expected in [target_ms + 1, target_ms + 2, target_ms + 3] {
+            match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
+                crate::Outcome::Return(ms) => assert_eq!(ms, expected),
+                _ => panic!("expected immediate catch-up for {expected}"),
+            }
+        }
+        // Once caught up, the next poll parks for the following millisecond.
+        match super::poll_clock(&mut env, |_, us| crate::Outcome::Return((us / 1000) as u32)) {
+            crate::Outcome::Block {
+                wait: crate::Wait::ClockPoll(at),
+                ..
+            } => assert_eq!(at, u64::from(target_ms + 4) * 1000),
+            _ => panic!("expected ClockPoll block after catch-up"),
+        }
     }
 }
