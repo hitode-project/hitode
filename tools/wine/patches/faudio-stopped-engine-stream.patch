@@ -122,7 +122,7 @@ the stream with the engine.
  	args->audio = audio;
  	if (flags & FAUDIO_1024_QUANTUM) args->updateSize = (UINT)(args->format.Format.nSamplesPerSec / (1000.0 / (64.0 / 3.0)));
  	else args->updateSize = args->format.Format.nSamplesPerSec / 100;
-@@ -467,6 +486,13 @@
+@@ -467,10 +486,18 @@
  	return;
  }
  
@@ -136,3 +136,8 @@ the stream with the engine.
  void FAudio_PlatformQuit(void* platformDevice)
  {
  	struct FAudioWin32PlatformData *data = platformDevice;
+ 
+ 	SetEvent(data->stopEvent);
+ 	WaitForSingleObject(data->audioThread, INFINITE);
++	CloseHandle(data->activeEvent);
+ 	if (data->client) IAudioClient_Release(data->client);
