@@ -995,7 +995,10 @@ fn push_audio(env: &mut Env<'_>, id: u32) {
     let now = clock.guest_us;
     let graph = session(env, id).graph;
     // Use the same instant for graph position and guest PTS, after decoding.
-    let media_us = state(env).graphs[&graph].position(clock).max(0) / 10;
+    // Mixed ahead of graph time by the output latency, sound is heard as
+    // graph time reaches it.
+    let media_us =
+        state(env).graphs[&graph].position(clock).max(0) / 10 + clock.latency_us() as i64;
     let Some(stream) = session(env, id).audio else {
         return;
     };

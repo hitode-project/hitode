@@ -2192,6 +2192,7 @@ impl crate::AudioStream {
     /// Run `output`'s device policy as guests set up audio; the first
     /// output registered keeps it. A stream with no output runs on guest
     /// time.
+    #[cfg(any(feature = "device", feature = "test-support", test))]
     pub(crate) fn set_output(&self, output: Box<dyn Fn(bool) + Send + Sync>) {
         let _ = self.shared.output.set(output);
     }
