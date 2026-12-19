@@ -58,6 +58,14 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 
 `visible` is true while the overlay has a region, a modal layer or other content such as the FPS readout. A hidden WKWebView leaves the window's composition and runs no animation frames, so it cannot publish the change that would show it again.
 
+### HOST-OVL-10 Original text subtitles
+
+**Rule**: A live subtitle reader MUST distinguish GDI sources by drawing thread and font, and hook sources by registration, context and split value. It MUST emit only changes to a source's original text, discard the old hook's sources when replaced and stop recording when unsubscribed. The overlay MUST receive only source kind, identifier and Unicode text.
+**Applies to**: Launcher
+**Verification**: Test
+
+The execution owner reads the foreground process's live records (WINE-UNIX-8). Changing foreground processes resets the reader and removes the old process's probes. An invalid replacement leaves the current hook in place. Automatic probes take priority at a shared address. A conflicting manual request leaves the previous manual hook in place. Replacing a registration clears its partial text even if the identifier is reused. Each subscription starts with fresh direct readings. Each source assembles its own fragments. The reader previews strings each slice, separates full strings with line breaks and collects character runs until 500 ms of silence. For unfinished Japanese text it allows up to 1.5 s between fragments. Matching GDI draws in the same slice distinguish inline kana annotations from the following kanji. The overlay receives one batch of changed readings per slice, ordered by the last observation of each source. The reader keeps the 128 most recently observed sources. The overlay may show the source's engine name. The translation boundary takes owned Unicode readings and never needs access to guest memory.
+
 ## Game view
 
 ### HOST-VIEW-1 Drawable size and letterbox

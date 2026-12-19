@@ -718,6 +718,18 @@ impl Session {
         self.driver.view.hub().push(Event::SaveSnapshot(reply));
         result
     }
+    /// Subscribe to original text from this game, or stop capture and release its hook.
+    pub fn set_subtitles(&self, sink: Option<crate::SubtitleSink>) {
+        self.driver.view.hub().push(Event::Subtitles(sink));
+    }
+
+    /// Replace the live reader's H-Code. An empty code removes it.
+    pub fn set_text_hook(&self, code: String) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.driver.view.hub().push(Event::TextHook(code, reply));
+        result
+    }
+
     pub fn set_volume(&self, percent: u8) {
         self.driver.view.hub().push(Event::Volume(percent.min(100)));
     }

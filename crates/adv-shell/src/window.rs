@@ -36,6 +36,10 @@ pub enum Event {
     Paused(bool),
     #[cfg(host_view)]
     Volume(u8),
+    #[cfg(host_view)]
+    Subtitles(Option<crate::SubtitleSink>),
+    #[cfg(host_view)]
+    TextHook(String, std::sync::mpsc::SyncSender<Result<(), String>>),
     /// Transient platform ducking attenuation (does not alter user volume or pause execution).
     #[cfg(host_view)]
     AudioDuck(bool),

@@ -55,8 +55,12 @@ mod record;
 #[cfg(host_view)]
 mod session;
 #[cfg(host_view)]
+mod subtitles;
+#[cfg(host_view)]
 mod text_log;
 mod text_probes;
+#[cfg(host_view)]
+pub use subtitles::{Subtitle, SubtitleSink};
 
 pub mod window;
 #[cfg(host_view)]

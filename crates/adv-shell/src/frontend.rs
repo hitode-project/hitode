@@ -440,6 +440,8 @@ impl Ui {
                 #[cfg(host_view)]
                 window::Event::AudioSuspended(_)
                 | window::Event::Volume(_)
+                | window::Event::Subtitles(_)
+                | window::Event::TextHook(..)
                 | window::Event::AudioDuck(_)
                 | window::Event::Paused(_)
                 | window::Event::Disc(..)

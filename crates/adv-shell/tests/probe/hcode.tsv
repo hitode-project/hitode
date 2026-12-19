@@ -1,0 +1,10 @@
+input	codec	string	full	offset	indirect	padding	index	no_context	use_split	split	codepage	payload
+QFN4:8	utf16	1	1	4	0	0	0	1	1	8	0	48416
+S932#-4	ansi	1	0	-8	0	0	0	0	0	0	932	48416
+VN2+4*8:-C	utf8	1	0	4	1	2	8	1	1	-16	0	48416
+U-8	utf32	1	0	-12	0	0	0	0	0	0	0	48416
+AN-4	be	0	0	-8	0	0	0	1	0	0	0	48416
+BN-4	ansi	0	0	-8	0	0	0	1	0	0	0	48416
+WN4*0	utf16	0	0	4	1	0	0	1	0	0	0	48416
+C4	utf8	0	0	4	0	0	0	0	0	0	0	48416
+IN-10	utf32	0	0	-20	0	0	0	1	0	0	0	48416
