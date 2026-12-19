@@ -966,7 +966,7 @@ impl Calls<'_> {
                     .as_ref()
                     .is_some_and(|(_, depth)| depth.format().has_stencil()),
                 texture: None,
-                stage_zero_bound: false,
+                stages: Default::default(),
             },
             rules,
         )

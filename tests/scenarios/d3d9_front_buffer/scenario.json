@@ -1,0 +1,7 @@
+{
+  "gpu": true,
+  "spec": ["GFX-SWAP-1", "GFX-REC-2"],
+  "exe": "d3d9_front_buffer.exe",
+  "args": ["--headless-gpu"],
+  "seconds": 60
+}

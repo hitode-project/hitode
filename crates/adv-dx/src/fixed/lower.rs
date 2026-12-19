@@ -35,13 +35,12 @@ pub(crate) struct Layout {
     pub stencil: bool,
     /// Bound fixed texture's mip count and residency LOD.
     pub texture: Option<(u32, u32)>,
-    pub stage_zero_bound: bool,
+    pub stages: Stages,
 }
 
 pub(crate) struct Lowered {
     pub state: DrawState,
     pub program: ProgramKey,
-    pub stage_zero: [u32; 4],
     /// Bias, slope, color-key mask, and raster-rule flags.
     pub raster_parameters: [u32; 4],
 }
@@ -54,7 +53,6 @@ pub(crate) struct ProgramKey {
 pub(crate) enum LowerError {
     InvalidValue,
     EmptyScissor,
-    TextureOperation,
     TextureArgument,
     TooManyLights,
 }
@@ -133,67 +131,163 @@ fn rgba(argb: u32) -> u32 {
     (argb & 0xff00_ff00) | ((argb >> 16) & 0xff) | ((argb & 0xff) << 16)
 }
 
-fn stage_enabled(stage: &StateMap, has_texture: bool, rules: Rules) -> bool {
-    rules.texture_op(stage[&Stage::ColorOp]) != 1
-        && (has_texture || stage[&Stage::ColorArg1] & 0xf != 2)
+/// A channel of the active texture cascade. Unused arguments do not
+/// participate in validation, shader selection or recording identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Channel {
+    op: u32,
+    a: u32,
+    b: u32,
 }
-
-pub(crate) fn second_stage(
-    f: &State,
-    has_texture: [bool; 2],
-    rules: Rules,
-) -> Result<Option<[u32; 4]>, LowerError> {
-    let s = &f.stage_slots[1];
-    if !stage_enabled(&f.stage, has_texture[0], rules) || !stage_enabled(s, has_texture[1], rules) {
-        return Ok(None);
+impl Channel {
+    fn new(op: u32, a: u32, b: u32) -> Self {
+        Self {
+            op,
+            a: if matches!(op, 1 | 3) { 0 } else { a },
+            b: if matches!(op, 1 | 2) { 0 } else { b },
+        }
     }
-    // Diffuse, current, texture and texture factor, including argument modifiers.
-    if [
-        Stage::ColorArg1,
-        Stage::ColorArg2,
-        Stage::AlphaArg1,
-        Stage::AlphaArg2,
-    ]
-    .iter()
-    .any(|k| s[k] & 0xf > 3)
-    {
-        return Err(LowerError::TextureArgument);
+
+    fn samples(self) -> bool {
+        self.op == 13 || self.a & 15 == 2 || self.b & 15 == 2
     }
-    Ok(Some([
-        rules.texture_op(s[&Stage::ColorOp]),
-        s[&Stage::ColorArg1] | s[&Stage::ColorArg2] << 8,
-        rules.texture_op(s[&Stage::AlphaOp])
-            | s[&Stage::AlphaArg1] << 8
-            | s[&Stage::AlphaArg2] << 16,
-        s[&Stage::CoordinateIndex],
-    ]))
+
+    fn packed(self) -> u32 {
+        self.a | self.b << 8
+    }
 }
 
-fn compact_stage_ops(f: &State, rules: Rules) -> Option<(TextureOp, TextureOp)> {
-    Some((
-        combine(
-            rules.texture_op(f.stage[&Stage::ColorOp]),
-            f.stage[&Stage::ColorArg1],
-            f.stage[&Stage::ColorArg2],
-        )?,
-        combine(
-            rules.texture_op(f.stage[&Stage::AlphaOp]),
-            f.stage[&Stage::AlphaArg1],
-            f.stage[&Stage::AlphaArg2],
-        )?,
-    ))
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Combiner {
+    color: Channel,
+    alpha: Channel,
 }
 
-fn combine(op: u32, arg1: u32, arg2: u32) -> Option<TextureOp> {
-    let arg = |v| match v {
-        0 | 1 | 3..=0x3f => Some(TextureOp::Color),
-        2 => Some(TextureOp::Texture),
-        _ => None,
+impl Combiner {
+    fn active(s: &StateMap, bound: bool) -> Option<Self> {
+        if s[&Stage::ColorOp] == 1 || (!bound && s[&Stage::ColorArg1] & 15 == 2) {
+            return None;
+        }
+        Some(Self {
+            color: Channel::new(
+                s[&Stage::ColorOp],
+                s[&Stage::ColorArg1],
+                s[&Stage::ColorArg2],
+            ),
+            alpha: Channel::new(
+                s[&Stage::AlphaOp],
+                s[&Stage::AlphaArg1],
+                s[&Stage::AlphaArg2],
+            ),
+        })
+    }
+
+    fn samples(self) -> bool {
+        self.color.samples() || self.alpha.samples()
+    }
+}
+
+/// The two-stage path shared by Direct3D 8 and 9. The register file stays
+/// intact for getters and state blocks, including stages beyond the first DISABLE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Stages {
+    first: Option<Combiner>,
+    second: Option<(Combiner, u32)>,
+}
+
+impl Stages {
+    pub(crate) fn resolve(f: &State, bound: [bool; 2]) -> Self {
+        let first = Combiner::active(&f.stage, bound[0]);
+        let s = &f.stage_slots[1];
+        let second = first.and_then(|_| Combiner::active(s, bound[1])).map(|c| {
+            (
+                c,
+                if c.samples() {
+                    s[&Stage::CoordinateIndex]
+                } else {
+                    0
+                },
+            )
+        });
+        Self { first, second }
+    }
+
+    pub(crate) fn validate(self) -> Result<(), LowerError> {
+        if let Some((c, _)) = self.second
+            && [c.color, c.alpha]
+                .iter()
+                .any(|v| v.a & 15 > 3 || v.b & 15 > 3)
+        {
+            return Err(LowerError::TextureArgument);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn samples(self, slot: usize) -> bool {
+        match slot {
+            0 => self.first.is_some_and(Combiner::samples),
+            1 => self.second.is_some_and(|(c, _)| c.samples()),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn sample_mask(self) -> u32 {
+        u32::from(self.samples(0)) | (u32::from(self.samples(1)) << 1)
+    }
+
+    pub(crate) fn first(self) -> [u32; 4] {
+        self.first.map_or([1, 0, 1, 0], |c| {
+            [c.color.op, c.color.packed(), c.alpha.op, c.alpha.packed()]
+        })
+    }
+
+    pub(crate) fn second(self) -> Option<[u32; 4]> {
+        self.second.map(|(c, coord)| {
+            [
+                c.color.op,
+                c.color.packed(),
+                c.alpha.op | c.alpha.packed() << 8,
+                coord,
+            ]
+        })
+    }
+
+    fn compact(self) -> Option<(TextureOp, TextureOp)> {
+        let Some(c) = self.first else {
+            return Some((TextureOp::Color, TextureOp::Color));
+        };
+        Some((combine(c.color)?, combine(c.alpha)?))
+    }
+
+    fn needs_arguments(self) -> bool {
+        self.compact().is_none()
+            || self
+                .second
+                .is_some_and(|(c, _)| [c.color, c.alpha].iter().any(|v| v.a > 2 || v.b > 2))
+    }
+}
+
+fn combine(
+    Channel {
+        op,
+        a: arg1,
+        b: arg2,
+    }: Channel,
+) -> Option<TextureOp> {
+    if arg1 > 2 || arg2 > 2 {
+        return None;
+    }
+    let arg = |v| {
+        if v == 2 {
+            TextureOp::Texture
+        } else {
+            TextureOp::Color
+        }
     };
     Some(match op {
         1 => TextureOp::Color,
-        2 => arg(arg1)?,
-        3 => arg(arg2)?,
+        2 => arg(arg1),
+        3 => arg(arg2),
         4..=7 if (arg1 == 2) != (arg2 == 2) => match op {
             4 => TextureOp::Multiply,
             5 => TextureOp::Multiply2x,
@@ -201,25 +295,14 @@ fn combine(op: u32, arg1: u32, arg2: u32) -> Option<TextureOp> {
             _ => TextureOp::Add,
         },
         10 if arg1 <= 1 && arg2 == 2 => TextureOp::Subtract,
-        _ if arg1 > 2 || arg2 > 2 => TextureOp::Color,
         _ => return None,
     })
 }
 
 pub(crate) const STAGE_ARGUMENTS: u32 = 1 << 3;
 
-pub(crate) fn features(f: &State, transformed: Option<bool>, rules: Rules) -> u32 {
-    let stage_arguments = [
-        Stage::ColorArg1,
-        Stage::ColorArg2,
-        Stage::AlphaArg1,
-        Stage::AlphaArg2,
-    ]
-    .iter()
-    .any(|k| {
-        f.stage[k] > 2
-            || (rules.texture_op(f.stage_slots[1][&Stage::ColorOp]) != 1 && f.stage_slots[1][k] > 2)
-    }) || compact_stage_ops(f, rules).is_none();
+pub(crate) fn features(f: &State, transformed: Option<bool>, rules: Rules, stages: Stages) -> u32 {
+    let stage_arguments = stages.needs_arguments();
     u32::from(transformed == Some(false) && f.render[&Render::Lighting] != 0)
         | (u32::from(f.render[&Render::SpecularEnable] != 0) << 1)
         | (u32::from(f.render[&Render::ShadeMode] == 1) << 2)
@@ -279,6 +362,7 @@ pub(crate) fn lower(f: &State, layout: &Layout, rules: Rules) -> Result<Lowered,
         f,
         layout.vertex.as_ref().map(VertexProgram::transformed),
         rules,
+        layout.stages,
     );
     let mut state = DrawState::new(layout.extent.0, layout.extent.1);
     state.last_pixel = rules
@@ -407,9 +491,9 @@ pub(crate) fn lower(f: &State, layout: &Layout, rules: Rules) -> Result<Lowered,
         lod.max(f.sampler[&Sampler::MaxMipLevel])
     };
     state.sampler.first_level = first.min(mip_levels - 1);
-    if layout.texture.is_some() && features & STAGE_ARGUMENTS == 0 {
-        (state.texture_op, state.alpha_texture_op) =
-            compact_stage_ops(f, rules).ok_or(LowerError::TextureOperation)?;
+    if let Some((color, alpha)) = layout.stages.compact() {
+        state.texture_op = color;
+        state.alpha_texture_op = alpha;
     }
     Ok(Lowered {
         state,
@@ -417,16 +501,6 @@ pub(crate) fn lower(f: &State, layout: &Layout, rules: Rules) -> Result<Lowered,
             features,
             vertex: layout.vertex,
         },
-        stage_zero: [
-            if stage_enabled(&f.stage, layout.stage_zero_bound, rules) {
-                rules.texture_op(f.stage[&Stage::ColorOp])
-            } else {
-                1
-            },
-            f.stage[&Stage::ColorArg1] | f.stage[&Stage::ColorArg2] << 8,
-            rules.texture_op(f.stage[&Stage::AlphaOp]),
-            f.stage[&Stage::AlphaArg1] | f.stage[&Stage::AlphaArg2] << 8,
-        ],
         raster_parameters: [
             if let Some(scale) = rules.zbias_scale {
                 (-(f.render[&Render::ZBias] as i32 as f32) * scale).to_bits()

@@ -157,10 +157,9 @@ pub(super) fn flush_bound(
         return then(env);
     }
     let mut to_flush = Vec::new();
-    {
-        let hot = d.hot.borrow();
-        let bound = std::iter::once(hot.texture).chain(hot.shaders.textures[1..].iter().copied());
-        for tex_id in bound.flatten() {
+    // Draw preparation owns shader validation and reports its failure.
+    if let Ok(mask) = programmable::sample_mask(env, &d.hot.borrow()) {
+        for (_, tex_id) in d.hot.borrow().sampled_textures(mask) {
             if !to_flush.contains(&tex_id)
                 && matches!(
                     com(env).get_identity(&env.sys.objects, tex_id),

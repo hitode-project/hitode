@@ -131,6 +131,7 @@ impl Block {
         let values = State {
             key: Default::default(),
             draw_key: Default::default(),
+            stages: Default::default(),
             class_keys: Default::default(),
             lights_key: Default::default(),
             fvf: source.fvf,

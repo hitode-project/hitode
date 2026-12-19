@@ -407,8 +407,9 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
         bottom: 2,
     });
     let readonly = f.m.sys.vm.alloc(&mut f.m.cpu, 4096, Prot::READ).unwrap();
+    let plain = f.surface(16, 12, 22, 0);
     for (src, sr, dst, dr, filter, error) in [
-        (source, from, f.back, scaled, 1, UNAVAILABLE),
+        (source, from, plain, scaled, 1, UNAVAILABLE),
         (source, 0, source, 0, 0, UNAVAILABLE),
         (source, invalid, f.back, from, 0, INVALID),
         (source, 0, f.back, from, 3, INVALID),
@@ -422,6 +423,7 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
         assert_eq!(f.finish(result), error);
         assert_eq!(f.submissions(), submitted);
     }
+    assert_eq!(release(&mut env(&mut f.m), plain), 0);
     let result = f.call("IDirect3DSurface9::LockRect", &[source, readonly, 0, 0]);
     assert_eq!(f.finish(result), INVALID);
     assert!(
@@ -699,8 +701,9 @@ fn linear_full_source_scaling_matches_native_rgba_and_ignores_guest_draw_state()
     assert_eq!(release(&mut env(&mut f.m), destination), 0);
 }
 
+// spec: GFX-COPY-1
 #[test]
-fn linear_scaling_handles_single_texel_axes_and_rejects_unsupported_profiles() {
+fn scaling_handles_single_texel_axes_and_filters_cropped_sources() {
     let mut f = Fixture::new();
     // Axis positions independently inferred from the 4 -> 6 and 4 -> 3 native
     // color ramps above. Combine them to exercise mixed scaling without a
@@ -783,32 +786,60 @@ fn linear_scaling_handles_single_texel_axes_and_rejects_unsupported_profiles() {
     }
     let source = f.surface(4, 4, 21, 0);
     let plain = f.surface(3, 3, 21, 0);
-    let cropped = f.packet(RECT {
-        left: 1,
-        top: 1,
-        right: 3,
-        bottom: 3,
-    });
+
     let to = f.packet(RECT {
         left: 1,
         top: 1,
-        right: 4,
-        bottom: 4,
+        right: 5,
+        bottom: 5,
     });
-    let submitted = f.submissions();
-    for (src_rect, dst, dst_rect, filter) in [
-        (0, destination, to, 0),
-        (0, destination, to, 1),
-        (cropped, destination, to, 2),
-        (0, plain, 0, 2),
-    ] {
-        let result = f.call(
-            "IDirect3DDevice9::StretchRect",
-            &[f.device, source, src_rect, dst, dst_rect, filter],
-        );
-        assert_eq!(f.finish(result), UNAVAILABLE);
-        assert_eq!(f.submissions(), submitted);
+    // Moving the same two columns to the texture edge must not shift the filter.
+    for left in [1, 0] {
+        let cropped = f.packet(RECT {
+            left,
+            top: 1,
+            right: left + 2,
+            bottom: 3,
+        });
+        let locked = f.lock(source, 0, 0);
+        let mut input = [0xff000000u32; 16];
+        for i in [4 + left as usize, 8 + left as usize] {
+            input[i] = 0xffff0000;
+            input[i + 1] = 0xff00ff00;
+        }
+        f.m.cpu
+            .write(locked.pBits, bytemuck::cast_slice(&input))
+            .unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[source]);
+        for filter in [0, 1, 2] {
+            f.okay(
+                "IDirect3DDevice9::StretchRect",
+                &[f.device, source, cropped, destination, to, filter],
+            );
+            let pixels = f.pixels(&destination_target.image);
+            let greens = if filter == 2 {
+                [0, 85, 170, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for y in 1..5 {
+                for (x, green) in greens.into_iter().enumerate() {
+                    let offset = (y * 8 + x + 1) * 4;
+                    assert_eq!(pixels[offset], 0);
+                    assert!(pixels[offset + 1].abs_diff(green) <= 1);
+                    assert!(pixels[offset + 2].abs_diff(255 - green) <= 1);
+                    assert_eq!(pixels[offset + 3], 255);
+                }
+            }
+        }
     }
+    let submitted = f.submissions();
+    let result = f.call(
+        "IDirect3DDevice9::StretchRect",
+        &[f.device, source, 0, plain, 0, 2],
+    );
+    assert_eq!(f.finish(result), UNAVAILABLE);
+    assert_eq!(f.submissions(), submitted);
     assert!(
         f.m.ext
             .get::<ApiDiagnostics>()
@@ -835,6 +866,56 @@ fn linear_scaling_handles_single_texel_axes_and_rejects_unsupported_profiles() {
     assert_eq!(release(&mut env(&mut f.m), source), 0);
     assert_eq!(release(&mut env(&mut f.m), plain), 0);
     assert_eq!(release(&mut env(&mut f.m), destination), 0);
+}
+
+// spec: GFX-CAP-1, GFX-COPY-4
+#[test]
+fn each_color_format_probe_matches_default_pool_creation() {
+    use crate::d3d9::format::{DXT1, DXT2, DXT3, DXT4, DXT5, L8};
+    let mut f = Fixture::new();
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let out = f.packet(0u32);
+    let d = f.device;
+    // Compare independent COM calls, including a depth and an unsupported
+    // color format. The expected answer may depend on the backend.
+    for format in [
+        21, 22, 23, 26, 28, L8, DXT1, DXT2, DXT3, DXT4, DXT5, 75, 113,
+    ] {
+        for (kind, usage) in [(1, 0), (1, 1), (3, 0), (3, 1), (3, 0x200)] {
+            let query = f.call(
+                "IDirect3D9::CheckDeviceFormat",
+                &[f.factory, 0, 1, 22, usage, kind, format],
+            );
+            let advertised = f.finish(query);
+            let create = match (kind, usage) {
+                (1, 0) => f.call(
+                    "IDirect3DDevice9::CreateOffscreenPlainSurface",
+                    &[d, 4, 4, format, 0, out, 0],
+                ),
+                (1, 1) => f.call(
+                    "IDirect3DDevice9::CreateRenderTarget",
+                    &[d, 4, 4, format, 0, 0, 0, out, 0],
+                ),
+                _ => f.call(
+                    "IDirect3DDevice9::CreateTexture",
+                    &[d, 4, 4, 1, usage, format, 0, out, 0],
+                ),
+            };
+            let created = f.finish(create);
+            assert_eq!(
+                created, advertised,
+                "format={format} kind={kind} usage={usage}"
+            );
+            let resource = f.m.cpu.read_u32(out).unwrap();
+            assert_eq!(resource != 0, created == 0);
+            if created == 0 {
+                assert_eq!(release(&mut env(&mut f.m), resource), 0);
+            }
+        }
+    }
 }
 
 // spec: GFX-CAP-1

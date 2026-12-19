@@ -195,6 +195,14 @@ fn base_retained_bytes(p: &key::Prepared, program: &adv_device::gpu::Programmabl
         + hazards
 }
 
+/// The fast key describes at most one sampled image, in slot zero.
+/// Bindings outside the effective fixed cascade stay invisible to it.
+pub(super) fn eligible(hot: &HotDevice) -> bool {
+    hot.shaders.vertex.is_none()
+        && hot.shaders.pixel.is_none()
+        && !(hot.shaders.textures[1].is_some() && hot.stages().samples(1))
+}
+
 pub(super) fn input(
     env: &mut Env<'_>,
     pointer: u32,
@@ -219,11 +227,7 @@ pub(super) fn input(
         return None;
     }
     let hot = d.hot.borrow();
-    if !hot.scene
-        || hot.shaders.vertex.is_some()
-        || hot.shaders.pixel.is_some()
-        || hot.shaders.textures.iter().any(Option::is_some)
-    {
+    if !hot.scene || !eligible(&hot) {
         return None;
     }
     let (stride, address, available) = match mode {
@@ -252,7 +256,7 @@ pub(super) fn input(
     if stride == 0 || stride > 2048 || !stride.is_multiple_of(4) {
         return None;
     }
-    let texture = if let Some(id) = hot.texture {
+    let texture = if let Some(id) = hot.texture.filter(|_| hot.stages().samples(0)) {
         let Payload::Resource(resource) = com(env).get_identity(&env.sys.objects, id)? else {
             return None;
         };

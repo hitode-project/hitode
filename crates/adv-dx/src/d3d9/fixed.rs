@@ -277,11 +277,21 @@ pub(super) fn get_fvf(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u3
 }
 #[win32(d3d9,name="IDirect3DDevice9::SetRenderState",level=state)]
 pub(super) fn set_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, value: u32) -> u32 {
-    update_fixed(
+    let result = update_fixed(
         env,
         this.addr(),
         state_map::render(Dialect::D3D9, state, value),
-    )
+    );
+    if result == UNAVAILABLE
+        && matches!(state, 8 | 9 | 26 | 128..=135 | 151 | 167 | 184 | 198..=205)
+    {
+        adv_abi::warn_unavailable(
+            env,
+            "IDirect3DDevice9::SetRenderState",
+            &format!("unsupported render state; State={state:#x}; Value={value:#x}"),
+        );
+    }
+    result
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderState",level=implement)]
 fn get_render(env: &mut Env<'_>, this: GuestPtr<()>, state: i32, output: GuestPtr<u32>) -> u32 {
@@ -302,11 +312,21 @@ pub(super) fn set_stage(
     kind: i32,
     value: u32,
 ) -> u32 {
-    update_fixed(
+    let result = update_fixed(
         env,
         this.addr(),
         state_map::stage(Dialect::D3D9, stage, kind, value),
-    )
+    );
+    if result == UNAVAILABLE && matches!(kind, 1..=6 | 11 | 24) {
+        adv_abi::warn_unavailable(
+            env,
+            "IDirect3DDevice9::SetTextureStageState",
+            &format!(
+                "unsupported texture stage state; Stage={stage:#x}; Type={kind:#x}; Value={value:#x}"
+            ),
+        );
+    }
+    result
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetTextureStageState",level=implement)]
 fn get_stage(
@@ -561,9 +581,9 @@ pub(super) fn prepare_state(
     } else {
         target
     };
-    let (image, lod) = if hot.shaders.pixel.is_some() {
-        (None, 0)
-    } else if let Some(id) = hot.texture {
+    let stages = hot.stages();
+    stages.validate()?;
+    let (image, lod) = if let Some(id) = hot.texture.filter(|_| stages.samples(0)) {
         let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
             return Err(rejected(
                 INVALID,
@@ -601,7 +621,7 @@ pub(super) fn prepare_state(
             && f.render[&core_fixed::Render::StencilEnable] != 0
             && super::depth::has_stencil(env, pointer),
         texture: image.as_ref().map(|image| (image.mip_levels(), lod)),
-        stage_zero_bound: hot.texture.is_some(),
+        stages,
     };
     let lowered = core_fixed::lower(f, &layout, state_map::rules(&hot))?;
     Ok((target, image, lowered))
@@ -624,7 +644,6 @@ impl From<core_fixed::LowerError> for Rejected {
         match error {
             InvalidValue => INVALID.into(),
             EmptyScissor => rejected(INVALID, "scissor rectangle is empty outside render target"),
-            TextureOperation => UNAVAILABLE.into(),
             TextureArgument => rejected(
                 UNAVAILABLE,
                 "texture stage 1 argument source is unavailable",
@@ -756,10 +775,6 @@ pub(super) fn multiply_transform_cached(
     f.state_mut()
         .apply(Setting::MultiplyTransform(slot, matrix))
         .changed
-}
-
-pub(super) fn second_stage(f: &Fixed, textures: [bool; 2]) -> Result<Option<[u32; 4]>, Rejected> {
-    core_fixed::second_stage(f, textures, state_map::RULES).map_err(Into::into)
 }
 
 #[cfg(test)]

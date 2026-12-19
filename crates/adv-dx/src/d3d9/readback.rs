@@ -66,16 +66,9 @@ pub(super) fn create_offscreen(
     if device(env, this.addr()).is_none() {
         return Outcome::Return(INVALID);
     }
-    if !matches!(pool, 0 | 2 | 3)
-        || format::bytes(format).is_none()
-        || format == format::L8
-        || (pool == 0 && format == 28)
-        || !shared.is_null()
-    {
-        let reason = if format::bytes(format).is_none() || format == format::L8 {
+    if !matches!(pool, 0 | 2 | 3) || !format::cpu_surface(format) || !shared.is_null() {
+        let reason = if !format::cpu_surface(format) {
             "pixel format is unsupported (supported: 21/22/23/26/28; DEFAULT: 21/22/23/26)"
-        } else if pool == 0 && format == 28 {
-            "DEFAULT offscreen GPU surfaces support formats 21/22/23/26"
         } else {
             "pool or shared-handle combination is unsupported (supported: DEFAULT/SYSTEMMEM/SCRATCH)"
         };
@@ -94,19 +87,25 @@ pub(super) fn create_offscreen(
     // converted at lock/unlock.
     // SYSTEMMEM/SCRATCH remain CPU storage without a parallel GPU copy.
     let (surface, initial_target) = if pool == 0 {
-        let target = match env.ext.get::<State>().gpu.as_ref() {
-            Some(gpu) => match gpu.target(width, height, false) {
-                Ok(target) => target.with_alpha_mode(targets::alpha_mode(format)),
-                Err(error) => return gpu_error(error),
-            },
-            None => {
-                adv_abi::warn_unavailable(
-                    env,
-                    "IDirect3DDevice9::CreateOffscreenPlainSurface",
-                    "DEFAULT offscreen surface requires the shared GPU backend",
-                );
-                return Outcome::Return(UNAVAILABLE);
-            }
+        let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
+            adv_abi::warn_unavailable(
+                env,
+                "IDirect3DDevice9::CreateOffscreenPlainSurface",
+                "DEFAULT offscreen surface requires the shared GPU backend",
+            );
+            return Outcome::Return(UNAVAILABLE);
+        };
+        let Some(storage) = format::storage(gpu, format, format::Usage::Plain) else {
+            adv_abi::warn_unavailable(
+                env,
+                "IDirect3DDevice9::CreateOffscreenPlainSurface",
+                &format!("DEFAULT offscreen GPU surface format={format} is unavailable"),
+            );
+            return Outcome::Return(UNAVAILABLE);
+        };
+        let target = match storage.allocate(gpu, width, height, 1) {
+            Ok(target) => target,
+            Err(error) => return gpu_error(error),
         };
         let provider = env.ext.get::<State>().provider;
         match (provider.insert)(env.ext, target.clone()) {
@@ -1355,7 +1354,8 @@ fn read_front(
     let Some(d) = device(env, this.addr()) else {
         return Outcome::Return(INVALID);
     };
-    let front_surface = d.front.or(d.flip_front).unwrap_or(d.surface);
+    let submitted = d.frame.submitted;
+    let initial = d.surface;
     if let Some(back) = d.back_buffer {
         recording::trace::readback(env, back);
     }
@@ -1380,10 +1380,17 @@ fn read_front(
         return Outcome::Return(INVALID);
     };
     let provider = env.ext.get::<State>().provider;
-    let Some(image) =
-        (provider.gpu_access)(env, front_surface, None, Access::Read).map(|t| t.image)
-    else {
-        return Outcome::Return(INVALID);
+    let image = if let Some(id) = submitted {
+        match (provider.front_image)(env.ext, id) {
+            Ok(image) => image,
+            Err(error) => return gpu_error(Error::Device(error)),
+        }
+    } else {
+        // Before the first Present there is no published swap image to resolve.
+        let Some(target) = (provider.gpu_access)(env, initial, None, Access::Read) else {
+            return Outcome::Return(INVALID);
+        };
+        target.image
     };
     if (dst_width, dst_height) != (image.width(), image.height()) {
         let (display_w, display_h, _) = (provider.display)(env.ext);

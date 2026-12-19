@@ -141,6 +141,10 @@ fn stage_sampler(dialect: Dialect, kind: i32) -> Option<i32> {
     })
 }
 
+// D3DTEXOPCAPS uses one bit per D3DTOP, starting with DISABLE at bit zero.
+pub(in crate::d3d9) const TEXTURE_OPERATIONS: u32 = 0x7f | (1 << 9) | (1 << 11) | (1 << 12);
+pub(in crate::d3d9) const BLEND_STAGES: u32 = 2;
+
 pub(in crate::d3d9) fn stage(
     dialect: Dialect,
     stage: u32,
@@ -153,75 +157,51 @@ pub(in crate::d3d9) fn stage(
     if let Some(kind) = stage_sampler(dialect, kind) {
         return sampler(stage, kind, value);
     }
-    if matches!(kind, 7..=10 | 22 | 23) {
-        return Ok(Setting::StageRegister(
-            stage as usize,
-            Stage::from_raw(kind).unwrap(),
-            value,
-        ));
-    }
-    if stage != 0 {
-        // Stage one combines like stage zero; later stages stay disabled.
-        // Arguments are stored for Get and state blocks and checked at draw.
-        let valid = match kind {
-            1 | 4 => match value {
-                1 => true,
-                2..=7 | 10 | 12 | 13 if stage == 1 => true,
-                2..=26 => return Err(UNAVAILABLE),
-                _ => false,
-            },
-            2 | 3 | 5 | 6 => value & !0x3f == 0 && value & 0xf <= 6,
-            11 => match (value & 0xffff, value >> 16) {
-                (0..=7, 0) => true,
-                (0..=7, 1..=4) => return Err(UNAVAILABLE),
-                _ => false,
-            },
-            _ => return Err(UNAVAILABLE),
-        };
-        if !valid {
-            return Err(INVALID);
-        }
-        return Ok(Setting::StageRegister(
-            stage as usize,
-            Stage::from_raw(kind).unwrap(),
-            value,
-        ));
-    }
-    // Legal SDK operations and arguments this stage does not combine are
-    // unavailable rather than invalid, so callers see them reported.
-    let valid = match kind {
-        1 | 4 => match value {
-            1..=7 | 10 | 12 | 13 => true,
-            8..=26 => return Err(UNAVAILABLE),
-            _ => false,
-        },
-        2 | 3 | 5 | 6 => match (value & !0x3f, value & 0xf) {
-            (0, 0..=3) => true,
-            (0, 4..=6) => return Err(UNAVAILABLE),
-            _ => false,
-        },
-        11 => {
-            // Up to eight FVF coordinate sets and the SDK's four automatic
-            // generation modes are legal; this decoder supplies set zero only.
-            if value & 0xffff > 7 || value >> 16 > 4 {
-                false
-            } else if value != 0 {
+    let bump = matches!(kind, 7..=10 | 22 | 23);
+    match kind {
+        1 | 4 => {
+            if !(1..=26).contains(&value) {
+                return Err(INVALID);
+            }
+            if TEXTURE_OPERATIONS & (1 << (value - 1)) == 0 || (stage >= BLEND_STAGES && value != 1)
+            {
                 return Err(UNAVAILABLE);
-            } else {
-                true
             }
         }
-        24 => match value {
-            0 => true,
+        2 | 3 | 5 | 6 => {
+            let source = value & 0xf;
+            if value & !0x3f != 0 || source > 6 {
+                return Err(INVALID);
+            }
+            // Later stages store all legal arguments. Validate only those
+            // selected by an active operation when the cascade is resolved.
+            if stage == 0 && source > 3 {
+                return Err(UNAVAILABLE);
+            }
+        }
+        11 => {
+            let (index, generation) = (value & 0xffff, value >> 16);
+            if index > 7 || generation > 4 {
+                return Err(INVALID);
+            }
+            if generation != 0 || (stage == 0 && index != 0) {
+                return Err(UNAVAILABLE);
+            }
+        }
+        24 if stage == 0 => match value {
+            0 => (),
             1..=4 | 256..=260 => return Err(UNAVAILABLE),
-            _ => false,
+            _ => return Err(INVALID),
         },
+        _ if bump => (),
         _ => return Err(UNAVAILABLE),
-    };
-    if !valid {
-        return Err(INVALID);
     }
-    Ok(Setting::Stage(Stage::from_raw(kind).unwrap(), value))
+    let slot = Stage::from_raw(kind).unwrap();
+    Ok(if stage == 0 && !bump {
+        Setting::Stage(slot, value)
+    } else {
+        Setting::StageRegister(stage as usize, slot, value)
+    })
 }
 
 pub(super) fn sampler(sampler: u32, kind: i32, value: u32) -> Result<Setting, u32> {

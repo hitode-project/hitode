@@ -15,7 +15,7 @@ mod vertex;
 pub(crate) use block::{Block, Members};
 pub(crate) use defaults::{defaults, material};
 pub(crate) use lower::{
-    Layout, LowerError, Lowered, Rules, STAGE_ARGUMENTS, features, lower, second_stage,
+    Layout, LowerError, Lowered, Rules, STAGE_ARGUMENTS, Stages, features, lower,
 };
 pub(crate) use registers::{Render, Sampler, Stage, StateMap};
 pub(crate) use vertex::{HELPERS, Input, VertexProgram, inputs};
@@ -125,7 +125,8 @@ pub(crate) enum Transform {
 #[derive(Clone)]
 pub(crate) struct State {
     key: Cell<Option<u128>>,
-    draw_key: Cell<Option<u128>>,
+    draw_key: Cell<Option<(Option<[bool; 2]>, u128)>>,
+    stages: Cell<Option<([bool; 2], Stages)>>,
     class_keys: [Cell<Option<u128>>; 7],
     lights_key: Cell<Option<u128>>,
     pub(crate) fvf: u32,
@@ -230,6 +231,7 @@ impl State {
         Self {
             key: Cell::new(None),
             draw_key: Cell::new(None),
+            stages: Cell::new(None),
             class_keys: Default::default(),
             lights_key: Cell::new(None),
             fvf: 0,
@@ -271,28 +273,42 @@ impl State {
         key
     }
 
+    pub(crate) fn stages(&self, bound: [bool; 2]) -> Stages {
+        if let Some((last, stages)) = self.stages.get()
+            && last == bound
+        {
+            return stages;
+        }
+        let stages = Stages::resolve(self, bound);
+        self.stages.set(Some((bound, stages)));
+        stages
+    }
+
     /// Draw-affecting fixed-state identity. When fixed-function lighting is
     /// disabled, material and light registers cannot affect output pixels and
     /// are excluded so unlit draws stay stable across unrelated lighting edits.
-    pub(crate) fn draw_key(&self) -> u128 {
-        if let Some(key) = self.draw_key.get() {
+    pub(crate) fn draw_key(&self, bound: Option<[bool; 2]>) -> u128 {
+        if let Some((last, key)) = self.draw_key.get()
+            && last == bound
+        {
             return key;
         }
         let key = hash((
             self.fvf,
             self.draw_class_0_key(),
-            self.class_key(1),
+            // Pixel shaders capture their bump registers with shader constants.
+            bound.map(|b| self.stages(b)),
             self.class_key(2),
             self.class_key(3),
             self.class_key(4),
             self.class_key(5),
             self.class_key(6),
         ));
-        self.draw_key.set(Some(key));
+        self.draw_key.set(Some((bound, key)));
         key
     }
 
-    pub(crate) fn draw_class_0_key(&self) -> u128 {
+    fn draw_class_0_key(&self) -> u128 {
         if self.lighting_enabled() {
             self.class_key(0)
         } else {
@@ -316,6 +332,7 @@ impl State {
     pub(crate) fn invalidate_key(&mut self) {
         self.key.set(None);
         self.draw_key.set(None);
+        self.stages.set(None);
         for key in &self.class_keys {
             key.set(None);
         }
@@ -325,6 +342,9 @@ impl State {
     pub(crate) fn invalidate_classes(&mut self, classes: u16, lights: bool) {
         self.key.set(None);
         self.draw_key.set(None);
+        if classes & (1 << 1) != 0 {
+            self.stages.set(None);
+        }
         for (class, key) in self.class_keys.iter().enumerate() {
             if classes & (1 << class) != 0 {
                 key.set(None);
@@ -468,6 +488,9 @@ impl State {
                 self.draw_key.set(None);
             }
             let class = slot.class();
+            if class == 1 {
+                self.stages.set(None);
+            }
             if class < self.class_keys.len() {
                 self.class_keys[class].set(None);
             }
