@@ -105,6 +105,9 @@
     {#if phone}{@render playback()}{/if}
     <section class="sec" aria-labelledby="g-lib">
       <h2 id="g-lib">{t("游戏库")}</h2>
+      <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
+        {t("封面刮削")}<span class="style-name">VNDB</span><Icon name="chevron-right" />
+      </button>
       <div class="row">
         <span class="t">{t("导入时自动搜索 VNDB")}</span>
         <SettingsSwitch {touch} label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />

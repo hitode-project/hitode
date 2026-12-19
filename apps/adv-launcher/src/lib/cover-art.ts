@@ -1,0 +1,153 @@
+import { call, inTauri } from "./bridge";
+import type { Game } from "./types";
+import type { LibraryGame, Novel } from "./host";
+import { library } from "./library.svelte";
+import { previewNovels } from "./fake-import";
+import { t } from "./i18n.svelte";
+import { coverQuery, cropBox, type Crop } from "./cover-crop";
+
+export type Choice = {
+  image: NonNullable<Novel["image"]>;
+  release?: string;
+  kind: "main" | "dig" | "pkgfront" | "local" | "current";
+  title: string;
+  dims?: [number, number];
+  original?: string;
+};
+type Choices = { results: Choice[]; more: boolean };
+export type CoverDraft = { choice: Choice; box: Crop; ratio: number; mode: number; zoom: number };
+export type Candidates = { results: Novel[]; more: boolean };
+
+export async function searchNovels(query: string, page = 1): Promise<Candidates> {
+  if (!inTauri) return { results: previewNovels(query), more: false };
+  return call<Candidates>("vndb_search", { query, page }, { results: [], more: false });
+}
+
+export async function decodeImage(src: string) {
+  const image = new Image();
+  image.src = src;
+  await image.decode();
+  if (!image.naturalWidth || !image.naturalHeight || image.naturalWidth * image.naturalHeight > 48_000_000)
+    throw Error(t("图片过大或无法读取"));
+  return image;
+}
+
+const limit = 2 * 1024 * 1024;
+function render(image: HTMLImageElement, box: Crop, maxEdge: number) {
+  const w = box.w * image.naturalWidth,
+    h = box.h * image.naturalHeight;
+  const scale = Math.min(1, maxEdge / Math.max(w, h));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(w * scale));
+  canvas.height = Math.max(1, Math.round(h * scale));
+  const context = canvas.getContext("2d");
+  if (!context) throw Error(t("图片过大或无法读取"));
+  context.imageSmoothingQuality = "high";
+  context.drawImage(
+    image,
+    box.x * image.naturalWidth,
+    box.y * image.naturalHeight,
+    w,
+    h,
+    0,
+    0,
+    canvas.width,
+    canvas.height,
+  );
+  return canvas;
+}
+
+export async function versions(vn: Novel, page: number): Promise<Choices> {
+  if (inTauri) return call<Choices>("vndb_covers", { vn: vn.id, page }, { results: [], more: false });
+  // Render alternate layouts from the same local sample without contacting VNDB.
+  const src = vn.cover || vn.image?.thumbnail;
+  if (!src) return { results: [], more: false };
+  const image = await decodeImage(src);
+  const results: Choice[] = [16 / 9, 1, 5 / 7].map((ratio, i) => {
+    const crop = cropBox(image.naturalWidth / image.naturalHeight, ratio, 1, 0.5, 0.5);
+    const canvas = render(image, crop, 2400);
+    return {
+      image: { thumbnail: render(image, crop, 220).toDataURL("image/jpeg", 0.7), sexual: vn.image?.sexual ?? 0 },
+      original: canvas.toDataURL("image/jpeg", 0.96),
+      dims: [canvas.width, canvas.height],
+      title: vn.title,
+      kind: i === 0 ? "dig" : "pkgfront",
+      release: "preview-" + i,
+    };
+  });
+  return { results, more: false };
+}
+
+async function source(game: Pick<Game, "id" | "vndb">, choice: Choice) {
+  if (choice.original) return choice.original;
+  if (!inTauri) return choice.kind === "main" ? game.vndb?.cover || choice.image.thumbnail : choice.image.thumbnail;
+  if (choice.kind === "current") return call("cover_current", { id: game.id }, "");
+  return call(
+    "vndb_cover_source",
+    { vn: game.vndb?.id, release: choice.release ?? null, thumbnail: choice.image.thumbnail },
+    "",
+  );
+}
+
+async function encode(game: Pick<Game, "id" | "vndb">, choice: Choice, box: Crop) {
+  const original = await source(game, choice);
+  const image = await decodeImage(original);
+  if (
+    box.w === 1 &&
+    box.h === 1 &&
+    choice.kind !== "local" &&
+    original.startsWith("data:image/") &&
+    original.length < (limit * 4) / 3
+  )
+    return original;
+  for (let size = Math.max(image.naturalWidth, image.naturalHeight); ; size = Math.floor(size * 0.75)) {
+    const canvas = render(image, box, size);
+    const data = canvas.toDataURL("image/png");
+    if (data !== "data:," && data.length < (limit * 4) / 3) return data;
+    const jpg = canvas.toDataURL("image/jpeg", 0.95);
+    if (jpg !== "data:," && jpg.length < (limit * 4) / 3) return jpg;
+    if (size < 800) throw Error(t("图片过大或无法读取"));
+  }
+}
+
+export async function prepareCover(vndb: Novel, draft: CoverDraft) {
+  const data = await encode({ id: "", vndb }, draft.choice, draft.box);
+  return { data, adult: draft.choice.image.sexual >= 1 };
+}
+
+export async function changeCover(game: Game, choice: Choice | null, box: Crop) {
+  if (!choice && game.vndb?.image && !game.vndb.cover && inTauri) return refreshCover(game, true);
+  const data = choice ? await encode(game, choice, box) : null;
+  const adult = (choice?.image.sexual ?? 0) >= 1;
+  if (inTauri) {
+    const result = await call<LibraryGame | null>("cover_set", { id: game.id, data, adult }, null);
+    if (!result) throw Error(t("保存失败"));
+    library.put(result);
+  } else {
+    game.customCover = data;
+    game.coverUrl = data ?? game.vndb?.cover ?? game.vndb?.image?.thumbnail;
+    game.nsfw ||= adult;
+  }
+  delete library.revealed[game.id];
+}
+
+export async function refreshCover(game: Game, replace: boolean) {
+  if (!game.vndb) return;
+  if (inTauri) {
+    const entry = await call<LibraryGame | null>(
+      "vndb_refresh_cover",
+      { id: game.id, vn: coverQuery(game), replace },
+      null,
+    );
+    if (!entry) throw Error(t("保存失败"));
+    library.put(entry);
+  } else {
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const src = game.vndb.cover || game.vndb.image?.thumbnail;
+    if (!src) throw Error(t("没有可用封面"));
+    await decodeImage(src);
+    game.customCover = null;
+    game.coverUrl = src;
+  }
+  delete library.revealed[game.id];
+}

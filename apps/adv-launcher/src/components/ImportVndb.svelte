@@ -2,13 +2,15 @@
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
-  import { call, inTauri } from "../lib/bridge";
+  import { inTauri } from "../lib/bridge";
   import type { Novel } from "../lib/host";
   import type { ImportPick } from "../lib/import-flow.svelte";
+  import { searchNovels } from "../lib/cover-art";
   import { previewNovels } from "../lib/fake-import";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import ImportOption from "./ImportOption.svelte";
+  import CoverEditor from "./CoverEditor.svelte";
   import VndbConsent from "./VndbConsent.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
@@ -23,6 +25,7 @@
   let busy = $state(false);
   let error = $state("");
   let asking = $state(false);
+  let editingCover = $state(false);
   /** Answers from an older search are dropped. */
   let request = 0;
 
@@ -42,14 +45,7 @@
 
   async function search(next = false): Promise<void> {
     const text = next ? activeQuery : query.trim();
-    if (!inTauri) {
-      results = previewNovels(text);
-      expanded = false;
-      collapsed = false;
-      searched = true;
-      return;
-    }
-    if (!text) return;
+    if (inTauri && !text) return;
     const id = ++request;
     const number = next ? page + 1 : 1;
     busy = true;
@@ -57,7 +53,7 @@
     collapsed = false;
     if (!next) expanded = false;
     try {
-      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, page: number }, null);
+      const found = await searchNovels(text, number);
       if (id !== request || !found) return;
       results = next ? [...results, ...found.results] : found.results;
       more = found.more;
@@ -106,10 +102,11 @@
       </div>
     {/if}
     {#each shown as vn (vn.id)}
+      {@const image = vn.id === pick.vndb?.id ? pick.cover?.choice.image ?? vn.image : vn.image}
       <div class="item" transition:slide={{ duration: 180 }}>
       <ImportOption name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
         <span class="thumb">
-          {#if vn.image}<img src={vn.image.thumbnail} alt="" class:blur={prefs.blurAdult && vn.image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
+          {#if image}<img src={image.thumbnail} alt="" class:blur={prefs.blurAdult && image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
         <span class="text">
           <span class="name" lang="ja">{vn.alttitle || vn.title}</span>
@@ -119,6 +116,9 @@
       </div>
     {/each}
   </div>
+  {#if pick.vndb && !pick.addedId && pick.chosenInLibrary === null}
+    <button class="quiet more select-art" disabled={pick.adding} onclick={() => editingCover = true}>{t("选择封面")}</button>
+  {/if}
   {#if collapsed && rows.length > 0}
     <button class="quiet more" onclick={() => (collapsed = false)}>{t("更换作品")}</button>
   {:else if busy}
@@ -135,6 +135,9 @@
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
+{#if editingCover && pick.vndb}
+  <CoverEditor novel={pick.vndb} draft={pick.cover} onpick={(draft) => pick.setCover(draft)} onclose={() => editingCover = false} />
+{/if}
 {#if asking}<VndbConsent onchoose={choose} />{/if}
 
 <style>
@@ -239,6 +242,7 @@
   .note.err {
     color: var(--danger);
   }
+  .select-art { color: var(--accent); background: var(--sel); padding: 7px 14px; border-radius: 20px; font-weight: 600; }
   .more {
     margin: 6px 0 0 8px;
   }

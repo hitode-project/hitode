@@ -88,6 +88,12 @@ Search and import previews use VNDB thumbnails. Linking or refreshing an entry d
 The launcher stores the image in `covers/` and its filename with the metadata in `library.json`. Refreshing preserves the independently editable display name. Existing covers stay in place until refreshed.
 Unlinking leaves the display name and game data intact and disables automatic reassociation for that entry.
 
+After selecting a VNDB work during import, use Choose cover. For an existing game use Change cover in its menu, even without a VNDB link. The picker lists distinct package fronts and digital images from the work's releases. Drag inside the frame to move it, drag an edge or corner to resize it, or use the zoom slider or a two-finger pinch. Free mode allows independent changes to width and height. Import keeps a thumbnail draft until confirmation. Changing the selected work drops the draft. Only the selected original is requested when saving. The crop uses the same relative region on that image, with thumbnail fallback. Local JPEG, PNG and WebP files up to 24 MiB are processed on the device. The saved image is limited to 2 MiB.
+
+Settings → Cover lookup refreshes the filtered games by linked VNDB ID and shows their VNDB titles alongside any different display names. Batch updates skip custom covers unless Replace custom covers is selected. Search unlinked games sends those titles only on request and leaves each match for review. Choose a cover for a candidate before applying its metadata. Closing the picker returns to the selected candidate without discarding the search. Stop finishes the current request. Leaving the page stops the queue. Failed updates keep the previous art.
+
+Settings → Storage → Manage covers opens the same list. Cover files count separately from data and runtime files. Cleanup removes only unreferenced images and temporary files. Custom covers are stored separately from the VNDB link, survive unlinking and stay with archived play records. Reset cover restores the cached default or retrieves it from VNDB when needed. Browser preview changes last for the session.
+
 ## Environment variables
 
 Header macros, placeholder names in script examples and names read only to clear old environments are not listed. Defaults come from the code that reads each variable.

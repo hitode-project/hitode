@@ -20,6 +20,7 @@
   import { gameStorage, type GameCopy } from "../lib/game-storage.svelte";
   import ManageMenu from "../components/ManageMenu.svelte";
   import PhoneManageSheet from "../components/PhoneManageSheet.svelte";
+  import CoverEditor from "../components/CoverEditor.svelte";
   import Vndb from "../components/Vndb.svelte";
   import EditTitle from "../components/EditTitle.svelte";
   import GridSize from "../components/GridSize.svelte";
@@ -49,7 +50,7 @@
   let query = $state("");
   let searchInput = $state<HTMLInputElement | null>(null);
   /** The "更多操作" menu or a dialog it opens. */
-  let popup = $state<"none" | "menu" | "vndb" | "rename">("none");
+  let popup = $state<"none" | "menu" | "vndb" | "cover" | "rename">("none");
   let moreButton = $state<HTMLButtonElement | null>(null);
   let contextMenu = $state<{ gameId: string; x: number; y: number } | null>(null);
   const contextGame = $derived(contextMenu ? library.get(contextMenu.gameId) : undefined);
@@ -220,7 +221,7 @@
 
   // Controller Y opens or closes the "更多操作" menu for the selected game.
   $effect(() => {
-    if (!current || contextMenu || manageId || popup === "vndb" || popup === "rename") return;
+    if (!current || contextMenu || manageId || popup === "vndb" || popup === "cover" || popup === "rename") return;
     return spatialNav.onMore(() => {
       if (current && !view.detailOpen) pick(current);
       popup = popup === "menu" ? "none" : "menu";
@@ -430,7 +431,7 @@
                 </button>
                 {#if popup === "menu"}
                   <ManageMenu {game} onclose={closePopup}
-                    onvndb={() => (popup = "vndb")} onrename={() => (popup = "rename")} onremove={(copy) => remove(game, copy)} />
+                    oncover={() => (popup = "cover")} onvndb={() => (popup = "vndb")} onrename={() => (popup = "rename")} onremove={(copy) => remove(game, copy)} />
                 {/if}
               </div>
             </GameActions>
@@ -447,7 +448,9 @@
         </div>
       </aside>
     {/if}
-    {#if current && popup === "vndb"}
+    {#if current && popup === "cover"}
+      <CoverEditor game={current} onclose={closePopup} />
+    {:else if current && popup === "vndb"}
       <Vndb game={current} onclose={closePopup} />
     {:else if current && popup === "rename"}
       <EditTitle game={current} onclose={closePopup} />
@@ -464,6 +467,7 @@
       onlaunch={() => nav.go({ name: "launch", gameId: contextGame.id })}
       onsettings={() => { library.focus = contextGame.id; nav.go({ name: "game-settings", gameId: contextGame.id }); }}
       onclose={() => (contextMenu = null)}
+      oncover={() => { contextMenu = null; popup = "cover"; }}
       onvndb={() => { contextMenu = null; popup = "vndb"; }}
       onrename={() => { contextMenu = null; popup = "rename"; }}
       onremove={async (copy) => { await remove(contextGame, copy); contextMenu = null; }}

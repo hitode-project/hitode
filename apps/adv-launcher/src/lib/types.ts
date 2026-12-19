@@ -7,6 +7,7 @@ export interface Game {
   id: string;
   vndb?: Novel | null;
   coverUrl?: string | undefined;
+  customCover?: string | null;
   title: string;
   brand: string;
   year: number;

@@ -10,20 +10,22 @@
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
   const floating = $derived(appearance.cardPanels);
-  const image = $derived(pick.vndb?.image);
+  const image = $derived(pick.cover?.choice.image ?? pick.vndb?.image);
 </script>
 
 {#snippet artwork()}
   {#if image}
-    <div class="artwork">
-      <img src={image.thumbnail} alt="" referrerpolicy="no-referrer" class:blur={prefs.blurAdult && image.sexual >= 1} />
+    {@const crop = pick.cover?.box}
+    <div class="artwork" class:cropped={!!crop} style:--aspect={pick.cover?.ratio}>
+      <img style:width={crop ? 100 / crop.w + "%" : undefined} style:height={crop ? 100 / crop.h + "%" : undefined}
+        style:translate={crop ? (-100 * crop.x) + "% " + (-100 * crop.y) + "%" : undefined} src={image.thumbnail} alt="" referrerpolicy="no-referrer" class:blur={prefs.blurAdult && image.sexual >= 1} />
     </div>
   {/if}
 {/snippet}
 
-<div class="form" class:phone class:floating>
+<div class="form" class:phone class:floating inert={pick.adding}>
   {#if pick.phase === "ready" && pick.inspection}
-    {#if floating && !phone}
+    {#if !phone && (floating || pick.cover)}
       {@render artwork()}
     {/if}
     <header>
@@ -47,7 +49,7 @@
       </div>
     {:else}
       <div class="title-field">
-        {#if phone && floating && image}
+        {#if phone && (floating || pick.cover) && image}
           {@render artwork()}
         {/if}
         <fieldset>
@@ -200,8 +202,12 @@
     border-radius: 24px;
     box-shadow: 0 0 0 5px var(--panel), 0 18px 32px -8px var(--shade, var(--line));
   }
-  .artwork img { display: block; width: auto; height: auto; max-height: 330px; max-width: 100%; }
+  .artwork:not(.cropped) img { display: block; width: auto; height: auto; max-height: 330px; max-width: 100%; }
+  .artwork.cropped { position: relative; aspect-ratio: var(--aspect); width: calc(330px * var(--aspect)); }
+  .phone .artwork.cropped { width: calc(240px * var(--aspect)); }
+  .form .artwork.cropped img { position: absolute; inset: 0 auto auto 0; max-width: none; max-height: none; }
   .artwork .blur { filter: blur(18px); transform: scale(1.28); }
+  .form:not(.floating) .artwork { margin: 0 auto 12px; }
   .phone.floating { gap: 16px; }
   .phone.floating :is(.title-field, .novels, .program, .encoding, .empty, .status) {
     padding: 20px 18px;
@@ -210,7 +216,7 @@
     box-shadow: var(--shadow);
   }
   .phone.floating .artwork { margin: -100px auto 20px; }
-  .phone.floating .artwork img { max-height: 240px; }
+  .phone.floating .artwork:not(.cropped) img { max-height: 240px; }
   .phone.floating .title-field:has(.artwork) { margin-top: 86px; }
   .floating:not(.phone) .artwork { margin: 4px auto; }
   .phone .linkf input { font-size: 15px; }

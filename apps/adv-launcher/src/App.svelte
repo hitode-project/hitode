@@ -38,6 +38,7 @@
   import Scan from "./pages/Scan.svelte";
   import ScreenshotStorage from "./pages/ScreenshotStorage.svelte";
   import GalleryLibrary from "./pages/GalleryLibrary.svelte";
+  import CoverManager from "./components/CoverManager.svelte";
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
   import Subpage from "./components/Subpage.svelte";
   import Settings from "./pages/Settings.svelte";
@@ -176,6 +177,8 @@
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "settings"}
         <Settings />
+      {:else if route.name === "covers"}
+        <Subpage title={t("封面刮削")}><CoverManager /></Subpage>
       {:else if route.name === "appearance"}
         <Subpage title={t("外观")}><SettingsAppearance phone={device.phone} /></Subpage>
       {:else if route.name === "gamepad"}

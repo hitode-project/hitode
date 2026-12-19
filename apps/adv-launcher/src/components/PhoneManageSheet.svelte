@@ -1,5 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import CoverEditor from "./CoverEditor.svelte";
+  let cover = $state(false);
   import Vndb from "./Vndb.svelte";
   let metadata = $state(false);
   import EditTitle from "./EditTitle.svelte";
@@ -117,6 +119,7 @@
 
 </script>
 
+{#if cover}<CoverEditor {game} onclose={() => (cover = false)} />{/if}
 {#if metadata}<Vndb {game} onclose={() => (metadata = false)} />{/if}
 
 {#if editing}<EditTitle {game} onclose={() => (editing = false)} />{/if}
@@ -142,6 +145,7 @@
               <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
             </button>
           {/if}
+          <button class="si" role="menuitem" onclick={() => cover = true}>{t("更换封面")}</button>
           <button class="si" role="menuitem" onclick={() => metadata = true}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
           <button class="si" role="menuitem" onclick={() => (editing = true)}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>

@@ -24,7 +24,7 @@
   </main>
   <PhoneImportFooter>
     {#if floating}<button class="secondary" onclick={() => nav.back()}>{t("取消")}</button>{/if}
-    <button class="primary" disabled={!pick.addedId && !pick.canAdd} onclick={() => void pick.add()}>{pick.addedId ? t("开始游戏") : pick.chosenInLibrary !== null ? t("在游戏库中查看") : t("添加到游戏库")}</button>
+    <button class="primary" disabled={pick.adding || (!pick.addedId && !pick.canAdd)} onclick={() => void pick.add()}>{pick.adding ? t("正在添加…") : pick.addedId ? t("开始游戏") : pick.chosenInLibrary !== null ? t("在游戏库中查看") : t("添加到游戏库")}</button>
   </PhoneImportFooter>
 </PhoneImportPage>
 

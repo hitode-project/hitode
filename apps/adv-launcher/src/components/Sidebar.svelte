@@ -9,6 +9,7 @@
   const inSettings = $derived(
     route.name === "settings" ||
     route.name === "appearance" ||
+    route.name === "covers" ||
       route.name === "game-storage" ||
       route.name === "screenshot-storage" ||
       route.name === "save-storage" ||

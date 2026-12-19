@@ -14,6 +14,7 @@
     onclose: () => void;
     /** The dialogs open from the page, so the menu can close under them. */
     onvndb: () => void;
+    oncover: () => void;
     onrename: () => void;
     onremove: (copy: GameCopy | null) => Promise<void> | void;
     /** Fixed viewport anchor for a card right-click menu. */
@@ -28,6 +29,7 @@
     game,
     onclose,
     onvndb,
+    oncover,
     onrename,
     onremove,
     position = null,
@@ -164,6 +166,7 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
+    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={oncover}>{t("更换封面")}</button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onrename}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
