@@ -515,6 +515,35 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
 }
 
 #[tauri::command]
+pub fn game_set_subtitles(window: WebviewWindow, enabled: bool) -> Result<(), String> {
+    HOST.with_borrow(|host| {
+        let session = host
+            .as_ref()
+            .and_then(|h| h.session.as_ref())
+            .ok_or("no game is running")?;
+        session.set_subtitles(enabled.then(|| crate::play::subtitle_sink(window)));
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            with_session(|session| {
+                let _ = reply.send(session.set_text_hook(code));
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    let pending = tauri::async_runtime::spawn_blocking(move || result.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "no game is running")?;
+    crate::play::hook_changed(pending).await
+}
+
+#[tauri::command]
 pub async fn set_game_filter(window: WebviewWindow, filter: String) -> Result<(), String> {
     let filter = upscaler(&filter)?;
     let (reply, result) = std::sync::mpsc::sync_channel(1);

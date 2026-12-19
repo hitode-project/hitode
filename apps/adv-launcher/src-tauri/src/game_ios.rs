@@ -739,6 +739,24 @@ pub async fn game_screenshot(
 }
 
 #[tauri::command]
+pub async fn game_set_subtitles(window: WebviewWindow, enabled: bool) -> Result<(), String> {
+    let sink = enabled.then(|| crate::play::subtitle_sink(window.clone()));
+    on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_subtitles(sink))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
+    let pending = on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_text_hook(code))
+    })
+    .await?;
+    crate::play::hook_changed(pending).await
+}
+
+#[tauri::command]
 pub async fn set_game_filter(window: WebviewWindow, filter: String) -> Result<(), String> {
     let filter = crate::play::upscaler(&filter)?;
     on_ui(window.app_handle(), move || {

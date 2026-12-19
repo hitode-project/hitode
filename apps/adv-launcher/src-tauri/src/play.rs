@@ -446,6 +446,48 @@ impl Playback {
     }
 }
 
+/// Original readings stay in this game window. The presentation boundary
+/// carries no guest addresses, buffers, or references to the running game.
+pub(crate) fn subtitle_sink(window: WebviewWindow) -> adv_shell::SubtitleSink {
+    #[derive(Clone, Serialize)]
+    struct Reading {
+        source: String,
+        hook: bool,
+        manual: bool,
+        text: String,
+    }
+    Box::new(move |lines| {
+        let readings: Vec<_> = lines
+            .into_iter()
+            .map(|line| Reading {
+                source: if line.source == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "{} {}",
+                        line.engine.as_deref().unwrap_or("GDI"),
+                        line.source
+                    )
+                },
+                hook: line.engine.is_some(),
+                manual: line.engine.as_deref() == Some("H-Code"),
+                text: line.text,
+            })
+            .collect();
+        let _ = window.emit_to(window.label(), "game-subtitle", readings);
+    })
+}
+
+pub(crate) async fn hook_changed(
+    result: std::sync::mpsc::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        result.recv().map_err(|_| "The game stopped".to_string())?
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Waits off the UI thread until the game's thread has changed the disc.
 pub async fn disc_changed(
     result: std::sync::mpsc::Receiver<Result<(), String>>,
