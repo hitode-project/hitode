@@ -134,7 +134,8 @@ pub(super) struct Recording {
     pub(super) rotate: bool,
     held_uploads: Vec<(Id, Option<u32>)>,
     binding_cache: Option<key::Bindings>,
-    active: Option<u64>,
+    pub(super) active: Option<u64>,
+    nonblocking: bool,
     next: u64,
     /// Borrowed surface id of the last successful submission, before FLIP rotation.
     pub(super) submitted: Option<u32>,
@@ -1186,6 +1187,40 @@ fn text_origin(operation: &Operation) -> crate::text::Origin {
     }
 }
 
+/// Keep the command flush, any dirty uploads and the final publication under
+/// the same admission policy. No guest code runs until this call returns.
+pub(super) fn try_present(
+    env: &mut Env<'_>,
+    owner: Id,
+    submit: impl FnOnce(&mut Env<'_>) -> Outcome,
+) -> Outcome {
+    let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
+        return Outcome::Return(UNAVAILABLE);
+    };
+    let previous = gpu.replace_nonblocking_admission(true);
+    frame(env, owner).nonblocking = true;
+    let result = submit(env);
+    frame(env, owner).nonblocking = false;
+    env.ext
+        .get::<State>()
+        .gpu
+        .as_ref()
+        .unwrap()
+        .replace_nonblocking_admission(previous);
+    result
+}
+
+/// A busy encoder retains the unexecuted command suffix. Once published,
+/// diagnostic readback must resume internally instead of presenting twice.
+pub(super) fn retry_present(env: &mut Env<'_>, owner: Id, operation: &Operation) -> bool {
+    let f = frame(env, owner);
+    if !f.nonblocking || f.presented.is_some() {
+        return false;
+    }
+    cancel(env, operation);
+    true
+}
+
 pub(super) fn present_operation(
     env: &mut Env<'_>,
     owner: Id,
@@ -1302,10 +1337,13 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let slot = hash(image.id());
         let size = (image.width(), image.height());
         let (f, counters) = frame_and_counters(env, *owner);
+        // A DONOTWAIT retry can follow other guest draws. Execute whole commands
+        // on the same target so abandoning this plan preserves the completed prefix.
+        let full = verify || f.nonblocking;
         let plan = f
             .core
-            .plan(record::Reason::Present { slot, verify }, granularity);
-        f.rotate = !flip && f.core.rotatable(slot);
+            .plan(record::Reason::Present { slot, full }, granularity);
+        f.rotate = !flip && !f.nonblocking && f.core.rotatable(slot);
         if verify && copy.is_none() {
             f.verify_image = Some(image);
         }
@@ -1345,13 +1383,16 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         unlock(env, *owner, *token);
         return Err(Error::Device("recorded D3D9 device lost".into()));
     }
-    if frame(env, *owner).presented.is_none() {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, *owner) else {
+        unreachable!()
+    };
+    if d.frame.presented.is_none() {
         env.ext
             .get::<State>()
             .gpu
             .as_ref()
             .ok_or_else(|| Error::Unavailable("D3D9 GPU is absent".into()))?
-            .admit_present()?;
+            .admit_present_with_limit(d.max_latency, false)?;
         let completion = Payload::encode(env, operation)?;
         let Completion::Presented(serial, _) = completion else {
             unreachable!()
@@ -1391,7 +1432,11 @@ fn finish(
     let (f, counters) = frame_and_counters(env, owner);
     f.core.finish_metrics(counters);
     unlock(env, owner, token);
-    let f = frame(env, owner);
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
+        unreachable!()
+    };
+    d.present_count = d.present_count.wrapping_add(1);
+    let f = &mut d.frame;
     f.core.finish(presentation, serial);
     f.rotate = false;
     f.verify_image = None;

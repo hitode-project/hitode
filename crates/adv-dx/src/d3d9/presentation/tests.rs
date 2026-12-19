@@ -58,7 +58,7 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
                 BackBufferCount: count,
                 ..parameters()
             };
-            let output = normalize(&env, input, 0, None).unwrap();
+            let output = normalize(&env, input, 0, None, false).unwrap();
             assert_eq!(output.SwapEffect, 3);
             assert_eq!(output.BackBufferCount, 1);
             assert_eq!(output.Flags, 1);
@@ -75,7 +75,7 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
             ..parameters()
         },
     ] {
-        assert_eq!(normalize(&env, input, 0, None), Err(INVALID));
+        assert_eq!(normalize(&env, input, 0, None, false), Err(INVALID));
     }
     assert_eq!(
         normalize(
@@ -86,6 +86,7 @@ fn copy_parameters_preserve_effect_and_reject_multibuffer_or_multisample() {
             },
             0,
             None,
+            false,
         ),
         Err(UNAVAILABLE)
     );
@@ -100,18 +101,23 @@ fn flip_and_discard_are_supported_without_copy_profile_but_copy_is_profile_gated
     assert!(machine.ext.get::<State>().copy);
     machine.ext.get_mut::<State>().copy = false;
     let env = env(&mut machine);
-    assert_eq!(normalize(&env, parameters(), 0, None), Err(UNAVAILABLE));
+    assert_eq!(
+        normalize(&env, parameters(), 0, None, false),
+        Err(UNAVAILABLE)
+    );
     for effect in [1, 2] {
         let supported = D3DPRESENT_PARAMETERS {
             SwapEffect: effect,
             ..parameters()
         };
         assert_eq!(
-            normalize(&env, supported, 0, None).unwrap().SwapEffect,
+            normalize(&env, supported, 0, None, false)
+                .unwrap()
+                .SwapEffect,
             effect
         );
     }
-    let reason = presentation_unavailable(parameters(), false).unwrap();
+    let reason = presentation_unavailable(parameters(), false, false).unwrap();
     assert!(reason.contains("SwapEffect=0x3 (3)"), "{reason}");
 }
 
@@ -1286,7 +1292,7 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
         // compositor's base image still paces at the guest refresh rate.
         state.provider.visible = |ext, _, _, surface| {
             let base = ext.get::<BaseSource>().id;
-            Some(base == Some(surface))
+            Some(surface.is_some() && base == surface)
         };
     }
     let (factory, _) = object(

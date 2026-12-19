@@ -24,7 +24,7 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
+pub(super) fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
     adapter == 0
         && matches!(
             com(env).get::<Payload>(&env.sys.objects, this),
@@ -45,7 +45,7 @@ fn supports(env: &Env<'_>, format: u32, usage: format::Usage) -> bool {
         .as_ref()
         .is_some_and(|gpu| format::storage(gpu, format, usage).is_some())
 }
-fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
+pub(super) fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     crate::ddraw::front::modes::sizes((width, height))
         .into_iter()
@@ -78,8 +78,25 @@ pub(super) fn effective_display(
         (width, height, refresh)
     }
 }
-fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
+pub(super) fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
+    if let Some(d) = env
+        .ext
+        .get::<State>()
+        .fullscreen
+        .and_then(|owner| device(env, owner))
+    {
+        return device_mode(env, d.parameters);
+    }
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
+    D3DDISPLAYMODE {
+        Width: width,
+        Height: height,
+        RefreshRate: refresh,
+        Format: 22,
+    }
+}
+fn device_mode(env: &Env<'_>, p: D3DPRESENT_PARAMETERS) -> D3DDISPLAYMODE {
+    let (width, height, refresh) = effective_display(env, p);
     D3DDISPLAYMODE {
         Width: width,
         Height: height,
@@ -186,17 +203,12 @@ pub(super) fn device_display(
     if swap != 0 {
         return INVALID;
     }
-    let (width, height, refresh) = effective_display(env, d.parameters);
-    put(
-        env,
-        output,
-        D3DDISPLAYMODE {
-            Width: width,
-            Height: height,
-            RefreshRate: refresh,
-            Format: 22,
-        },
-    )
+    let mode = if d.extended {
+        mode_value(env)
+    } else {
+        device_mode(env, d.parameters)
+    };
+    put(env, output, mode)
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceType",level=implement)]
 fn check_type(
