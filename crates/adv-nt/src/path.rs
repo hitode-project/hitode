@@ -67,8 +67,12 @@ fn is_drive(name: &str) -> bool {
 /// The NT name of host file `host`, after Wine's `unix_to_nt_file_name`:
 /// on the drive whose root holds it most closely, else under `\??\unix`.
 pub fn nt_name(dosdevices: &Path, host: &Path) -> String {
-    // A missing file is named after its directory.
-    let host = host.canonicalize().unwrap_or_else(|_| {
+    drive_name(dosdevices, &resolve(host), None)
+}
+
+/// A missing file is named after its directory.
+pub(crate) fn resolve(host: &Path) -> PathBuf {
+    host.canonicalize().unwrap_or_else(|_| {
         match (
             host.parent().and_then(|parent| parent.canonicalize().ok()),
             host.file_name(),
@@ -76,7 +80,10 @@ pub fn nt_name(dosdevices: &Path, host: &Path) -> String {
             (Some(parent), Some(name)) => parent.join(name),
             _ => host.to_owned(),
         }
-    });
+    })
+}
+
+pub(crate) fn drive_name(dosdevices: &Path, host: &Path, game: Option<(char, &Path)>) -> String {
     let on_drive = DRIVES.with_borrow_mut(|cache| {
         let rev = names_revision();
         if !cache.valid || cache.revision != rev || cache.dosdevices != dosdevices {
@@ -110,14 +117,28 @@ pub fn nt_name(dosdevices: &Path, host: &Path) -> String {
         cache.drives.iter().find_map(|(_, prefix, root)| {
             host.strip_prefix(root)
                 .ok()
-                .map(|rest| (prefix.clone(), rest.to_owned()))
+                .map(|rest| (prefix.clone(), rest))
         })
     });
+    // A prefix inside the game directory still has its own drive C:.
+    if let Some((letter, folder)) = game
+        && let Ok(relative) = host.strip_prefix(folder)
+        && on_drive
+            .as_ref()
+            .is_none_or(|(_, rest)| relative.components().count() < rest.components().count())
+    {
+        let mut name = format!(r"\??\{letter}:\Games");
+        if !relative.as_os_str().is_empty() {
+            name.push('\\');
+            name.push_str(&relative.to_string_lossy().replace('/', "\\"));
+        }
+        return name;
+    }
     let (prefix, rest) = match on_drive {
         Some(found) => found,
         None => (
             format!(r"\??\{UNIX}\"),
-            host.strip_prefix("/").unwrap_or(&host).to_owned(),
+            host.strip_prefix("/").unwrap_or(host),
         ),
     };
     prefix + &rest.to_string_lossy().replace('/', "\\")
@@ -129,7 +150,7 @@ pub fn lookup(dosdevices: &Path, name: &[u16]) -> Result<Lookup, Status> {
         return Ok(Lookup::Device);
     };
     let (drive, mut rest) = rest.split_once('\\').unwrap_or((rest, ""));
-    let mut path = if drive == UNIX {
+    let path = if drive == UNIX {
         PathBuf::from("/")
     } else if is_drive(drive) {
         let root = dosdevices.join(drive.to_ascii_lowercase());
@@ -151,7 +172,11 @@ pub fn lookup(dosdevices: &Path, name: &[u16]) -> Result<Lookup, Status> {
     if let Some(tail) = rest.strip_prefix('\\') {
         rest = tail;
     }
-    validate_components(rest, drive == UNIX)?;
+    lookup_under(path, rest, drive == UNIX)
+}
+
+pub(crate) fn lookup_under(mut path: PathBuf, rest: &str, unix: bool) -> Result<Lookup, Status> {
+    validate_components(rest, unix)?;
     let trailing = rest.ends_with('\\');
     let components: Vec<&str> = rest
         .trim_end_matches('\\')

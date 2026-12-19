@@ -154,8 +154,8 @@ fn restores_reg_and_batch_files_into_the_shared_prefix() {
         "mirrored BatAdd key missing from system.reg"
     );
     assert!(
-        system_reg.contains(r#""InstallDir"="D:\\""#), // privacy: allow authored guest drive path
-        "expected guest drive root from %~dp0 in system.reg"
+        system_reg.contains(r#""InstallDir"="D:\\Games\\""#), // privacy: allow authored guest drive path
+        "expected game directory from %~dp0 in system.reg"
     );
     assert!(user_reg.contains(r"[Software\\HitodeRegTest\\BatAdd]"));
 
@@ -194,8 +194,8 @@ fn restores_reg_and_batch_files_into_the_shared_prefix() {
         "mirrored BatRegedit key missing from system.reg"
     );
     assert!(
-        system_reg.contains(r#""Dir"="D:\\""#), // privacy: allow authored guest drive path
-        "expected guest drive root from %cd% in system.reg"
+        system_reg.contains(r#""Dir"="D:\\Games""#), // privacy: allow authored guest drive path
+        "expected game directory from %cd% in system.reg"
     );
 
     // 4. An interactive script answered through its console input, from a

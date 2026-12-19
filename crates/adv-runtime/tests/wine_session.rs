@@ -292,10 +292,8 @@ fn program_session(child: bool) {
     })
     .unwrap();
     drop(stdout);
-    assert_eq!(
-        std::fs::read_link(devices.join("d:")).unwrap(),
-        std::path::absolute(&game).unwrap()
-    );
+    assert!(devices.join("d:").join("Games").is_dir());
+    assert!(!devices.join("d:").join("d3d9.exe").exists());
     // The guest waits on the GPU with no deadline; only its wake ends that.
     let stop = session.run(Instant::now() + Duration::from_secs(60));
     session.capture().unwrap();
@@ -321,8 +319,14 @@ fn program_session(child: bool) {
         root.join("session/drive_c/Users/Player/AppData/Roaming/SilkysPlus/d3d9/d3d9_inst.xml"),
     )
     .unwrap();
-    assert!(state.contains("<InstallPath>D:</InstallPath>"), "{state}");
-    assert!(state.contains(r"<RunExe>D:\d3d9.exe</RunExe>"), "{state}"); // privacy: allow authored guest executable path
+    assert!(
+        state.contains(r"<InstallPath>D:\Games</InstallPath>"), // privacy: allow authored guest path
+        "{state}"
+    );
+    assert!(
+        state.contains(r"<RunExe>D:\Games\d3d9.exe</RunExe>"), // privacy: allow authored guest path
+        "{state}"
+    );
     std::fs::remove_dir_all(&root).unwrap();
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
     assert!(text.contains("presented=0"), "{text}");

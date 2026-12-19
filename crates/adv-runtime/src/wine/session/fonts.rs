@@ -431,12 +431,17 @@ impl Fonts {
                 .entry(("font files".into(), "imported font file unavailable".into()))
                 .or_default() += self.unavailable as u64;
         }
+        let mounts = machine.ext.get_or_default::<adv_nt::file::volume::Mounts>();
         let files: Vec<String> = self
             .catalog
             .files
             .iter()
             .chain(&unnamed)
-            .map(|path| adv_nt::path::nt_name(&self.dosdevices, path).replacen(r"\??\", r"\\?\", 1))
+            .map(|path| {
+                mounts
+                    .nt_name(&self.dosdevices, path)
+                    .replacen(r"\??\", r"\\?\", 1)
+            })
             .collect();
         // spec: WINE-SES-5
         // DirectWrite builds its system collection from these registry values.
