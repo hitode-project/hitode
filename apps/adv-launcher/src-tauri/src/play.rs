@@ -451,16 +451,25 @@ impl Playback {
 /// carries no guest addresses, buffers, or references to the running game.
 pub(crate) fn subtitle_sink(window: WebviewWindow) -> adv_shell::SubtitleSink {
     #[derive(Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
     struct Reading {
         source: String,
+        signature: String,
         hook: bool,
         manual: bool,
         text: String,
+        settle_ms: u64,
     }
-    Box::new(move |lines| {
+    #[derive(Clone, Serialize)]
+    struct Batch {
+        readings: Vec<Reading>,
+        skipping: bool,
+    }
+    Box::new(move |lines, skipping| {
         let readings: Vec<_> = lines
             .into_iter()
             .map(|line| Reading {
+                signature: format!("{:016x}", line.signature),
                 source: if line.source == 0 {
                     String::new()
                 } else {
@@ -473,9 +482,14 @@ pub(crate) fn subtitle_sink(window: WebviewWindow) -> adv_shell::SubtitleSink {
                 hook: line.engine.is_some(),
                 manual: line.engine.as_deref() == Some("H-Code"),
                 text: line.text,
+                settle_ms: line.settle_delay.as_millis() as u64,
             })
             .collect();
-        let _ = window.emit_to(window.label(), "game-subtitle", readings);
+        let _ = window.emit_to(
+            window.label(),
+            "game-subtitle",
+            Batch { readings, skipping },
+        );
     })
 }
 

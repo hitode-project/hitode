@@ -1,24 +1,29 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import { region } from "../lib/overlay";
-  import { prefs, savePrefs, subtitleBackground } from "../lib/prefs.svelte";
+  import { defaultSubtitleStyle, prefs, savePrefs, subtitleBackground } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
+  import type { TranslationTarget } from "../lib/translation";
   import Icon from "./Icon.svelte";
 
   interface Props {
     text: string;
+    translation: string;
+    problem: string;
+    target: TranslationTarget | undefined;
     compact: boolean;
     frame: Area | undefined;
     inset: number;
     onopen: () => void;
   }
-  let { text, compact, frame, inset, onopen }: Props = $props();
+  let { text, translation, problem, target, compact, frame, inset, onopen }: Props = $props();
   const style = $derived(prefs.subtitleStyle);
+  const translatedColor = $derived(style.colorBy === "source" ? style.source["1"]
+    : target && (style.language[target.color] ?? defaultSubtitleStyle.language.zh));
   const movable = $derived(!style.locked && !!text);
+  const showOriginal = $derived(!style.translationOnly || !translation || !!problem);
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
   let bar = $state<HTMLDivElement>();
-  let width = $state(0);
-  let height = $state(0);
   let drag: {
     id: number;
     x: number;
@@ -67,13 +72,13 @@
 <!-- With the bar locked, only its buttons claim input. The shortcut also
      keeps the webview visible between lines, before the first hook hit. -->
 <div class="area">
-  <div class="caption" class:compact class:movable class:empty={!text} class:narrow={width < 280} role="group" aria-label={t("日语字幕")}
+  <div class="caption" class:compact class:movable class:empty={!text} role="group" aria-label={t("日语字幕")}
     style:background={subtitleBackground()}
-    bind:this={bar} bind:clientWidth={width} bind:clientHeight={height}
+    bind:this={bar}
     style:--frame-width={frame ? `${frame.width}px` : "100%"}
-    style:left="calc((100% - {width}px) * {style.position?.x ?? 0.5})"
-    style:top={style.position ? `calc((100% - ${height}px) * ${style.position.y})` :
-      `max(0px, max(4vh, ${(frame?.y ?? 0) + inset}px) - var(--safe-top))`}
+    style:--x={style.position?.x ?? 0.5} style:--y={style.position?.y ?? 0}
+    style:--offset={style.position ? "0px" : `max(0px, max(4vh, ${(frame?.y ?? 0) + inset}px) - var(--safe-top))`}
+    style:--count={showOriginal && (translation || problem) ? 2 : 1}
     style:--scale={style.scale / 100} style:--width={style.width / 100} style:--lines={style.lines}
     onpointermove={move} onlostpointercapture={finish}
     {@attach movable ? region : undefined}
@@ -82,9 +87,14 @@
       <Icon name="captions" size={20} />
     </button>
     {#if text}
-      <div class="line" lang="ja" role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
+      <div class="line" role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
         onpointerdown={(event) => movable && start(event, false)}>
-        <span>{text}</span>
+        {#if showOriginal}<span lang="ja">{text}</span>{/if}
+        {#if problem}
+          <span class="problem" role="alert">{problem}</span>
+        {:else if translation}
+          <span class="translation" lang={target?.lang} style:color={translatedColor ?? style.original}>{translation}</span>
+        {/if}
       </div>
     {/if}
     <button aria-label={lockLabel} title={lockLabel} aria-pressed={style.locked}
@@ -106,9 +116,13 @@
     position: absolute;
     inset: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
     pointer-events: none;
+    container-type: size;
   }
   .caption {
     position: absolute;
+    left: calc(100% * var(--x));
+    top: calc(100% * var(--y) + var(--offset));
+    transform: translate(calc(-100% * var(--x)), calc(-100% * var(--y)));
     width: calc(min(1080px, 100%) * var(--width));
     display: flex;
     align-items: center;
@@ -124,8 +138,9 @@
   }
   .compact { width: calc(min(1080px, 66%, var(--frame-width)) * var(--width)); }
   .empty { width: max-content; }
+  .caption:not(.empty) { container-type: inline-size; flex-wrap: wrap; }
   .line {
-    flex: 1 1 auto;
+    flex: 1;
     display: grid;
     align-items: center;
     align-self: stretch;
@@ -142,15 +157,23 @@
     overflow-wrap: anywhere;
   }
   .line span {
+    /* Share the safe height between both languages, down to whole lines. */
+    --available: calc((100cqh - var(--offset) - 8px - 0.68em - var(--controls, 0px)) / var(--count));
+    max-height: var(--available);
+    max-height: round(down, var(--available), 1lh);
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: var(--lines);
     line-clamp: var(--lines);
     overflow: hidden;
   }
+  .line .translation { font-weight: 600; }
+  .line .problem { color: #ffd7c4; font-size: 0.85em; }
   /* Balance the resize grip without shrinking the draggable area. */
-  .movable:not(.narrow) button:first-child { margin-left: 10px; }
-  .movable:not(.narrow) .line { padding-left: calc(0.42em + 30px); }
+  @container (min-width: 272px) {
+    .movable button:first-child { margin-left: 10px; }
+    .movable .line { padding-left: calc(0.42em + 30px); }
+  }
   .movable .line { cursor: grab; pointer-events: auto; }
   .movable .line:active { cursor: grabbing; }
   button, .resize {
@@ -183,12 +206,14 @@
   .line, .resize { touch-action: none; -webkit-touch-callout: none; }
   button:hover, button:active, .resize:hover, .resize:active { background: rgba(255, 255, 255, 0.14); }
   button:focus-visible, .resize:focus-visible { outline: 2px solid #8fb0f5; }
-  .narrow { flex-wrap: wrap; }
-  .narrow .line {
-    order: 1;
-    flex-basis: 100%;
-    box-sizing: border-box;
-    min-height: 0;
+  @container (width < 272px) {
+    .line {
+      --controls: 40px;
+      order: 1;
+      flex-basis: 100%;
+      box-sizing: border-box;
+      min-height: 0;
+    }
+    button:first-child { margin-right: auto; }
   }
-  .narrow button:first-child { margin-right: auto; }
 </style>

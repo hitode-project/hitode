@@ -63,6 +63,7 @@
 
   type View = "closed" | "menu" | "gamepad" | "radial" | "subtitles" | "confirm";
   let subtitleParent = $state<"closed" | "menu">("closed");
+  let subtitles: SubtitleHud;
   let view = $state<View>(untrack(() => runs.takePauseAfterReport(gameId)) ? "menu" : "closed");
   let gamepadPicking = $state(false);
   let radialPicking = $state(false);
@@ -1218,6 +1219,10 @@
   {/if}
 
   <SubtitleHud
+    bind:this={subtitles}
+    {gameId}
+    work={game?.vndb}
+    codepage={game?.codepage ?? 932}
     panel={view === "subtitles"}
     playing={view === "closed" && !textBar && !editingKeys && !editingFrame && !dialogSet.dialogs.length && !stopping}
     compact={phone && !touchHidden && prefs.touchControls}
@@ -1246,6 +1251,7 @@
       onkeyboard={openTextBar}
       onhide={toggleHideControls}
       onscreenshot={() => void takeScreenshot()}
+      onsubtitle={action => subtitles.shortcut(action)}
     />
   {/if}
 

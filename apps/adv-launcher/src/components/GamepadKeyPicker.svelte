@@ -6,6 +6,7 @@
   import {
     KEY_CATALOG,
     SHOT_BINDING,
+    SUBTITLE_BINDINGS,
     bindingCanLatch,
     bindingEquals,
     type KeyBinding,
@@ -30,7 +31,7 @@
   const EXTRA_ACTIONS = {
     gamepad: [SHOT_BINDING, RADIAL, FINE],
     "stick-key": [SHOT_BINDING, FINE],
-    radial: [SHOT_BINDING],
+    radial: [SHOT_BINDING, ...SUBTITLE_BINDINGS],
     pen: [SHOT_BINDING, RADIAL],
   } satisfies Record<string, KeyBinding[]>;
 

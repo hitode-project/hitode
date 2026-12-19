@@ -10,11 +10,13 @@ use adv_runtime::wine::{
 use hcode::{Content, Hook};
 use std::{
     collections::{BTreeMap, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
 const MAX_STREAMS: usize = 128;
 const QUIET: Duration = Duration::from_millis(500);
+const CONTINUATION: Duration = Duration::from_millis(1500);
 const MAX_BUFFER: usize = 3000;
 
 /// One change of a source's original text. A consumer can keep this value
@@ -23,12 +25,18 @@ const MAX_BUFFER: usize = 3000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subtitle {
     pub source: u64,
+    /// A hint for restoring a choice across runs. Several live streams
+    /// can share it, so it never replaces the session's source number.
+    pub signature: u64,
     pub engine: Option<String>,
     pub text: String,
+    /// Display immediately, but allow this long for a replacement or continuation.
+    pub settle_delay: Duration,
 }
 
-/// Changed readings in guest order, at most once per source in a slice.
-pub type SubtitleSink = Box<dyn Fn(Vec<Subtitle>) + Send>;
+/// Changed readings in guest order and whether fast-forward is held.
+/// An empty batch can carry a fast-forward transition.
+pub type SubtitleSink = Box<dyn Fn(Vec<Subtitle>, bool) + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
@@ -36,14 +44,22 @@ enum Source {
     Hook(u32, u32, u32),
 }
 
+fn signature(value: impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    value.hash(&mut hash);
+    hash.finish()
+}
+
 #[derive(Default)]
 struct Stream {
     id: u64,
+    signature: Option<u64>,
     encoding: Option<hcode::Encoding>,
     engine: Option<String>,
     last: String,
     pending: Option<String>,
     last_push: Option<Instant>,
+    fragmented: bool,
     sequence: u64,
     characters: Vec<u8>,
     // Only whole GDI runs settle on presentation. A line drawn glyph by
@@ -71,12 +87,13 @@ impl Stream {
         }
         let previous = self.pending.as_ref().unwrap_or(&self.last);
         let delay = self.last_push.replace(now).map(|t| now.duration_since(t));
+        self.fragmented = !full;
         let boundary = !full
             && !row
             && (text.starts_with(['「', '『', '　'])
                 || previous.ends_with(['。', '！', '？', '」', '』', '…']));
         let window = if !full && (row || previous.chars().any(|c| matches!(c, 'ぁ'..='ヿ'))) {
-            3 * QUIET
+            CONTINUATION
         } else {
             QUIET
         };
@@ -98,8 +115,11 @@ impl Stream {
     fn reading(&self, text: String) -> Subtitle {
         Subtitle {
             source: self.id,
+            signature: self.signature.unwrap_or_default(),
             engine: self.engine.clone(),
             text,
+            // A control-prefixed row can follow even terminal punctuation.
+            settle_delay: if self.fragmented { CONTINUATION } else { QUIET },
         }
     }
 
@@ -135,6 +155,7 @@ impl Stream {
 #[derive(Default)]
 pub(crate) struct Subtitles {
     send: Option<SubtitleSink>,
+    skipping: bool,
     state: Reader,
 }
 
@@ -156,6 +177,7 @@ impl Subtitles {
     pub fn subscribe(&mut self, session: &mut Session, send: Option<SubtitleSink>, acp: u32) {
         session.set_text_lines(send.is_some());
         self.send = send;
+        self.skipping = false;
         self.state = Reader {
             pid: session.machine.sys.pid,
             frame: session.presented_frames(),
@@ -194,7 +216,7 @@ impl Subtitles {
         let mut removed = Vec::new();
         self.state.clear_hook_streams(0, &mut removed);
         if !removed.is_empty() {
-            send(removed);
+            send(removed, self.skipping);
         }
         Ok(())
     }
@@ -203,15 +225,17 @@ impl Subtitles {
         self.state.next.map_or(limit, |due| due.min(limit))
     }
 
-    pub fn update(&mut self, session: &mut Session, frame: u64) {
+    pub fn update(&mut self, session: &mut Session, frame: u64, keys: &adv_sync::input::KeyState) {
         let Some(send) = &self.send else { return };
         let mut changes = Vec::new();
         let pid = session.machine.sys.pid;
         if self.state.pid != pid {
             changes.push(Subtitle {
                 source: 0,
+                signature: 0,
                 engine: None,
                 text: String::new(),
+                settle_delay: Duration::ZERO,
             });
             self.state = Reader {
                 pid,
@@ -223,8 +247,10 @@ impl Subtitles {
         let presented = self.state.frame != frame;
         self.state.frame = frame;
         self.state.update(session, &mut changes, presented);
-        if !changes.is_empty() {
-            send(changes);
+        let skipping = keys.get(0x11) & 0x80 != 0;
+        if !changes.is_empty() || skipping != self.skipping {
+            self.skipping = skipping;
+            send(changes, skipping);
         }
     }
 }
@@ -257,15 +283,24 @@ impl Reader {
         self.order += 1;
         let stream = self.streams.entry(source).or_insert_with(|| {
             self.serial += 1;
-            let hook = match source {
-                Source::Hook(id, ..) => Some(id),
-                _ => None,
+            let (engine, signature) = match source {
+                Source::Hook(id, context, split) => {
+                    let hook = self.hooks.get(&id);
+                    let name = hook.map(|h| h.name.clone());
+                    let site = hook
+                        .and_then(|h| h.probe.as_ref())
+                        .map(|p| (&p.image, p.rva));
+                    // Use image-relative sites and LunaTranslator's low-word
+                    // context comparison. Registration and thread IDs are local.
+                    let key = signature((&name, site, context as u16, split as u16));
+                    (name, Some(key))
+                }
+                Source::Gdi(..) => (None, None),
             };
             Stream {
                 id: self.serial,
-                engine: hook
-                    .and_then(|id| self.hooks.get(&id))
-                    .map(|hook| hook.name.clone()),
+                engine,
+                signature,
                 ..Stream::default()
             }
         });
@@ -303,6 +338,9 @@ impl Reader {
             drawn.push_str(&text);
         }
         let stream = self.stream(Source::Gdi(line.thread, line.font));
+        stream
+            .signature
+            .get_or_insert_with(|| signature(("GDI", &line.face, line.height)));
         if stream.cells.get(&(y, x)) == Some(&text) {
             return;
         }

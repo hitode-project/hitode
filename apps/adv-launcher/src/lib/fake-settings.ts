@@ -1,6 +1,8 @@
 import { call } from "./bridge";
 import { fontFileList, type FontFile } from "./font-setup";
 import type { FastForward, Filter } from "./prefs.svelte";
+import type { Vocabulary } from "./translation";
+import type { SubtitleOptions } from "./subtitles";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
@@ -86,6 +88,9 @@ export interface GameSetup {
   fontFiles: FontFile[];
   /** The player's own font replacements, by requested family. */
   fontMap?: Record<string, string>;
+  /** Player-authored mappings for each translation language. */
+  vocabulary?: Record<string, Vocabulary>;
+  subtitles?: SubtitleOptions;
   /** Per-game remembered audio level (0–100) and mute state. */
   volume?: number;
   muted?: boolean;
@@ -133,8 +138,11 @@ export function loadGameSetup(gameId: string, codepage: number): GameSetup {
 }
 
 export function saveGameSetup(gameId: string, setup: GameSetup): void {
-  setups.set(gameId, structuredClone(setup));
-  localStorage.setItem(SETUP_KEY, JSON.stringify(Object.fromEntries(setups)));
+  const value = structuredClone(setup);
+  const saved = Object.fromEntries(setups);
+  saved[gameId] = value;
+  localStorage.setItem(SETUP_KEY, JSON.stringify(saved));
+  setups.set(gameId, value);
 }
 
 // Font families each game's last run asked for that nothing installed

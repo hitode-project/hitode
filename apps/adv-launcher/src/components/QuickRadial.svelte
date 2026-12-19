@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { call, onHostEvent } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
-  import { mouseButtonOf, type KeyBinding, type PenShortcutKind, type RadialSlot } from "../lib/key-layouts";
+  import { mouseButtonOf, type KeyBinding, type PenShortcutKind, type RadialSlot, type SubtitleAction } from "../lib/key-layouts";
   import { penShortcuts, radialSlots } from "../lib/key-layouts.svelte";
   import { nav } from "../lib/nav.svelte";
   import { modal, shown } from "../lib/overlay";
@@ -58,8 +58,9 @@
     onhide: () => void;
     /** Saves a screenshot of the game. */
     onscreenshot: () => void;
+    onsubtitle: (action: SubtitleAction) => void;
   }
-  let { gameId, layout, blocked, paused, onmenu, ontogglemenu, onkeyboard, onhide, onscreenshot }: Props = $props();
+  let { gameId, layout, blocked, paused, onmenu, ontogglemenu, onkeyboard, onhide, onscreenshot, onsubtitle }: Props = $props();
 
   interface RadialEvent {
     phase: "open" | "aim" | "release" | "cancel";
@@ -174,6 +175,7 @@
       else if (b.sys === "kbd") onkeyboard();
       else if (b.sys === "hide") onhide();
       else if (b.sys === "shot") onscreenshot();
+      else if (b.sys === "subtitle-hide" || b.sys === "subtitle-history" || b.sys === "subtitle-translate") onsubtitle(b.sys);
     } else if (slot.latch) {
       const key = lockKey(b);
       const locked = Boolean(locks[key]);

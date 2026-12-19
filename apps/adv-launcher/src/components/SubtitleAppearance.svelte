@@ -3,9 +3,12 @@
   import { defaultSubtitleStyle, prefs, subtitleBackground, type SubtitleStyle } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
+  import type { TranslationTarget } from "../lib/translation";
   import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
+  import SettingsSwitch from "./SettingsSwitch.svelte";
 
+  let { target }: { target: TranslationTarget | undefined } = $props();
   const style = $derived(prefs.subtitleStyle);
   const by = $derived(style.colorBy);
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
@@ -62,7 +65,7 @@
       </div>
       <div class="preview" style:--x={style.position?.x ?? 0.5} style:--y={style.position?.y ?? 0}>
         <div class="lines" style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>
-          <div lang="ja" style:color={style.original}>雨がやんだ。</div>
+          {#if !style.translationOnly}<div lang="ja" style:color={style.original}>雨がやんだ。</div>{/if}
           {#each samples as sample}
             <div lang={sample.language} style:color={style[by][sample[by]] ?? style.original}>{sample.text}</div>
           {/each}
@@ -86,6 +89,10 @@
       {@render slider("lines", t("最大行数"), 1, 6)}
       {@render slider("transparency", t("背景透明度"), 0, 100)}
       <div class="mode">
+        {t("仅显示译文")}
+        <SettingsSwitch label={t("仅显示译文")} checked={!!style.translationOnly} onchange={translationOnly => change({ translationOnly })} />
+      </div>
+      <div class="mode">
         {t("译文颜色")}
         <SettingsSeg label={t("译文颜色")} value={by} onpick={(colorBy) => change({ colorBy })}
           options={[{ value: "language", label: t("按语言") }, { value: "source", label: t("按来源") }]} />
@@ -97,6 +104,11 @@
           {@render swatch(by === "language" ? sample.label : t("来源 {0}", id), style[by][id] ?? style.original,
             (color) => change({ [by]: { ...style[by], [id]: color } }))}
         {/each}
+        {#if by === "language" && target && target.color !== "zh" && target.color !== "en"}
+          {@const id = target.color}
+          {@render swatch(target.label, style.language[id] ?? defaultSubtitleStyle.language.zh!,
+            (color) => change({ language: { ...style.language, [id]: color } }))}
+        {/if}
       </div>
     </div>
   </div>
@@ -154,7 +166,8 @@
   .slider input { width: 100%; height: 32px; margin: 0; accent-color: var(--accent); cursor: pointer; }
   .slider span { text-align: right; color: var(--fg2); font-variant-numeric: tabular-nums; }
   .mode { padding: 7px 0; border-top: 1px solid var(--line); }
-  .swatch { cursor: pointer; min-height: 34px; }
+  .colors { flex-wrap: wrap; }
+  .swatch { cursor: pointer; min-height: 34px; overflow-wrap: anywhere; }
   .swatch input {
     width: 24px;
     height: 24px;

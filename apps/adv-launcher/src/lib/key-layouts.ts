@@ -6,13 +6,20 @@ function cornerInset(radius: number, depth: number): number {
   return radius - Math.sqrt(radius * radius - d * d);
 }
 
+export const SUBTITLE_BINDINGS = [
+  { kind: "sys", sys: "subtitle-translate", label: "翻译本句" },
+  { kind: "sys", sys: "subtitle-history", label: "字幕回看" },
+  { kind: "sys", sys: "subtitle-hide", label: "显示或隐藏字幕" },
+] as const;
+export type SubtitleAction = (typeof SUBTITLE_BINDINGS)[number]["sys"];
+
 /**
  * `radial` holds the quick radial open and `fine` slows the cursor while
  * held; only a controller button can bind them (a pen shortcut may open the
  * radial). `shot` saves a screenshot of the game; the quick radial, a pen
  * shortcut and a controller button can bind it, not an on-screen key.
  */
-export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine" | "shot";
+export type SystemKeyKind = "menu" | "hide" | "kbd" | "radial" | "fine" | "shot" | SubtitleAction;
 
 /** The screenshot action, as the quick radial and the key pickers offer it. */
 export const SHOT_BINDING: KeyBinding = { kind: "sys", sys: "shot", label: "截图" };
@@ -164,12 +171,14 @@ export function defaultRadialSlots(): RadialSlots {
   ];
 }
 
+const radialActions: SystemKeyKind[] = ["shot", ...SUBTITLE_BINDINGS.map(b => b.sys)];
+
 export function normalizeRadialSlots(raw: unknown): RadialSlots | null {
   if (!Array.isArray(raw)) return null;
   return Array.from({ length: 8 }, (_, i) => {
     const entry: unknown = raw[i];
     if (!entry || typeof entry !== "object") return null;
-    const binding = validBinding((entry as Record<string, unknown>).binding, ["shot"]);
+    const binding = validBinding((entry as Record<string, unknown>).binding, radialActions);
     if (!binding) return null;
     return { binding, latch: Boolean((entry as Record<string, unknown>).latch) && bindingCanLatch(binding) };
   });

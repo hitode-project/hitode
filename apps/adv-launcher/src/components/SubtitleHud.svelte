@@ -1,15 +1,33 @@
 <script lang="ts">
-  import { SvelteMap } from "svelte/reactivity";
-  import { call, onHostEvent } from "../lib/bridge";
+  import { tick, untrack } from "svelte";
+  import { onHostEvent } from "../lib/bridge";
+  import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
+  import { globalVocabulary, mergeTables } from "../lib/glossary";
+  import type { Novel } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
-  import SubtitleBar from "./SubtitleBar.svelte";
+  import type { SubtitleAction } from "../lib/key-layouts";
+  import { region } from "../lib/overlay";
+  import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
+  import { SubtitleReader } from "../lib/subtitle-reader.svelte";
+  import { remember, type Dialogue } from "../lib/subtitles";
+  import {
+    clearTranslationContext, switchTranslationProfile, translationConfig, translationError,
+    translationStream, translationTarget, type TranslationConfig, type Vocabulary,
+  } from "../lib/translation";
   import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import SubtitleAppearance from "./SubtitleAppearance.svelte";
+  import SubtitleBar from "./SubtitleBar.svelte";
+  import SubtitleGlossary from "./SubtitleGlossary.svelte";
+  import SubtitleSources from "./SubtitleSources.svelte";
+  import TranslationProfileSelect from "./TranslationProfileSelect.svelte";
 
   interface Props {
+    gameId: string;
+    work: Novel | null | undefined;
+    codepage: number;
     panel: boolean;
     playing: boolean;
     compact: boolean;
@@ -19,106 +37,223 @@
     onback: (() => void) | undefined;
     onresume: () => void;
   }
-  let { panel, playing, compact, frame, inset, onopen, onback, onresume }: Props = $props();
+  let { gameId, work, codepage, panel, playing, compact, frame, inset, onopen, onback, onresume }: Props = $props();
 
-  type Tab = "text" | "streams" | "style";
-  let tab = $state<Tab>("text");
-  $effect(() => {
-    if (!panel || (tab === "streams" && !lines.size)) tab = "text";
-  });
-
+  type Tab = "text" | "streams" | "vocabulary" | "style";
+  const reader = untrack(() => new SubtitleReader(gameId, codepage));
   let enabled = $state(false);
+  let hidden = $state(false);
+  let automatic = $state(false);
   let error = $state("");
-  let code = $state("");
-  let activeCode = $state("");
-  let busy = $state(false);
-  let selected = $state("");
-  let latestGdi = $state("");
-  let latestHook = $state("");
-  let latestManual = $state("");
-  const lines = new SvelteMap<string, string>();
-  // A manual source wins once it has produced real text.
-  const current = $derived(selected || latestManual || latestHook || latestGdi);
-  const text = $derived(lines.get(current) ?? "");
+  let tab = $state<Tab>("text");
+  let reviewing = $state(false);
+  let selected = $state<Dialogue>();
+  let service = $state.raw<TranslationConfig>();
   const tabs = $derived<{ value: Tab; label: string }[]>([
     { value: "text", label: t("字幕") },
-    ...(lines.size ? [{ value: "streams" as const, label: t("文本来源") }] : []),
+    ...(enabled ? [{ value: "streams" as const, label: t("文本来源") }] : []),
+    ...(service?.model ? [{ value: "vocabulary" as const, label: t("词表") }] : []),
     { value: "style", label: t("外观") },
   ]);
-
-  function resetSources() {
-    lines.clear();
-    selected = latestGdi = latestHook = latestManual = "";
-    code = activeCode = "";
+  function pickTab(next: Tab) {
+    tab = next;
+    reviewing = false;
+    selected = undefined;
   }
-
   $effect(() => {
-    if (!enabled) return;
-    type Reading = { source: string; text: string; hook: boolean; manual: boolean };
-    const stop = onHostEvent<Reading[]>("game-subtitle", (batch) => {
-      for (const { source, text, hook, manual } of batch) {
-        if (!source) {
-          resetSources();
-        } else if (!text) {
-          lines.delete(source);
-          if (selected === source) selected = "";
-          if (latestManual === source) latestManual = "";
-          if (latestHook === source) latestHook = "";
-          if (latestGdi === source) latestGdi = "";
-        } else {
-          // Keep all sources selectable. File paths and drawing metadata
-          // should not win automatically over Japanese text.
-          lines.set(source, text);
-          if (manual) latestManual = source;
-          else if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text) ||
-                   (/\p{Script=Han}/u.test(text) && !/\p{Script=Latin}/u.test(text))) {
-            if (!hook) latestGdi = source;
-            else if (source !== latestHook) {
-              // Glyph draws may omit spaces from a line measured in full.
-              const line = lines.get(latestHook)?.replace(/\s/g, "");
-              if (!line?.includes(text.replace(/\s/g, ""))) latestHook = source;
-            }
-          }
-        }
-      }
-    });
-    void call("game_set_subtitles", { enabled: true }, null).catch((reason) => {
-      enabled = false;
-      error = String(reason);
-    });
-    return () => {
-      stop();
-      resetSources();
-      void call("game_set_subtitles", { enabled: false }, null).catch((reason) => error = String(reason));
-    };
+    if (!panel || !tabs.some(t => t.value === tab)) pickTab("text");
   });
 
-  async function setHook(next: string) {
-    busy = true;
+  let switching = $state(false);
+  const target = $derived(service && translationTarget(service.target));
+  let glossary = $state<SubtitleGlossary>();
+  let vocabulary = $derived.by((): Vocabulary | undefined => {
+    if (!target) return;
+    const tables = loadGameSetup(gameId, codepage).vocabulary;
+    return tables && Object.hasOwn(tables, target.id) ? tables[target.id] : { terms: "", names: "" };
+  });
+  const instructions = $derived.by(() => {
+    if (!target || !vocabulary) return;
+    const { terms, names } = vocabulary.inherit === false ? vocabulary : mergeTables(vocabulary, globalVocabulary(target.id));
+    return { target: target.id, terms, names };
+  });
+
+  function saveVocabulary(next: Vocabulary) {
+    if (!target) return;
+    const setup = loadGameSetup(gameId, codepage);
+    setup.vocabulary = { ...setup.vocabulary, [target.id]: next };
+    saveGameSetup(gameId, setup);
+    vocabulary = next;
+  }
+
+  function applyConfig(next: TranslationConfig) {
+    if (service && next.revision <= service.revision) return;
+    automatic = false;
     error = "";
+    service = next;
+  }
+  async function switchProfile(id: string) {
+    switching = true;
     try {
-      await call("game_set_text_hook", { code: next }, null);
-      code = activeCode = next;
+      const next = await switchTranslationProfile(id);
+      if (enabled) applyConfig(next);
     } catch (reason) {
-      error = String(reason);
+      if (enabled) error = translationError(reason);
     } finally {
-      busy = false;
+      switching = false;
     }
   }
 
+  // Display fragments immediately. Only retire a line to the scrollback
+  // once it has settled or received a complete translation.
+  const history = $state<Dialogue[]>([]);
+  let live = $state<Dialogue>();
+  let readyAt = 0;
+  let pending = $state<Dialogue>();
+  let failed = $state<Dialogue>();
+  let partial = $state("");
+  let problem = $state("");
+  let stream = $state.raw<ReturnType<typeof translationStream>>();
+  const current = $derived.by((): Dialogue | undefined => {
+    if (tab !== "streams") return selected ?? live;
+    const preview = reader.reading;
+    if (preview?.source === live?.source && preview?.text === live?.text) return live;
+    return preview && { text: preview.text, source: preview.source, translation: "" };
+  });
+  const translation = $derived(live && pending === live && partial ? partial : live?.translation ?? "");
+
+  $effect.pre(() => {
+    // While choosing, show the combined preview without buying translations
+    // or putting each intermediate source choice in the dialogue history.
+    if (tab === "streams" && enabled) return;
+    const next = reader.reading;
+    untrack(() => {
+      if (live && next && live.text === next.text && live.source === next.source) return;
+      if (live && (live.translation || performance.now() >= readyAt)) remember(history, live);
+      readyAt = next?.readyAt ?? 0;
+      live = next && { text: next.text, source: next.source, translation: "" };
+    });
+  });
+
+  $effect(() => {
+    if (!enabled) return;
+    let connected = true;
+    const stopReader = untrack(() => reader.connect(reason => { error = reason; enabled = false; }));
+    const changed = onHostEvent<TranslationConfig>("translation-config-changed", applyConfig);
+    void translationConfig().then(
+      config => { if (connected) applyConfig(config); },
+      reason => { if (connected) error = translationError(reason); },
+    );
+    const client = translationStream((value, message, done) => {
+      if (!pending) return;
+      if (!done) {
+        partial = value;
+        return;
+      }
+      if (message) {
+        failed = pending;
+        problem = message;
+      } else {
+        pending.translation = value;
+        pending.language = target?.lang ?? "";
+      }
+      pending = undefined;
+      partial = "";
+    });
+    stream = client;
+    return () => {
+      connected = false;
+      changed();
+      stopReader();
+      client.close();
+      stream = service = undefined;
+      hidden = automatic = false;
+    };
+  });
+
+  function request(item?: Dialogue, manual = false) {
+    partial = problem = "";
+    failed = undefined;
+    pending = item;
+    if (!item || !service || !instructions) {
+      stream?.submit();
+      return;
+    }
+    const mode = item !== live ? "history" : manual && item.translation ? "retry" : "normal";
+    stream?.submit({
+      text: item.text, readyAt: manual ? 0 : readyAt, revision: service.revision, instructions,
+    }, mode);
+  }
+
+  let previousInstructions: typeof instructions;
+  // Subscribe to input identity only. An incoming token or editing a draft
+  // must never be treated as a new request.
+  $effect.pre(() => {
+    const item = live;
+    const active = automatic && enabled && !reader.skipping && stream && service?.model && instructions;
+    const context = instructions;
+    untrack(() => {
+      if (item && context !== previousInstructions) item.translation = "";
+      previousInstructions = context;
+      request(active ? item : undefined);
+    });
+  });
+  async function clearContext() {
+    if (!service) return;
+    request();
+    try {
+      await clearTranslationContext(service.revision);
+      notice = t("已清空翻译上下文");
+    } catch (reason) {
+      error = translationError(reason);
+    }
+  }
+
+  function review() {
+    reviewing = !reviewing;
+    selected = reviewing ? history[0] : undefined;
+  }
+
+  export function shortcut(action: SubtitleAction) {
+    if (action === "subtitle-history") {
+      onopen();
+      reviewing = true;
+      selected = history[0];
+    } else if (action === "subtitle-hide" && enabled) {
+      hidden = !hidden;
+    } else if (action === "subtitle-translate" && live && service?.model) {
+      hidden = false;
+      request(live, true);
+    } else onopen();
+  }
+
   let original = $state<HTMLElement>();
+  let translated = $state<HTMLElement>();
   let notice = $state("");
   function selectText() {
     if (original) window.getSelection()?.selectAllChildren(original);
   }
-  async function copyText() {
+  async function copyText(element: HTMLElement | undefined) {
+    if (!element) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(element.innerText);
       notice = t("已复制");
     } catch {
-      selectText();
+      window.getSelection()?.selectAllChildren(element);
       notice = t("无法写入剪贴板，请手动复制");
     }
+  }
+  async function addTerm() {
+    const selection = window.getSelection();
+    const word = selection?.rangeCount && original?.contains(selection.getRangeAt(0).commonAncestorContainer)
+      ? selection.toString().trim() : "";
+    if (!word || word.includes("\n")) {
+      notice = t("请先选中原文中的词语。");
+      return;
+    }
+    pickTab("vocabulary");
+    await tick();
+    await glossary?.addTerm(word);
   }
   $effect(() => {
     if (!notice) return;
@@ -128,78 +263,132 @@
 </script>
 
 {#if panel}
-  <div class="panel" role="dialog" aria-modal="true" aria-labelledby="subtitle-title">
+  <div class="panel" role="dialog" aria-modal="true" aria-label={t("字幕与翻译")}>
     <header>
       {#if onback}
         <button class="quiet back" onclick={onback}><Icon name="chevron-left" />{t("返回")}</button>
       {/if}
-      <h2 id="subtitle-title">{t("字幕与翻译")}</h2>
+      <h2>{t("字幕与翻译")}</h2>
       <div data-pad-tabs>
-        <SettingsSeg label={t("字幕与翻译")} value={tab} onpick={(value) => (tab = value)} options={tabs} />
+        <SettingsSeg label={t("字幕与翻译")} value={tab} onpick={pickTab} options={tabs} />
       </div>
       <button class="primary" data-pad-default onclick={onresume}>{t("继续")}</button>
     </header>
     {#if tab === "style"}
-      <div class="appearance scroll">
-        <SubtitleAppearance />
-      </div>
-    {:else}
-      <div class="body scroll">
-        <div class="reading">
-          <div class="heading"><Icon name="captions" />{t("日语原文")}{#if current}<span>{current}</span>{/if}</div>
-          {#if text}
-            <p class="original" lang="ja" bind:this={original}>{text}</p>
+      <div class="inner scroll"><SubtitleAppearance {target} /></div>
+    {:else if tab !== "vocabulary"}
+      <div class="body">
+        <section class="reading scroll">
+          <div class="heading">
+            <Icon name="captions" />{t("日语原文")}
+            <span>{current?.source ?? ""}</span>
+            {#if tab === "text" && (live || history.length)}
+              <button class="quiet" onclick={review} aria-pressed={reviewing}>
+                <Icon name="clock" />{reviewing ? t("返回当前") : t("回看")}
+              </button>
+            {/if}
+          </div>
+          {#if current}
+            <p class="original" lang="ja" bind:this={original}>{current.text}</p>
+            {#if pending === current}
+              {#if partial}
+                <p class="original translated" lang={target?.lang}>{partial}</p>
+              {:else}
+                <p class="hint">{t("翻译中…")}</p>
+              {/if}
+            {:else if current.translation}
+              <p class="original translated" lang={current.language} bind:this={translated}>{current.translation}</p>
+            {/if}
+            {#if failed === current}<p class="error" role="alert">{problem}</p>{/if}
             <div class="actions">
-              <button class="secondary" onclick={selectText}>{t("选中原文")}</button>
-              <button class="secondary" onclick={copyText}>{t("复制")}</button>
+              {#if service?.model && tab !== "streams"}
+                <button class="secondary" disabled={!!pending || switching} onclick={() => request(current, true)}>
+                  {current.translation || failed === current ? t("重新翻译") : t("翻译本句")}
+                </button>
+              {/if}
+              <button class="quiet" onclick={selectText}>{t("选中原文")}</button>
+              <button class="quiet" onclick={() => copyText(original)}>{t("复制")}</button>
+              {#if current.translation && pending !== current}
+                <button class="quiet" onclick={() => copyText(translated)}>{t("复制译文")}</button>
+              {/if}
+              {#if service?.model}
+                <button class="quiet" onpointerdown={e => e.preventDefault()} onclick={addTerm}>{t("加入术语表")}</button>
+              {/if}
             </div>
-            <p class="hint" role="status">{notice || t("可在支持的设备上通过选词菜单翻译。")}</p>
+            {#if notice}<p class="hint" role="status">{notice}</p>{/if}
           {:else}
             <p class="empty">{enabled ? t("等待游戏文字…") : t("开启字幕后，继续游戏即可查看原文。")}</p>
           {/if}
-        </div>
-        {#if tab === "streams"}
-          <div class="streams" role="group" aria-label={t("文本来源")}>
-            <button aria-pressed={!selected} onclick={() => (selected = "")}>
-              {t("自动选择")}
-              {#if !selected}<Icon name="check" />{/if}
-            </button>
-            <div class="choices scroll">
-              {#each lines as [name, line] (name)}
-                <button aria-pressed={selected === name} onclick={() => (selected = name)}>
-                  <span class="stream-name">{name}</span>
-                  <span class="preview" lang="ja">{line}</span>
-                  {#if selected === name}<Icon name="check" />{/if}
-                </button>
-              {/each}
-            </div>
-          </div>
-        {:else}
-          <fieldset disabled={busy}>
+        </section>
+        <section class="controls scroll">
+          {#if tab === "streams"}
+            <SubtitleSources {reader} />
+          {:else if reviewing}
+            <div class="heading">{t("本局回看")}<span>{history.length}</span></div>
+            {#if !history.length}<p class="empty">{t("暂无历史对话。")}</p>{/if}
+            {#each history as entry (entry)}
+              <button class="quiet entry" aria-pressed={entry === selected} onclick={() => selected = entry}>
+                <span lang="ja">{entry.text}</span>
+                {#if entry.translation}<span lang={entry.language}>{entry.translation}</span>{/if}
+              </button>
+            {/each}
+          {:else}
             <div class="row">
               {t("日语字幕")}
-              <SettingsSwitch label={t("日语字幕")} checked={enabled} onchange={(value) => { error = ""; enabled = value; }} />
+              <SettingsSwitch label={t("日语字幕")} checked={enabled} onchange={value => { error = ""; enabled = value; }} />
             </div>
-            <form onsubmit={(e) => { e.preventDefault(); void setHook(code.trim()); }}>
-              <label class="field input-wrap">
-                <input aria-label="H-Code" placeholder={t("H-Code（可选）")} bind:value={code}
-                  autocapitalize="none" autocomplete="off" spellcheck="false" disabled={!enabled} />
-              </label>
-              <div class="actions">
-                {#if activeCode}
-                  <button class="quiet" type="button" onclick={() => void setHook("")}>{t("清除")}</button>
-                {/if}
-                <button class="secondary" disabled={!code.trim() || code.trim() === activeCode}>{t("应用")}</button>
+            {#if enabled && service?.model}
+              <div class="row">
+                {t("自动翻译")}
+                <SettingsSwitch label={t("自动翻译")} checked={automatic} onchange={value => automatic = value} />
               </div>
-            </form>
-            {#if error}<p class="error" role="alert">{error}</p>{/if}
-          </fieldset>
-        {/if}
+              <div class="row">
+                {t("仅显示译文")}
+                <SettingsSwitch label={t("仅显示译文")} checked={!!prefs.subtitleStyle.translationOnly}
+                  onchange={value => { prefs.subtitleStyle.translationOnly = value; savePrefs(); }} />
+              </div>
+              {#if service.profiles.length > 1}
+                <TranslationProfileSelect config={service} disabled={switching} onpick={switchProfile} />
+              {/if}
+              <p class="hint">{service.model} · {target?.label}<br />{service.contextTurns
+                ? t("翻译时，当前原文、近期对话和词表会发送至 {0}。", service.baseUrl)
+                : t("翻译时，当前原文和词表会发送至 {0}。", service.baseUrl)}</p>
+            {:else if enabled && service}
+              <p class="hint">{t("请先在设置的「字幕与翻译」中配置翻译服务。")}</p>
+            {/if}
+            {#if enabled}
+              <div class="actions">
+                <button class="quiet" onclick={() => hidden = !hidden}>
+                  <Icon name={hidden ? "eye" : "eye-off"} />{hidden ? t("显示字幕") : t("隐藏字幕")}
+                </button>
+                {#if service?.model}
+                  <button class="quiet" onclick={clearContext}>{t("清空上下文")}</button>
+                {/if}
+              </div>
+            {/if}
+            {#if error || reader.error}<p class="error" role="alert">{error || reader.error}</p>{/if}
+          {/if}
+        </section>
+      </div>
+    {/if}
+    <!-- Keep drafts while browsing sources or selecting a word. -->
+    {#if service?.model && target && vocabulary}
+      <div class="inner scroll" hidden={tab !== "vocabulary"}>
+        {#key target.id}
+          <SubtitleGlossary bind:this={glossary} {target} {work} local={vocabulary} onsave={saveVocabulary} />
+        {/key}
       </div>
     {/if}
   </div>
 {:else if enabled && playing}
-  <SubtitleBar {text} {frame} {inset} {compact} {onopen} />
+  {#if hidden}
+    <button class="restore icon-btn" aria-label={t("显示字幕")} onclick={() => hidden = false} {@attach region}>
+      <Icon name="eye" size={19} />
+    </button>
+  {:else}
+    <SubtitleBar text={live?.text ?? ""} {frame} {inset} {compact} {onopen} {translation}
+      problem={live && failed === live ? problem : ""} {target} />
+  {/if}
 {/if}
 
 <style>
@@ -208,7 +397,7 @@
     top: max(12px, var(--safe-top));
     bottom: max(12px, var(--safe-bottom));
     margin-block: auto;
-    width: min(740px, calc(100% - 32px - 2 * max(var(--safe-left), var(--safe-right))));
+    width: min(780px, calc(100% - 32px - 2 * max(var(--safe-left), var(--safe-right))));
     height: max-content;
     max-height: calc(100% - max(12px, var(--safe-top)) - max(12px, var(--safe-bottom)));
     display: flex;
@@ -224,111 +413,49 @@
     bottom: calc(var(--safe-bottom) + 52px);
     max-height: calc(100% - max(12px, var(--safe-top)) - var(--safe-bottom) - 52px);
   }
-  header, .row, .heading, .actions, .back {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  header {
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--line);
-  }
-  h2 { font-size: 16px; font-weight: 600; padding-right: 8px; }
-  h2, p, fieldset { margin: 0; }
-  .back { gap: 2px; color: var(--accent); padding-left: 0; }
-  [data-pad-tabs] { margin-left: auto; }
-  .appearance { padding: 12px 20px 18px; overflow-y: auto; }
-  .body {
-    display: grid;
-    grid-template-columns: 1.25fr 1fr;
-    overflow-y: auto;
-  }
-  .reading, fieldset {
-    min-width: 0;
-    padding: 22px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-  .reading { background: var(--field); }
-  .heading { font-weight: 600; }
+  header, .row, .heading, .actions, .quiet { display: flex; align-items: center; gap: 6px; }
+  header { flex: none; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  h2 { font-size: 16px; font-weight: 600; padding-right: 8px; white-space: nowrap; }
+  h2, p { margin: 0; }
+  .quiet { color: var(--accent); padding: 0 6px; font-size: 13px; min-height: 40px; box-sizing: border-box; }
+  .back { gap: 2px; padding-left: 0; }
+  [data-pad-tabs] { margin-left: auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  [data-pad-tabs] :global(button) { min-height: 40px; }
+  .inner { padding: 12px 18px; overflow: auto; }
+  .body { display: grid; grid-template-columns: 1.08fr 1fr; min-height: 0; }
+  .reading, .controls { min-width: 0; padding: 16px; overflow-y: auto; }
+  .reading { background: var(--field); display: flex; flex-direction: column; gap: 12px; }
+  .reading > * { flex-shrink: 0; }
+  .heading { font-weight: 600; min-height: 34px; white-space: nowrap; }
   .heading span, .hint, .error { font-size: 12px; color: var(--fg3); font-weight: 400; }
+  .heading span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
   .empty { color: var(--fg2); line-height: 1.6; margin: auto 0; }
-  .original {
-    white-space: pre-wrap;
-    text-wrap: balance;
-    font-size: clamp(16px, 2.5vmin, 21px);
-    line-height: 1.6;
-    overflow-wrap: anywhere;
-    user-select: text;
-    -webkit-user-select: text;
-  }
-  .hint { line-height: 1.45; }
+  .original { white-space: pre-wrap; text-wrap: balance; font-size: clamp(16px, 2.5vmin, 21px);
+    line-height: 1.55; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+  .translated { color: var(--accent); }
+  .hint, .error { margin: 6px 0; line-height: 1.45; overflow-wrap: anywhere; }
+  .error { color: var(--danger); }
   .reading .actions { margin-top: auto; }
-  fieldset { border: 0; }
-  .row { justify-content: space-between; }
-  .streams {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    padding: 10px;
-    gap: 4px;
-  }
-  .choices {
-    overflow-y: auto;
-    max-height: clamp(132px, 36vh, 320px);
-  }
-  .streams button {
-    all: unset;
-    box-sizing: border-box;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    width: 100%;
-    min-height: 44px;
-    padding: 0 10px;
-    border-radius: 10px;
-    cursor: pointer;
-  }
-  .streams button:hover { background: var(--hover); }
-  .streams button[aria-pressed="true"] {
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
-  }
-  .streams button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-  :global(:root[data-input="pad"]) .streams button:focus { outline-offset: -2px; }
-  .stream-name, .streams :global(svg) { flex: none; }
-  .streams .preview {
-    flex: 1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    color: var(--fg2);
-  }
-  form { border-top: 1px solid var(--line); padding-top: 14px; }
-  form .actions { margin-top: 10px; justify-content: flex-end; }
-  .secondary { font-size: 13px; padding: 0 14px; }
-  .secondary:disabled { opacity: 0.5; }
-  .error { color: var(--danger); overflow-wrap: anywhere; }
+  .actions { flex-wrap: wrap; gap: 2px; }
+  .actions button { white-space: nowrap; }
+  .row { justify-content: space-between; min-height: 44px; container-type: inline-size; }
+  .row :global(.sw)::before { content: ""; position: absolute; width: 100cqw; right: 0; top: -9px; bottom: -9px; }
+  .secondary { background: var(--panel); font-size: 13px; padding-inline: 12px; margin-right: 3px; }
+  .entry { display: grid; width: 100%; text-align: left; padding: 10px; border-radius: 10px; color: var(--fg); overflow-wrap: anywhere; }
+  .entry span + span { color: var(--fg2); }
+  .entry[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+  .restore { position: absolute; top: max(12px, var(--safe-top)); left: 50%; transform: translateX(-50%);
+    pointer-events: auto; width: 44px; height: 44px; border-radius: 50%; background: #111824ad; color: #fff; }
   @media (max-height: 540px) {
     .panel { font-size: 13px; }
-    header { padding: 8px 14px; }
-    .reading, fieldset { padding: 10px 14px; gap: 8px; }
-    .primary, .secondary, .field.input-wrap { height: 34px; }
-    form { padding-top: 8px; }
-    form .actions { margin-top: 8px; }
-    .appearance { padding: 4px 14px 8px; }
+    header { padding: 4px 12px; }
+    .reading, .controls { padding: 8px 14px; gap: 6px; }
   }
-  @media (max-width: 720px) {
-    h2 { position: absolute; clip-path: inset(50%); }
-  }
-  @media (max-height: 350px) {
-    header { padding-block: 4px; }
-    .appearance { padding-block: 4px; }
-    .streams { padding-block: 8px; }
-  }
+  @media (max-width: 800px) { h2 { display: none; } }
   @media (max-width: 520px) {
-    .body { grid-template-columns: 1fr; }
+    .body { grid-template-columns: 1fr; overflow-y: auto; }
+    .reading, .controls { overflow: visible; }
+    header { flex-wrap: wrap; justify-content: space-between; }
+    [data-pad-tabs] { order: 1; margin: 0 auto; max-width: 100%; }
   }
 </style>

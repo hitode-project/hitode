@@ -1623,7 +1623,7 @@ fn drive(
                 }
                 Stop::Failed(error) => return Err(error),
             }
-            subtitles.update(&mut session, serial);
+            subtitles.update(&mut session, serial, keys);
             if text_log.is_some() {
                 super::text_log::TextLog::write(
                     &mut text_log,

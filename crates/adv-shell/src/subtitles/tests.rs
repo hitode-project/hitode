@@ -122,10 +122,11 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
     let site = u32::from_le_bytes(sites[0..4].try_into().unwrap());
     let ready = u32::from_le_bytes(sites[4..].try_into().unwrap());
     let mut reader = Subtitles::default();
+    let keys = adv_sync::input::KeyState::default();
     let (tx, rx) = std::sync::mpsc::channel();
     reader.subscribe(
         &mut session,
-        Some(Box::new(move |batch| tx.send(batch).unwrap())),
+        Some(Box::new(move |batch, _| tx.send(batch).unwrap())),
         932,
     );
     reader
@@ -152,7 +153,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         let result = session.run(step());
         assert!(matches!(result, Stop::Paused), "{result:?}");
         let frame = session.presented_frames();
-        reader.update(&mut session, frame);
+        reader.update(&mut session, frame, &keys);
         readings.extend(rx.try_iter().flatten());
     }
     if let Some((name, text)) = expected {
@@ -167,7 +168,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
             let result = session.run(reader.deadline(step()));
             assert!(matches!(result, Stop::Paused), "{result:?}");
             let frame = session.presented_frames();
-            reader.update(&mut session, frame);
+            reader.update(&mut session, frame, &keys);
             readings.extend(rx.try_iter().flatten());
         }
         assert!(
@@ -191,6 +192,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         .collect();
     assert_eq!(hook.len(), 2);
     assert_ne!(hook[0].source, hook[1].source);
+    assert_ne!(hook[0].signature, hook[1].signature);
     assert_eq!(hook[0].text, "日本語");
     assert_eq!(hook[1].text, "かな");
     assert!(
@@ -213,7 +215,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         let result = session.run(reader.deadline(step()));
         assert!(matches!(result, Stop::Paused), "{result:?}");
         let frame = session.presented_frames();
-        reader.update(&mut session, frame);
+        reader.update(&mut session, frame, &keys);
         if let Some(line) = rx
             .try_iter()
             .flatten()
@@ -232,12 +234,19 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         assert!(bindings.iter().any(|b| b.id != 0 && b.at.is_ok()));
         assert!(rx.try_iter().next().is_none());
     }
+    let frame = session.presented_frames();
+    for held in [true, false] {
+        keys.set(0x11, held);
+        reader.update(&mut session, frame, &keys);
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(reader.skipping, held);
+    }
     reader.subscribe(&mut session, None, 932);
     if let Some(("ShinaRio READ", text)) = expected {
         let (tx, rx) = std::sync::mpsc::channel();
         reader.subscribe(
             &mut session,
-            Some(Box::new(move |batch| tx.send(batch).unwrap())),
+            Some(Box::new(move |batch, _| tx.send(batch).unwrap())),
             932,
         );
         let until = Instant::now() + Duration::from_secs(2);
@@ -248,7 +257,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
             );
             assert!(matches!(session.run(step()), Stop::Paused));
             let frame = session.presented_frames();
-            reader.update(&mut session, frame);
+            reader.update(&mut session, frame, &keys);
             if rx
                 .try_iter()
                 .flatten()
@@ -304,7 +313,7 @@ fn a_slice_keeps_the_last_change_per_source_in_order() {
     assert_eq!(changes.iter().filter(|r| r.text.is_empty()).count(), 2);
 }
 
-// spec: HOST-OVL-10
+// spec: HOST-OVL-10, HOST-OVL-11
 #[test]
 fn hook_fragments_follow_their_own_source_across_slices() {
     let mut reader = Reader::default();
@@ -316,6 +325,7 @@ fn hook_fragments_follow_their_own_source_across_slices() {
     reader.stream(a).hook_text("『あ".into(), false, start);
     reader.stream(b).hook_text("う。".into(), false, start);
     reader.collect(start, false, &mut changes);
+    assert_eq!(changes[1].settle_delay, Duration::from_millis(1500));
     reader.stream(a).hook_text("い』".into(), false, at(900));
     reader
         .stream(b)
@@ -331,4 +341,6 @@ fn hook_fragments_follow_their_own_source_across_slices() {
     reader.stream(a).hook_text("くけ".into(), true, at(3000));
     reader.stream(a).hook_text("こさ".into(), true, at(3100));
     assert_eq!(reader.stream(a).pending.as_deref(), Some("くけ\nこさ"));
+    reader.collect(at(3100), false, &mut changes);
+    assert_eq!(changes[4].settle_delay, QUIET);
 }
