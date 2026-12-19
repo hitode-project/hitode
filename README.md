@@ -178,6 +178,7 @@ Hitode is released under the [GNU General Public License, version 3 or any later
 
 Third-party parts keep their own licenses:
 
+- [LunaHook32.dll](docs/building.md#text-reader-dll) is Hitode's adaptation of LunaHook from [LunaTranslator](https://github.com/HIllya51/LunaTranslator) by HIllya51 and contributors under [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE). Builds with the reader include its license and attribution under `share/hitode/licenses/LunaHook/`.
 - `crates/adv-cpu-core/softfloat`: Berkeley SoftFloat 3e, BSD-3-Clause.
 - `vendor/cpal` (Apache-2.0), `vendor/naga` (Apache-2.0 OR MIT) and `vendor/symphonia-codec-adpcm` (MPL-2.0): patched upstream code.
 - `vendor/libtheora`: the decoder of Xiph libtheora 1.2.0, BSD-3-Clause, with local changes; see its `NOTICE`.

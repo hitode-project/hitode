@@ -44,7 +44,43 @@ env:
   XCODE: /Applications/Xcode_26.6.app
 
 jobs:
+  text-reader:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Read the pin used by the third-party notice
+        id: pin
+        run: |
+          $pin = Select-String -Path tools/text_reader/CMakeLists.txt -Pattern '^set\(upstream_revision "([0-9a-f]{40})"\)'
+          "revision=$($pin.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: HIllya51/LunaTranslator
+          ref: ${{ steps.pin.outputs.revision }}
+          path: upstream
+          sparse-checkout: src/NativeImpl/LunaHook
+          persist-credentials: false
+      - name: Check H-Codes and build the x86 guest module
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%v in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%v\VC\Auxiliary\Build\vcvars32.bat"
+          python tools\fixtures\check_hcode.py upstream || exit /b 1
+          cmake -S tools/text_reader -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DLUNAHOOK_ROOT=%CD%/upstream/src/NativeImpl/LunaHook" || exit /b 1
+          cmake --build build || exit /b 1
+          cmake --install build --prefix dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: text-reader
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: text-reader
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.platform == 'android' && 'ubuntu-24.04' || 'macos-26' }}
     timeout-minutes: 150
@@ -110,6 +146,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/wine"
           python3 tools/release/fetch_wine.py "$RUNNER_TEMP/wine"
           echo "ADV_WINE_DIST=$RUNNER_TEMP/wine/wine11-sse-strip" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: text-reader
+          path: ${{ runner.temp }}/wine/wine11-sse-strip
 
       - name: Build the macOS app
         if: matrix.platform == 'macos'
