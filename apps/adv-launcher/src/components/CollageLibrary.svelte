@@ -31,7 +31,6 @@
     filter,
     preview = $bindable(),
     overlap = $bindable(),
-    headerHeight,
   }: {
     items: Game[];
     selected: Game | undefined;
@@ -44,7 +43,6 @@
     filter: LibraryFilter;
     preview: string[] | null;
     overlap: number;
-    headerHeight: number;
   } = $props();
   const small = new MediaQuery("(max-width: 700px), (max-height: 510px)");
   const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
@@ -55,7 +53,7 @@
   let board = $state<HTMLElement>();
   let scroller = $state<HTMLElement>();
   let width = $state(0),
-    pageHeight = $state(0);
+    sceneHeight = $state(0);
   let zoom = $state<number>();
   // Pinches anchor at the fingers. Toolbar and keyboard changes keep the
   // first visible sticker in view while the shelf rearranges around it.
@@ -93,9 +91,8 @@
       zoom ?? scale,
     ),
   );
-  const sceneHeight = $derived(Math.max(layout.height + headerHeight + (small.current ? 155 : 220), pageHeight));
   // Limit the size of a single SVG texture on very long shelves.
-  const repeats = $derived(Math.ceil(sceneHeight / 3600));
+  const repeats = $derived(Math.max(1, Math.ceil(sceneHeight / 3600)));
   const tileHeight = $derived(Math.round(sceneHeight / repeats));
   const textureHeight = $derived(
     Math.min(3600, Math.ceil((tileHeight * (small.current ? 390 : 1280)) / Math.max(300, width) / 64) * 64),
@@ -209,7 +206,7 @@
     }
   }
   function blank(e: MouseEvent) {
-    if (!paused && (e.target === board || e.target === scroller)) clear();
+    if (!paused && (e.target === board || e.target === board?.parentElement || e.target === scroller)) clear();
   }
   function move(ids: string[], id: string) {
     library.move(ids, id);
@@ -256,7 +253,7 @@
       accent = prefs.accent,
       night = dark,
       key = accent + night;
-    if (!art || !width || !pageHeight) return;
+    if (!art || !width || !sceneHeight) return;
     const old = untrack(() => current);
     const recolor = !!old && old.key !== key;
     const motion = !reduced.current;
@@ -316,7 +313,6 @@
   class="shelf"
   inert={paused}
   bind:this={scroller}
-  bind:clientHeight={pageHeight}
   onscroll={scroll}
   onwheel={userScroll}
   ontouchstart={touch}
@@ -325,95 +321,98 @@
   ontouchcancel={touch}
   use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: pinch, onend: finishPinch }}
 >
-  <div class="scene" aria-hidden="true" bind:this={scene} style:height={sceneHeight + "px"}>
-    {#if previous}
-      <div
-        class="under"
-        style:background-image={previous.image}
-        style:background-size={"100% " + previous.height + "px"}
-      ></div>
-      {#if previous.key !== current?.key}<div class="rim"></div>{/if}
-    {/if}
-    {#if current}
-      {#key current}
+  <div class="sheet" bind:clientHeight={sceneHeight}>
+    <div class="scene" aria-hidden="true" bind:this={scene}>
+      {#if previous}
         <div
-          class="drawing"
-          class:blend={previous?.key === current.key}
-          style:background-image={current.image}
-          style:background-size={"100% " + current.height + "px"}
+          class="under"
+          style:background-image={previous.image}
+          style:background-size={"100% " + previous.height + "px"}
         ></div>
-      {/key}
-    {/if}
-    {#if cats.length}
-      <div class="cats">
-        {#each cats as cat}<i style={cat.s}></i>{/each}
-      </div>
-    {/if}
-  </div>
-  {#if !items.length}<p>{t("没有匹配的游戏")}</p>{/if}
-  <div
-    class="grid stickers"
-    data-stickers
-    bind:clientWidth={width}
-    bind:this={board}
-    style:height={layout.height + "px"}
-    use:fadeOnFilter={filter}
-    use:cardDrag={{
-      movable: !query.trim(),
-      selected: selected?.id ?? null,
-      onpreview: (ids) => (preview = ids),
-      onmove: move,
-      onhold: (id) => {
-        const g = library.get(id);
-        if (g) more(g);
-      },
-    }}
-  >
-    {#each items as game, i (game.id)}
-      {@const p = layout.positions[i]!}
-      {@const blocked = permissionBlocked(game)}
-      {@const active = selected?.id === game.id}
-      <button
-        class="sticker card"
-        class:chosen={active}
-        data-id={game.id}
-        data-row={p.row}
-        aria-pressed={active}
-        aria-label={game.title}
-        title={game.title}
-        style:left={p.x + "px"}
-        style:top={p.y + "px"}
-        style:width={p.w + 2 * layout.border + "px"}
-        style:height={p.h + 2 * layout.border + "px"}
-        style:--tilt={p.tilt + "deg"}
-        style:--z={1 + Math.floor(variation(game.id, 5) * 4)}
-        style:--tag={`oklch(.44 .1 ${Math.floor(variation(game.id, 9) * 360)})`}
-        onclick={() => select(game)}
-        oncontextmenu={(e) => {
-          e.preventDefault();
-          more(game);
-        }}
-        ondblclick={() => {
-          if (!blocked && !game.offline) nav.go({ name: "launch", gameId: game.id });
-        }}
-      >
-        <!-- Keep the layout animation independent of the paper's rotation. -->
-        <span class="mount"
-          ><span class="paper">
-            <Cover {game} measure={ratio} />
-            {#if !game.coverUrl}<span class="fallback">{game.title}</span>{/if}
-            {#if game.offline || blocked}<span class="badge"
-                >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
-              >{/if}
-            {#if captions}
-              <span class="caption" class:left={prefs.cardText === "left"} lang="ja">{game.title}</span>
-            {/if}
-            {#if snow && draw}<span class="cap" style:background-image={draw.cap(game.id, p.w + layout.border * 2, 5)}
-              ></span>{/if}
-          </span></span
+        {#if previous.key !== current?.key}<div class="rim"></div>{/if}
+      {/if}
+      {#if current}
+        {#key current}
+          <div
+            class="drawing"
+            class:blend={previous?.key === current.key}
+            style:background-image={current.image}
+            style:background-size={"100% " + current.height + "px"}
+          ></div>
+        {/key}
+      {/if}
+      {#if cats.length}
+        <div class="cats">
+          {#each cats as cat}<i style={cat.s}></i>{/each}
+        </div>
+      {/if}
+    </div>
+    {#if !items.length}<p>{t("没有匹配的游戏")}</p>{/if}
+    <div
+      class="grid stickers"
+      data-stickers
+      bind:clientWidth={width}
+      bind:this={board}
+      style:height={layout.height + "px"}
+      use:fadeOnFilter={filter}
+      use:cardDrag={{
+        scroller,
+        movable: !query.trim(),
+        selected: selected?.id ?? null,
+        onpreview: (ids) => (preview = ids),
+        onmove: move,
+        onhold: (id) => {
+          const g = library.get(id);
+          if (g) more(g);
+        },
+      }}
+    >
+      {#each items as game, i (game.id)}
+        {@const p = layout.positions[i]!}
+        {@const blocked = permissionBlocked(game)}
+        {@const active = selected?.id === game.id}
+        <button
+          class="sticker card"
+          class:chosen={active}
+          data-id={game.id}
+          data-row={p.row}
+          aria-pressed={active}
+          aria-label={game.title}
+          title={game.title}
+          style:left={p.x + "px"}
+          style:top={p.y + "px"}
+          style:width={p.w + 2 * layout.border + "px"}
+          style:height={p.h + 2 * layout.border + "px"}
+          style:--tilt={p.tilt + "deg"}
+          style:--z={1 + Math.floor(variation(game.id, 5) * 4)}
+          style:--tag={`oklch(.44 .1 ${Math.floor(variation(game.id, 9) * 360)})`}
+          onclick={() => select(game)}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            more(game);
+          }}
+          ondblclick={() => {
+            if (!blocked && !game.offline) nav.go({ name: "launch", gameId: game.id });
+          }}
         >
-      </button>
-    {/each}
+          <!-- Keep the layout animation independent of the paper's rotation. -->
+          <span class="mount"
+            ><span class="paper">
+              <Cover {game} measure={ratio} />
+              {#if !game.coverUrl}<span class="fallback">{game.title}</span>{/if}
+              {#if game.offline || blocked}<span class="badge"
+                  >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
+                >{/if}
+              {#if captions}
+                <span class="caption" class:left={prefs.cardText === "left"} lang="ja">{game.title}</span>
+              {/if}
+              {#if snow && draw}<span class="cap" style:background-image={draw.cap(game.id, p.w + layout.border * 2, 5)}
+                ></span>{/if}
+            </span></span
+          >
+        </button>
+      {/each}
+    </div>
   </div>
 </main>
 <div class="burst" bind:this={burst} aria-hidden="true"></div>
@@ -482,11 +481,19 @@
     min-height: 0;
     margin-top: calc(-1 * var(--head-size));
     --top: calc(32px + var(--head-size));
-    padding: var(--top) max(var(--safe-right), var(--edge)) calc(var(--safe-bottom) + 190px)
-      max(var(--safe-left), var(--edge));
+    --bottom: calc(var(--safe-bottom) + 190px);
+    overscroll-behavior: none;
     scroll-padding-block: calc(38px + var(--head-size)) 180px;
     scrollbar-width: none;
     overflow-anchor: none;
+  }
+  /* Translated stickers must not extend the scroll range past the illustration. */
+  .sheet {
+    position: relative;
+    box-sizing: border-box;
+    min-height: 100%;
+    padding: var(--top) max(var(--safe-right), var(--edge)) var(--bottom) max(var(--safe-left), var(--edge));
+    overflow: clip;
   }
   .scene,
   .under,
@@ -772,6 +779,20 @@
     translate: 0 -9px;
     color: var(--bar);
   }
+  /* Keep labels inside the narrowest part of the scalloped launch button. */
+  .player :global(.primary span) {
+    max-width: 90px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    line-height: 1.2;
+  }
+  .player :global(.primary span:not(:lang(zh))) {
+    font-size: 15px;
+  }
   .player :global(.primary svg) {
     width: 32px;
     height: 32px;
@@ -787,7 +808,7 @@
   @media (max-width: 700px), (max-height: 510px) {
     .shelf {
       --top: calc(20px + var(--head-size));
-      padding-bottom: calc(var(--safe-bottom) + 140px);
+      --bottom: calc(var(--safe-bottom) + 140px);
       scroll-padding-block: calc(25px + var(--head-size)) 126px;
     }
     .stickers {
@@ -840,6 +861,7 @@
     b {
       font-size: 15px;
       white-space: normal;
+      overflow-wrap: anywhere;
       display: -webkit-box;
       line-clamp: 2;
       -webkit-line-clamp: 2;

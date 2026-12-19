@@ -300,7 +300,6 @@
       {clear}
       bind:preview
       bind:overlap
-      {headerHeight}
     />
   {:else}
     <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: reduced.current ? 0 : 360 }}>

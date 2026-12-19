@@ -20,6 +20,8 @@ export function adjacentCard(grid: HTMLElement, index: number, key: string): num
 }
 
 export interface CardDragOptions {
+  /** Set when a non-scrolling wrapper clips cards to the extent of the layout. */
+  scroller?: HTMLElement | undefined;
   /** Cards can be dragged to a new place (not while searching). */
   movable: boolean;
   /** A touch hold released in place opens the card's menu; null leaves holds alone. */
@@ -53,7 +55,6 @@ const STICK = 0.2;
  */
 export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) => {
   let options = initial;
-  const scroller = grid.parentElement!;
   let press: { pointer: number; card: HTMLElement; x: number; y: number; touch: boolean; timer: ReturnType<typeof setTimeout> | null; lifted: boolean } | null = null;
   let drag: {
     pointer: number; card: HTMLElement; id: string; start: string; ids: string[]; slots: { x: number; y: number }[];
@@ -162,6 +163,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
   /** Once per frame: scroll near an edge, follow the pointer, find the slot under the card. */
   function frame() {
     if (!drag) return;
+    const scroller = options.scroller ?? grid.parentElement!;
     const view = gridViewport(scroller);
     const speed = drag.y < view.top + EDGE ? drag.y - (view.top + EDGE) : drag.y > view.bottom - EDGE ? drag.y - (view.bottom - EDGE) : 0;
     if (speed) scroller.scrollTop += Math.max(-1, Math.min(1, speed / EDGE)) * 16;
