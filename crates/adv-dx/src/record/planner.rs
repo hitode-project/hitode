@@ -48,7 +48,7 @@ impl Admitted {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Reason {
-    Present { slot: u128, verify: bool },
+    Present { slot: u128, full: bool },
     Readback(ResourceKey),
     Query,
     Map,
@@ -430,9 +430,9 @@ impl<P> Recording<P> {
     pub fn plan(&mut self, reason: Reason, granularity: (u32, u32)) -> Plan<P> {
         let mut plan = self.unclipped_plan();
         match reason {
-            Reason::Present { slot, verify } => {
-                plan.clipped = !verify;
-                if !verify && !self.partial && self.cursor.ops == 0 {
+            Reason::Present { slot, full } => {
+                plan.clipped = !full;
+                if !full && !self.partial && self.cursor.ops == 0 {
                     plan.dead_passes = self.passes.plan();
                 }
                 plan.promotions =

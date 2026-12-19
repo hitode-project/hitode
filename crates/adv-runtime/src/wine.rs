@@ -507,10 +507,10 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             geometry(ext, objects, hwnd).map(|window| (window.width, window.height))
         },
         visible: |ext, _, hwnd, surface| {
-            if ext.get::<Surfaces<Snapshot>>().base_source() == Some(surface) {
+            if surface.is_some() && ext.get::<Surfaces<Snapshot>>().base_source() == surface {
                 return Some(true);
             }
-            adv_drv::user::window(ext, hwnd).map(|window| window.visible)
+            adv_drv::user::window(ext, hwnd).map(|window| window.visible && !window.minimized())
         },
         completed: frame_completed,
         fast_forward: |_| false,

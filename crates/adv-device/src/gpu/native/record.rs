@@ -650,18 +650,19 @@ impl WorkerHandle {
         Ok(())
     }
 
-    pub(super) fn admit_present(&self, nonblocking: bool) -> Result<(), Error> {
+    pub(super) fn admit_present(&self, nonblocking: bool, limit: usize) -> Result<(), Error> {
+        let limit = limit.clamp(1, MAX_IN_FLIGHT_FRAMES);
         if self.shared.owner_closed.load(Ordering::Acquire) {
             return Err(Error::Device("GPU owner stopped".into()));
         }
-        if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
+        if self.shared.in_flight_frames.load(Ordering::Acquire) < limit {
             return Ok(());
         }
         self.flush_batch();
         if self.shared.owner_closed.load(Ordering::Acquire) {
             return Err(Error::Device("GPU owner stopped".into()));
         }
-        if self.shared.in_flight_frames.load(Ordering::Acquire) < MAX_IN_FLIGHT_FRAMES {
+        if self.shared.in_flight_frames.load(Ordering::Acquire) < limit {
             return Ok(());
         }
         if nonblocking {
@@ -674,7 +675,7 @@ impl WorkerHandle {
         q.space_waiters += 1;
         while !q.closed
             && !self.shared.owner_closed.load(Ordering::Acquire)
-            && self.shared.in_flight_frames.load(Ordering::Acquire) >= MAX_IN_FLIGHT_FRAMES
+            && self.shared.in_flight_frames.load(Ordering::Acquire) >= limit
         {
             q = self.shared.space_cv.wait(q).unwrap();
         }
@@ -2718,7 +2719,9 @@ impl Gpu {
         self.stream.0.borrow().admit()?;
         self.check()?;
         if !self.wake.get() {
-            self.execution.worker.admit_present(false)?;
+            self.execution
+                .worker
+                .admit_present(false, MAX_IN_FLIGHT_FRAMES)?;
         }
         self.present_admitted(image, damage, serial, video, windows);
         Ok(())
@@ -2726,17 +2729,20 @@ impl Gpu {
 
     /// Check the shared present queue without waiting on its condition variable.
     pub fn try_admit_present(&self) -> Result<(), Error> {
-        #[cfg(feature = "test-support")]
-        self.stream.0.borrow().admit()?;
-        self.check()?;
-        self.execution.worker.admit_present(true)
+        self.admit_present_with_limit(u32::MAX, true)
+    }
+
+    /// Override admission across a transaction that borrows the GPU in stages.
+    /// Restore the returned policy before returning control to the caller.
+    pub fn replace_nonblocking_admission(&self, enabled: bool) -> bool {
+        self.wake.replace(enabled)
     }
 
     /// Apply nonblocking worker admission for a presentation transaction.
     pub fn with_nonblocking_admission<T>(&mut self, submit: impl FnOnce(&mut Self) -> T) -> T {
-        let wake = self.wake.replace(true);
+        let wake = self.replace_nonblocking_admission(true);
         let result = submit(self);
-        self.wake.set(wake);
+        self.replace_nonblocking_admission(wake);
         result
     }
 
@@ -3928,11 +3934,18 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         // verify admit_present returns Error::Busy without blocking, and wake signals on drain.
         let wake = Arc::new(adv_sync::WakeEvent::new().unwrap());
         gpu.set_wake(Some(wake.clone()));
-        gpu.execution
-            .worker
-            .shared
-            .in_flight_frames
-            .store(MAX_IN_FLIGHT_FRAMES, Ordering::Release);
+        let frames = &gpu.execution.worker.shared.in_flight_frames;
+        frames.store(1, Ordering::Release);
+        assert!(matches!(
+            gpu.admit_present_with_limit(1, false),
+            Err(Error::Busy)
+        ));
+        gpu.admit_present_with_limit(2, false).unwrap();
+        frames.store(MAX_IN_FLIGHT_FRAMES, Ordering::Release);
+        assert!(matches!(
+            gpu.admit_present_with_limit(30, true),
+            Err(Error::Busy)
+        ));
         assert!(matches!(gpu.admit_present(), Err(Error::Busy)));
         gpu.execution
             .worker
@@ -4295,7 +4308,9 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             MAX_IN_FLIGHT_FRAMES
         );
         assert!(matches!(
-            gpu.execution.worker.admit_present(true),
+            gpu.execution
+                .worker
+                .admit_present(true, MAX_IN_FLIGHT_FRAMES),
             Err(Error::Busy)
         ));
 
@@ -4304,7 +4319,10 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         release_tx.send(()).unwrap();
         assert!(wake.wait(Some(std::time::Duration::from_secs(10))).unwrap());
         assert_ne!(wake.generation(), gen_before);
-        gpu.execution.worker.admit_present(true).unwrap();
+        gpu.execution
+            .worker
+            .admit_present(true, MAX_IN_FLIGHT_FRAMES)
+            .unwrap();
 
         for _ in 1..MAX_IN_FLIGHT_FRAMES {
             release_tx.send(()).unwrap();

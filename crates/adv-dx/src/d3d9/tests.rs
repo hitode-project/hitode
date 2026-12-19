@@ -55,6 +55,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
             ("IDirect3D9", 0),
             ("IDirect3D9Ex", 0),
             ("IDirect3DDevice9", 0),
+            ("IDirect3DDevice9Ex", 0),
             ("IDirect3DSurface9", 0),
             ("IDirect3DVertexBuffer9", 0),
             ("IDirect3DIndexBuffer9", 0),
@@ -63,6 +64,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
             ("IDirect3DPixelShader9", 0),
             ("IDirect3DStateBlock9", 0),
             ("IDirect3DSwapChain9", 0),
+            ("IDirect3DSwapChain9Ex", 0),
             ("IDirect3DQuery9", 0),
             ("IDirect3D8", 0),
             ("IDirect3DDevice8", 0),
@@ -90,6 +92,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         shader_cache: None,
         frames: FrameCounters::default(),
         raster_poll: pacing::RasterPoll::default(),
+        fullscreen: None,
         verify_frames: false,
         shared: Rc::new(RefCell::new(SharedD3D9::default())),
     });
@@ -157,6 +160,9 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
         "IDirect3DDevice9",
         IID_DEVICE,
         Payload::Device(Box::new(Device {
+            extended: false,
+            present_count: 0,
+            max_latency: ex::DEFAULT_LATENCY,
             children: BTreeMap::new(),
             pointer: 0,
             factory,
@@ -280,7 +286,7 @@ fn d3d9ex_factory_and_device_share_base_interfaces_and_keep_bound_depth_levels_a
     f.m.ext
         .get_mut::<State>()
         .tables
-        .extend([("IDirect3DDevice9Ex", 0), ("IDirect3DTexture9", 0)]);
+        .insert("IDirect3DTexture9", 0);
     let output = f.packet(0xaabbccddu32);
     assert!(matches!(
         f.call("Direct3DCreate9Ex", &[32, 0]),

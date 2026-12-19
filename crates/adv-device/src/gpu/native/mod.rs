@@ -254,10 +254,16 @@ impl Gpu {
     /// Check device health, test submission gate, and in-flight frame budget
     /// before starting a presentation.
     pub fn admit_present(&self) -> Result<(), Error> {
+        self.admit_present_with_limit(u32::MAX, false)
+    }
+    /// Apply a caller's frame latency limit within the shared queue budget.
+    pub fn admit_present_with_limit(&self, limit: u32, nonblocking: bool) -> Result<(), Error> {
         #[cfg(feature = "test-support")]
         self.stream.0.borrow().admit()?;
         self.check()?;
-        self.execution.worker.admit_present(self.wake.get())
+        self.execution
+            .worker
+            .admit_present(nonblocking || self.wake.get(), limit as usize)
     }
     /// Synchronously drain all commands currently queued in `"adv-gfx-worker"`.
     pub fn drain_worker(&self) {

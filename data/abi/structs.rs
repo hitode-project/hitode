@@ -413,6 +413,46 @@ impl crate::GuestArg for D3DDISPLAYMODE {
 }
 #[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct D3DDISPLAYMODEEX {
+    pub Size: u32,
+    pub Width: u32,
+    pub Height: u32,
+    pub RefreshRate: u32,
+    pub Format: u32,
+    pub ScanLineOrdering: i32,
+}
+const _: () = assert!(core::mem::size_of::<D3DDISPLAYMODEEX>() == 24);
+const _: () = assert!(core::mem::align_of::<D3DDISPLAYMODEEX>() == 4);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEEX, Size) == 0);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEEX, Width) == 4);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEEX, Height) == 8);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEEX, RefreshRate) == 12);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEEX, Format) == 16);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEEX, ScanLineOrdering) == 20);
+impl crate::GuestArg for D3DDISPLAYMODEEX {
+    const KIND: crate::AbiKind = crate::AbiKind::Aggregate;
+    const WORDS: u8 = 6;
+    fn decode(args: &mut crate::Arguments<'_>) -> Result<Self, adv_cpu::backend::MemFault> { args.pod() }
+}
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct D3DDISPLAYMODEFILTER {
+    pub Size: u32,
+    pub Format: u32,
+    pub ScanLineOrdering: i32,
+}
+const _: () = assert!(core::mem::size_of::<D3DDISPLAYMODEFILTER>() == 12);
+const _: () = assert!(core::mem::align_of::<D3DDISPLAYMODEFILTER>() == 4);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEFILTER, Size) == 0);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEFILTER, Format) == 4);
+const _: () = assert!(core::mem::offset_of!(D3DDISPLAYMODEFILTER, ScanLineOrdering) == 8);
+impl crate::GuestArg for D3DDISPLAYMODEFILTER {
+    const KIND: crate::AbiKind = crate::AbiKind::Aggregate;
+    const WORDS: u8 = 3;
+    fn decode(args: &mut crate::Arguments<'_>) -> Result<Self, adv_cpu::backend::MemFault> { args.pod() }
+}
+#[repr(C, align(4))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct D3DDEVICE_CREATION_PARAMETERS {
     pub AdapterOrdinal: u32,
     pub DeviceType: i32,

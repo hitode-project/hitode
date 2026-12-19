@@ -85,7 +85,7 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
     let last = Rect { x: 112, ..first };
     let reason = Reason::Present {
         slot: 1,
-        verify: false,
+        full: false,
     };
     let record_frame = |recording: &mut Recording<_>, value| {
         let mut clear = draw(1, 1, VIEW, &[], &[]);

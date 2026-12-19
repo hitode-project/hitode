@@ -517,7 +517,7 @@ pub(super) fn implicit_back_buffer(
             surface: Some(surface),
             storage: 0,
             owns_surface,
-            lockable: false,
+            lockable: p.Flags & 1 != 0,
             lock: None,
             offscreen_shadow: None,
             container: None,
