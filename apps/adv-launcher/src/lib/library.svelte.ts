@@ -444,9 +444,17 @@ export class LibraryView {
   constructor() {
     const focus = library.takeFocus();
     if (!focus) return;
+    if (focus.afterPlay && appearance.floatingLibrary) {
+      this.compactId = focus.id;
+      return;
+    }
     this.selectedId = focus.id;
-    this.detailOpen = !focus.afterPlay || !appearance.floatingLibrary;
-    if (focus.afterPlay) this.compactId = focus.id;
+    this.detailOpen = true;
+  }
+
+  clearSelection() {
+    this.selectedId = null;
+    this.detailOpen = false;
   }
 
   dismiss = () => { this.dismissed = true; };

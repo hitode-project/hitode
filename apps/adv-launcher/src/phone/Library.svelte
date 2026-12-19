@@ -95,7 +95,7 @@
 
   function closeDetail() {
     animateDetail = false;
-    view.detailOpen = false;
+    view.clearSelection();
   }
 
   function removed(deletedFiles = false) {
@@ -127,18 +127,21 @@
   // Controller Y opens the game's manage sheet from the detail page or focused card.
   $effect(() => {
     if (manageId || arranging) return;
-    const targetId = current?.id ?? items[0]?.id ?? null;
-    if (!targetId) return;
     return spatialNav.onMore(() => {
-      const focusedId =
-        document.activeElement instanceof HTMLElement
-          ? document.activeElement.closest<HTMLElement>(".card[data-id]")?.dataset.id
-          : undefined;
-      manageId = current?.id ?? focusedId ?? targetId;
+      const target = current?.id ?? document.activeElement?.closest<HTMLElement>(".card[data-id]")?.dataset.id;
+      if (!target) return false;
+      manageId = target;
       return true;
     });
   });
 </script>
+
+<svelte:window onkeydown={(event) => {
+  if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && current && !manageId) {
+    event.preventDefault();
+    nav.requestBack();
+  }
+}} />
 
 {#snippet searchField()}
   <label class="field" class:search-pill={floating} class:nav-capsule={floating}>

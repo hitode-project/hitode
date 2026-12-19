@@ -6,7 +6,8 @@
   import { flushSync, onDestroy, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
-  import { resize, watchOverlap } from "../lib/reflow";
+  import { fly } from "svelte/transition";
+  import { anchorAt, resize, watchOverlap } from "../lib/reflow";
   import DetailExtras from "../components/DetailExtras.svelte";
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
@@ -81,13 +82,18 @@
   let closeButton = $state<HTMLButtonElement>();
   let toolbarOverArt = $state(false);
   let closeOverArt = $state(false);
-  const minimized = $derived(floating && !view.detailOpen && !narrow.current);
+  const current = $derived(view.selectedId ? items.find((game) => game.id === view.selectedId) : undefined);
+  const detail = $derived(view.detailOpen ? current : undefined);
+  const minimized = $derived(floating && !detail && !narrow.current);
+  const showCompact = $derived(floating && !view.dismissed && !detail);
 
-  const showCompact = $derived(floating && !view.dismissed && !view.detailOpen);
-
-  const current = $derived<Game | undefined>(
-    items.find((g) => g.id === (view.selectedId ?? (showCompact ? compactGame?.id : null))) ?? items[0],
-  );
+  // Filtering or removing the selection leaves the grid unselected.
+  $effect(() => {
+    if (view.selectedId && !current && library.games.length) {
+      view.clearSelection();
+      popup = "none";
+    }
+  });
 
   $effect(() => {
     if (floating && toolbar && size.scroller && size.grid) {
@@ -111,10 +117,13 @@
 
   // Reuse the zoom animation and its scroll anchor when the detail column changes width.
   function setDetailOpen(open: boolean, anchorId = current?.id) {
-    if (view.detailOpen === open) return;
+    const apply = () => {
+      if (open) view.detailOpen = true;
+      else view.clearSelection();
+    };
     const { grid, scroller } = size;
-    if (!floating || narrow.current || !grid || !scroller) {
-      view.detailOpen = open;
+    if (view.detailOpen === open || narrow.current || !grid || !scroller) {
+      apply();
       return;
     }
     const rect = anchorId
@@ -122,7 +131,7 @@
       : undefined;
     const point = rect && { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     void resize(grid, scroller, () => {
-      flushSync(() => { view.detailOpen = open; });
+      flushSync(apply);
       size.width = grid.clientWidth;
     }, point);
   }
@@ -153,12 +162,11 @@
   }
 
   function closeSheet() {
-    if (showCompact && compactGame) {
-      view.dismiss();
-      return;
-    }
-    if (floating && current && view.detailOpen) {
-      view.compactId = current.id;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest(".grid .card, aside.detail")) active.blur();
+    if (showCompact && compactGame) view.dismiss();
+    if (floating && detail) {
+      view.compactId = detail.id;
       view.dismissed = false;
     }
     setDetailOpen(false);
@@ -172,10 +180,8 @@
   }
 
   async function remove(game: Game, copy: GameCopy | null = null) {
-    const index = items.findIndex((g) => g.id === game.id);
-    const nextId = (items[index + 1] ?? items[index - 1])?.id ?? null;
     await gameStorage.removeGame(game.id, copy);
-    if (view.selectedId === game.id) view.selectedId = nextId;
+    if (view.selectedId === game.id) view.clearSelection();
     popup = "none";
     undoToast = copy ? null : { id: game.id, title: game.title, key: ++toastSeq };
   }
@@ -200,8 +206,7 @@
 
   // The back gesture (Android) closes the menu or dialog, then the detail sheet.
   const canDismissLibrary = $derived(
-    popup !== "none" || contextMenu !== null || (showCompact && !!compactGame) ||
-    (view.detailOpen && (narrow.current || (floating && !!current))),
+    popup !== "none" || contextMenu !== null || (showCompact && !!compactGame) || !!current,
   );
   $effect(() => {
     if (!canDismissLibrary) return;
@@ -217,7 +222,7 @@
   $effect(() => {
     if (!current || contextMenu || manageId || popup === "vndb" || popup === "rename") return;
     return spatialNav.onMore(() => {
-      if (current && !view.detailOpen && (floating || narrow.current)) pick(current);
+      if (current && !view.detailOpen) pick(current);
       popup = popup === "menu" ? "none" : "menu";
       return true;
     });
@@ -229,15 +234,13 @@
   });
 
   onMount(() => {
-    if (!floating) view.selectedId ??= rememberedScroll.id;
     if (size.scroller && (view.selectedId ? rememberedScroll.id === view.selectedId : !floating)) {
       size.scroller.scrollTop = rememberedScroll.top;
     }
   });
 
   onDestroy(() => {
-    const id = device.phone ? view.selectedId : (view.selectedId ?? current?.id ?? null);
-    rememberedScroll = { id, top: size.scroller?.scrollTop ?? 0 };
+    rememberedScroll = { id: view.selectedId, top: size.scroller?.scrollTop ?? 0 };
   });
 
   /** A press outside the menu and its button closes the menu. */
@@ -247,7 +250,7 @@
   }
 
   function dismissOnBlank(event: MouseEvent) {
-    if (!floating || popup !== "none" || contextMenu) return;
+    if (popup !== "none" || contextMenu) return;
     const target = event.target;
     if (target === size.grid || target === size.scroller ||
       (target instanceof Element && target.matches(".collection > header, .grid-wrap > .none"))) closeSheet();
@@ -320,11 +323,15 @@
     if (!event.altKey && items.length > 0) {
       if (size.grid && event.key.startsWith("Arrow")) {
         event.preventDefault();
-        const idx = current ? items.findIndex((g) => g.id === current.id) : 0;
-        const nextIdx = adjacentCard(size.grid, idx, event.key);
-        const next = items[nextIdx];
+        const focusedId = document.activeElement?.closest<HTMLElement>(".card[data-id]")?.dataset.id;
+        const idx = items.findIndex((g) => g.id === (focusedId ?? current?.id));
+        const first = idx < 0 && size.scroller ? anchorAt(size.grid, size.scroller) : null;
+        const next = idx >= 0
+          ? items[adjacentCard(size.grid, idx, event.key)]
+          : items.find((game) => game.id === first?.dataset.id) ?? items[0];
         if (next) {
-          view.selectedId = next.id;
+          if (!floating && !narrow.current) pick(next);
+          else view.selectedId = next.id;
           scrollCardIntoView(next.id);
         }
         return;
@@ -333,7 +340,7 @@
       if (event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
         const active = document.activeElement;
         const onSelectedCard =
-          active === document.body ||
+          (active === document.body && !!detail) ||
           (active instanceof HTMLElement && active.closest(".card")?.getAttribute("data-id") === current.id);
         if (onSelectedCard) {
           event.preventDefault();
@@ -349,8 +356,8 @@
 {#if library.games.length === 0}
   <EmptyLibrary />
 {:else}
-  <div class="body" class:floating class:minimized class:docked={floating && !!current && !minimized && !narrow.current}>
-    <div class="collection" inert={narrow.current && view.detailOpen && !!current}>
+  <div class="body" class:floating class:minimized class:docked={!!detail && !narrow.current}>
+    <div class="collection" inert={narrow.current && !!detail}>
       <header bind:this={toolbar} class:over-art={toolbarOverArt} data-tauri-drag-region>
         <div class="heading" class:sr={floating} data-tauri-drag-region>
           <h1>{t(LIBRARY_FILTERS.find((f) => f.filter === filter)!.label)}</h1>
@@ -386,7 +393,7 @@
       </main>
     </div>
 
-    {#if view.detailOpen && narrow.current && current}
+    {#if narrow.current && detail}
       <button class="shade" onclick={closeSheet} aria-label={t("关闭详情")}></button>
     {/if}
     {#if floating && compactGame}
@@ -394,9 +401,10 @@
       <ResumeGame {game} visible={showCompact} scroller={size.scroller} ondismiss={view.dismiss} now={library.now} onexpand={expandCompact}
         unavailable={game.offline || permissionBlocked(game) ? offlineLabel(game) : undefined} />
     {/if}
-    {#if current}
-      {@const game = current}
-      <aside inert={minimized} class="detail" class:cover-wash={!floating} class:open={view.detailOpen} aria-label={t("游戏详情")} style:--cover-hue={tint}>
+    {#if detail}
+      {@const game = detail}
+      <aside class="detail open" class:cover-wash={!floating} aria-label={t("游戏详情")} style:--cover-hue={tint}
+        transition:fly={{ x: "100%", duration: reduced.current ? 0 : floating && !narrow.current ? 320 : 220 }}>
         <button class="icon-btn d-close" bind:this={closeButton} class:over-art={closeOverArt} onclick={closeSheet} aria-label={floating && !narrow.current ? t("收起详情") : t("关闭详情")}>
           <Icon name={floating ? "chevron-right" : "close"} stroke={1.5} />
         </button>
@@ -438,11 +446,11 @@
           </div>
         </div>
       </aside>
-      {#if popup === "vndb"}
-        <Vndb {game} onclose={closePopup} />
-      {:else if popup === "rename"}
-        <EditTitle {game} onclose={closePopup} />
-      {/if}
+    {/if}
+    {#if current && popup === "vndb"}
+      <Vndb game={current} onclose={closePopup} />
+    {:else if current && popup === "rename"}
+      <EditTitle game={current} onclose={closePopup} />
     {/if}
   </div>
 {/if}
@@ -578,9 +586,12 @@
     scrollbar-gutter: stable;
     padding: 10px 24px 48px 30px;
   }
+  .body:not(.floating).docked .collection { margin-right: 340px; }
   .detail {
-    position: relative;
-    flex: 0 0 340px;
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 2;
+    width: 340px;
     min-width: 0;
     --hero-height: clamp(235px, 42vh, 348px);
   }
@@ -595,7 +606,7 @@
     flex-direction: column;
   }
   .d-close {
-    display: none;
+    display: grid;
     position: absolute;
     z-index: 2;
     top: 14px;
@@ -659,18 +670,7 @@
       transition: margin-right var(--slide);
     }
     .floating.docked header, .floating.docked :global(.grid) { margin-right: var(--travel); }
-    .floating .detail {
-      position: absolute;
-      inset: 0 0 0 auto;
-      width: var(--detail-width);
-      z-index: 2;
-      transition: transform var(--slide), opacity var(--slide), visibility .32s;
-    }
-    .floating.minimized .detail {
-      visibility: hidden;
-      transform: translateX(100%);
-      opacity: 0;
-    }
+    .floating .detail { width: var(--detail-width); }
   }
   .floating .collection { position: relative; }
   .floating .search, .floating .tools, .floating header :global(.add-game > button),
@@ -761,7 +761,6 @@
   .floating .detail h2 { margin: 16px 0 4px; font-size: 19px; }
   .floating .rule { visibility: hidden; margin: 14px 0 0; }
   .floating .d-close {
-    display: grid;
     top: 24px;
     right: 18px;
     width: 42px;
@@ -779,22 +778,11 @@
   }
   @media (max-width: 1100px) {
     .detail {
-      position: absolute;
-      top: 0;
-      right: 0;
-      bottom: 0;
       width: min(360px, 100%);
       z-index: 3;
       box-shadow: -16px 0 40px rgba(0, 0, 0, 0.18);
-      transform: translateX(100%);
-      visibility: hidden;
-      transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0.22s;
     }
     .floating .detail { width: min(var(--detail-width), 100%); box-shadow: none; }
-    .detail.open {
-      transform: none;
-      visibility: visible;
-    }
     .shade { display: block; }
     /* Fade only the library content, keeping the canvas continuous across
        the sidebar and safe areas. The clear layer still dismisses the sheet. */
@@ -802,9 +790,6 @@
     .floating .collection[inert] { opacity: .48; filter: blur(3px); }
     @media (prefers-reduced-motion: no-preference) {
       .floating .collection { transition: opacity .22s ease, filter .22s ease; }
-    }
-    .d-close {
-      display: grid;
     }
   }
   .undo-toast {
