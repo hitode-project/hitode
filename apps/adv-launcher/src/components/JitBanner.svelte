@@ -82,8 +82,8 @@
     padding: 0 14px;
     border: none;
     border-radius: 16px;
-    background: var(--accent);
-    color: #fff;
+    background: var(--accent-fill);
+    color: var(--on-accent);
     font-size: 13px;
   }
   .actions {

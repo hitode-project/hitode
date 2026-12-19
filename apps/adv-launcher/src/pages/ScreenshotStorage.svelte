@@ -1,9 +1,7 @@
 <script lang="ts">
   import Cover from "../components/Cover.svelte";
-  import Icon from "../components/Icon.svelte";
-  import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
+  import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
-  import { device } from "../lib/device.svelte";
   import { gameStorage, type ScreenshotFolder } from "../lib/game-storage.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
@@ -106,115 +104,106 @@
   }
 </script>
 
-{#if device.phone}<PhoneSettingsHeader />{/if}
-<main class="scroll">
-  <div class="page">
-    {#if !device.phone}
-      <button class="quiet back" onclick={() => { if (!nav.requestBack()) nav.back(); }}>
-        <Icon name="chevron-left" size={15} />{t("返回")}
+<Subpage title={t("截图管理")}>
+  {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
+  {#if busy || loading}
+    <p role="status" class="sub">{t(busy ? "正在处理…" : "正在读取文件夹…")}</p>
+  {/if}
+
+  {#if !loading}
+    <div class="summary">
+      <strong>{storageSize(gameStorage.screenshotBytes)}</strong>
+      <span>
+        {gameStorage.screenshotCount > 0
+          ? t("共 {0} 张截图", gameStorage.screenshotCount)
+          : t("无截图")}
+      </span>
+    </div>
+
+    <div class="actions">
+      <button class="secondary" disabled={busy} onclick={() => reveal(null, t("截图"))}>
+        {t("打开截图文件夹")}
       </button>
-    {/if}
-    <h1>{t("截图管理")}</h1>
-    {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
-    {#if busy || loading}
-      <p role="status" class="sub">{t(busy ? "正在处理…" : "正在读取文件夹…")}</p>
-    {/if}
-
-    {#if !loading}
-      <div class="summary">
-        <strong>{storageSize(gameStorage.screenshotBytes)}</strong>
-        <span>
-          {gameStorage.screenshotCount > 0
-            ? t("共 {0} 张截图", gameStorage.screenshotCount)
-            : t("无截图")}
-        </span>
-      </div>
-
-      <div class="actions">
-        <button class="secondary" disabled={busy} onclick={() => reveal(null, t("截图"))}>
-          {t("打开截图文件夹")}
+      {#if gameStorage.screenshots.length > 0}
+        <button class="quiet destructive" disabled={busy} onclick={() => openDialog("all")}>
+          {t("全部删除")}
         </button>
-        {#if gameStorage.screenshots.length > 0}
-          <button class="quiet destructive" disabled={busy} onclick={() => openDialog("all")}>
-            {t("全部删除")}
-          </button>
-        {/if}
-      </div>
+      {/if}
+    </div>
 
-      {#if orphanFolders.length > 0}
-        <section class="orphans">
-          <div class="orphans-head">
-            <div>
-              <strong>{t("未关联游戏")} · {storageSize(gameStorage.orphanScreenshotBytes)}</strong>
-              <p class="sub">{t("这些截图所属的游戏已移出游戏库，可安全释放。")}</p>
+    {#if orphanFolders.length > 0}
+      <section class="orphans">
+        <div class="orphans-head">
+          <div>
+            <strong>{t("未关联游戏")} · {storageSize(gameStorage.orphanScreenshotBytes)}</strong>
+            <p class="sub">{t("这些截图所属的游戏已移出游戏库，可安全释放。")}</p>
+          </div>
+          <button
+            class="primary destructive-button"
+            disabled={busy}
+            onclick={() => openDialog("orphans")}
+          >
+            {t("全部清理")}
+          </button>
+        </div>
+        {#each orphanFolders as folder (folder.gameId)}
+          <div class="row">
+            <div class="info">
+              <strong>{t("已移出游戏库的游戏")}</strong>
+              <span class="sub">{t("{0} 张", folder.count)}</span>
             </div>
+            <span class="size">{storageSize(folder.bytes)}</span>
             <button
-              class="primary destructive-button"
+              class="quiet"
               disabled={busy}
-              onclick={() => openDialog("orphans")}
+              onclick={() => reveal(folder.gameId, t("已移出游戏库的游戏"))}
             >
-              {t("全部清理")}
+              {t("打开")}
+            </button>
+            <button
+              class="quiet destructive"
+              disabled={busy}
+              onclick={() => openDialog("one", folder)}
+            >
+              {t("删除")}
             </button>
           </div>
-          {#each orphanFolders as folder (folder.gameId)}
-            <div class="row">
-              <div class="info">
-                <strong>{t("已移出游戏库的游戏")}</strong>
-                <span class="sub">{t("{0} 张", folder.count)}</span>
-              </div>
-              <span class="size">{storageSize(folder.bytes)}</span>
-              <button
-                class="quiet"
-                disabled={busy}
-                onclick={() => reveal(folder.gameId, t("已移出游戏库的游戏"))}
-              >
-                {t("打开")}
-              </button>
-              <button
-                class="quiet destructive"
-                disabled={busy}
-                onclick={() => openDialog("one", folder)}
-              >
-                {t("删除")}
-              </button>
-            </div>
-          {/each}
-        </section>
-      {/if}
-
-      {#if linkedFolders.length > 0}
-        <section class="list">
-          {#each linkedFolders as { folder, game } (folder.gameId)}
-            <div class="row">
-              <Cover {game} style="width: 44px; flex: none; border-radius: 5px" />
-              <div class="info">
-                <strong lang="ja">{game.title}</strong>
-                <span class="sub">{t("{0} 张", folder.count)}</span>
-              </div>
-              <span class="size">{storageSize(folder.bytes)}</span>
-              <button
-                class="quiet"
-                disabled={busy}
-                onclick={() => reveal(folder.gameId, game.title)}
-              >
-                {t("打开")}
-              </button>
-              <button
-                class="quiet destructive"
-                disabled={busy}
-                onclick={() => openDialog("one", folder, game.title)}
-              >
-                {t("删除")}
-              </button>
-            </div>
-          {/each}
-        </section>
-      {:else if orphanFolders.length === 0}
-        <p class="sub empty">{t("无截图")}</p>
-      {/if}
+        {/each}
+      </section>
     {/if}
-  </div>
-</main>
+
+    {#if linkedFolders.length > 0}
+      <section class="list item-grid">
+        {#each linkedFolders as { folder, game } (folder.gameId)}
+          <div class="row">
+            <Cover {game} style="width: 44px; flex: none; border-radius: 5px" />
+            <div class="info">
+              <strong lang="ja">{game.title}</strong>
+              <span class="sub">{t("{0} 张", folder.count)}</span>
+            </div>
+            <span class="size">{storageSize(folder.bytes)}</span>
+            <button
+              class="quiet"
+              disabled={busy}
+              onclick={() => reveal(folder.gameId, game.title)}
+            >
+              {t("打开")}
+            </button>
+            <button
+              class="quiet destructive"
+              disabled={busy}
+              onclick={() => openDialog("one", folder, game.title)}
+            >
+              {t("删除")}
+            </button>
+          </div>
+        {/each}
+      </section>
+    {:else if orphanFolders.length === 0}
+      <p class="sub empty">{t("无截图")}</p>
+    {/if}
+  {/if}
+</Subpage>
 
 <dialog
   bind:this={dialog}
@@ -289,11 +278,7 @@
 </dialog>
 
 <style>
-  main { flex: 1 1 0; min-height: 0; overflow: auto; }
-  .page { box-sizing: border-box; max-width: 640px; margin: 0 auto; padding: 36px 32px 56px; }
-  h1 { margin: 0 0 20px; font-size: 26px; line-height: 1.25; font-weight: 600; letter-spacing: -0.01em; }
   h2 { margin: 0; font-size: 17px; }
-  .back { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 10px -8px; }
   .summary, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
   .sub, .summary span { color: var(--fg3); font-size: 13px; }
   .summary { align-items: baseline; margin-bottom: 14px; }
@@ -314,5 +299,4 @@
   dialog { box-sizing: border-box; color: var(--fg); background: var(--pop); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08); padding: 22px 24px 20px; width: min(440px, calc(100% - 32px)); }
   dialog::backdrop { background: rgba(0, 0, 0, 0.42); }
   dialog .actions { justify-content: flex-end; margin: 16px 0 0; }
-  :global(:root[data-device="phone"]) .page { padding: 8px calc(20px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(20px + var(--safe-left)); }
 </style>

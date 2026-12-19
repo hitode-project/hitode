@@ -219,6 +219,19 @@
     outline: none;
     animation: pop 0.14s ease-out;
   }
+  :global([data-layout="floating"]) .menu {
+    background: var(--panel);
+    border-radius: 24px;
+    padding: 10px;
+    max-height: calc(100vh - 28px);
+    overflow-y: auto;
+    box-shadow: var(--shadow);
+  }
+  :global([data-layout="floating"]) .menu:not(.fixed) {
+    top: auto;
+    bottom: calc(100% + 10px);
+    right: 0;
+  }
   .menu.fixed {
     position: fixed;
     right: auto;

@@ -50,6 +50,13 @@
     cursor: pointer;
     transition: background-color 0.15s ease;
   }
+  :global([data-layout="floating"]) .selw {
+    background: var(--control-fill);
+    border-radius: 99px;
+    min-width: 0;
+    padding-inline: 14px;
+    height: 36px;
+  }
   .selw:hover {
     background: var(--sel);
   }

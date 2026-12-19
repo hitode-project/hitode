@@ -67,7 +67,7 @@
     padding: 0 12px;
     border: 1px solid var(--accent);
     border-radius: 14px;
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font: inherit;
     font-size: 12px;

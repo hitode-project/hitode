@@ -5,16 +5,16 @@
   import { call, inTauri } from "../lib/bridge";
   import type { Novel } from "../lib/host";
   import type { ImportPick } from "../lib/import-flow.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { previewNovels } from "../lib/fake-import";
+  import { activeSkin, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import ImportOption from "./ImportOption.svelte";
-  import PhoneImportOption from "./PhoneImportOption.svelte";
   import VndbConsent from "./VndbConsent.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
-  const Row = untrack(() => (phone ? PhoneImportOption : ImportOption));
 
-  let query = $state(untrack(() => pick.title));
+  const floating = $derived(activeSkin().layout === "floating");
+  let query = $state(untrack(() => inTauri ? pick.title : ""));
   let results = $state<Novel[]>([]);
   let more = $state(false);
   let page = 0;
@@ -37,12 +37,19 @@
 
   function pickNovel(vn: Novel | null): void {
     pick.setVndb(vn);
-    collapsed = true;
+    collapsed = vn !== null;
   }
 
   async function search(next = false): Promise<void> {
     const text = next ? activeQuery : query.trim();
-    if (!text || !inTauri) return;
+    if (!inTauri) {
+      results = previewNovels(text);
+      expanded = false;
+      collapsed = false;
+      searched = true;
+      return;
+    }
+    if (!text) return;
     const id = ++request;
     const number = next ? page + 1 : 1;
     busy = true;
@@ -71,7 +78,10 @@
   }
 
   onMount(() => {
-    if (!inTauri) return;
+    if (!inTauri) {
+      results = previewNovels().slice(0, 3);
+      return;
+    }
     if (!prefs.vndbAsked) asking = true;
     else if (prefs.fetchVndb) void search();
   });
@@ -79,23 +89,25 @@
   const year = (vn: Novel) => vn.released?.slice(0, 4);
 </script>
 
-<fieldset>
-  <legend class="lbl">VNDB</legend>
-  <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
-    <input type="search" lang="ja" aria-label={t("名称或 VNDB 链接")} placeholder={t("名称或 VNDB 链接")} bind:value={query} maxlength="200" />
-    <button class="quiet" disabled={!query.trim() || !inTauri}>{t("搜索")}</button>
-  </form>
+<fieldset class:floating>
+  <legend class="lbl">VNDB{#if !inTauri} · {t("本地预览")}{/if}</legend>
+  {#if !collapsed || !floating || !pick.vndb}
+    <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
+      <input type="search" lang="ja" aria-label={t("名称或 VNDB 链接")} placeholder={t("名称或 VNDB 链接")} bind:value={query} maxlength="200" />
+      <button class="quiet" disabled={busy || (inTauri && !query.trim())}>{t("搜索")}</button>
+    </form>
+  {/if}
   <div class="stack" aria-busy={busy}>
     {#if !collapsed || pick.vndb === null}
       <div class="item" transition:slide={{ duration: 180 }}>
-        <Row name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
+        <ImportOption name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
           <span class="name">{t("不关联")}</span>
-        </Row>
+        </ImportOption>
       </div>
     {/if}
     {#each shown as vn (vn.id)}
       <div class="item" transition:slide={{ duration: 180 }}>
-      <Row name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
+      <ImportOption name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
         <span class="thumb">
           {#if vn.image}<img src={vn.image.thumbnail} alt="" class:blur={prefs.blurAdult && vn.image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
@@ -103,7 +115,7 @@
           <span class="name" lang="ja">{vn.alttitle || vn.title}</span>
           <span class="meta" lang="ja">{[year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
         </span>
-      </Row>
+      </ImportOption>
       </div>
     {/each}
   </div>
@@ -130,6 +142,12 @@
     all: unset;
     display: block;
   }
+  .floating .lbl { color: var(--accent); font-weight: 600; }
+  .floating .linkf { background: var(--control-fill); border-radius: 22px; }
+  .floating .thumb { border-radius: 8px; width: auto; max-width: 78px; }
+  .floating .thumb img { width: auto; max-width: 78px; }
+  .floating .name { white-space: normal; overflow-wrap: anywhere; }
+  .floating .text { padding-block: 8px; }
   .lbl {
     margin: 0 0 12px;
     padding: 0;

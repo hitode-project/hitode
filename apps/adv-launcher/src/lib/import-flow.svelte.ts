@@ -442,7 +442,7 @@ export class ImportPick {
           }
         }
       } else {
-        this.addedId = addToLibrary(title, this.enc, inspection.folder);
+        this.addedId = addToLibrary(title, this.enc, inspection.folder, this.vndb, exe.name);
       }
     } catch (error) {
       this.error = String(error);

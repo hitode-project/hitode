@@ -3,9 +3,11 @@
   import GameFontFiles from "./GameFontFiles.svelte";
   import GameFontMap from "./GameFontMap.svelte";
   import GameLaunchOptions from "./GameLaunchOptions.svelte";
+  import GameSheetHeader from "./GameSheetHeader.svelte";
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
   import Icon from "./Icon.svelte";
+  import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import UpscalingSelect from "./UpscalingSelect.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
@@ -51,226 +53,223 @@
 {/snippet}
 
 <main class="scroll" style="flex: 1 1 0; min-height: 0; overflow: auto">
-  <div class="sheet" role="region" aria-labelledby="gs-title" aria-describedby="gs-game">
-    <div class="top">
-      <span class="th" aria-hidden="true"><span class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined}></span></span>
-      <div style="flex: 1; min-width: 0">
-        <h1 id="gs-title">{t("此游戏的设置")}</h1>
-        <div id="gs-game" lang="ja" class="ellipsis" style="font-size: 13px; color: var(--fg2)">{game.title}</div>
-      </div>
-      <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}><Icon name="close" stroke={1.5} /></button>
-    </div>
+  <div class="sheet game-sheet" role="region" aria-labelledby="gs-title" aria-describedby="gs-game">
+    <GameSheetHeader {game} title={t("此游戏的设置")} prefix="gs" />
 
-    <div class="body">
+    <div class="body settings-groups section-grid">
       {#if form.error}<p class="err" role="alert">{form.error}</p>{/if}
-      {#if device.gameView || device.simulated}
+      {#if device.gameView || preview}
         <p class="note">{t("光盘与字体设置在下次启动时生效。")}</p>
       {/if}
-      <section class="sec" aria-labelledby="gs-run">
-        <h2 id="gs-run">{t("运行")}</h2>
-        <div class="row">
-          <span class="t">{t("主程序")}</span>
-          <label class="selw exe">
-            <span class="sel-label">{form.exe}</span>
-            <Icon name="chevron-down" size={12} stroke={1.6} />
-            <select aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
-              {#each form.exes as exe (exe)}
-                <option value={exe} selected={exe === form.exe}>{exe}</option>
-              {/each}
-            </select>
-          </label>
-        </div>
-        {#if !game.setup}<GameLaunchOptions {form} />{/if}
-        <div class="row" style="min-height: 64px">
-          <span class="t" style="display: flex; flex-direction: column; gap: 3px">
-            <span>{t("编码")}</span>
-            <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
-          </span>
-          <SettingsSeg
-            variant="sheet"
-            label={t("编码")}
-            value={String(game.codepage)}
-            onpick={(v) => form.setCodepage(Number(v) as Codepage)}
-            options={[
-              { value: "932", label: t("日文") },
-              { value: "936", label: t("简体中文") },
-              { value: "950", label: t("繁体中文") },
-            ]}
-          />
-        </div>
-        <div class="row">
-          <span class="t">{t("存档")}</span>
-          <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
-            {t("管理存档")}
-          </button>
-        </div>
-        {#if device.gameView || device.simulated}
+      <div class="section-stack">
+        <section class="sec" aria-labelledby="gs-run">
+          <h2 id="gs-run">{t("运行")}</h2>
           <div class="row">
-            <span class="t">{t("光盘")}</span>
-            <span class="val" style="font-size: 12px">{t("更换光盘需重新启动游戏")}</span>
+            <span class="t">{t("主程序")}</span>
+            <label class="selw exe">
+              <span class="sel-label">{form.exe}</span>
+              <Icon name="chevron-down" size={12} stroke={1.6} />
+              <select aria-label={t("主程序")} onchange={(e) => form.setExe(e.currentTarget.value)}>
+                {#each form.exes as exe (exe)}
+                  <option value={exe} selected={exe === form.exe}>{exe}</option>
+                {/each}
+              </select>
+            </label>
           </div>
-          {#each setup.discs as disc, i (`${i}:${disc}`)}
-            <div class="row sm">
-              <span class="drv">{GameForm.LETTERS[i] ?? `#${i + 1}`}</span>
-              <span class="disc ellipsis">{disc}</span>
-              <button class="quiet" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
-            </div>
-          {/each}
-          <div class="row sm">
-            <button class="quiet" style="margin-left: -10px" onclick={() => form.addDisc()} disabled={form.discsFull}>
-              {t("添加光盘镜像…")}
-            </button>
-          </div>
-          <div class="row">
-            <span class="t">{t("运行其他文件")}</span>
-            {#if form.otherRunHint}
-              <span class="val ellipsis" style="font-size: 12px">{form.otherRunHint}</span>
-            {/if}
-            <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
-              {t("打开…")}
-            </button>
-          </div>
-        {/if}
-      </section>
-
-      <section class="sec" aria-labelledby="gs-view">
-        <h2 id="gs-view">{t("画面")}</h2>
-        {#if device.gameView || device.simulated}
-          <div class="row" class:ov={form.overridden("scale") || form.overridden("customAspect") || form.overridden("customZoom")}>
-            {@render head("scale", t("缩放"))}
+          {#if !game.setup}<GameLaunchOptions {form} />{/if}
+          <div class="row" style="min-height: 64px">
+            <span class="t" style="display: flex; flex-direction: column; gap: 3px">
+              <span>{t("编码")}</span>
+              <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
+            </span>
             <SettingsSeg
               variant="sheet"
-              label={t("缩放")}
-              value={form.value("scale")}
-              onpick={(v) => form.pick("scale", v)}
-              options={device.touch
-                ? [
-                    { value: "fit", label: t("适应") },
-                    { value: "int", label: t("整数倍") },
-                    { value: "stretch", label: t("拉伸") },
-                    { value: "custom", label: t("自定义") },
-                  ]
-                : [
-                    { value: "fit", label: t("适应") },
-                    { value: "int", label: t("整数倍") },
-                    { value: "stretch", label: t("拉伸") },
-                  ]}
+              label={t("编码")}
+              value={String(game.codepage)}
+              onpick={(v) => form.setCodepage(Number(v) as Codepage)}
+              options={[
+                { value: "932", label: t("日文") },
+                { value: "936", label: t("简体中文") },
+                { value: "950", label: t("繁体中文") },
+              ]}
             />
           </div>
-          {#if device.touch && form.value("scale") === "custom"}
-            <div class="custom-frame">
-              <div class="cf-row">
-                <span class="cf-label">{t("目标比例")}</span>
-                <div class="cf-presets">
-                  {#each ASPECT_PRESETS as p (p.label)}
-                    <button
-                      type="button"
-                      class="quiet cf-pill"
-                      class:on={Math.abs(form.value("customAspect") - p.aspect) <= 12}
-                      onclick={() => form.pick("customAspect", p.aspect)}
-                    >{p.label}</button>
-                  {/each}
-                </div>
-                <span class="val mono">{formatAspect(form.value("customAspect"))}</span>
+          <div class="row">
+            <span class="t">{t("存档")}</span>
+            <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
+              {t("管理存档")}
+            </button>
+          </div>
+          {#if device.gameView || preview}
+            <div class="row">
+              <span class="t">{t("光盘")}</span>
+              <span class="val" style="font-size: 12px">{t("更换光盘需重新启动游戏")}</span>
+            </div>
+            {#each setup.discs as disc, i (`${i}:${disc}`)}
+              <div class="row sm">
+                <span class="drv">{GameForm.LETTERS[i] ?? `#${i + 1}`}</span>
+                <span class="disc ellipsis">{disc}</span>
+                <button class="quiet" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
               </div>
-              <input
-                class="cf-range"
-                type="range"
-                min={CUSTOM_ASPECT_MIN}
-                max={CUSTOM_ASPECT_MAX}
-                step={10}
-                value={form.value("customAspect")}
-                aria-label={t("目标比例")}
-                oninput={(e) => form.pick("customAspect", Number(e.currentTarget.value))}
-              />
-              <div class="cf-row">
-                <span class="cf-label">{t("画面大小")}</span>
-                <span class="val mono">{formatZoom(form.value("customZoom"))}</span>
-              </div>
-              <input
-                class="cf-range"
-                type="range"
-                min={CUSTOM_ZOOM_MIN}
-                max={CUSTOM_ZOOM_MAX}
-                step={10}
-                value={form.value("customZoom")}
-                aria-label={t("画面大小")}
-                oninput={(e) => form.pick("customZoom", Number(e.currentTarget.value))}
-              />
+            {/each}
+            <div class="row sm">
+              <button class="quiet" style="margin-left: -10px" onclick={() => form.addDisc()} disabled={form.discsFull}>
+                {t("添加光盘镜像…")}
+              </button>
+            </div>
+            <div class="row">
+              <span class="t">{t("运行其他文件")}</span>
+              {#if form.otherRunHint}
+                <span class="val ellipsis" style="font-size: 12px">{form.otherRunHint}</span>
+              {/if}
+              <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
+                {t("打开…")}
+              </button>
             </div>
           {/if}
-        {/if}
-        <div class="row" class:ov={form.overridden("filter")}>
-          {@render head("filter", t("超分辨率"))}
-          <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
-            inherit={form.global.filter}
-            onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
-        </div>
-      </section>
+        </section>
 
-      {#if device.gameView || device.simulated}
-        <section class="sec" aria-labelledby="gs-font">
-          <h2 id="gs-font">{t("字体")}</h2>
-          <GameFontFiles {form} />
-          {#each fonts as f (f.key)}
-            {@const cur = form.value(f.key)}
-            <div class="row" class:ov={form.overridden(f.key)}>
-              {@render head(f.key, f.name, f.lang)}
-              <svg class="arrow" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"></path></svg>
-              <label class="selw">
-                <span class="sel-label">{cur === "auto" ? t("自动") : cur.startsWith("font:") ? cur.slice(5) : cur}</span>
-                <Icon name="chevron-down" size={12} stroke={1.6} />
-                <select aria-label={t("{0} 的替换字体", f.name)} onchange={(e) => form.pick(f.key, e.currentTarget.value)}>
-                  <option value="auto" selected={cur === "auto"}>{t("自动")}</option>
-                  <FontOptions {form} value={cur} />
-                </select>
-              </label>
+        <section class="sec" aria-labelledby="gs-view">
+          <h2 id="gs-view">{t("画面")}</h2>
+          {#if device.gameView || preview}
+            <div class="row" class:ov={form.overridden("scale") || form.overridden("customAspect") || form.overridden("customZoom")}>
+              {@render head("scale", t("缩放"))}
+              <SettingsSeg
+                variant="sheet"
+                label={t("缩放")}
+                value={form.value("scale")}
+                onpick={(v) => form.pick("scale", v)}
+                options={device.touch
+                  ? [
+                      { value: "fit", label: t("适应") },
+                      { value: "int", label: t("整数倍") },
+                      { value: "stretch", label: t("拉伸") },
+                      { value: "custom", label: t("自定义") },
+                    ]
+                  : [
+                      { value: "fit", label: t("适应") },
+                      { value: "int", label: t("整数倍") },
+                      { value: "stretch", label: t("拉伸") },
+                    ]}
+              />
             </div>
-          {/each}
-          <GameFontMap {form} />
-          <div style="padding: 14px 0; border-bottom: 1px solid var(--line)">
-            <div class="pv {form.smoothClass}" role="group" aria-label={t("字体预览")}>
-              {#each fonts as f (f.key)}
-                <div class="pvr">
-                  <span lang={f.lang} style="font-size: 12px; color: var(--fg3); white-space: nowrap">{f.name}</span>
-                  <span class="pvl" lang={f.lang} style:font-family={GameForm.fontFamily(form.value(f.key), f.lang)}>{f.preview}</span>
+            {#if device.touch && form.value("scale") === "custom"}
+              <div class="custom-frame">
+                <div class="cf-row">
+                  <span class="cf-label">{t("目标比例")}</span>
+                  <div class="cf-presets">
+                    {#each ASPECT_PRESETS as p (p.label)}
+                      <button
+                        type="button"
+                        class="quiet cf-pill"
+                        class:on={Math.abs(form.value("customAspect") - p.aspect) <= 12}
+                        onclick={() => form.pick("customAspect", p.aspect)}
+                      >{p.label}</button>
+                    {/each}
+                  </div>
+                  <span class="val mono">{formatAspect(form.value("customAspect"))}</span>
                 </div>
-              {/each}
+                <input
+                  class="cf-range"
+                  type="range"
+                  min={CUSTOM_ASPECT_MIN}
+                  max={CUSTOM_ASPECT_MAX}
+                  step={10}
+                  value={form.value("customAspect")}
+                  aria-label={t("目标比例")}
+                  oninput={(e) => form.pick("customAspect", Number(e.currentTarget.value))}
+                />
+                <div class="cf-row">
+                  <span class="cf-label">{t("画面大小")}</span>
+                  <span class="val mono">{formatZoom(form.value("customZoom"))}</span>
+                </div>
+                <input
+                  class="cf-range"
+                  type="range"
+                  min={CUSTOM_ZOOM_MIN}
+                  max={CUSTOM_ZOOM_MAX}
+                  step={10}
+                  value={form.value("customZoom")}
+                  aria-label={t("画面大小")}
+                  oninput={(e) => form.pick("customZoom", Number(e.currentTarget.value))}
+                />
+              </div>
+            {/if}
+          {/if}
+          <div class="row" class:ov={form.overridden("filter")}>
+            {@render head("filter", t("超分辨率"))}
+            <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
+              inherit={form.global.filter}
+              onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
+          </div>
+        </section>
+      </div>
+
+      {#if device.gameView || preview}
+        <div class="section-stack">
+          <section class="sec" aria-labelledby="gs-font">
+            <h2 id="gs-font">{t("字体")}</h2>
+            <GameFontFiles {form} />
+            {#each fonts as f (f.key)}
+              {@const cur = form.value(f.key)}
+              <div class="row" class:ov={form.overridden(f.key)}>
+                {@render head(f.key, f.name, f.lang)}
+                <svg class="arrow" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"></path></svg>
+                <label class="selw">
+                  <span class="sel-label">{cur === "auto" ? t("自动") : cur.startsWith("font:") ? cur.slice(5) : cur}</span>
+                  <Icon name="chevron-down" size={12} stroke={1.6} />
+                  <select aria-label={t("{0} 的替换字体", f.name)} onchange={(e) => form.pick(f.key, e.currentTarget.value)}>
+                    <option value="auto" selected={cur === "auto"}>{t("自动")}</option>
+                    <FontOptions {form} value={cur} />
+                  </select>
+                </label>
+              </div>
+            {/each}
+            <GameFontMap {form} />
+            <div style="padding: 14px 0; border-bottom: 1px solid var(--line)">
+              <div class="pv {form.smoothClass}" role="group" aria-label={t("字体预览")}>
+                {#each fonts as f (f.key)}
+                  <div class="pvr">
+                    <span lang={f.lang} style="font-size: 12px; color: var(--fg3); white-space: nowrap">{f.name}</span>
+                    <span class="pvl" lang={f.lang} style:font-family={GameForm.fontFamily(form.value(f.key), f.lang)}>{f.preview}</span>
+                  </div>
+                {/each}
+              </div>
             </div>
-          </div>
-          <div class="row" class:ov={form.overridden("smooth")}>
-            {@render head("smooth", t("字形平滑"))}
-            <SettingsSeg
-              variant="sheet"
-              label={t("字形平滑")}
-              value={form.value("smooth")}
-              onpick={(v) => form.pick("smooth", v)}
-              options={[
-                { value: "game", label: t("跟随游戏") },
-                { value: "on", label: t("开") },
-                { value: "off", label: t("关") },
-              ]}
-            />
-          </div>
-        </section>
+            <div class="row" class:ov={form.overridden("smooth")}>
+              {@render head("smooth", t("字形平滑"))}
+              <SettingsSeg
+                variant="sheet"
+                label={t("字形平滑")}
+                value={form.value("smooth")}
+                onpick={(v) => form.pick("smooth", v)}
+                options={[
+                  { value: "game", label: t("跟随游戏") },
+                  { value: "on", label: t("开") },
+                  { value: "off", label: t("关") },
+                ]}
+              />
+            </div>
+          </section>
 
-        <section class="sec" aria-labelledby="gs-input">
-          <h2 id="gs-input">{t("输入")}</h2>
-          <div class="row" class:ov={form.overridden("ff")}>
-            {@render head("ff", t("快进键"))}
-            <SettingsSeg
-              variant="sheet"
-              label={t("快进键")}
-              value={form.value("ff")}
-              onpick={(v) => form.pick("ff", v)}
-              options={[
-                { value: "hold", label: t("按住") },
-                { value: "toggle", label: t("切换") },
-              ]}
-            />
-          </div>
+          <section class="sec" aria-labelledby="gs-input">
+            <h2 id="gs-input">{t("输入")}</h2>
+            <div class="row" class:ov={form.overridden("ff")}>
+              {@render head("ff", t("快进键"))}
+              <SettingsSeg
+                variant="sheet"
+                label={t("快进键")}
+                value={form.value("ff")}
+                onpick={(v) => form.pick("ff", v)}
+                options={[
+                  { value: "hold", label: t("按住") },
+                  { value: "toggle", label: t("切换") },
+                ]}
+              />
+            </div>
 
-        </section>
+          </section>
+        </div>
       {/if}
 
       <nav aria-label={t("更多")} style="display: flex; gap: 4px; margin: -8px 0 0 -10px">
@@ -295,8 +294,8 @@
     </div>
 
     <div class="foot">
-      {#if device.gameView || device.simulated}
-        <button class="quiet" style="margin-left: -10px" disabled={!form.anyOverridden} onclick={() => form.resetAll()}>{t("全部恢复默认")}</button>
+      {#if device.gameView || preview}
+        <button class="quiet" disabled={!form.anyOverridden} onclick={() => form.resetAll()}>{t("全部恢复默认")}</button>
       {/if}
       <div style="flex: 1"></div>
       <button class="primary" onclick={() => nav.back()}>{t("完成")}</button>
@@ -325,35 +324,6 @@
     --pop: #222224;
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.3);
   }
-  :global(:root[data-theme="dark"][data-accent="blue"]) .sheet {
-    --mark: #6b93ee;
-  }
-  .top {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    padding: 20px 18px 16px 24px;
-    border-bottom: 1px solid var(--line);
-  }
-  h1 {
-    margin: 0;
-    font-size: 18px;
-    line-height: 26px;
-    font-weight: 600;
-  }
-  .th {
-    position: relative;
-    flex: 0 0 auto;
-    width: 34px;
-    aspect-ratio: 5 / 7;
-    border-radius: 4px;
-    overflow: hidden;
-    box-shadow: 0 0 0 1px var(--line);
-  }
-  .art {
-    position: absolute;
-    inset: 0;
-  }
   .body {
     padding: 20px 24px;
     display: flex;
@@ -375,6 +345,7 @@
     font-size: 12.5px;
     line-height: 1.45;
   }
+  .foot .quiet { margin-left: -10px; }
   .foot {
     position: sticky;
     bottom: 0;
@@ -386,12 +357,12 @@
     border-radius: 0 0 16px 16px;
     background: var(--pop);
   }
+
   .ellipsis {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-
   .sec {
     display: flex;
     flex-direction: column;
@@ -602,7 +573,7 @@
     font-size: 12px;
   }
   .cf-pill.on {
-    background: var(--mark);
+    background: var(--accent-fill);
     color: var(--on-accent);
   }
   .cf-range {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { activeSkin } from "../lib/prefs.svelte";
   import { t } from "../lib/i18n.svelte";
   import ArchivedRecords from "../components/ArchivedRecords.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
@@ -16,10 +17,10 @@
 </script>
 
 <div class="screen">
-  <PhoneSettingsHeader label={t("返回游戏库")} />
+  <PhoneSettingsHeader label={t("返回游戏库")} title={t("游玩统计")} />
 
   <main class="scroll">
-    <h1>{t("游玩统计")}</h1>
+    {#if activeSkin().layout !== "floating"}<h1>{t("游玩统计")}</h1>{/if}
 
     <div class="seg" role="group" aria-label={t("时间范围")}>
       {#each STATS_RANGES as r (r.value)}
@@ -54,6 +55,13 @@
 </div>
 
 <style>
+  :global([data-layout="floating"]) main > :global(section) {
+    background: var(--panel);
+    border-radius: var(--panel-radius);
+    box-shadow: var(--shadow);
+    padding: 18px;
+  }
+  :global([data-layout="floating"]) .seg, :global([data-layout="floating"]) .seg button { border-radius: 99px; }
   .screen {
     flex: 1 1 0;
     min-height: 0;
@@ -70,6 +78,10 @@
     gap: 24px;
     scrollbar-width: none;
   }
+  :global([data-layout="floating"]) main {
+    padding-inline: calc(var(--safe-left) + 16px) calc(var(--safe-right) + 16px);
+    gap: 16px;
+  }
   main::-webkit-scrollbar {
     display: none;
   }
@@ -79,6 +91,14 @@
     line-height: 1.25;
     font-weight: 600;
   }
+  :global([data-layout="floating"]) .seg {
+    align-self: center;
+    background: var(--panel);
+    box-shadow: var(--shadow);
+    padding: 5px;
+  }
+  :global([data-layout="floating"]) .seg button { min-width: 50px; }
+  :global([data-layout="floating"]) .seg button.on { background: var(--control-fill); }
   .seg {
     --seg-on: #ffffff;
     flex: 0 0 auto;

@@ -3,65 +3,59 @@
   import { prefs } from "../lib/prefs.svelte";
   import { ACCENTS, setPref } from "../lib/settings-form.svelte";
 
-  /** `touch`: the phone's larger swatches with an inner ring. */
   let { touch = false }: { touch?: boolean } = $props();
 </script>
 
 <div class="swatches" class:touch role="group" aria-label={t("强调色")}>
   {#each ACCENTS as a (a.value)}
     <button
-      class="swatch"
-      class:on={prefs.accent === a.value}
-      aria-label={a.label}
+      data-accent={a.value}
+      title={t(a.label)}
+      aria-label={t(a.label)}
       aria-pressed={prefs.accent === a.value}
       onclick={() => setPref("accent", a.value)}
     >
-      <span style:background={a.color}></span>
+      <span></span>
     </button>
   {/each}
 </div>
 
 <style>
   .swatches {
-    display: flex;
-    gap: 10px;
-  }
-  .swatches.touch {
-    gap: 4px;
-  }
-  .swatch {
-    all: unset;
-    box-sizing: border-box;
-    width: 28px;
-    height: 28px;
-    border-radius: 14px;
-    cursor: pointer;
     display: grid;
-    place-items: center;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    width: min(100%, 336px);
   }
-  .swatch span {
-    width: 20px;
-    height: 20px;
-    border-radius: 10px;
+  button {
+    all: unset;
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    height: 40px;
+    border-radius: 12px;
+    cursor: pointer;
   }
-  .swatch.on {
-    box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg3);
+  button span {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--swatch);
+    box-shadow: inset 0 0 0 1px var(--line), 0 2px 5px var(--line);
   }
-  .touch .swatch {
-    width: 36px;
-    height: 36px;
-    border-radius: 18px;
-  }
-  .touch .swatch span {
-    width: 22px;
-    height: 22px;
-    border-radius: 11px;
-  }
-  .touch .swatch.on {
-    box-shadow: inset 0 0 0 2px var(--fg3);
-  }
-  .swatch:focus-visible {
+  button[aria-pressed="true"] span {
     outline: 2px solid var(--accent);
-    outline-offset: 2px;
+    outline-offset: 3px;
   }
+  button:focus-visible { outline: 2px solid var(--accent); }
+  .touch {
+    width: 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    row-gap: 6px;
+  }
+  .touch button { height: 46px; }
+  .touch button span { width: 34px; height: 34px; }
+  :global([data-layout="floating"]) .swatches:not(.touch) { width: min(100%, 368px); }
+  :global([data-layout="floating"]) .swatches:not(.touch) button span { width: 30px; height: 30px; }
+  :global([data-layout="floating"]) .touch button { height: 50px; }
+  :global([data-layout="floating"]) .touch button span { width: 38px; height: 38px; }
 </style>

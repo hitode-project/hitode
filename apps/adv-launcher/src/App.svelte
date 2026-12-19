@@ -16,7 +16,7 @@
   import { jit } from "./lib/jit.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
-  import { prefs } from "./lib/prefs.svelte";
+  import { activeSkin, prefs } from "./lib/prefs.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
   import Game from "./pages/Game.svelte";
@@ -84,6 +84,9 @@
     const root = document.documentElement;
     root.lang = locale() === "zh" ? "zh-CN" : locale();
     root.dataset.theme = prefs.theme === "system" ? (systemDark ? "dark" : "light") : prefs.theme;
+    root.dataset.skin = activeSkin().id;
+    root.dataset.layout = activeSkin().layout;
+    root.dataset.backdrop = prefs.backdrop;
     root.dataset.accent = prefs.accent;
     root.dataset.screen = route.name;
     root.dataset.platform = device.platform;
@@ -237,7 +240,7 @@
     position: relative;
     height: 100%;
     display: flex;
-    background: var(--bg);
+    background: var(--canvas, var(--bg));
     color: var(--fg);
     overflow: hidden;
   }
@@ -253,6 +256,11 @@
   }
   .page {
     view-transition-name: page;
+  }
+  /* A persistent named layer can prevent Chromium from blurring the covers
+     behind floating controls. Keep it only while capturing and animating. */
+  :global(:root[data-layout="floating"]:not(:active-view-transition)) .page {
+    view-transition-name: none;
   }
   .column {
     align-items: center;

@@ -2,7 +2,7 @@
 import type { LibrarySort } from "./arrange";
 
 export type Theme = "system" | "light" | "dark";
-export type Accent = "blue" | "green" | "graphite";
+export type Accent = "blue" | "sky" | "teal" | "green" | "amber" | "pink" | "violet" | "graphite";
 export type Language = "auto" | "zh" | "ja" | "en";
 /** How the game frame fills the window; per-game settings may also stretch. */
 export type Scale = "fit" | "int";
@@ -12,13 +12,31 @@ export type FastForward = "hold" | "toggle";
 /** Phones and tablets: touches click where they land, or move a cursor. */
 export type TouchMode = "direct" | "trackpad";
 
+/** Skins can reuse an existing layout and override just its CSS tokens. */
+interface Skin {
+  id: string;
+  label: string;
+  layout: "split" | "floating";
+  gridGap: number;
+  backdrops: boolean;
+}
+
+export const SKINS = [
+  { id: "columns", label: "三段", layout: "split", gridGap: 24, backdrops: false },
+  { id: "float", label: "浮", layout: "floating", gridGap: 26, backdrops: true },
+] as const satisfies readonly Skin[];
+
 export interface Prefs {
+  skin: (typeof SKINS)[number]["id"];
+  backdrop: "solid" | "tonal" | "blended" | "warm";
   theme: Theme;
   volume: number;
   muted: boolean;
   accent: Accent;
   /** Blur covers of games marked adult until revealed. */
   blurAdult: boolean;
+  showCardTitles: boolean;
+  dimOfflineCards: boolean;
   language: Language;
   scale: Scale;
   filter: Filter;
@@ -59,11 +77,15 @@ export interface Prefs {
 
 const KEY = "adv-launcher.prefs";
 const defaults: Prefs = {
+  skin: SKINS[0].id,
+  backdrop: "blended",
   theme: "system",
   volume: 70,
   muted: false,
   accent: "blue",
   blurAdult: true,
+  showCardTitles: true,
+  dimOfflineCards: true,
   language: "auto",
   scale: "fit",
   filter: "off",
@@ -86,7 +108,7 @@ const defaults: Prefs = {
   memoryNoticeSeen: false,
   librarySort: "recent",
   pinchZoom: true,
-  cardWide: 132,
+  cardWide: 144,
   cardPhone: 96,
 };
 
@@ -106,6 +128,10 @@ function load(): Prefs {
 }
 
 export const prefs = $state<Prefs>(load());
+
+export function activeSkin() {
+  return SKINS.find((skin) => skin.id === prefs.skin) ?? SKINS[0];
+}
 
 export function savePrefs(): void {
   try {

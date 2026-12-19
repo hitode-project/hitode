@@ -338,7 +338,8 @@
     white-space: nowrap;
   }
   .push:active {
-    background: var(--accent);
+    background: var(--accent-fill);
+    color: var(--on-accent);
   }
   .toggle {
     all: unset;
@@ -361,8 +362,8 @@
     border-radius: 50%;
   }
   .mark.on {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--accent-fill);
+    border-color: var(--accent-fill);
     box-shadow: inset 0 0 0 2px var(--panel);
   }
   .mark.mixed {
@@ -418,7 +419,7 @@
     padding: 0.35em 0.5em;
   }
   .list button.on {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
   }
   .text {

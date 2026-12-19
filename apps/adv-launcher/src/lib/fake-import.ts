@@ -1,4 +1,4 @@
-import type { Codepage, FolderInspection, ScanFound } from "./host";
+import type { Codepage, FolderInspection, Novel, ScanFound } from "./host";
 import { library } from "./library.svelte";
 import type { Game } from "./types";
 
@@ -28,12 +28,16 @@ export function encChoices(title: string, mojibake = title): EncChoice[] {
   ];
 }
 
-/** Online metadata the user can attach to a game. */
-export interface Meta {
-  title: string;
-  brand: string;
-  year: number;
-  cover: string;
+/** Browser-only candidates, drawn from the current preview library. */
+export function previewNovels(query = ""): Novel[] {
+  const needle = query.trim().toLowerCase().split("/").pop();
+  const matches = new Map<string, Novel>();
+  for (const { vndb } of library.games) {
+    if (!vndb) continue;
+    const terms = [vndb.title, vndb.alttitle, vndb.id, ...vndb.aliases];
+    if (!needle || terms.some((term) => term?.toLowerCase().includes(needle))) matches.set(vndb.id, vndb);
+  }
+  return [...matches.values()];
 }
 
 /* ---------- Folder scan ---------- */
@@ -102,7 +106,7 @@ export function fakeInspection(): FolderInspection {
  * Simulates adding a game to the library and returns its id. A game already in
  * the fake library (same title) is reused, and found again if it was offline.
  */
-export function addToLibrary(title: string, enc: Enc, path: string, meta?: Meta): string {
+export function addToLibrary(title: string, enc: Enc, path: string, novel: Novel | null = null, exe = "Game.exe"): string {
   const existing = library.games.find((g) => g.title === title);
   if (existing) {
     if (existing.offline) existing.offline = null;
@@ -111,17 +115,18 @@ export function addToLibrary(title: string, enc: Enc, path: string, meta?: Meta)
   const game: Game = {
     id: `add-${library.games.length + 1}-${Date.now().toString(36)}`,
     title,
-    brand: meta?.brand ?? "",
-    year: meta?.year ?? 0,
-    cover: meta?.cover ?? "cv1",
-    engine: "",
+    brand: novel?.developers.map((d) => d.name).join(" / ") ?? "",
+    year: Number(novel?.released?.slice(0, 4)) || 0,
+    cover: "cv1",
+    coverUrl: novel?.image?.thumbnail,
+    vndb: novel,
     codepage: CODEPAGES[enc],
     path,
-    exe: "Game.exe",
+    exe,
     lastPlayed: null,
     playMinutes: 0,
     favorite: false,
-    nsfw: false,
+    nsfw: (novel?.image?.sexual ?? 0) >= 1,
     offline: null,
     daily: Array.from({ length: 30 }, () => 0),
     sessions30: 0,

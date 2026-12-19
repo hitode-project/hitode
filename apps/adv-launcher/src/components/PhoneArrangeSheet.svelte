@@ -56,9 +56,9 @@
     <div class="hint">{t("按住封面拖动即可自定义顺序")}</div>
     {#if choices.length > 1}
       <div class="row">
-        <span>{t("每行")}</span>
+        <span>{t("列数")}</span>
         <SettingsSeg
-          label={t("每行")}
+          label={t("列数")}
           variant="phone-sheet"
           options={choices.map((n) => ({ value: String(n), label: String(n) }))}
           value={String(columns)}

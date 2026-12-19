@@ -144,7 +144,11 @@ class Navigator {
     this.#pendingScroll = restoreScrollTop ?? null;
     this.#pendingFocus = restoreFocusKey ?? null;
     this.#stopScrollRestore();
-    if (typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
+    // A document snapshot blocks further taps while the filter capsule slides.
+    // The floating library animates its own results instead.
+    const filtering = from.name === "library" && to.name === "library" &&
+      typeof document !== "undefined" && document.documentElement.dataset.layout === "floating";
+    if (filtering || typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
       this.#commit();
       return;
     }

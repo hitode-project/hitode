@@ -8,6 +8,9 @@
   import DetailSaveRow from "../components/DetailSaveRow.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
   import { t } from "../lib/i18n.svelte";
+  import LibraryFilters from "../components/LibraryFilters.svelte";
+  import LibraryCard from "../components/LibraryCard.svelte";
+  import ResumeGame from "../components/ResumeGame.svelte";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import UpdateNotice from "../components/UpdateNotice.svelte";
@@ -16,28 +19,27 @@
   import PhoneManageSheet from "../components/PhoneManageSheet.svelte";
   import PhoneArrangeSheet from "../components/PhoneArrangeSheet.svelte";
   import { androidStorage } from "../lib/android-access.svelte";
-  import { sortGames } from "../lib/arrange";
+  import { lastPlayedGame, sortGames } from "../lib/arrange";
   import { CardSize } from "../lib/card-size.svelte";
   import { cardDrag } from "../lib/card-drag";
   import { gridZoom } from "../lib/grid-zoom";
-  import { prefs } from "../lib/prefs.svelte";
+  import { fadeOnFilter, watchOverlap } from "../lib/reflow";
+  import { activeSkin, prefs } from "../lib/prefs.svelte";
   import { trendBars } from "../lib/stats";
   import { bylineLabel, codepageLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { device } from "../lib/device.svelte";
   import type { Codepage } from "../lib/host";
-  import { library } from "../lib/library.svelte";
+  import { LIBRARY_FILTERS, library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
 
   let { filter }: { filter: LibraryFilter } = $props();
 
-  const chips: { filter: LibraryFilter; label: string }[] = [
-    { filter: "all", label: t("全部") },
-    { filter: "recent", label: t("最近") },
-    { filter: "favorite", label: t("收藏") },
-    { filter: "unstarted", label: t("未开始") },
-  ];
+  const floating = $derived(activeSkin().layout === "floating");
+  let toolbar = $state<HTMLElement>();
+  let overArt = $state(false);
+  let tint = $state<number>();
 
   let searching = $state(remembered.searching);
   let query = $state(remembered.query);
@@ -45,7 +47,8 @@
   let grid = $state<HTMLElement>();
   let scrollTop = remembered.scrollTop;
   /** The game whose detail page is open. */
-  let openId = $state<string | null>(library.takeFocus());
+  const focus = library.takeFocus();
+  let openId = $state<string | null>(focus?.afterPlay && activeSkin().layout === "floating" ? null : focus?.id ?? null);
   /** Play the detail-page entrance only when opened from the grid, not when restored by a back transition. */
   let animateDetail = $state(false);
   let manageId = $state<string | null>(null);
@@ -75,7 +78,13 @@
   });
   const current = $derived<Game | undefined>(openId ? library.get(openId) : undefined);
   const managed = $derived(manageId ? library.get(manageId) : undefined);
+  const resume = $derived(floating ? lastPlayedGame(library.games.filter((game) => !game.offline && !permissionBlocked(game))) : undefined);
 
+  $effect(() => {
+    if (floating && toolbar && grid && size.grid) {
+      return watchOverlap(toolbar, grid, size.grid, (over) => { overArt = over; });
+    }
+  });
 
   function toggleSearch() {
     searching = !searching;
@@ -86,11 +95,6 @@
   function permissionBlocked(game: Game): boolean {
     return androidStorage.blocked(game.path, game.offline);
   }
-
-  function offlineLabel(game: Game): string {
-    return game.offline === "disk" ? t("未连接") : permissionBlocked(game) ? t("无权限") : t("找不到");
-  }
-
 
   function remove(game: Game) {
     void library.remove(game.id);
@@ -149,16 +153,31 @@
   });
 </script>
 
+{#snippet searchField()}
+  <label class="field" class:search-pill={floating} class:nav-capsule={floating}>
+    <Icon name="search" size={floating ? 18 : 16} stroke={1.6} />
+    <span class="sr">{t("搜索")}</span>
+    <input type="search" placeholder={t("搜索标题或品牌")} bind:this={searchInput} bind:value={query}
+      onkeydown={(event) => {
+        if (event.key === "Escape" && !event.isComposing && !query) toggleSearch();
+      }} />
+  </label>
+{/snippet}
+
+{#snippet cancelSearch()}
+  <button class="quiet" inert={!searching} onclick={toggleSearch}>{t("取消")}</button>
+{/snippet}
+
 {#snippet categories()}
   <div class="chips" role="group" aria-label={t("分类")}>
-    {#each chips as c (c.filter)}
+    {#each LIBRARY_FILTERS as c (c.filter)}
       <button
         class="chip"
         class:on={filter === c.filter}
         aria-pressed={filter === c.filter}
         onclick={() => nav.replace({ name: "library", filter: c.filter })}
       >
-        {c.label}{filter === c.filter ? ` ${items.length}` : ""}
+        {t(c.short)}{filter === c.filter ? ` ${items.length}` : ""}
       </button>
     {/each}
     {#if library.games.length > 0}
@@ -198,37 +217,55 @@
     </div>
   </main>
 {:else}
-  <header class="top">
-    <h1>{t("游戏库")}</h1>
-    <button class="icon-btn" aria-label={t("搜索")} aria-pressed={searching} onclick={toggleSearch}>
-      <Icon name="search" size={20} stroke={1.5} />
-    </button>
-    <button class="icon-btn" aria-label={t("游玩统计")} onclick={() => nav.go({ name: "stats" })}>
-      <Icon name="chart" size={20} stroke={1.5} />
-    </button>
-    <AddGameButton compact />
-    <button class="icon-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
-      <Icon name="sliders" size={20} stroke={1.5} />
-    </button>
+  <header class="top" class:floating class:searching class:over-art={overArt} bind:this={toolbar} inert={!!current}>
+    <h1 class:sr={floating}>{t("游戏库")}</h1>
+    {#if floating && searching}
+      {@render searchField()}
+    {:else if floating}
+      <button class="search-pill nav-capsule" aria-label={t("搜索")} onclick={toggleSearch}>
+        <Icon name="search" size={18} stroke={1.6} />
+        <span>{t("搜索")}</span>
+      </button>
+    {/if}
+    <div class="tools" class:nav-capsule={floating} inert={floating && searching}>
+      {#if floating}
+        <button class="icon-btn" aria-label={t("排列")} aria-haspopup="dialog" onclick={() => (arranging = true)}>
+          <svg width="19" height="19" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 4h14M2 9h10M2 14h6"/></svg>
+        </button>
+      {:else}
+        <button class="icon-btn" aria-label={t("搜索")} aria-pressed={searching} onclick={toggleSearch}>
+          <Icon name="search" size={20} stroke={1.5} />
+        </button>
+      {/if}
+      <button class="icon-btn" aria-label={t("游玩统计")} onclick={() => nav.go({ name: "stats" })}>
+        <Icon name="chart" size={20} stroke={1.5} />
+      </button>
+      <AddGameButton compact />
+      <button class="icon-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
+        <Icon name="sliders" size={20} stroke={1.5} />
+      </button>
+    </div>
+    {#if floating}
+      {@render cancelSearch()}
+      <nav class="dock nav-capsule" aria-label={t("分类")}>
+        <LibraryFilters {filter} onselect={(filter) => nav.replace({ name: "library", filter })} />
+      </nav>
+    {/if}
   </header>
   <JitBanner />
   <UpdateNotice />
   <AndroidStorageBanner />
 
-  {#if searching}
+  {#if searching && !floating}
     <div class="search">
-      <label class="field">
-        <Icon name="search" size={16} stroke={1.5} />
-        <span class="sr">{t("搜索")}</span>
-        <input type="search" placeholder={t("搜索标题或品牌")} bind:this={searchInput} bind:value={query} />
-      </label>
-      <button class="quiet" onclick={toggleSearch}>{t("取消")}</button>
+      {@render searchField()}
+      {@render cancelSearch()}
     </div>
-  {:else}
+  {:else if !floating}
     {@render categories()}
   {/if}
 
-  <main class="grid-wrap" class:occluded={!!current} bind:this={grid} onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+  <main class="grid-wrap" class:floating class:occluded={!!current && !floating} inert={!!current} bind:this={grid} onscroll={(event) => scrollTop = Math.max(0, event.currentTarget.scrollTop)}
     use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
     {#if items.length === 0}
       <div class="none">{t("没有匹配的游戏")}</div>
@@ -237,7 +274,9 @@
     <div
       class="grid"
       style:grid-template-columns={size.template}
+      style:--cover-height={size.height}
       bind:this={size.grid}
+      use:fadeOnFilter={floating ? filter : null}
       bind:clientWidth={size.width}
       use:cardDrag={{
         movable: !(searching && query.trim()),
@@ -250,55 +289,30 @@
       }}
     >
       {#each items as game (game.id)}
-        {@const blocked = permissionBlocked(game)}
-        <button
-          class="card"
-          data-id={game.id}
-          class:gone={game.offline !== null || blocked}
-          onclick={() => openDetail(game.id)}
-          aria-label={game.offline === "disk"
-            ? `${game.title}，${t("磁盘未连接")}`
-            : blocked
-              ? `${game.title}，${t("需要文件访问权限")}`
-              : game.offline
-                ? `${game.title}，${t("找不到文件夹")}`
-                : game.title}
-        >
-          <Cover {game} style="border-radius: 5px">
-            {#snippet children({ hidden })}
-              {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
-              {#if game.offline || blocked}
-                <span class="badge" aria-hidden="true">
-                  <Icon name={blocked ? "shield" : "unlink"} size={10} stroke={1.6} />
-                  <span>{offlineLabel(game)}</span>
-                </span>
-              {/if}
-            {/snippet}
-          </Cover>
-          <span class="names">
-            <span class="ttl" lang="ja">{game.title}</span>
-          </span>
-        </button>
+        <LibraryCard {game} {size} phone blocked={permissionBlocked(game)} onclick={() => openDetail(game.id)} />
       {/each}
     </div>
   </main>
+  {#if resume}
+    <ResumeGame phone game={resume} visible={!searching && !current && !undoToast}
+      now={library.now} onexpand={(game) => openDetail(game.id)} />
+  {/if}
 {/if}
 
 {#if current}
   {@const game = current}
   {@const blocked = permissionBlocked(game)}
-  <div class="page" class:animate={animateDetail} role="dialog" aria-label={t("游戏详情")}>
-    <div class="pbd {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} aria-hidden="true"></div>
-    <div class="pscrim" aria-hidden="true"></div>
+  <div class="page" class:floating class:cover-wash={!floating} style:--cover-hue={tint}
+    class:animate={animateDetail} role="dialog" aria-label={t("游戏详情")}>
     <div class="page-body">
-      <div style="display: flex; margin-left: -12px">
+      <div class="back">
         <button class="icon-btn" onclick={closeDetail} aria-label={t("返回游戏库")}>
           <Icon name="chevron-left" size={22} stroke={1.6} />
         </button>
       </div>
-      <div class="detail-grid">
+      <div class="detail-grid" class:cover-wash={floating} class:theme-panel={floating}>
       <div class="hero">
-        <Cover {game} style="width: var(--hero-cover, 160px); border-radius: 8px; box-shadow: 0 20px 44px rgba(0,0,0,.28), 0 0 0 1px var(--line)">
+        <Cover {game} hero ontint={(hue) => { tint = hue; }}>
           {#snippet children({ hidden })}
             {#if hidden}
               <button class="reveal" onclick={() => (library.revealed[game.id] = true)} aria-label={t("显示封面")}>
@@ -326,7 +340,7 @@
         </div>
       {/if}
 
-      <div class="actions" class:tight={Boolean(game.offline || blocked)}>
+      <div class="game-actions" class:tight={Boolean(game.offline || blocked)}>
         {#if blocked}
           <button class="primary" data-pad-default disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
             <span>{t("去授权")}</span>
@@ -436,6 +450,109 @@
 {/if}
 
 <style>
+  .tools { display: contents; }
+  .top.floating {
+    position: relative;
+    z-index: 3;
+    display: grid;
+    /* Four 44px targets plus the capsule inset on both sides. */
+    --tools-width: calc(4 * 44px + 10px);
+    grid-template-columns: minmax(0, 1fr) minmax(min-content, var(--tools-width));
+    gap: 12px;
+    padding: calc(var(--safe-top) + 12px) calc(var(--safe-right) + 16px) 0 calc(var(--safe-left) + 16px);
+  }
+  .top.floating.searching {
+    grid-template-columns: minmax(0, 1fr) minmax(min-content, 46px);
+  }
+  .top.floating .search-pill {
+    grid-area: 1 / 1;
+    position: relative;
+    z-index: 1;
+    --nav-inset: 5px;
+    min-width: 0;
+    height: 54px;
+    padding-inline: clamp(12px, 4vw, 16px);
+    align-items: center;
+    gap: 9px;
+    color: var(--fg2);
+    font-size: 15px;
+    cursor: text;
+  }
+  .search-pill input { font-size: 16px; }
+  @media (max-width: 350px) {
+    .top.floating button.search-pill { padding-inline: 6px; justify-content: center; gap: 6px; }
+  }
+  @media (max-width: 319px) {
+    button.search-pill span { display: none; }
+  }
+  .search-pill:focus-within { outline: 2px solid var(--accent); }
+  .top.floating .quiet {
+    grid-area: 1 / 2;
+    justify-self: end;
+    white-space: nowrap;
+    padding: 12px 8px;
+    font-size: 15px;
+  }
+  .top.floating .tools {
+    --nav-inset: 5px;
+    grid-area: 1 / 2 / 2 / 3;
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: var(--tools-width);
+    z-index: 1;
+    transform-origin: right center;
+    align-items: center;
+    gap: 0;
+  }
+  .top.floating :is(.tools, .quiet)[inert] {
+    opacity: 0;
+    visibility: hidden;
+    transform: scale(.92);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .top.floating :is(.tools, .quiet) { transition: none; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .top.floating { transition: grid-template-columns .28s cubic-bezier(.32, 0, .2, 1); }
+    .top.floating :is(.tools, .quiet) {
+      transition: opacity .15s ease-out .12s, transform .18s ease-out .1s, visibility 0s .1s;
+    }
+    .top.floating :is(.tools, .quiet)[inert] {
+      transition: opacity .1s ease-in, transform .12s ease-in, visibility 0s .12s;
+    }
+  }
+  .floating .tools :global(.add-game > button) {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--fg);
+  }
+  .dock {
+    --nav-height: 52px;
+    grid-column: 1 / -1;
+    container-type: inline-size;
+  }
+  @media (max-height: 540px) {
+    .top.floating { row-gap: 8px; padding-top: calc(var(--safe-top) + 6px); }
+    .dock { --nav-height: 46px; }
+  }
+  .grid-wrap.floating { padding: 10px 16px calc(var(--safe-bottom) + 106px); }
+  /* Let covers fade under the toolbar, but never under an intervening notice. */
+  .top.floating + .grid-wrap {
+    --overlap: 76px;
+    --fade: linear-gradient(transparent, #0001 calc(var(--overlap) * .24),
+      #0005 calc(var(--overlap) * .54), #000c calc(var(--overlap) * .86), #000 var(--overlap));
+    margin-top: calc(-1 * var(--overlap));
+    padding-top: calc(var(--overlap) + 20px);
+    scroll-padding-top: calc(var(--overlap) + 20px);
+    -webkit-mask-image: var(--fade);
+    mask-image: var(--fade);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .dock { transition: translate .22s ease-out; }
+    .over-art .dock { translate: 0 -3px; }
+  }
   .top {
     flex: 0 0 auto;
     padding: calc(var(--safe-top) + 12px) 8px 0 20px;
@@ -522,6 +639,7 @@
     visibility: hidden;
   }
   .grid {
+    grid-auto-flow: row dense;
     position: relative;
     display: grid;
     column-gap: 12px;
@@ -533,105 +651,6 @@
     font-size: 14px;
     color: var(--fg3);
   }
-  .card {
-    all: unset;
-    -webkit-touch-callout: none;
-    user-select: none;
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-    cursor: pointer;
-    transition: scale 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
-  }
-  /* Arranging (card-drag.ts): the held card rises above the others. */
-  .card:global(.lifted),
-  .card:global(.dragging),
-  .card:global(.settling) {
-    z-index: 3;
-  }
-  .grid .card:global(.lifted),
-  .grid .card:global(.dragging) {
-    scale: 1.06;
-    opacity: 1;
-  }
-  .card:global(.lifted) :global(.cv),
-  .card:global(.dragging) :global(.cv) {
-    box-shadow: 0 0 0 1px var(--line), 0 14px 30px rgba(0, 0, 0, 0.3);
-  }
-  .card:focus-visible :global(.cv) {
-    outline: 2px solid var(--accent);
-    outline-offset: 3px;
-  }
-  /*
-   * A pinch (pinch-layout.ts) scales the cards whole: the titles and the labels
-   * on the covers fade while it lasts and come back at their size once it rests.
-   * The blur of a hidden cover is on the art and stays.
-   */
-  .card > :not(:first-child),
-  .veil,
-  .badge {
-    transition: opacity 0.18s ease;
-  }
-  .grid:global(.pinching) .card > :not(:first-child),
-  .grid:global(.pinching) .veil,
-  .grid:global(.pinching) .badge {
-    opacity: 0;
-    transition-duration: 0.08s;
-  }
-  .names {
-    /* Even height so rows stay uniform while keeping .ttl free of min-height. */
-    min-height: 3em;
-    font-size: 12px;
-    line-height: 1.5;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-  .ttl {
-    flex: 0 0 auto;
-    max-height: 3em;
-    color: var(--fg);
-    display: -webkit-box;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    word-break: break-word;
-  }
-  .card.gone .ttl {
-    color: var(--fg3);
-  }
-  .veil {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: rgba(20, 20, 20, 0.55);
-    color: #fff;
-    font-size: 10px;
-    white-space: nowrap;
-  }
-  .badge {
-    position: absolute;
-    left: 5px;
-    bottom: 5px;
-    display: flex;
-    align-items: center;
-    gap: 3px;
-    padding: 2px 7px 2px 5px;
-    border-radius: 999px;
-    background: rgba(20, 20, 20, 0.66);
-    color: #fff;
-    font-size: 10px;
-    line-height: 14px;
-    white-space: nowrap;
-  }
-
   .empty {
     flex: 1 1 0;
     min-height: 0;
@@ -673,7 +692,6 @@
     position: absolute;
     inset: 0;
     z-index: 5;
-    background: var(--bg);
     overflow: hidden;
   }
   .page.animate {
@@ -689,26 +707,25 @@
       opacity: 1;
     }
   }
-  /* Quarter-scale blur scaled up on the GPU matches the 60px ambient glow at ~1/64 the raster cost. */
-  .pbd {
-    position: absolute;
-    left: 50%;
-    top: -15%;
-    width: 40%;
-    height: 140px;
-    transform: translateX(-50%) scale(4);
-    transform-origin: top center;
-    filter: blur(15px) saturate(1.2);
-    opacity: 0.8;
-    pointer-events: none;
+  .page.floating {
+    background-color: var(--bg);
+    background-color: var(--glass-fill);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
   }
-  .pscrim {
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(180deg, rgba(244, 244, 242, 0.2) 0%, rgba(244, 244, 242, 0.7) 34%, #f4f4f2 58%);
-  }
-  :global([data-theme="dark"]) .pscrim {
-    background: linear-gradient(180deg, rgba(20, 20, 21, 0.15) 0%, rgba(20, 20, 21, 0.7) 34%, #141415 58%);
+  .page.floating.animate { animation-name: rise; animation-duration: .32s; }
+  @keyframes rise { from { transform: translateY(18%); opacity: 0; } }
+  .floating .detail-grid { padding: 20px; box-sizing: border-box; }
+  .floating .page-body, .grid-wrap.floating { scrollbar-width: none; }
+  .back { display: flex; margin-left: -12px; }
+  .floating .back { margin-left: 2px; }
+  .floating .back .icon-btn { background: var(--panel); box-shadow: var(--shadow); }
+  @media (min-height: 541px), (max-width: 539px) {
+    .floating .page-body { padding-inline: 12px; }
+    .floating .detail-grid { margin-top: 22vh; }
+    .floating .hero { --hero-height: min(38vh, 320px); margin-top: max(-18vh, -156px); }
+    .floating .hero h2 { overflow-wrap: anywhere; }
+    .floating .game-actions { margin-top: 18px; }
   }
   .page-body {
     position: relative;
@@ -720,6 +737,7 @@
     flex-direction: column;
   }
   .hero {
+    --hero-height: 224px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -788,12 +806,8 @@
     flex-direction: column;
     min-width: 0;
   }
-  .actions {
-    display: flex;
-    gap: 8px;
-    margin-top: 26px;
-  }
-  .actions.tight {
+  .game-actions { margin-top: 26px; }
+  .game-actions.tight {
     margin-top: 12px;
   }
   .trend-wrap {
@@ -804,18 +818,11 @@
     border-radius: 24px;
     font-size: 15px;
   }
-  .actions .primary {
-    flex: 1;
-    min-width: 0;
-  }
   .ghost {
     flex: 0 0 auto;
     width: 46px;
     height: 48px;
     border-radius: 24px;
-  }
-  .ghost.fav.on {
-    color: var(--accent);
   }
   .quick-links {
     display: grid;
@@ -971,7 +978,7 @@
       margin: 0 auto;
     }
     .hero {
-      --hero-cover: 132px;
+      --hero-height: 185px;
       margin-top: 0;
       position: sticky;
       top: 4px;
@@ -980,7 +987,7 @@
       margin: 12px 0 4px;
       font-size: 17px;
     }
-    .actions {
+    .game-actions {
       margin-top: 0;
     }
     .primary {
@@ -1010,7 +1017,7 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .page.animate,
+    .page.floating.animate, .page.animate,
     .toast {
       animation: none;
     }

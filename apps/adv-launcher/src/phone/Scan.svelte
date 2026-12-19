@@ -136,6 +136,16 @@
     display: flex;
     flex-direction: column;
   }
+  :global([data-layout="floating"]) .body > div:has(.watch),
+  :global([data-layout="floating"]) .body > section {
+    background: var(--panel);
+    box-shadow: var(--shadow);
+    border-radius: 26px;
+    padding: 16px;
+  }
+  :global([data-layout="floating"]) .body { gap: 18px; }
+  :global([data-layout="floating"]) .seg, :global([data-layout="floating"]) .seg button { border-radius: 99px; }
+  :global([data-layout="floating"]) .row.on { background: var(--control-fill); }
   .body {
     flex: 1 1 0;
     min-height: 0;
@@ -245,8 +255,8 @@
     opacity: 0;
   }
   .row.on .box {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--accent-fill);
+    border-color: var(--accent-fill);
   }
   .row.on .box :global(svg) {
     opacity: 1;

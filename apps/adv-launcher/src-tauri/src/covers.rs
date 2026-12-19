@@ -13,7 +13,7 @@ use std::{
 };
 
 pub(crate) const DIR: &str = "covers";
-const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 const PREFIXES: &[&str] = &[
     "cover://localhost/",
     "http://cover.localhost/",

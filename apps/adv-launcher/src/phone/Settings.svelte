@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { activeSkin } from "../lib/prefs.svelte";
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
   import AndroidStorageSetting from "../components/AndroidStorageSetting.svelte";
@@ -13,7 +14,7 @@
   import StorageUsage from "../components/StorageUsage.svelte";
   import { preview } from "../lib/bridge";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
-  import SettingsAccent from "../components/SettingsAccent.svelte";
+  import SettingsAppearance from "../components/SettingsAppearance.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import JitRow from "../components/JitRow.svelte";
   import { jit } from "../lib/jit.svelte";
@@ -30,48 +31,14 @@
 </script>
 
 <div class="screen">
-  <PhoneSettingsHeader label={t("返回游戏库")} />
+  <PhoneSettingsHeader label={t("返回游戏库")} title={t("设置")} />
 
-  <main class="scroll">
-    <h1>{t("设置")}</h1>
-
-    <UpdateSettings />
+  <main class="scroll settings-groups">
+    {#if activeSkin().layout !== "floating"}<h1>{t("设置")}</h1>{/if}
 
     <section class="sec" aria-labelledby="p-look">
       <h2 id="p-look">{t("外观")}</h2>
-      <div class="row">
-        <span class="t">{t("主题")}</span>
-        <SettingsSeg
-          variant="phone"
-          label={t("主题")}
-          value={prefs.theme}
-          onpick={(v) => set("theme", v)}
-          options={[
-            { value: "system", label: t("自动") },
-            { value: "light", label: t("浅色") },
-            { value: "dark", label: t("深色") },
-          ]}
-        />
-      </div>
-      <div class="row">
-        <span class="t">{t("语言")}</span>
-        <SettingsSeg
-          variant="phone"
-          label={t("语言")}
-          value={prefs.language}
-          onpick={(v) => set("language", v)}
-          options={[
-            { value: "auto", label: t("自动"), lang: "zh-CN" },
-            { value: "zh", label: t("中文"), lang: "zh-CN" },
-            { value: "ja", label: t("日本語"), lang: "ja" },
-            { value: "en", label: "English", lang: "en" },
-          ]}
-        />
-      </div>
-      <div class="row">
-        <span class="t">{t("强调色")}</span>
-        <SettingsAccent touch />
-      </div>
+      <SettingsAppearance phone />
     </section>
 
     <section class="sec" aria-labelledby="p-play">
@@ -241,6 +208,8 @@
       {/if}
     </section>
 
+    <UpdateSettings />
+
     <footer>hitode {device.version} · GPL-3.0-or-later</footer>
   </main>
 </div>
@@ -261,6 +230,10 @@
     flex-direction: column;
     gap: 32px;
     scrollbar-width: none;
+  }
+  :global([data-layout="floating"]) main {
+    padding-inline: calc(var(--safe-left) + 16px) calc(var(--safe-right) + 16px);
+    gap: 16px;
   }
   main::-webkit-scrollbar {
     display: none;

@@ -1256,8 +1256,8 @@ mod tests {
             id: "v17".into(),
             title: "Database title".into(),
             image: Some(crate::vndb::Image {
-                thumbnail: String::new(),
                 sexual: 2.0,
+                ..Default::default()
             }),
             cover: Some("data:image/png;base64,AA==".into()),
             ..Default::default()

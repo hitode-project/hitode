@@ -122,9 +122,6 @@
     --grab: rgba(255, 255, 255, 0.2);
     --sheet: #1e1e20;
   }
-  :global(:root[data-theme="dark"][data-accent="blue"]) dialog {
-    --badge: #7da0f0;
-  }
   dialog::backdrop {
     background: rgba(0, 0, 0, 0.34);
   }

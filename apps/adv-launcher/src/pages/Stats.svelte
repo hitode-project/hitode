@@ -3,6 +3,7 @@
   import ArchivedRecords from "../components/ArchivedRecords.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import StatsChart from "../components/StatsChart.svelte";
+  import { activeSkin } from "../lib/prefs.svelte";
   import StatsHero from "../components/StatsHero.svelte";
   import StatsRank from "../components/StatsRank.svelte";
   import { library } from "../lib/library.svelte";
@@ -13,10 +14,11 @@
   let pick = $state<number | null>(null);
   const data = $derived(rangeStats(playLogs(library.allForStats, library.now, inTauri ? historyOlderDays : fakeOlderDays), range, new Date(library.now)));
   const selected = $derived(pick ?? defaultBucket(data.buckets));
+  const floating = $derived(activeSkin().layout === "floating");
 </script>
 
 <main class="scroll" style="flex: 1 1 0; min-height: 0; overflow: auto">
-  <div class="page">
+  <div class="page" class:floating>
     <div class="head">
       <h1>{t("游玩统计")}</h1>
       <SettingsSeg
@@ -39,7 +41,7 @@
       labelEvery={data.labelEvery}
       {selected}
       onselect={(i) => (pick = i)}
-      height={220}
+      height={floating ? 136 : 220}
     />
 
     <StatsRank rows={data.rank} thumb={30} />
@@ -58,6 +60,31 @@
     flex-direction: column;
     gap: 32px;
   }
+  .floating {
+    max-width: 1152px;
+    padding: 38px 28px;
+    gap: 24px;
+  }
+  .floating > :global(section) {
+    padding: 26px;
+    min-width: 0;
+    background-color: var(--panel);
+    border-radius: var(--panel-radius);
+    box-shadow: var(--shadow);
+  }
+  @media (min-width: 960px) {
+    .floating {
+      display: grid;
+      grid-template-columns: minmax(252px, 30%) minmax(0, 1fr);
+      align-items: start;
+    }
+    .floating .head { grid-column: 1 / -1; }
+    .floating > :global(.overview) { grid-row: 2 / span 2; }
+    .floating > :global(section) { grid-column: 2; }
+  }
+  .floating .head :global(.seg) { padding: 7px; background: var(--panel); box-shadow: var(--shadow); }
+  .floating .head :global(.seg button.on) { background: var(--control-fill); }
+  .floating h1 { font-size: 26px; }
   .head {
     display: flex;
     align-items: center;

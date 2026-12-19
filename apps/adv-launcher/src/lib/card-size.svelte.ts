@@ -1,3 +1,4 @@
+import { SvelteSet } from "svelte/reactivity";
 import { cardFor, columnChoices, columnsFor } from "./arrange";
 import { PinchLayout } from "./pinch-layout";
 import { prefs, savePrefs } from "./prefs.svelte";
@@ -21,8 +22,20 @@ export class CardSize {
 
   /** Content width of the grid, bound by the page. */
   width = $state(0);
-  grid: HTMLElement | undefined;
-  scroller: HTMLElement | undefined;
+  grid = $state<HTMLElement>();
+  scroller = $state<HTMLElement>();
+  readonly wide = new SvelteSet<string>();
+
+  /** The image may change when a game is linked to a different entry. */
+  measureCover = (url: string, ratio: number) => {
+    if (ratio >= 1.3) this.wide.add(url);
+    else this.wide.delete(url);
+  };
+
+  get height(): string {
+    const width = (this.width + this.#gap) / this.columns - this.#gap;
+    return this.width ? (width * 7) / 5 + "px" : "auto";
+  }
 
   /** Column counts that fit, fewest first. */
   get choices(): number[] {
@@ -35,7 +48,7 @@ export class CardSize {
 
   /** The grid's CSS columns track list. */
   get template(): string {
-    return `repeat(auto-fill, minmax(min(${prefs[this.#key]}px, 100%), 1fr))`;
+    return `repeat(${this.columns}, minmax(0, 1fr))`;
   }
 
   constructor(key: "cardWide" | "cardPhone", gap: number, min: number, max: number) {
