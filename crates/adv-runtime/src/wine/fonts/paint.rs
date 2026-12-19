@@ -312,8 +312,12 @@ pub(super) fn render(
         return Outcome::Return(0);
     };
     let dib = env.cpu.read_u32(dev).unwrap() == data(env, |l| l.dib_driver).unwrap();
-    if text_records::records(env.ext).is_some() {
-        let plane = dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib));
+    if text_records::lines(env.ext).is_some() {
+        let plane = if text_records::records(env.ext).is_some() {
+            dib_device(env, dev).map(|dib| plane(env, dib + layout::dibdev::dib))
+        } else {
+            None
+        };
         record_line(env, hdc, &request, plane, &run, &drawn);
     }
     if dib {
@@ -381,7 +385,7 @@ fn record_line(
 ) {
     let thread = text_records::thread(env);
     let font = super::recorded_font(env, request);
-    let mut records = text_records::records(env.ext).unwrap();
+    let mut records = text_records::lines(env.ext).unwrap();
     let sequence = records.sequence();
     records.push(TextRecord::Line(DrawnLine {
         sequence,

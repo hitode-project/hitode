@@ -1063,6 +1063,7 @@ impl Session {
             return Stop::Exited(code);
         }
         let frame = self.presented_frames();
+        let foreground = self.foreground;
         let mut check_children = true;
         let mut check_delivery = true;
         loop {
@@ -1207,6 +1208,20 @@ impl Session {
                 _ => {
                     self.idle.remove(&id);
                 }
+            }
+            // Let the live reader reattach before another process can take
+            // the foreground again in this run.
+            if self.foreground != foreground && super::text_records::lines_only(&self.machine.ext) {
+                return Stop::Paused;
+            }
+            if matches!(result, SliceResult::Complete(RunResult::HostRequest))
+                && self
+                    .machine
+                    .ext
+                    .try_get::<probes::Provider>()
+                    .is_some_and(|provider| provider.ready)
+            {
+                return Stop::Paused;
             }
             if stop_frame && self.presented_frames() != frame {
                 return Stop::Paused;
@@ -1363,6 +1378,12 @@ impl Session {
             .ext
             .get_mut::<SurfaceStore>()
             .transfer_frame_mailbox_to(target.ext.get_mut::<SurfaceStore>(), &memory)?;
+        // Only the foreground process owns the live reader. Addresses and
+        // font identifiers belong to its address space.
+        if super::text_records::lines_only(&self.machine.ext) {
+            self.set_text_records(false);
+            super::text_records::start_lines(&mut target.ext);
+        }
         self.shared.driver.borrow_mut().parked.insert(id, target);
         self.foreground = id;
         self.select(current)
@@ -1799,6 +1820,12 @@ impl Session {
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
         if !enabled {
+            if super::text_records::lines_only(&self.machine.ext) {
+                self.machine.before_run = None;
+                if let Some(provider) = self.machine.ext.try_get_mut::<probes::Provider>() {
+                    *provider = Default::default();
+                }
+            }
             probes::set(&mut self.machine, Vec::new());
         }
         let machine = &mut self.machine;
@@ -1809,6 +1836,16 @@ impl Session {
                 .get_mut::<super::fonts::Fonts>()
                 .recorded
                 .clear();
+        }
+    }
+
+    /// Collect drawn lines and probes for this session's foreground process.
+    pub fn set_text_lines(&mut self, enabled: bool) {
+        if !enabled || super::text_records::lines_only(&self.machine.ext) {
+            self.set_text_records(false);
+        }
+        if enabled {
+            super::text_records::start_lines(&mut self.machine.ext);
         }
     }
 
