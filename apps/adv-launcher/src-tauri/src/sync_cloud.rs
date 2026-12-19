@@ -28,6 +28,7 @@
 //!      cross-origin/downgrade redirects are blocked; HTTP response bodies are
 //!      strictly size-bounded; connection testing is strictly read-only.
 
+use crate::credentials::{validate_endpoint_url, write_secrets_atomic};
 use crate::library::{self, LibraryGame};
 use crate::save_sets::{
     HostRoots, MAX_BLOB_BYTES, RegistryIo, new_random_id, valid_id, write_json_atomic,
@@ -56,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -307,37 +308,6 @@ fn load_cloud_secrets_unlocked(data_dir: &Path) -> CloudSecrets {
         return parsed;
     }
     CloudSecrets::default()
-}
-
-fn write_secrets_atomic(path: &Path, secrets: &CloudSecrets) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = Zeroizing::new(serde_json::to_vec(secrets).map_err(io::Error::other)?);
-    let tmp = path.with_extension("json.tmp");
-    let res = (|| -> io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(&json)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
 }
 
 fn record_known_repo_id(
@@ -810,40 +780,6 @@ pub fn import_cloud_bundle(
         known_repo_id: cfg.known_repo_id,
         last_synced_at: cfg.last_synced_at,
     })
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "[::1]" | "::1"
-    )
-}
-
-fn validate_endpoint_url(raw: &str, allow_insecure_http: bool) -> Result<reqwest::Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("server URL cannot be empty".into());
-    }
-    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(
-            "URL must not embed username or password; enter credentials in the dedicated fields"
-                .into(),
-        );
-    }
-    let host = url
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or("URL must include a host")?;
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if allow_insecure_http || is_loopback_host(host) => Ok(url),
-        "http" => Err(
-            "plain HTTP is blocked by default; use HTTPS or explicitly allow HTTP for LAN servers"
-                .into(),
-        ),
-        other => Err(format!("unsupported URL scheme: {other}")),
-    }
 }
 
 fn validate_and_normalize_backend(
@@ -2995,7 +2931,7 @@ mod tests {
     use crate::save_sets::{NoopRegistryIo, ensure_game_sets, load_set_meta, save_set_meta};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
     use std::collections::BTreeMap;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

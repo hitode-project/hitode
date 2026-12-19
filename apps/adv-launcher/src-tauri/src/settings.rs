@@ -3,6 +3,88 @@ use std::path::{Path, PathBuf};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
+/// File access is restricted to a player-selected file. Transfers contain
+/// only the editable tables, never a provider configuration or dialogue.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct Glossary {
+    terms: String,
+    names: String,
+}
+
+fn read_glossary(path: &Path) -> Result<Glossary, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn glossary_file(
+    app: tauri::AppHandle,
+    export: Option<Glossary>,
+) -> Result<Option<Glossary>, String> {
+    const NAME: &str = "glossary.json";
+    #[cfg(desktop)]
+    {
+        let picker = app.dialog().file().add_filter("JSON", &["json"]);
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Some(tables) = export {
+                if let Some(file) = picker.set_file_name(NAME).blocking_save_file() {
+                    let path = file.into_path().map_err(|e| e.to_string())?;
+                    std::fs::write(path, serde_json::to_vec_pretty(&tables).unwrap())
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(None)
+            } else {
+                picker
+                    .blocking_pick_file()
+                    .map(|file| {
+                        let path = file.into_path().map_err(|e| e.to_string())?;
+                        read_glossary(&path)
+                    })
+                    .transpose()
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(mobile)]
+    {
+        use tauri::Manager;
+        use tauri_plugin_storage::StorageExt;
+        let dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| e.to_string())?
+            .join("glossary");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        if let Some(tables) = export {
+            let path = dir.join(NAME);
+            std::fs::write(&path, serde_json::to_vec_pretty(&tables).unwrap())
+                .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "ios")]
+            app.storage().share_file(&path).await?;
+            #[cfg(target_os = "android")]
+            {
+                let saved = app.storage().save_file(&path, NAME).await;
+                let _ = std::fs::remove_file(path);
+                saved?;
+            }
+            return Ok(None);
+        }
+        let exts = &["json"];
+        let Some(path) = app
+            .storage()
+            .pick_file_filtered(&dir, exts, exts)
+            .await?
+            .path
+        else {
+            return Ok(None);
+        };
+        let result = read_glossary(&path);
+        cleanup_rejected_pick(&dir, &path, cfg!(target_os = "ios"));
+        result.map(Some)
+    }
+}
+
 #[tauri::command]
 #[cfg(desktop)]
 pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Option<String>, String> {

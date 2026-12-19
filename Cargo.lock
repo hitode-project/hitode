@@ -245,6 +245,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-storage",
+ "tokio",
  "x25519-dalek",
  "zeroize",
 ]

@@ -143,6 +143,7 @@ pub(crate) fn finished(
     exit_code: Option<i32>,
     activity_lease: Option<crate::game_storage::Lease>,
 ) {
+    window.state::<crate::translation::Translations>().stop();
     let elapsed = started.elapsed();
     let played = match SCRIPT.lock().unwrap().take() {
         Some(script) => script.shown.map(|at| at.elapsed()),

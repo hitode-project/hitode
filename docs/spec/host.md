@@ -66,6 +66,20 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 
 The execution owner reads the foreground process's live records (WINE-UNIX-8). Changing foreground processes resets the reader and removes the old process's probes. An invalid replacement leaves the current hook in place. Automatic probes take priority at a shared address. A conflicting manual request leaves the previous manual hook in place. Replacing a registration clears its partial text even if the identifier is reused. Each subscription starts with fresh direct readings. Each source assembles its own fragments. The reader previews strings each slice, separates full strings with line breaks and collects character runs until 500 ms of silence. For unfinished Japanese text it allows up to 1.5 s between fragments. Matching GDI draws in the same slice distinguish inline kana annotations from the following kanji. The overlay receives one batch of changed readings per slice, ordered by the last observation of each source. The reader keeps the 128 most recently observed sources. The overlay may show the source's engine name. The translation boundary takes owned Unicode readings and never needs access to guest memory.
 
+### HOST-OVL-11 Subtitle translation
+
+**Rule**: Automatic translation MUST require explicit in-game activation and translate only the current settled reading using player vocabulary and bounded context. New readings MUST supersede pending work, and the HUD MUST accept updates only for its current request. Only complete results MAY be reused, within one game session and configuration.
+**Applies to**: Launcher
+**Verification**: Test
+
+Automatic source selection checks each reading, including updates from the same source. The reader supplies the settling delay so a continuation row can replace a preview before the request starts. The target follows the app language unless the player enters a language. The overlay submits the resolved target and its merged tables together. Game entries override inherited global entries. Holding Ctrl suspends automatic requests until release, including cancellation of a pending preview. The system message includes the target in the default or custom prompt and keeps the full term and character-name tables in a stable order.
+
+Each request appends the current reading after the previous user and assistant turns. The player can select a limit of 0–16 pairs (default 4) within 4 KiB of UTF-8 dialogue. Zero omits history. On overflow the launcher keeps the newest whole pairs fitting half the turn limit (rounded up) and 2 KiB. Local hits, cancelled work and incomplete responses do not append turns. Changing the resolved target, vocabulary or translation configuration clears both the conversation and cached results.
+
+An explicit retry bypasses local reuse and omits the current text from its own context. A history translation neither reads nor updates the live conversation. The session retains at most 64 previous display lines separately from the local result cache. Clearing context cancels pending work and clears the conversation and results.
+
+The native launcher keeps API keys out of settings responses and scopes each key to a profile, protocol and endpoint. Profile switches require renewed activation of automatic translation. A connection test sends only a fixed sample with built-in instructions. OpenAI Chat Completions, Gemini GenerateContent and Claude Messages send only visible assistant text to the requesting window. Reasoning blocks, rejected output and truncated responses never enter the translation history. Errors carry a code without service messages, URLs or subtitle text.
+
 ## Game view
 
 ### HOST-VIEW-1 Drawable size and letterbox

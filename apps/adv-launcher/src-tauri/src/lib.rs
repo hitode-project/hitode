@@ -6,6 +6,7 @@ pub mod android;
 #[cfg(any(target_os = "macos", test))]
 mod close;
 mod covers;
+mod credentials;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod ctrl_lock;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -48,6 +49,8 @@ mod screenshot;
 mod settings;
 mod sync_cloud;
 mod sync_lan;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+mod translation;
 mod update;
 
 use serde::Serialize;
@@ -156,6 +159,8 @@ pub fn run() {
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         drive::apply_pending_reset(app.handle());
         gamepad::init(app.handle().clone(), &data_dir);
+        #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+        app.manage(translation::Translations::new(&data_dir));
         app.manage(std::sync::Mutex::new(library::Library::load(data_dir)?));
         sync_lan::init_runtime(app.handle());
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -188,6 +193,7 @@ pub fn run() {
             .on_window_event(game::window_event)
             .invoke_handler(tauri::generate_handler![
                 host_info,
+                settings::glossary_file,
                 settings::pick_game_file,
                 settings::font_families,
                 settings::game_fonts,
@@ -202,6 +208,13 @@ pub fn run() {
                 game::game_screenshot,
                 game::game_set_subtitles,
                 game::game_set_text_hook,
+                translation::profiles::translation_config,
+                translation::profiles::save_translation_config,
+                translation::profiles::switch_translation_profile,
+                translation::profiles::delete_translation_profile,
+                translation::profiles::test_translation_config,
+                translation::clear_translation_context,
+                translation::game_translate,
                 play::script_input,
                 game::set_game_filter,
                 stop_game,
@@ -448,6 +461,13 @@ pub fn run() {
         game::game_screenshot,
         game::game_set_subtitles,
         game::game_set_text_hook,
+        translation::profiles::translation_config,
+        translation::profiles::save_translation_config,
+        translation::profiles::switch_translation_profile,
+        translation::profiles::delete_translation_profile,
+        translation::profiles::test_translation_config,
+        translation::clear_translation_context,
+        translation::game_translate,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,
@@ -468,6 +488,7 @@ pub fn run() {
         report::save_report,
         report::report_json,
         game::live_report_summary,
+        settings::glossary_file,
         settings::pick_game_file,
         settings::font_families,
         settings::game_fonts,
@@ -592,6 +613,13 @@ pub fn run() {
         game::game_screenshot,
         game::game_set_subtitles,
         game::game_set_text_hook,
+        translation::profiles::translation_config,
+        translation::profiles::save_translation_config,
+        translation::profiles::switch_translation_profile,
+        translation::profiles::delete_translation_profile,
+        translation::profiles::test_translation_config,
+        translation::clear_translation_context,
+        translation::game_translate,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,
@@ -619,6 +647,7 @@ pub fn run() {
         report::save_report,
         report::report_json,
         game::live_report_summary,
+        settings::glossary_file,
         settings::pick_game_file,
         settings::font_families,
         settings::game_fonts,
