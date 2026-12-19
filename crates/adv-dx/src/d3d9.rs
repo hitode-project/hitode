@@ -67,6 +67,12 @@ const D3DPRESENTFLAG_VIDEO: u32 = 0x10;
 const IID_FACTORY: Iid = [
     0xca, 0xcb, 0xbd, 0x81, 0xd4, 0x64, 0x6d, 0x42, 0xae, 0x8d, 0xad, 1, 0x47, 0xf4, 0x27, 0x5c,
 ];
+const IID_FACTORY_EX: Iid = [
+    0x41, 0x72, 0x17, 0x02, 0xfc, 0x69, 0x0c, 0x40, 0x8f, 0xf1, 0x93, 0xa4, 0x4d, 0xf6, 0x86, 0x1d,
+];
+const IID_DEVICE_EX: Iid = [
+    0xce, 0x10, 0x8b, 0xb1, 0x49, 0x26, 0x5a, 0x40, 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a,
+];
 const IID_DEVICE: Iid = [
     0x96, 0x3b, 0x22, 0xd0, 0x7a, 0xbf, 0xfd, 0x43, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb,
 ];
@@ -493,6 +499,7 @@ pub fn register(registry: &mut Registry) {
         factory_release_ABI,
         adapter_count_ABI,
         create_device_ABI,
+        create_device_ex_ABI,
         device_query_ABI,
         device_add_ref_ABI,
         device_release_ABI,
@@ -518,6 +525,25 @@ pub fn register(registry: &mut Registry) {
     ] {
         registry.register(api);
     }
+    // Ex appends slots after each base interface. Keep the SDK stack cleanup
+    // even for unsupported calls. Only the mode count returns a UINT.
+    for signature in adv_abi::signature::com_signatures().iter().filter(|s| {
+        matches!(s.module, "IDirect3D9Ex" | "IDirect3DDevice9Ex") && method_owner(s) == s.module
+    }) {
+        let name = format!("{}::{}", signature.module, signature.name);
+        if registry.get("d3d9.dll", &name).is_none() {
+            registry.add(
+                "d3d9.dll",
+                &name,
+                signature.conv.unwrap(),
+                if signature.name == "GetAdapterModeCountEx" {
+                    |_| Outcome::Return(0)
+                } else {
+                    |_| Outcome::Return(UNAVAILABLE)
+                },
+            );
+        }
+    }
     resources::register(registry);
     fixed::register(registry);
     readback::register(registry);
@@ -542,6 +568,14 @@ pub fn register(registry: &mut Registry) {
     crate::refcounts::install(registry, "d3d9.dll");
 }
 
+fn method_owner(signature: &adv_abi::signature::Signature) -> &'static str {
+    signature
+        .module
+        .strip_suffix("Ex")
+        .filter(|base| adv_abi::signature::lookup_com(base, signature.name).is_some())
+        .unwrap_or(signature.module)
+}
+
 /// Install hookable, guest-resident vtables from generated COM slot metadata.
 pub fn install<B: Backend>(
     machine: &mut Machine<B>,
@@ -550,7 +584,9 @@ pub fn install<B: Backend>(
     let mut tables = BTreeMap::new();
     for interface in [
         "IDirect3D9",
+        "IDirect3D9Ex",
         "IDirect3DDevice9",
+        "IDirect3DDevice9Ex",
         "IDirect3DTexture9",
         "IDirect3DSurface9",
         "IDirect3DVertexBuffer9",
@@ -575,7 +611,7 @@ pub fn install<B: Backend>(
             .alloc(&mut machine.cpu, signatures.len() as u32 * 4, Prot::RW)
             .map_err(|e| e.to_string())?;
         for signature in signatures {
-            let method = format!("{interface}::{}", signature.name);
+            let method = format!("{}::{}", method_owner(signature), signature.name);
             let thunk = machine
                 .sys
                 .thunks
@@ -791,7 +827,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         let provider = env.ext.get::<State>().provider;
         (provider.device_released)(env, device.pointer);
         targets::release_binding(env, device.render_target);
-        depth::release_binding(env, device.depth_stencil);
+        targets::release_binding(env, device.depth_stencil);
         let (buffers, shaders, texture) = {
             let mut hot = device.hot.borrow_mut();
             (
@@ -1046,13 +1082,46 @@ unknown!(
     "IDirect3DDevice9::Release"
 );
 
-/// Allow import resolution while reporting that Ex devices are unavailable.
-#[win32(d3d9, name = "Direct3DCreate9Ex", level = safe_fail)]
-fn create_ex(env: &mut Env<'_>, _version: u32, output: GuestPtr<u32>) -> u32 {
+#[win32(d3d9, name = "Direct3DCreate9Ex", level = implement)]
+fn create_ex(env: &mut Env<'_>, version: u32, output: GuestPtr<u32>) -> u32 {
     if output.write(env.cpu, 0).is_err() {
         return INVALID;
     }
-    UNAVAILABLE
+    if !matches!(version & !0x8000_0000, 31 | 32) {
+        return UNAVAILABLE;
+    }
+    let Some((pointer, id)) = object(
+        env,
+        "IDirect3D9Ex",
+        IID_FACTORY_EX,
+        Payload::Factory(Dialect::D3D9),
+    ) else {
+        return OUT_OF_MEMORY;
+    };
+    assert!(register_base(env, id, IID_FACTORY, pointer));
+    capabilities::put(env, output, pointer)
+}
+
+#[win32(d3d9, name = "IDirect3D9Ex::CreateDeviceEx", level = implement)]
+fn create_device_ex(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    adapter: u32,
+    kind: i32,
+    focus: Handle,
+    flags: u32,
+    parameters: GuestPtr<D3DPRESENT_PARAMETERS>,
+    mode: GuestPtr<()>,
+    output: GuestPtr<u32>,
+) -> Outcome {
+    if !mode.is_null() {
+        return Outcome::Return(if output.write(env.cpu, 0).is_ok() {
+            UNAVAILABLE
+        } else {
+            INVALID
+        });
+    }
+    create_device(env, this, adapter, kind, focus, flags, parameters, output)
 }
 
 #[win32(d3d9, name = "Direct3DCreate9", level = implement)]
@@ -1397,9 +1466,16 @@ fn create_device_from(
         boundary: None,
         misc: Misc::default(),
     };
+    let extended = com(env)
+        .resolve_interface::<Payload>(&mut env.sys.objects, this.addr(), IID_FACTORY_EX)
+        .is_ok();
     let Some((pointer, id)) = object(
         env,
-        "IDirect3DDevice9",
+        if extended {
+            "IDirect3DDevice9Ex"
+        } else {
+            "IDirect3DDevice9"
+        },
         IID_DEVICE,
         Payload::Device(Box::new(device)),
     ) else {
@@ -1407,6 +1483,9 @@ fn create_device_from(
         let _ = com(env).release_identity(&mut env.sys.objects, factory);
         return Outcome::Return(OUT_OF_MEMORY);
     };
+    if extended {
+        assert!(register_base(env, id, IID_DEVICE_EX, pointer));
+    }
     if let Some(Payload::Device(device)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         device.pointer = pointer;
         device.hot.borrow_mut().pointer = pointer;
@@ -1637,7 +1716,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     if let Some(environment) = environment
         && env.cpu.set_fpu_environment(environment).is_err()
     {
-        depth::release_binding(env, new_depth);
+        targets::release_binding(env, new_depth);
         resources::release_extra_back_buffers(env, new_extra_buffers);
         if let Some(Some(dead)) = com.release_internal(&mut env.sys.objects, new_buffer) {
             destroy(env, dead);
@@ -1651,7 +1730,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     )
     .is_err()
     {
-        depth::release_binding(env, new_depth);
+        targets::release_binding(env, new_depth);
         resources::release_extra_back_buffers(env, new_extra_buffers);
         if let Some(Some(dead)) = com.release_internal(&mut env.sys.objects, new_buffer) {
             destroy(env, dead);
@@ -1678,7 +1757,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
         );
         hot.fixed.auto_depth(normalized.EnableAutoDepthStencil != 0);
     }
-    depth::release_binding(env, old_depth);
+    targets::release_binding(env, old_depth);
     depth::refresh_zbias(env, device_id);
     presentation::release(env, old_front);
     presentation::release(env, old_flip_front);

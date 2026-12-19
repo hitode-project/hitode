@@ -29,7 +29,7 @@ fn binding_public_zero_getter_parent_retain_failures_and_final_release_are_one_c
         set(&mut env, GuestPtr::new(device), GuestPtr::new(surface)),
         0
     );
-    release_binding(&mut env, Some(id)); // transfer the fixture's owner to binding
+    targets::release_binding(&mut env, Some(id)); // transfer the fixture's owner to binding
     assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
     assert_eq!(com(&env).references(&env.sys.objects, device_id), Some(1));
     assert!(attach(&env, device, equal).unwrap().depth().is_some());

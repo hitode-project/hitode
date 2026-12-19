@@ -251,8 +251,9 @@ fn set_fvf_keeps_any_fvf_and_serves_one_implicit_declaration_per_fvf() {
     );
 }
 
+// spec: GFX-INPUT-3
 #[test]
-fn only_fvf_equivalent_inputs_map_onto_the_fixed_pipeline() {
+fn fixed_inputs_preserve_declared_formats_and_offsets() {
     let encode = |list: &[(u16, u16, u8, u8, u8)]| -> Vec<[u8; 8]> {
         list.iter()
             .map(|&(stream, offset, kind, usage, index)| {
@@ -277,6 +278,11 @@ fn only_fvf_equivalent_inputs_map_onto_the_fixed_pipeline() {
         ])),
         Ok(fixed::Layout::from_fvf(0x1d2).unwrap())
     );
+    let transformed = fixed_layout(&encode(&[(0, 0, 3, 9, 0), (0, 16, 3, 10, 0)])).unwrap();
+    assert_eq!(transformed.size, 32);
+    let color = &crate::fixed::inputs(transformed)[1];
+    assert_eq!(color.offset, 16);
+    assert_eq!(color.format, AttributeFormat::Float4);
     let permuted = fixed_layout(&encode(&[
         (0, 0, 1, 5, 0),
         (0, 8, 4, 10, 0),
@@ -291,6 +297,7 @@ fn only_fvf_equivalent_inputs_map_onto_the_fixed_pipeline() {
             normal: None,
             specular: None,
             texcoords: [Some((0, 0, 2)), None, None, None, None, None, None, None],
+            color_format: adv_device::gpu::AttributeFormat::Bgra8Unorm,
             streams: [0; 2],
             size: 24,
         })

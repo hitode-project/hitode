@@ -26,6 +26,7 @@ pub(crate) struct VertexLayout {
     pub transformed: bool,
     pub position: u32,
     pub color: Option<u32>,
+    pub color_format: adv_device::gpu::AttributeFormat,
     pub normal: Option<(u16, u32)>,
     pub specular: Option<(u16, u32)>,
     pub texcoords: [Option<(u16, u32, u8)>; 8],

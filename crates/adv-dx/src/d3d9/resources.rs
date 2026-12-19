@@ -257,7 +257,7 @@ fn texture_surface(
             device: r.device,
             kind: Kind::Surface,
             desc: selected.desc,
-            depth: None,
+            depth: r.depth.clone(),
             surface: selected.surface,
             storage: 0,
             owns_surface: false,
@@ -638,6 +638,17 @@ pub(super) fn create_texture(
     // Software vertex processing does not apply to textures; the runtime
     // accepts the flag in every pool.
     let usage = usage & !0x10;
+    if usage == 2 && pool == 0 && levels == 1 && shared.is_null() {
+        let device = com(env)
+            .identity::<Payload>(&env.sys.objects, this.addr())
+            .unwrap();
+        return Outcome::Return(
+            match depth::make(env, device, width, height, format, Kind::Texture) {
+                Ok((pointer, _)) => capabilities::put(env, output, pointer),
+                Err(error) => error,
+            },
+        );
+    }
     let gpu = env.ext.get::<State>().gpu.as_ref();
     let role = if usage & 1 != 0 {
         format::Usage::RenderTarget
