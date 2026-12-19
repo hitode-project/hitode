@@ -42,11 +42,11 @@
     transition: transform 0.15s ease;
   }
   .sw.on {
-    background: var(--accent);
+    background: var(--accent-fill);
   }
   .sw.on::after {
     transform: translateX(20px);
-    background: #ffffff;
+    background: var(--on-accent);
   }
   .sw:focus-visible {
     outline: 2px solid var(--accent);

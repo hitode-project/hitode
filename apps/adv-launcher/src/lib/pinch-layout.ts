@@ -1,3 +1,4 @@
+import { coverSlots, type CoverSlot } from "./arrange";
 import { hapticTick } from "./host";
 import { REFLOW, reducedMotion } from "./reflow";
 
@@ -38,7 +39,10 @@ export class PinchLayout {
 
   /** Layout measured at the start: count, column width, gaps, cover ratio, caption height. */
   #n0: number;
-  #w0: number;
+  #wide: boolean[];
+  // Each span stays in row order even when single covers fill earlier holes.
+  #groups: number[][] = [[], []];
+  #layouts = new Map<number, CoverSlot[]>();
   #width: number;
   #gap: number;
   #rowGap: number;
@@ -84,13 +88,16 @@ export class PinchLayout {
     const card = first.getBoundingClientRect();
     const cover = (first.firstElementChild as HTMLElement).getBoundingClientRect();
     this.#n0 = columns;
-    this.#w0 = card.width;
+    this.#wide = this.#cards.map((el, i) => {
+      const wide = el.hasAttribute("data-wide");
+      this.#groups[wide ? 1 : 0]!.push(i);
+      return wide;
+    });
     this.#gap = parseFloat(style.columnGap) || 0;
     this.#rowGap = parseFloat(style.rowGap) || 0;
-    this.#width = columns * card.width + (columns - 1) * this.#gap;
-    this.#ratio = cover.height / card.width;
-    const below = this.#cards[columns];
-    this.#caption = (below ? below.getBoundingClientRect().top - card.top - this.#rowGap : card.height) - cover.height;
+    this.#width = grid.getBoundingClientRect().width;
+    this.#ratio = cover.height / this.#column(columns);
+    this.#caption = card.height - cover.height;
     this.#left = card.left;
     this.#top = card.top;
     const view = scroller.getBoundingClientRect();
@@ -173,18 +180,22 @@ export class PinchLayout {
     this.#shift = Math.min(Math.max(keep, scroll - room), scroll);
     const view = this.#scroller.getBoundingClientRect();
     // The cards on screen now or at the start, and those between.
-    const first = Math.min(this.#firstBelow(view.top - MARGIN, c), this.#firstBelow(view.top - MARGIN, this.#n0, 0));
-    const last = Math.max(this.#lastAbove(view.bottom + MARGIN, c), this.#lastAbove(view.bottom + MARGIN, this.#n0, 0));
-    for (let i = first; i <= last; i++) {
-      const card = this.#cards[i]!;
-      const from = this.#slot(i, this.#n0);
-      const to = this.#place(i, c);
-      if (!this.#touched.has(card)) {
-        this.#touched.add(card);
-        card.style.transformOrigin = "0 0";
-        card.style.willChange = "transform";
+    for (const group of this.#groups) {
+      const first = Math.min(this.#firstBelow(group, view.top - MARGIN, c), this.#firstBelow(group, view.top - MARGIN, this.#n0, 0));
+      const last = Math.max(this.#lastAbove(group, view.bottom + MARGIN, c), this.#lastAbove(group, view.bottom + MARGIN, this.#n0, 0));
+      for (let j = first; j <= last; j++) {
+        const i = group[j]!;
+        const card = this.#cards[i]!;
+        const from = this.#slot(i, this.#n0);
+        const to = this.#place(i, c);
+        if (!this.#touched.has(card)) {
+          this.#touched.add(card);
+          card.style.transformOrigin = "0 0";
+          card.style.willChange = "transform";
+        }
+        const scale = `scale(${to.width / from.width}, ${to.w / from.w})`;
+        card.style.transform = `translate(${to.x - from.x}px, ${to.y - from.y + this.#shift}px) ${scale}`;
       }
-      card.style.transform = `translate(${to.x - from.x}px, ${to.y - from.y + this.#shift}px) scale(${to.w / this.#w0})`;
     }
   }
 
@@ -199,8 +210,13 @@ export class PinchLayout {
 
   /** The grid's height at fractional count `c`: the foot of its last card. */
   #bottom(c: number): number {
-    const last = this.#place(this.#cards.length - 1, c);
-    return last.y + this.#height(last.w);
+    let bottom = 0;
+    for (const group of this.#groups) {
+      if (!group.length) continue;
+      const last = this.#place(group.at(-1)!, c);
+      bottom = Math.max(bottom, last.y + this.#height(last.w));
+    }
+    return bottom;
   }
 
   #column(n: number): number {
@@ -214,7 +230,17 @@ export class PinchLayout {
   /** Card `i` in whole count `n`, relative to the first card. */
   #slot(i: number, n: number) {
     const w = this.#column(n);
-    return { x: (i % n) * (w + this.#gap), y: Math.floor(i / n) * (this.#height(w) + this.#rowGap), w };
+    let layout = this.#layouts.get(n);
+    if (!layout) {
+      layout = coverSlots(this.#wide, n);
+      this.#layouts.set(n, layout);
+    }
+    const { column, row, span } = layout[i]!;
+    return {
+      x: column * (w + this.#gap),
+      y: row * (this.#height(w) + this.#rowGap),
+      w, width: span * w + (span - 1) * this.#gap,
+    };
   }
 
   /** Card `i` at fractional count `c`: between its slots in the counts around it (beyond them past the ends). */
@@ -223,7 +249,12 @@ export class PinchLayout {
     const f = c - n;
     const a = this.#slot(i, n);
     const b = this.#slot(i, n + 1);
-    return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, w: a.w + (b.w - a.w) * f };
+    return {
+      x: a.x + (b.x - a.x) * f,
+      y: a.y + (b.y - a.y) * f,
+      w: a.w + (b.w - a.w) * f,
+      width: a.width + (b.width - a.width) * f,
+    };
   }
 
   /** The card nearest a point on screen at the current count. */
@@ -234,20 +265,24 @@ export class PinchLayout {
     const reach = this.#height(this.#column(c)) + this.#rowGap;
     let best = 0;
     let distance = Infinity;
-    for (let i = this.#firstBelow(at.y - reach, c); i <= this.#lastAbove(at.y + reach, c); i++) {
-      const p = this.#place(i, c);
-      const d = Math.hypot(Math.max(p.x - x, 0, x - p.x - p.w), Math.max(p.y - y, 0, y - p.y - this.#height(p.w)));
-      if (d < distance) [best, distance] = [i, d];
+    for (const group of this.#groups) {
+      const last = this.#lastAbove(group, at.y + reach, c);
+      for (let j = this.#firstBelow(group, at.y - reach, c); j <= last; j++) {
+        const i = group[j]!;
+        const p = this.#place(i, c);
+        const d = Math.hypot(Math.max(p.x - x, 0, x - p.x - p.width), Math.max(p.y - y, 0, y - p.y - this.#height(p.w)));
+        if (d < distance) [best, distance] = [i, d];
+      }
     }
     return best;
   }
 
   /** The first card whose bottom is below `y` on screen (cards go down with their index). */
-  #firstBelow(y: number, c: number, shift = this.#shift): number {
-    let [lo, hi] = [0, this.#cards.length];
+  #firstBelow(group: number[], y: number, c: number, shift = this.#shift): number {
+    let [lo, hi] = [0, group.length];
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      const p = this.#place(mid, c);
+      const p = this.#place(group[mid]!, c);
       if (this.#top + p.y + shift + this.#height(p.w) < y) lo = mid + 1;
       else hi = mid;
     }
@@ -255,11 +290,11 @@ export class PinchLayout {
   }
 
   /** The last card whose top is above `y` on screen. */
-  #lastAbove(y: number, c: number, shift = this.#shift): number {
-    let [lo, hi] = [0, this.#cards.length];
+  #lastAbove(group: number[], y: number, c: number, shift = this.#shift): number {
+    let [lo, hi] = [0, group.length];
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (this.#top + this.#place(mid, c).y + shift < y) lo = mid + 1;
+      if (this.#top + this.#place(group[mid]!, c).y + shift < y) lo = mid + 1;
       else hi = mid;
     }
     return lo - 1;

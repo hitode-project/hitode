@@ -1,7 +1,7 @@
 <script lang="ts">
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
-  import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
+  import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
   import { storageSize } from "../lib/storage";
   import { device } from "../lib/device.svelte";
@@ -196,14 +196,11 @@
   </div>
 {/snippet}
 
-{#if device.phone}<PhoneSettingsHeader />{/if}
-<main class="scroll">
-  <div class="page">
-    {#if !device.phone}<button class="quiet back" onclick={() => { if (!nav.requestBack()) nav.back(); }}><Icon name="chevron-left" size={15} />{t("返回")}</button>{/if}
-    <h1>{t(gameId ? "游戏文件" : "游戏存储")}</h1>
-    {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
-    {#if busy || loading}<p role="status" class="sub">{game && library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t(busy ? "正在处理…" : "正在读取文件夹…")}</p>{/if}
-    {#if game}
+<Subpage title={t(gameId ? "游戏文件" : "游戏存储")} grouped={!!game}>
+  {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
+  {#if busy || loading}<p role="status" class="sub">{game && library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t(busy ? "正在处理…" : "正在读取文件夹…")}</p>{/if}
+  {#if game}
+    <section class="sec file-location">
       <div class="game">
         <Cover {game} style="width: 65px; flex: none" />
         <div><h2>{game.title}</h2>{#if game.offline || location || blocked}<span class="sub">{t(locationLabel)}</span>{/if}</div>
@@ -222,130 +219,17 @@
         {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.linked(gameFolder).length)}</p>{/if}
         {@render actions(location.displayPath, gameFolder, location.canReveal)}
       {/if}
-      {#if attachedFiles.length}
-        <section class="group">
-          <h3>{t("已导入的光盘与字体")}</h3>
-          {#each attachedFiles as file (file.id)}
-            <div class="file-row">
-              <div class="file-info">
-                <strong>{file.name}</strong>
-                <span class="sub">{fileKindLabel(file)}</span>
-              </div>
-              <span class="size">{storageSize(file.bytes)}</span>
-              <button class="quiet destructive" disabled={busy} onclick={() => show("delete-file", displayFile(file), undefined, file)}>{t("移除")}</button>
-            </div>
-          {/each}
-        </section>
-      {/if}
-      {#if location}
-        <div class="cache-row">
-          <span class="cache-title">{t("图形缓存")}</span>
-          <span class="size">{location.cacheBytes > 0 ? storageSize(location.cacheBytes) : t("无缓存")}</span>
-          <button class="quiet" disabled={busy || clearingCache || location.cacheBytes === 0} onclick={() => void clearOneCache(game.id)}>
-            {clearingCache ? t("正在清除…") : t("清除")}
-          </button>
-        </div>
-        <!-- Screenshots taken in this game (HOST-SES-14). -->
-        <div class="shot-row">
-          <span class="cache-title">{t("截图")}</span>
-          <span class="size">{shots ? `${t("{0} 张", shots.count)} · ${storageSize(shots.bytes)}` : t("无截图")}</span>
-          <button class="quiet" disabled={busy} onclick={() => revealShots(game.id)}>{t("打开截图文件夹")}</button>
-          {#if shots}
-            {@const folder = shots}
-            <button class="quiet destructive" disabled={busy} onclick={() => confirmDeleteShots(folder)}>{t("删除")}</button>
-          {/if}
-        </div>
-      {/if}
-    {:else if !gameId && !loading}
-      <div class="summary"><strong>{storageSize(gameStorage.total)}</strong><span>{t("Hitode 游戏存储")}</span></div>
-
-      {#if gameStorage.orphanBytes > 0}
-        <section class="orphans">
-          <div class="orphans-head">
-            <div>
-              <strong>{t("未关联游戏")} · {storageSize(gameStorage.orphanBytes)}</strong>
-              <p class="sub">{t("这些内部副本、导入文件或截图已不在游戏库中使用，可安全释放。")}</p>
-            </div>
-            <button class="primary destructive-button" disabled={busy} onclick={() => show("delete-orphans", storageSize(gameStorage.orphanBytes))}>{t("全部清理")}</button>
-          </div>
-          {#each gameStorage.orphanFolders as folder (folder.id)}
-            <div class="file-row">
-              <div class="file-info">
-                <strong>{folder.name}</strong>
-                <span class="sub">{t("Hitode 内部副本")}</span>
-              </div>
-              <span class="size">{storageSize(folder.bytes)}</span>
-              <button class="quiet destructive" disabled={busy} onclick={() => show("delete", displayCopy(folder), folder)}>{t("删除")}</button>
-            </div>
-          {/each}
-          {#each gameStorage.orphanScreenshots as folder (folder.gameId)}
-            <div class="file-row">
-              <div class="file-info">
-                <strong>{t("截图")} · {t("{0} 张", folder.count)}</strong>
-                <span class="sub">{t("已移出游戏库的游戏")}</span>
-              </div>
-              <span class="size">{storageSize(folder.bytes)}</span>
-              <button class="quiet destructive" disabled={busy} onclick={() => confirmDeleteShots(folder)}>{t("删除")}</button>
-            </div>
-          {/each}
-          {#each gameStorage.orphanFiles as file (file.id)}
-            <div class="file-row">
-              <div class="file-info">
-                <strong>{file.name}</strong>
-                <span class="sub">{fileKindLabel(file)}</span>
-              </div>
-              <span class="size">{storageSize(file.bytes)}</span>
-              <button class="quiet destructive" disabled={busy} onclick={() => show("delete-file", displayFile(file), undefined, file)}>{t("删除")}</button>
-            </div>
-          {/each}
-        </section>
-      {/if}
-
-      <div class="folders">
-        {#each linkedFolders as folder (folder.id)}
-          {@const linked = gameStorage.linked(folder)}
-          {@const stack = linked.slice(0, 3)}
-          {@const open = expanded === folder.id}
-          <section class="folder">
-            <button class="folder-row" aria-expanded={open} onclick={() => expanded = open ? null : folder.id}>
-              <span class="stack" aria-hidden="true">
-                {#if !stack.length}<Icon name="folder" size={24} />{/if}
-                {#each stack as item, i (item.id)}
-                  {@const offset = i - (stack.length - 1) / 2}
-                  <span class="fan-card" style:transform={`translateX(${offset * 16}px) rotate(${offset * 26}deg)`} style:z-index={stack.length - i}><Cover game={item} /></span>
-                {/each}
-              </span>
-              <span class="folder-name"><strong>{folderLabel(folder, linked)}</strong><span class="sub">{t("关联 {0} 个游戏", linked.length)}</span></span>
-              <span class="size">{storageSize(folder.bytes)}</span>
-              <Icon name={open ? "chevron-down" : "chevron-right"} size={15} />
-            </button>
-            {#if open}
-              <div class="expanded">
-                <div class="mono path">{displayCopy(folder)}</div>
-                {#if linked.length}
-                  <div class="sub">{t("关联游戏")}</div>
-                  <div class="linked">
-                    {#each linked as item (item.id)}
-                      <button class="quiet linked-game" onclick={() => openGame(item.id)}>
-                        <Cover game={item} style="width: 52px" /><span>{item.title}</span>
-                      </button>
-                    {/each}
-                  </div>
-                {/if}
-                {@render actions(displayCopy(folder), folder, preview || device.platform !== "ios")}
-              </div>
-            {/if}
-          </section>
-        {/each}
-        {#if linkedFiles.length}
+    </section>
+    {#if attachedFiles.length || location}
+      <section class="sec file-details">
+        {#if attachedFiles.length}
           <section class="group">
             <h3>{t("已导入的光盘与字体")}</h3>
-            {#each linkedFiles as file (file.id)}
-              {@const linked = gameStorage.linkedFile(file)}
+            {#each attachedFiles as file (file.id)}
               <div class="file-row">
                 <div class="file-info">
                   <strong>{file.name}</strong>
-                  <span class="sub">{fileKindLabel(file)} · {linked.map((item) => item.title).join("、")}</span>
+                  <span class="sub">{fileKindLabel(file)}</span>
                 </div>
                 <span class="size">{storageSize(file.bytes)}</span>
                 <button class="quiet destructive" disabled={busy} onclick={() => show("delete-file", displayFile(file), undefined, file)}>{t("移除")}</button>
@@ -353,11 +237,128 @@
             {/each}
           </section>
         {/if}
-        {#if !gameStorage.folders.length && !gameStorage.files.length}<p class="sub">{t("没有内部副本")}</p>{/if}
-      </div>
+        {#if location}
+          <div class="cache-row">
+            <span class="cache-title"><span class="symbol"><Icon name="disk" size={18} /></span>{t("图形缓存")}</span>
+            <span class="size">{location.cacheBytes > 0 ? storageSize(location.cacheBytes) : t("无缓存")}</span>
+            <button class="quiet" disabled={busy || clearingCache || location.cacheBytes === 0} onclick={() => void clearOneCache(game.id)}>
+              {clearingCache ? t("正在清除…") : t("清除")}
+            </button>
+          </div>
+          <!-- Screenshots taken in this game (HOST-SES-14). -->
+          <div class="shot-row">
+            <span class="cache-title"><span class="symbol"><Icon name="camera" size={18} /></span>{t("截图")}</span>
+            <span class="size">{shots ? `${t("{0} 张", shots.count)} · ${storageSize(shots.bytes)}` : t("无截图")}</span>
+            <button class="quiet" disabled={busy} onclick={() => revealShots(game.id)}>{t("打开截图文件夹")}</button>
+            {#if shots}
+              {@const folder = shots}
+              <button class="quiet destructive" disabled={busy} onclick={() => confirmDeleteShots(folder)}>{t("删除")}</button>
+            {/if}
+          </div>
+        {/if}
+      </section>
     {/if}
-  </div>
-</main>
+  {:else if !gameId && !loading}
+    <div class="summary"><strong>{storageSize(gameStorage.total)}</strong><span>{t("Hitode 游戏存储")}</span></div>
+
+    {#if gameStorage.orphanBytes > 0}
+      <section class="orphans">
+        <div class="orphans-head">
+          <div>
+            <strong>{t("未关联游戏")} · {storageSize(gameStorage.orphanBytes)}</strong>
+            <p class="sub">{t("这些内部副本、导入文件或截图已不在游戏库中使用，可安全释放。")}</p>
+          </div>
+          <button class="primary destructive-button" disabled={busy} onclick={() => show("delete-orphans", storageSize(gameStorage.orphanBytes))}>{t("全部清理")}</button>
+        </div>
+        {#each gameStorage.orphanFolders as folder (folder.id)}
+          <div class="file-row">
+            <div class="file-info">
+              <strong>{folder.name}</strong>
+              <span class="sub">{t("Hitode 内部副本")}</span>
+            </div>
+            <span class="size">{storageSize(folder.bytes)}</span>
+            <button class="quiet destructive" disabled={busy} onclick={() => show("delete", displayCopy(folder), folder)}>{t("删除")}</button>
+          </div>
+        {/each}
+        {#each gameStorage.orphanScreenshots as folder (folder.gameId)}
+          <div class="file-row">
+            <div class="file-info">
+              <strong>{t("截图")} · {t("{0} 张", folder.count)}</strong>
+              <span class="sub">{t("已移出游戏库的游戏")}</span>
+            </div>
+            <span class="size">{storageSize(folder.bytes)}</span>
+            <button class="quiet destructive" disabled={busy} onclick={() => confirmDeleteShots(folder)}>{t("删除")}</button>
+          </div>
+        {/each}
+        {#each gameStorage.orphanFiles as file (file.id)}
+          <div class="file-row">
+            <div class="file-info">
+              <strong>{file.name}</strong>
+              <span class="sub">{fileKindLabel(file)}</span>
+            </div>
+            <span class="size">{storageSize(file.bytes)}</span>
+            <button class="quiet destructive" disabled={busy} onclick={() => show("delete-file", displayFile(file), undefined, file)}>{t("删除")}</button>
+          </div>
+        {/each}
+      </section>
+    {/if}
+
+    <div class="folders">
+      {#each linkedFolders as folder (folder.id)}
+        {@const linked = gameStorage.linked(folder)}
+        {@const stack = linked.slice(0, 3)}
+        {@const open = expanded === folder.id}
+        <section class="folder">
+          <button class="folder-row" aria-expanded={open} onclick={() => expanded = open ? null : folder.id}>
+            <span class="stack" aria-hidden="true">
+              {#if !stack.length}<Icon name="folder" size={24} />{/if}
+              {#each stack as item, i (item.id)}
+                {@const offset = i - (stack.length - 1) / 2}
+                <span class="fan-card" style:transform={`translateX(${offset * 16}px) rotate(${offset * 26}deg)`} style:z-index={stack.length - i}><Cover game={item} /></span>
+              {/each}
+            </span>
+            <span class="folder-name"><strong>{folderLabel(folder, linked)}</strong><span class="sub">{t("关联 {0} 个游戏", linked.length)}</span></span>
+            <span class="size">{storageSize(folder.bytes)}</span>
+            <Icon name={open ? "chevron-down" : "chevron-right"} size={15} />
+          </button>
+          {#if open}
+            <div class="expanded">
+              <div class="mono path">{displayCopy(folder)}</div>
+              {#if linked.length}
+                <div class="sub">{t("关联游戏")}</div>
+                <div class="linked">
+                  {#each linked as item (item.id)}
+                    <button class="quiet linked-game" onclick={() => openGame(item.id)}>
+                      <Cover game={item} style="width: 52px" /><span>{item.title}</span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+              {@render actions(displayCopy(folder), folder, preview || device.platform !== "ios")}
+            </div>
+          {/if}
+        </section>
+      {/each}
+      {#if linkedFiles.length}
+        <section class="group">
+          <h3>{t("已导入的光盘与字体")}</h3>
+          {#each linkedFiles as file (file.id)}
+            {@const linked = gameStorage.linkedFile(file)}
+            <div class="file-row">
+              <div class="file-info">
+                <strong>{file.name}</strong>
+                <span class="sub">{fileKindLabel(file)} · {linked.map((item) => item.title).join("、")}</span>
+              </div>
+              <span class="size">{storageSize(file.bytes)}</span>
+              <button class="quiet destructive" disabled={busy} onclick={() => show("delete-file", displayFile(file), undefined, file)}>{t("移除")}</button>
+            </div>
+          {/each}
+        </section>
+      {/if}
+      {#if !gameStorage.folders.length && !gameStorage.files.length}<p class="sub">{t("没有内部副本")}</p>{/if}
+    </div>
+  {/if}
+</Subpage>
 
 <dialog bind:this={dialog} onclose={() => { dialogOpen = false; }} aria-labelledby="storage-dialog-title" oncancel={(e) => { if (busy) e.preventDefault(); }}>
   <h2 id="storage-dialog-title">{t(
@@ -407,12 +408,54 @@
 </dialog>
 
 <style>
-  main { flex: 1 1 0; min-height: 0; overflow: auto; }
-  .page { box-sizing: border-box; max-width: 640px; margin: 0 auto; padding: 36px 32px 56px; }
-  h1 { margin: 0 0 20px; font-size: 26px; line-height: 1.25; font-weight: 600; letter-spacing: -0.01em; }
+  .file-location, .file-details { min-width: 0; }
+  :global([data-panels="cards"]) .file-details:not(:has(.group)) {
+    display: flex;
+    flex-direction: column;
+    align-self: stretch;
+  }
+  :global([data-panels="cards"]) .file-details :is(.cache-row, .shot-row) { flex: 1 0 auto; }
+  .symbol { display: none; }
+  :global([data-panels="cards"]) .file-details .cache-title {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    white-space: nowrap;
+  }
+  :global([data-panels="cards"]) .file-details .cache-row { flex-wrap: wrap; }
+  :global([data-panels="cards"]) .file-details .symbol {
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: var(--control-fill);
+    color: var(--accent);
+  }
+  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:not(.destructive) {
+    border-radius: 99px;
+    background: var(--field);
+    padding-inline: 14px;
+  }
+  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:hover:not(:disabled, .destructive) {
+    background: var(--control-fill);
+    color: var(--accent);
+  }
+  :global([data-panels="cards"]) .game { gap: 16px; flex-wrap: nowrap; }
+  :global([data-panels="cards"]) .game :global(.cv) { border-radius: 12px; box-shadow: var(--shadow); }
+  :global([data-panels="cards"]) .file-location .game h2 { color: var(--fg); font-size: 19px; margin-bottom: 4px; }
+  :global([data-panels="cards"]) .file-location .path {
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: var(--field);
+    margin-bottom: 18px;
+    overflow-wrap: anywhere;
+  }
+  :global([data-panels="cards"]) .file-details > :first-child { margin-top: 0; padding-top: 0; border: 0; }
+  :global([data-panels="cards"]) .file-details .group h3 { margin-top: 0; color: var(--accent); }
+  :global([data-panels="cards"]) .file-details .shot-row { border-top: 1px solid var(--line); padding-top: 12px; }
   h2 { margin: 0; font-size: 17px; }
   h3 { margin: 22px 0 8px; font-size: 12px; font-weight: 500; color: var(--fg3); letter-spacing: 0.04em; }
-  .back { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 10px -8px; }
   .game, .summary, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
   .game { margin-bottom: 14px; }
   .game > div { min-width: 0; overflow-wrap: anywhere; }
@@ -449,5 +492,4 @@
   dialog::backdrop { background: rgba(0, 0, 0, 0.42); }
   dialog .actions { justify-content: flex-end; margin-top: 16px; }
   .folder-contents { margin: 8px 0 16px; line-height: 1.9; }
-  :global(:root[data-device="phone"]) .page { padding: 8px calc(20px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(20px + var(--safe-left)); }
 </style>

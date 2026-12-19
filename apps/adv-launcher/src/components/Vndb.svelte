@@ -2,6 +2,8 @@
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
+  import CoverEditor from "./CoverEditor.svelte";
+  import { prepareCover, searchNovels, type Candidates, type CoverDraft } from "../lib/cover-art";
   import Icon from "./Icon.svelte";
   import { call, inTauri } from "../lib/bridge";
   import { library } from "../lib/library.svelte";
@@ -11,18 +13,22 @@
   import type { LibraryGame, Novel } from "../lib/host";
   import type { Game } from "../lib/types";
 
-  let { game, onclose }: { game: Game; onclose: () => void } = $props();
+  let { game, onclose, initial, onapplied }: { game: Game; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
+  const candidates = untrack(() => initial);
+  let editing = $state(false);
+  // Undefined keeps an existing override. Explicitly choosing the default clears it.
+  let draft = $state.raw<CoverDraft | null | undefined>();
   let searchInput = $state<HTMLInputElement>();
-  onMount(() => searchInput?.focus({ preventScroll: true }));
+  onMount(() => { if (!candidates) searchInput?.focus({ preventScroll: true }); });
 
-  let query = $state(untrack(() => game.title));
+  let query = $state(untrack(() => game.vndb?.title || game.title));
   let title = $state(untrack(() => game.title));
   let selected = $state<Novel | null>(untrack(() => game.vndb ?? null));
-  let results = $state<Novel[]>([]);
-  let more = $state(false);
-  let page = $state(0);
-  let searched = $state(false);
-  let activeQuery = "";
+  let results = $state<Novel[]>(candidates?.results ?? []);
+  let more = $state(candidates?.more ?? false);
+  let page = $state(candidates ? 1 : 0);
+  let searched = $state(!!candidates);
+  let activeQuery = untrack(() => query);
   let busy = $state(false);
   let saving = $state(false);
   let error = $state("");
@@ -55,13 +61,13 @@
     if (!next) {
       results = [];
       selected = null;
+      draft = undefined;
       more = false;
       searched = false;
       expanded = false;
     }
     try {
-      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, page: number }, null);
-      if (!found) throw Error(t("请在桌面启动器中使用 VNDB"));
+      const found = await searchNovels(text, number);
       results = next ? [...results, ...found.results] : found.results;
       more = found.more;
       page = number;
@@ -82,9 +88,31 @@
     saving = true;
     error = "";
     try {
-      const entry = await call<LibraryGame | null>("vndb_apply", { id: game.id, vn: selected.id, title: title.trim() }, null);
+      const custom = draft ? await prepareCover(selected, draft) : null;
+      const useDefault = draft === null;
+      if (!inTauri) {
+        const target = library.get(game.id);
+        if (!target) return;
+        target.vndb = selected;
+        target.title = title.trim();
+        target.brand = selected.developers.map((d) => d.name).join(" / ");
+        target.year = Number(selected.released?.slice(0, 4)) || 0;
+        if (custom || useDefault) target.customCover = custom?.data ?? null;
+        target.nsfw ||= custom?.adult ?? false;
+        delete library.revealed[target.id];
+        target.coverUrl = target.customCover ?? selected.cover ?? selected.image?.thumbnail;
+        target.nsfw ||= (selected.image?.sexual ?? 0) >= 1;
+        onapplied?.();
+        onclose();
+        return;
+      }
+      const entry = await call<LibraryGame | null>("vndb_apply", {
+        id: game.id, vn: selected.id, title: title.trim(), custom, useDefault,
+      }, null);
       if (!entry) throw Error(t("请在桌面启动器中使用 VNDB"));
       library.put(entry);
+      delete library.revealed[game.id];
+      onapplied?.();
       onclose();
     } catch (e) {
       error = String(e);
@@ -99,6 +127,16 @@
     saving = true;
     error = "";
     try {
+      if (!inTauri) {
+        const target = library.get(game.id);
+        if (!target) return;
+        target.vndb = null;
+        target.brand = "";
+        target.year = 0;
+        target.coverUrl = target.customCover ?? undefined;
+        onclose();
+        return;
+      }
       const entry = await call<LibraryGame | null>("vndb_unlink", { id: game.id }, null);
       if (entry) {
         library.put(entry);
@@ -115,7 +153,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape") {
+    if (!editing && e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -123,6 +161,9 @@
   }}
 />
 
+{#if editing && selected}
+  <CoverEditor novel={selected} draft={draft ?? null} onpick={(value) => (draft = value)} onclose={() => (editing = false)} />
+{/if}
 <div class="backdrop" use:portal>
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
@@ -147,7 +188,7 @@
             disabled={busy}
           />
         </label>
-        <button class="primary search-btn" disabled={busy || !query.trim() || !inTauri}>{t("搜索")}</button>
+        <button class="primary search-btn" disabled={busy || !query.trim()}>{t("搜索")}</button>
       </form>
 
       {#if game.vndb}
@@ -182,7 +223,11 @@
               transition:slide={{ duration: 180 }}
               class:on={selected?.id === vn.id}
               disabled={busy}
-              onclick={() => { selected = vn; collapsed = true; }}
+              onclick={() => {
+                if (selected?.id !== vn.id) draft = undefined;
+                selected = vn;
+                collapsed = true;
+              }}
               aria-pressed={selected?.id === vn.id}
             >
               {#if vn.image}
@@ -229,6 +274,14 @@
 
       {#if selected}
         <section class="detail">
+          {#if draft}
+            <div class="preview" style:--ratio={draft.ratio}>
+              <img src={draft.choice.image.thumbnail} alt="" referrerpolicy="no-referrer"
+                style:width={100 / draft.box.w + "%"} style:height={100 / draft.box.h + "%"}
+                style:translate={(-100 * draft.box.x) + "% " + (-100 * draft.box.y) + "%"}
+                class:blur={prefs.blurAdult && draft.choice.image.sexual >= 1} />
+            </div>
+          {/if}
           <div class="detail-head">
             <h3 lang="ja">{selected.alttitle || selected.title}</h3>
             <a class="ext-link mono" href="https://vndb.org/{selected.id}" target="_blank" rel="noreferrer">
@@ -259,6 +312,9 @@
     </div>
 
     <footer class="foot">
+      {#if selected}
+        <button type="button" class="quiet art" disabled={busy} onclick={() => editing = true}>{t("选择封面")}</button>
+      {/if}
       <button type="button" class="quiet" onclick={dismiss} disabled={saving}>{t("关闭")}</button>
       {#if selected}
         <button type="button" class="primary" disabled={busy || !title.trim()} onclick={save}>{t("应用资料")}</button>
@@ -565,10 +621,26 @@
     display: inline-flex;
     align-items: center;
   }
+  .preview {
+    position: relative;
+    overflow: hidden;
+    align-self: center;
+    aspect-ratio: var(--ratio);
+    width: min(100%, 140px * var(--ratio));
+    border-radius: 8px;
+  }
+  .preview img { position: absolute; inset: 0 auto auto 0; max-width: none; }
+  .foot .art { margin-right: auto; color: var(--accent); }
+  .foot { flex-wrap: wrap; }
   .foot .primary {
     height: 36px;
     padding: 0 20px;
     border-radius: 18px;
+  }
+  @media (max-width: 420px) {
+    .body { padding: 14px; }
+    .foot { padding: 12px; gap: 4px; }
+    .foot .quiet, .foot .primary { padding: 0 10px; }
   }
   @keyframes fade {
     from { opacity: 0; }

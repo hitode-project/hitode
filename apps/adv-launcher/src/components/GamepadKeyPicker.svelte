@@ -375,7 +375,7 @@
     border-color: var(--line);
   }
   .kbtn.on {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
   }
   .seg {

@@ -16,11 +16,18 @@ import {
   type LibraryGame,
   type PlayRecord,
 } from "./host";
-import { placeAmong, sortGames } from "./arrange";
-import { prefs, savePrefs } from "./prefs.svelte";
+import { placeAmong, recentGames, sortGames } from "./arrange";
+import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { minutesByDay } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
 import type { Game, LibraryFilter } from "./types";
+
+export const LIBRARY_FILTERS = [
+  { filter: "all", label: "全部游戏", short: "全部", icon: "grid" },
+  { filter: "recent", label: "最近游玩", short: "最近", icon: "clock" },
+  { filter: "favorite", label: "收藏", short: "收藏", icon: "star" },
+  { filter: "unstarted", label: "未开始", short: "未开始", icon: "unstarted" },
+] as const;
 
 const COVERS = 12;
 
@@ -31,17 +38,17 @@ export function placeholderCover(id: string): string {
   return `cv${((h >>> 0) % COVERS) + 1}`;
 }
 
-/** The page model of a library entry; brand, year and engine have no source yet. */
+/** The page model of a library entry, including linked VNDB metadata. */
 export function toGame(g: LibraryGame, now: number): Game {
   return {
     id: g.id,
     title: g.title,
     vndb: g.vndb,
-    coverUrl: g.vndb?.cover ?? undefined,
+    customCover: g.customCover ?? null,
+    coverUrl: g.customCover ?? g.vndb?.cover ?? undefined,
     brand: g.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
     year: Number(g.vndb?.released?.slice(0, 4)) || 0,
     cover: placeholderCover(g.id),
-    engine: "",
     codepage: g.codepage,
     path: g.folder,
     exe: g.exe,
@@ -64,11 +71,11 @@ export function recordToGame(r: PlayRecord, now: number): Game {
     id: r.id,
     title: r.title,
     vndb: r.vndb,
-    coverUrl: r.vndb?.cover ?? undefined,
+    customCover: r.customCover ?? null,
+    coverUrl: r.customCover ?? r.vndb?.cover ?? undefined,
     brand: r.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
     year: Number(r.vndb?.released?.slice(0, 4)) || 0,
     cover: placeholderCover(r.id),
-    engine: "",
     codepage: r.codepage,
     path: "",
     exe: r.exe,
@@ -100,8 +107,10 @@ class Library {
   revealed = $state<Record<string, boolean>>({});
   /** The time the play statistics are measured against; refreshed with the list. */
   now = $state(Date.now());
-  /** A game the library screen should select when it opens next (after a game ends). */
-  focus = $state<string | null>(null);
+  #recentNow = $state(Date.now());
+  #recent = $derived(recentGames(this.games, this.#recentNow));
+  /** An explicit detail destination or a return from a completed session. */
+  focus = $state<string | { afterPlay: string } | null>(null);
   /** Game id currently running through `relocate`, and any copy progress status. */
   relocating = $state<string | null>(null);
   relocateStatus = $state("");
@@ -112,6 +121,16 @@ class Library {
   #seq = 0;
 
   constructor() {
+    // Expire entries even while the library stays open, without polling.
+    $effect.root(() => {
+      $effect(() => {
+        const { nextChange } = this.#recent;
+        if (!Number.isFinite(nextChange)) return;
+        const delay = Math.min(2_147_483_647, Math.max(0, nextChange - Date.now()));
+        const timer = setTimeout(() => { this.#recentNow = Date.now(); }, delay);
+        return () => clearTimeout(timer);
+      });
+    });
     if (!inTauri) return;
     void this.refresh();
     onHostEvent("game_finished", () => void this.refresh());
@@ -130,6 +149,7 @@ class Library {
       if (seq !== this.#seq) return;
       this.#loaded = true;
       this.now = Date.now();
+      this.#recentNow = this.now;
       this.games = list.map((g) => toGame(g, this.now));
       this.records = recs.map((r) => recordToGame(r, this.now));
     } catch (error) {
@@ -138,10 +158,11 @@ class Library {
   }
 
   /** The game to select when the library screen opens; reading it clears it. */
-  takeFocus(): string | null {
-    const id = this.focus;
+  takeFocus(): { id: string; afterPlay: boolean } | null {
+    const next = this.focus;
     this.focus = null;
-    return id;
+    if (next === null) return null;
+    return typeof next === "string" ? { id: next, afterPlay: false } : { id: next.afterPlay, afterPlay: true };
   }
 
   get(id: string): Game | undefined {
@@ -159,11 +180,18 @@ class Library {
     return [...this.games, ...this.records.filter((r) => !active.has(r.id))];
   }
 
+  /** Drag previews already carry the visible order, including the current filter. */
+  visible(filter: LibraryFilter, query: string, preview: string[] | null): Game[] {
+    return preview
+      ? preview.flatMap((id) => this.get(id) ?? [])
+      : sortGames(this.filtered(filter, query), prefs.librarySort);
+  }
+
   /** The games of a category matching the search, in library order. */
   filtered(filter: LibraryFilter, query: string): Game[] {
     const q = query.trim().toLowerCase();
-    return this.games.filter((g) => {
-      if (filter === "recent" && g.lastPlayed === null) return false;
+    const games = filter === "recent" ? this.#recent.items : this.games;
+    return games.filter((g) => {
       if (filter === "favorite" && !g.favorite) return false;
       if (filter === "unstarted" && g.lastPlayed !== null) return false;
       return !q || g.title.toLowerCase().includes(q) || g.brand.toLowerCase().includes(q) || [g.vndb?.title, g.vndb?.alttitle, ...(g.vndb?.aliases ?? [])].some((name) => name?.toLowerCase().includes(q));
@@ -406,3 +434,30 @@ class Library {
 }
 
 export const library = new Library();
+
+/** One visit to the library. Swapping the layout must not reopen a dismissed
+ * capsule or depend on the order in which the two layouts mount and unmount. */
+export class LibraryView {
+  selectedId = $state<string | null>(null);
+  detailOpen = $state(false);
+  compactId = $state<string | null>(null);
+  dismissed = $state(false);
+
+  constructor() {
+    const focus = library.takeFocus();
+    if (!focus) return;
+    if (focus.afterPlay && appearance.floatingLibrary) {
+      this.compactId = focus.id;
+      return;
+    }
+    this.selectedId = focus.id;
+    this.detailOpen = true;
+  }
+
+  clearSelection() {
+    this.selectedId = null;
+    this.detailOpen = false;
+  }
+
+  dismiss = () => { this.dismissed = true; };
+}

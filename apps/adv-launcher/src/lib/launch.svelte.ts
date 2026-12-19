@@ -1,5 +1,5 @@
 import { t } from "./i18n.svelte";
-import { untrack } from "svelte";
+import { tick, untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, onHostEvent } from "./bridge";
 import { device } from "./device.svelte";
@@ -300,9 +300,9 @@ class Runs {
           if (showing) nav.home();
         });
     } else {
-      // Back to the game's detail in the library; a stop the user asked for
-      // (even a forced one, which reports an error) is a normal end.
-      library.focus = id;
+      // A requested stop (including a forced one) is a normal session end.
+      // The library decides whether to show details or a compact player.
+      library.focus = { afterPlay: id };
       if (showing) nav.home();
     }
   }
@@ -438,6 +438,13 @@ export class LaunchFlow {
     }
     // Only builds with a native game view register start_game (macOS for now).
     if (!inTauri) {
+      // Exercise the overlay on the mock scene only in the browser dev server.
+      if (import.meta.env.DEV && game) {
+        // Finish mounting Launch before replacing it with the mock scene.
+        await tick();
+        if (this.#alive && this.view === "prepare") nav.replace({ name: "game", gameId: id });
+        return;
+      }
       this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
       return;
     }

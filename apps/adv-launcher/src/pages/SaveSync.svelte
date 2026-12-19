@@ -1,12 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import Icon from "../components/Icon.svelte";
-  import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
+  import Subpage from "../components/Subpage.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
-  import { nav } from "../lib/nav.svelte";
   import { formatSaveTime } from "../lib/saves.svelte";
   import {
     clearCloudConfig,
@@ -504,660 +502,609 @@
   }
 </script>
 
-{#if device.phone}<PhoneSettingsHeader />{/if}
-<main class="scroll wrap">
-  <div class="page">
-    {#if !device.phone}
-      <button class="quiet back" onclick={() => { if (!nav.requestBack()) nav.back(); }}>
-        <Icon name="chevron-left" size={15} />
-        {t("返回")}
-      </button>
-    {/if}
+<Subpage title={t("存档同步")} grouped>
+  {#if error}
+    <p class="alert" role="alert">{error}</p>
+  {/if}
+  {#if notice}
+    <p class="status" role="status">{notice}</p>
+  {/if}
 
-    <div class="head">
-      <h1>{t("存档同步")}</h1>
-    </div>
-
-    {#if error}
-      <p class="alert" role="alert">{error}</p>
-    {/if}
-    {#if notice}
-      <p class="status" role="status">{notice}</p>
-    {/if}
-
-    {#if pendingConfirm}
-      <div class="confirm-bar" role="alertdialog" aria-label={t("确认操作")}>
-        <span class="confirm-text">{pendingConfirm.text}</span>
-        <div class="confirm-acts">
-          <button class="quiet" disabled={busy} onclick={() => (pendingConfirm = null)}>
-            {t("取消")}
-          </button>
-          <button
-            class="primary destructive-button"
-            disabled={busy}
-            onclick={() => void confirmPending()}
-          >
-            {pendingConfirm.label}
-          </button>
-        </div>
+  {#if pendingConfirm}
+    <div class="confirm-bar" role="alertdialog" aria-label={t("确认操作")}>
+      <span class="confirm-text">{pendingConfirm.text}</span>
+      <div class="confirm-acts">
+        <button class="quiet" disabled={busy} onclick={() => (pendingConfirm = null)}>
+          {t("取消")}
+        </button>
+        <button
+          class="primary destructive-button"
+          disabled={busy}
+          onclick={() => void confirmPending()}
+        >
+          {pendingConfirm.label}
+        </button>
       </div>
-    {/if}
+    </div>
+  {/if}
 
-    {#if loading}
-      <p class="empty">{t("正在读取同步设置…")}</p>
-    {:else if statusView}
-      <section class="sec" aria-labelledby="sync-self">
-        <h2 id="sync-self">{t("本机")}</h2>
-        <div class="row">
-          {#if editingName}
-            <div class="inline-form">
-              <input
-                class="field"
-                type="text"
-                maxlength="64"
-                placeholder={t("设备名称")}
-                bind:value={nameDraft}
-                onkeydown={(e) => {
-                  if (e.key === "Enter") void saveName();
-                  if (e.key === "Escape") editingName = false;
-                }}
-              />
-              <button class="primary" disabled={busy || !nameDraft.trim()} onclick={() => void saveName()}>
-                {t("保存")}
-              </button>
-              <button class="quiet" disabled={busy} onclick={() => (editingName = false)}>
-                {t("取消")}
-              </button>
-            </div>
-          {:else}
-            <span class="t two">
-              <span>{statusView.deviceName}</span>
-              <span class="meta">
-                {formatPlatform(statusView.platform)} · {t("指纹")} <span class="mono">{statusView.fingerprint}</span>
-              </span>
+  {#if loading}
+    <p class="empty">{t("正在读取同步设置…")}</p>
+  {:else if statusView}
+    <section class="sec" aria-labelledby="sync-self">
+      <h2 id="sync-self">{t("本机")}</h2>
+      <div class="row">
+        {#if editingName}
+          <div class="inline-form">
+            <input
+              class="field"
+              type="text"
+              maxlength="64"
+              placeholder={t("设备名称")}
+              bind:value={nameDraft}
+              onkeydown={(e) => {
+                if (e.key === "Enter") void saveName();
+                if (e.key === "Escape") editingName = false;
+              }}
+            />
+            <button class="primary" disabled={busy || !nameDraft.trim()} onclick={() => void saveName()}>
+              {t("保存")}
+            </button>
+            <button class="quiet" disabled={busy} onclick={() => (editingName = false)}>
+              {t("取消")}
+            </button>
+          </div>
+        {:else}
+          <span class="t two">
+            <span>{statusView.deviceName}</span>
+            <span class="meta">
+              {formatPlatform(statusView.platform)} · {t("指纹")} <span class="mono">{statusView.fingerprint}</span>
             </span>
-            <button class="quiet" disabled={busy} onclick={startRename}>{t("改名")}</button>
+          </span>
+          <button class="quiet" disabled={busy} onclick={startRename}>{t("改名")}</button>
+        {/if}
+      </div>
+    </section>
+
+    <section class="sec" aria-labelledby="sync-lan">
+      <h2 id="sync-lan">{t("局域网同步")}</h2>
+      <div class="row">
+        <span class="t">{t("启用局域网同步")}</span>
+        <SettingsSwitch
+          touch={device.touch}
+          label={t("启用局域网同步")}
+          checked={statusView.enabled}
+          onchange={(v) => void toggleEnabled(v)}
+        />
+      </div>
+
+      <div class="toolbar">
+        {#if statusView.pairing}
+          <button class="quiet" disabled={busy} onclick={() => void closePairingCode()}>
+            {t("停止配对")}
+          </button>
+        {:else}
+          <button class="primary" disabled={busy} onclick={() => void openPairingCode()}>
+            {t("显示配对码")}
+          </button>
+        {/if}
+        <button
+          class="quiet"
+          disabled={busy}
+          onclick={() => {
+            addingPeer = !addingPeer;
+            error = "";
+          }}
+        >
+          {addingPeer ? t("收起") : t("添加设备…")}
+        </button>
+        <button class="quiet" disabled={discovering || busy} onclick={() => void scanNearby()}>
+          {discovering ? t("正在扫描…") : t("扫描附近设备")}
+        </button>
+      </div>
+
+      {#if statusView.pairing}
+        <div class="pair-card">
+          <div class="pair-head">
+            <span class="pair-title">{t("在另一台设备上输入此配对码")}</span>
+            <span class="meta">{t("3 分钟内有效")}</span>
+          </div>
+          <div class="pair-code mono">{statusView.pairing.code}</div>
+          {#if statusView.pairing.addresses.length > 0}
+            <div class="pair-addrs">
+              <span class="meta">{t("本机地址")}</span>
+              {#each statusView.pairing.addresses as addr (addr)}
+                <span class="addr-pill mono">{addr}</span>
+              {/each}
+            </div>
           {/if}
-        </div>
-      </section>
-
-      <section class="sec" aria-labelledby="sync-lan">
-        <h2 id="sync-lan">{t("局域网同步")}</h2>
-        <div class="row">
-          <span class="t">{t("启用局域网同步")}</span>
-          <SettingsSwitch
-            touch={device.touch}
-            label={t("启用局域网同步")}
-            checked={statusView.enabled}
-            onchange={(v) => void toggleEnabled(v)}
-          />
-        </div>
-
-        <div class="toolbar">
-          {#if statusView.pairing}
+          <div class="pair-acts">
+            {#if statusView.pairing.uri}
+              <button
+                class="quiet"
+                onclick={() => void copyPairingUri(statusView!.pairing!.uri!)}
+              >
+                {t("复制配对链接")}
+              </button>
+            {/if}
             <button class="quiet" disabled={busy} onclick={() => void closePairingCode()}>
               {t("停止配对")}
             </button>
-          {:else}
-            <button class="primary" disabled={busy} onclick={() => void openPairingCode()}>
-              {t("显示配对码")}
-            </button>
-          {/if}
-          <button
-            class="quiet"
-            disabled={busy}
-            onclick={() => {
-              addingPeer = !addingPeer;
-              error = "";
-            }}
-          >
-            {addingPeer ? t("收起") : t("添加设备…")}
-          </button>
-          <button class="quiet" disabled={discovering || busy} onclick={() => void scanNearby()}>
-            {discovering ? t("正在扫描…") : t("扫描附近设备")}
-          </button>
-        </div>
-
-        {#if statusView.pairing}
-          <div class="pair-card">
-            <div class="pair-head">
-              <span class="pair-title">{t("在另一台设备上输入此配对码")}</span>
-              <span class="meta">{t("3 分钟内有效")}</span>
-            </div>
-            <div class="pair-code mono">{statusView.pairing.code}</div>
-            {#if statusView.pairing.addresses.length > 0}
-              <div class="pair-addrs">
-                <span class="meta">{t("本机地址")}</span>
-                {#each statusView.pairing.addresses as addr (addr)}
-                  <span class="addr-pill mono">{addr}</span>
-                {/each}
-              </div>
-            {/if}
-            <div class="pair-acts">
-              {#if statusView.pairing.uri}
-                <button
-                  class="quiet"
-                  onclick={() => void copyPairingUri(statusView!.pairing!.uri!)}
-                >
-                  {t("复制配对链接")}
-                </button>
-              {/if}
-              <button class="quiet" disabled={busy} onclick={() => void closePairingCode()}>
-                {t("停止配对")}
-              </button>
-            </div>
           </div>
-        {/if}
+        </div>
+      {/if}
 
-        {#if addingPeer}
-          <div class="pair-card">
-            <div class="pair-title">{t("配对局域网设备")}</div>
-            <div class="form-stack">
+      {#if addingPeer}
+        <div class="pair-card">
+          <div class="pair-title">{t("配对局域网设备")}</div>
+          <div class="form-stack">
+            <label class="form-row">
+              <span class="meta">{t("设备地址或配对链接")}</span>
+              <input
+                class="field"
+                type="text"
+                placeholder="192.168.1.10:54321 或 hitode-pair://v2?..."
+                bind:value={peerAddress}
+              />
+            </label>
+            {#if !isUriInput}
               <label class="form-row">
-                <span class="meta">{t("设备地址或配对链接")}</span>
+                <span class="meta">{t("8 位配对码")}</span>
                 <input
-                  class="field"
+                  class="field mono"
                   type="text"
-                  placeholder="192.168.1.10:54321 或 hitode-pair://v2?..."
-                  bind:value={peerAddress}
+                  placeholder={t("不区分大小写")}
+                  bind:value={peerCode}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") void submitPair();
+                  }}
                 />
               </label>
-              {#if !isUriInput}
-                <label class="form-row">
-                  <span class="meta">{t("8 位配对码")}</span>
-                  <input
-                    class="field mono"
-                    type="text"
-                    placeholder={t("不区分大小写")}
-                    bind:value={peerCode}
-                    onkeydown={(e) => {
-                      if (e.key === "Enter") void submitPair();
-                    }}
-                  />
-                </label>
-              {/if}
-            </div>
-            <div class="pair-acts">
-              <button
-                class="primary"
-                disabled={busy || !peerAddress.trim() || (!isUriInput && !peerCode.trim())}
-                onclick={() => void submitPair()}
-              >
-                {t("配对")}
-              </button>
-              <button class="quiet" disabled={busy} onclick={() => (addingPeer = false)}>
-                {t("取消")}
-              </button>
-            </div>
+            {/if}
           </div>
-        {/if}
-
-        {#if unpairedDiscovered.length > 0}
-          <div class="sub-sec">
-            <h3>{t("附近未配对设备")}</h3>
-            {#each unpairedDiscovered as peer (peer.deviceId)}
-              <div class="row">
-                <span class="t two">
-                  <span>{peer.deviceName}</span>
-                  <span class="meta">
-                    {formatPlatform(peer.platform)} · <span class="mono">{peer.addr}</span>
-                    {#if peer.fingerprint} · <span class="mono">{peer.fingerprint}</span>{/if}
-                  </span>
-                </span>
-                <button class="quiet" onclick={() => pickDiscovered(peer)}>
-                  {t("配对")}
-                </button>
-              </div>
-            {/each}
+          <div class="pair-acts">
+            <button
+              class="primary"
+              disabled={busy || !peerAddress.trim() || (!isUriInput && !peerCode.trim())}
+              onclick={() => void submitPair()}
+            >
+              {t("配对")}
+            </button>
+            <button class="quiet" disabled={busy} onclick={() => (addingPeer = false)}>
+              {t("取消")}
+            </button>
           </div>
-        {:else if scannedOnce && !discovering}
-          <p class="hint">
-            {t("未发现附近设备，可手动输入地址配对")}
-          </p>
-        {/if}
-      </section>
+        </div>
+      {/if}
 
-      <section class="sec" aria-labelledby="sync-peers">
-        <h2 id="sync-peers">{t("已配对设备")}</h2>
-        {#if statusView.peers.length === 0}
-          <p class="empty">{t("暂无已配对设备")}</p>
-        {:else}
-          {#each statusView.peers as peer (peer.deviceId)}
+      {#if unpairedDiscovered.length > 0}
+        <div class="sub-sec">
+          <h3>{t("附近未配对设备")}</h3>
+          {#each unpairedDiscovered as peer (peer.deviceId)}
             <div class="row">
               <span class="t two">
                 <span>{peer.deviceName}</span>
                 <span class="meta">
-                  {formatPlatform(peer.platform)} · <span class="mono">{peer.fingerprint}</span>
-                  {#if peer.lastSeenAt} · {t("最近连接 {0}", formatSaveTime(peer.lastSeenAt))}{/if}
+                  {formatPlatform(peer.platform)} · <span class="mono">{peer.addr}</span>
+                  {#if peer.fingerprint} · <span class="mono">{peer.fingerprint}</span>{/if}
                 </span>
               </span>
-              <button
-                class="quiet"
-                disabled={busy}
-                onclick={() => confirmRemovePeer(peer.deviceId, peer.deviceName)}
-              >
-                {t("移除")}
+              <button class="quiet" onclick={() => pickDiscovered(peer)}>
+                {t("配对")}
               </button>
             </div>
           {/each}
-        {/if}
-      </section>
-
-      <section class="sec" aria-labelledby="sync-cloud">
-        <h2 id="sync-cloud">{t("云端同步")}</h2>
-        <div class="row">
-          {#if cloudView?.enabled && cloudView.lastSyncedAt}
-            <span class="t two">
-              <span>{t("云端服务")}</span>
-              <span class="meta">{t("最近同步 {0}", formatSaveTime(cloudView.lastSyncedAt))}</span>
-            </span>
-          {:else}
-            <span class="t">{t("云端服务")}</span>
-          {/if}
-          <SettingsSeg
-            variant={device.phone ? "phone" : "page"}
-            label={t("云端服务")}
-            value={cloudKind}
-            onpick={(v) => {
-              cloudKind = v as "none" | "webDav" | "s3";
-              error = "";
-              notice = "";
-            }}
-            options={[
-              { value: "none", label: t("关闭") },
-              { value: "webDav", label: "WebDAV" },
-              { value: "s3", label: t("S3 兼容") },
-            ]}
-          />
         </div>
+      {:else if scannedOnce && !discovering}
+        <p class="hint">
+          {t("未发现附近设备，可手动输入地址配对")}
+        </p>
+      {/if}
+    </section>
 
-        <div class="toolbar">
-          {#if cloudView?.enabled}
+    <section class="sec" aria-labelledby="sync-peers">
+      <h2 id="sync-peers">{t("已配对设备")}</h2>
+      {#if statusView.peers.length === 0}
+        <p class="empty">{t("暂无已配对设备")}</p>
+      {:else}
+        {#each statusView.peers as peer (peer.deviceId)}
+          <div class="row">
+            <span class="t two">
+              <span>{peer.deviceName}</span>
+              <span class="meta">
+                {formatPlatform(peer.platform)} · <span class="mono">{peer.fingerprint}</span>
+                {#if peer.lastSeenAt} · {t("最近连接 {0}", formatSaveTime(peer.lastSeenAt))}{/if}
+              </span>
+            </span>
             <button
               class="quiet"
               disabled={busy}
-              onclick={() => {
-                exportingCloud = !exportingCloud;
-                if (exportingCloud) closeImportCloud();
-                else closeExportCloud();
-                error = "";
-              }}
+              onclick={() => confirmRemovePeer(peer.deviceId, peer.deviceName)}
             >
-              {exportingCloud ? t("收起") : t("导出配置…")}
+              {t("移除")}
             </button>
-          {/if}
+          </div>
+        {/each}
+      {/if}
+    </section>
+
+    <section class="sec" aria-labelledby="sync-cloud">
+      <h2 id="sync-cloud">{t("云端同步")}</h2>
+      <div class="row">
+        {#if cloudView?.enabled && cloudView.lastSyncedAt}
+          <span class="t two">
+            <span>{t("云端服务")}</span>
+            <span class="meta">{t("最近同步 {0}", formatSaveTime(cloudView.lastSyncedAt))}</span>
+          </span>
+        {:else}
+          <span class="t">{t("云端服务")}</span>
+        {/if}
+        <SettingsSeg
+          variant={device.phone ? "phone" : "page"}
+          label={t("云端服务")}
+          value={cloudKind}
+          onpick={(v) => {
+            cloudKind = v as "none" | "webDav" | "s3";
+            error = "";
+            notice = "";
+          }}
+          options={[
+            { value: "none", label: t("关闭") },
+            { value: "webDav", label: "WebDAV" },
+            { value: "s3", label: t("S3 兼容") },
+          ]}
+        />
+      </div>
+
+      <div class="toolbar">
+        {#if cloudView?.enabled}
           <button
             class="quiet"
             disabled={busy}
             onclick={() => {
-              importingCloud = !importingCloud;
-              if (importingCloud) closeExportCloud();
-              else closeImportCloud();
+              exportingCloud = !exportingCloud;
+              if (exportingCloud) closeImportCloud();
+              else closeExportCloud();
               error = "";
             }}
           >
-            {importingCloud ? t("收起") : t("导入配置…")}
+            {exportingCloud ? t("收起") : t("导出配置…")}
           </button>
-        </div>
+        {/if}
+        <button
+          class="quiet"
+          disabled={busy}
+          onclick={() => {
+            importingCloud = !importingCloud;
+            if (importingCloud) closeExportCloud();
+            else closeImportCloud();
+            error = "";
+          }}
+        >
+          {importingCloud ? t("收起") : t("导入配置…")}
+        </button>
+      </div>
 
-        {#if exportingCloud}
-          <div class="pair-card">
-            <div class="pair-title">{t("导出云端配置")}</div>
-            <div class="form-row">
-              <span class="meta">{t("传输保护码（可选）")}</span>
-              <div class="inline-form">
-                <input
-                  class="field mono"
-                  type="text"
-                  placeholder={t("经聊天软件发送时建议填写")}
-                  bind:value={exportProtectCode}
-                  oninput={() => (exportedBundle = "")}
-                />
-                <button class="quiet" type="button" onclick={fillRandomProtectCode}>
-                  {t("随机 6 位码")}
-                </button>
-              </div>
+      {#if exportingCloud}
+        <div class="pair-card">
+          <div class="pair-title">{t("导出云端配置")}</div>
+          <div class="form-row">
+            <span class="meta">{t("传输保护码（可选）")}</span>
+            <div class="inline-form">
+              <input
+                class="field mono"
+                type="text"
+                placeholder={t("经聊天软件发送时建议填写")}
+                bind:value={exportProtectCode}
+                oninput={() => (exportedBundle = "")}
+              />
+              <button class="quiet" type="button" onclick={fillRandomProtectCode}>
+                {t("随机 6 位码")}
+              </button>
             </div>
-            {#if exportedBundle}
+          </div>
+          {#if exportedBundle}
+            <textarea
+              class="field mono bundle-box"
+              rows="3"
+              readonly
+              value={exportedBundle}
+              onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
+            ></textarea>
+          {/if}
+          <div class="pair-acts">
+            <button class="primary" disabled={busy} onclick={() => void copyCloudBundle()}>
+              {t("复制配置")}
+            </button>
+            <button class="quiet" disabled={busy} onclick={closeExportCloud}>
+              {t("关闭")}
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if importingCloud}
+        <div class="pair-card">
+          <div class="pair-title">{t("导入云端配置")}</div>
+          <div class="form-stack">
+            <label class="form-row">
+              <span class="meta">{t("配置内容")}</span>
               <textarea
                 class="field mono bundle-box"
                 rows="3"
-                readonly
-                value={exportedBundle}
-                onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
+                placeholder="hitode-cloud://..."
+                bind:value={importBundleText}
               ></textarea>
+            </label>
+            {#if importNeedsCode}
+              <label class="form-row">
+                <span class="meta">{t("传输保护码")}</span>
+                <input
+                  class="field mono"
+                  type="text"
+                  placeholder={t("输入导出时设置的保护码")}
+                  bind:value={importProtectCode}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") void submitImportCloud();
+                  }}
+                />
+              </label>
             {/if}
-            <div class="pair-acts">
-              <button class="primary" disabled={busy} onclick={() => void copyCloudBundle()}>
-                {t("复制配置")}
-              </button>
-              <button class="quiet" disabled={busy} onclick={closeExportCloud}>
-                {t("关闭")}
-              </button>
-            </div>
           </div>
-        {/if}
+          <div class="pair-acts">
+            <button
+              class="primary"
+              disabled={busy || !importBundleText.trim() || (importNeedsCode && !importProtectCode.trim())}
+              onclick={() => void submitImportCloud()}
+            >
+              {t("导入并保存")}
+            </button>
+            <button class="quiet" disabled={busy} onclick={closeImportCloud}>
+              {t("取消")}
+            </button>
+          </div>
+        </div>
+      {/if}
 
-        {#if importingCloud}
-          <div class="pair-card">
-            <div class="pair-title">{t("导入云端配置")}</div>
+      {#if cloudKind !== "none"}
+        <div class="pair-card">
+          {#if cloudKind === "webDav"}
             <div class="form-stack">
               <label class="form-row">
-                <span class="meta">{t("配置内容")}</span>
-                <textarea
-                  class="field mono bundle-box"
-                  rows="3"
-                  placeholder="hitode-cloud://..."
-                  bind:value={importBundleText}
-                ></textarea>
+                <span class="meta">{t("WebDAV 地址")}</span>
+                <input
+                  class="field"
+                  type="url"
+                  placeholder="https://dav.example.com/hitode/"
+                  bind:value={davUrl}
+                />
               </label>
-              {#if importNeedsCode}
+              <div class="form-grid">
                 <label class="form-row">
-                  <span class="meta">{t("传输保护码")}</span>
-                  <input
-                    class="field mono"
-                    type="text"
-                    placeholder={t("输入导出时设置的保护码")}
-                    bind:value={importProtectCode}
-                    onkeydown={(e) => {
-                      if (e.key === "Enter") void submitImportCloud();
-                    }}
-                  />
+                  <span class="meta">{t("用户名")}</span>
+                  <input class="field" type="text" autocomplete="username" bind:value={davUser} />
                 </label>
-              {/if}
-            </div>
-            <div class="pair-acts">
-              <button
-                class="primary"
-                disabled={busy || !importBundleText.trim() || (importNeedsCode && !importProtectCode.trim())}
-                onclick={() => void submitImportCloud()}
-              >
-                {t("导入并保存")}
-              </button>
-              <button class="quiet" disabled={busy} onclick={closeImportCloud}>
-                {t("取消")}
-              </button>
-            </div>
-          </div>
-        {/if}
-
-        {#if cloudKind !== "none"}
-          <div class="pair-card">
-            {#if cloudKind === "webDav"}
-              <div class="form-stack">
                 <label class="form-row">
-                  <span class="meta">{t("WebDAV 地址")}</span>
+                  <span class="meta">{t("密码或应用专用密码")}</span>
                   <input
                     class="field"
-                    type="url"
-                    placeholder="https://dav.example.com/hitode/"
-                    bind:value={davUrl}
+                    type="password"
+                    autocomplete="current-password"
+                    placeholder={cloudView?.hasPassword && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
+                    bind:value={davPass}
                   />
                 </label>
-                <div class="form-grid">
-                  <label class="form-row">
-                    <span class="meta">{t("用户名")}</span>
-                    <input class="field" type="text" autocomplete="username" bind:value={davUser} />
-                  </label>
-                  <label class="form-row">
-                    <span class="meta">{t("密码或应用专用密码")}</span>
-                    <input
-                      class="field"
-                      type="password"
-                      autocomplete="current-password"
-                      placeholder={cloudView?.hasPassword && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
-                      bind:value={davPass}
-                    />
-                  </label>
-                </div>
               </div>
-              <div class="row compact">
-                <span class="t">{t("允许非 HTTPS 连接")}</span>
-                <SettingsSwitch
-                  touch={device.touch}
-                  label={t("允许非 HTTPS 连接")}
-                  checked={davAllowHttp}
-                  onchange={(v) => (davAllowHttp = v)}
-                />
-              </div>
-            {:else if cloudKind === "s3"}
-              <div class="form-stack">
-                <label class="form-row">
-                  <span class="meta">{t("Endpoint 地址")}</span>
-                  <input
-                    class="field"
-                    type="url"
-                    placeholder="https://<account>.r2.cloudflarestorage.com"
-                    bind:value={s3Endpoint}
-                  />
-                </label>
-                <div class="form-grid">
-                  <label class="form-row">
-                    <span class="meta">Bucket</span>
-                    <input class="field" type="text" placeholder="hitode-saves" bind:value={s3Bucket} />
-                  </label>
-                  <label class="form-row">
-                    <span class="meta">Region</span>
-                    <input class="field" type="text" placeholder="auto" bind:value={s3Region} />
-                  </label>
-                </div>
-                <label class="form-row">
-                  <span class="meta">{t("目录前缀（可选）")}</span>
-                  <input class="field" type="text" placeholder="saves" bind:value={s3Prefix} />
-                </label>
-                <div class="form-grid">
-                  <label class="form-row">
-                    <span class="meta">Access Key ID</span>
-                    <input class="field mono" type="text" bind:value={s3AccessKey} />
-                  </label>
-                  <label class="form-row">
-                    <span class="meta">Secret Access Key</span>
-                    <input
-                      class="field mono"
-                      type="password"
-                      placeholder={cloudView?.hasSecretKey && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
-                      bind:value={s3SecretKey}
-                    />
-                  </label>
-                </div>
-              </div>
-              <div class="row compact">
-                <span class="t">{t("路径风格地址（Path-Style）")}</span>
-                <SettingsSwitch
-                  touch={device.touch}
-                  label={t("路径风格地址（Path-Style）")}
-                  checked={s3PathStyle}
-                  onchange={(v) => (s3PathStyle = v)}
-                />
-              </div>
-              <div class="row compact">
-                <span class="t">{t("允许非 HTTPS 连接")}</span>
-                <SettingsSwitch
-                  touch={device.touch}
-                  label={t("允许非 HTTPS 连接")}
-                  checked={s3AllowHttp}
-                  onchange={(v) => (s3AllowHttp = v)}
-                />
-              </div>
-            {/if}
-
+            </div>
             <div class="row compact">
-              {#if cloudEncrypt}
-                <span class="t two">
-                  <span>{t("端到端加密")}</span>
-                  <span class="meta">{t("忘记口令无法恢复云端存档")}</span>
-                </span>
-              {:else}
-                <span class="t">{t("端到端加密")}</span>
-              {/if}
+              <span class="t">{t("允许非 HTTPS 连接")}</span>
               <SettingsSwitch
                 touch={device.touch}
-                label={t("端到端加密")}
-                checked={cloudEncrypt}
-                onchange={(v) => (cloudEncrypt = v)}
+                label={t("允许非 HTTPS 连接")}
+                checked={davAllowHttp}
+                onchange={(v) => (davAllowHttp = v)}
               />
             </div>
+          {:else if cloudKind === "s3"}
+            <div class="form-stack">
+              <label class="form-row">
+                <span class="meta">{t("Endpoint 地址")}</span>
+                <input
+                  class="field"
+                  type="url"
+                  placeholder="https://<account>.r2.cloudflarestorage.com"
+                  bind:value={s3Endpoint}
+                />
+              </label>
+              <div class="form-grid">
+                <label class="form-row">
+                  <span class="meta">Bucket</span>
+                  <input class="field" type="text" placeholder="hitode-saves" bind:value={s3Bucket} />
+                </label>
+                <label class="form-row">
+                  <span class="meta">Region</span>
+                  <input class="field" type="text" placeholder="auto" bind:value={s3Region} />
+                </label>
+              </div>
+              <label class="form-row">
+                <span class="meta">{t("目录前缀（可选）")}</span>
+                <input class="field" type="text" placeholder="saves" bind:value={s3Prefix} />
+              </label>
+              <div class="form-grid">
+                <label class="form-row">
+                  <span class="meta">Access Key ID</span>
+                  <input class="field mono" type="text" bind:value={s3AccessKey} />
+                </label>
+                <label class="form-row">
+                  <span class="meta">Secret Access Key</span>
+                  <input
+                    class="field mono"
+                    type="password"
+                    placeholder={cloudView?.hasSecretKey && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
+                    bind:value={s3SecretKey}
+                  />
+                </label>
+              </div>
+            </div>
+            <div class="row compact">
+              <span class="t">{t("路径风格地址（Path-Style）")}</span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("路径风格地址（Path-Style）")}
+                checked={s3PathStyle}
+                onchange={(v) => (s3PathStyle = v)}
+              />
+            </div>
+            <div class="row compact">
+              <span class="t">{t("允许非 HTTPS 连接")}</span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("允许非 HTTPS 连接")}
+                checked={s3AllowHttp}
+                onchange={(v) => (s3AllowHttp = v)}
+              />
+            </div>
+          {/if}
 
+          <div class="row compact">
             {#if cloudEncrypt}
-              <div class="form-row">
-                <div class="field-head">
-                  <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
-                  <div class="field-links">
-                    {#if passphraseLocked}
+              <span class="t two">
+                <span>{t("端到端加密")}</span>
+                <span class="meta">{t("忘记口令无法恢复云端存档")}</span>
+              </span>
+            {:else}
+              <span class="t">{t("端到端加密")}</span>
+            {/if}
+            <SettingsSwitch
+              touch={device.touch}
+              label={t("端到端加密")}
+              checked={cloudEncrypt}
+              onchange={(v) => (cloudEncrypt = v)}
+            />
+          </div>
+
+          {#if cloudEncrypt}
+            <div class="form-row">
+              <div class="field-head">
+                <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
+                <div class="field-links">
+                  {#if passphraseLocked}
+                    <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
+                      {revealedPassphrase ? t("隐藏") : t("查看")}
+                    </button>
+                    <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
+                      {t("复制")}
+                    </button>
+                    <button
+                      class="link-btn"
+                      type="button"
+                      onclick={() => {
+                        editingPassphrase = true;
+                        revealedPassphrase = null;
+                        cloudPassphrase = "";
+                        showPassphrase = false;
+                      }}
+                    >
+                      {t("重新输入")}
+                    </button>
+                  {:else}
+                    {#if canGeneratePassphrase}
+                      <button class="link-btn" type="button" onclick={() => void generateKey()}>
+                        {t("随机生成")}
+                      </button>
+                    {/if}
+                    {#if cloudPassphrase.length > 0}
                       <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
-                        {revealedPassphrase ? t("隐藏") : t("查看")}
+                        {showPassphrase ? t("隐藏") : t("查看")}
                       </button>
                       <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
                         {t("复制")}
                       </button>
+                    {/if}
+                    {#if editingPassphrase && cloudView?.hasPassphrase && sameSavedCloudBackend}
                       <button
                         class="link-btn"
                         type="button"
                         onclick={() => {
-                          editingPassphrase = true;
-                          revealedPassphrase = null;
+                          editingPassphrase = false;
                           cloudPassphrase = "";
                           showPassphrase = false;
                         }}
                       >
-                        {t("重新输入")}
+                        {t("取消")}
                       </button>
-                    {:else}
-                      {#if canGeneratePassphrase}
-                        <button class="link-btn" type="button" onclick={() => void generateKey()}>
-                          {t("随机生成")}
-                        </button>
-                      {/if}
-                      {#if cloudPassphrase.length > 0}
-                        <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
-                          {showPassphrase ? t("隐藏") : t("查看")}
-                        </button>
-                        <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
-                          {t("复制")}
-                        </button>
-                      {/if}
-                      {#if editingPassphrase && cloudView?.hasPassphrase && sameSavedCloudBackend}
-                        <button
-                          class="link-btn"
-                          type="button"
-                          onclick={() => {
-                            editingPassphrase = false;
-                            cloudPassphrase = "";
-                            showPassphrase = false;
-                          }}
-                        >
-                          {t("取消")}
-                        </button>
-                      {/if}
                     {/if}
-                  </div>
+                  {/if}
                 </div>
-                {#if passphraseLocked}
-                  <div class="saved-key" class:mono={Boolean(revealedPassphrase)} class:muted={!revealedPassphrase}>
-                    {revealedPassphrase ?? t("已保存")}
-                  </div>
-                {:else}
-                  <input
-                    id="cloud-e2ee-passphrase"
-                    name="hitode-e2ee-passphrase"
-                    class="field"
-                    class:mono={showPassphrase}
-                    type={showPassphrase ? "text" : "password"}
-                    autocomplete="new-password"
-                    placeholder={
-                      sameSavedCloudBackend && cloudView?.knownRepoId
-                        ? t("输入该仓库原有的加密口令")
-                        : t("输入或随机生成加密口令")
-                    }
-                    bind:value={cloudPassphrase}
-                  />
-                {/if}
               </div>
-            {/if}
-
-            <div class="row compact">
-              <span class="t">{t("启动游戏前自动检查云端")}</span>
-              <SettingsSwitch
-                touch={device.touch}
-                label={t("启动游戏前自动检查云端")}
-                checked={cloudAutoLaunch}
-                onchange={(v) => (cloudAutoLaunch = v)}
-              />
-            </div>
-            <div class="row compact last">
-              <span class="t">{t("退出游戏后自动上传到云端")}</span>
-              <SettingsSwitch
-                touch={device.touch}
-                label={t("退出游戏后自动上传到云端")}
-                checked={cloudAutoExit}
-                onchange={(v) => (cloudAutoExit = v)}
-              />
-            </div>
-
-            <div class="pair-acts">
-              <button class="primary" disabled={busy || testingCloud} onclick={() => void saveCloudSettings()}>
-                {t("保存配置")}
-              </button>
-              <button class="quiet" disabled={busy || testingCloud} onclick={() => void testCloud()}>
-                {testingCloud ? t("正在测试…") : t("测试连接")}
-              </button>
-              {#if cloudView?.enabled || cloudView?.backend.kind !== "none"}
-                <button class="quiet" disabled={busy || testingCloud} onclick={confirmClearCloud}>
-                  {t("清除配置")}
-                </button>
+              {#if passphraseLocked}
+                <div class="saved-key" class:mono={Boolean(revealedPassphrase)} class:muted={!revealedPassphrase}>
+                  {revealedPassphrase ?? t("已保存")}
+                </div>
+              {:else}
+                <input
+                  id="cloud-e2ee-passphrase"
+                  name="hitode-e2ee-passphrase"
+                  class="field"
+                  class:mono={showPassphrase}
+                  type={showPassphrase ? "text" : "password"}
+                  autocomplete="new-password"
+                  placeholder={
+                    sameSavedCloudBackend && cloudView?.knownRepoId
+                      ? t("输入该仓库原有的加密口令")
+                      : t("输入或随机生成加密口令")
+                  }
+                  bind:value={cloudPassphrase}
+                />
               {/if}
             </div>
+          {/if}
+
+          <div class="row compact">
+            <span class="t">{t("启动游戏前自动检查云端")}</span>
+            <SettingsSwitch
+              touch={device.touch}
+              label={t("启动游戏前自动检查云端")}
+              checked={cloudAutoLaunch}
+              onchange={(v) => (cloudAutoLaunch = v)}
+            />
           </div>
-        {:else if cloudView?.enabled}
-          <div class="toolbar">
-            <button class="primary" disabled={busy} onclick={() => void saveCloudSettings()}>
-              {t("保存并关闭云端同步")}
+          <div class="row compact last">
+            <span class="t">{t("退出游戏后自动上传到云端")}</span>
+            <SettingsSwitch
+              touch={device.touch}
+              label={t("退出游戏后自动上传到云端")}
+              checked={cloudAutoExit}
+              onchange={(v) => (cloudAutoExit = v)}
+            />
+          </div>
+
+          <div class="pair-acts">
+            <button class="primary" disabled={busy || testingCloud} onclick={() => void saveCloudSettings()}>
+              {t("保存配置")}
             </button>
+            <button class="quiet" disabled={busy || testingCloud} onclick={() => void testCloud()}>
+              {testingCloud ? t("正在测试…") : t("测试连接")}
+            </button>
+            {#if cloudView?.enabled || cloudView?.backend.kind !== "none"}
+              <button class="quiet" disabled={busy || testingCloud} onclick={confirmClearCloud}>
+                {t("清除配置")}
+              </button>
+            {/if}
           </div>
-        {/if}
-      </section>
-    {/if}
-  </div>
-</main>
+        </div>
+      {:else if cloudView?.enabled}
+        <div class="toolbar">
+          <button class="primary" disabled={busy} onclick={() => void saveCloudSettings()}>
+            {t("保存并关闭云端同步")}
+          </button>
+        </div>
+      {/if}
+    </section>
+  {/if}
+</Subpage>
 
 <style>
-  .wrap {
-    flex: 1 1 0;
-    min-height: 0;
-    overflow: auto;
-  }
-  .page {
-    box-sizing: border-box;
-    max-width: 640px;
-    margin: 0 auto;
-    padding: 36px 32px calc(56px + var(--safe-bottom));
-    display: flex;
-    flex-direction: column;
-    gap: 22px;
-  }
-  :global(:root[data-device="phone"]) .page {
-    padding: 8px calc(20px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(20px + var(--safe-left));
-  }
-  .back {
-    align-self: flex-start;
-    margin: 0 0 -10px -8px;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  h1 {
-    margin: 0;
-    font-size: 26px;
-    line-height: 1.25;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-  }
   h2 {
     margin: 0 0 4px;
     font-size: 12px;

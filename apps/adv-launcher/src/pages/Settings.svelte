@@ -12,7 +12,8 @@
   import ClearCacheSetting from "../components/ClearCacheSetting.svelte";
   import StorageUsage from "../components/StorageUsage.svelte";
   import { preview } from "../lib/bridge";
-  import SettingsAccent from "../components/SettingsAccent.svelte";
+  import SectionPage from "../components/SectionPage.svelte";
+  import Icon from "../components/Icon.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import UpdateSettings from "../components/UpdateSettings.svelte";
@@ -21,132 +22,108 @@
   import { jit } from "../lib/jit.svelte";
   import { reportContents } from "../lib/fake-settings";
   import { nav } from "../lib/nav.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
 
   let contentsOpen = $state(false);
-
+  const phone = $derived(device.phone);
+  const touch = $derived(phone || device.touch);
 </script>
 
-<main class="scroll" style="flex: 1 1 0; min-height: 0; overflow: auto">
-  <div class="page">
-    <h1>{t("设置")}</h1>
+{#snippet playback()}
+  <section class="sec" aria-labelledby="g-play">
+    <h2 id="g-play">{t("游戏中")}</h2>
+    {#if jit.active}
+      <JitRow />
+    {/if}
+    <GamepadSettingRow />
+    <RadialSettingRow />
+    {#if device.gameView || preview}
+      <div class="row">
+        <span class="t">{t("缩放")}</span>
+        <SettingsSeg
+          variant={phone ? "phone" : "page"}
+          label={t("缩放")}
+          value={prefs.scale}
+          onpick={(v) => set("scale", v)}
+          options={[
+            { value: "fit", label: t("适应") },
+            { value: "int", label: t("整数倍") },
+          ]}
+        />
+      </div>
+    {/if}
+    <div class="row">
+      <span class="t">{t("超分辨率")}</span>
+      <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
+    </div>
+    {#if device.gameView || preview}
+      <div class="row">
+        <span class="t">{t("快进键")}</span>
+        <SettingsSeg
+          variant={phone ? "phone" : "page"}
+          label={t("快进键")}
+          value={prefs.fastForward}
+          onpick={(v) => set("fastForward", v)}
+          options={[
+            { value: "hold", label: t("按住") },
+            { value: "toggle", label: t("切换") },
+          ]}
+        />
+      </div>
+      <div class="row">
+        <span class="t">{t("切到后台时暂停")}</span>
+        <SettingsSwitch {touch} label={t("切到后台时暂停")} checked={prefs.pauseInBackground} onchange={(v) => set("pauseInBackground", v)} />
+      </div>
+      <div class="row">
+        <span class="t">{t("显示帧率")}</span>
+        <SettingsSwitch {touch} label={t("显示帧率")} checked={prefs.showFps} onchange={(v) => set("showFps", v)} />
+      </div>
+      {#if touch}
+        <div class="row">
+          <span class="t two">
+            <span>{t("隐藏控件")}</span>
+            <span class="meta">{t(device.platform === "android" ? "使用返回手势或返回键呼出菜单" : "从屏幕左或右边缘向内滑呼出菜单")}</span>
+          </span>
+          <SettingsSwitch touch label={t("隐藏控件")} checked={prefs.hideControls} onchange={(v) => set("hideControls", v)} />
+        </div>
+      {/if}
+    {/if}
+  </section>
+{/snippet}
 
-    <UpdateSettings />
-
+<SectionPage layout="columns" title={t("设置")}>
+  <div class="stack">
     <section class="sec" aria-labelledby="g-look">
       <h2 id="g-look">{t("外观")}</h2>
-      <div class="row">
-        <span class="t">{t("主题")}</span>
-        <SettingsSeg
-          label={t("主题")}
-          value={prefs.theme}
-          onpick={(v) => set("theme", v)}
-          options={[
-            { value: "system", label: t("自动") },
-            { value: "light", label: t("浅色") },
-            { value: "dark", label: t("深色") },
-          ]}
-        />
-      </div>
-      <div class="row">
-        <span class="t">{t("语言")}</span>
-        <SettingsSeg
-          label={t("语言")}
-          value={prefs.language}
-          onpick={(v) => set("language", v)}
-          options={[
-            { value: "auto", label: t("自动"), lang: "zh-CN" },
-            { value: "zh", label: t("中文"), lang: "zh-CN" },
-            { value: "ja", label: t("日本語"), lang: "ja" },
-            { value: "en", label: "English", lang: "en" },
-          ]}
-        />
-      </div>
-      <div class="row">
-        <span class="t">{t("强调色")}</span>
-        <SettingsAccent touch={device.touch} />
-      </div>
+      <button class="look" aria-label={t("外观")} onclick={() => nav.go({ name: "appearance" })}>
+        <span class="swatch"></span>{t("界面风格")}
+        <span class="style-name">{t(appearance.skin.label)}</span><Icon name="chevron-right" />
+      </button>
     </section>
 
-    <section class="sec" aria-labelledby="g-play">
-      <h2 id="g-play">{t("游戏中")}</h2>
-      {#if jit.active}
-        <JitRow />
-      {/if}
-      <GamepadSettingRow />
-      <RadialSettingRow />
-      {#if device.gameView || preview}
-        <div class="row">
-          <span class="t">{t("缩放")}</span>
-          <SettingsSeg
-            label={t("缩放")}
-            value={prefs.scale}
-            onpick={(v) => set("scale", v)}
-            options={[
-              { value: "fit", label: t("适应") },
-              { value: "int", label: t("整数倍") },
-            ]}
-          />
-        </div>
-      {/if}
-      <div class="row">
-        <span class="t">{t("超分辨率")}</span>
-        <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
-      </div>
-      {#if device.gameView || preview}
-        <div class="row">
-          <span class="t">{t("快进键")}</span>
-          <SettingsSeg
-            label={t("快进键")}
-            value={prefs.fastForward}
-            onpick={(v) => set("fastForward", v)}
-            options={[
-              { value: "hold", label: t("按住") },
-              { value: "toggle", label: t("切换") },
-            ]}
-          />
-        </div>
-        <div class="row">
-          <span class="t">{t("切到后台时暂停")}</span>
-          <SettingsSwitch touch={device.touch} label={t("切到后台时暂停")} checked={prefs.pauseInBackground} onchange={(v) => set("pauseInBackground", v)} />
-        </div>
-        <div class="row">
-          <span class="t">{t("显示帧率")}</span>
-          <SettingsSwitch touch={device.touch} label={t("显示帧率")} checked={prefs.showFps} onchange={(v) => set("showFps", v)} />
-        </div>
-        {#if device.touch}
-          <div class="row">
-            <span class="t two">
-              <span>{t("隐藏控件")}</span>
-              <span class="meta">{t(device.platform === "android" ? "使用返回手势或返回键呼出菜单" : "从屏幕左或右边缘向内滑呼出菜单")}</span>
-            </span>
-            <SettingsSwitch touch label={t("隐藏控件")} checked={prefs.hideControls} onchange={(v) => set("hideControls", v)} />
-          </div>
-        {/if}
-      {/if}
-    </section>
-
+    {#if phone}{@render playback()}{/if}
     <section class="sec" aria-labelledby="g-lib">
       <h2 id="g-lib">{t("游戏库")}</h2>
-        <div class="row">
-          <span class="t">{t("导入时自动搜索 VNDB")}</span>
-          <SettingsSwitch touch={device.touch} label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
-        </div>
-        <p class="credit">{t("资料来源：VNDB；封面版权属于原权利人。")}</p>
-
-
+      <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
+        {t("封面刮削")}<span class="style-name">VNDB</span><Icon name="chevron-right" />
+      </button>
+      <div class="row">
+        <span class="t">{t("导入时自动搜索 VNDB")}</span>
+        <SettingsSwitch {touch} label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
+      </div>
+      <p class="credit">{t("资料来源：VNDB；封面版权属于原权利人。")}</p>
       <div class="row">
         <span class="t">{t("遮挡成人内容封面")}</span>
-        <SettingsSwitch touch={device.touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
+        <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
       </div>
       <div class="row">
         <span class="t">{t("双指缩放封面")}</span>
-        <SettingsSwitch touch={device.touch} label={t("双指缩放封面")} checked={prefs.pinchZoom} onchange={(v) => set("pinchZoom", v)} />
+        <SettingsSwitch {touch} label={t("双指缩放封面")} checked={prefs.pinchZoom} onchange={(v) => set("pinchZoom", v)} />
       </div>
       <div class="row">
         <span class="t">{t("记录游玩时间")}</span>
-        <SettingsSwitch touch={device.touch} label={t("记录游玩时间")} checked={prefs.trackPlayTime} onchange={(v) => set("trackPlayTime", v)} />
+        <SettingsSwitch {touch} label={t("记录游玩时间")} checked={prefs.trackPlayTime} onchange={(v) => set("trackPlayTime", v)} />
       </div>
     </section>
 
@@ -170,6 +147,10 @@
       </section>
     {/if}
 
+    {#if !phone}<UpdateSettings />{/if}
+  </div>
+  <div class="stack">
+    {#if !phone}{@render playback()}{/if}
     <section class="sec" aria-labelledby="g-saves">
       <h2 id="g-saves">{t("存档")}</h2>
       <SaveStorageSetting />
@@ -238,28 +219,20 @@
         </div>
       {/if}
     </section>
-
-    <footer>hitode {device.version} · GPL-3.0-or-later</footer>
   </div>
-</main>
+  {#if phone}<UpdateSettings />{/if}
+  <footer>hitode {device.version} · GPL-3.0-or-later</footer>
+</SectionPage>
 
 <style>
-  .page {
-    max-width: 600px;
-    margin: 0 auto;
-    padding: 64px 32px;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    gap: 44px;
+  .look {
+    all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center;
+    gap: 10px; width: 100%; min-height: 48px; font-size: 15px; border-radius: 10px;
   }
-  h1 {
-    margin: 0;
-    font-size: 30px;
-    line-height: 1.25;
-    font-weight: 600;
-    letter-spacing: -0.005em;
-  }
+  .look:focus-visible { outline: 2px solid var(--accent); }
+  .look:hover { color: var(--accent); }
+  .swatch { width: 21px; height: 21px; background: var(--accent-fill); border-radius: 50%; }
+  .style-name { margin-left: auto; color: var(--fg2); }
   .sec h2 {
     margin: 0 0 4px;
     font-size: 12px;
@@ -275,6 +248,11 @@
     border-bottom: 1px solid var(--line);
     flex-wrap: wrap;
   }
+  :global([data-device="phone"]) .row { gap: 12px; flex-wrap: nowrap; }
+  :global([data-device="phone"]) .t { flex-basis: auto; font-size: 15px; }
+  :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
+  :global([data-device="phone"]) .quiet:active { background: var(--field); }
+  :global([data-device="phone"]) .contents dl { grid-template-columns: 72px 1fr; column-gap: 12px; }
   .row.open {
     border-bottom-color: transparent;
   }

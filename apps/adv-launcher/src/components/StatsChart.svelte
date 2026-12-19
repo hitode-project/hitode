@@ -48,6 +48,7 @@
 
 <section class="chart" aria-label={title}>
   <div class="readout" aria-live="polite">
+    <h2>{title}</h2>
     <span class="rl">{shown?.label ?? ""}</span>
     <span class="rv">{(shown?.hours ?? 0).toFixed(1)} {t("小时")}</span>
   </div>
@@ -94,15 +95,21 @@
     flex-direction: column;
     gap: 14px;
   }
-  :global(:root[data-theme="dark"]) .chart {
-    --chart-hi: #7da0f0;
-  }
+  :global([data-panels="cards"]) .bar { border-radius: 999px; opacity: .32; }
   .readout {
     display: flex;
     align-items: baseline;
     gap: 8px;
     font-variant-numeric: tabular-nums;
   }
+  h2 { margin: 0 auto 0 0; font-size: 14px; font-weight: 600; }
+  .readout { flex-wrap: wrap; }
+  :global([data-panels="cards"]) .tick { display: none; }
+  :global([data-panels="cards"]) .frame { padding: 10px 4px 20px; }
+  :global([data-panels="cards"]) .bar { width: 68%; min-height: 3px; }
+  :global([data-panels="cards"]) .col.on .bar { opacity: 1; }
+  :global([data-panels="cards"]) .col.hover:not(.on) .bar { opacity: .7; }
+  :global([data-device="phone"]) h2 { flex-basis: 100%; }
   .rl {
     font-size: 13px;
     color: var(--fg3);

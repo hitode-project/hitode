@@ -29,7 +29,4 @@
     --seg-on: #2c2c2f;
     --bar: rgba(20, 20, 21, 0.94);
   }
-  :global(:root[data-theme="dark"][data-accent="blue"]) .page {
-    --check: #5b86e8;
-  }
 </style>

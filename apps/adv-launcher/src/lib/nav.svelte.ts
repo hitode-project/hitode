@@ -14,6 +14,8 @@ export type Route =
   | { name: "scan" }
   | { name: "install"; gameId?: string }
   | { name: "settings" }
+  | { name: "appearance" }
+  | { name: "covers" }
   | { name: "gamepad" }
   | { name: "radial" }
   | { name: "game-storage" }
@@ -31,7 +33,7 @@ export type Route =
 
 const HOME: Route = { name: "library", filter: "all" };
 const FILTERS = ["all", "recent", "favorite", "unstarted"];
-const PLAIN = ["stats", "import", "scan", "settings", "gamepad", "radial", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
+const PLAIN = ["stats", "import", "scan", "settings", "appearance", "covers", "gamepad", "radial", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
 const PER_GAME = ["game-settings", "game-saves", "game-run", "game-files", "report", "launch", "game", "install"];
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */
@@ -144,7 +146,11 @@ class Navigator {
     this.#pendingScroll = restoreScrollTop ?? null;
     this.#pendingFocus = restoreFocusKey ?? null;
     this.#stopScrollRestore();
-    if (typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
+    // A document snapshot blocks further taps while the filter capsule slides.
+    // The floating library animates its own results instead.
+    const filtering = from.name === "library" && to.name === "library" &&
+      typeof document !== "undefined" && document.documentElement.dataset.layout !== "split";
+    if (filtering || typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
       this.#commit();
       return;
     }

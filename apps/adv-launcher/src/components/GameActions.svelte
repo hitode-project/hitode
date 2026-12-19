@@ -1,0 +1,94 @@
+<script lang="ts">
+  import type { Snippet } from "svelte";
+  import { androidStorage, permissionBlocked } from "../lib/android-access.svelte";
+  import { t } from "../lib/i18n.svelte";
+  import { library } from "../lib/library.svelte";
+  import { nav } from "../lib/nav.svelte";
+  import type { Game } from "../lib/types";
+  import Icon from "./Icon.svelte";
+
+  let { game, phone = false, variant = "row", children }: {
+    game: Game; phone?: boolean; variant?: "row" | "immersive" | "collage"; children: Snippet;
+  } = $props();
+  const blocked = $derived(permissionBlocked(game));
+  const iconSize = $derived(phone ? 18 : 16);
+</script>
+
+{#if variant !== "collage" && (game.offline || blocked)}
+  <div class="notice" class:phone role="status" style="margin-top: 22px">
+    <Icon name={blocked ? "shield" : game.offline === "disk" ? "disk" : "folder-question"} />
+    <div style="min-width: 0">
+      <div style="color: var(--fg); font-weight: 500">
+        {blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
+      </div>
+      <div class="mono" style="margin-top: 2px">{game.path}</div>
+    </div>
+  </div>
+{/if}
+
+<div class="game-actions" class:immersive={variant === "immersive"} class:collage={variant === "collage"} class:phone class:tight={game.offline || blocked}>
+  {#if blocked}
+    <button class="primary" data-pad-default disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
+      <span>{t("去授权")}</span>
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h6v6M12 4l-7.5 7.5"></path></svg>
+    </button>
+  {:else if game.offline === "missing"}
+    <button class="primary" data-pad-default disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
+      <Icon name="folder" size={phone ? 16 : 15} stroke={1.5} />
+      <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
+    </button>
+  {:else}
+    <button
+      class="primary"
+      data-pad-default
+      aria-disabled={game.offline === "disk" ? "true" : undefined}
+      onclick={() => game.offline === null && nav.go({ name: "launch", gameId: game.id })}
+    >
+      <Icon name="play" size={phone ? 15 : 14} />
+      <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
+    </button>
+  {/if}
+  {#if variant === "immersive"}
+    <button class="ghost saves" aria-label={t("存档")}
+      onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
+      <Icon name="disk" /><span>{t("存档")}</span>
+    </button>
+  {/if}
+  <button
+    class="ghost fav"
+    class:on={game.favorite}
+    aria-label={t("收藏")}
+    aria-pressed={game.favorite}
+    title={t("收藏")}
+    onclick={() => void library.toggleFavorite(game.id)}
+  >
+    <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
+    {#if variant === "immersive"}<span>{t("收藏")}</span>{/if}
+  </button>
+  <button
+    class="ghost settings"
+    aria-label={t("此游戏的设置")}
+    title={t("此游戏的设置")}
+    onclick={() => { library.focus = game.id; nav.go({ name: "game-settings", gameId: game.id }); }}
+  >
+    <Icon name="sliders" size={iconSize} />
+    {#if variant === "immersive"}<span>{t("此游戏的设置")}</span>{/if}
+  </button>
+  {@render children()}
+</div>
+
+<style>
+  .notice.phone { border-radius: 14px; font-size: 14px; line-height: 20px; }
+  .game-actions { margin-top: 22px; }
+  .game-actions.phone { margin-top: 26px; }
+  .game-actions.tight, :global([data-layout="floating"]) .game-actions { margin-top: 12px; }
+  .game-actions .primary { font-size: 13px; }
+  .phone .primary { height: 48px; border-radius: 24px; font-size: 15px; }
+  .phone :global(.ghost) { flex: none; width: 46px; height: 48px; border-radius: 24px; }
+  :global([data-layout="floating"]) .phone { margin-top: 18px; }
+  @media (max-height: 540px) and (min-width: 540px) {
+    .game-actions.phone { margin-top: 0; }
+    .phone .primary { height: 42px; border-radius: 21px; font-size: 14px; }
+    .phone :global(.ghost) { width: 42px; height: 42px; border-radius: 21px; }
+  }
+</style>

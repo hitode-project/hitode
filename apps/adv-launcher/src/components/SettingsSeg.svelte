@@ -29,6 +29,16 @@
 </div>
 
 <style>
+  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
+  :global([data-panels="cards"]) .seg {
+    padding: 4px;
+    background: var(--control-fill);
+    max-width: 100%;
+    box-sizing: border-box;
+    flex-wrap: wrap;
+  }
+  :global([data-panels="cards"]) button.on { box-shadow: 0 2px 6px var(--line); }
+  :global([data-panels="cards"]) .phone button { flex: 1; padding-inline: 9px; }
   .seg {
     --seg-on: #ffffff;
     flex: 0 0 auto;
@@ -57,6 +67,9 @@
   .phone button {
     height: 32px;
     padding: 0 11px;
+  }
+  @media (max-width: 360px) {
+    .phone button { padding-inline: 6px; }
   }
   .phone-sheet {
     border-radius: 10px;

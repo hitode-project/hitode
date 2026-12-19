@@ -1,11 +1,13 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { t } from "../lib/i18n.svelte";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import RecordDialog from "./RecordDialog.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import type { StatsRankRow } from "../lib/stats";
+  import type { RankedGame, StatsRankRow } from "../lib/stats";
   import type { Game } from "../lib/types";
 
   // "按作品": play time per game in the selected range.
@@ -17,8 +19,22 @@
 
   let { rows, thumb = 28 }: Props = $props();
 
+  let tints = $state<Record<string, number | undefined>>({});
+  const floating = $derived(appearance.cardPanels);
+  let expanded = $state(false);
   let selectedRecordId = $state<string | null>(null);
   const selectedRecord = $derived(selectedRecordId ? library.record(selectedRecordId) ?? null : null);
+
+  async function toggleOthers(button: HTMLButtonElement) {
+    expanded = !expanded;
+    if (!expanded) return;
+    await tick();
+    // The summary can sit at the very bottom of the scrollport.
+    button.parentElement?.scrollIntoView({
+      block: "nearest",
+      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+    });
+  }
 
   function openGame(game: Game) {
     if (game.archived || !library.get(game.id)) {
@@ -30,44 +46,66 @@
   }
 </script>
 
+{#snippet gameRow(r: RankedGame)}
+  {@const game = r.game}
+  <button
+    type="button"
+    class="row-btn"
+    style:min-height="{thumb * 2}px"
+    onclick={() => openGame(game)}
+  >
+    <Cover {game}
+      ontint={floating ? (hue) => { tints[game.id] = hue; } : undefined}
+      style="flex: none; width: {thumb}px; border-radius: {floating ? 8 : 3}px; box-shadow: 0 0 0 1px var(--line)" />
+    <span class="body">
+      <span class="head">
+        <span class="title" lang="ja">{r.title}</span>
+        {#if game.archived}
+          <span class="tag">{t("已移出库")}</span>
+        {/if}
+        <span class="v">{r.hours.toFixed(1)} {t("小时")}</span>
+      </span>
+      <span class="track" style:--cover-hue={tints[game.id]} aria-hidden="true"><span style:width="{r.width}%"></span></span>
+    </span>
+    <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={1.6} /></span>
+  </button>
+{/snippet}
+
 <section aria-labelledby="stats-rank">
   <h2 id="stats-rank">{t("按作品")}</h2>
   {#if rows.length}
     <ol>
-      {#each rows as r (r.game?.id ?? "other")}
+      {#each rows as r (r.game?.id ?? null)}
         <li>
           {#if r.game}
-            {@const game = r.game}
+            {@render gameRow(r)}
+          {:else}
             <button
               type="button"
-              class="row-item row-btn"
+              class="row-btn"
               style:min-height="{thumb * 2}px"
-              onclick={() => openGame(game)}
+              aria-expanded={expanded}
+              aria-controls="stats-other-games"
+              onclick={(event) => toggleOthers(event.currentTarget)}
             >
-              <Cover {game} style="flex: 0 0 auto; width: {thumb}px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line)" />
-              <span class="body">
-                <span class="head">
-                  <span class="title" lang="ja">{r.title}</span>
-                  {#if game.archived}
-                    <span class="tag">{t("已移出库")}</span>
-                  {/if}
-                  <span class="v">{r.hours.toFixed(1)} {t("小时")}</span>
-                </span>
-                <span class="track" aria-hidden="true"><span style:width="{r.width}%"></span></span>
+              <span class="cvx" style:width="{thumb}px" aria-hidden="true">
+                <Icon name="chevron-down" size={16} stroke={1.6} />
               </span>
-              <span class="chev" aria-hidden="true"><Icon name="chevron-right" size={14} stroke={1.6} /></span>
-            </button>
-          {:else}
-            <div class="row-item" style:min-height="{thumb * 2}px">
-              <span class="cvx" style:width="{thumb}px" aria-hidden="true"></span>
               <span class="body">
                 <span class="head">
-                  <span class="title other" lang="zh-CN">{r.title}</span>
+                  <span class="title">{r.title}</span>
                   <span class="v">{r.hours.toFixed(1)} {t("小时")}</span>
                 </span>
                 <span class="track" aria-hidden="true"><span class="other" style:width="{r.width}%"></span></span>
               </span>
-            </div>
+            </button>
+            <ol id="stats-other-games" hidden={!expanded}>
+              {#if expanded}
+                {#each r.games as entry (entry.game.id)}
+                  <li>{@render gameRow(entry)}</li>
+                {/each}
+              {/if}
+            </ol>
           {/if}
         </li>
       {/each}
@@ -87,7 +125,7 @@
     font-size: 14px;
     font-weight: 500;
   }
-  ol {
+  ol:not([hidden]) {
     list-style: none;
     margin: 0;
     padding: 0;
@@ -95,16 +133,7 @@
     flex-direction: column;
     gap: 2px;
   }
-  .row-item {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    width: calc(100% + 20px);
-    margin: 0 -10px;
-    padding: 6px 10px;
-    box-sizing: border-box;
-    border-radius: 10px;
-  }
+  li { scroll-margin-block: 16px; }
   .row-btn {
     all: unset;
     display: flex;
@@ -117,6 +146,10 @@
     border-radius: 10px;
     cursor: pointer;
     text-align: left;
+  }
+  /* Align the summary with rows that reserve space for a trailing chevron. */
+  :global([data-panels="plain"]) .row-btn[aria-expanded] {
+    padding-right: calc(10px + 12px + 14px);
   }
   .row-btn:hover {
     background: var(--hover);
@@ -137,11 +170,18 @@
     transform: translateX(2px);
   }
   .cvx {
-    flex: 0 0 auto;
-    aspect-ratio: 5 / 7;
-    border-radius: 3px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    color: var(--fg2);
     background: var(--field);
-    box-shadow: 0 0 0 1px var(--line);
+    transition: transform .18s ease;
+  }
+  [aria-expanded="true"] .cvx {
+    color: var(--accent);
+    transform: rotate(180deg);
   }
   .body {
     flex: 1;
@@ -163,9 +203,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .title.other {
-    color: var(--fg3);
-  }
   .tag {
     flex: 0 0 auto;
     padding: 1px 6px;
@@ -182,6 +219,9 @@
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
+  :global([data-panels="cards"]) .track { height: 8px; border-radius: 99px; }
+  :global([data-panels="cards"]) .track span { border-radius: 99px; }
+  :global([data-panels="cards"]) .chev { display: none; }
   .track {
     height: 4px;
     border-radius: 2px;
@@ -194,6 +234,9 @@
     border-radius: 2px;
     background: var(--chart);
   }
+  :global([data-panels="cards"]) .track span:not(.other) {
+    background: oklch(.8 .09 var(--cover-hue, var(--hue)));
+  }
   .track span.other {
     background: var(--fg3);
   }
@@ -203,7 +246,7 @@
     color: var(--fg3);
   }
   @media (prefers-reduced-motion: reduce) {
-    .chev {
+    .chev, .cvx {
       transition: none;
     }
   }

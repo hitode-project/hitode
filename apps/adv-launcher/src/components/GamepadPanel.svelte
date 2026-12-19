@@ -195,51 +195,53 @@
 </script>
 
 {#snippet sticksSection()}
-  <div class="card">
-    {#if activeDevice}
-      <div class="line-row">
-        <span class="label-group">
-          <span>{t("互换确认与取消")}</span>
-          <span class="mini-tag mono">
-            {swap
-              ? `${glyphs.east.glyph} / ${glyphs.south.glyph}`
-              : `${glyphs.south.glyph} / ${glyphs.east.glyph}`}
+  {#if activeDevice || device.touch}
+    <div class="card">
+      {#if activeDevice}
+        <div class="line-row">
+          <span class="label-group">
+            <span>{t("互换确认与取消")}</span>
+            <span class="mini-tag mono">
+              {swap
+                ? `${glyphs.east.glyph} / ${glyphs.south.glyph}`
+                : `${glyphs.south.glyph} / ${glyphs.east.glyph}`}
+            </span>
           </span>
-        </span>
-        <SettingsSwitch
-          touch={device.touch}
-          label={t("互换确认与取消")}
-          checked={activeDevice.swapConfirmCancel}
-          onchange={(v) => gamepad.setDeviceSwap(activeDevice.id, v)}
-        />
-      </div>
-      <div class="line-row wrap">
-        <span>{t("键标显示")}</span>
-        <div class="seg" role="radiogroup" aria-label={t("键标显示")}>
-          {#each glyphOptions as opt (opt.id)}
-            <button
-              type="button"
-              class:on={activeDevice.glyphOverride === opt.id}
-              onclick={() => gamepad.setDeviceGlyph(activeDevice.id, opt.id)}
-            >
-              {opt.id === "auto" ? t(opt.label) : opt.label}
-            </button>
-          {/each}
+          <SettingsSwitch
+            touch={device.touch}
+            label={t("互换确认与取消")}
+            checked={activeDevice.swapConfirmCancel}
+            onchange={(v) => gamepad.setDeviceSwap(activeDevice.id, v)}
+          />
         </div>
-      </div>
-    {/if}
-    {#if device.touch}
-      <div class="line-row">
-        <span>{t("连接手柄时隐藏屏幕控件")}</span>
-        <SettingsSwitch
-          touch
-          label={t("连接手柄时隐藏屏幕控件")}
-          checked={gamepad.config.autoHideTouch}
-          onchange={(v) => gamepad.setAutoHideTouch(v)}
-        />
-      </div>
-    {/if}
-  </div>
+        <div class="line-row wrap">
+          <span>{t("键标显示")}</span>
+          <div class="seg" role="radiogroup" aria-label={t("键标显示")}>
+            {#each glyphOptions as opt (opt.id)}
+              <button
+                type="button"
+                class:on={activeDevice.glyphOverride === opt.id}
+                onclick={() => gamepad.setDeviceGlyph(activeDevice.id, opt.id)}
+              >
+                {opt.id === "auto" ? t(opt.label) : opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+      {#if device.touch}
+        <div class="line-row">
+          <span>{t("连接手柄时隐藏屏幕控件")}</span>
+          <SettingsSwitch
+            touch
+            label={t("连接手柄时隐藏屏幕控件")}
+            checked={gamepad.config.autoHideTouch}
+            onchange={(v) => gamepad.setAutoHideTouch(v)}
+          />
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   <div class="group-block">
     <div class="group-head">{t("摇杆")}</div>

@@ -2,19 +2,21 @@
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
-  import { call, inTauri } from "../lib/bridge";
+  import { inTauri } from "../lib/bridge";
   import type { Novel } from "../lib/host";
   import type { ImportPick } from "../lib/import-flow.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { searchNovels } from "../lib/cover-art";
+  import { previewNovels } from "../lib/fake-import";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import ImportOption from "./ImportOption.svelte";
-  import PhoneImportOption from "./PhoneImportOption.svelte";
+  import CoverEditor from "./CoverEditor.svelte";
   import VndbConsent from "./VndbConsent.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
-  const Row = untrack(() => (phone ? PhoneImportOption : ImportOption));
 
-  let query = $state(untrack(() => pick.title));
+  const floating = $derived(appearance.cardPanels);
+  let query = $state(untrack(() => inTauri ? pick.title : ""));
   let results = $state<Novel[]>([]);
   let more = $state(false);
   let page = 0;
@@ -23,6 +25,7 @@
   let busy = $state(false);
   let error = $state("");
   let asking = $state(false);
+  let editingCover = $state(false);
   /** Answers from an older search are dropped. */
   let request = 0;
 
@@ -37,12 +40,12 @@
 
   function pickNovel(vn: Novel | null): void {
     pick.setVndb(vn);
-    collapsed = true;
+    collapsed = vn !== null;
   }
 
   async function search(next = false): Promise<void> {
     const text = next ? activeQuery : query.trim();
-    if (!text || !inTauri) return;
+    if (inTauri && !text) return;
     const id = ++request;
     const number = next ? page + 1 : 1;
     busy = true;
@@ -50,7 +53,7 @@
     collapsed = false;
     if (!next) expanded = false;
     try {
-      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, page: number }, null);
+      const found = await searchNovels(text, number);
       if (id !== request || !found) return;
       results = next ? [...results, ...found.results] : found.results;
       more = found.more;
@@ -71,7 +74,10 @@
   }
 
   onMount(() => {
-    if (!inTauri) return;
+    if (!inTauri) {
+      results = previewNovels().slice(0, 3);
+      return;
+    }
     if (!prefs.vndbAsked) asking = true;
     else if (prefs.fetchVndb) void search();
   });
@@ -79,34 +85,40 @@
   const year = (vn: Novel) => vn.released?.slice(0, 4);
 </script>
 
-<fieldset>
-  <legend class="lbl">VNDB</legend>
-  <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
-    <input type="search" lang="ja" aria-label={t("名称或 VNDB 链接")} placeholder={t("名称或 VNDB 链接")} bind:value={query} maxlength="200" />
-    <button class="quiet" disabled={!query.trim() || !inTauri}>{t("搜索")}</button>
-  </form>
+<fieldset class:floating>
+  <legend class="lbl">VNDB{#if !inTauri} · {t("本地预览")}{/if}</legend>
+  {#if !collapsed || !floating || !pick.vndb}
+    <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
+      <input type="search" lang="ja" aria-label={t("名称或 VNDB 链接")} placeholder={t("名称或 VNDB 链接")} bind:value={query} maxlength="200" />
+      <button class="quiet" disabled={busy || (inTauri && !query.trim())}>{t("搜索")}</button>
+    </form>
+  {/if}
   <div class="stack" aria-busy={busy}>
     {#if !collapsed || pick.vndb === null}
       <div class="item" transition:slide={{ duration: 180 }}>
-        <Row name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
+        <ImportOption name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
           <span class="name">{t("不关联")}</span>
-        </Row>
+        </ImportOption>
       </div>
     {/if}
     {#each shown as vn (vn.id)}
+      {@const image = vn.id === pick.vndb?.id ? pick.cover?.choice.image ?? vn.image : vn.image}
       <div class="item" transition:slide={{ duration: 180 }}>
-      <Row name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
+      <ImportOption name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
         <span class="thumb">
-          {#if vn.image}<img src={vn.image.thumbnail} alt="" class:blur={prefs.blurAdult && vn.image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
+          {#if image}<img src={image.thumbnail} alt="" class:blur={prefs.blurAdult && image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
         <span class="text">
           <span class="name" lang="ja">{vn.alttitle || vn.title}</span>
           <span class="meta" lang="ja">{[year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
         </span>
-      </Row>
+      </ImportOption>
       </div>
     {/each}
   </div>
+  {#if pick.vndb && !pick.addedId && pick.chosenInLibrary === null}
+    <button class="quiet more select-art" disabled={pick.adding} onclick={() => editingCover = true}>{t("选择封面")}</button>
+  {/if}
   {#if collapsed && rows.length > 0}
     <button class="quiet more" onclick={() => (collapsed = false)}>{t("更换作品")}</button>
   {:else if busy}
@@ -123,6 +135,9 @@
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
+{#if editingCover && pick.vndb}
+  <CoverEditor novel={pick.vndb} draft={pick.cover} onpick={(draft) => pick.setCover(draft)} onclose={() => editingCover = false} />
+{/if}
 {#if asking}<VndbConsent onchoose={choose} />{/if}
 
 <style>
@@ -130,6 +145,12 @@
     all: unset;
     display: block;
   }
+  .floating .lbl { color: var(--accent); font-weight: 600; }
+  .floating .linkf { background: var(--control-fill); border-radius: 22px; }
+  .floating .thumb { border-radius: 8px; width: auto; max-width: 78px; }
+  .floating .thumb img { width: auto; max-width: 78px; }
+  .floating .name { white-space: normal; overflow-wrap: anywhere; }
+  .floating .text { padding-block: 8px; }
   .lbl {
     margin: 0 0 12px;
     padding: 0;
@@ -221,6 +242,7 @@
   .note.err {
     color: var(--danger);
   }
+  .select-art { color: var(--accent); background: var(--sel); padding: 7px 14px; border-radius: 20px; font-weight: 600; }
   .more {
     margin: 6px 0 0 8px;
   }

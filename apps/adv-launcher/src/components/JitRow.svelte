@@ -137,8 +137,8 @@
   }
   .done .mark {
     border-color: var(--accent);
-    background: var(--accent);
-    color: var(--bg);
+    background: var(--accent-fill);
+    color: var(--on-accent);
   }
   .what {
     flex: 1 1 auto;

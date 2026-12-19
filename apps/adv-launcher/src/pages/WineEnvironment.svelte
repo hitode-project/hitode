@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import Icon from "../components/Icon.svelte";
-  import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
+  import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { call } from "../lib/bridge";
@@ -213,100 +213,91 @@
   }
 </script>
 
-{#if device.phone}<PhoneSettingsHeader />{/if}
-<main class="scroll">
-  <div class="page">
-    {#if !device.phone}
-      <button class="quiet back" onclick={() => { if (!nav.requestBack()) nav.back(); }}>
-        <Icon name="chevron-left" size={15} />{t("返回")}
-      </button>
-    {/if}
-    <h1>{t("Wine 环境")}</h1>
-    {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
-    {#if loading && !status}<p role="status" class="sub">{t("正在读取文件夹…")}</p>{/if}
+<Subpage title={t("Wine 环境")}>
+  {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
+  {#if loading && !status}<p role="status" class="sub">{t("正在读取文件夹…")}</p>{/if}
 
-    {#if status}
-      <div class="summary">
-        <strong>{storageSize(status.totalBytes)}</strong>
-        <button class="quiet" disabled={busy} onclick={openDriveC}>{t("打开 Windows C 盘")}</button>
-      </div>
-      <div class="fonts">
-        <span class="info">
-          <span class="head"><strong>{t("字体文件夹")}</strong></span>
-          <span class="desc">{t("C:\\windows\\Fonts 中有 {0} 个字体文件，所有游戏启动时都会安装", driveFonts)}</span>
-        </span>
-        <button class="quiet" disabled={busy} onclick={openFonts}>{t("打开")}</button>
-      </div>
+  {#if status}
+    <div class="summary">
+      <strong>{storageSize(status.totalBytes)}</strong>
+      <button class="quiet" disabled={busy} onclick={openDriveC}>{t("打开 Windows C 盘")}</button>
+    </div>
+    <div class="fonts">
+      <span class="info">
+        <span class="head"><strong>{t("字体文件夹")}</strong></span>
+        <span class="desc">{t("C:\\windows\\Fonts 中有 {0} 个字体文件，所有游戏启动时都会安装", driveFonts)}</span>
+      </span>
+      <button class="quiet" disabled={busy} onclick={openFonts}>{t("打开")}</button>
+    </div>
 
-      {#if status.pendingReset.length}
-        <section class="pending">
-          <div class="pending-title">{t("已安排在下次启动时重置")}</div>
-          <p class="sub">{t("重新打开 Hitode 后将自动执行：{0}", status.pendingReset.map(titleFor).join("、"))}</p>
-          <div class="pending-actions">
-            {#if device.platform === "macos" && !preview}
-              <button class="primary" disabled={busy} onclick={() => void restartNow()}>{t("立即重启")}</button>
-            {/if}
-            <button class="secondary" disabled={busy} onclick={() => void cancelPending()}>{t("取消计划")}</button>
-          </div>
-        </section>
-      {/if}
-
-      {#if notice}
-        <p role="status" class="status-note">{notice}</p>
-      {/if}
-
-      <div class="items">
-        {#each OPTIONS as item (item.id)}
-          {@const bytes = bytesFor(item.id)}
-          {@const empty = bytes === 0}
-          {@const checked = selected[item.id] && !empty}
-          <button
-            type="button"
-            class="item"
-            class:empty
-            role="checkbox"
-            aria-checked={checked}
-            disabled={busy || empty}
-            onclick={() => toggle(item.id)}
-          >
-            <span class="check" class:checked class:danger={checked && item.danger} aria-hidden="true">
-              {#if checked}<Icon name="check" size={12} />{/if}
-            </span>
-            <span class="info">
-              <span class="head">
-                <strong class:destructive={item.danger}>{t(item.title)}</strong>
-                {#if item.badge}
-                  <span class="badge" class:danger-badge={item.badgeKind === "danger"}>{t(item.badge)}</span>
-                {/if}
-              </span>
-              <span class="desc">{t(item.desc)}</span>
-            </span>
-            <span class="size">{empty ? t("已清空") : storageSize(bytes)}</span>
-          </button>
-        {/each}
-      </div>
-
-      <div class="footer">
-        <div class="footer-info">
-          {#if chosen.length}
-            <div class="selected-text">{t("已选 {0} 项 · {1}", chosen.length, storageSize(chosenBytes))}</div>
-            {#if deferred}<div class="defer-note">{t("将在下次启动时生效")}</div>{/if}
-          {:else}
-            <div class="sub">{t("未选择项目")}</div>
+    {#if status.pendingReset.length}
+      <section class="pending">
+        <div class="pending-title">{t("已安排在下次启动时重置")}</div>
+        <p class="sub">{t("重新打开 Hitode 后将自动执行：{0}", status.pendingReset.map(titleFor).join("、"))}</p>
+        <div class="pending-actions">
+          {#if device.platform === "macos" && !preview}
+            <button class="primary" disabled={busy} onclick={() => void restartNow()}>{t("立即重启")}</button>
           {/if}
+          <button class="secondary" disabled={busy} onclick={() => void cancelPending()}>{t("取消计划")}</button>
         </div>
-        <button
-          class="primary"
-          class:destructive-button={hasDanger}
-          disabled={busy || !chosen.length}
-          onclick={openConfirm}
-        >
-          {t(hasReset ? "重置所选" : "清理所选")}
-        </button>
-      </div>
+      </section>
     {/if}
-  </div>
-</main>
+
+    {#if notice}
+      <p role="status" class="status-note">{notice}</p>
+    {/if}
+
+    <div class="items">
+      {#each OPTIONS as item (item.id)}
+        {@const bytes = bytesFor(item.id)}
+        {@const empty = bytes === 0}
+        {@const checked = selected[item.id] && !empty}
+        <button
+          type="button"
+          class="item"
+          class:empty
+          role="checkbox"
+          aria-checked={checked}
+          disabled={busy || empty}
+          onclick={() => toggle(item.id)}
+        >
+          <span class="check" class:checked class:danger={checked && item.danger} aria-hidden="true">
+            {#if checked}<Icon name="check" size={12} />{/if}
+          </span>
+          <span class="info">
+            <span class="head">
+              <strong class:destructive={item.danger}>{t(item.title)}</strong>
+              {#if item.badge}
+                <span class="badge" class:danger-badge={item.badgeKind === "danger"}>{t(item.badge)}</span>
+              {/if}
+            </span>
+            <span class="desc">{t(item.desc)}</span>
+          </span>
+          <span class="size">{empty ? t("已清空") : storageSize(bytes)}</span>
+        </button>
+      {/each}
+    </div>
+
+    <div class="footer">
+      <div class="footer-info">
+        {#if chosen.length}
+          <div class="selected-text">{t("已选 {0} 项 · {1}", chosen.length, storageSize(chosenBytes))}</div>
+          {#if deferred}<div class="defer-note">{t("将在下次启动时生效")}</div>{/if}
+        {:else}
+          <div class="sub">{t("未选择项目")}</div>
+        {/if}
+      </div>
+      <button
+        class="primary"
+        class:destructive-button={hasDanger}
+        disabled={busy || !chosen.length}
+        onclick={openConfirm}
+      >
+        {t(hasReset ? "重置所选" : "清理所选")}
+      </button>
+    </div>
+  {/if}
+</Subpage>
 
 <dialog
   bind:this={dialog}
@@ -346,11 +337,7 @@
 </dialog>
 
 <style>
-  main { flex: 1 1 0; min-height: 0; overflow: auto; }
-  .page { box-sizing: border-box; max-width: 640px; margin: 0 auto; padding: 36px 32px 56px; }
-  h1 { margin: 0 0 20px; font-size: 26px; line-height: 1.25; font-weight: 600; letter-spacing: -0.01em; }
   h2 { margin: 0 0 12px; font-size: 17px; }
-  .back { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 10px -8px; }
   .summary {
     display: flex;
     align-items: center;
@@ -422,7 +409,7 @@
     color: var(--on-accent);
     transition: background-color 0.15s ease, border-color 0.15s ease;
   }
-  .check.checked { background: var(--accent); border-color: var(--accent); }
+  .check.checked { background: var(--accent-fill); border-color: var(--accent-fill); }
   .check.danger { background: var(--danger); border-color: var(--danger); }
   :global(:root[data-theme="dark"]) .check.danger { color: var(--bg); }
   .info { flex: 1; min-width: 0; display: grid; gap: 4px; }
@@ -484,9 +471,6 @@
     width: min(440px, calc(100% - 32px));
   }
   dialog::backdrop { background: rgba(0, 0, 0, 0.42); }
-  :global(:root[data-device="phone"]) .page {
-    padding: 8px calc(20px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(20px + var(--safe-left));
-  }
   :global(:root[data-device="phone"]) .summary .quiet {
     height: 36px;
     border-radius: 18px;

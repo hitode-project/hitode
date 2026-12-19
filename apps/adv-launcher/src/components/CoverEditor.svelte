@@ -1,0 +1,723 @@
+<script lang="ts">
+  import { onMount, untrack } from "svelte";
+  import { changeCover, versions, type Choice, type CoverDraft } from "../lib/cover-art";
+  import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
+  import { prefs } from "../lib/prefs.svelte";
+  import { nav } from "../lib/nav.svelte";
+  import { t } from "../lib/i18n.svelte";
+  import type { Novel } from "../lib/host";
+  import type { Game } from "../lib/types";
+  import Icon from "./Icon.svelte";
+
+  let {
+    game,
+    novel,
+    draft = null,
+    onpick,
+    onclose,
+  }: {
+    game?: Game;
+    novel?: Novel;
+    draft?: CoverDraft | null;
+    onpick?: (draft: CoverDraft | null) => void;
+    onclose: () => void;
+  } = $props();
+  let dialog: HTMLDialogElement;
+  let input: HTMLInputElement;
+  const vn = untrack(() => game?.vndb ?? novel);
+  const { coverUrl, nsfw } = untrack(() => game ?? { coverUrl: null, nsfw: false });
+  const initial = untrack(() => draft);
+  const first: Choice[] = [];
+  if (coverUrl)
+    first.push({ kind: "current", title: t("当前封面"), image: { thumbnail: coverUrl, sexual: nsfw ? 1 : 0 } });
+  if (initial && initial.choice.kind !== "main") first.push(initial.choice);
+  if (vn?.image) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
+  let choices = $state.raw<Choice[]>(first);
+  let choice = $state.raw<Choice | undefined>(first[0]);
+  let zoom = $state(initial?.zoom ?? 1),
+    cx = $state(initial ? initial.box.x + initial.box.w / 2 : 0.5),
+    cy = $state(initial ? initial.box.y + initial.box.h / 2 : 0.5),
+    source = $state(1),
+    mode = $state(initial?.mode ?? 0),
+    free = $state(initial?.ratio ?? 1);
+  let saving = $state(false),
+    loading = $state(false),
+    more = $state(true),
+    ready = $state(false),
+    reveal = $state(false);
+  let error = $state(""),
+    loadError = $state("");
+  let page = 0,
+    blob = "";
+  let file: File | undefined;
+  const ratio = $derived(mode === 0 ? source : mode < 0 ? free : mode);
+  const box = $derived(cropBox(source, ratio, zoom, cx, cy));
+  const hidden = $derived(!reveal && prefs.blurAdult && (choice?.image.sexual ?? 0) >= 1);
+  const presets = [0, 5 / 7, 1, 16 / 9, -1];
+  const labels = $derived([t("原比例"), t("竖版"), t("方形"), t("横版"), t("自由")]);
+  function dismiss() {
+    if (!saving) onclose();
+  }
+  onMount(() => {
+    dialog.showModal();
+    const off = nav.onBack(() => {
+      dismiss();
+      return true;
+    });
+    if (vn) void load();
+    return () => {
+      off();
+      dialog?.close();
+      if (blob) URL.revokeObjectURL(blob);
+    };
+  });
+  function reset() {
+    zoom = 1;
+    cx = cy = 0.5;
+    mode = 0;
+    free = clamp(source, 0.3, 3);
+  }
+  function pick(item: Choice) {
+    if (choice === item) return;
+    points.clear();
+    pinch = undefined;
+    drag = undefined;
+    choice = item;
+    ready = false;
+    reveal = false;
+    error = "";
+    reset();
+  }
+  async function load() {
+    if (!vn || loading) return;
+    loading = true;
+    loadError = "";
+    try {
+      const found = await versions(vn, page + 1);
+      const seen = new Set(choices.map((c) => c.image.thumbnail));
+      choices = [
+        ...choices,
+        ...found.results.filter((c) => !seen.has(c.image.thumbnail) && seen.add(c.image.thumbnail)),
+      ];
+      more = found.more;
+      page++;
+      if (!choice && choices[0]) pick(choices[0]);
+    } catch (e) {
+      loadError = String(e);
+    } finally {
+      loading = false;
+    }
+  }
+  function local(selected?: File) {
+    input.value = "";
+    if (!selected) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(selected.type) || selected.size > 24 * 1024 * 1024) {
+      error = t("请选择 24 MB 以内的 JPG、PNG 或 WebP");
+      return;
+    }
+    if (blob) URL.revokeObjectURL(blob);
+    file = selected;
+    blob = URL.createObjectURL(file);
+    const item: Choice = {
+      kind: "local",
+      title: t("本地图片"),
+      image: { thumbnail: blob, sexual: 0 },
+      original: blob,
+    };
+    choices = [item, ...choices.filter((c) => c.kind !== "local")];
+    pick(item);
+  }
+  async function save(item: Choice | null) {
+    if (saving) return;
+    saving = true;
+    error = "";
+    try {
+      if (game) await changeCover(game, item, box);
+      else if (item && onpick) {
+        let selected = item;
+        if (item.kind === "local" && file && item.image.thumbnail === blob) {
+          const src = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(file!);
+          });
+          selected = { ...item, image: { ...item.image, thumbnail: src }, original: src };
+        }
+        onpick(
+          item.kind === "main" && box.w === 1 && box.h === 1 ? null : { choice: selected, box, ratio, mode, zoom },
+        );
+      }
+      onclose();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      saving = false;
+    }
+  }
+  function move(x: number, y: number) {
+    cx = clamp(x, box.w / 2, 1 - box.w / 2);
+    cy = clamp(y, box.h / 2, 1 - box.h / 2);
+  }
+  const points = new Map<number, { x: number; y: number }>();
+  let drag: { x: number; y: number; box: Crop; w: number; h: number; handle: string } | undefined;
+  let pinch: { distance: number; zoom: number } | undefined;
+  function distance() {
+    const [a, b] = Array.from(points.values());
+    return a && b ? Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) : 1;
+  }
+  function start(e: PointerEvent & { currentTarget: HTMLButtonElement }) {
+    if (e.button !== 0 || points.size >= 2) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (points.size === 2) {
+      pinch = { distance: distance(), zoom };
+      drag = undefined;
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const handle = e.target instanceof HTMLElement ? (e.target.dataset.handle ?? "") : "";
+    drag = { x: e.clientX, y: e.clientY, box, w: rect.width, h: rect.height, handle };
+  }
+  function end(e: PointerEvent) {
+    if (!points.delete(e.pointerId)) return;
+    pinch = undefined;
+    drag = undefined;
+  }
+  function pan(e: PointerEvent & { currentTarget: HTMLButtonElement }) {
+    if (!points.has(e.pointerId)) return;
+    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch) {
+      zoom = clamp((pinch.zoom * distance()) / pinch.distance, 1, 5);
+      return;
+    }
+    if (!drag) return;
+    const dx = (e.clientX - drag.x) / drag.w,
+      dy = (e.clientY - drag.y) / drag.h;
+    const b = drag.box;
+    if (!drag.handle) {
+      move(b.x + b.w / 2 + dx, b.y + b.h / 2 + dy);
+      return;
+    }
+    const next = resizeCrop(b, source, drag.handle, dx, dy, mode === -1);
+    if (mode === -1) free = next.ratio;
+    zoom = next.zoom;
+    cx = next.cx;
+    cy = next.cy;
+  }
+  function keys(e: KeyboardEvent) {
+    if (!e.key.startsWith("Arrow")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    move(
+      box.x + box.w / 2 + (e.key === "ArrowRight" ? 0.02 : e.key === "ArrowLeft" ? -0.02 : 0),
+      box.y + box.h / 2 + (e.key === "ArrowDown" ? 0.02 : e.key === "ArrowUp" ? -0.02 : 0),
+    );
+  }
+</script>
+
+<dialog
+  bind:this={dialog}
+  aria-label={game ? t("更换封面") : t("选择封面")}
+  oncancel={(e) => {
+    e.preventDefault();
+    dismiss();
+  }}
+>
+  <header>
+    <div>
+      <h2>{game ? t("更换封面") : t("选择封面")}</h2>
+      <small>{vn?.title || game?.title}{vn ? " · " + vn.id : ""}</small>
+    </div>
+    <button class="icon-btn" aria-label={t("关闭")} onclick={dismiss} disabled={saving}><Icon name="close" /></button>
+  </header>
+  <div class="body scroll">
+    <section class="crop">
+      <div class="stage" style:--aspect={source}>
+        {#if choice}
+          {#key choice}
+            <button
+              class="picture"
+              aria-label={t("拖动调整裁切区域")}
+              onpointerdown={start}
+              onpointermove={pan}
+              onlostpointercapture={end}
+              onkeydown={keys}
+              disabled={!ready || hidden || saving}
+            >
+              <img
+                src={choice.image.thumbnail}
+                referrerpolicy="no-referrer"
+                alt=""
+                draggable="false"
+                class:blur={hidden}
+                onload={(e) => {
+                  const img = e.currentTarget as HTMLImageElement;
+                  source = choice?.dims ? choice.dims[0] / choice.dims[1] : img.naturalWidth / img.naturalHeight;
+                  ready = true;
+                  if (mode !== -1) free = clamp(source, 0.3, 3);
+                }}
+                onerror={() => {
+                  ready = false;
+                  error = t("图片过大或无法读取");
+                }}
+              />
+              {#if ready && !hidden}<span
+                  class="frame"
+                  style:left={box.x * 100 + "%"}
+                  style:top={box.y * 100 + "%"}
+                  style:width={box.w * 100 + "%"}
+                  style:height={box.h * 100 + "%"}
+                >
+                  {#each ["n", "s", "e", "w"] as edge}
+                    <span class="edge" data-handle={edge}></span>
+                  {/each}
+                  {#each ["nw", "ne", "sw", "se"] as corner}
+                    <span
+                      class="handle"
+                      data-handle={corner}
+                      class:bottom={corner.startsWith("s")}
+                      class:right={corner.endsWith("e")}
+                    ></span>
+                  {/each}
+                </span>{/if}
+            </button>
+          {/key}
+          {#if hidden}<button class="primary reveal" onclick={() => (reveal = true)}>{t("显示封面")}</button>{/if}
+        {:else}<small>{loading ? t("正在获取资料…") : t("选择本地图片或关联 VNDB")}</small>{/if}
+      </div>
+      <div class="ratios">
+        {#each presets as n, i}<button
+            disabled={!ready || saving}
+            aria-pressed={mode === n}
+            onclick={() => {
+              mode = n;
+              cx = cy = 0.5;
+            }}>{labels[i]}</button
+          >{/each}
+      </div>
+      {#if mode < 0}<label
+          >{t("比例")}<input
+            type="range"
+            min=".3"
+            max="3"
+            step=".01"
+            bind:value={free}
+            disabled={saving}
+          />{free.toFixed(2)}</label
+        >{/if}
+      <label
+        >{t("缩放")}<input
+          type="range"
+          min="1"
+          max="5"
+          step=".01"
+          bind:value={zoom}
+          disabled={!ready || saving}
+        />{Math.round(zoom * 100)}%</label
+      >
+      <div class="hint">
+        <small>{t("拖动边角缩放，拖动框内移动")}</small><button class="quiet" disabled={saving} onclick={reset}
+          >{t("重置")}</button
+        >
+      </div>
+    </section>
+    <section class="options">
+      <input
+        hidden
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        bind:this={input}
+        onchange={() => local(input.files?.[0])}
+      />
+      <button class="upload" disabled={saving} onclick={() => input.click()}>＋ {t("上传本地封面")}</button>
+      <div class="choices">
+        {#each choices as c (c.image.thumbnail + c.kind)}
+          <button
+            class="option"
+            aria-pressed={choice === c}
+            disabled={saving}
+            onclick={() => pick(c)}
+            title={c.title}
+          >
+            <span class="thumb"
+              ><img
+                loading="lazy"
+                alt=""
+                referrerpolicy="no-referrer"
+                src={c.image.thumbnail}
+                class:blur={prefs.blurAdult && c.image.sexual >= 1}
+              /></span
+            >
+            <strong>{c.release ? (c.kind === "dig" ? t("数字版") : t("包装正面")) : c.title}</strong>
+            {#if c.dims && c.release}<small>{c.dims.join(" × ")}</small><small
+                >{c.release.startsWith("preview-") ? t("预览") : c.release}</small
+              >{/if}
+          </button>
+        {/each}
+      </div>
+      {#if loading}<small role="status">{t("正在获取资料…")}</small>
+      {:else if vn && more}<button class="quiet" onclick={load}>{loadError ? t("重试") : t("加载更多")}</button>{/if}
+      {#if loadError}<small role="alert">{loadError}</small>{/if}
+    </section>
+  </div>
+  {#if error}<div class="error" role="alert">{error}</div>{/if}
+  <footer>
+    {#if game?.customCover}<button class="quiet" disabled={saving} onclick={() => save(null)}
+        >{t("恢复默认封面")}</button
+      >{/if}
+    <button
+      class="primary"
+      onclick={() => choice && save(choice)}
+      disabled={!ready || saving || hidden || !choice || (choice.kind === "current" && box.w === 1 && box.h === 1)}
+      >{saving ? t("保存中…") : game ? t("保存封面") : t("使用此封面")}</button
+    >
+  </footer>
+</dialog>
+
+<style>
+  dialog {
+    width: min(846px, calc(100vw - 28px));
+    max-width: none;
+    max-height: calc(100dvh - 32px - var(--safe-top) - var(--safe-bottom));
+    background: var(--pop);
+    color: var(--fg);
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 24px;
+    box-shadow: 0 22px 80px #0003;
+    overflow: hidden;
+    font-size: 14px;
+    margin: auto;
+  }
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  dialog::backdrop {
+    background: #10162661;
+  }
+  header,
+  footer,
+  .hint,
+  label {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    justify-content: space-between;
+  }
+  header,
+  footer {
+    padding: 16px 22px;
+    flex: none;
+  }
+  header > div {
+    min-width: 0;
+  }
+  h2 {
+    font-size: 18px;
+    margin: 0 0 3px;
+  }
+  small,
+  strong {
+    display: block;
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  small {
+    color: var(--fg2);
+  }
+  footer {
+    border-top: 1px solid var(--line);
+  }
+  footer .primary {
+    margin-left: auto;
+  }
+  .body {
+    padding: 0 22px 18px;
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 22px;
+    overflow: auto;
+    min-height: 0;
+  }
+  section {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .stage {
+    height: clamp(180px, 38dvh, 366px);
+    background: var(--field);
+    border-radius: 16px;
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .picture {
+    padding: 0;
+    position: relative;
+    overflow: hidden;
+    touch-action: none;
+    cursor: move;
+    user-select: none;
+    width: min(100%, calc(clamp(180px, 38dvh, 366px) * var(--aspect)));
+    aspect-ratio: var(--aspect);
+    border: none;
+    background: none;
+  }
+  .picture img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+  .blur {
+    filter: blur(16px);
+    transform: scale(1.15);
+  }
+  .reveal {
+    position: absolute;
+  }
+  .frame {
+    position: absolute;
+    box-sizing: border-box;
+    box-shadow: 0 0 0 700px #040811a6;
+    inset: auto;
+    border: 2px solid #fffe;
+  }
+  .edge {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .edge::after {
+    content: "";
+    background: white;
+    border-radius: 3px;
+    box-shadow: 0 1px 3px #0007;
+  }
+  .edge[data-handle="n"],
+  .edge[data-handle="s"] {
+    left: 0;
+    right: 0;
+    height: 18px;
+    cursor: ns-resize;
+  }
+  .edge[data-handle="n"] {
+    top: -8px;
+  }
+  .edge[data-handle="s"] {
+    bottom: -8px;
+  }
+  .edge[data-handle="n"]::after,
+  .edge[data-handle="s"]::after {
+    width: min(24px, 28%);
+    height: 5px;
+  }
+  .edge[data-handle="w"],
+  .edge[data-handle="e"] {
+    top: 0;
+    bottom: 0;
+    width: 18px;
+    cursor: ew-resize;
+  }
+  .edge[data-handle="w"] {
+    left: -8px;
+  }
+  .edge[data-handle="e"] {
+    right: -8px;
+  }
+  .edge[data-handle="w"]::after,
+  .edge[data-handle="e"]::after {
+    width: 5px;
+    height: min(24px, 28%);
+  }
+  .edge:hover::after {
+    background: var(--accent);
+  }
+  .handle {
+    position: absolute;
+    display: block;
+    top: -5px;
+    left: -5px;
+    width: min(28px, 30%);
+    height: min(28px, 30%);
+    cursor: nwse-resize;
+  }
+  .handle.bottom {
+    top: auto;
+    bottom: -5px;
+    transform: scaleY(-1);
+    cursor: nesw-resize;
+  }
+  .handle.right {
+    left: auto;
+    right: -5px;
+    transform: scaleX(-1);
+    cursor: nesw-resize;
+  }
+  .handle.bottom.right {
+    transform: scale(-1);
+    cursor: nwse-resize;
+  }
+  .handle::after {
+    content: "";
+    position: absolute;
+    inset: 4px auto auto 4px;
+    width: min(12px, 45%);
+    height: min(12px, 45%);
+    border: solid white;
+    border-width: 4px 0 0 4px;
+    filter: drop-shadow(0 1px 2px #0009);
+  }
+  .picture:active .frame,
+  .picture:focus-visible .frame {
+    background-image:
+      linear-gradient(to right, #fff9 1px, transparent 1px), linear-gradient(#fff9 1px, transparent 1px);
+    background-size: 33.333% 33.333%;
+  }
+  .ratios {
+    display: flex;
+    background: var(--field);
+    border-radius: 18px;
+    padding: 3px;
+  }
+  .ratios button,
+  .upload {
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: 13px;
+    color: var(--fg);
+    border-radius: 18px;
+    padding: 8px 3px;
+    flex: 1;
+    cursor: pointer;
+  }
+  .ratios button[aria-pressed="true"] {
+    background: var(--accent);
+    color: white;
+  }
+  label {
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  input[type="range"] {
+    flex: 1;
+    min-width: 0;
+    accent-color: var(--accent);
+  }
+  .options {
+    overflow: auto;
+    max-height: calc(clamp(180px, 38dvh, 366px) + 156px);
+  }
+  .upload {
+    color: var(--accent);
+    background: var(--sel);
+    font-weight: 600;
+    flex: none;
+    padding: 11px;
+  }
+  .choices {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+    gap: 8px;
+  }
+  .option {
+    background: none;
+    border: 2px solid transparent;
+    border-radius: 12px;
+    color: var(--fg);
+    padding: 5px;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .option:hover,
+  .upload:hover {
+    background: var(--hover);
+  }
+  .option[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: var(--sel);
+  }
+  .thumb {
+    display: grid;
+    height: 96px;
+    border-radius: 7px;
+    overflow: hidden;
+    background: var(--field);
+    margin-bottom: 6px;
+  }
+  .thumb img {
+    width: 100%;
+    height: 96px;
+    object-fit: contain;
+  }
+  .error,
+  [role="alert"] {
+    color: var(--danger);
+    padding: 6px 20px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  @media (max-width: 680px) {
+    .body {
+      display: flex;
+      flex-direction: column;
+      padding: 0 14px 14px;
+      gap: 10px;
+    }
+    .choices {
+      display: flex;
+      overflow-x: auto;
+    }
+    .option {
+      flex: none;
+      width: 102px;
+    }
+    section {
+      flex: none;
+      gap: 8px;
+    }
+    .options {
+      order: -1;
+      overflow: visible;
+      max-height: none;
+    }
+    .thumb,
+    .thumb img {
+      height: 58px;
+    }
+    .stage {
+      height: clamp(154px, 27dvh, 250px);
+    }
+    .picture {
+      width: min(100%, calc(clamp(154px, 27dvh, 250px) * var(--aspect)));
+    }
+    header,
+    footer {
+      padding: 12px 14px;
+    }
+    .ratios button {
+      font-size: 12px;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    dialog[open] {
+      animation: enter 0.2s ease-out;
+    }
+    @keyframes enter {
+      from {
+        opacity: 0;
+        transform: translateY(8px) scale(0.98);
+      }
+    }
+  }
+</style>

@@ -29,7 +29,7 @@
   }
 </script>
 
-<section aria-labelledby={id}>
+<section class="sec" aria-labelledby={id}>
   <h2 {id}>{t("软件更新")}</h2>
   <div class="row">
     <div class="label">

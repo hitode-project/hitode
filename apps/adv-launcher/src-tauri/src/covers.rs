@@ -1,4 +1,4 @@
-//! Local VNDB cover image storage outside `library.json`.
+//! Local cover image storage outside `library.json`.
 //!
 //! Covers are stored as raw binary image files under `<app_data_dir>/covers/`
 //! and served to the webview through the custom `cover` URI scheme, avoiding
@@ -13,7 +13,7 @@ use std::{
 };
 
 pub(crate) const DIR: &str = "covers";
-const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 const PREFIXES: &[&str] = &[
     "cover://localhost/",
     "http://cover.localhost/",
@@ -55,6 +55,19 @@ fn extension_for_mime(mime: &str) -> Option<&'static str> {
         "image/webp" => Some("webp"),
         _ => None,
     }
+}
+
+pub(crate) fn validate(mime: &str, bytes: &[u8]) -> Result<(), String> {
+    let valid = match mime {
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        _ => false,
+    };
+    if !valid || bytes.len() > MAX_COVER_BYTES {
+        return Err("Invalid or oversized cover".into());
+    }
+    Ok(())
 }
 
 /// Converts a stored cover filename into the platform's custom-protocol URL.
@@ -186,11 +199,20 @@ pub(crate) fn remove_if_unused(app_data_dir: &Path, value: &str, referenced: &Ha
 
 /// Removes unreferenced cover files and leftover temp files without following symlinks.
 pub(crate) fn prune_orphans(app_data_dir: &Path, referenced: &HashSet<String>) -> io::Result<()> {
+    orphan_bytes(app_data_dir, referenced, true).map(|_| ())
+}
+
+pub(crate) fn orphan_bytes(
+    app_data_dir: &Path,
+    referenced: &HashSet<String>,
+    remove: bool,
+) -> io::Result<u64> {
+    let mut total = 0u64;
     let dir = directory(app_data_dir);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     }
     for entry in fs::read_dir(&dir)? {
@@ -204,10 +226,13 @@ pub(crate) fn prune_orphans(app_data_dir: &Path, referenced: &HashSet<String>) -
             continue;
         };
         if !referenced.contains(name) && (valid_name(name) || name.ends_with(".tmp")) {
-            let _ = fs::remove_file(entry.path());
+            total = total.saturating_add(entry.metadata()?.len());
+            if remove {
+                fs::remove_file(entry.path())?;
+            }
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -253,7 +278,9 @@ mod tests {
         // Pruning keeps referenced covers and drops orphans and temp files.
         fs::write(directory(&dir).join(".leftover.tmp"), b"tmp").unwrap();
         let keep = HashSet::from([name.clone()]);
+        assert_eq!(orphan_bytes(&dir, &keep, false).unwrap(), 9);
         prune_orphans(&dir, &keep).unwrap();
+        assert_eq!(orphan_bytes(&dir, &keep, false).unwrap(), 0);
         assert!(directory(&dir).join(&name).is_file());
         assert!(!directory(&dir).join(&migrated).exists());
         assert!(!directory(&dir).join(".leftover.tmp").exists());

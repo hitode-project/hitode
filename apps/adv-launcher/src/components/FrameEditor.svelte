@@ -151,7 +151,21 @@
     flushEmit(finalAspect, finalZoom, true);
   }
 
-  function applyPreset(nextAspect: number, nextZoom: number) {
+  // A preset can match the original or full-screen ratio. Highlight just
+  // the last matching choice, including when two choices have the same size.
+  let lastPreset = $state("");
+  const selectedPreset = $derived.by(() => {
+    const matches: string[] = [];
+    if (currentZoom === 1000 && naturalAspect !== null && Math.abs(currentAspect - naturalAspect) <= 12) matches.push("natural");
+    if (currentZoom === 1000 && Math.abs(currentAspect - fullAspect) <= 12) matches.push("full");
+    for (const p of ASPECT_PRESETS) {
+      if (Math.abs(currentAspect - p.aspect) <= 12) matches.push(p.label);
+    }
+    return matches.includes(lastPreset) ? lastPreset : matches[0];
+  });
+
+  function applyPreset(id: string, nextAspect: number, nextZoom: number) {
+    lastPreset = id;
     const a = clampAspect(nextAspect);
     const z = clampZoom(nextZoom);
     draftAspect = a;
@@ -205,15 +219,15 @@
     <span class="readout mono">{formatAspect(currentAspect)} · {formatZoom(currentZoom)}</span>
     <div class="presets">
       {#if naturalAspect !== null}
-        <button type="button" class="pill" class:on={Math.abs(currentAspect - naturalAspect) <= 12 && currentZoom === 1000}
-          onclick={() => applyPreset(naturalAspect, 1000)}>{t("原比例")}</button>
+        <button type="button" class="pill" class:on={selectedPreset === "natural"} aria-pressed={selectedPreset === "natural"}
+          onclick={() => applyPreset("natural", naturalAspect, 1000)}>{t("原比例")}</button>
       {/if}
       {#each ASPECT_PRESETS as p (p.label)}
-        <button type="button" class="pill" class:on={Math.abs(currentAspect - p.aspect) <= 12}
-          onclick={() => applyPreset(p.aspect, currentZoom)}>{p.label}</button>
+        <button type="button" class="pill" class:on={selectedPreset === p.label} aria-pressed={selectedPreset === p.label}
+          onclick={() => applyPreset(p.label, p.aspect, currentZoom)}>{p.label}</button>
       {/each}
-      <button type="button" class="pill" class:on={Math.abs(currentAspect - fullAspect) <= 12 && currentZoom === 1000}
-        onclick={() => applyPreset(fullAspect, 1000)}>{t("满屏")}</button>
+      <button type="button" class="pill" class:on={selectedPreset === "full"} aria-pressed={selectedPreset === "full"}
+        onclick={() => applyPreset("full", fullAspect, 1000)}>{t("满屏")}</button>
     </div>
     <button type="button" class="done" onclick={ondone}>{t("完成")}</button>
   </div>
@@ -410,8 +424,8 @@
     background: var(--sel);
   }
   .pill.on {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--accent-fill);
+    border-color: var(--accent-fill);
     color: var(--on-accent);
     font-weight: 500;
   }
@@ -420,7 +434,7 @@
     padding: 0 14px;
     border-radius: 8px;
     border: 0;
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-size: 13px;
     font-weight: 500;

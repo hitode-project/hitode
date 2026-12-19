@@ -30,10 +30,15 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
   savePrefs();
 }
 
-export const ACCENTS: { value: Accent; label: string; color: string }[] = [
-  { value: "blue", get label() { return t("蓝"); }, color: "#3767D6" },
-  { value: "green", get label() { return t("绿"); }, color: "#2D7556" },
-  { value: "graphite", get label() { return t("石墨"); }, color: "#3F3F44" },
+export const ACCENTS: { value: Accent; label: string }[] = [
+  { value: "blue", label: "蓝" },
+  { value: "sky", label: "天蓝" },
+  { value: "teal", label: "青绿" },
+  { value: "green", label: "绿" },
+  { value: "amber", label: "琥珀" },
+  { value: "pink", label: "粉" },
+  { value: "violet", label: "紫" },
+  { value: "graphite", label: "石墨" },
 ];
 
 /** Library folders and sent reports; kept for the session. */

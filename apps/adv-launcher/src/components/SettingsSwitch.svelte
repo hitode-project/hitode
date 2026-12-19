@@ -53,7 +53,7 @@
   }
   .sw.on,
   :global(:root[data-theme="dark"]) .sw.on {
-    background: var(--accent);
+    background: var(--accent-fill);
   }
   .sw.on::after,
   :global(:root[data-theme="dark"]) .sw.on::after {

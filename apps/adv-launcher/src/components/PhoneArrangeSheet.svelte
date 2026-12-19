@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
+  import StickerSize from "./StickerSize.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import type { LibrarySort } from "../lib/arrange";
   import { nav } from "../lib/nav.svelte";
@@ -11,12 +12,13 @@
   interface Props {
     /** Column counts that fit, fewest first. */
     choices: number[];
+    collage?: boolean;
     columns: number;
     oncolumns: (columns: number) => void;
     onclose: () => void;
   }
 
-  let { choices, columns, oncolumns, onclose }: Props = $props();
+  let { choices, collage = false, columns, oncolumns, onclose }: Props = $props();
 
   const sorts: { value: LibrarySort; label: string }[] = [
     { value: "recent", label: t("最近游玩") },
@@ -54,11 +56,13 @@
       {/each}
     </div>
     <div class="hint">{t("按住封面拖动即可自定义顺序")}</div>
-    {#if choices.length > 1}
+    {#if collage}
+      <StickerSize />
+    {:else if choices.length > 1}
       <div class="row">
-        <span>{t("每行")}</span>
+        <span>{t("列数")}</span>
         <SettingsSeg
-          label={t("每行")}
+          label={t("列数")}
           variant="phone-sheet"
           options={choices.map((n) => ({ value: String(n), label: String(n) }))}
           value={String(columns)}
@@ -180,14 +184,22 @@
   }
   .row {
     display: flex;
+    flex-wrap: wrap;
+    padding-block: 6px;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     min-height: 52px;
-    padding: 0 14px;
+    padding-inline: 14px;
     border-top: 1px solid var(--line);
     font-size: 16px;
   }
+  .row :global(.seg) {
+    max-width: 100%;
+    box-sizing: border-box;
+    flex-wrap: wrap;
+  }
+  .row :global(.seg button) { flex: 1; }
   .cancel {
     all: unset;
     box-sizing: border-box;
@@ -244,9 +256,11 @@
       padding: 2px 10px 8px;
       font-size: 12px;
     }
+    .sheet > * { flex-shrink: 0; }
     .row {
       min-height: 44px;
-      padding: 0 10px;
+      padding-inline: 10px;
+      gap: 6px;
       font-size: 14.5px;
     }
     .cancel {
