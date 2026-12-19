@@ -773,6 +773,9 @@ fn enter(env: &mut Env<'_>, owner: Id, token: u64, reason: Reason) -> Result<(),
         Some(n) if n != token => Err(Error::Busy),
         Some(_) => Ok(()),
         None => {
+            let granularity = env.ext.get::<State>().gpu.as_ref().map_or((1, 1), |gpu| {
+                gpu.device().caps().limits.render_area_granularity
+            });
             let (f, counters) = frame_and_counters(env, owner);
             f.active = Some(token);
             let counter_reason = if matches!(reason, Reason::Query) {
@@ -789,7 +792,7 @@ fn enter(env: &mut Env<'_>, owner: Id, token: u64, reason: Reason) -> Result<(),
                 ) {
                     f.readback_targets.clear();
                 }
-                f.plan = Some(f.core.plan(reason));
+                f.plan = Some(f.core.plan(reason, granularity));
                 f.reuse.invalidate();
             }
             counters.flushes[counter_reason as usize] += 1;
@@ -1290,12 +1293,18 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         return Ok(Completion::Presented(serial, *deadline));
     }
     if frame(env, *owner).plan.is_none() {
-        let provider = env.ext.get::<State>().provider;
+        let state = env.ext.get::<State>();
+        let provider = state.provider;
+        let granularity = state.gpu.as_ref().map_or((1, 1), |gpu| {
+            gpu.device().caps().limits.render_area_granularity
+        });
         let image = (provider.target)(env.ext, *surface).unwrap().image;
         let slot = hash(image.id());
         let size = (image.width(), image.height());
         let (f, counters) = frame_and_counters(env, *owner);
-        let plan = f.core.plan(record::Reason::Present { slot, verify });
+        let plan = f
+            .core
+            .plan(record::Reason::Present { slot, verify }, granularity);
         f.rotate = !flip && f.core.rotatable(slot);
         if verify && copy.is_none() {
             f.verify_image = Some(image);

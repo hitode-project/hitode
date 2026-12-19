@@ -25,6 +25,10 @@ pub struct DeviceOptions {
     /// Host cache directory for persistent driver health profiles and crash
     /// sentinels (GFX-CACHE-4); `None` keeps probe results in process memory.
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Test-only override for [`crate::Limits::render_area_granularity`], used
+    /// to exercise Vulkan partial render-area expansion on software adapters
+    /// whose native granularity is `(1, 1)`.
+    pub render_area_granularity: Option<(u32, u32)>,
 }
 
 /// Shared handle to one GPU device. Creation calls are allowed from any
@@ -52,6 +56,16 @@ pub struct ResourceCreations {
     pub image_views: u64,
     /// Vulkan memory blocks (including imports), or Metal-owned backing allocations.
     pub device_memory: u64,
+}
+
+/// Render passes whose `renderArea` had to be widened to `render_area_granularity`
+/// and the attachment ops promoted to preserve pixels in the expanded border.
+#[cfg(feature = "counters")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderAreaExpansions {
+    pub passes: u64,
+    pub promoted_loads: u64,
+    pub promoted_stores: u64,
 }
 
 #[cfg(feature = "counters")]
@@ -100,6 +114,16 @@ impl Device {
         return self.inner.descriptor_work();
         #[cfg(target_vendor = "apple")]
         (0, 0, 0)
+    }
+
+    /// Render passes expanded to `render_area_granularity` and their promoted
+    /// attachment load/store ops.
+    #[cfg(feature = "counters")]
+    pub fn render_area_expansions(&self) -> RenderAreaExpansions {
+        #[cfg(not(target_vendor = "apple"))]
+        return self.inner.render_area_expansions();
+        #[cfg(target_vendor = "apple")]
+        RenderAreaExpansions::default()
     }
 
     pub fn adapter_identity(&self) -> AdapterIdentity {

@@ -1150,17 +1150,31 @@ impl Device {
                 })
                 .collect();
 
-            let tile = if plan.use_tile_properties {
+            let tile_info = if plan.use_tile_properties {
                 match query_tile(instance, device, true) {
-                    Ok(tile) => tile,
+                    Ok(info) => info,
                     Err(_) => {
                         degraded.optional |= Optional::TILE_PROPERTIES;
-                        query_tile(instance, device, false).unwrap_or((0, 0))
+                        query_tile(instance, device, false).unwrap_or(TileGranularity {
+                            tile: (0, 0),
+                            render_area: (1, 1),
+                        })
                     }
                 }
             } else {
-                query_tile(instance, device, false).unwrap_or((0, 0))
+                query_tile(instance, device, false).unwrap_or(TileGranularity {
+                    tile: (0, 0),
+                    render_area: (1, 1),
+                })
             };
+            let tile = tile_info.tile;
+            let render_area_granularity = options
+                .render_area_granularity
+                .map(|(w, h)| (w.max(1), h.max(1)))
+                .unwrap_or((
+                    tile_info.render_area.0.max(1),
+                    tile_info.render_area.1.max(1),
+                ));
 
             let use_indexing = plan.modern.contains(Modern::BINDLESS);
             let mut caps = Caps {
@@ -1200,6 +1214,7 @@ impl Device {
                     storage_offset_alignment: l.min_storage_buffer_offset_alignment as u32,
                     sample_counts,
                     tile,
+                    render_area_granularity,
                     push_constant_bytes: l.max_push_constants_size,
                     max_sampler_lod_bias: l.max_sampler_lod_bias,
                 },
@@ -1286,6 +1301,12 @@ impl Device {
                 descriptor_updates: AtomicU64::new(0),
                 #[cfg(feature = "counters")]
                 descriptor_pushes: AtomicU64::new(0),
+                #[cfg(feature = "counters")]
+                expanded_passes: AtomicU64::new(0),
+                #[cfg(feature = "counters")]
+                promoted_loads: AtomicU64::new(0),
+                #[cfg(feature = "counters")]
+                promoted_stores: AtomicU64::new(0),
                 eds,
                 pipelines: Mutex::new(pipeline::Pipelines::default()),
                 spirv_cache: Mutex::new(shader::SpirvCache::default()),
@@ -1411,15 +1432,22 @@ unsafe fn query_nv_8x8_f16(
     })
 }
 
-/// The bin size of one full-HD RGBA8 color target, the common display case;
-/// without `VK_QCOM_tile_properties`, the render area granularity. Damage
-/// tiles align to it, so partial passes keep the optimal render areas the
-/// specification describes (Mali drivers lose pixels beside unaligned ones).
+struct TileGranularity {
+    tile: (u32, u32),
+    render_area: (u32, u32),
+}
+
+/// The bin size of one full-HD RGBA8 color target and the render-pass render
+/// area granularity. Without `VK_QCOM_tile_properties`, both come from
+/// `vkGetRenderAreaGranularity` on a single-attachment 1920x1080 RGBA8 pass
+/// (matching `vkGetRenderingAreaGranularityKHR` on Mali). Damage tiles and
+/// partial render passes align to them so tiled drivers keep optimal render
+/// areas (Mali drivers lose pixels beside unaligned ones).
 unsafe fn query_tile(
     instance: &ash::Instance,
     device: &ash::Device,
     qcom: bool,
-) -> Result<(u32, u32)> {
+) -> Result<TileGranularity> {
     let (width, height) = (1920, 1080);
     let format = [vk::Format::R8G8B8A8_UNORM];
     unsafe {
@@ -1444,10 +1472,14 @@ unsafe fn query_tile(
                 None,
             )
             .map_err(|e| vk_error_at(e, "tile render pass"))?;
+        let granularity = device.get_render_area_granularity(pass);
+        let render_area = (granularity.width, granularity.height);
         if !qcom {
-            let granularity = device.get_render_area_granularity(pass);
             device.destroy_render_pass(pass, None);
-            return Ok((granularity.width, granularity.height));
+            return Ok(TileGranularity {
+                tile: render_area,
+                render_area,
+            });
         }
         let images = [vk::FramebufferAttachmentImageInfo::default()
             .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
@@ -1488,7 +1520,10 @@ unsafe fn query_tile(
         result
             .result()
             .map_err(|e| vk_error_at(e, "tile properties"))?;
-        Ok((properties.tile_size.width, properties.tile_size.height))
+        Ok(TileGranularity {
+            tile: (properties.tile_size.width, properties.tile_size.height),
+            render_area,
+        })
     }
 }
 
