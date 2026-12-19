@@ -35,6 +35,17 @@ pub trait ExecutionTrap {
         crate::body::Services::default()
     }
 
+    /// A registered guest reader can run before the instruction, preserving
+    /// its architecture and returning to the same PC.
+    fn probe_callback(
+        &mut self,
+        _state: &mut CpuState,
+        _memory: &mut Memory,
+        _id: u32,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Where probe hits go for this run (EXEC-PROBE-1).
     fn probe_sink(&self) -> Option<crate::probe::Sink> {
         None

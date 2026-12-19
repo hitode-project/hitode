@@ -6,15 +6,20 @@
 //! against the guest as it is: the address must lie in the image, be
 //! executable and hold those bytes. The machine never runs a redirected
 //! entry, a direct-body entry or a host thunk as guest code, so a probe there
-//! stays unbound. The CPU refuses instructions its engine cannot see commit.
+//! stays unbound except for an explicit entry observer on a redirect. The
+//! CPU refuses instructions its engine cannot see commit.
 //!
 //! Each installation replaces the one before and is recorded with its
 //! bindings under a new generation, which its hits and stale reports carry.
 use crate::{Machine, text_records};
 use adv_cpu::backend::{Backend, Prot};
 pub use adv_cpu::integer::{Address, Reg};
-use adv_cpu::probe::Probe;
+use adv_cpu::probe::{self, Flow, Probe};
 pub use adv_cpu::probe::{End, Length, SPANS, Span, Timing, operand_address};
+
+/// Installed by the live reader while its guest callbacks are available.
+/// Returning None runs the original instruction immediately.
+pub struct Callback(pub fn(&mut crate::Env<'_>, u32) -> Option<crate::Outcome>);
 
 /// A probe to install.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +85,17 @@ pub fn install<B: Backend>(machine: &mut Machine<B>, requests: &[Request]) -> Ve
                 id: request.id,
                 pc,
                 bytes: request.bytes.clone().into(),
-                timing: request.timing,
+                // An ordinary entry still uses the fast translated input probe.
+                timing: match request.timing {
+                    Timing::Entry
+                        if !machine.sys.redirects.contains_key(&pc)
+                            && Flow::of(&request.bytes, pc) != Some(Flow::Indirect)
+                            && !probe::floating(&request.bytes) =>
+                    {
+                        Timing::Inputs
+                    }
+                    timing => timing,
+                },
                 spans: request.spans,
             });
         }
@@ -96,7 +111,7 @@ pub fn install<B: Backend>(machine: &mut Machine<B>, requests: &[Request]) -> Ve
     }
     let bound = bindings.iter().filter(|binding| binding.at.is_ok()).count();
     machine.ext.get_or_default::<Installed>().0 = bound;
-    if let Some(mut records) = text_records::records(&machine.ext) {
+    if let Some(mut records) = text_records::lines(&machine.ext) {
         records.installed(bindings.clone());
     }
     bindings
@@ -122,7 +137,14 @@ fn bind<B: Backend>(machine: &Machine<B>, request: &Request) -> Result<u32, Unbo
         .redirects
         .iter()
         .any(|(&entry, (_, original))| pc.wrapping_sub(entry) < original.len().max(1) as u32);
-    if redirected || sys.direct_bodies.contains_key(&pc) || sys.thunks.is_thunk_page(pc) {
+    let entry = matches!(request.timing, Timing::Entry | Timing::Callback)
+        && sys.redirects.contains_key(&pc);
+    // Wine registers entire executable sections as eligible for host
+    // transport. Most PCs in them are ordinary guest instructions.
+    let trampoline = (crate::layout::THUNK_BASE
+        ..crate::layout::THUNK_BASE + crate::layout::THUNK_SIZE)
+        .contains(&pc);
+    if (!entry && (redirected || sys.direct_bodies.contains_key(&pc))) || trampoline {
         return Err(Unbound::Replaced);
     }
     Ok(pc)

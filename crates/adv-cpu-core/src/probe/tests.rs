@@ -59,12 +59,13 @@ fn spans_follow_their_recipes_within_their_bounds() {
     let span = |displacement, length| {
         Some(Span {
             address: at_esi(displacement),
+            follow: [None; 2],
             operand: false,
             length,
         })
     };
     let words = probe([
-        span(0, Length::Terminated { unit: 2 }),
+        span(0, Length::terminated(2)),
         span(6, Length::Register { reg: ECX, unit: 2 }),
     ]);
     let (hit, counts) = captured(&words, &state, &memory);
@@ -73,6 +74,21 @@ fn spans_follow_their_recipes_within_their_bounds() {
     assert_eq!(hit.spans[0].unwrap().end, End::Terminated);
     assert_eq!(hit.bytes(1), b"tail");
     assert_eq!(hit.spans[1].unwrap().end, End::Complete);
+    assert_eq!(counts.bytes, 8);
+
+    // The split is past the inline limit. No intervening bytes are copied.
+    memory.write(DATA + 0x1e8, b"abcd").unwrap();
+    let pair = probe([
+        span(
+            0,
+            Length::WordPair {
+                displacement: 0x1e8,
+            },
+        ),
+        None,
+    ]);
+    let (hit, counts) = captured(&pair, &state, &memory);
+    assert_eq!(hit.bytes(0), b"H\0i\0abcd");
     assert_eq!(counts.bytes, 8);
 
     // A count past the bound and a span past readable memory both stop short.
@@ -101,7 +117,7 @@ fn spans_follow_their_recipes_within_their_bounds() {
     assert_eq!((counts.truncated, counts.unreadable), (1, 1));
 
     // No terminator within the bound: truncated, whole units only.
-    let unended = probe([span(6, Length::Terminated { unit: 1 }), None]);
+    let unended = probe([span(6, Length::terminated(1)), None]);
     memory.write(DATA + 6, &[b'x'; SPAN_BYTES]).unwrap();
     let (hit, _) = captured(&unended, &state, &memory);
     assert_eq!(hit.spans[0].unwrap().end, End::Truncated);
@@ -169,17 +185,108 @@ fn attempts_commit_once_per_instruction() {
     );
 }
 
+// spec: EXEC-PROBE-1
+#[test]
+fn terminated_spans_grow_only_when_the_string_outlives_the_inline_buffer() {
+    let mut memory = memory();
+    let mut state = CpuState::default();
+    state.regs[6] = DATA;
+    let p = probe([
+        Some(Span {
+            address: at_esi(0),
+            follow: [None; 2],
+            operand: false,
+            length: Length::Terminated {
+                unit: 2,
+                limit: 1024,
+            },
+        }),
+        None,
+    ]);
+    memory.write(DATA, b"a\0\0\0").unwrap();
+    let short = captured(&p, &state, &memory).0;
+    assert!(short.spill[0].is_none());
+    assert_eq!(short.bytes(0), b"a\0");
+    let bytes = [1; 768];
+    memory.write(DATA, &bytes).unwrap();
+    let hit = captured(&p, &state, &memory).0;
+    assert_eq!(hit.bytes(0), bytes);
+    assert_eq!(hit.spans[0].unwrap().end, End::Terminated);
+    memory.write(DATA, &[1; 1024]).unwrap();
+    let hit = captured(&p, &state, &memory).0;
+    assert_eq!(hit.bytes(0).len(), 1024);
+    assert_eq!(hit.spans[0].unwrap().end, End::Truncated);
+}
+
+// spec: EXEC-PROBE-1
+#[test]
+fn indirect_spans_follow_ready_words_only() {
+    let mut memory = memory();
+    memory.write(DATA, &(DATA + 32).to_le_bytes()).unwrap();
+    memory.write(DATA + 40, &(DATA + 80).to_le_bytes()).unwrap();
+    memory.write(DATA + 82, b"ok\0").unwrap();
+    let mut state = CpuState::default();
+    state.regs[6] = DATA;
+    let p = probe([
+        Some(Span {
+            address: at_esi(0),
+            follow: [Some(8), Some(2)],
+            operand: false,
+            length: Length::terminated(1),
+        }),
+        None,
+    ]);
+    let hit = captured(&p, &state, &memory).0;
+    assert_eq!(hit.bytes(0), b"ok");
+    assert_eq!(hit.spans[0].unwrap().address, DATA + 82);
+    memory
+        .write(DATA, &(DATA + PAGE_SIZE as u32 - 10).to_le_bytes())
+        .unwrap();
+    let hit = captured(&p, &state, &memory).0;
+    assert_eq!(hit.spans[0].unwrap().end, End::Unreadable);
+    assert!(hit.bytes(0).is_empty());
+}
+
+// spec: EXEC-PROBE-1
+#[test]
+fn counted_strings_follow_explicit_lengths_and_minus_one() {
+    let mut memory = memory();
+    let mut state = CpuState::default();
+    state.regs[4] = DATA + 512;
+    state.regs[6] = DATA;
+    memory.write(DATA, &[65, 0, 0, 0, 66, 0]).unwrap();
+    let p = probe([
+        Some(Span {
+            address: at_esi(0),
+            follow: [None; 2],
+            operand: false,
+            length: Length::Counted {
+                displacement: 8,
+                unit: 2,
+                limit: 300,
+            },
+        }),
+        None,
+    ]);
+    for (count, expected) in [(-1i32, 2), (0, 0), (3, 6), (140, 280), (200, 300)] {
+        memory.write(DATA + 520, &count.to_le_bytes()).unwrap();
+        let hit = captured(&p, &state, &memory).0;
+        assert_eq!(hit.bytes(0).len(), expected);
+    }
+}
+
 #[test]
 fn installed_probes_are_checked() {
     let span = Span {
         address: at_esi(0),
+        follow: [None; 2],
         operand: false,
         length: Length::Bytes(SPAN_BYTES as u16 + 1),
     };
     let refused = |probes| Probes::new(probes).1.len();
     assert_eq!(refused(vec![probe([Some(span), None])]), 1);
     let span = Span {
-        length: Length::Terminated { unit: 3 },
+        length: Length::terminated(3),
         ..span
     };
     assert_eq!(refused(vec![probe([Some(span), None])]), 1);
@@ -218,7 +325,7 @@ struct Collect(std::cell::RefCell<Vec<Hit>>);
 
 impl Publish for Collect {
     fn publish(&self, _: u32, report: Report<'_>) -> bool {
-        if let Report::Hit(hit) = report {
+        if let Report::Hit(hit, _) = report {
             self.0.borrow_mut().push(hit.clone());
         }
         true
@@ -246,6 +353,7 @@ fn attempts_hold_their_operand_and_installation() {
         spans: [
             Some(Span {
                 address: at_esi(0x40),
+                follow: [None; 2],
                 operand: true,
                 length: Length::Bytes(2),
             }),

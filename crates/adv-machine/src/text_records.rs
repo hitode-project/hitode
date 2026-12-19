@@ -24,7 +24,7 @@ use crate::{Env, Ext, Sys};
 use adv_cpu::{backend::GuestExt, probe};
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
 };
 
@@ -200,6 +200,8 @@ pub struct ProbeHit {
     /// EAX, ECX, EDX, EBX, ESP, EBP, ESI and EDI at the probe's timing.
     pub regs: [u32; 8],
     pub spans: [Option<ProbeSpan>; probe::SPANS],
+    /// Optional bytes returned by a guest reader before the instruction.
+    pub payload: Option<Vec<u8>>,
 }
 
 /// Guest bytes a hit copied.
@@ -230,6 +232,20 @@ pub enum TextRecord {
 }
 
 impl TextRecord {
+    fn probe_bytes(&self) -> usize {
+        match self {
+            TextRecord::Probe(hit) => {
+                hit.spans
+                    .iter()
+                    .flatten()
+                    .map(|s| s.bytes.len())
+                    .sum::<usize>()
+                    + hit.payload.as_ref().map_or(0, Vec::len)
+            }
+            _ => 0,
+        }
+    }
+
     pub fn sequence(&self) -> u64 {
         match self {
             TextRecord::Line(line) => line.sequence,
@@ -255,6 +271,8 @@ pub struct TextBatch {
 #[derive(Default)]
 pub struct TextRecords {
     records: VecDeque<TextRecord>,
+    probe_bytes: usize,
+    staged: HashMap<(u32, u32), Vec<u8>>,
     next: u64,
     dropped: u64,
     holdings: Holdings,
@@ -304,6 +322,8 @@ impl Holdings {
 
 impl TextRecords {
     const CAPACITY: usize = 4096;
+    // Longer strings share the payload budget of a queue of inline hits.
+    const PROBE_BYTES: usize = Self::CAPACITY * probe::SPANS * probe::SPAN_BYTES;
 
     /// The sequence number the next record carries.
     pub fn sequence(&mut self) -> u64 {
@@ -319,8 +339,10 @@ impl TextRecords {
         {
             self.holdings.mark(Store::Memory(*plane));
         }
-        if self.records.len() == Self::CAPACITY {
-            self.records.pop_front();
+        self.probe_bytes += record.probe_bytes();
+        while self.records.len() == Self::CAPACITY || self.probe_bytes > Self::PROBE_BYTES {
+            let oldest = self.records.pop_front().unwrap();
+            self.probe_bytes -= oldest.probe_bytes();
             self.dropped += 1;
         }
         self.records.push_back(record);
@@ -354,6 +376,7 @@ impl TextRecords {
 
     /// Record probes installed in place of the earlier ones.
     pub(crate) fn installed(&mut self, bindings: Vec<crate::probes::Binding>) {
+        self.staged.clear();
         self.generation += 1;
         let sequence = self.sequence();
         self.push(TextRecord::Probes(ProbesInstalled {
@@ -363,17 +386,28 @@ impl TextRecords {
         }));
     }
 
+    /// A callback returns to the same PC once before executing it. Even an
+    /// empty result must prevent recursion on that return.
+    pub fn staged(&self, thread: u32, id: u32) -> bool {
+        self.staged.contains_key(&(thread, id))
+    }
+
+    pub fn stage(&mut self, thread: u32, id: u32, payload: Vec<u8>) {
+        self.staged.insert((thread, id), payload);
+    }
+
     /// Record what an installed probe reports on `thread`.
     fn probed(&mut self, thread: u32, report: probe::Report<'_>) {
         let (sequence, generation) = (self.sequence(), self.generation);
-        self.push(match report {
-            probe::Report::Hit(hit) => TextRecord::Probe(ProbeHit {
+        let record = match report {
+            probe::Report::Hit(hit, payload) => TextRecord::Probe(ProbeHit {
                 sequence,
                 thread,
                 probe: hit.probe,
                 generation,
                 pc: hit.pc,
                 regs: hit.regs,
+                payload,
                 spans: std::array::from_fn(|span| {
                     hit.spans[span].map(|captured| ProbeSpan {
                         address: captured.address,
@@ -388,10 +422,12 @@ impl TextRecords {
                 probe,
                 generation,
             }),
-        });
+        };
+        self.push(record);
     }
 
     pub fn take(&mut self) -> TextBatch {
+        self.probe_bytes = 0;
         TextBatch {
             records: self.records.drain(..).collect(),
             dropped: std::mem::take(&mut self.dropped),
@@ -405,20 +441,16 @@ pub struct TextServices(Option<Rc<Shared>>);
 
 /// The records, shared by the bodies and each run's probe sink.
 #[derive(Default)]
-struct Shared(RefCell<TextRecords>);
-
-impl std::ops::Deref for Shared {
-    type Target = RefCell<TextRecords>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+struct Shared {
+    records: RefCell<TextRecords>,
+    lines_only: bool,
 }
 
 fn services(_: &Sys, ext: &Ext, services: &mut adv_cpu::body::Services) {
     services.text_state = ext
         .try_get::<TextServices>()
         .and_then(|text| text.0.as_ref())
+        .filter(|store| !store.lines_only)
         .map_or(std::ptr::null(), |store| Rc::as_ptr(store).cast());
 }
 
@@ -434,20 +466,45 @@ pub fn set(sys: &mut Sys, ext: &mut Ext, enabled: bool) {
     }
 }
 
+/// A live reader needs only drawn lines and probe hits. Leave the pixel
+/// and bitmap producers off, including the direct DIB bodies.
+pub fn start_lines(ext: &mut Ext) {
+    ext.get_or_default::<TextServices>().0 = Some(Rc::new(Shared {
+        lines_only: true,
+        ..Default::default()
+    }));
+}
+
+/// Whether this process is recording for the live reader.
+pub fn lines_only(ext: &Ext) -> bool {
+    ext.try_get::<TextServices>()
+        .and_then(|text| text.0.as_ref())
+        .is_some_and(|store| store.lines_only)
+}
+
 /// Records since the previous take; empty while records are off.
 pub fn take(ext: &mut Ext) -> TextBatch {
     ext.try_get::<TextServices>()
         .and_then(|text| text.0.as_ref())
-        .map(|store| store.borrow_mut().take())
+        .map(|store| store.records.borrow_mut().take())
         .unwrap_or_default()
 }
 
-/// The store, while records are on.
+/// The store for glyph bitmaps and pixel moves (full recording only).
 pub fn records(ext: &Ext) -> Option<std::cell::RefMut<'_, TextRecords>> {
     ext.try_get::<TextServices>()?
         .0
         .as_ref()
-        .map(|store| store.borrow_mut())
+        .filter(|store| !store.lines_only)
+        .map(|store| store.records.borrow_mut())
+}
+
+/// The store for drawn lines and probes, shared by the live reader and the log.
+pub fn lines(ext: &Ext) -> Option<std::cell::RefMut<'_, TextRecords>> {
+    ext.try_get::<TextServices>()?
+        .0
+        .as_ref()
+        .map(|store| store.records.borrow_mut())
 }
 
 /// Where a run on the current context publishes probe hits: these records,
@@ -465,8 +522,16 @@ pub(crate) fn probe_sink(sys: &Sys, ext: &Ext) -> Option<probe::Sink> {
 }
 
 impl probe::Publish for Shared {
+    fn take_payload(&self, thread: u32, id: u32) -> Option<Vec<u8>> {
+        self.records
+            .try_borrow_mut()
+            .ok()?
+            .staged
+            .remove(&(thread, id))
+    }
+
     fn publish(&self, thread: u32, report: probe::Report<'_>) -> bool {
-        let Ok(mut records) = self.try_borrow_mut() else {
+        let Ok(mut records) = self.records.try_borrow_mut() else {
             return false;
         };
         records.probed(thread, report);
@@ -510,7 +575,7 @@ pub fn copied(
     // SAFETY: `set` keeps this allocation in the extension while the pointer
     // is published, and body services are captured afresh for each entry.
     let store = unsafe { &*pointer };
-    if let Ok(mut store) = store.try_borrow_mut() {
+    if let Ok(mut store) = store.records.try_borrow_mut() {
         store.moved(
             services.thread,
             kind,
@@ -561,6 +626,84 @@ mod tests {
         );
         assert_eq!(batch.records[0].sequence(), 2);
         assert_eq!(records.take(), TextBatch::default());
+    }
+
+    // spec: EXEC-PROBE-1 WINE-UNIX-8
+    #[test]
+    fn callback_bytes_belong_to_one_attempt() {
+        use adv_cpu::{
+            CpuState, Memory,
+            memory::{EXEC, READ, WRITE},
+        };
+        use probe::{Attempt, Probe, Probes, Sink, Timing};
+        let pc = 0x10000;
+        let mut state = CpuState {
+            eip: pc,
+            ..CpuState::default()
+        };
+        let mut memory = Memory::reserve(pc, 0x10000).unwrap();
+        memory.map(pc, 0x1000, READ | WRITE | EXEC).unwrap();
+        memory.write(pc, &[0x8b, 0x06]).unwrap();
+        let (mut probes, _) = Probes::new(vec![Probe {
+            id: 1,
+            pc,
+            bytes: Box::new([0x8b, 0x06]),
+            timing: Timing::Callback,
+            spans: [None; 2],
+        }]);
+        let store = Rc::new(Shared::default());
+        let sink = Sink {
+            thread: 7,
+            to: store.clone(),
+        };
+        for attempt in [Attempt::Failed, Attempt::Partial, Attempt::Committed] {
+            store.records.borrow_mut().stage(7, 1, vec![attempt as u8]);
+            assert!(probes.begin(&mut state, &memory, Some(&sink)));
+            assert!(!store.records.borrow().staged(7, 1));
+            probes.end(attempt, &state, &memory, Some(&sink));
+            if attempt == Attempt::Partial {
+                state.eip += 2;
+                probes.left(&mut state);
+                state.eip = pc;
+            }
+        }
+        let batch = store.records.borrow_mut().take();
+        assert!(
+            matches!(&batch.records[..], [TextRecord::Probe(hit)] if hit.payload == Some(vec![Attempt::Committed as u8]))
+        );
+    }
+
+    // spec: WINE-UNIX-8
+    #[test]
+    fn long_probe_strings_share_the_inline_queue_budget() {
+        let mut records = TextRecords::default();
+        let len = 32 * 1024;
+        let count = TextRecords::PROBE_BYTES / len;
+        for _ in 0..=count {
+            let sequence = records.sequence();
+            records.push(TextRecord::Probe(ProbeHit {
+                payload: None,
+                sequence,
+                thread: 1,
+                probe: 0,
+                generation: 0,
+                pc: 0,
+                regs: [0; 8],
+                spans: [
+                    Some(ProbeSpan {
+                        address: 0,
+                        bytes: vec![1; len],
+                        end: probe::End::Terminated,
+                    }),
+                    None,
+                ],
+            }));
+        }
+        let batch = records.take();
+        assert_eq!(batch.dropped, 1);
+        assert_eq!(batch.records.len(), count);
+        assert_eq!(batch.records[0].sequence(), 1);
+        assert_eq!(records.probe_bytes, 0);
     }
 
     // spec: WINE-UNIX-8

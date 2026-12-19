@@ -1090,7 +1090,7 @@ impl Translator<'_> {
         };
         let inst = self.trace.insts[index];
         let before = match begin {
-            adv_cpu_core::probe::Begin::Before => PROBE_BEGIN,
+            adv_cpu_core::probe::Begin::Before | adv_cpu_core::probe::Begin::Owner => PROBE_BEGIN,
             adv_cpu_core::probe::Begin::AtCommit => 0,
         };
         let commit = if before == 0 {
