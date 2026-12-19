@@ -648,6 +648,9 @@ impl Gate {
             submissions: traffic.submissions.load(Ordering::Relaxed),
             upload_bytes: traffic.upload_bytes.load(Ordering::Relaxed),
             readback_bytes: traffic.readback_bytes.load(Ordering::Relaxed),
+            expanded_passes: 0,
+            promoted_loads: 0,
+            promoted_stores: 0,
         }
     }
 

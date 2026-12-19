@@ -329,7 +329,12 @@ impl Gpu {
 
     #[cfg(feature = "graphics-counters")]
     pub fn traffic(&self) -> super::Traffic {
-        self.stream.0.borrow().traffic()
+        let mut traffic = self.stream.0.borrow().traffic();
+        let expansions = self.device.render_area_expansions();
+        traffic.expanded_passes = expansions.passes;
+        traffic.promoted_loads = expansions.promoted_loads;
+        traffic.promoted_stores = expansions.promoted_stores;
+        traffic
     }
 
     #[cfg(feature = "graphics-counters")]

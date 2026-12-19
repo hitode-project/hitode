@@ -952,11 +952,15 @@ fn report(
             fields.push(format!(
                 concat!(
                     "\"graphics_parity\": {{\"submissions\": {}, \"upload_bytes\": {}, \"readback_bytes\": {}, ",
+                    "\"expanded_passes\": {}, \"promoted_loads\": {}, \"promoted_stores\": {}, ",
                     "\"d3d9\": {}, \"d3d11\": {}}}"
                 ),
                 traffic.submissions,
                 traffic.upload_bytes,
                 traffic.readback_bytes,
+                traffic.expanded_passes,
+                traffic.promoted_loads,
+                traffic.promoted_stores,
                 front(adv_runtime::d3d9_counters(ext)),
                 front(adv_runtime::d3d11_counters(ext))
             ));

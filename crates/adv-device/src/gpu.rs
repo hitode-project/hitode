@@ -343,6 +343,9 @@ pub struct Traffic {
     pub submissions: u64,
     pub upload_bytes: u64,
     pub readback_bytes: u64,
+    pub expanded_passes: u64,
+    pub promoted_loads: u64,
+    pub promoted_stores: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

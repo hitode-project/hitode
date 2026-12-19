@@ -143,6 +143,10 @@ pub struct Limits {
     /// (`VK_QCOM_tile_properties`, Apple's tile size, otherwise Vulkan's render
     /// area granularity); `(0, 0)` when unknown.
     pub tile: (u32, u32),
+    /// Optimal render-pass `renderArea` granularity in pixels (Vulkan's
+    /// `vkGetRenderAreaGranularity`); `(1, 1)` where partial render areas have
+    /// no granularity constraint.
+    pub render_area_granularity: (u32, u32),
     /// Push-constant bytes per draw (Vulkan); bindless indices live there.
     pub push_constant_bytes: u32,
     /// Maximum absolute `SamplerDesc::lod_bias` supported in hardware (`0.0`

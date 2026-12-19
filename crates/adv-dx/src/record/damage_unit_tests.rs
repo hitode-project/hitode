@@ -162,3 +162,89 @@ fn d3d9_differential_insertions_removals_and_reordering_damage_only_unmatched_bo
     assert!(run(&[(1, a), (2, b), (3, c)]).is_empty());
     assert_eq!(run(&[(2, b), (1, a), (3, c)]), cells(&[a]));
 }
+
+// spec: GFX-REC-5
+#[test]
+fn partial_execution_scissors_align_to_render_area_granularity() {
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: 800,
+        h: 600,
+    };
+    let lower = Rect {
+        x: 0,
+        y: 495,
+        w: 800,
+        h: 105,
+    };
+    let target = crate::record::ResourceKey((1, 0), 0, 0);
+    let slot = 42u128;
+
+    let plan_lower = |granularity: (u32, u32)| -> Vec<Rect> {
+        let mut analysis = Analysis::default();
+        let contents = Contents::default();
+        for frame in 0..2u128 {
+            let clear = Input {
+                kind: Kind::Clear,
+                view: full,
+                attachment: None,
+                color_shape: 1,
+                slot,
+                bounds: full,
+                key: 1,
+                reads: &[],
+                samples: &[],
+                writes: &[(target, true)],
+                ignores_sampled_color: false,
+                clear_keys: [Some(1), None, None],
+            };
+            analysis.record(&clear, [1, 0], &contents, &[], false);
+            let draw = Input {
+                kind: Kind::Draw,
+                view: full,
+                attachment: None,
+                color_shape: 1,
+                slot,
+                bounds: lower,
+                key: 10 + frame,
+                reads: &[],
+                samples: &[],
+                writes: &[(target, false)],
+                ignores_sampled_color: false,
+                clear_keys: [None; 3],
+            };
+            analysis.record(&draw, [10 + frame, 0], &contents, &[], false);
+            analysis.plan(false, slot, granularity, &contents);
+            if frame == 1 {
+                let clips = analysis
+                    .effective_clip(0)
+                    .expect("frame 1 should execute partially")
+                    .to_vec();
+                analysis.finish();
+                return clips;
+            }
+            analysis.finish();
+        }
+        unreachable!()
+    };
+
+    assert_eq!(
+        plan_lower((1, 1)),
+        vec![Rect {
+            x: 0,
+            y: 488,
+            w: 800,
+            h: 112,
+        }]
+    );
+    assert_eq!(
+        plan_lower((16, 16)),
+        vec![Rect {
+            x: 0,
+            y: 480,
+            w: 800,
+            h: 120,
+        }]
+    );
+}

@@ -58,8 +58,8 @@ fn options() -> DeviceOptions {
 /// The device, or `None` when this target has no backend yet. CI sets
 /// `ADV_GPU_REQUIRE_BACKEND=1` for every target whose backend has landed, so
 /// there a missing device fails instead of skipping.
-fn try_gpu() -> Option<Gpu> {
-    match Device::open(&options()) {
+fn try_gpu_with(opts: &DeviceOptions) -> Option<Gpu> {
+    match Device::open(opts) {
         Ok((device, queue)) => Some(Gpu { device, queue }),
         Err(Error::Unavailable(reason))
             if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
@@ -69,6 +69,10 @@ fn try_gpu() -> Option<Gpu> {
         }
         Err(error) => panic!("open device: {error}"),
     }
+}
+
+fn try_gpu() -> Option<Gpu> {
+    try_gpu_with(&options())
 }
 
 macro_rules! gpu {
@@ -438,6 +442,8 @@ fn opens_with_sane_caps() {
     assert!(caps.limits.max_image_2d >= 4096);
     assert!(caps.limits.max_color_attachments >= 4);
     assert!(caps.limits.uniform_offset_alignment.is_power_of_two());
+    assert!(caps.limits.render_area_granularity.0 >= 1);
+    assert!(caps.limits.render_area_granularity.1 >= 1);
     assert!(!caps.adapter.is_empty());
     let color = FormatCaps::SAMPLED | FormatCaps::FILTERED | FormatCaps::COLOR | FormatCaps::BLEND;
     assert!(gpu.supports(Format::Rgba8Unorm, color));
@@ -690,6 +696,359 @@ fn scissor_is_clamped_to_the_area() {
             let expected = if inside(red, x, y) { RED } else { BLUE };
             assert_eq!(pixel(&bytes, 16, x, y), rgba8(expected), "({x}, {y})");
         }
+    }
+}
+
+#[test]
+fn render_area_granularity_expands_unaligned_passes_without_corrupting_borders() {
+    let mut opts = options();
+    opts.render_area_granularity = Some((16, 16));
+    let Some(mut gpu) = try_gpu_with(&opts) else {
+        return;
+    };
+
+    // 1. Color Clear (clear-only pass), DontCare+Draw, and Load+Draw on a
+    //    non-tile-multiple height (32x40) with unaligned 8px offsets.
+    let (w, h) = (32, 40);
+    let image = gpu.target(w, h, Format::Rgba8Unorm);
+    let pipeline = gpu.pipeline(&gpu.solid_desc(Format::Rgba8Unorm));
+    let clear_only = Rect {
+        x: 8,
+        y: 8,
+        w: 16,
+        h: 16,
+    };
+    let loaded = Rect {
+        x: 0,
+        y: 24,
+        w: 16,
+        h: 16,
+    };
+    let discarded = Rect {
+        x: 24,
+        y: 24,
+        w: 8,
+        h: 16,
+    };
+    let mut encoder = gpu.queue.encoder("granularity color");
+    drop(encoder.render_pass(&pass(color(image.view(), clear(BLUE)), None, whole(w, h))));
+    // Unaligned clear-only pass (no draws): hits needs_empty_pass + vkCmdClearAttachments.
+    drop(encoder.render_pass(&pass(color(image.view(), clear(GREEN)), None, clear_only)));
+    gpu.submit(encoder);
+    // Unaligned Load + Draw and DontCare + Draw.
+    draw_solid(
+        &mut gpu,
+        &pipeline,
+        pass(color(image.view(), Load::Load), None, loaded),
+        &[block(RED, 0.5)],
+        None,
+    );
+    draw_solid(
+        &mut gpu,
+        &pipeline,
+        pass(color(image.view(), Load::DontCare), None, discarded),
+        &[block(WHITE, 0.5)],
+        None,
+    );
+    let bytes = gpu.read(&image);
+    for y in 0..h {
+        for x in 0..w {
+            let expected = if inside(loaded, x, y) {
+                RED
+            } else if inside(discarded, x, y) {
+                WHITE
+            } else if inside(clear_only, x, y) {
+                GREEN
+            } else {
+                BLUE
+            };
+            assert_eq!(pixel(&bytes, w, x, y), rgba8(expected), "color ({x}, {y})");
+        }
+    }
+
+    // 2. Multi-slot color clear (2 attachments) preserves borders on both slots.
+    let slot0 = gpu.target(32, 32, Format::Rgba8Unorm);
+    let slot1 = gpu.target(32, 32, Format::Rgba8Unorm);
+    let mrt_clear = Rect {
+        x: 8,
+        y: 8,
+        w: 16,
+        h: 16,
+    };
+    let mut encoder = gpu.queue.encoder("granularity mrt");
+    drop(
+        encoder.render_pass(&RenderPassDesc {
+            colors: [
+                ColorAttachment {
+                    view: slot0.view(),
+                    load: clear(BLUE),
+                    store: Store::Store,
+                    resolve: None,
+                },
+                ColorAttachment {
+                    view: slot1.view(),
+                    load: clear(RED),
+                    store: Store::Store,
+                    resolve: None,
+                },
+            ]
+            .into_iter()
+            .collect(),
+            depth_stencil: None,
+            area: whole(32, 32),
+            timestamps: None,
+            label: "mrt init",
+        }),
+    );
+    drop(
+        encoder.render_pass(&RenderPassDesc {
+            colors: [
+                ColorAttachment {
+                    view: slot0.view(),
+                    load: clear(GREEN),
+                    store: Store::Store,
+                    resolve: None,
+                },
+                ColorAttachment {
+                    view: slot1.view(),
+                    load: clear(WHITE),
+                    store: Store::Store,
+                    resolve: None,
+                },
+            ]
+            .into_iter()
+            .collect(),
+            depth_stencil: None,
+            area: mrt_clear,
+            timestamps: None,
+            label: "mrt partial clear",
+        }),
+    );
+    gpu.submit(encoder);
+    let bytes0 = gpu.read(&slot0);
+    let bytes1 = gpu.read(&slot1);
+    for y in 0..32 {
+        for x in 0..32 {
+            let inside_clear = inside(mrt_clear, x, y);
+            assert_eq!(
+                pixel(&bytes0, 32, x, y),
+                rgba8(if inside_clear { GREEN } else { BLUE }),
+                "mrt slot0 ({x}, {y})"
+            );
+            assert_eq!(
+                pixel(&bytes1, 32, x, y),
+                rgba8(if inside_clear { WHITE } else { RED }),
+                "mrt slot1 ({x}, {y})"
+            );
+        }
+    }
+
+    // 3. Unaligned depth+stencil clear preserves depth and stencil in the
+    //    expanded border while clearing both inside the requested area.
+    let ds_format = [Format::Depth32FloatStencil8, Format::Depth24UnormStencil8]
+        .into_iter()
+        .find(|&f| gpu.supports(f, FormatCaps::DEPTH_STENCIL));
+    if let Some(ds_format) = ds_format {
+        let color_ds = gpu.target(32, 32, Format::Rgba8Unorm);
+        let depth = gpu.depth(32, 32, ds_format);
+        let face = |compare, pass| StencilFace {
+            compare,
+            fail: StencilOp::Keep,
+            depth_fail: StencilOp::Keep,
+            pass,
+        };
+        let mut test_desc = gpu.solid_desc(Format::Rgba8Unorm);
+        test_desc.depth_stencil = Some(DepthStencil {
+            format: ds_format,
+            depth_compare: Compare::Less,
+            depth_write: false,
+            stencil: Some((
+                face(Compare::Equal, StencilOp::Keep),
+                face(Compare::Equal, StencilOp::Keep),
+            )),
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            depth_bias: false,
+        });
+        let test_pipe = gpu.pipeline(&test_desc);
+        let (uniforms, _) = gpu.uniforms(&[block(GREEN, 0.7)]);
+        let ds_clear = Rect {
+            x: 8,
+            y: 8,
+            w: 16,
+            h: 16,
+        };
+        let mut encoder = gpu.queue.encoder("granularity ds");
+        // Seed whole target: color=BLUE, depth=0.2 (blocks z=0.7), stencil=1.
+        drop(encoder.render_pass(&pass(
+            color(color_ds.view(), clear(BLUE)),
+            Some(DepthAttachment {
+                view: depth.view(),
+                depth: (Load::Clear(0.2), Store::Store),
+                stencil: (Load::Clear(1), Store::Store),
+                read_only: false,
+            }),
+            whole(32, 32),
+        )));
+        // Unaligned clear of [8,24)x[8,24) to depth=0.9 (allows z=0.7), stencil=2.
+        // Border pixels outside [8,24) must keep depth=0.2 and stencil=1!
+        drop(encoder.render_pass(&pass(
+            color(color_ds.view(), Load::Load),
+            Some(DepthAttachment {
+                view: depth.view(),
+                depth: (Load::Clear(0.9), Store::Store),
+                stencil: (Load::Clear(2), Store::Store),
+                read_only: false,
+            }),
+            ds_clear,
+        )));
+        // Draw GREEN at z=0.7 with stencil_ref=2: passes ONLY inside ds_clear!
+        {
+            let mut rp = encoder.render_pass(&pass(
+                color(color_ds.view(), Load::Load),
+                Some(DepthAttachment {
+                    view: depth.view(),
+                    depth: (Load::Load, Store::None),
+                    stencil: (Load::Load, Store::None),
+                    read_only: false,
+                }),
+                whole(32, 32),
+            ));
+            rp.set_stencil_reference(2);
+            rp.set_pipeline(&test_pipe);
+            rp.bind(0, Bind::Uniform(uniforms.slice(0..32)));
+            rp.draw(0..3, 0..1);
+        }
+        // Also verify stencil=1 + depth=0.2 survived outside ds_clear: draw RED
+        // at z=0.1 with stencil_ref=1 (passes ONLY outside ds_clear!).
+        let (red_u, _) = gpu.uniforms(&[block(RED, 0.1)]);
+        {
+            let mut rp = encoder.render_pass(&pass(
+                color(color_ds.view(), Load::Load),
+                Some(DepthAttachment {
+                    view: depth.view(),
+                    depth: (Load::Load, Store::None),
+                    stencil: (Load::Load, Store::None),
+                    read_only: false,
+                }),
+                whole(32, 32),
+            ));
+            rp.set_stencil_reference(1);
+            rp.set_pipeline(&test_pipe);
+            rp.bind(0, Bind::Uniform(red_u.slice(0..32)));
+            rp.draw(0..3, 0..1);
+        }
+        gpu.submit(encoder);
+        let bytes = gpu.read(&color_ds);
+        for y in 0..32 {
+            for x in 0..32 {
+                let expected = if inside(ds_clear, x, y) { GREEN } else { RED };
+                assert_eq!(pixel(&bytes, 32, x, y), rgba8(expected), "ds ({x}, {y})");
+            }
+        }
+
+        // 3b. Unaligned depth+stencil clear with Store::DontCare (matching D3D9's
+        //     end-of-frame settle_depth pattern) must promote to STORE on the
+        //     expanded border so outside depth and stencil values survive.
+        let mut depth_only_desc = gpu.solid_desc(Format::Rgba8Unorm);
+        depth_only_desc.depth_stencil = Some(DepthStencil {
+            format: ds_format,
+            depth_compare: Compare::Less,
+            depth_write: false,
+            stencil: None,
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            depth_bias: false,
+        });
+        let depth_only_pipe = gpu.pipeline(&depth_only_desc);
+        let (white_u, _) = gpu.uniforms(&[block(WHITE, 0.5)]);
+        let mut encoder = gpu.queue.encoder("granularity ds dontcare store");
+        // Seed whole target: color=BLUE, depth=0.2, stencil=1.
+        drop(encoder.render_pass(&pass(
+            color(color_ds.view(), clear(BLUE)),
+            Some(DepthAttachment {
+                view: depth.view(),
+                depth: (Load::Clear(0.2), Store::Store),
+                stencil: (Load::Clear(1), Store::Store),
+                read_only: false,
+            }),
+            whole(32, 32),
+        )));
+        // Unaligned pass with (Clear(0.9), Store::DontCare) and a draw inside ds_clear.
+        {
+            let mut rp = encoder.render_pass(&pass(
+                color(color_ds.view(), Load::Load),
+                Some(DepthAttachment {
+                    view: depth.view(),
+                    depth: (Load::Clear(0.9), Store::DontCare),
+                    stencil: (Load::Clear(2), Store::DontCare),
+                    read_only: false,
+                }),
+                ds_clear,
+            ));
+            rp.set_stencil_reference(2);
+            rp.set_pipeline(&test_pipe);
+            rp.bind(0, Bind::Uniform(white_u.slice(0..32)));
+            rp.draw(0..3, 0..1);
+        }
+        // Verify border kept depth=0.2 and stencil=1:
+        // Pass 1: RED at z=0.1 with stencil_ref=1 passes iff depth > 0.1 and stencil == 1.
+        {
+            let mut rp = encoder.render_pass(&pass(
+                color(color_ds.view(), Load::Load),
+                Some(DepthAttachment {
+                    view: depth.view(),
+                    depth: (Load::Load, Store::None),
+                    stencil: (Load::Load, Store::None),
+                    read_only: false,
+                }),
+                whole(32, 32),
+            ));
+            rp.set_stencil_reference(1);
+            rp.set_pipeline(&test_pipe);
+            rp.bind(0, Bind::Uniform(red_u.slice(0..32)));
+            rp.draw(0..3, 0..1);
+        }
+        // Pass 2: GREEN at z=0.7 (depth test only) fails iff depth <= 0.7 (not 0.9 or 1.0).
+        {
+            let mut rp = encoder.render_pass(&pass(
+                color(color_ds.view(), Load::Load),
+                Some(DepthAttachment {
+                    view: depth.view(),
+                    depth: (Load::Load, Store::None),
+                    stencil: (Load::Load, Store::None),
+                    read_only: false,
+                }),
+                whole(32, 32),
+            ));
+            rp.set_pipeline(&depth_only_pipe);
+            rp.bind(0, Bind::Uniform(uniforms.slice(0..32)));
+            rp.draw(0..3, 0..1);
+        }
+        gpu.submit(encoder);
+        let bytes = gpu.read(&color_ds);
+        for y in 0..32 {
+            for x in 0..32 {
+                if !inside(ds_clear, x, y) {
+                    assert_eq!(
+                        pixel(&bytes, 32, x, y),
+                        rgba8(RED),
+                        "ds dontcare border ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "counters", not(target_vendor = "apple")))]
+    {
+        let expansions = gpu.device.render_area_expansions();
+        let expected_passes = if ds_format.is_some() { 6 } else { 4 };
+        let expected_loads = if ds_format.is_some() { 8 } else { 4 };
+        let expected_stores = if ds_format.is_some() { 2 } else { 0 };
+        assert_eq!(expansions.passes, expected_passes);
+        assert_eq!(expansions.promoted_loads, expected_loads);
+        assert_eq!(expansions.promoted_stores, expected_stores);
     }
 }
 

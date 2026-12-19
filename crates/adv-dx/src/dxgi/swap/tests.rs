@@ -32,6 +32,7 @@ fn caps() -> Caps {
             storage_offset_alignment: 16,
             sample_counts: 5,
             tile: (0, 0),
+            render_area_granularity: (1, 1),
             push_constant_bytes: 0,
             max_sampler_lod_bias: 0.0,
         },

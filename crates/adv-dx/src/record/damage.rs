@@ -762,7 +762,13 @@ impl Analysis {
     }
     /// Plans the frame; returns whole-chain promotions for intermediate
     /// external reads and late demands, respectively.
-    pub fn plan(&mut self, force: bool, output: u128, contents: &Contents) -> [u64; 2] {
+    pub fn plan(
+        &mut self,
+        force: bool,
+        output: u128,
+        granularity: (u32, u32),
+        contents: &Contents,
+    ) -> [u64; 2] {
         if self.planned {
             return [0; 2];
         }
@@ -828,8 +834,8 @@ impl Analysis {
             &self.nodes,
             &self.done,
             &self.stale_scratch,
-            &mut self.clips,
-            &mut self.effective_clips,
+            granularity,
+            (&mut self.clips, &mut self.effective_clips),
             &mut self.schedule_scratch,
             &mut self.region_pool,
         );
