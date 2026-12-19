@@ -306,6 +306,10 @@ messages and block ends; error-message addresses resolve when the module binds.
 - **`apps/adv-jit-helper`** runs in the iOS player's embedded extension. It uses idevice to connect to the paired local device, mount its developer disk image and prepare the player's JIT pool as a separate debugger process (IOS-JIT-2). It has no runtime crate dependencies.
 - On Android, the same launcher runs in a Tauri Android app. Its webview sits above a SurfaceView that adv-shell presents into ([docs/spec/android.md](docs/spec/android.md)).
 
+The [subtitle reader](crates/adv-shell/src/subtitles.rs) runs on the execution owner. The [guest text reader](tools/text_reader/guest.cpp) runs inside the x86 Wine process. LunaHook engine detection registers read-only sources in a versioned guest table. [The provider](crates/adv-shell/src/subtitles/provider.rs) reuses unchanged registrations and lowers ordinary entries and manual H-Codes to bounded CPU probes. The [Wine session](crates/adv-runtime/src/wine/session/probes.rs) runs guest callbacks and direct reads, restoring registers and the thread's last error. A changed table returns control to the reader before the guest continues.
+
+The reader combines lines and probe hits from the foreground Wine session. Whole GDI runs settle on presentation or after one shell slice, while individual glyphs can accumulate across frames. The [subtitle overlay](apps/adv-launcher/src/components/SubtitleHud.svelte) receives one batch of Unicode changes per slice and selects among the resulting sources (HOST-OVL-10). The full pixel history belongs to the separate diagnostic text log.
+
 The player uses Wine on macOS, iOS and Android. `adv-shell::Execution` owns one
 execution thread and `adv-runtime::wine::session::Host` keeps the prefix server
 between games. Each game has its own session, machines, devices and mount sources;

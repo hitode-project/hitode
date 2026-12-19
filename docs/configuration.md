@@ -29,6 +29,12 @@ The models are Anime4K Upscale Denoise L, CuNNy2 4x12 NVL, neutral ArtCNN C4F16 
 Each runs once at 2x; linear resampling fits the result to the viewport.
 With upscaling off, native GPU presentation uses sharp-bilinear sampling: integer enlargement retains hard pixels, while fractional enlargement blends pixel boundaries.
 
+## Launcher subtitles
+
+Open **Subtitles & translation** in the pause menu to show Japanese original text for the current session. The reader starts on demand. When the [guest DLL](building.md#text-reader-dll) is bundled, the reader loads it in the foreground Wine process and automatically lists detected text sources alongside GDI draws. Automatic selection prefers a manual hook once it yields text, then Japanese hook readings, then Japanese GDI draws. A drawing source that repeats part of the current line does not take over. A source selected in **Text sources** takes precedence. The list holds the 128 most recently observed sources. A manual H-Code cannot replace an engine probe at the same address. Builds without the DLL log the missing module and retain manual hooks and GDI. The subtitle bar keeps its configured width as the text changes. Longer lines wrap within the bar. The in-game Appearance tab and the **Subtitles & translation** page in Settings share position, lock, width, line limit, font scale, background transparency and colors in `adv-launcher.prefs`. Translation colors are previews. The launcher does not send text to a translation service.
+
+The optional manual input accepts a subset of LunaHook x86 H-Codes. String types are `HS`, `HQ`, `HV` and `HU`. Character types are `HA`, `HB`, `HW`, `HC` and `HI`. Sites use an absolute address in a loaded image or an offset from the image base or a named direct export. Inputs support stack and register offsets, data indirection, padding, code page, full strings, suppressed context and a direct split. Hook codes and readings stay in the session.
+
 ## Launcher runtime and library settings
 
 `adv-launcher.prefs` stores interface language (`auto`, Chinese, Japanese or English), playtime tracking (on), background pause (on), Ctrl behavior (hold), FPS display (off), volume (70%) and mute (off).

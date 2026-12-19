@@ -12,6 +12,34 @@ export type FastForward = "hold" | "toggle";
 /** Phones and tablets: touches click where they land, or move a cursor. */
 export type TouchMode = "direct" | "trackpad";
 
+export interface SubtitleStyle {
+  position: { x: number; y: number } | null;
+  locked: boolean;
+  scale: number;
+  width: number;
+  lines: number;
+  background: string;
+  transparency: number;
+  colorBy: "language" | "source";
+  original: string;
+  language: Record<string, string>;
+  source: Record<string, string>;
+}
+
+export const defaultSubtitleStyle: SubtitleStyle = {
+  position: null,
+  locked: false,
+  scale: 100,
+  width: 90,
+  lines: 3,
+  background: "#111824",
+  transparency: 24,
+  colorBy: "language",
+  original: "#ffffff",
+  language: { zh: "#ffe29a", en: "#99deff" },
+  source: { "1": "#9cf1cc", "2": "#ffc3ed" },
+};
+
 export interface Prefs {
   theme: Theme;
   volume: number;
@@ -25,6 +53,7 @@ export interface Prefs {
   fastForward: FastForward;
   pauseInBackground: boolean;
   showFps: boolean;
+  subtitleStyle: SubtitleStyle;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
   /** Whether the user has chosen automatic or manual VNDB lookup. */
@@ -70,6 +99,7 @@ const defaults: Prefs = {
   fastForward: "hold",
   pauseInBackground: true,
   showFps: false,
+  subtitleStyle: defaultSubtitleStyle,
   fetchVndb: false,
   vndbAsked: false,
   trackPlayTime: true,
@@ -106,6 +136,11 @@ function load(): Prefs {
 }
 
 export const prefs = $state<Prefs>(load());
+
+export function subtitleBackground(): string {
+  const { background, transparency } = prefs.subtitleStyle;
+  return background + Math.round((100 - transparency) * 255 / 100).toString(16).padStart(2, "0");
+}
 
 export function savePrefs(): void {
   try {

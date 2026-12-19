@@ -3,6 +3,10 @@
  * use the stroke width given by <Icon>; entries starting with "fill:" are filled.
  */
 export const icons = {
+  captions: '<rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="M4 7h2m2 0h4m-8 3h4m2 0h2"/>',
+  lock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0v2m-3 3v1"/>',
+  unlock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0M8 10v1"/>',
+  resize: '<path d="M3 13 13 3M9 13l4-4"/>',
   camera: '<path d="M2 5.2h2.7l1.2-1.7h4.2l1.2 1.7H14v7.3H2z"/><circle cx="8" cy="8.8" r="2.3"/>',
   radial: '<circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="1.6"/><path d="M8 2v2.6M8 11.4V14M2 8h2.6M11.4 8H14"/>',
   grid: '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>',

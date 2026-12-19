@@ -13,6 +13,7 @@
   import StorageUsage from "../components/StorageUsage.svelte";
   import { preview } from "../lib/bridge";
   import SettingsAccent from "../components/SettingsAccent.svelte";
+  import SubtitleSettingRow from "../components/SubtitleSettingRow.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import UpdateSettings from "../components/UpdateSettings.svelte";
@@ -76,6 +77,7 @@
       {/if}
       <GamepadSettingRow />
       <RadialSettingRow />
+      <SubtitleSettingRow />
       {#if device.gameView || preview}
         <div class="row">
           <span class="t">{t("缩放")}</span>
