@@ -197,8 +197,9 @@ It writes the final stop reason and full guest exit code even on a guest failure
 control snapshots retain `running` until execution stops. Ctrl acceleration uses the shared live key policy for
 eligible delays and stays disabled once a child process has been created.
 `--cdrom` accepts `.iso`, raw `.bin`/`.img`/`.mdf`, `.cue`, `.ccd`, `.mds` and `.nrg` images and reads
-their first data track with the shared ISO9660/Joliet reader. The program directory keeps its path
-when it lies on drive C: and otherwise takes the first unmounted letter from D: onward.
+their first data track with the shared ISO9660/Joliet reader. Programs on drive C: keep their paths.
+External game folders appear under `Games` on the first free drive from D: onward.
+Writes under `Games` go to the original game folder. The drive root is read-only.
 `--program` starts another program on the same drives instead of the EXE (WINE-SES-12): a DOS path
 on a mounted disc, such as its setup, or a host file. Without an EXE it runs on its own, as a
 disc's setup does; `--codepage auto` then reads the program, from its disc when it lies on one. `--install-dir` redirects `C:\Program Files` to the

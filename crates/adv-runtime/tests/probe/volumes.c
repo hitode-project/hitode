@@ -43,6 +43,9 @@ int main(void)
         return 0;
     }
     if (GetFileAttributesA("reset.signal") != INVALID_FILE_ATTRIBUTES) {
+        HANDLE save = open_read(L"save.dat");
+        check("game_save", ReadFile(save, bytes, 4, &count, NULL) && count == 4 && !memcmp(bytes, "save", 4));
+        CloseHandle(save);
         WCHAR device[MAX_PATH];
         check("reset_namespace", !(GetLogicalDrives() & (1 << 6)) &&
               QueryDosDeviceW(L"D:", device, MAX_PATH) &&
@@ -53,7 +56,15 @@ int main(void)
     }
     WCHAR path[MAX_PATH], label[64], filesystem[32]; DWORD serial, max_name, flags;
     GetCurrentDirectoryW(MAX_PATH, path);
-    check("game_drive", path[0] == 'E' && path[1] == ':');
+    check("game_drive", !lstrcmpiW(path, L"E:\\Games")); /* privacy: allow authored guest path */
+    HANDLE game = open_read(L"volumes.exe");
+    check("game_name", GetFinalPathNameByHandleW(game, path, MAX_PATH, 0) &&
+          !lstrcmpiW(path, L"\\\\?\\E:\\Games\\volumes.exe")); /* privacy: allow authored guest path */
+    CloseHandle(game);
+    HANDLE save = CreateFileW(L"save.dat", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    check("game_write", save != INVALID_HANDLE_VALUE && WriteFile(save, "save", 4, &count, NULL) && count == 4);
+    CloseHandle(save);
+    check("game_parent_readonly", CreateFileW(L"E:\\root.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL) == INVALID_HANDLE_VALUE); /* privacy: allow authored guest path */
     check("drive_types", GetDriveTypeW(DISC(L"")) == DRIVE_CDROM && GetDriveTypeW(DISC2(L"")) == DRIVE_CDROM);
     check("drives", (GetLogicalDrives() & ((1 << 3) | (1 << 4) | (1 << 6))) == ((1 << 3) | (1 << 4) | (1 << 6)));
     check("volume", GetVolumeInformationW(DISC(L""), label, 64, &serial, &max_name, &flags, filesystem, 32) &&
