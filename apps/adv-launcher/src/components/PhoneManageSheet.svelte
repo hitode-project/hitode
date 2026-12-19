@@ -46,7 +46,10 @@
     if (removing) return true;
     if (metadata) metadata = false;
     else if (editing) editing = false;
-    else if (view === "confirm") view = "menu";
+    else if (view === "confirm") {
+      view = "menu";
+      sheet?.focus({ preventScroll: true });
+    }
     else onclose();
     return true;
   }
@@ -79,11 +82,13 @@
 
   let sheet = $state<HTMLElement>();
   $effect(() => {
-    sheet?.focus();
+    // Closing a nested editor removes the focused input. Put Escape and
+    // keyboard navigation back on the underlying sheet.
+    if (!editing && !metadata) sheet?.focus({ preventScroll: true });
   });
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !e.isComposing && !editing && !metadata) {
       e.preventDefault();
       back();
     }
@@ -152,7 +157,7 @@
             <span>{t("报告问题…")}</span>
           </button>
           <div class="sep" role="separator"></div>
-          <button class="si danger" role="menuitem" onclick={() => (view = "confirm")}>
+          <button class="si danger" role="menuitem" onclick={() => { view = "confirm"; sheet?.focus({ preventScroll: true }); }}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.3 4.5V3h3.4v1.5M4 4.5l.6 8.6a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9L12 4.5"></path></svg>
             <span>{t("从游戏库移除")}</span>
           </button>

@@ -7,12 +7,14 @@
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
 
-  let { game, phone = false, children }: { game: Game; phone?: boolean; children: Snippet } = $props();
+  let { game, phone = false, variant = "row", children }: {
+    game: Game; phone?: boolean; variant?: "row" | "immersive" | "collage"; children: Snippet;
+  } = $props();
   const blocked = $derived(permissionBlocked(game));
   const iconSize = $derived(phone ? 18 : 16);
 </script>
 
-{#if game.offline || blocked}
+{#if variant !== "collage" && (game.offline || blocked)}
   <div class="notice" class:phone role="status" style="margin-top: 22px">
     <Icon name={blocked ? "shield" : game.offline === "disk" ? "disk" : "folder-question"} />
     <div style="min-width: 0">
@@ -24,7 +26,7 @@
   </div>
 {/if}
 
-<div class="game-actions" class:phone class:tight={game.offline || blocked}>
+<div class="game-actions" class:immersive={variant === "immersive"} class:collage={variant === "collage"} class:phone class:tight={game.offline || blocked}>
   {#if blocked}
     <button class="primary" data-pad-default disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
       <span>{t("去授权")}</span>
@@ -46,6 +48,12 @@
       <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
     </button>
   {/if}
+  {#if variant === "immersive"}
+    <button class="ghost saves" aria-label={t("存档")}
+      onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
+      <Icon name="disk" /><span>{t("存档")}</span>
+    </button>
+  {/if}
   <button
     class="ghost fav"
     class:on={game.favorite}
@@ -55,14 +63,16 @@
     onclick={() => void library.toggleFavorite(game.id)}
   >
     <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
+    {#if variant === "immersive"}<span>{t("收藏")}</span>{/if}
   </button>
   <button
-    class="ghost"
+    class="ghost settings"
     aria-label={t("此游戏的设置")}
     title={t("此游戏的设置")}
     onclick={() => { library.focus = game.id; nav.go({ name: "game-settings", gameId: game.id }); }}
   >
     <Icon name="sliders" size={iconSize} />
+    {#if variant === "immersive"}<span>{t("此游戏的设置")}</span>{/if}
   </button>
   {@render children()}
 </div>

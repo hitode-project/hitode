@@ -52,7 +52,7 @@
 :root[data-theme="dark"][data-accent="graphite"] { --swatch: #dcdcdf; --on-accent: #17171a; }
 
 /* Keep --bg a solid color for controls and overlays. Only the shell paints the canvas. */
-:root[data-layout="floating"] {
+:root:is([data-layout="floating"], [data-layout="immersive"], [data-layout="collage"]) {
   --cover-radius: 20px;
   --nav-inset: 7px;
   --nav-radius: 24px;
@@ -121,3 +121,9 @@
     --glass-blur: none;
   }
 }
+
+:root:is([data-layout="immersive"], [data-layout="collage"]) {
+  --canvas: var(--bg-blended);
+  --cover-radius: 14px;
+}
+:root[data-layout="collage"] { --panel-radius: 26px; }

@@ -37,6 +37,9 @@
   import SaveSync from "./pages/SaveSync.svelte";
   import Scan from "./pages/Scan.svelte";
   import ScreenshotStorage from "./pages/ScreenshotStorage.svelte";
+  import GalleryLibrary from "./pages/GalleryLibrary.svelte";
+  import SettingsAppearance from "./components/SettingsAppearance.svelte";
+  import Subpage from "./components/Subpage.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
@@ -78,7 +81,8 @@
    */
   const flow = $derived(route.name === "launch" || route.name === "report" || route.name === "scan" || route.name === "import");
   const phonePage = $derived(device.phone || (device.touch && flow));
-  const sidebar = $derived(!device.phone && !fullscreen);
+  const gallery = $derived(route.name === "library" && appearance.gallery);
+  const sidebar = $derived(!device.phone && !fullscreen && !gallery);
 
   $effect(() => {
     const root = document.documentElement;
@@ -147,13 +151,19 @@
       class="content"
       class:page={sidebar}
       class:column={phonePage && !device.phone && route.name !== "launch"}
-      class:inset={device.touch && !phonePage}
+      class:inset={device.touch && !phonePage && !gallery}
     >
       {#if !phonePage}<JitBanner />{/if}
       {#if !phonePage && route.name === "library"}<UpdateNotice /><AndroidStorageBanner />{/if}
       {#if route.name === "library"}
         {@const view = untrack(() => new LibraryView())}
-        {#if phonePage}<PhoneLibrary {view} filter={route.filter} />{:else}<Library {view} filter={route.filter} />{/if}
+        {#if gallery}
+          <GalleryLibrary {view} filter={route.filter} />
+        {:else if phonePage}
+          <PhoneLibrary {view} filter={route.filter} />
+        {:else}
+          <Library {view} filter={route.filter} />
+        {/if}
       {:else if route.name === "install"}
         {#key route.gameId}
           {#if phonePage}<PhoneInstall gameId={route.gameId} />{:else}<Install gameId={route.gameId} />{/if}
@@ -166,6 +176,8 @@
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "settings"}
         <Settings />
+      {:else if route.name === "appearance"}
+        <Subpage title={t("外观")}><SettingsAppearance phone={device.phone} /></Subpage>
       {:else if route.name === "gamepad"}
         <Gamepad />
       {:else if route.name === "radial"}

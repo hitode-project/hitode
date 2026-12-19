@@ -11,6 +11,13 @@ test("Float is the first style and the default for missing or unknown preference
 test("saved style ids keep their original layouts", () => {
   assert.equal(resolveSkin("columns").layout, "split");
   assert.equal(resolveSkin("float").layout, "floating");
+  for (const id of ["immersive", "collage"]) {
+    const skin = resolveSkin(id);
+    assert.equal(skin.layout, id);
+    assert.equal(skin.menu, "cards");
+    assert.equal(skin.panels, "cards");
+    assert.equal(skinAttributes(skin, "warm").backdrop, "none");
+  }
 });
 
 test("every registered skin has a unique id and consistent grid spacing", () => {

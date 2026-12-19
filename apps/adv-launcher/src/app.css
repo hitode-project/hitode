@@ -1,5 +1,5 @@
 /* The desktop rail and phone dock share the same inset and corner centers. */
-:root[data-layout="floating"] .nav-capsule {
+:root .nav-capsule {
   box-sizing: border-box;
   display: flex;
   padding: var(--nav-inset);
@@ -23,11 +23,11 @@
   line-height: 1.2;
   overflow-wrap: anywhere;
 }
-:root[data-layout="floating"] .nav.on {
+:root .nav-capsule .nav.on {
   background: var(--accent-fill);
   color: var(--on-accent);
 }
-:root[data-layout="floating"] .nav.on .n { color: inherit; }
+:root .nav-capsule .nav.on .n { color: inherit; }
 /* Shared surfaces for library details, statistics and settings. */
 .cover-wash {
   --tint: oklch(.89 .06 var(--cover-hue, var(--hue)));

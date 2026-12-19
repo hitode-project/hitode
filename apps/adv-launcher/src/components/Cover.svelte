@@ -13,11 +13,12 @@
     style?: string;
     measure?: (url: string, ratio: number) => void;
     hero?: boolean;
+    onart?: ((image: HTMLImageElement | undefined) => void) | undefined;
     blend?: boolean;
     ontint?: ((hue: number | undefined) => void) | undefined;
   }
 
-  let { game, children, style = "", measure, ontint, hero = false, blend = false }: Props = $props();
+  let { game, children, style = "", measure, ontint, onart, hero = false, blend = false }: Props = $props();
 
   let loaded = $state<{ url: string; ratio: number; image: HTMLImageElement }>();
   // Hold the old dimensions until the incoming image has a natural size.
@@ -29,6 +30,10 @@
   const hue = $derived(loaded && loaded.url === game.coverUrl && !hidden &&
     (ontint || (measure && appearance.floatingLibrary)) ? coverHue(loaded.image) : undefined);
   $effect(() => ontint?.(hue));
+  $effect(() => {
+    if (!game.coverUrl || hidden) onart?.(undefined);
+    else if (loaded?.url === game.coverUrl) onart?.(loaded.image);
+  });
 </script>
 
 {#snippet photo(url: string)}
@@ -38,13 +43,14 @@
       const img = event.currentTarget;
       if (!(img instanceof HTMLImageElement) || !img.naturalHeight || url !== game.coverUrl) return;
       const aspect = img.naturalWidth / img.naturalHeight;
-      if (hero || measure || ontint) loaded = { url, ratio: aspect, image: img };
+      if (hero || measure || ontint || onart) loaded = { url, ratio: aspect, image: img };
       measure?.(url, aspect);
     }}
     onerror={(event) => {
       if (event.currentTarget instanceof HTMLImageElement) event.currentTarget.hidden = true;
       if (url !== game.coverUrl) return;
-      if (blend) loaded = undefined;
+      if (blend || onart) loaded = undefined;
+      onart?.(undefined);
       measure?.(url, 0);
     }}
   />

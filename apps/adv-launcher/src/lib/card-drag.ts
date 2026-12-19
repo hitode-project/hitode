@@ -5,6 +5,12 @@ import { REFLOW, gridViewport, measure, play } from "./reflow";
 
 /** The same cell geometry drives focus and rearrangement, even during a reflow. */
 function slotsFor(grid: HTMLElement, moving?: number) {
+  if (grid.hasAttribute("data-stickers")) {
+    return Array.from(grid.children, el => {
+      const card = el as HTMLElement;
+      return { row: Number(card.dataset.row), column: card.offsetLeft, span: card.offsetWidth };
+    });
+  }
   const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
   return coverSlots([...grid.children].map((card) => card.hasAttribute("data-wide")), columns, moving);
 }
@@ -51,6 +57,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
   let press: { pointer: number; card: HTMLElement; x: number; y: number; touch: boolean; timer: ReturnType<typeof setTimeout> | null; lifted: boolean } | null = null;
   let drag: {
     pointer: number; card: HTMLElement; id: string; start: string; ids: string[]; slots: { x: number; y: number }[];
+    center?: { x: number; y: number };
     grab: { x: number; y: number }; stick: number; x: number; y: number; frame: number;
   } | null = null;
   let swallowClick = false;
@@ -122,9 +129,14 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     const cards = [...grid.children] as HTMLElement[];
     const box = grid.getBoundingClientRect();
     const style = getComputedStyle(grid);
-    const stepX = parseFloat(style.gridTemplateColumns) + parseFloat(style.columnGap);
+    const stickers = grid.hasAttribute("data-stickers");
+    const stepX = stickers ? card.offsetWidth : parseFloat(style.gridTemplateColumns) + parseFloat(style.columnGap);
     const stepY = card.offsetHeight + parseFloat(style.rowGap);
-    const slots = slotsFor(grid, cards.indexOf(card)).map(({ column, row }) => ({
+    // A wide sticker and a narrow one can share a row but have very
+    // different top edges. Compare their centers in the original layout.
+    const slots = stickers ? cards.map(c => ({
+      x: c.offsetLeft + c.offsetWidth / 2, y: c.offsetTop + c.offsetHeight / 2,
+    })) : slotsFor(grid, cards.indexOf(card)).map(({ column, row }) => ({
       x: column * stepX, y: row * stepY,
     }));
     drag = {
@@ -132,6 +144,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
       ids: cards.map((c) => c.dataset.id!),
       start: cards.map((c) => c.dataset.id!).join(),
       slots,
+      ...(stickers ? { center: { x: card.offsetWidth / 2, y: card.offsetHeight / 2 } } : {}),
       grab: { x: press!.x - box.left - card.offsetLeft, y: press!.y - box.top - card.offsetTop },
       stick: stepX * STICK,
       x: event.clientX, y: event.clientY, frame: 0,
@@ -142,6 +155,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     for (const running of card.getAnimations({ subtree: true })) if (running.id === REFLOW) running.cancel();
     card.classList.add("dragging");
     grid.classList.add("arranging");
+    if (stickers) options.onpreview(drag.ids);
     drag.frame = requestAnimationFrame(frame);
   }
 
@@ -156,7 +170,9 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     const y = drag.y - box.top - drag.grab.y;
     // The nearest slot, with the current one favoured, so a card held on
     // the line between two slots does not make its neighbours flip back and forth.
-    const distance = (i: number) => Math.hypot(drag!.slots[i]!.x - x, drag!.slots[i]!.y - y);
+    const cx = x + (drag.center?.x ?? 0);
+    const cy = y + (drag.center?.y ?? 0);
+    const distance = (i: number) => Math.hypot(drag!.slots[i]!.x - cx, drag!.slots[i]!.y - cy);
     let index = drag.ids.indexOf(drag.id);
     let best = distance(index) - drag.stick;
     drag.slots.forEach((_, i) => {
@@ -168,9 +184,17 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
       drag.ids = moveTo(drag.ids, drag.id, index);
       options.onpreview(drag.ids);
       const card = drag.card;
-      void tick().then(() => play(grid, before, { skip: card }));
+      void tick().then(() => {
+        // A sticker row can rewrap on insertion. Re-anchor in the same
+        // paint as its neighbours instead of jumping for one frame.
+        if (drag?.center && drag.card === card)
+          card.style.translate = `${x - card.offsetLeft}px ${y - card.offsetTop}px`;
+        play(grid, before, { skip: card });
+      });
     }
-    const slot = drag.slots[drag.ids.indexOf(drag.id)]!;
+    const slot = drag.center
+      ? { x: drag.card.offsetLeft, y: drag.card.offsetTop }
+      : drag.slots[drag.ids.indexOf(drag.id)]!;
     drag.card.style.translate = `${x - slot.x}px ${y - slot.y}px`;
     drag.frame = requestAnimationFrame(frame);
   }

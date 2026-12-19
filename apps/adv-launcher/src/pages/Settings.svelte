@@ -13,7 +13,7 @@
   import StorageUsage from "../components/StorageUsage.svelte";
   import { preview } from "../lib/bridge";
   import SectionPage from "../components/SectionPage.svelte";
-  import SettingsAppearance from "../components/SettingsAppearance.svelte";
+  import Icon from "../components/Icon.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import UpdateSettings from "../components/UpdateSettings.svelte";
@@ -22,7 +22,7 @@
   import { jit } from "../lib/jit.svelte";
   import { reportContents } from "../lib/fake-settings";
   import { nav } from "../lib/nav.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
 
   let contentsOpen = $state(false);
@@ -96,7 +96,10 @@
   <div class="stack">
     <section class="sec" aria-labelledby="g-look">
       <h2 id="g-look">{t("外观")}</h2>
-      <SettingsAppearance {phone} />
+      <button class="look" aria-label={t("外观")} onclick={() => nav.go({ name: "appearance" })}>
+        <span class="swatch"></span>{t("界面风格")}
+        <span class="style-name">{t(appearance.skin.label)}</span><Icon name="chevron-right" />
+      </button>
     </section>
 
     {#if phone}{@render playback()}{/if}
@@ -219,6 +222,14 @@
 </SectionPage>
 
 <style>
+  .look {
+    all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center;
+    gap: 10px; width: 100%; min-height: 48px; font-size: 15px; border-radius: 10px;
+  }
+  .look:focus-visible { outline: 2px solid var(--accent); }
+  .look:hover { color: var(--accent); }
+  .swatch { width: 21px; height: 21px; background: var(--accent-fill); border-radius: 50%; }
+  .style-name { margin-left: auto; color: var(--fg2); }
   .sec h2 {
     margin: 0 0 4px;
     font-size: 12px;

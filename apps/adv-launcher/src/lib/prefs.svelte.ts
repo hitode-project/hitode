@@ -1,5 +1,5 @@
 /** Persisted launcher-wide preferences. */
-import { DEFAULT_SKIN, resolveSkin, type SkinId, type Backdrop } from "./skins";
+import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
 import type { LibrarySort } from "./arrange";
 
 export type Theme = "system" | "light" | "dark";
@@ -16,6 +16,9 @@ export type TouchMode = "direct" | "trackpad";
 export interface Prefs {
   skin: SkinId;
   backdrop: Backdrop;
+  immersiveBackground: ImmersiveBackground;
+  tidyCollage: boolean;
+  stickerScale: number;
   theme: Theme;
   volume: number;
   muted: boolean;
@@ -66,6 +69,9 @@ const KEY = "adv-launcher.prefs";
 const defaults: Prefs = {
   skin: DEFAULT_SKIN.id,
   backdrop: "blended",
+  immersiveBackground: "beam",
+  tidyCollage: false,
+  stickerScale: 1,
   theme: "system",
   volume: 70,
   muted: false,
@@ -112,6 +118,8 @@ function load(): Prefs {
       }
       delete saved.showCardTitles;
       const values = { ...defaults, ...saved };
+      if (!Number.isFinite(values.stickerScale) || values.stickerScale < .65 || values.stickerScale > 1.55)
+        values.stickerScale = defaults.stickerScale;
       // Older profiles stored Columns even when the player never chose a style.
       // Start them on Float once, then honor any subsequent choice.
       if (skinVersion === undefined) {
@@ -130,6 +138,7 @@ export const prefs = $state<Prefs>(load());
 
 export const appearance = {
   get skin() { return resolveSkin(prefs.skin); },
+  get gallery() { return this.skin.layout === "immersive" || this.skin.layout === "collage"; },
   get floatingLibrary() { return this.skin.layout === "floating"; },
   get cardPanels() { return this.skin.panels === "cards"; },
   get cardMenu() { return this.skin.menu === "cards"; },

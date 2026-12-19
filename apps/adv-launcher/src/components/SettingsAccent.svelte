@@ -1,12 +1,15 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { prefs, type Accent } from "../lib/prefs.svelte";
   import { ACCENTS, setPref } from "../lib/settings-form.svelte";
 
-  let { touch = false }: { touch?: boolean } = $props();
+  let { touch = false, preview }: {
+    touch?: boolean;
+    preview?: (accent: Accent) => string | undefined;
+  } = $props();
 </script>
 
-<div class="swatches" class:touch role="group" aria-label={t("强调色")}>
+<div class="swatches" class:touch={touch && !preview} class:scenes={!!preview} role="group" aria-label={t("强调色")}>
   {#each ACCENTS as a (a.value)}
     <button
       data-accent={a.value}
@@ -15,7 +18,7 @@
       aria-pressed={prefs.accent === a.value}
       onclick={() => setPref("accent", a.value)}
     >
-      <span></span>
+      <span style:background-image={preview?.(a.value)}></span>
     </button>
   {/each}
 </div>
@@ -58,4 +61,44 @@
   :global([data-panels="cards"]) .swatches:not(.touch) button span { width: 30px; height: 30px; }
   :global([data-panels="cards"]) .touch button { height: 50px; }
   :global([data-panels="cards"]) .touch button span { width: 38px; height: 38px; }
+  :global(:root) .swatches.scenes {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: clamp(9px, 1.2vw, 14px);
+    width: 100%;
+  }
+  :global(:root) .swatches.scenes button {
+    height: clamp(44px, min(16vw, 15vh), 72px);
+    justify-items: stretch;
+    align-content: stretch;
+  }
+  :global(:root) .swatches.scenes button span {
+    box-sizing: border-box;
+    width: 100%;
+    height: 100%;
+    border: 3px solid var(--surface);
+    border-radius: 14px;
+    background-size: cover;
+    background-position: center;
+    position: relative;
+    box-shadow: 0 1px 3px #15253a26, 0 5px 12px #15253a18;
+  }
+  .scenes button span::after {
+    content: "";
+    position: absolute;
+    right: 5px;
+    bottom: 5px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--swatch);
+    box-shadow: 0 0 0 2px var(--surface);
+  }
+  .scenes button[aria-pressed=true] span { outline: 3px solid var(--swatch); outline-offset: 0; }
+  @media (prefers-reduced-motion:no-preference) {
+    .scenes span {transition: transform .25s cubic-bezier(.2,1.5,.4,1);}
+    @media (hover:hover) {
+      .scenes button:hover span {transform: translateY(-2px);}
+    }
+    .scenes button:active span {transform: scale(.95);}
+  }
 </style>

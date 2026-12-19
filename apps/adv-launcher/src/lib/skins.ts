@@ -2,7 +2,7 @@
 export interface Skin {
   readonly id: string;
   readonly label: string;
-  readonly layout: "split" | "floating";
+  readonly layout: "split" | "floating" | "immersive" | "collage";
   readonly panels: "plain" | "cards";
   readonly menu: "list" | "cards";
   readonly gridGap: number;
@@ -20,10 +20,23 @@ const floating = {
   gridGap: 26, phoneGap: 12, backdrops: true,
 } as const satisfies Skin;
 
-// A new style may spread a preset and override only the fields it changes.
-export const SKINS = [floating, columns] as const satisfies readonly Skin[];
+// Gallery layouts own the full library canvas and share secondary surfaces.
+const immersive = {
+  ...floating, id: "immersive", label: "沉浸", layout: "immersive", backdrops: false,
+  gridGap: 20,
+} as const satisfies Skin;
+
+const collage = {
+  ...immersive, id: "collage", label: "拼贴", layout: "collage",
+} as const satisfies Skin;
+
+export const SKINS = [floating, columns, immersive, collage] as const satisfies readonly Skin[];
 export const DEFAULT_SKIN = SKINS[0];
 export type SkinId = (typeof SKINS)[number]["id"];
+export const IMMERSIVE_BACKGROUNDS = [
+  ["solid", "纯色"], ["light", "光"], ["beam", "斜光"], ["type", "字"],
+] as const;
+export type ImmersiveBackground = (typeof IMMERSIVE_BACKGROUNDS)[number][0];
 export const BACKDROPS = [
   ["solid", "纯色"], ["tonal", "同色"], ["blended", "邻色"], ["warm", "冷暖"],
 ] as const;

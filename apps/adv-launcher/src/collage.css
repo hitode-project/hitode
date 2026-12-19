@@ -1,0 +1,176 @@
+/* Scene colors stay inside the collage library. */
+:root[data-accent="pink"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #ffe3ec;
+  --frame: #ffffff;
+  --ring: #bb4080;
+  --bar: #bb4080;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #ffe0ec;
+}
+
+:root[data-accent="pink"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #191c3d;
+  --frame: #d8cbdc;
+  --ring: #ef9ec2;
+  --bar: #bb4080;
+  --on-bar: #ffffff;
+  --surface: #37315c;
+  --surface-fg: #f3eff6;
+  --header: #1b1d3f;
+}
+
+:root[data-accent="sky"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #a9defa;
+  --frame: #ffffff;
+  --ring: #0075ae;
+  --bar: #0075ae;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #cdefff;
+}
+
+:root[data-accent="sky"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #0f1a42;
+  --frame: #bccbe8;
+  --ring: #89c3e9;
+  --bar: #0075ae;
+  --on-bar: #ffffff;
+  --surface: #243666;
+  --surface-fg: #f3eff6;
+  --header: #122050;
+}
+
+:root[data-accent="teal"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #c3f0ea;
+  --frame: #ffffff;
+  --ring: #067b77;
+  --bar: #067b77;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #ccf3ef;
+}
+
+:root[data-accent="teal"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #0a222e;
+  --frame: #bcd6d6;
+  --ring: #91c7c2;
+  --bar: #067b77;
+  --on-bar: #ffffff;
+  --surface: #1b4552;
+  --surface-fg: #f3eff6;
+  --header: #0d2834;
+}
+
+:root[data-accent="green"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #d2efd6;
+  --frame: #ffffff;
+  --ring: #2d7556;
+  --bar: #2d7556;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #d5f2e1;
+}
+
+:root[data-accent="green"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #0e211c;
+  --frame: #c3d6c8;
+  --ring: #9ac7ac;
+  --bar: #2d7556;
+  --on-bar: #ffffff;
+  --surface: #23493a;
+  --surface-fg: #f3eff6;
+  --header: #11271f;
+}
+
+:root[data-accent="amber"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #ffe6c4;
+  --frame: #ffffff;
+  --ring: #a25e11;
+  --bar: #a25e11;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #fce5ce;
+}
+
+:root[data-accent="amber"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #181a30;
+  --frame: #dccab5;
+  --ring: #deb089;
+  --bar: #a25e11;
+  --on-bar: #ffffff;
+  --surface: #45354a;
+  --surface-fg: #f3eff6;
+  --header: #1c1d33;
+}
+
+:root[data-accent="violet"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #e1dafb;
+  --frame: #ffffff;
+  --ring: #7c5bc5;
+  --bar: #7c5bc5;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #ebe5ff;
+}
+
+:root[data-accent="violet"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #171634;
+  --frame: #cbc2e8;
+  --ring: #bfaef4;
+  --bar: #7c5bc5;
+  --on-bar: #ffffff;
+  --surface: #372b6a;
+  --surface-fg: #f3eff6;
+  --header: #191738;
+}
+
+:root[data-accent="blue"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #cfe0f7;
+  --frame: #ffffff;
+  --ring: #3767d6;
+  --bar: #3767d6;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #d4ecff;
+}
+
+:root[data-accent="blue"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #0f1936;
+  --frame: #bfcbe7;
+  --ring: #98baff;
+  --bar: #3767d6;
+  --on-bar: #ffffff;
+  --surface: #2b4072;
+  --surface-fg: #f3eff6;
+  --header: #141e3e;
+}
+
+:root[data-accent="graphite"][data-theme="light"] .gallery-page.collage {
+  --sky-top: #e7e7eb;
+  --frame: #ffffff;
+  --ring: #3f3f44;
+  --bar: #3f3f44;
+  --on-bar: #ffffff;
+  --surface: #ffffff;
+  --surface-fg: #26262e;
+  --header: #e8eaed;
+}
+
+:root[data-accent="graphite"][data-theme="dark"] .gallery-page.collage {
+  --sky-top: #222228;
+  --frame: #cfccd8;
+  --ring: #dcdcdf;
+  --bar: #4b4b55;
+  --on-bar: #ffffff;
+  --surface: #3a3a44;
+  --surface-fg: #f3eff6;
+  --header: #26262d;
+}

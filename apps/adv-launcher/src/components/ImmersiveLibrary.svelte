@@ -1,0 +1,676 @@
+<script lang="ts">
+  import { tick, untrack } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
+  import { cubicInOut } from "svelte/easing";
+  import { fade, fly } from "svelte/transition";
+  import { imagePalette } from "../lib/cover-hue";
+  import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
+  import { t } from "../lib/i18n.svelte";
+  import { library } from "../lib/library.svelte";
+  import { prefs } from "../lib/prefs.svelte";
+  import { spatialNav } from "../lib/spatial-nav.svelte";
+  import type { Game } from "../lib/types";
+  import Cover from "./Cover.svelte";
+  import DetailCover from "./DetailCover.svelte";
+  import GameActions from "./GameActions.svelte";
+  import Icon from "./Icon.svelte";
+
+  let {
+    game,
+    items,
+    pick,
+    browse,
+    more,
+    inspect,
+    paused,
+  }: {
+    game: Game;
+    items: Game[];
+    pick: (game: Game) => void;
+    browse: () => void;
+    more: (game: Game) => void;
+    inspect: () => void;
+    paused: boolean;
+  } = $props();
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
+  const background = $derived(prefs.immersiveBackground);
+  const index = $derived(items.findIndex((item) => item.id === game.id));
+  let strip = $state<HTMLElement>();
+  let actions = $state<HTMLElement>();
+  let direction = $state(1);
+  let art = $state<HTMLImageElement>();
+  let duration = $state(0);
+  let palette = $state<ReturnType<typeof imagePalette>>();
+  const hue = $derived(palette?.hue ?? "var(--hue)");
+  const dark = $derived(!!palette?.dark);
+  const gradient = $derived.by(() => {
+    if (background === "solid" || !palette) {
+      const top = dark ? ".32" : ".79",
+        base = dark ? ".24" : ".92";
+      return `linear-gradient(oklch(${top} .09 ${hue}), oklch(${base} .045 ${hue}))`;
+    }
+    const at = [6, 50, 96];
+    return [0, 2, 8, 6, 5, 3, 1, 7]
+      .map(
+        (i) =>
+          `radial-gradient(52% 70% at ${at[i % 3]}% ${at[Math.floor(i / 3)]}%, ${palette!.colors[i]}, transparent)`,
+      )
+      .concat(palette.colors[4]!)
+      .join(",");
+  });
+  const beams = [
+    [
+      [46, 24],
+      [74, 4],
+      [95, 29],
+    ],
+    [
+      [40, 6],
+      [52, 32],
+      [102, 18],
+    ],
+    [
+      [50, 10],
+      [64, 3],
+      [80, 32],
+    ],
+    [
+      [36, 22],
+      [70, 22],
+      [96, 3],
+    ],
+  ] as const;
+  let painted = $state({ id: "", title: "" });
+  const rays = $derived(beams[Array.from(painted.id).reduce((v, c) => (v * 31 + c.charCodeAt(0)) >>> 0, 7) % 4]!);
+  function loaded(image: HTMLImageElement | undefined, id: string) {
+    if (game.id !== id) return;
+    art = image;
+    const next = image && imagePalette(image);
+    const prev = untrack(() => palette);
+    const angle = Math.abs((next?.hue ?? 0) - (prev?.hue ?? 0));
+    duration =
+      !prev || reduced.current ? 0 : 560 + (prev.dark !== next?.dark ? 400 : Math.min(angle, 360 - angle) * 2);
+    painted = { id, title: game.title };
+    palette = next;
+  }
+  let w = $state(0),
+    h = $state(0);
+  const coverWidth = $derived.by(() => {
+    const ratio = art ? art.naturalWidth / art.naturalHeight : 5 / 7;
+    return Math.min(
+      w,
+      h * ratio,
+      520,
+      496 * ratio,
+      Math.sqrt(Math.min(165000, w * h * 0.6) * ratio),
+      (art?.naturalWidth ?? 520) * 1.06,
+    );
+  });
+  function step(delta: number) {
+    if (items.length < 2) return;
+    direction = delta;
+    pick(items[(index + delta + items.length) % items.length]!);
+  }
+  $effect(() => {
+    if (paused) return;
+    return spatialNav.onTab((delta) => {
+      step(delta);
+      return true;
+    });
+  });
+  $effect(() => {
+    const id = game.id;
+    void tick().then(() => {
+      if (!strip || game.id !== id) return;
+      const tile = strip.querySelector<HTMLElement>("[aria-pressed=true]");
+      if (tile)
+        strip.scrollTo({
+          left: tile.offsetLeft - (strip.clientWidth - tile.offsetWidth) / 2,
+          behavior: reduced.current ? "instant" : "smooth",
+        });
+    });
+  });
+  function key(event: KeyboardEvent) {
+    if (
+      paused ||
+      event.defaultPrevented ||
+      event.altKey ||
+      event.metaKey ||
+      event.ctrlKey ||
+      document.querySelector(".add-game .options, [role=dialog]")
+    )
+      return;
+    const choices = Array.from(actions?.querySelectorAll<HTMLButtonElement>("button") ?? []).filter(
+      (el) => el.offsetWidth,
+    );
+    choices.sort((a, b) => Number(getComputedStyle(a).order) - Number(getComputedStyle(b).order));
+    const active = choices.findIndex((el) => el === document.activeElement);
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") step(event.key === "ArrowLeft" ? -1 : 1);
+    else if (event.key === "ArrowUp" && active <= 0) browse();
+    else if (event.key === "ArrowDown" || event.key === "ArrowUp")
+      choices[Math.min(choices.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))]?.focus();
+    else if (event.key === "Enter" && document.activeElement === document.body && !event.repeat) choices[0]?.click();
+    else return;
+    event.preventDefault();
+  }
+  function swipe(node: HTMLElement) {
+    let origin: { id: number; x: number; y: number } | undefined;
+    const down = (e: PointerEvent) => {
+      if (e.isPrimary && !e.button) origin = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    };
+    const up = (e: PointerEvent) => {
+      if (!origin || e.pointerId !== origin.id) return;
+      const dx = e.clientX - origin.x,
+        dy = e.clientY - origin.y;
+      origin = undefined;
+      if (Math.abs(dx) <= Math.max(50, Math.abs(dy))) return;
+      step(dx < 0 ? 1 : -1);
+      const skip = (e: MouseEvent) => e.stopImmediatePropagation();
+      node.addEventListener("click", skip, { once: true, capture: true });
+      setTimeout(() => node.removeEventListener("click", skip, true), 300);
+    };
+    node.addEventListener("pointerdown", down);
+    window.addEventListener("pointerup", up);
+    return {
+      destroy() {
+        node.removeEventListener("pointerdown", down);
+        window.removeEventListener("pointerup", up);
+      },
+    };
+  }
+</script>
+
+<svelte:window onkeydown={key} />
+<div class="immersed" class:dark style:--ink-hue={hue} style:--duration={duration + "ms"}>
+  <div class="sky" aria-hidden="true">
+    {#key painted.id}
+      <div class="wash" class:solid={background === "solid"} out:fade={{ duration, easing: cubicInOut }}>
+        <div class="colors" style:background={gradient}></div>
+        {#if background === "beam"}
+          <div
+            class="beams"
+            class:reverse={palette?.fromLeft}
+            style:opacity={dark ? 0.13 : palette?.gray ? 0.62 : 0.46}
+          >
+            {#each rays as ray, i}<i
+                style:left={ray[0] + "%"}
+                style:width={ray[1] + "%"}
+                style:--distance={54 + i * 44 + "px"}
+                style:animation-delay={-i * 4 + "s,0s"}
+                style:animation-duration={13 + i * 5 + "s," + (duration + 260 + i * 160) + "ms"}
+              ></i>{/each}
+          </div>
+        {:else if background === "type"}
+          <div class="type">{painted.title}　{painted.title}　{painted.title}　{painted.title}　</div>
+        {/if}
+      </div>
+    {/key}
+  </div>
+  <div class="stage" use:swipe>
+    <div class="artbox" bind:clientWidth={w} bind:clientHeight={h}>
+      {#key game.id}
+        {@const id = game.id}
+        <div
+          class="art"
+          style:width={coverWidth + "px"}
+          in:fly={{ x: direction * 90, duration: reduced.current ? 0 : 380 }}
+          out:fly={{ x: -direction * 46, duration: reduced.current ? 0 : 360 }}
+        >
+          <DetailCover {game} onart={(image) => loaded(image, id)} />
+        </div>
+      {/key}
+      {#if items.length > 1}
+        <button class="prev" aria-label={t("上一款游戏")} onclick={() => step(-1)}
+          ><Icon name="chevron-left" /></button
+        >
+        <button class="next" aria-label={t("下一款游戏")} onclick={() => step(1)}
+          ><Icon name="chevron-right" /></button
+        >
+      {/if}
+    </div>
+    <div class="copy">
+      <button class="title" onclick={inspect} aria-label={t("游戏详情")}>
+        {#key game.id}
+          <span class="words"
+            ><strong lang="ja">{game.title}</strong>
+            <span>{bylineLabel(game.brand, game.year)}</span>
+            <span>{lastPlayedLabel(game.lastPlayed, library.now)} · {playTimeLabel(game.playMinutes)}</span></span
+          >
+        {/key}
+      </button>
+      <div bind:this={actions}>
+        <GameActions {game} variant="immersive">
+          <button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}>
+            <Icon name="more" /><span>{t("更多操作")}</span>
+          </button>
+        </GameActions>
+      </div>
+    </div>
+  </div>
+  <div class="strip" bind:this={strip}>
+    {#each items as item, i (item.id)}
+      <button
+        aria-pressed={item.id === game.id}
+        aria-label={item.title}
+        title={item.title}
+        onclick={() => {
+          direction = i < index ? -1 : 1;
+          pick(item);
+        }}
+      >
+        <Cover game={item} hero />
+      </button>
+    {/each}
+  </div>
+</div>
+
+<style>
+  .immersed {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    --ink: oklch(0.29 0.052 var(--ink-hue));
+    --accent-fill: oklch(0.46 0.145 var(--ink-hue));
+    --on-accent: white;
+    --accent: var(--accent-fill);
+    --fg: var(--ink);
+    --fg2: var(--ink);
+    color: var(--ink);
+    transition: color calc(var(--duration) * 0.26) ease calc(var(--duration) * 0.3);
+  }
+  .dark {
+    --ink: white;
+    --accent-fill: oklch(0.87 0.085 var(--ink-hue));
+    --on-accent: #152337;
+  }
+  .sky,
+  .wash,
+  .beams {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .sky {
+    isolation: isolate;
+  }
+  .colors {
+    position: absolute;
+    inset: -7%;
+  }
+  .words {
+    display: grid;
+    gap: 3px;
+  }
+  .solid .colors {
+    inset: 0;
+  }
+  .wash:not(:last-child) {
+    z-index: 1;
+  }
+  .beams,
+  .type {
+    z-index: 2;
+  }
+  .reverse {
+    transform: scaleX(-1);
+  }
+  .beams i {
+    position: absolute;
+    height: 100%;
+    transform-origin: top;
+    transform: skewX(-32deg);
+    background: linear-gradient(white, #fff4);
+  }
+  .type {
+    position: absolute;
+    top: 9%;
+    font-size: 46vh;
+    font-weight: 900;
+    line-height: 1.35;
+    white-space: pre;
+    color: #fff5;
+  }
+  .dark .type {
+    color: #ffffff16;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .type {
+      animation: roll 90s linear infinite;
+    }
+    .beams i {
+      animation:
+        drift ease-in-out infinite alternate,
+        beam-in cubic-bezier(0.2, 0.7, 0.2, 1) both;
+    }
+    .wash:not(.solid) .colors {
+      animation: light 26s ease-in-out infinite alternate;
+    }
+    .words {
+      animation: words 0.4s cubic-bezier(0.2, 0.8, 0.25, 1) calc(var(--duration) * 0.38) both;
+    }
+    .copy :global(.immersive .primary) {
+      transition:
+        background-color calc(var(--duration) * 0.26) ease calc(var(--duration) * 0.3),
+        color calc(var(--duration) * 0.26) ease calc(var(--duration) * 0.3),
+        filter 0.15s,
+        box-shadow 0.18s,
+        transform 0.18s;
+    }
+    .prev,
+    .next {
+      transition:
+        transform 0.22s,
+        background-color 0.22s;
+    }
+    @media (hover: hover) {
+      .prev:hover {
+        transform: translateX(-3px);
+        background: #ffffffbe;
+      }
+      .next:hover {
+        transform: translateX(3px);
+        background: #ffffffbe;
+      }
+      .strip button:not([aria-pressed="true"]):hover {
+        transform: translateY(-4%);
+      }
+    }
+  }
+  @keyframes roll {
+    to {
+      translate: -50% 0;
+    }
+  }
+  @keyframes drift {
+    from {
+      translate: -9px 0;
+    }
+    to {
+      translate: 11px 0;
+    }
+  }
+  @keyframes light {
+    from {
+      transform: translate(-2.5%, -2%);
+    }
+    to {
+      transform: translate(2.5%, 2%);
+    }
+  }
+  @keyframes words {
+    from {
+      transform: translateY(14px);
+      opacity: 0;
+    }
+  }
+  @keyframes beam-in {
+    from {
+      transform: translateX(var(--distance)) skewX(-32deg);
+    }
+    to {
+      transform: skewX(-32deg);
+    }
+  }
+  .stage {
+    position: relative;
+    z-index: 1;
+    grid-template-rows: minmax(0, 1fr);
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 56% 44%;
+    padding: calc(var(--safe-top) + clamp(66px, 10vh, 94px)) 4% 2vh;
+    align-items: center;
+    touch-action: pan-y;
+    user-select: none;
+  }
+  .artbox {
+    position: relative;
+    display: grid;
+    place-items: center;
+    height: 100%;
+    min-height: 0;
+    margin: 0 12%;
+  }
+  .art {
+    position: absolute;
+    display: grid;
+    place-items: center;
+  }
+  .art :global(.cv.hero) {
+    width: 100%;
+    border-radius: clamp(9px, 1.6vh, 18px);
+    box-shadow: 0 20px 36px -14px #10234670;
+  }
+  button {
+    font: inherit;
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    cursor: pointer;
+  }
+  button:focus-visible {
+    outline: 3px solid var(--ink);
+    outline-offset: 3px;
+  }
+  .prev,
+  .next {
+    position: absolute;
+    top: calc(50% - 22px);
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: #ffffff82;
+    color: #1c283e;
+  }
+  .prev {
+    left: -14%;
+  }
+  .next {
+    right: -14%;
+  }
+  .copy {
+    max-height: 100%;
+    overflow: auto;
+    padding: 8px 10px;
+    box-sizing: border-box;
+    scrollbar-width: none;
+  }
+  .title {
+    display: grid;
+    text-align: left;
+    gap: 3px;
+    font-size: 15px;
+    margin-bottom: 24px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  strong {
+    font-size: clamp(26px, min(3.4vw, 5.6vh), 56px);
+    font-weight: 850;
+    letter-spacing: -0.02em;
+    line-height: 1.12;
+    margin-bottom: 12px;
+    display: -webkit-box;
+    line-clamp: 3;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .copy :global(.game-actions.immersive) {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    width: min(320px, 100%);
+  }
+  .copy :global(.immersive > button) {
+    height: clamp(40px, 6.1vh, 56px);
+    flex: none;
+    width: 100%;
+    display: flex;
+    gap: 15px;
+    align-items: center;
+    justify-content: flex-start;
+    border-radius: 40px;
+    padding: 0 24px;
+    box-sizing: border-box;
+    font-size: 16px;
+    color: inherit;
+    background: transparent;
+  }
+  .copy :global(.immersive .primary) {
+    height: clamp(48px, 7.6vh, 68px);
+    background: var(--accent-fill);
+    color: var(--on-accent);
+    box-shadow:
+      0 0 0 3px white,
+      0 10px 25px -8px #20305055;
+    font-weight: 700;
+    font-size: 18px;
+  }
+  .copy :global(.saves) {
+    order: 1;
+  }
+  .copy :global(.settings) {
+    order: 2;
+  }
+  .copy :global(.fav) {
+    order: 3;
+  }
+  .copy :global(.ghost:last-child) {
+    order: 4;
+  }
+  .copy :global(.ghost:hover),
+  .copy :global(.ghost:focus-visible) {
+    background: #ffffff42;
+  }
+  .strip {
+    z-index: 1;
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: clamp(9px, 1.1vw, 16px);
+    padding: 0 5vw var(--safe-bottom);
+    height: clamp(83px, 19vh, 202px);
+    overflow: auto hidden;
+    scrollbar-width: none;
+    background: linear-gradient(transparent, #ffffff58);
+  }
+  .dark .strip {
+    background: linear-gradient(transparent, #0003);
+  }
+  .strip button {
+    flex: none;
+    height: 62%;
+    opacity: 0.72;
+    transition:
+      transform 0.25s,
+      opacity 0.25s;
+    border-radius: 10px;
+  }
+  .strip :global(.cv.hero) {
+    width: auto;
+    height: 100%;
+    border-radius: 9px;
+  }
+  .strip button:hover {
+    opacity: 1;
+  }
+  .strip button[aria-pressed="true"] {
+    opacity: 1;
+    transform: translateY(-6%) scale(1.06);
+    box-shadow:
+      0 0 0 3px white,
+      0 0 0 7px var(--accent-fill);
+  }
+  @media (max-height: 610px), (max-width: 740px) {
+    .stage {
+      padding: calc(var(--safe-top) + 58px) 3% 6px;
+      grid-template-columns: 49% 51%;
+    }
+    .copy :global(.game-actions.immersive) {
+      flex-direction: row;
+      width: 100%;
+      gap: 7px;
+    }
+    .copy :global(.immersive > button) {
+      height: 44px;
+      width: 44px;
+      justify-content: center;
+      padding: 0;
+      background: #ffffff72;
+      color: #203040;
+    }
+    .copy :global(.immersive .primary) {
+      width: auto;
+      flex: 1;
+      font-size: 15px;
+      background: var(--accent-fill);
+      color: var(--on-accent);
+      gap: 6px;
+    }
+    .copy :global(.ghost span),
+    .copy :global(.immersive > .settings) {
+      display: none;
+    }
+    .title {
+      font-size: 12px;
+      margin-bottom: 12px;
+    }
+    strong {
+      font-size: clamp(22px, 3.5vw, 32px);
+      margin-bottom: 6px;
+    }
+    .prev,
+    .next {
+      width: 36px;
+      height: 36px;
+      top: calc(50% - 18px);
+    }
+    .strip {
+      gap: 10px;
+      height: clamp(68px, 19vh, 126px);
+    }
+  }
+  @media (max-width: 620px) and (orientation: portrait) {
+    .stage {
+      grid-template-columns: 100%;
+      grid-template-rows: minmax(0, 1fr) auto;
+      gap: 14px;
+      padding: calc(var(--safe-top) + 72px) 5% 10px;
+    }
+    .copy {
+      max-height: 32vh;
+    }
+    .title {
+      text-align: center;
+      width: 100%;
+    }
+    strong {
+      font-size: clamp(23px, 6vw, 32px);
+      line-clamp: 2;
+      -webkit-line-clamp: 2;
+    }
+    .strip {
+      height: 14vh;
+    }
+  }
+  @media (max-width: 360px), (min-width: 621px) and (max-width: 700px) {
+    .copy :global(.immersive > button:not(.primary)) {
+      width: 38px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .immersed,
+    .immersed :global(button) {
+      transition: none;
+    }
+  }
+</style>

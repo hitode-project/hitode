@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
+  import StickerSize from "./StickerSize.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import type { LibrarySort } from "../lib/arrange";
   import { nav } from "../lib/nav.svelte";
@@ -11,12 +12,13 @@
   interface Props {
     /** Column counts that fit, fewest first. */
     choices: number[];
+    collage?: boolean;
     columns: number;
     oncolumns: (columns: number) => void;
     onclose: () => void;
   }
 
-  let { choices, columns, oncolumns, onclose }: Props = $props();
+  let { choices, collage = false, columns, oncolumns, onclose }: Props = $props();
 
   const sorts: { value: LibrarySort; label: string }[] = [
     { value: "recent", label: t("最近游玩") },
@@ -54,7 +56,9 @@
       {/each}
     </div>
     <div class="hint">{t("按住封面拖动即可自定义顺序")}</div>
-    {#if choices.length > 1}
+    {#if collage}
+      <StickerSize />
+    {:else if choices.length > 1}
       <div class="row">
         <span>{t("列数")}</span>
         <SettingsSeg

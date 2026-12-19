@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import { t } from "../lib/i18n.svelte";
+  import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import {
     formatSetName,
@@ -14,6 +15,11 @@
   let view = $state<GameSaveSetsBrief | null>(null);
   let switching = $state(false);
   let error = $state("");
+
+  function openSaves() {
+    library.focus = gameId;
+    nav.go({ name: "game-saves", gameId });
+  }
 
   async function load(id: string) {
     try {
@@ -55,7 +61,7 @@
 <dt class="save-dt">{t("存档")}</dt>
 <dd class="save-dd">
   {#if view?.hasPendingTx}
-    <button class="save-link warn" onclick={() => nav.go({ name: "game-saves", gameId })}>
+    <button class="save-link warn" onclick={openSaves}>
       {t("需要恢复存档")} ›
     </button>
   {:else if view && activeSet && view.sets.length > 1}
@@ -78,21 +84,21 @@
           {/each}
         </select>
       </label>
-      <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
+      <button class="save-link" onclick={openSaves}>
         {t("管理")} ›
       </button>
     </span>
     {#if error}
-      <button class="save-link warn" title={error} onclick={() => nav.go({ name: "game-saves", gameId })}>
+      <button class="save-link warn" title={error} onclick={openSaves}>
         {t("切换失败，请在存档页处理")} ›
       </button>
     {/if}
   {:else if view?.temporaryRevertTo && activeSet}
-    <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
+    <button class="save-link" onclick={openSaves}>
       {formatSetName(activeSet.name)} ({t("仅本次游玩")}) ›
     </button>
   {:else}
-    <button class="save-link" onclick={() => nav.go({ name: "game-saves", gameId })}>
+    <button class="save-link" onclick={openSaves}>
       {t("管理")} ›
     </button>
   {/if}

@@ -4,10 +4,11 @@
   import Icon from "./Icon.svelte";
   import { appearance } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
-  const floating = $derived(appearance.floatingLibrary);
+  const floating = $derived(appearance.floatingLibrary || appearance.gallery);
   const route = $derived(nav.route);
   const inSettings = $derived(
     route.name === "settings" ||
+    route.name === "appearance" ||
       route.name === "game-storage" ||
       route.name === "screenshot-storage" ||
       route.name === "save-storage" ||

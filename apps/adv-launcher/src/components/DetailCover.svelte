@@ -5,14 +5,15 @@
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
-  let { game, blend = false, ontint }: {
+  let { game, blend = false, ontint, onart }: {
     game: Game;
     blend?: boolean;
-    ontint: (hue: number | undefined) => void;
+    ontint?: (hue: number | undefined) => void;
+    onart?: (image: HTMLImageElement | undefined) => void;
   } = $props();
 </script>
 
-<Cover {game} hero {blend} {ontint}>
+<Cover {game} hero {blend} {ontint} {onart}>
   {#snippet children({ hidden })}
     {#if hidden}
       <button class="reveal" onclick={() => (library.revealed[game.id] = true)} aria-label={t("显示封面")}>
