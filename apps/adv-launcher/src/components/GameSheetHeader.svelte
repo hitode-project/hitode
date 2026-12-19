@@ -35,19 +35,19 @@
   .titles { flex: 1; min-width: 0; }
   h1 { margin: 0; font-size: 18px; line-height: 26px; font-weight: 600; }
   .name { font-size: 13px; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  :global([data-layout="floating"]) header {
+  :global([data-panels="cards"]) header {
     padding: 0;
     gap: 20px;
     border-bottom: none;
   }
-  :global([data-layout="floating"]) h1 { font-size: 24px; line-height: 1.3; }
-  :global([data-layout="floating"]) .name { font-size: 15px; margin-top: 6px; }
-  :global([data-layout="floating"]) .thumb {
+  :global([data-panels="cards"]) h1 { font-size: 24px; line-height: 1.3; }
+  :global([data-panels="cards"]) .name { font-size: 15px; margin-top: 6px; }
+  :global([data-panels="cards"]) .thumb {
     width: 68px;
     border-radius: 14px;
     box-shadow: 0 0 0 3px var(--panel), var(--shadow);
   }
-  :global([data-layout="floating"]) .icon-btn {
+  :global([data-panels="cards"]) .icon-btn {
     flex: none;
     width: 40px;
     height: 40px;
@@ -55,5 +55,5 @@
     background: var(--glass-fill);
     box-shadow: var(--glass-shadow);
   }
-  :global([data-layout="floating"]) .icon-btn:hover { background: var(--sel); }
+  :global([data-panels="cards"]) .icon-btn:hover { background: var(--sel); }
 </style>

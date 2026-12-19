@@ -1038,7 +1038,7 @@
     padding: 24px 20px calc(32px + var(--safe-bottom));
     box-sizing: border-box;
   }
-  :global(:root[data-layout="floating"]) .wrap:has(> .game-sheet) { padding: 0; }
+  :global(:root[data-panels="cards"]) .wrap:has(> .game-sheet) { padding: 0; }
   :global(:root[data-device="phone"]) .wrap {
     padding: 0 0 calc(24px + var(--safe-bottom));
   }

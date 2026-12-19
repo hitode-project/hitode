@@ -1,7 +1,7 @@
 import { SvelteSet } from "svelte/reactivity";
 import { cardFor, columnChoices, columnsFor } from "./arrange";
 import { PinchLayout } from "./pinch-layout";
-import { prefs, savePrefs } from "./prefs.svelte";
+import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { resize } from "./reflow";
 
 type Point = { x: number; y: number };
@@ -14,7 +14,6 @@ type Point = { x: number; y: number };
  */
 export class CardSize {
   #key: "cardWide" | "cardPhone";
-  #gap: number;
   #min: number;
   #max: number;
   /** The pinch in progress, until it rests. */
@@ -32,18 +31,22 @@ export class CardSize {
     else this.wide.delete(url);
   };
 
+  get gap(): number {
+    return this.#key === "cardPhone" ? appearance.skin.phoneGap : appearance.skin.gridGap;
+  }
+
   get height(): string {
-    const width = (this.width + this.#gap) / this.columns - this.#gap;
+    const width = (this.width + this.gap) / this.columns - this.gap;
     return this.width ? (width * 7) / 5 + "px" : "auto";
   }
 
   /** Column counts that fit, fewest first. */
   get choices(): number[] {
-    return columnChoices(this.width, this.#gap, this.#min, this.#max);
+    return columnChoices(this.width, this.gap, this.#min, this.#max);
   }
 
   get columns(): number {
-    return columnsFor(this.width, prefs[this.#key], this.#gap);
+    return columnsFor(this.width, prefs[this.#key], this.gap);
   }
 
   /** The grid's CSS columns track list. */
@@ -51,9 +54,8 @@ export class CardSize {
     return `repeat(${this.columns}, minmax(0, 1fr))`;
   }
 
-  constructor(key: "cardWide" | "cardPhone", gap: number, min: number, max: number) {
+  constructor(key: "cardWide" | "cardPhone", min: number, max: number) {
     this.#key = key;
-    this.#gap = gap;
     this.#min = min;
     this.#max = max;
   }
@@ -86,7 +88,7 @@ export class CardSize {
 
   #apply(columns: number) {
     if (columns === this.columns) return;
-    prefs[this.#key] = cardFor(columns, this.width, this.#gap);
+    prefs[this.#key] = cardFor(columns, this.width, this.gap);
     savePrefs();
   }
 }

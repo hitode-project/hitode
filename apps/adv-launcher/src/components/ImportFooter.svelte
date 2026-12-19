@@ -25,7 +25,7 @@
     justify-content: flex-end;
     gap: 8px;
   }
-  :global([data-layout="floating"]) .bar {
+  :global([data-panels="cards"]) .bar {
     width: fit-content;
     margin-bottom: 24px;
     padding: 10px;

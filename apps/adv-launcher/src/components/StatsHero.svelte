@@ -1,13 +1,13 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import Cover from "./Cover.svelte";
-  import { activeSkin, prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import type { RangeStats } from "../lib/stats";
 
   // The range's total play time, its comparison, and a note while tracking is off.
   let { data }: { data: RangeStats } = $props();
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
   const top = $derived(data.rank[0]);
   let tint = $state<number>();
 </script>

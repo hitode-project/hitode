@@ -95,7 +95,7 @@
     flex-direction: column;
     gap: 14px;
   }
-  :global([data-layout="floating"]) .bar { border-radius: 999px; opacity: .32; }
+  :global([data-panels="cards"]) .bar { border-radius: 999px; opacity: .32; }
   .readout {
     display: flex;
     align-items: baseline;
@@ -104,11 +104,11 @@
   }
   h2 { margin: 0 auto 0 0; font-size: 14px; font-weight: 600; }
   .readout { flex-wrap: wrap; }
-  :global([data-layout="floating"]) .tick { display: none; }
-  :global([data-layout="floating"]) .frame { padding: 10px 4px 20px; }
-  :global([data-layout="floating"]) .bar { width: 68%; min-height: 3px; }
-  :global([data-layout="floating"]) .col.on .bar { opacity: 1; }
-  :global([data-layout="floating"]) .col.hover:not(.on) .bar { opacity: .7; }
+  :global([data-panels="cards"]) .tick { display: none; }
+  :global([data-panels="cards"]) .frame { padding: 10px 4px 20px; }
+  :global([data-panels="cards"]) .bar { width: 68%; min-height: 3px; }
+  :global([data-panels="cards"]) .col.on .bar { opacity: 1; }
+  :global([data-panels="cards"]) .col.hover:not(.on) .bar { opacity: .7; }
   :global([data-device="phone"]) h2 { flex-basis: 100%; }
   .rl {
     font-size: 13px;

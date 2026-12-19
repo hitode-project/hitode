@@ -31,15 +31,15 @@
     background: var(--bg);
   }
   footer button { height: 44px; border-radius: 99px; }
-  :global(:root[data-layout="floating"]) .col {
+  :global(:root[data-panels="cards"]) .col {
     margin: 34px auto;
     width: calc(100% - 60px);
     border-radius: var(--dialog-radius);
     padding-top: 30px;
     background-image: linear-gradient(var(--control-fill), transparent 50%);
   }
-  :global([data-layout="floating"]) footer { background: var(--panel); }
+  :global([data-panels="cards"]) footer { background: var(--panel); }
   @media (min-width: 980px) {
-    :global([data-layout="floating"]) .col:has(:global(.artwork)) { max-width: 820px; width: calc(100% - 140px); }
+    :global([data-panels="cards"]) .col:has(:global(.artwork)) { max-width: 820px; width: calc(100% - 140px); }
   }
 </style>

@@ -17,7 +17,7 @@ import {
   type PlayRecord,
 } from "./host";
 import { placeAmong, recentGames, sortGames } from "./arrange";
-import { prefs, savePrefs } from "./prefs.svelte";
+import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { minutesByDay } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
 import type { Game, LibraryFilter } from "./types";
@@ -176,6 +176,13 @@ class Library {
     if (!this.records.length) return this.games;
     const active = new Set(this.games.map((g) => g.id));
     return [...this.games, ...this.records.filter((r) => !active.has(r.id))];
+  }
+
+  /** Drag previews already carry the visible order, including the current filter. */
+  visible(filter: LibraryFilter, query: string, preview: string[] | null): Game[] {
+    return preview
+      ? preview.flatMap((id) => this.get(id) ?? [])
+      : sortGames(this.filtered(filter, query), prefs.librarySort);
   }
 
   /** The games of a category matching the search, in library order. */
@@ -425,3 +432,22 @@ class Library {
 }
 
 export const library = new Library();
+
+/** One visit to the library. Swapping the layout must not reopen a dismissed
+ * capsule or depend on the order in which the two layouts mount and unmount. */
+export class LibraryView {
+  selectedId = $state<string | null>(null);
+  detailOpen = $state(false);
+  compactId = $state<string | null>(null);
+  dismissed = $state(false);
+
+  constructor() {
+    const focus = library.takeFocus();
+    if (!focus) return;
+    this.selectedId = focus.id;
+    this.detailOpen = !focus.afterPlay || !appearance.floatingLibrary;
+    if (focus.afterPlay) this.compactId = focus.id;
+  }
+
+  dismiss = () => { this.dismissed = true; };
+}

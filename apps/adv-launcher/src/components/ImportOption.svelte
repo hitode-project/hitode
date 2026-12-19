@@ -26,15 +26,15 @@
 </label>
 
 <style>
-  :global([data-layout="floating"]) .radio {
+  :global([data-panels="cards"]) .radio {
     min-height: 46px;
     border-radius: 18px;
     padding: 2px 14px;
     gap: 12px;
   }
-  :global([data-layout="floating"]) .radio.on { background: var(--control-fill); }
-  :global([data-layout="floating"]) .radio .chk { display: none; }
-  :global([data-layout="floating"]) .radio::before {
+  :global([data-panels="cards"]) .radio.on { background: var(--control-fill); }
+  :global([data-panels="cards"]) .radio .chk { display: none; }
+  :global([data-panels="cards"]) .radio::before {
     content: "";
     flex: none;
     width: 19px;
@@ -43,7 +43,7 @@
     border-radius: 50%;
     border: 2px solid color-mix(in srgb, var(--fg3) 45%, transparent);
   }
-  :global([data-layout="floating"]) .radio.on::before { border: 6px solid var(--accent); }
+  :global([data-panels="cards"]) .radio.on::before { border: 6px solid var(--accent); }
   :global([data-device="phone"]) .opt { gap: 10px; padding-inline: 10px; min-height: 52px; }
   .opt.disabled {
     opacity: 0.5;

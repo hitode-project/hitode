@@ -25,7 +25,7 @@
     -webkit-backdrop-filter: blur(12px);
     display: flex;
   }
-  :global([data-layout="floating"]) footer {
+  :global([data-panels="cards"]) footer {
     bottom: max(12px, var(--safe-bottom));
     left: calc(16px + var(--safe-left));
     right: calc(16px + var(--safe-right));
@@ -39,14 +39,14 @@
     -webkit-backdrop-filter: none;
     box-shadow: var(--shadow);
   }
-  :global([data-layout="floating"]) footer :global(button) {
+  :global([data-panels="cards"]) footer :global(button) {
     height: auto;
     min-height: 52px;
     padding: 8px 15px;
     border-radius: 99px;
     text-align: center;
   }
-  :global([data-layout="floating"]) footer :global(.primary:not(:disabled)) { box-shadow: var(--button-shadow); }
+  :global([data-panels="cards"]) footer :global(.primary:not(:disabled)) { box-shadow: var(--button-shadow); }
   footer :global(.primary) {
     flex: 1;
     height: 48px;

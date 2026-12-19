@@ -409,21 +409,21 @@
 
 <style>
   .file-location, .file-details { min-width: 0; }
-  :global([data-layout="floating"]) .file-details:not(:has(.group)) {
+  :global([data-panels="cards"]) .file-details:not(:has(.group)) {
     display: flex;
     flex-direction: column;
     align-self: stretch;
   }
-  :global([data-layout="floating"]) .file-details :is(.cache-row, .shot-row) { flex: 1 0 auto; }
+  :global([data-panels="cards"]) .file-details :is(.cache-row, .shot-row) { flex: 1 0 auto; }
   .symbol { display: none; }
-  :global([data-layout="floating"]) .file-details .cache-title {
+  :global([data-panels="cards"]) .file-details .cache-title {
     display: flex;
     align-items: center;
     gap: 12px;
     white-space: nowrap;
   }
-  :global([data-layout="floating"]) .file-details .cache-row { flex-wrap: wrap; }
-  :global([data-layout="floating"]) .file-details .symbol {
+  :global([data-panels="cards"]) .file-details .cache-row { flex-wrap: wrap; }
+  :global([data-panels="cards"]) .file-details .symbol {
     display: grid;
     place-items: center;
     width: 38px;
@@ -432,28 +432,28 @@
     background: var(--control-fill);
     color: var(--accent);
   }
-  :global([data-layout="floating"]) .file-details :is(.shot-row, .cache-row) > .quiet:not(.destructive) {
+  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:not(.destructive) {
     border-radius: 99px;
     background: var(--field);
     padding-inline: 14px;
   }
-  :global([data-layout="floating"]) .file-details :is(.shot-row, .cache-row) > .quiet:hover:not(:disabled, .destructive) {
+  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:hover:not(:disabled, .destructive) {
     background: var(--control-fill);
     color: var(--accent);
   }
-  :global([data-layout="floating"]) .game { gap: 16px; flex-wrap: nowrap; }
-  :global([data-layout="floating"]) .game :global(.cv) { border-radius: 12px; box-shadow: var(--shadow); }
-  :global([data-layout="floating"]) .file-location .game h2 { color: var(--fg); font-size: 19px; margin-bottom: 4px; }
-  :global([data-layout="floating"]) .file-location .path {
+  :global([data-panels="cards"]) .game { gap: 16px; flex-wrap: nowrap; }
+  :global([data-panels="cards"]) .game :global(.cv) { border-radius: 12px; box-shadow: var(--shadow); }
+  :global([data-panels="cards"]) .file-location .game h2 { color: var(--fg); font-size: 19px; margin-bottom: 4px; }
+  :global([data-panels="cards"]) .file-location .path {
     padding: 12px 14px;
     border-radius: 14px;
     background: var(--field);
     margin-bottom: 18px;
     overflow-wrap: anywhere;
   }
-  :global([data-layout="floating"]) .file-details > :first-child { margin-top: 0; padding-top: 0; border: 0; }
-  :global([data-layout="floating"]) .file-details .group h3 { margin-top: 0; color: var(--accent); }
-  :global([data-layout="floating"]) .file-details .shot-row { border-top: 1px solid var(--line); padding-top: 12px; }
+  :global([data-panels="cards"]) .file-details > :first-child { margin-top: 0; padding-top: 0; border: 0; }
+  :global([data-panels="cards"]) .file-details .group h3 { margin-top: 0; color: var(--accent); }
+  :global([data-panels="cards"]) .file-details .shot-row { border-top: 1px solid var(--line); padding-top: 12px; }
   h2 { margin: 0; font-size: 17px; }
   h3 { margin: 22px 0 8px; font-size: 12px; font-weight: 500; color: var(--fg3); letter-spacing: 0.04em; }
   .game, .summary, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }

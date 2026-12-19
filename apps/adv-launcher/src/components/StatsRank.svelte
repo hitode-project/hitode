@@ -4,7 +4,7 @@
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import RecordDialog from "./RecordDialog.svelte";
-  import { activeSkin } from "../lib/prefs.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import type { RankedGame, StatsRankRow } from "../lib/stats";
@@ -20,7 +20,7 @@
   let { rows, thumb = 28 }: Props = $props();
 
   let tints = $state<Record<string, number | undefined>>({});
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
   let expanded = $state(false);
   let selectedRecordId = $state<string | null>(null);
   const selectedRecord = $derived(selectedRecordId ? library.record(selectedRecordId) ?? null : null);
@@ -148,7 +148,7 @@
     text-align: left;
   }
   /* Align the summary with rows that reserve space for a trailing chevron. */
-  :global([data-layout="split"]) .row-btn[aria-expanded] {
+  :global([data-panels="plain"]) .row-btn[aria-expanded] {
     padding-right: calc(10px + 12px + 14px);
   }
   .row-btn:hover {
@@ -219,9 +219,9 @@
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
-  :global([data-layout="floating"]) .track { height: 8px; border-radius: 99px; }
-  :global([data-layout="floating"]) .track span { border-radius: 99px; }
-  :global([data-layout="floating"]) .chev { display: none; }
+  :global([data-panels="cards"]) .track { height: 8px; border-radius: 99px; }
+  :global([data-panels="cards"]) .track span { border-radius: 99px; }
+  :global([data-panels="cards"]) .chev { display: none; }
   .track {
     height: 4px;
     border-radius: 2px;
@@ -234,7 +234,7 @@
     border-radius: 2px;
     background: var(--chart);
   }
-  :global([data-layout="floating"]) .track span:not(.other) {
+  :global([data-panels="cards"]) .track span:not(.other) {
     background: oklch(.8 .09 var(--cover-hue, var(--hue)));
   }
   .track span.other {

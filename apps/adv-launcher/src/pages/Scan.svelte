@@ -107,16 +107,16 @@
     color: var(--fg3);
     white-space: nowrap;
   }
-  :global([data-layout="floating"]) .col {
+  :global([data-panels="cards"]) .col {
     margin: 32px auto;
     width: calc(100% - 52px);
     padding: 32px;
     gap: 26px;
     background-image: linear-gradient(var(--control-fill), transparent 36%);
   }
-  :global([data-layout="floating"]) .seg, :global([data-layout="floating"]) .seg button { border-radius: 99px; }
-  :global([data-layout="floating"]) .row { border-radius: 16px; }
-  :global([data-layout="floating"]) .row.on { background: var(--control-fill); }
+  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
+  :global([data-panels="cards"]) .row { border-radius: 16px; }
+  :global([data-panels="cards"]) .row.on { background: var(--control-fill); }
   .col {
     max-width: 720px;
     margin: 0 auto;

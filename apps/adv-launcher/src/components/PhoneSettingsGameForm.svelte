@@ -21,7 +21,7 @@
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
   import Cover from "./Cover.svelte";
-  import { activeSkin } from "../lib/prefs.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
   import type { Codepage } from "../lib/host";
@@ -34,7 +34,7 @@
   const form = new GameForm(untrack(() => game));
   const setup = $derived(form.setup);
   const fonts = GameForm.FONTS;
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
 </script>
 
 {#snippet head(key: OverrideKey, label: string, lang?: string)}
@@ -51,9 +51,9 @@
 <div class="screen">
   <PhoneSettingsHeader title={t("此游戏的设置")} />
 
-  <main class="scroll settings-groups" aria-labelledby="pg-title">
+  <main class="scroll settings-groups" aria-label={t("此游戏的设置")}>
     <div>
-      <h1 id="pg-title" class:sr={floating}>{t("此游戏的设置")}</h1>
+      {#if !floating}<h1>{t("此游戏的设置")}</h1>{/if}
       <div class="game">
         <Cover {game} style="width: {floating ? 52 : 20}px; flex: none; border-radius: {floating ? 12 : 3}px" />
         <span lang="ja" class="ellipsis">{game.title}</span>
@@ -319,9 +319,9 @@
     font-size: 15px;
     color: var(--fg2);
   }
-  :global([data-layout="floating"]) main { gap: 18px; }
-  :global([data-layout="floating"]) .game { font-size: 18px; font-weight: 600; color: var(--fg); gap: 18px; }
-  :global([data-layout="floating"]) .row { flex-wrap: wrap; padding-block: 4px; }
+  :global([data-panels="cards"]) main { gap: 18px; }
+  :global([data-panels="cards"]) .game { font-size: 18px; font-weight: 600; color: var(--fg); gap: 18px; }
+  :global([data-panels="cards"]) .row { flex-wrap: wrap; padding-block: 4px; }
   .ellipsis {
     min-width: 0;
     white-space: nowrap;

@@ -2,7 +2,7 @@
   import { t } from "../lib/i18n.svelte";
   import { onMount, untrack } from "svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
-  import { activeSkin, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
+  import { appearance, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
   import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
   import { playback } from "../lib/playback";
   import { clampVolume } from "../lib/game-audio";
@@ -119,7 +119,7 @@
     setup.muted = nextMuted;
     saveGameSetup(gameId, setup);
   }
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardMenu);
   const floatingMenu = $derived(!phone && floating);
   let fps = $derived(prefs.showFps);
   let measuredFps = $state(0);
@@ -2281,40 +2281,40 @@
   .foot-exit:active {
     background: var(--sel);
   }
-  :global([data-layout="floating"]) .panel:is(.confirm, .gamepad) {
+  :global([data-menu="cards"]) .panel:is(.confirm, .gamepad) {
     border: none;
     border-radius: 30px;
     box-shadow: var(--shadow), 0 20px 52px #0003;
     overflow: hidden;
   }
-  :global([data-layout="floating"]) .panel.confirm .quit-action {
+  :global([data-menu="cards"]) .panel.confirm .quit-action {
     background: color-mix(in srgb, var(--danger) 10%, var(--panel));
     color: var(--danger);
   }
-  :global([data-layout="floating"]) .panel.confirm .quit-action:hover { background: var(--danger-fill); color: white; }
-  :global([data-layout="floating"]) .game:not(.phone) .panel.radial {
+  :global([data-menu="cards"]) .panel.confirm .quit-action:hover { background: var(--danger-fill); color: white; }
+  :global([data-menu="cards"]) .game:not(.phone) .panel.radial {
     width: min(520px, calc(100vw - 48px));
   }
-  :global([data-layout="floating"]) .game:not(.phone) .panel.controller {
+  :global([data-menu="cards"]) .game:not(.phone) .panel.controller {
     width: min(944px, calc(100vw - 48px));
     height: min(740px, calc(100vh - 48px));
     max-height: none;
   }
-  :global([data-layout="floating"]) .game:not(.phone) .panel.gamepad .gp-head {
+  :global([data-menu="cards"]) .game:not(.phone) .panel.gamepad .gp-head {
     padding: 18px 24px 12px;
     border-bottom: 0;
   }
-  :global([data-layout="floating"]) .gp-head-left { gap: 14px; }
-  :global([data-layout="floating"]) .gp-back {
+  :global([data-menu="cards"]) .gp-head-left { gap: 14px; }
+  :global([data-menu="cards"]) .gp-back {
     gap: 4px;
     padding: 0 12px;
     min-height: 34px;
     background: var(--control-fill);
     border-radius: 99px;
   }
-  :global([data-layout="floating"]) .gp-back:hover { background: var(--sel); }
-  :global([data-layout="floating"]) .gp-body { container-type: inline-size; }
-  :global([data-layout="floating"]) .game:not(.phone) .gp-body:not(.gp-picking) { padding: 10px 24px 24px; }
+  :global([data-menu="cards"]) .gp-back:hover { background: var(--sel); }
+  :global([data-menu="cards"]) .gp-body { container-type: inline-size; }
+  :global([data-menu="cards"]) .game:not(.phone) .gp-body:not(.gp-picking) { padding: 10px 24px 24px; }
   :is(.floatingMenu, .drawer) .pselect { background: var(--control-fill); border: 0; border-radius: 99px; }
 
   .game:not(.phone) .panel:not(.floatingMenu, .gamepad) { max-height: calc(100% - 32px); overflow-y: auto; }

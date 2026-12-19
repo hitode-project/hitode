@@ -12,6 +12,7 @@
   import ClearCacheSetting from "../components/ClearCacheSetting.svelte";
   import StorageUsage from "../components/StorageUsage.svelte";
   import { preview } from "../lib/bridge";
+  import SectionPage from "../components/SectionPage.svelte";
   import SettingsAppearance from "../components/SettingsAppearance.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
@@ -25,233 +26,199 @@
   import { general, setPref as set } from "../lib/settings-form.svelte";
 
   let contentsOpen = $state(false);
-
+  const phone = $derived(device.phone);
+  const touch = $derived(phone || device.touch);
 </script>
 
-<main class="scroll settings-groups" style="flex: 1 1 0; min-height: 0; overflow: auto">
-  <div class="page">
-    <h1>{t("设置")}</h1>
-
-    <div class="stack">
-      <section class="sec" aria-labelledby="g-look">
-        <h2 id="g-look">{t("外观")}</h2>
-        <SettingsAppearance />
-      </section>
-
-      <section class="sec" aria-labelledby="g-lib">
-        <h2 id="g-lib">{t("游戏库")}</h2>
-          <div class="row">
-            <span class="t">{t("导入时自动搜索 VNDB")}</span>
-            <SettingsSwitch touch={device.touch} label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
-          </div>
-          <p class="credit">{t("资料来源：VNDB；封面版权属于原权利人。")}</p>
-
-
-        <div class="row">
-          <span class="t">{t("遮挡成人内容封面")}</span>
-          <SettingsSwitch touch={device.touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
-        </div>
-        <div class="row">
-          <span class="t">{t("双指缩放封面")}</span>
-          <SettingsSwitch touch={device.touch} label={t("双指缩放封面")} checked={prefs.pinchZoom} onchange={(v) => set("pinchZoom", v)} />
-        </div>
-        <div class="row">
-          <span class="t">{t("记录游玩时间")}</span>
-          <SettingsSwitch touch={device.touch} label={t("记录游玩时间")} checked={prefs.trackPlayTime} onchange={(v) => set("trackPlayTime", v)} />
-        </div>
-      </section>
-
-      {#if preview}
-        <section class="sec" aria-labelledby="g-roots">
-          <h2 id="g-roots">{t("游戏库文件夹")}</h2>
-          {#each general.roots as f (f.id)}
-            <div class="row">
-              <span class="t two">
-                <span class="path">{f.path}</span>
-                <span class="meta">{general.rootMeta(f)}</span>
-              </span>
-              <button class="quiet" aria-label={t("移除 {0}", f.path)} onclick={() => general.removeRoot(f.id)}>
-                {t("移除")}
-              </button>
-            </div>
-          {/each}
-          <div class="row">
-            <button class="quiet" style="margin-left: -12px" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
-          </div>
-        </section>
-      {/if}
-
-      <UpdateSettings />
+{#snippet playback()}
+  <section class="sec" aria-labelledby="g-play">
+    <h2 id="g-play">{t("游戏中")}</h2>
+    {#if jit.active}
+      <JitRow />
+    {/if}
+    <GamepadSettingRow />
+    <RadialSettingRow />
+    {#if device.gameView || preview}
+      <div class="row">
+        <span class="t">{t("缩放")}</span>
+        <SettingsSeg
+          variant={phone ? "phone" : "page"}
+          label={t("缩放")}
+          value={prefs.scale}
+          onpick={(v) => set("scale", v)}
+          options={[
+            { value: "fit", label: t("适应") },
+            { value: "int", label: t("整数倍") },
+          ]}
+        />
+      </div>
+    {/if}
+    <div class="row">
+      <span class="t">{t("超分辨率")}</span>
+      <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
     </div>
-    <div class="stack">
-      <section class="sec" aria-labelledby="g-play">
-        <h2 id="g-play">{t("游戏中")}</h2>
-        {#if jit.active}
-          <JitRow />
-        {/if}
-        <GamepadSettingRow />
-        <RadialSettingRow />
-        {#if device.gameView || preview}
-          <div class="row">
-            <span class="t">{t("缩放")}</span>
-            <SettingsSeg
-              label={t("缩放")}
-              value={prefs.scale}
-              onpick={(v) => set("scale", v)}
-              options={[
-                { value: "fit", label: t("适应") },
-                { value: "int", label: t("整数倍") },
-              ]}
-            />
-          </div>
-        {/if}
+    {#if device.gameView || preview}
+      <div class="row">
+        <span class="t">{t("快进键")}</span>
+        <SettingsSeg
+          variant={phone ? "phone" : "page"}
+          label={t("快进键")}
+          value={prefs.fastForward}
+          onpick={(v) => set("fastForward", v)}
+          options={[
+            { value: "hold", label: t("按住") },
+            { value: "toggle", label: t("切换") },
+          ]}
+        />
+      </div>
+      <div class="row">
+        <span class="t">{t("切到后台时暂停")}</span>
+        <SettingsSwitch {touch} label={t("切到后台时暂停")} checked={prefs.pauseInBackground} onchange={(v) => set("pauseInBackground", v)} />
+      </div>
+      <div class="row">
+        <span class="t">{t("显示帧率")}</span>
+        <SettingsSwitch {touch} label={t("显示帧率")} checked={prefs.showFps} onchange={(v) => set("showFps", v)} />
+      </div>
+      {#if touch}
         <div class="row">
-          <span class="t">{t("超分辨率")}</span>
-          <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
+          <span class="t two">
+            <span>{t("隐藏控件")}</span>
+            <span class="meta">{t(device.platform === "android" ? "使用返回手势或返回键呼出菜单" : "从屏幕左或右边缘向内滑呼出菜单")}</span>
+          </span>
+          <SettingsSwitch touch label={t("隐藏控件")} checked={prefs.hideControls} onchange={(v) => set("hideControls", v)} />
         </div>
-        {#if device.gameView || preview}
-          <div class="row">
-            <span class="t">{t("快进键")}</span>
-            <SettingsSeg
-              label={t("快进键")}
-              value={prefs.fastForward}
-              onpick={(v) => set("fastForward", v)}
-              options={[
-                { value: "hold", label: t("按住") },
-                { value: "toggle", label: t("切换") },
-              ]}
-            />
-          </div>
-          <div class="row">
-            <span class="t">{t("切到后台时暂停")}</span>
-            <SettingsSwitch touch={device.touch} label={t("切到后台时暂停")} checked={prefs.pauseInBackground} onchange={(v) => set("pauseInBackground", v)} />
-          </div>
-          <div class="row">
-            <span class="t">{t("显示帧率")}</span>
-            <SettingsSwitch touch={device.touch} label={t("显示帧率")} checked={prefs.showFps} onchange={(v) => set("showFps", v)} />
-          </div>
-          {#if device.touch}
-            <div class="row">
-              <span class="t two">
-                <span>{t("隐藏控件")}</span>
-                <span class="meta">{t(device.platform === "android" ? "使用返回手势或返回键呼出菜单" : "从屏幕左或右边缘向内滑呼出菜单")}</span>
-              </span>
-              <SettingsSwitch touch label={t("隐藏控件")} checked={prefs.hideControls} onchange={(v) => set("hideControls", v)} />
-            </div>
-          {/if}
-        {/if}
-      </section>
+      {/if}
+    {/if}
+  </section>
+{/snippet}
 
-      <section class="sec" aria-labelledby="g-saves">
-        <h2 id="g-saves">{t("存档")}</h2>
-        <SaveStorageSetting />
-        <SaveSyncSetting />
-      </section>
+<SectionPage layout="columns" title={t("设置")}>
+  <div class="stack">
+    <section class="sec" aria-labelledby="g-look">
+      <h2 id="g-look">{t("外观")}</h2>
+      <SettingsAppearance {phone} />
+    </section>
 
-      <section class="sec" aria-labelledby="g-store">
-        <h2 id="g-store">{t("存储")}</h2>
-        <StorageUsage />
-        <AndroidStorageSetting />
-        <GameStorageSetting />
-        <ScreenshotStorageSetting />
-        <WineEnvironmentSetting />
-        <ClearCacheSetting />
-      </section>
+    {#if phone}{@render playback()}{/if}
+    <section class="sec" aria-labelledby="g-lib">
+      <h2 id="g-lib">{t("游戏库")}</h2>
+      <div class="row">
+        <span class="t">{t("导入时自动搜索 VNDB")}</span>
+        <SettingsSwitch {touch} label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
+      </div>
+      <p class="credit">{t("资料来源：VNDB；封面版权属于原权利人。")}</p>
+      <div class="row">
+        <span class="t">{t("遮挡成人内容封面")}</span>
+        <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
+      </div>
+      <div class="row">
+        <span class="t">{t("双指缩放封面")}</span>
+        <SettingsSwitch {touch} label={t("双指缩放封面")} checked={prefs.pinchZoom} onchange={(v) => set("pinchZoom", v)} />
+      </div>
+      <div class="row">
+        <span class="t">{t("记录游玩时间")}</span>
+        <SettingsSwitch {touch} label={t("记录游玩时间")} checked={prefs.trackPlayTime} onchange={(v) => set("trackPlayTime", v)} />
+      </div>
+    </section>
 
-      <section class="sec" aria-labelledby="g-fb">
-        <h2 id="g-fb">{t("反馈与隐私")}</h2>
-        {#if preview}
-          {#each general.reports as r (r.id)}
-            {@const gone = !!general.withdrawn[r.id]}
-            <div class="row">
-              <span class="t two">
-                <span lang="ja" class="ellipsis">{r.title}</span>
-                <span class="meta">{r.date} · {r.kind}</span>
-              </span>
-              <button
-                class="quiet"
-                onclick={() => (general.withdrawn[r.id] = true)}
-                disabled={gone}
-                aria-label={t("撤回 {0} 的报告", r.title)}
-              >
-                {gone ? t("已撤回") : t("撤回")}
-              </button>
-            </div>
-          {/each}
+    {#if preview}
+      <section class="sec" aria-labelledby="g-roots">
+        <h2 id="g-roots">{t("游戏库文件夹")}</h2>
+        {#each general.roots as f (f.id)}
           <div class="row">
             <span class="t two">
-              <span>{t("重置报告密钥")}</span>
-              <span class="meta">{t("之后的报告无法与之前的关联")}</span>
+              <span class="path">{f.path}</span>
+              <span class="meta">{general.rootMeta(f)}</span>
             </span>
-            <button class="quiet" onclick={() => (general.keyReset = true)} disabled={general.keyReset}>{general.keyReset ? t("已重置") : t("重置")}</button>
+            <button class="quiet" aria-label={t("移除 {0}", f.path)} onclick={() => general.removeRoot(f.id)}>
+              {t("移除")}
+            </button>
           </div>
-        {/if}
-        <div class="row" class:open={contentsOpen}>
-          <span class="t">{t("报告包含哪些内容")}</span>
-          <button
-            class="quiet"
-            aria-label={contentsOpen ? t("收起报告包含哪些内容") : t("查看报告包含哪些内容")}
-            aria-expanded={contentsOpen}
-            aria-controls="g-fb-contents"
-            onclick={() => (contentsOpen = !contentsOpen)}
-          >
-            {contentsOpen ? t("收起") : t("查看")}
-          </button>
+        {/each}
+        <div class="row">
+          <button class="quiet" style="margin-left: -12px" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
         </div>
-        {#if contentsOpen}
-          <div id="g-fb-contents" class="contents">
-            <dl>
-              {#each reportContents as c (c.label)}
-                <dt>{t(c.label)}</dt>
-                <dd>{t(c.note)}</dd>
-              {/each}
-            </dl>
-            <p>{t("不含文件路径、用户名、截图和存档")}</p>
-          </div>
-        {/if}
       </section>
-    </div>
-    <footer>hitode {device.version} · GPL-3.0-or-later</footer>
+    {/if}
+
+    {#if !phone}<UpdateSettings />{/if}
   </div>
-</main>
+  <div class="stack">
+    {#if !phone}{@render playback()}{/if}
+    <section class="sec" aria-labelledby="g-saves">
+      <h2 id="g-saves">{t("存档")}</h2>
+      <SaveStorageSetting />
+      <SaveSyncSetting />
+    </section>
+
+    <section class="sec" aria-labelledby="g-store">
+      <h2 id="g-store">{t("存储")}</h2>
+      <StorageUsage />
+      <AndroidStorageSetting />
+      <GameStorageSetting />
+      <ScreenshotStorageSetting />
+      <WineEnvironmentSetting />
+      <ClearCacheSetting />
+    </section>
+
+    <section class="sec" aria-labelledby="g-fb">
+      <h2 id="g-fb">{t("反馈与隐私")}</h2>
+      {#if preview}
+        {#each general.reports as r (r.id)}
+          {@const gone = !!general.withdrawn[r.id]}
+          <div class="row">
+            <span class="t two">
+              <span lang="ja" class="ellipsis">{r.title}</span>
+              <span class="meta">{r.date} · {r.kind}</span>
+            </span>
+            <button
+              class="quiet"
+              onclick={() => (general.withdrawn[r.id] = true)}
+              disabled={gone}
+              aria-label={t("撤回 {0} 的报告", r.title)}
+            >
+              {gone ? t("已撤回") : t("撤回")}
+            </button>
+          </div>
+        {/each}
+        <div class="row">
+          <span class="t two">
+            <span>{t("重置报告密钥")}</span>
+            <span class="meta">{t("之后的报告无法与之前的关联")}</span>
+          </span>
+          <button class="quiet" onclick={() => (general.keyReset = true)} disabled={general.keyReset}>{general.keyReset ? t("已重置") : t("重置")}</button>
+        </div>
+      {/if}
+      <div class="row" class:open={contentsOpen}>
+        <span class="t">{t("报告包含哪些内容")}</span>
+        <button
+          class="quiet"
+          aria-label={contentsOpen ? t("收起报告包含哪些内容") : t("查看报告包含哪些内容")}
+          aria-expanded={contentsOpen}
+          aria-controls="g-fb-contents"
+          onclick={() => (contentsOpen = !contentsOpen)}
+        >
+          {contentsOpen ? t("收起") : t("查看")}
+        </button>
+      </div>
+      {#if contentsOpen}
+        <div id="g-fb-contents" class="contents">
+          <dl>
+            {#each reportContents as c (c.label)}
+              <dt>{t(c.label)}</dt>
+              <dd>{t(c.note)}</dd>
+            {/each}
+          </dl>
+          <p>{t("不含文件路径、用户名、截图和存档")}</p>
+        </div>
+      {/if}
+    </section>
+  </div>
+  {#if phone}<UpdateSettings />{/if}
+  <footer>hitode {device.version} · GPL-3.0-or-later</footer>
+</SectionPage>
 
 <style>
-  .page {
-    max-width: 600px;
-    margin: 0 auto;
-    padding: 64px 32px;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    gap: 44px;
-  }
-  .stack { display: contents; }
-  :global([data-layout="floating"]) .page {
-    max-width: 1152px;
-    padding: 38px 28px;
-    gap: 24px;
-  }
-  :global([data-layout="floating"]) h1 { font-size: 26px; }
-  @media (min-width: 1040px) {
-    :global([data-layout="floating"]) .page {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      align-items: start;
-    }
-    :global([data-layout="floating"]) .stack {
-      display: flex;
-      flex-direction: column;
-      gap: 24px;
-    }
-    h1, footer { grid-column: 1 / -1; }
-  }
-  h1 {
-    margin: 0;
-    font-size: 30px;
-    line-height: 1.25;
-    font-weight: 600;
-    letter-spacing: -0.005em;
-  }
   .sec h2 {
     margin: 0 0 4px;
     font-size: 12px;
@@ -267,6 +234,11 @@
     border-bottom: 1px solid var(--line);
     flex-wrap: wrap;
   }
+  :global([data-device="phone"]) .row { gap: 12px; flex-wrap: nowrap; }
+  :global([data-device="phone"]) .t { flex-basis: auto; font-size: 15px; }
+  :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
+  :global([data-device="phone"]) .quiet:active { background: var(--field); }
+  :global([data-device="phone"]) .contents dl { grid-template-columns: 72px 1fr; column-gap: 12px; }
   .row.open {
     border-bottom-color: transparent;
   }

@@ -2,10 +2,10 @@
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
 
-  import { activeSkin } from "../lib/prefs.svelte";
+  import { appearance } from "../lib/prefs.svelte";
 
   let { label = t("返回"), title = "", onback }: { label?: string; title?: string; onback?: () => void } = $props();
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
 </script>
 
 <header class:floating>

@@ -3,7 +3,7 @@
   import { fade } from "svelte/transition";
   import { coverHue } from "../lib/cover-hue";
   import { library } from "../lib/library.svelte";
-  import { activeSkin, prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
 
   interface Props {
@@ -27,7 +27,7 @@
   const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 
   const hue = $derived(loaded && loaded.url === game.coverUrl && !hidden &&
-    (ontint || (measure && activeSkin().layout === "floating")) ? coverHue(loaded.image) : undefined);
+    (ontint || (measure && appearance.floatingLibrary)) ? coverHue(loaded.image) : undefined);
   $effect(() => ontint?.(hue));
 </script>
 

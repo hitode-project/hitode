@@ -1,4 +1,5 @@
 /** Persisted launcher-wide preferences. */
+import { DEFAULT_SKIN, resolveSkin, type SkinId, type Backdrop } from "./skins";
 import type { LibrarySort } from "./arrange";
 
 export type Theme = "system" | "light" | "dark";
@@ -12,23 +13,9 @@ export type FastForward = "hold" | "toggle";
 /** Phones and tablets: touches click where they land, or move a cursor. */
 export type TouchMode = "direct" | "trackpad";
 
-/** Skins can reuse an existing layout and override just its CSS tokens. */
-interface Skin {
-  id: string;
-  label: string;
-  layout: "split" | "floating";
-  gridGap: number;
-  backdrops: boolean;
-}
-
-export const SKINS = [
-  { id: "columns", label: "三段", layout: "split", gridGap: 24, backdrops: false },
-  { id: "float", label: "浮", layout: "floating", gridGap: 26, backdrops: true },
-] as const satisfies readonly Skin[];
-
 export interface Prefs {
-  skin: (typeof SKINS)[number]["id"];
-  backdrop: "solid" | "tonal" | "blended" | "warm";
+  skin: SkinId;
+  backdrop: Backdrop;
   theme: Theme;
   volume: number;
   muted: boolean;
@@ -77,7 +64,7 @@ export interface Prefs {
 
 const KEY = "adv-launcher.prefs";
 const defaults: Prefs = {
-  skin: SKINS[0].id,
+  skin: DEFAULT_SKIN.id,
   backdrop: "blended",
   theme: "system",
   volume: 70,
@@ -129,9 +116,12 @@ function load(): Prefs {
 
 export const prefs = $state<Prefs>(load());
 
-export function activeSkin() {
-  return SKINS.find((skin) => skin.id === prefs.skin) ?? SKINS[0];
-}
+export const appearance = {
+  get skin() { return resolveSkin(prefs.skin); },
+  get floatingLibrary() { return this.skin.layout === "floating"; },
+  get cardPanels() { return this.skin.panels === "cards"; },
+  get cardMenu() { return this.skin.menu === "cards"; },
+};
 
 export function savePrefs(): void {
   try {

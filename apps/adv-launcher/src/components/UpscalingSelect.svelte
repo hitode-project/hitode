@@ -50,7 +50,7 @@
     cursor: pointer;
     transition: background-color 0.15s ease;
   }
-  :global([data-layout="floating"]) .selw {
+  :global([data-panels="cards"]) .selw {
     background: var(--control-fill);
     border-radius: 99px;
     min-width: 0;

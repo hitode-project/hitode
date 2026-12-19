@@ -180,14 +180,22 @@
   }
   .row {
     display: flex;
+    flex-wrap: wrap;
+    padding-block: 6px;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     min-height: 52px;
-    padding: 0 14px;
+    padding-inline: 14px;
     border-top: 1px solid var(--line);
     font-size: 16px;
   }
+  .row :global(.seg) {
+    max-width: 100%;
+    box-sizing: border-box;
+    flex-wrap: wrap;
+  }
+  .row :global(.seg button) { flex: 1; }
   .cancel {
     all: unset;
     box-sizing: border-box;
@@ -244,9 +252,11 @@
       padding: 2px 10px 8px;
       font-size: 12px;
     }
+    .sheet > * { flex-shrink: 0; }
     .row {
       min-height: 44px;
-      padding: 0 10px;
+      padding-inline: 10px;
+      gap: 6px;
       font-size: 14.5px;
     }
     .cancel {

@@ -4,39 +4,37 @@
 
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import VndbLink from "../components/VndbLink.svelte";
-  import DetailSaveRow from "../components/DetailSaveRow.svelte";
+  import DetailExtras from "../components/DetailExtras.svelte";
+  import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
   import { t } from "../lib/i18n.svelte";
   import LibraryFilters from "../components/LibraryFilters.svelte";
-  import LibraryCard from "../components/LibraryCard.svelte";
+  import LibraryGrid from "../components/LibraryGrid.svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
-  import Cover from "../components/Cover.svelte";
+  import DetailCover from "../components/DetailCover.svelte";
+  import GameActions from "../components/GameActions.svelte";
   import Icon from "../components/Icon.svelte";
   import UpdateNotice from "../components/UpdateNotice.svelte";
   import AndroidStorageBanner from "../components/AndroidStorageBanner.svelte";
   import JitBanner from "../components/JitBanner.svelte";
   import PhoneManageSheet from "../components/PhoneManageSheet.svelte";
   import PhoneArrangeSheet from "../components/PhoneArrangeSheet.svelte";
-  import { androidStorage } from "../lib/android-access.svelte";
-  import { lastPlayedGame, sortGames } from "../lib/arrange";
+  import { permissionBlocked } from "../lib/android-access.svelte";
+  import { lastPlayedGame } from "../lib/arrange";
   import { CardSize } from "../lib/card-size.svelte";
-  import { cardDrag } from "../lib/card-drag";
-  import { gridZoom } from "../lib/grid-zoom";
-  import { fadeOnFilter, watchOverlap } from "../lib/reflow";
-  import { activeSkin, prefs } from "../lib/prefs.svelte";
-  import { trendBars } from "../lib/stats";
-  import { bylineLabel, codepageLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { device } from "../lib/device.svelte";
-  import type { Codepage } from "../lib/host";
-  import { LIBRARY_FILTERS, library } from "../lib/library.svelte";
+  import { gridZoom } from "../lib/grid-zoom";
+  import { watchOverlap } from "../lib/reflow";
+  import { appearance, prefs } from "../lib/prefs.svelte";
+  import { bylineLabel } from "../lib/format";
+  import { library, type LibraryView } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
 
-  let { filter }: { filter: LibraryFilter } = $props();
+  let { filter, view }: { filter: LibraryFilter; view: LibraryView } = $props();
 
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.floatingLibrary);
   let toolbar = $state<HTMLElement>();
   let overArt = $state(false);
   let tint = $state<number>();
@@ -46,9 +44,6 @@
   let searchInput = $state<HTMLInputElement | null>(null);
   let grid = $state<HTMLElement>();
   let scrollTop = remembered.scrollTop;
-  /** The game whose detail page is open. */
-  const focus = library.takeFocus();
-  let openId = $state<string | null>(focus?.afterPlay && activeSkin().layout === "floating" ? null : focus?.id ?? null);
   /** Play the detail-page entrance only when opened from the grid, not when restored by a back transition. */
   let animateDetail = $state(false);
   let manageId = $state<string | null>(null);
@@ -63,20 +58,15 @@
 
   /** The order shown while a card is dragged. */
   let preview = $state<string[] | null>(null);
-  const items = $derived(
-    preview
-      ? preview.flatMap((id) => library.get(id) ?? [])
-      : sortGames(library.filtered(filter, searching ? query : ""), prefs.librarySort),
-  );
+  const search = $derived(searching ? query : "");
+  const items = $derived(library.visible(filter, search, preview));
   let arranging = $state(false);
-  /** Read out after a card moved. */
-  let moved = $state("");
 
-  const size = new CardSize("cardPhone", 12, 56, 200);
+  const size = new CardSize("cardPhone", 56, 200);
   $effect(() => {
     size.scroller = grid;
   });
-  const current = $derived<Game | undefined>(openId ? library.get(openId) : undefined);
+  const current = $derived<Game | undefined>(view.detailOpen && view.selectedId ? library.get(view.selectedId) : undefined);
   const managed = $derived(manageId ? library.get(manageId) : undefined);
   const resume = $derived(floating ? lastPlayedGame(library.games.filter((game) => !game.offline && !permissionBlocked(game))) : undefined);
 
@@ -92,10 +82,6 @@
     if (searching) queueMicrotask(() => searchInput?.focus());
   }
 
-  function permissionBlocked(game: Game): boolean {
-    return androidStorage.blocked(game.path, game.offline);
-  }
-
   function remove(game: Game) {
     void library.remove(game.id);
     removed();
@@ -103,12 +89,13 @@
 
   function openDetail(id: string) {
     animateDetail = true;
-    openId = id;
+    view.selectedId = id;
+    view.detailOpen = true;
   }
 
   function closeDetail() {
     animateDetail = false;
-    openId = null;
+    view.detailOpen = false;
   }
 
   function removed(deletedFiles = false) {
@@ -121,8 +108,8 @@
 
   onDestroy(() => {
     remembered = { searching, query, scrollTop };
-    // Keep the open game focused across sub-pages and layout changes.
-    if (!library.focus && openId) library.focus = openId;
+    if (!device.phone) return;
+    if (!library.focus && view.detailOpen) library.focus = view.selectedId;
   });
 
   // The back gesture closes the detail page, then the search field; the
@@ -170,16 +157,7 @@
 
 {#snippet categories()}
   <div class="chips" role="group" aria-label={t("分类")}>
-    {#each LIBRARY_FILTERS as c (c.filter)}
-      <button
-        class="chip"
-        class:on={filter === c.filter}
-        aria-pressed={filter === c.filter}
-        onclick={() => nav.replace({ name: "library", filter: c.filter })}
-      >
-        {t(c.short)}{filter === c.filter ? ` ${items.length}` : ""}
-      </button>
-    {/each}
+    <LibraryFilters variant="chips" {filter} count={items.length} />
     {#if library.games.length > 0}
       <button class="chip arrange" aria-haspopup="dialog" onclick={() => (arranging = true)}>
         <span>{t("排列")}</span>
@@ -247,8 +225,8 @@
     </div>
     {#if floating}
       {@render cancelSearch()}
-      <nav class="dock nav-capsule" aria-label={t("分类")}>
-        <LibraryFilters {filter} onselect={(filter) => nav.replace({ name: "library", filter })} />
+      <nav class="dock nav-capsule" data-pad-tabs aria-label={t("分类")}>
+        <LibraryFilters variant="dock" {filter} />
       </nav>
     {/if}
   </header>
@@ -265,36 +243,16 @@
     {@render categories()}
   {/if}
 
-  <main class="grid-wrap" class:floating class:occluded={!!current && !floating} inert={!!current} bind:this={grid} onscroll={(event) => scrollTop = Math.max(0, event.currentTarget.scrollTop)}
+  <main class="grid-wrap" class:floating class:reserve={!!resume && !view.dismissed}
+    class:occluded={!!current && !floating} inert={!!current} bind:this={grid}
+    onscroll={(event) => scrollTop = Math.max(0, event.currentTarget.scrollTop)}
     use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
-    {#if items.length === 0}
-      <div class="none">{t("没有匹配的游戏")}</div>
-    {/if}
-    <span class="sr" aria-live="polite">{moved}</span>
-    <div
-      class="grid"
-      style:grid-template-columns={size.template}
-      style:--cover-height={size.height}
-      bind:this={size.grid}
-      use:fadeOnFilter={floating ? filter : null}
-      bind:clientWidth={size.width}
-      use:cardDrag={{
-        movable: !(searching && query.trim()),
-        onhold: device.touch ? (id) => (manageId = id) : null,
-        onpreview: (ids) => (preview = ids),
-        onmove: (ids, id) => {
-          library.move(ids, id);
-          moved = t("已移到第 {0} 位", ids.indexOf(id) + 1);
-        },
-      }}
-    >
-      {#each items as game (game.id)}
-        <LibraryCard {game} {size} phone blocked={permissionBlocked(game)} onclick={() => openDetail(game.id)} />
-      {/each}
-    </div>
+    <LibraryGrid phone {size} {items} {filter} query={search} bind:preview
+      onhold={(id) => (manageId = id)} onpick={(game) => openDetail(game.id)} />
   </main>
   {#if resume}
-    <ResumeGame phone game={resume} visible={!searching && !current && !undoToast}
+    <ResumeGame phone game={resume} scroller={grid} ondismiss={view.dismiss}
+      visible={!view.dismissed && !searching && !current && !undoToast}
       now={library.now} onexpand={(game) => openDetail(game.id)} />
   {/if}
 {/if}
@@ -311,124 +269,25 @@
         </button>
       </div>
       <div class="detail-grid" class:cover-wash={floating} class:theme-panel={floating}>
-      <div class="hero">
-        <Cover {game} hero ontint={(hue) => { tint = hue; }}>
-          {#snippet children({ hidden })}
-            {#if hidden}
-              <button class="reveal" onclick={() => (library.revealed[game.id] = true)} aria-label={t("显示封面")}>
-                <Icon name="eye" size={14} stroke={1.5} /><span>{t("显示")}</span>
-              </button>
-            {:else if game.nsfw && library.revealed[game.id]}
-              <button class="rehide" onclick={() => (library.revealed[game.id] = false)} aria-label={t("重新遮挡封面")}>
-                <Icon name="eye-off" stroke={1.5} />
-              </button>
-            {/if}
-          {/snippet}
-        </Cover>
-        <h2 lang="ja">{game.title}</h2>
-        {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
-      </div>
-
-      <div class="detail-col">
-      {#if game.offline || blocked}
-        <div class="notice phone-notice" role="status">
-          <Icon name={blocked ? "shield" : game.offline === "disk" ? "disk" : "folder-question"} />
-          <div style="min-width: 0">
-            <div style="font-weight: 500">{blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}</div>
-            <div class="mono" style="margin-top: 2px">{game.path}</div>
-          </div>
+        <div class="hero">
+          <DetailCover {game} ontint={(hue) => { tint = hue; }} />
+          <h2 lang="ja">{game.title}</h2>
+          {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
         </div>
-      {/if}
 
-      <div class="game-actions" class:tight={Boolean(game.offline || blocked)}>
-        {#if blocked}
-          <button class="primary" data-pad-default disabled={androidStorage.busy} onclick={() => void androidStorage.request()}>
-            <span>{t("去授权")}</span>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h6v6M12 4l-7.5 7.5"></path></svg>
-          </button>
-        {:else if game.offline === "missing"}
-          <button class="primary" data-pad-default disabled={library.relocating === game.id} onclick={() => void library.relocate(game.id)}>
-            <Icon name="folder" size={16} stroke={1.5} />
-            <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
-          </button>
-        {:else}
-          <button
-            class="primary"
-            data-pad-default
-            aria-disabled={game.offline === "disk" ? "true" : undefined}
-            onclick={() => game.offline === null && nav.go({ name: "launch", gameId: game.id })}
-          >
-            <Icon name="play" size={15} />
-            <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
-          </button>
-        {/if}
-        <button
-          class="ghost fav"
-          class:on={game.favorite}
-          aria-label={t("收藏")}
-          aria-pressed={game.favorite}
-          onclick={() => void library.toggleFavorite(game.id)}
-        >
-          <svg width="18" height="18" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
-        </button>
-        <button
-          class="ghost"
-          aria-label={t("此游戏的设置")}
-          onclick={() => { library.focus = game.id; nav.go({ name: "game-settings", gameId: game.id }); }}
-        >
-          <Icon name="sliders" size={18} />
-        </button>
-        <button class="ghost" aria-label={t("更多操作")} aria-haspopup="dialog" onclick={() => (manageId = game.id)}>
-          <Icon name="more" size={18} />
-        </button>
-      </div>
-      {#if game.offline === "missing" && !blocked}
-        <button class="quiet remove" onclick={() => remove(game)}>{t("从游戏库移除")}</button>
-      {/if}
+        <div class="detail-col">
+          <GameActions {game} phone>
+            <button class="ghost" aria-label={t("更多操作")} aria-haspopup="dialog" onclick={() => (manageId = game.id)}>
+              <Icon name="more" size={18} />
+            </button>
+          </GameActions>
+          {#if game.offline === "missing" && !blocked}
+            <button class="quiet remove" onclick={() => remove(game)}>{t("从游戏库移除")}</button>
+          {/if}
 
-      <dl class="meta">
-        <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(game.lastPlayed, library.now)}</dd>
-        <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
-        <DetailSaveRow gameId={game.id} />
-        <dt>VNDB</dt><dd><VndbLink {game} /></dd>
-        <dt>{t("编码")}</dt>
-        <dd>
-          <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>
-            <span>{codepageLabel(game.codepage)}</span>
-            <Icon name="chevron-down" size={12} stroke={1.6} />
-            <select
-              aria-label={t("编码")}
-              value={String(game.codepage)}
-              onchange={(e) => void library.setRun(game.id, { codepage: Number(e.currentTarget.value) as Codepage })}
-            >
-              <option value="932">{t("日文")}</option>
-              <option value="936">{t("简体中文")}</option>
-              <option value="950">{t("繁体中文")}</option>
-            </select>
-          </label>
-        </dd>
-      </dl>
-      <div class="quick-links">
-        <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); }}>
-          <Icon name="folder" size={15} />
-          <span>{t("游戏文件")}</span>
-        </button>
-        <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-run", gameId: game.id }); }}>
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
-          <span>{t("运行其他文件")}</span>
-        </button>
-      </div>
-      {#if game.lastPlayed !== null}
-        <div class="trend-wrap">
-          <div class="trend-head"><span>{t("近 30 天")}</span><span>{game.sessions30} {t("次")}</span></div>
-          <div class="trend" role="img" aria-label={t("近 30 天每日游玩时长")}>
-            {#each trendBars(game.daily, 38) as day, i (i)}
-              <span class="tb" class:on={day.on} style="height: {day.h}px"></span>
-            {/each}
-          </div>
+          <DetailMetadata {game} phone />
+          <DetailExtras {game} phone />
         </div>
-      {/if}
-      </div>
       </div>
     </div>
   </div>
@@ -537,7 +396,8 @@
     .top.floating { row-gap: 8px; padding-top: calc(var(--safe-top) + 6px); }
     .dock { --nav-height: 46px; }
   }
-  .grid-wrap.floating { padding: 10px 16px calc(var(--safe-bottom) + 106px); }
+  .grid-wrap.floating { overflow-anchor: none; padding: 10px 16px calc(var(--safe-bottom) + 24px); }
+  .grid-wrap.floating.reserve { padding-bottom: calc(var(--safe-bottom) + 106px); }
   /* Let covers fade under the toolbar, but never under an intervening notice. */
   .top.floating + .grid-wrap {
     --overlap: 76px;
@@ -584,7 +444,7 @@
     overflow-x: auto;
     scrollbar-width: none;
   }
-  .chip {
+  .chips :global(.chip) {
     all: unset;
     box-sizing: border-box;
     height: 32px;
@@ -598,7 +458,7 @@
     white-space: nowrap;
     cursor: pointer;
   }
-  .chip.on {
+  .chips :global(.chip.on) {
     background: var(--fg);
     color: var(--bg);
     font-weight: 500;
@@ -610,7 +470,7 @@
     background: none;
     color: var(--fg2);
   }
-  .chip:focus-visible {
+  .chips :global(.chip:focus-visible) {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
@@ -637,19 +497,6 @@
   }
   .grid-wrap.occluded {
     visibility: hidden;
-  }
-  .grid {
-    grid-auto-flow: row dense;
-    position: relative;
-    display: grid;
-    column-gap: 12px;
-    row-gap: 14px;
-  }
-  .none {
-    padding: 48px 0;
-    text-align: center;
-    font-size: 14px;
-    color: var(--fg3);
   }
   .empty {
     flex: 1 1 0;
@@ -725,7 +572,6 @@
     .floating .detail-grid { margin-top: 22vh; }
     .floating .hero { --hero-height: min(38vh, 320px); margin-top: max(-18vh, -156px); }
     .floating .hero h2 { overflow-wrap: anywhere; }
-    .floating .game-actions { margin-top: 18px; }
   }
   .page-body {
     position: relative;
@@ -755,120 +601,11 @@
     font-size: 13px;
     color: var(--fg2);
   }
-  .reveal {
-    all: unset;
-    box-sizing: border-box;
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 36px;
-    padding: 0 14px;
-    border-radius: 18px;
-    background: rgba(20, 20, 20, 0.74);
-    color: #fff;
-    font-size: 13px;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-  .rehide {
-    all: unset;
-    box-sizing: border-box;
-    position: absolute;
-    right: 8px;
-    top: 8px;
-    width: 32px;
-    height: 32px;
-    display: grid;
-    place-items: center;
-    border-radius: 16px;
-    background: rgba(20, 20, 20, 0.66);
-    color: #fff;
-    cursor: pointer;
-  }
-  .reveal:focus-visible,
-  .rehide:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-  .phone-notice {
-    margin-top: 22px;
-    border-radius: 14px;
-    font-size: 14px;
-    line-height: 20px;
-  }
   .detail-grid,
   .detail-col {
     display: flex;
     flex-direction: column;
     min-width: 0;
-  }
-  .game-actions { margin-top: 26px; }
-  .game-actions.tight {
-    margin-top: 12px;
-  }
-  .trend-wrap {
-    margin-top: 22px;
-  }
-  .primary {
-    height: 48px;
-    border-radius: 24px;
-    font-size: 15px;
-  }
-  .ghost {
-    flex: 0 0 auto;
-    width: 46px;
-    height: 48px;
-    border-radius: 24px;
-  }
-  .quick-links {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    margin-top: 18px;
-  }
-  .quick-link {
-    all: unset;
-    box-sizing: border-box;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    height: 40px;
-    padding: 0 12px;
-    border-radius: 12px;
-    background: var(--field);
-    color: var(--fg2);
-    font-size: 13.5px;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-  .quick-link:active {
-    background: var(--sel);
-    color: var(--fg);
-  }
-  .cp {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    margin: -3px -6px -3px 0;
-    padding: 3px 6px 3px 8px;
-    border-radius: 6px;
-    color: var(--fg);
-    cursor: pointer;
-  }
-  .cp :global(svg) {
-    color: var(--fg3);
-  }
-  .cp select {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    cursor: pointer;
   }
   .quiet {
     height: 44px;
@@ -882,45 +619,6 @@
   .remove {
     align-self: center;
     margin-top: 10px;
-  }
-  .meta {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    column-gap: 20px;
-    row-gap: 12px;
-    margin: 26px 0 0;
-    font-size: 14px;
-  }
-  .meta dt {
-    color: var(--fg3);
-  }
-  .meta dd {
-    margin: 0;
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-  }
-  .trend-head {
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    color: var(--fg3);
-    margin-bottom: 8px;
-  }
-  .trend {
-    display: flex;
-    align-items: flex-end;
-    gap: 2px;
-    height: 40px;
-    border-bottom: 1px solid var(--line);
-  }
-  .tb {
-    flex: 1;
-    min-width: 0;
-    border-radius: 2px 2px 0 0;
-    background: var(--line);
-  }
-  .tb.on {
-    background: var(--chart);
   }
   .toast {
     position: absolute;
@@ -986,34 +684,6 @@
     .hero h2 {
       margin: 12px 0 4px;
       font-size: 17px;
-    }
-    .game-actions {
-      margin-top: 0;
-    }
-    .primary {
-      height: 42px;
-      border-radius: 21px;
-      font-size: 14px;
-    }
-    .ghost {
-      width: 42px;
-      height: 42px;
-      border-radius: 21px;
-    }
-    .meta {
-      margin-top: 16px;
-      row-gap: 9px;
-      font-size: 13.5px;
-    }
-    .quick-links {
-      margin-top: 14px;
-    }
-    .quick-link {
-      height: 36px;
-      font-size: 13px;
-    }
-    .trend-wrap {
-      margin-top: 16px;
     }
   }
   @media (prefers-reduced-motion: reduce) {

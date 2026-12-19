@@ -3,7 +3,7 @@
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { activeSkin } from "../lib/prefs.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import Icon from "./Icon.svelte";
   import PhoneSettingsHeader from "./PhoneSettingsHeader.svelte";
 
@@ -19,7 +19,7 @@
   }
 
   let { title, backLabel, summary, grouped = false, picking = false, children }: Props = $props();
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
   const fullscreen = $derived(device.phone && picking);
 </script>
 

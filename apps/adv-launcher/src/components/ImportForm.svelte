@@ -1,7 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import type { ImportPick } from "../lib/import-flow.svelte";
-  import { activeSkin, prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import ImportEncoding from "./ImportEncoding.svelte";
   import PhoneImportEncoding from "./PhoneImportEncoding.svelte";
   import ImportOption from "./ImportOption.svelte";
@@ -9,7 +9,7 @@
   import SettingsSeg from "./SettingsSeg.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
   const image = $derived(pick.vndb?.image);
 </script>
 

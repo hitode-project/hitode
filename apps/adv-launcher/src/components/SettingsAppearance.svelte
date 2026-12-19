@@ -1,7 +1,8 @@
 <script lang="ts">
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
-  import { activeSkin, prefs, SKINS } from "../lib/prefs.svelte";
+  import { BACKDROPS, SKINS } from "../lib/skins";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref as set } from "../lib/settings-form.svelte";
   import SettingsAccent from "./SettingsAccent.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
@@ -9,9 +10,6 @@
 
   let { phone = false }: { phone?: boolean } = $props();
   const variant = $derived(phone ? "phone" : "page");
-  const backgrounds = [
-    ["solid", "纯色"], ["tonal", "同色"], ["blended", "邻色"], ["warm", "冷暖"],
-  ] as const;
 </script>
 
 <div class="appearance" class:phone>
@@ -20,7 +18,7 @@
     <SettingsSeg
       {variant}
       label={t("界面风格")}
-      value={activeSkin().id}
+      value={appearance.skin.id}
       onpick={(v) => set("skin", v)}
       options={SKINS.map(({ id, label }) => ({ value: id, label: t(label) }))}
     />
@@ -58,11 +56,11 @@
     <span>{t("强调色")}</span>
     <SettingsAccent touch={phone || device.touch} />
   </div>
-  {#if activeSkin().backdrops}
+  {#if appearance.skin.backdrops}
     <div class="row">
       <span>{t("背景")}</span>
       <div class="backgrounds" role="group" aria-label={t("背景")}>
-        {#each backgrounds as [value, label] (value)}
+        {#each BACKDROPS as [value, label] (value)}
           <button aria-pressed={prefs.backdrop === value} onclick={() => set("backdrop", value)}>
             <span style:background={`var(--bg-${value})`}></span>
             {t(label)}
@@ -84,7 +82,16 @@
 </div>
 
 <style>
-  .appearance { font-size: 14px; }
+  .appearance { font-size: 14px; container-type: inline-size; }
+  .appearance :global(.seg) { max-width: 100%; box-sizing: border-box; flex-wrap: wrap; }
+  @container (max-width: 280px) {
+    .row :global(.seg:has(button:nth-child(4))) {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      width: 100%;
+      border-radius: 18px;
+    }
+  }
   .phone { font-size: 15px; }
   .row {
     display: flex;
@@ -97,8 +104,8 @@
     box-sizing: border-box;
     border-bottom: 1px solid var(--line);
   }
-  :global([data-layout="floating"]) .backgrounds { width: 100%; }
-  :global([data-layout="floating"]) .backgrounds span { height: 44px; border-radius: 14px; }
+  :global([data-panels="cards"]) .backgrounds { width: 100%; }
+  :global([data-panels="cards"]) .backgrounds span { height: 44px; border-radius: 14px; }
   .backgrounds {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));

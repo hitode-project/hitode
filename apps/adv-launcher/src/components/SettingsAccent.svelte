@@ -54,8 +54,8 @@
   }
   .touch button { height: 46px; }
   .touch button span { width: 34px; height: 34px; }
-  :global([data-layout="floating"]) .swatches:not(.touch) { width: min(100%, 368px); }
-  :global([data-layout="floating"]) .swatches:not(.touch) button span { width: 30px; height: 30px; }
-  :global([data-layout="floating"]) .touch button { height: 50px; }
-  :global([data-layout="floating"]) .touch button span { width: 38px; height: 38px; }
+  :global([data-panels="cards"]) .swatches:not(.touch) { width: min(100%, 368px); }
+  :global([data-panels="cards"]) .swatches:not(.touch) button span { width: 30px; height: 30px; }
+  :global([data-panels="cards"]) .touch button { height: 50px; }
+  :global([data-panels="cards"]) .touch button span { width: 38px; height: 38px; }
 </style>

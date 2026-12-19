@@ -1,4 +1,5 @@
 import { mount } from "svelte";
+import "./themes.css";
 import "./app.css";
 import "./subpages.css";
 import "./covers.css";

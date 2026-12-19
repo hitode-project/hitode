@@ -7,10 +7,10 @@
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import { ImportPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { activeSkin } from "../lib/prefs.svelte";
+  import { appearance } from "../lib/prefs.svelte";
 
   const pick = new ImportPick();
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
 </script>
 
 <PhoneImportPage>

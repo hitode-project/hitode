@@ -76,3 +76,7 @@ class AndroidStorage {
 }
 
 export const androidStorage = new AndroidStorage();
+
+export function permissionBlocked(game: Game): boolean {
+  return androidStorage.blocked(game.path, game.offline);
+}

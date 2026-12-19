@@ -8,9 +8,11 @@
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
-  let { game, visible, now, onexpand, phone = false, unavailable }: {
+  let { game, visible, now, onexpand, scroller, ondismiss, phone = false, unavailable }: {
     game: Game;
     visible: boolean;
+    scroller: HTMLElement | undefined;
+    ondismiss: () => void;
     now: number;
     onexpand: (game: Game) => void;
     phone?: boolean;
@@ -18,6 +20,28 @@
   } = $props();
   const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const playLabel = $derived(game.lastPlayed === null ? t("开始游戏") : t("继续游戏"));
+
+  // Wheel and touch gestures also work at the scroll limits. For keyboard,
+  // controller and scrollbar scrolling, allow the grid's initial resize and
+  // scroll restoration to settle before listening for position changes.
+  $effect(() => {
+    const grid = scroller;
+    if (!visible || !grid) return;
+    const dismiss = ondismiss;
+    const touch = (event: TouchEvent) => { if (event.touches.length === 1) dismiss(); };
+    const wheel = (event: WheelEvent) => { if (!event.ctrlKey && event.deltaY) dismiss(); };
+    grid.addEventListener("wheel", wheel, { passive: true });
+    grid.addEventListener("touchmove", touch, { passive: true });
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => grid.addEventListener("scroll", dismiss, { once: true }));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      grid.removeEventListener("wheel", wheel);
+      grid.removeEventListener("touchmove", touch);
+      grid.removeEventListener("scroll", dismiss);
+    };
+  });
 </script>
 
 <!-- Keep the exit local so leaving the library never holds its layout open. -->

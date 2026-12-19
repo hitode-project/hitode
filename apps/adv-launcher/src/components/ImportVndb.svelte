@@ -6,14 +6,14 @@
   import type { Novel } from "../lib/host";
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { previewNovels } from "../lib/fake-import";
-  import { activeSkin, prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import ImportOption from "./ImportOption.svelte";
   import VndbConsent from "./VndbConsent.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
 
-  const floating = $derived(activeSkin().layout === "floating");
+  const floating = $derived(appearance.cardPanels);
   let query = $state(untrack(() => inTauri ? pick.title : ""));
   let results = $state<Novel[]>([]);
   let more = $state(false);
