@@ -28,7 +28,7 @@
   class:on={selected}
   class:phone
   class:gone={prefs.dimOfflineCards && (game.offline !== null || blocked)}
-  title={prefs.showCardTitles ? undefined : game.title}
+  title={prefs.cardText === "hidden" ? game.title : undefined}
   {...events}
   aria-label={game.offline === "disk"
     ? `${game.title}，${t("磁盘未连接")}`
@@ -49,10 +49,10 @@
       {/if}
     {/snippet}
   </Cover>
-  {#if prefs.showCardTitles}
-    <span class="names">
+  {#if prefs.cardText !== "hidden"}
+    <span class="names" style:text-align={prefs.cardText}>
       <span class="ttl" lang="ja">{game.title}</span>
-      {#if !phone && game.brand}<span class="sub" lang="ja">{game.brand}</span>{/if}
+      {#if game.brand}<span class="sub" lang="ja">{game.brand}</span>{/if}
     </span>
   {/if}
 </button>
@@ -64,7 +64,7 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 10px;
     cursor: pointer;
     min-width: 0;
     transition: scale 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
@@ -116,16 +116,16 @@
   }
   .names {
     /* Even height so rows stay uniform while arranging. */
-    min-height: 38px;
+    min-height: 40px;
     padding-inline: 2px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
     min-width: 0;
   }
   .ttl {
     flex: 0 0 auto;
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     line-height: 1.5;
     white-space: nowrap;
@@ -183,18 +183,6 @@
   :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
     transform: translateY(-6px);
     box-shadow: 0 18px 26px -8px var(--art-shadow);
-  }
-  .card.phone { gap: 6px; }
-  .phone .names { min-height: 3em; font-size: 12px; }
-  .phone .ttl {
-    font-size: 12px;
-    font-weight: 500;
-    white-space: normal;
-    display: -webkit-box;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    word-break: break-word;
   }
   .phone .badge, .phone .veil { font-size: 10px; padding: 2px 6px; }
   @media (prefers-reduced-motion: reduce) {

@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BACKDROPS, resolveSkin, SKINS, skinAttributes, type Skin } from "./skins.ts";
+import { BACKDROPS, DEFAULT_SKIN, resolveSkin, SKINS, skinAttributes, type Skin } from "./skins.ts";
 
-test("saved style ids remain stable and unknown styles fall back to Columns", () => {
+test("Float is the first style and the default for missing or unknown preferences", () => {
+  assert.equal(SKINS[0].id, "float");
+  assert.equal(DEFAULT_SKIN, SKINS[0]);
+  for (const id of [undefined, null, "", "missing"]) assert.equal(resolveSkin(id), DEFAULT_SKIN);
+});
+
+test("saved style ids keep their original layouts", () => {
   assert.equal(resolveSkin("columns").layout, "split");
   assert.equal(resolveSkin("float").layout, "floating");
-  for (const id of [undefined, null, "", "missing"]) assert.equal(resolveSkin(id).id, "columns");
 });
 
 test("every registered skin has a unique id and consistent grid spacing", () => {

@@ -22,7 +22,7 @@ export interface Prefs {
   accent: Accent;
   /** Blur covers of games marked adult until revealed. */
   blurAdult: boolean;
-  showCardTitles: boolean;
+  cardText: "left" | "center" | "hidden";
   dimOfflineCards: boolean;
   language: Language;
   scale: Scale;
@@ -71,7 +71,7 @@ const defaults: Prefs = {
   muted: false,
   accent: "blue",
   blurAdult: true,
-  showCardTitles: true,
+  cardText: "center",
   dimOfflineCards: true,
   language: "auto",
   scale: "fit",
@@ -103,10 +103,22 @@ function load(): Prefs {
   try {
     const raw = localStorage.getItem(KEY);
     if (raw) {
-      const saved = JSON.parse(raw);
+      const { skinVersion, ...saved } = JSON.parse(raw);
       // The previous filter choices were preview-only controls.
       if (saved.filter === "smooth" || saved.filter === "sharp") saved.filter = "off";
-      return { ...defaults, ...saved };
+      // Keep the former opt-out when migrating the title switch.
+      if (!["left", "center", "hidden"].includes(saved.cardText)) {
+        saved.cardText = saved.showCardTitles === false ? "hidden" : defaults.cardText;
+      }
+      delete saved.showCardTitles;
+      const values = { ...defaults, ...saved };
+      // Older profiles stored Columns even when the player never chose a style.
+      // Start them on Float once, then honor any subsequent choice.
+      if (skinVersion === undefined) {
+        values.skin = defaults.skin;
+        persist(values);
+      }
+      return values;
     }
   } catch {
     // Storage may be unavailable; fall back to defaults.
@@ -124,8 +136,12 @@ export const appearance = {
 };
 
 export function savePrefs(): void {
+  persist(prefs);
+}
+
+function persist(values: Prefs): void {
   try {
-    localStorage.setItem(KEY, JSON.stringify(prefs));
+    localStorage.setItem(KEY, JSON.stringify({ ...values, skinVersion: 1 }));
   } catch {
     // Not persisted this session.
   }

@@ -38,7 +38,7 @@
 {/if}
 <span class="sr" aria-live="polite">{moved}</span>
 <div
-  class="grid" class:phone class:covers-only={!prefs.showCardTitles}
+  class="grid" class:phone class:covers-only={prefs.cardText === "hidden"}
   style:grid-template-columns={size.template}
   style:--cover-height={size.height}
   style:--grid-gap={size.gap + "px"}
