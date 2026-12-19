@@ -1,8 +1,10 @@
-//! Color copies and full-source LINEAR scaling share the GPU and COM owners.
-//! Cropped scaling and depth/MSAA remain unavailable.
+//! Color copies and scaling use neutral GPU blits without guest drawing state.
 use super::*;
 use adv_abi::types::POINT;
 use adv_device::surface::Rect;
+
+// MINFPOINT, MINFLINEAR, MAGFPOINT and MAGFLINEAR.
+pub(super) const FILTER_CAPS: u32 = 0x03000300;
 
 pub(super) fn register(registry: &mut Registry) {
     registry.register(stretch_ABI);
@@ -91,7 +93,6 @@ fn stretch_body(
         || dst.desc.Pool != 0
         || resources::locked(env, src)
         || resources::locked(env, dst)
-        || !(0..=2).contains(&filter)
     {
         return Outcome::Return(INVALID);
     }
@@ -103,11 +104,15 @@ fn stretch_body(
         Ok(rect) => rect,
         Err(error) => return Outcome::Return(error),
     };
+    let sampling = match filter {
+        0 | 1 => adv_device::gpu::Filter::Nearest,
+        2 => adv_device::gpu::Filter::Linear,
+        _ => return Outcome::Return(INVALID),
+    };
     let source_description = src.desc;
     let destination_description = dst.desc;
     let unavailable = |env: &mut Env<'_>, reason: &str| {
         // Actual requested rectangles belong in the bounded warning evidence.
-        // Equal-size hot calls avoid allocating this diagnostic string.
         adv_abi::warn_unavailable(
             env,
             "IDirect3DDevice9::StretchRect",
@@ -142,10 +147,7 @@ fn stretch_body(
     }
     // RGBX-to-ARGB conversion samples the existing opaque image interpretation;
     // it must not expose the physical unused X byte as stored alpha.
-    if !matches!(
-        (src.desc.Format, dst.desc.Format),
-        (21, 21) | (22, 22) | (21, 22) | (22, 21) | (23, 23)
-    ) {
+    if !format::convertible(src.desc.Format, dst.desc.Format) {
         return unavailable(
             env,
             "color blits support 21/22 and same-format 23; other format conversions are unavailable",
@@ -157,16 +159,8 @@ fn stretch_body(
             "render-target to offscreen-plain blits are unavailable",
         );
     }
-    if (from.w, from.h) != (to.w, to.h) {
-        if from.x != 0 || from.y != 0 || from.w != src.desc.Width || from.h != src.desc.Height {
-            return unavailable(env, "cropped-source scaling is unavailable");
-        }
-        if dst.desc.Usage & 1 == 0 {
-            return unavailable(env, "scaled blits require a render-target destination");
-        }
-        if filter != 2 {
-            return unavailable(env, "scaling currently requires LINEAR filtering");
-        }
+    if (from.w, from.h) != (to.w, to.h) && dst.desc.Usage & 1 == 0 {
+        return unavailable(env, "scaled blits require a render-target destination");
     }
     let source_id = com(env)
         .identity::<Payload>(&env.sys.objects, source.addr())
@@ -176,9 +170,6 @@ fn stretch_body(
         .unwrap();
     if dst.container.is_some() && dst.desc.Usage & 1 == 0 {
         return unavailable(env, "texture destinations require render-target usage");
-    }
-    if source_id == destination_id {
-        return unavailable(env, "same-surface StretchRect is unavailable");
     }
     let provider = env.ext.get::<State>().provider;
     let Some(source) = src
@@ -191,6 +182,12 @@ fn stretch_body(
     let Some(destination) = dst.surface.and_then(|id| (provider.target)(env.ext, id)) else {
         return unavailable(env, "destination surface has no shared GPU image");
     };
+    if source.shares_storage(&destination.image) {
+        return unavailable(
+            env,
+            "StretchRect requires distinct source and destination allocations",
+        );
+    }
     // Equal-size copies stay exact. Scaled copies use the isolated neutral
     // scaling state; guest scene/blend/alpha/depth state is not involved.
     let resources = [
@@ -206,11 +203,7 @@ fn stretch_body(
             rectangle: from,
             destination,
             region: to,
-            filter: if filter == 2 {
-                adv_device::gpu::Filter::Linear
-            } else {
-                adv_device::gpu::Filter::Nearest
-            },
+            filter: sampling,
             resources,
         },
     )
@@ -509,12 +502,7 @@ fn color_fill(
             None,
         ),
     };
-    // The fill takes the path of a locked write of the packed color, so a
-    // readback returns exactly the packed bytes.
-    let Some((pixels, pitch)) = format::pack(format, color).and_then(|texel| {
-        let pixels = texel.repeat(to.w as usize * to.h as usize);
-        format::upload(format, pixels, format::pitch(format, to.w)?, to.w, to.h)
-    }) else {
+    let Some((pixels, pitch)) = format::fill(&target.image, format, color, to) else {
         return Outcome::Return(INVALID);
     };
     if level.is_none() {
@@ -533,82 +521,6 @@ fn color_fill(
             pitch,
             rectangle: to,
         },
-    )
-}
-
-/// Format interpretation belongs to this frontend; neutral drawing already
-/// samples opaque images with alpha one and never uses guest render state.
-pub(super) fn copy(
-    gpu: &mut Gpu,
-    source: &adv_device::gpu::Image,
-    from: Rect,
-    destination: &Target,
-    to: Rect,
-    filter: adv_device::gpu::Filter,
-) -> Result<(), adv_device::gpu::Error> {
-    use adv_device::gpu::{AlphaMode, DrawState, Filter, TextureOp, Vertex};
-    if (source.alpha_mode() != AlphaMode::Opaque
-        || destination.image.alpha_mode() != AlphaMode::Stored)
-        && ((from.w, from.h) == (to.w, to.h) || filter == Filter::Linear)
-    {
-        return gpu.blit(source, from, &destination.image, to, filter);
-    }
-    let coordinates = |offset: u32, size: u32, total: u32, output: u32| {
-        if size == output {
-            (
-                offset as f32 / total as f32,
-                (offset + size) as f32 / total as f32,
-            )
-        } else if output <= size {
-            (0., 1.)
-        } else if size == 1 {
-            (0.5, 0.5)
-        } else {
-            (
-                0.,
-                output as f32 * (size - 1) as f32 / (size as f32 * (output - 1) as f32),
-            )
-        }
-    };
-    let (u0, u1) = coordinates(from.x, from.w, source.width(), to.w);
-    let (v0, v1) = coordinates(from.y, from.h, source.height(), to.h);
-    let (w, h) = (destination.image.width(), destination.image.height());
-    let (x0, x1) = (
-        to.x as f32 * 2. / w as f32 - 1.,
-        (to.x + to.w) as f32 * 2. / w as f32 - 1.,
-    );
-    let (y0, y1) = (
-        1. - to.y as f32 * 2. / h as f32,
-        1. - (to.y + to.h) as f32 * 2. / h as f32,
-    );
-    let vertex = |x, y, u, v| Vertex {
-        position: [x, y, 0., 1.],
-        color: [1.; 4],
-        uv: [u, v],
-    };
-    let vertices = [
-        vertex(x0, y0, u0, v0),
-        vertex(x1, y0, u1, v0),
-        vertex(x1, y1, u1, v1),
-        vertex(x0, y0, u0, v0),
-        vertex(x1, y1, u1, v1),
-        vertex(x0, y1, u0, v1),
-    ];
-    let mut state = DrawState::new(w, h);
-    state.texture_op = TextureOp::Texture;
-    state.alpha_texture_op = TextureOp::Texture;
-    state.sampler.min = if filter == Filter::Linear {
-        Filter::Linear
-    } else {
-        Filter::Nearest
-    };
-    state.sampler.mag = state.sampler.min;
-    state.scissor = Some(to);
-    gpu.draw(
-        &destination.clone().with_depth(None)?,
-        &vertices,
-        Some(source),
-        state,
     )
 }
 

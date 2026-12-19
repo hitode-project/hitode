@@ -131,6 +131,85 @@ fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {
 }
 
 #[test]
+// spec: GFX-REC-11, GFX-FIXED-2
+fn disabled_cascade_reuses_draws_until_a_state_block_restores_sampling() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    let builds = std::cell::Cell::new(0);
+    f.okay("IDirect3DDevice9::SetPixelShader", &[d, 0]);
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x144]);
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let output = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[d, 2, 2, 1, 0, 21, 1, output, 0],
+    );
+    let texture = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
+    f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, output]);
+    let block = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 0, 1, 1]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 0, 3, 3]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 1);
+    let owner = id(&mut f);
+    assert!(
+        frame(&mut env(&mut f), owner)
+            .binding_cache
+            .as_ref()
+            .unwrap()
+            .samples
+            .is_empty()
+    );
+    f.okay("IDirect3DStateBlock9::Apply", &[block]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 2);
+    assert_eq!(
+        frame(&mut env(&mut f), owner)
+            .binding_cache
+            .as_ref()
+            .unwrap()
+            .samples
+            .len(),
+        1
+    );
+}
+
+#[test]
+// spec: GFX-REC-7, GFX-REC-11, GFX-FIXED-2
+fn pixel_shader_reuse_tracks_only_read_stage_registers() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    let builds = std::cell::Cell::new(0);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 1, 3, 3]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 1, "fixed combiner is bypassed");
+
+    // ps_1_1 texbem t1, t0 reads the matrix for stage 1, but not luminance.
+    let out = f.packet(0u32);
+    let shader = f.packet([0xffff0101u32, 67, 0xb00f0001, 0xb0e40000, 0xffff]);
+    f.okay("IDirect3DDevice9::CreatePixelShader", &[d, shader, out]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShader",
+        &[d, f.m.cpu.read_u32(out).unwrap()],
+    );
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    for (slot, kind, expected) in [(0, 7, 2), (1, 22, 2), (1, 7, 3)] {
+        f.okay(
+            "IDirect3DDevice9::SetTextureStageState",
+            &[d, slot, kind, 1f32.to_bits()],
+        );
+        reuse_draw(&mut f, &[0, 1, 2], &builds);
+        assert_eq!(builds.get(), expected);
+    }
+}
+
+#[test]
 // spec: GFX-REC-11
 fn d3d9_reuse_invalidates_all_draw_inputs() {
     let (mut f, data) = reuse_fixture();
@@ -158,6 +237,37 @@ fn d3d9_reuse_invalidates_all_draw_inputs() {
         &[d, 2, 2, 1, 0, 21, 1, output, 0],
     );
     let texture = f.m.cpu.read_u32(output).unwrap();
+
+    // The initial shader only reads c0. A binding change cannot affect it.
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 1, "unused sampler");
+    // Now sample s1 and multiply by c0. Binding s0 still has no effect.
+    let sampling = f.packet([
+        0xffff0200u32,
+        0x0200001f,
+        0x90000000,
+        0xa00f0801,
+        0x03000042,
+        0x800f0000,
+        0xb0e40000,
+        0xa0e40801,
+        0x03000005,
+        0x800f0800,
+        0x80e40000,
+        0xa0e40000,
+        0xffff,
+    ]);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[d, sampling, output],
+    );
+    let sampling = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DDevice9::SetPixelShader", &[d, sampling]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, 0]);
+    reuse_draw(&mut f, &[0, 1, 2], &builds);
+    assert_eq!(builds.get(), 2, "s0 is not sampled");
     let declaration = f.packet([
         [0u8, 0, 0, 0, 3, 0, 9, 0],
         [0, 0, 16, 0, 4, 0, 10, 0],
@@ -187,8 +297,8 @@ fn d3d9_reuse_invalidates_all_draw_inputs() {
     let vertex = f.m.cpu.read_u32(output).unwrap();
     for (name, args) in [
         ("SetRenderState", vec![d, 22, 1]),
-        ("SetSamplerState", vec![d, 0, 5, 2]),
-        ("SetTexture", vec![d, 0, texture]),
+        ("SetSamplerState", vec![d, 1, 5, 2]),
+        ("SetTexture", vec![d, 1, texture]),
         ("SetPixelShaderConstantF", vec![d, 0, constant, 1]),
         ("SetViewport", vec![d, viewport]),
         ("SetVertexShader", vec![d, vertex]),
@@ -779,6 +889,21 @@ fn fast_path_retains_more_than_256_distinct_states_without_thrashing() {
     // Frames 0..2 trigger whole-target rest; frame 3 warms the fast cache with
     // 300 states; frames 4..5 re-probe reuse and rest again on frame 6.
     for frame_idx in 0..7u32 {
+        if frame_idx == 6 {
+            // Binding a texture on the disabled second stage must not evict
+            // or bypass the entries warmed on frame 3.
+            f.m.ext
+                .get_mut::<State>()
+                .tables
+                .insert("IDirect3DTexture9", 0);
+            let out = f.packet(0u32);
+            f.okay(
+                "IDirect3DDevice9::CreateTexture",
+                &[d, 2, 2, 1, 0, 21, 1, out, 0],
+            );
+            let texture = f.m.cpu.read_u32(out).unwrap();
+            f.okay("IDirect3DDevice9::SetTexture", &[d, 1, texture]);
+        }
         let before = f.m.ext.get::<State>().frames;
         let offset = (frame_idx % 7) as f32;
         let tri = [

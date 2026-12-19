@@ -19,24 +19,31 @@ struct DrawParameters { values:array<vec4<u32>,40> }
 fn adv_combine(op:u32,c:vec4<f32>,t:vec4<f32>)->vec4<f32> {
   switch op {case 0u:{return c;}case 1u:{return t;}case 2u:{return c*t;}case 3u:{return clamp(c+t,vec4<f32>(0.0),vec4<f32>(1.0));}case 4u:{return clamp(c-t,vec4<f32>(0.0),vec4<f32>(1.0));}case 5u:{return clamp(c*t*2.0,vec4<f32>(0.0),vec4<f32>(1.0));}default:{return clamp(c*t*4.0,vec4<f32>(0.0),vec4<f32>(1.0));}}
 }
-fn adv_argument(a:u32,diffuse:vec4<f32>,current:vec4<f32>,texel:vec4<f32>)->vec4<f32> {
+"#;
+
+const BASIC_ARGUMENT: &str = r#"fn adv_argument(a:u32,diffuse:vec4<f32>,current:vec4<f32>,texel:vec4<f32>)->vec4<f32> {
   switch a {case 0u:{return diffuse;}case 1u:{return current;}default:{return texel;}}
 }
-fn adv_stage(op:u32,a1:vec4<f32>,a2:vec4<f32>,current:vec4<f32>)->vec4<f32> {
+"#;
+const EXTENDED_ARGUMENT: &str = r#"fn adv_argument(a:u32,diffuse:vec4<f32>,current:vec4<f32>,texel:vec4<f32>)->vec4<f32> {
+  var v=texel;switch (a&15u) {case 0u:{v=diffuse;}case 1u:{v=current;}case 3u:{v=bitcast<vec4<f32>>(draw_parameters.values[36]);}default:{}}if (a&32u)!=0u {v=vec4<f32>(v.a);}if (a&16u)!=0u {v=vec4<f32>(1.0)-v;}return v;
+}
+"#;
+const STAGE_HELPERS: &str = r#"fn adv_stage(op:u32,a1:vec4<f32>,a2:vec4<f32>,current:vec4<f32>)->vec4<f32> {
   switch op {case 2u:{return a1;}case 3u:{return a2;}case 4u:{return a1*a2;}case 5u:{return clamp(a1*a2*2.0,vec4<f32>(0.0),vec4<f32>(1.0));}case 6u:{return clamp(a1*a2*4.0,vec4<f32>(0.0),vec4<f32>(1.0));}case 7u:{return clamp(a1+a2,vec4<f32>(0.0),vec4<f32>(1.0));}case 10u:{return clamp(a1-a2,vec4<f32>(0.0),vec4<f32>(1.0));}default:{return current;}}
 }
 fn adv_alpha(a:f32)->bool {
  let r=bitcast<f32>(draw_parameters.values[1].w);
  switch draw_parameters.values[1].z {case 0u:{return false;}case 1u:{return a<r;}case 2u:{return a==r;}case 3u:{return a<=r;}case 4u:{return a>r;}case 5u:{return a!=r;}case 6u:{return a>=r;}default:{return true;}}
 }
-struct Interpolated {
- @builtin(position) position:vec4<f32>,
- @location(0) c0:vec4<f32>, @location(1) c1:vec4<f32>,
- @location(2) t0:vec4<f32>, @location(3) t1:vec4<f32>,
- @location(4) t2:vec4<f32>, @location(5) t3:vec4<f32>,
- @location(6) t4:vec4<f32>, @location(7) t5:vec4<f32>,
- @location(8) t6:vec4<f32>, @location(9) t7:vec4<f32>,
- @location(10) clip0:vec4<f32>, @location(11) clip1:vec2<f32>, @location(12) fog:f32,
+struct Varyings {
+ position:vec4<f32>,
+ c0:vec4<f32>, c1:vec4<f32>,
+ t0:vec4<f32>, t1:vec4<f32>,
+ t2:vec4<f32>, t3:vec4<f32>,
+ t4:vec4<f32>, t5:vec4<f32>,
+ t6:vec4<f32>, t7:vec4<f32>,
+ clip0:vec4<f32>, clip1:vec2<f32>, fog:f32,
 }
 "#;
 pub(crate) fn build(
@@ -116,11 +123,15 @@ fn build_program(
     let vertex_fog = vs.is_none() && fixed & 32 != 0;
     let mut used = varyings(ps, second || legacy.is_some());
     used[1] |= specular;
-    let mut s = TYPES.replace("struct Interpolated", "struct Varyings");
-    for n in 0..13 {
-        s = s.replace(&format!("@location({n}) "), "");
-    }
-    s = s.replace("@builtin(position) ", "");
+    let mut s = String::from(TYPES);
+    s.push_str(
+        if stage_arguments || (second && fixed != 0) || legacy.is_some() {
+            EXTENDED_ARGUMENT
+        } else {
+            BASIC_ARGUMENT
+        },
+    );
+    s.push_str(STAGE_HELPERS);
     s.push_str("struct Interpolated { @builtin(position) position:vec4<f32>,\n");
     for (n, name) in fields().iter().enumerate() {
         if used[n] {
@@ -147,9 +158,6 @@ fn build_program(
         s.push_str("@location(13) @interpolate(flat, first) line:vec4<f32>,\n");
     }
     s.push_str("}\n");
-    if stage_arguments || (second && fixed != 0) || legacy.is_some() {
-        s = s.replace("switch a {case 0u:{return diffuse;}case 1u:{return current;}default:{return texel;}}", "var v=texel;switch (a&15u) {case 0u:{v=diffuse;}case 1u:{v=current;}case 3u:{v=bitcast<vec4<f32>>(draw_parameters.values[36]);}default:{}}if (a&32u)!=0u {v=vec4<f32>(v.a);}if (a&16u)!=0u {v=vec4<f32>(1.0)-v;}return v;");
-    }
     // Keep the compact single-stage shader and its pipeline cache key unchanged.
     if ps.is_none() && legacy.is_none() && (stage_arguments || second) {
         s.push_str(

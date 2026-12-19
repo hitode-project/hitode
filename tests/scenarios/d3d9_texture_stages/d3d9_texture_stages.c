@@ -1,9 +1,8 @@
 /* Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O2 d3d9_texture_stages.c -o d3d9_texture_stages.exe -ld3d9 */
-/* Every stage-0 colour and alpha combination either fails at its setter or
- * draws the documented D3D9 result. d3d9-texture-stages.bin holds, per
- * combination, the setter results, the draw result and the read pixel.
- * Exit status: 0 when every accepted combination drew its expected pixel,
- * else 10 + the number of wrong combinations (at most 200). */
+/* Check the advertised operations, active arguments and colour/alpha results.
+ * d3d9-texture-stages.bin holds the setters, draw result and pixel per
+ * combination, followed by draw results and pixels for cascade tests.
+ * Wrong results exit with 10 plus the failure count, capped at 200 failures. */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -22,6 +21,7 @@ static const DWORD FACTOR = 0x30102040u;
 static const DWORD OPS[] = {
     D3DTOP_SELECTARG1, D3DTOP_SELECTARG2, D3DTOP_MODULATE, D3DTOP_MODULATE2X,
     D3DTOP_MODULATE4X, D3DTOP_ADD, D3DTOP_SUBTRACT,
+    D3DTOP_BLENDDIFFUSEALPHA, D3DTOP_BLENDTEXTUREALPHA,
 };
 static const DWORD ARGS[] = {D3DTA_DIFFUSE, D3DTA_CURRENT, D3DTA_TEXTURE, D3DTA_TFACTOR};
 
@@ -50,6 +50,10 @@ static int combine(DWORD op, int a, int b) {
     case D3DTOP_MODULATE2X: v = 2 * a * b / 255; break;
     case D3DTOP_MODULATE4X: v = 4 * a * b / 255; break;
     case D3DTOP_ADD: v = a + b; break;
+    case D3DTOP_BLENDDIFFUSEALPHA:
+    case D3DTOP_BLENDTEXTUREALPHA:
+        v = channel(op == D3DTOP_BLENDDIFFUSEALPHA ? DIFFUSE : TEXEL, 24);
+        return (a * v + b * (255 - v)) / 255;
     default: v = a - b; return v < 0 ? 0 : v; /* SUBTRACT */
     }
     return v > 255 ? 255 : v;
@@ -70,6 +74,25 @@ static int close_to(DWORD a, DWORD b) {
         if (d < -2 || d > 2) return 0;
     }
     return 1;
+}
+
+static int check_draw(IDirect3DDevice9 *d, IDirect3DSurface9 *back, IDirect3DSurface9 *read,
+                      const Vertex *quad, DWORD expected) {
+    D3DLOCKED_RECT lock;
+    DWORD passes = 0, pixel;
+    HRESULT hr;
+    if (FAILED(IDirect3DDevice9_ValidateDevice(d, &passes)) || passes != 1 ||
+        FAILED(IDirect3DDevice9_Clear(d, 0, NULL, D3DCLEAR_TARGET, 0x01020304u, 1, 0)) ||
+        FAILED(IDirect3DDevice9_BeginScene(d))) return 0;
+    hr = IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+    put((DWORD)hr);
+    if (FAILED(IDirect3DDevice9_EndScene(d)) || FAILED(hr) ||
+        FAILED(IDirect3DDevice9_GetRenderTargetData(d, back, read)) ||
+        FAILED(IDirect3DSurface9_LockRect(read, &lock, NULL, D3DLOCK_READONLY))) return 0;
+    pixel = *(DWORD *)((BYTE *)lock.pBits + EDGE / 2 * lock.Pitch + EDGE / 2 * 4);
+    IDirect3DSurface9_UnlockRect(read);
+    put(pixel);
+    return close_to(pixel, expected);
 }
 
 int main(void) {
@@ -134,9 +157,8 @@ int main(void) {
                     DWORD fixed[3] = {D3DTOP_SELECTARG1, D3DTA_TEXTURE, D3DTA_DIFFUSE};
                     DWORD varied[3] = {OPS[i], ARGS[j], ARGS[k]};
                     const DWORD *color = which ? fixed : varied, *alpha = which ? varied : fixed;
-                    HRESULT set[6], drawn = E_FAIL;
-                    DWORD pixel = 0, state;
-                    int accepted = 1;
+                    HRESULT set[6];
+                    DWORD state;
                     set[0] = IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, color[0]);
                     set[1] = IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG1, color[1]);
                     set[2] = IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG2, color[2]);
@@ -145,31 +167,39 @@ int main(void) {
                     set[5] = IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAARG2, alpha[2]);
                     for (state = 0; state < 6; ++state) {
                         put((DWORD)set[state]);
-                        if (FAILED(set[state])) accepted = 0;
+                        if (FAILED(set[state])) return 8;
                     }
-                    if (accepted) {
-                        IDirect3DDevice9_Clear(d, 0, NULL, D3DCLEAR_TARGET, 0x01020304u, 1, 0);
-                        IDirect3DDevice9_BeginScene(d);
-                        drawn = IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLESTRIP, 2, quad,
-                                                                 sizeof(Vertex));
-                        IDirect3DDevice9_EndScene(d);
-                        if (SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(d, back, read)) &&
-                            SUCCEEDED(IDirect3DSurface9_LockRect(read, &lock, NULL, D3DLOCK_READONLY))) {
-                            pixel = *(DWORD *)((BYTE *)lock.pBits + EDGE / 2 * lock.Pitch + EDGE / 2 * 4);
-                            IDirect3DSurface9_UnlockRect(read);
-                        }
-                        if (FAILED(drawn) || !close_to(pixel, expected(color, alpha))) ++wrong;
-                    }
-                    put((DWORD)drawn);
-                    put(pixel);
-                    /* The setters keep a rejected value out; restore a known state. */
-                    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-                    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-                    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG2, D3DTA_CURRENT);
-                    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-                    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-                    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
+                    if (!check_draw(d, back, read, quad, expected(color, alpha))) ++wrong;
                 }
+    D3DCAPS9 caps;
+    if (FAILED(IDirect3DDevice9_GetDeviceCaps(d, &caps))) return 7;
+    for (i = 0; i < sizeof OPS / sizeof *OPS; ++i)
+        if (!(caps.TextureOpCaps & (1u << (OPS[i] - 1)))) ++wrong;
+
+    /* Disabled colour ends the whole stage, including alpha. Alpha test
+     * distinguishes the vertex alpha (0x90) from the bound texel (0x60). */
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHATESTENABLE, TRUE);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+    IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHAREF, 128);
+    for (i = 0; i < 2; ++i) {
+        IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLORARG2, i ? D3DTA_TFACTOR : D3DTA_CURRENT);
+        if (!check_draw(d, back, read, quad, DIFFUSE)) ++wrong;
+    }
+    IDirect3DDevice9_SetRenderState(d, D3DRS_ALPHATESTENABLE, FALSE);
+    IDirect3DDevice9_SetTextureStageState(d, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    IDirect3DDevice9_SetTexture(d, 1, (IDirect3DBaseTexture9 *)texture);
+    IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_TEXCOORDINDEX, 0);
+    IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+    IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    if (FAILED(IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_COLORARG2, D3DTA_SPECULAR)) ||
+        FAILED(IDirect3DDevice9_SetTextureStageState(d, 1, D3DTSS_ALPHAARG1, D3DTA_TEMP)) ||
+        !check_draw(d, back, read, quad, (TEXEL & 0xffffff) | (DIFFUSE & 0xff000000))) ++wrong;
     CloseHandle(out);
     return wrong ? 10 + (wrong > 200 ? 200 : wrong) : 0;
 }

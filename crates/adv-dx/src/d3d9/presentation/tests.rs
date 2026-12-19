@@ -264,10 +264,9 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_stretch_support() {
     );
     assert_eq!(
         validate(&mut env, parameters(), partial, full, 0, GuestPtr::new(0)),
-        Err(UNAVAILABLE)
+        Ok(())
     );
-    // Clipped stretched destination must be rejected rather than silently
-    // changing the sampling ratio to an equal-size copy.
+    // Clipping retains the requested sampling ratio.
     let clipped_stretch = packet(
         &mut env,
         RECT {
@@ -286,7 +285,7 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_stretch_support() {
             0,
             GuestPtr::new(0)
         ),
-        Err(UNAVAILABLE)
+        Ok(())
     );
     // Extreme i32 stretched RECT spans must not overflow.
     let huge_src = packet(
@@ -316,7 +315,7 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_stretch_support() {
             0,
             GuestPtr::new(0)
         ),
-        Err(UNAVAILABLE)
+        Ok(())
     );
     // Completely off-screen stretched destination is a no-op rather than an error.
     let offscreen_stretch = packet(
@@ -430,7 +429,7 @@ fn copy_rectangles_and_dirty_hints_validate_permissions_and_stretch_support() {
 }
 
 #[test]
-fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels() {
+fn clipping_preserves_pixel_correspondence_and_original_stretch_edges() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     for (source, destination, transfer) in [
@@ -447,7 +446,7 @@ fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels
                 right: 18,
                 bottom: 13,
             },
-            Some(Transfer {
+            Some(Transfer::Translate {
                 source: Rect {
                     x: 0,
                     y: 0,
@@ -475,7 +474,7 @@ fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels
                 right: 3,
                 bottom: 2,
             },
-            Some(Transfer {
+            Some(Transfer::Translate {
                 source: Rect {
                     x: 4,
                     y: 4,
@@ -518,7 +517,7 @@ fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels
                 right: i32::MAX,
                 bottom: i32::MAX,
             },
-            Some(Transfer {
+            Some(Transfer::Translate {
                 source: Rect {
                     x: 0,
                     y: 0,
@@ -546,14 +545,12 @@ fn equal_rectangles_clip_source_and_destination_together_without_shifting_pixels
                 right: 8,
                 bottom: 6,
             },
-            Some(Transfer {
-                source: Rect {
-                    x: 0,
-                    y: 0,
-                    w: 16,
-                    h: 12,
+            Some(Transfer::Stretch {
+                mapping: BlitMapping {
+                    source: [0, 0, 16, 12],
+                    destination: [0, 0, 8, 6],
                 },
-                destination: Rect {
+                visible: Rect {
                     x: 0,
                     y: 0,
                     w: 8,
@@ -889,9 +886,9 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
             Handle(0),
             GuestPtr::new(0)
         ),
-        Outcome::Return(UNAVAILABLE)
+        Outcome::Return(0)
     ));
-    assert_eq!(env.ext.get::<Surfaces>().frames.len(), 1);
+    assert_eq!(env.ext.get::<Surfaces>().frames.len(), 2);
     assert_eq!(pixels(&mut env, &target.image), green);
     assert!(matches!(
         present(
@@ -962,6 +959,7 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
     assert!(env.ext.get::<State>().transfers.is_empty());
 }
 
+// spec: GFX-SWAP-1
 #[test]
 fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
     let mut machine = super::super::tests::machine();
@@ -1169,6 +1167,29 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
             bottom: 4,
         },
     );
+    // Writes queued by a failed Present must not leak into a later partial frame.
+    struct Submitted(Image);
+    let gpu = env.ext.get_mut::<State>().gpu.as_mut().unwrap();
+    let frozen = gpu.target(16, 12, false).unwrap().image;
+    gpu.point_copy(&front_target.image, &frozen).unwrap();
+    env.ext.insert(Submitted(frozen));
+    let provider = &mut env.ext.get_mut::<State>().provider;
+    provider.front_image = |ext, _| Ok(ext.get::<Submitted>().0.clone());
+    let publish = provider.present_copy;
+    let fail: PresentFn = |_, _, _, _, _| Err(Error::Invalid("presentation failed".into()));
+    provider.present_copy = fail;
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            small,
+            small,
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(INVALID)
+    ));
+    env.ext.get_mut::<State>().provider.present_copy = publish;
     assert!(matches!(
         present(
             &mut env,
@@ -1182,8 +1203,52 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
     ));
     assert_eq!(pixels(&mut env, &front_target.image), expected);
     assert_eq!(env.ext.get::<Surfaces>().frames.len(), 4);
+
+    // A failed resize must leave the submitted image available to front readers.
+    let provider = &mut env.ext.get_mut::<State>().provider;
+    provider.window = |_, _, _, _| Some((8, 6));
+    provider.present_copy = fail;
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            GuestPtr::new(0),
+            GuestPtr::new(0),
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(INVALID)
+    ));
+    let submitted = device(&env, pointer).unwrap().frame.submitted.unwrap();
+    assert_eq!(
+        env.ext.get::<Surfaces>().targets[&submitted].image.id(),
+        front_target.image.id()
+    );
     assert_eq!(device(&env, pointer).unwrap().front, Some(front));
     assert_eq!(env.ext.get::<Surfaces>().targets.len(), 2);
+
+    env.ext.get_mut::<State>().provider.present_copy = publish;
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            GuestPtr::new(0),
+            GuestPtr::new(0),
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(0)
+    ));
+    let resized = device(&env, pointer).unwrap().frame.submitted.unwrap();
+    let targets = &env.ext.get::<Surfaces>().targets;
+    assert_eq!(targets.len(), 2);
+    assert_eq!(
+        (
+            targets[&resized].image.width(),
+            targets[&resized].image.height()
+        ),
+        (8, 6)
+    );
     assert!(env.ext.try_get::<ApiDiagnostics>().is_none());
     assert_eq!(super::super::release(&mut env, pointer), 0);
     assert!(env.ext.get::<Surfaces>().targets.is_empty());
@@ -1281,9 +1346,9 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
     );
 }
 
-// spec: GFX-D3D9-2
+// spec: GFX-D3D9-2, GFX-SWAP-1
 #[test]
-fn stretched_copy_blits_full_back_buffer_into_destination_and_retains_back_buffer() {
+fn stretched_copy_retains_back_buffer_and_clips_without_rescaling() {
     let mut machine = super::super::tests::machine();
     let mut env = env(&mut machine);
     install_surfaces(&mut env);
@@ -1367,5 +1432,65 @@ fn stretched_copy_blits_full_back_buffer_into_destination_and_retains_back_buffe
         }
     }
     assert_eq!(pixels(&mut env, &target.image), back_pixels);
+
+    // The visible half of the destination must sample only the green half of
+    // the crop. Refitting the source after clipping would also copy blue.
+    let green = [0, 255, 0, 255];
+    env.ext
+        .get_mut::<State>()
+        .gpu
+        .as_mut()
+        .unwrap()
+        .upload(
+            &target.image,
+            Rect {
+                x: 8,
+                y: 0,
+                w: 8,
+                h: 12,
+            },
+            32,
+            &green.repeat(8 * 12),
+        )
+        .unwrap();
+    let crop = packet(
+        &mut env,
+        RECT {
+            left: 4,
+            top: 0,
+            right: 12,
+            bottom: 12,
+        },
+    );
+    let dest = packet(
+        &mut env,
+        RECT {
+            left: -2,
+            top: 0,
+            right: 2,
+            bottom: 12,
+        },
+    );
+    assert!(matches!(
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            crop,
+            dest,
+            Handle(0),
+            GuestPtr::new(0)
+        ),
+        Outcome::Return(0)
+    ));
+    let clipped = pixels(&mut env, &front_target.image);
+    for (after, before) in clipped
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(front_pixels.as_chunks::<64>().0)
+    {
+        assert_eq!(&after[..8], &green.repeat(2));
+        assert_eq!(&after[8..], &before[8..]);
+    }
     assert_eq!(super::super::release(&mut env, pointer), 0);
 }

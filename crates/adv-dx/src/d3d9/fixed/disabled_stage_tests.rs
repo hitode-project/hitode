@@ -112,14 +112,18 @@ mod disabled_stage_tests {
         let (pointer, _, _, _) = crate::d3d9::tests::setup(&mut env);
         let this = GuestPtr::new(pointer);
         let second = |env: &Env<'_>| {
-            second_stage(&current(env, pointer).unwrap(), [true, true]).map_err(|e| e.code)
+            let stages = current(env, pointer).unwrap().stages([true, true]);
+            stages
+                .validate()
+                .map(|()| stages.second())
+                .map_err(|e| Rejected::from(e).code)
         };
         assert_eq!(second(&env), Ok(None));
         for op in [12, 13] {
             for kind in [1, 4] {
                 assert_eq!(set_stage(&mut env, this, 0, kind, op), 0);
             }
-            assert!(programmable::active(&env, pointer));
+            assert!(!programmable::active(&env, pointer));
         }
         assert_eq!(set_stage(&mut env, this, 0, 1, 4), 0);
         assert_eq!(set_stage(&mut env, this, 0, 4, 2), 0);

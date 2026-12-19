@@ -90,6 +90,8 @@ pub struct SurfaceProvider {
     pub present: PresentFn,
     /// Snapshot a preserved COPY front without rotating its writable target.
     pub present_copy: PresentFn,
+    /// The last submitted image, independent of the surface's writable target.
+    pub front_image: fn(&mut Ext, u32) -> Result<adv_device::gpu::Image, String>,
     /// Complete a guest Present without publishing or executing a GPU command.
     pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
     /// Shared serial includes other devices, GDI, DirectDraw and video fronts.
@@ -424,6 +426,7 @@ impl State {
 enum Operation {
     Clear {
         target: Target,
+        outputs: [Option<crate::record::ResourceKey>; 3],
         rectangle: adv_device::surface::Rect,
         color: Option<[f64; 4]>,
         depth: Option<f32>,
@@ -1347,7 +1350,7 @@ fn create_device_from(
     let provider = env.ext.get::<State>().provider;
     let surface = match (provider.insert)(
         env.ext,
-        target.with_alpha_mode(targets::alpha_mode(normalized.BackBufferFormat)),
+        target.with_alpha_mode(format::alpha_mode(normalized.BackBufferFormat)),
     ) {
         Ok(s) => s,
         Err(_) => {
@@ -1644,7 +1647,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     if (provider.replace)(
         env.ext,
         surface,
-        target.with_alpha_mode(targets::alpha_mode(normalized.BackBufferFormat)),
+        target.with_alpha_mode(format::alpha_mode(normalized.BackBufferFormat)),
     )
     .is_err()
     {
@@ -1735,6 +1738,7 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             color,
             depth,
             stencil,
+            ..
         } => gpu
             .clear_region(target, *rectangle, *color, *depth, *stencil)
             .map(|()| Completion::Command),
@@ -1808,7 +1812,8 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             region,
             filter,
             ..
-        } => stretch::copy(&mut gpu, source, *rectangle, destination, *region, *filter)
+        } => gpu
+            .blit(source, *rectangle, &destination.image, *region, *filter)
             .map(|()| Completion::Command),
         Operation::Flush { .. } => unreachable!("flush is executed by the recording owner"),
     };
@@ -2066,7 +2071,7 @@ fn clear(
     z: f32,
     stencil: u32,
 ) -> Outcome {
-    if count != 0 || !rectangles.is_null() || flags == 0 || flags & !7 != 0 {
+    if (count == 0) != rectangles.is_null() || flags == 0 || flags & !7 != 0 {
         return Outcome::Return(INVALID);
     }
     let target = match targets::draw_target(env, this.addr()) {
@@ -2074,7 +2079,8 @@ fn clear(
         Err(error) => return Outcome::Return(error),
     };
     let target = if flags & 6 != 0 {
-        if device(env, this.addr()).is_none_or(|d| d.depth_stencil.is_none())
+        if (flags & 2 != 0 && !(0.0..=1.0).contains(&z))
+            || device(env, this.addr()).is_none_or(|d| d.depth_stencil.is_none())
             || (flags & 4 != 0 && !depth::has_stencil(env, this.addr()))
         {
             return Outcome::Return(INVALID);
@@ -2086,32 +2092,68 @@ fn clear(
     } else {
         target
     };
-    let color = [
-        ((color >> 16) & 255) as f64 / 255.,
-        ((color >> 8) & 255) as f64 / 255.,
-        (color & 255) as f64 / 255.,
-        (color >> 24) as f64 / 255.,
-    ];
-    let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .unwrap();
-    let rectangle = device(env, this.addr())
-        .unwrap()
-        .hot
-        .borrow()
-        .fixed
-        .clear_rect();
-    dispatch(
+    let color = format::clear_color(&target.image, color);
+    let (id, d) = device_with_id(env, this.addr()).unwrap();
+    let rectangle = d.hot.borrow().fixed.clear_rect();
+    if count == 0 && rectangle.empty() {
+        return Outcome::Return(0);
+    }
+    // The physical attachments and their logical identities must survive
+    // the same suspension, even if another thread changes the bindings.
+    let outputs = recording::outputs(env, d);
+    let clear = move |target, rectangle| Operation::Clear {
+        target,
+        outputs,
+        rectangle,
+        color: (flags & 1 != 0).then_some(color),
+        depth: (flags & 2 != 0).then_some(z),
+        stencil: (flags & 4 != 0).then_some(stencil),
+    };
+    if count == 0 {
+        return dispatch(env, id, clear(target, rectangle));
+    }
+    // Capture the entire list before dispatch. A recording limit can suspend
+    // the caller between rectangles, while other guest threads keep running.
+    let list = GuestPtr::<RECT>::new(rectangles.addr());
+    let mut regions = Vec::new();
+    for index in 0..count {
+        let Ok(r) = list.offset(index).and_then(|p| p.read(env.cpu)) else {
+            return Outcome::Return(INVALID);
+        };
+        let left = r.left.max(0) as u32;
+        let top = r.top.max(0) as u32;
+        let area = Rect {
+            x: left,
+            y: top,
+            w: (r.right.max(0) as u32).saturating_sub(left),
+            h: (r.bottom.max(0) as u32).saturating_sub(top),
+        }
+        .clipped(rectangle);
+        if !area.empty() {
+            regions.push(area);
+        }
+    }
+    clear_regions(
         env,
         id,
-        Operation::Clear {
-            target,
-            rectangle,
-            color: (flags & 1 != 0).then_some(color),
-            depth: (flags & 2 != 0).then_some(z),
-            stencil: (flags & 4 != 0).then_some(stencil),
-        },
+        regions
+            .into_iter()
+            .map(move |area| clear(target.clone(), area)),
     )
+}
+
+fn clear_regions(
+    env: &mut Env<'_>,
+    owner: Id,
+    mut regions: impl Iterator<Item = Operation> + 'static,
+) -> Outcome {
+    while let Some(clear) = regions.next() {
+        let result = dispatch(env, owner, clear);
+        if !matches!(result, Outcome::Return(0)) {
+            return recording::follow(env, result, move |env| clear_regions(env, owner, regions));
+        }
+    }
+    Outcome::Return(0)
 }
 #[win32(d3d9, name = "IDirect3DDevice9::Present", level = implement)]
 fn present(
@@ -2288,19 +2330,9 @@ fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>)
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
-    let second_err = {
-        let hot = d.hot.borrow();
-        if hot.shaders.pixel.is_none() {
-            fixed::second_stage(
-                &hot.fixed,
-                [hot.texture.is_some(), hot.shaders.textures[1].is_some()],
-            )
-            .err()
-        } else {
-            None
-        }
-    };
-    if let Some(error) = second_err {
+    let validation = d.hot.borrow().stages().validate();
+    if let Err(error) = validation {
+        let error = fixed::Rejected::from(error);
         adv_abi::warn_unavailable(env, "IDirect3DDevice9::ValidateDevice", error.reason);
         return error.code;
     }

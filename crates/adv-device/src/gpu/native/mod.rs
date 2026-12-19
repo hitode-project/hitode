@@ -67,7 +67,7 @@ pub use modern::{
     ModernDepth, ModernDraw, ModernShader, ModernTransfer, Predicate, QuerySlot, SlotBindings,
     Slots, StorageBinding, TimestampDisjoint, TransferBuffer,
 };
-pub use record::Readback;
+pub use record::{BlitMapping, Readback};
 pub use resources::{Depth, Image, ImageId, Staged, Target};
 pub use uniform::{BufferWindow, CapturedWindow, UniformWindow};
 

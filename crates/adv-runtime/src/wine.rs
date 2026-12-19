@@ -545,6 +545,7 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
         present: native_present,
 
         present_copy: native_present,
+        front_image: |ext, id| ext.get_mut::<Surfaces<Snapshot>>().front_image(id),
 
         repeat: |ext, id| ext.get_mut::<Surfaces<Snapshot>>().repeat_native_frame(id),
         presentation_serial: |ext| ext.get::<Surfaces<Snapshot>>().output_serial(),

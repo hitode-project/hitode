@@ -19,7 +19,7 @@ type SampleBinding = (usize, Id, u32, ImageId, u8);
 #[derive(PartialEq, Eq, Hash)]
 struct Signature {
     request: (i32, u32, Mode),
-    state: [u128; 15],
+    state: [u128; 8],
     target: (Option<Id>, Option<Id>, key::TargetKey),
     textures: SmallVec<[SampleBinding; 2]>,
     reads: SmallVec<[(Option<u128>, bool); 4]>,
@@ -85,7 +85,8 @@ fn signature(
     };
     let mut textures = SmallVec::new();
     let provider_target = env.ext.get::<State>().provider.target;
-    let mut push_texture = |slot: usize, id: Id| -> Result<(), u32> {
+    let bindings = d.frame.binding_cache.as_ref().unwrap();
+    for (slot, id) in hot.sampled_textures(bindings.mask) {
         let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
             return Err(INVALID);
         };
@@ -96,18 +97,8 @@ fn signature(
             .ok_or(INVALID)?
             .image;
         textures.push((slot, id, r.lod, image.id(), image.alpha_mode() as u8));
-        Ok(())
-    };
-    if let Some(id) = hot.texture {
-        push_texture(0, id)?;
-    }
-    for (i, id) in hot.shaders.textures.iter().enumerate() {
-        if let Some(id) = *id {
-            push_texture(i + 1, id)?;
-        }
     }
     // Local sampling proofs depend on which producers precede this draw.
-    let bindings = d.frame.binding_cache.as_ref().unwrap();
     let mut reads = SmallVec::with_capacity(bindings.samples.len() + 2);
     if let Some(c) = &bindings.output[1] {
         reads.push((
@@ -132,22 +123,19 @@ fn signature(
         bindings.output[1].is_some_and(|c| d.frame.core.damage.independent(&c)),
         bindings.output[2].is_some_and(|c| d.frame.core.damage.independent(&c)),
     ];
-    let mut state = [0u128; 15];
-    state[0] = hot.fixed.draw_class_0_key();
-    // UP ignores both bound buffers, including their offsets and strides.
-    let skip_buffers = matches!(request.2, Mode::Up(_));
-    for (class, slot) in state.iter_mut().enumerate().take(13).skip(1) {
-        if skip_buffers && matches!(class, 10 | 11) {
-            continue;
-        }
-        *slot = hot.fingerprint(class);
-    }
-    state[13] = hot.shaders.vertex.map_or(0, |id| {
-        constant_key(env, Some(id), &hot.shaders.vertex_constants)
-    });
-    state[14] = hot.shaders.pixel.map_or(0, |id| {
-        constant_key(env, Some(id), &hot.shaders.pixel_constants)
-    });
+    // Fixed registers use the same effective draw identity as the fast path.
+    // The sampled resources are in textures. UP draws ignore both buffers.
+    let up = matches!(request.2, Mode::Up(_));
+    let state = [
+        hot.fixed_draw_key(),
+        hot.fingerprint(7),
+        hot.fingerprint(8),
+        hot.fingerprint(9),
+        if up { 0 } else { hot.fingerprint(10) },
+        if up { 0 } else { hot.fingerprint(11) },
+        constant_key(env, &hot, Stage::Vertex),
+        constant_key(env, &hot, Stage::Pixel),
+    ];
     let signature = Signature {
         request,
         state,
@@ -208,16 +196,13 @@ fn fixed_bucket(d: &Device, request: (i32, u32, Mode)) -> Option<u128> {
         return None;
     }
     let hot = d.hot.borrow();
-    if hot.shaders.vertex.is_some()
-        || hot.shaders.pixel.is_some()
-        || hot.shaders.textures.iter().any(Option::is_some)
-    {
+    if !fast::eligible(&hot) {
         return None;
     }
     Some(hash((
         request,
-        hot.fixed.draw_key(),
-        hot.texture,
+        hot.fixed_draw_key(),
+        hot.texture.filter(|_| hot.stages().samples(0)),
         d.depth_stencil,
     )))
 }

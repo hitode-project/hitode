@@ -434,8 +434,7 @@ pub fn frame_mailbox() -> (FrameProducer, FrameConsumer) {
     adv_sync::mailbox::channel(std::array::from_fn(|_| PendingFrame::default()))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub x: u32,
     pub y: u32,
@@ -2666,7 +2665,8 @@ impl<P: Presenter> Surfaces<P> {
     }
 
     #[cfg(feature = "gpu")]
-    fn front_image(&mut self, id: u32) -> Result<crate::gpu::Image, String> {
+    /// Freeze the last submission before another Present can recycle its image.
+    pub fn front_image(&mut self, id: u32) -> Result<crate::gpu::Image, String> {
         let front = self
             .windows
             .fronts
