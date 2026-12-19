@@ -2,7 +2,8 @@
 """Replay normal/held-key play through the production frontend.
 
 The JSON schedule is an adv-scene-v1 document, a .jsonl input recording from
-adv-run --record-input (or ADV_RECORD_INPUT), or a list of {"at": seconds, "command": "key-down 17"},
+adv-run --record-input (or ADV_RECORD_INPUT) or tools/debug/hitode_control.py
+(RUN/schedule.jsonl), or a list of {"at": seconds, "command": "key-down 17"},
 {"at": seconds, "checkpoint": "normal", "reset_metrics": true} or {"at": seconds, "wait": {...}} entries.
 A wait polls the runner until a visible top-level window's text contains (or class equals)
 {"window": TEXT}, a click at {"hit": [X, Y]} reaches a window whose text contains "text",
@@ -185,10 +186,8 @@ def pin_runner(executable: Path, bin_dir: Path) -> Path:
     return pinned
 
 
-def run(args: argparse.Namespace) -> None:
-    scene = None if args.schedule.suffix == ".jsonl" else load_scene(args.schedule)
-    steps = scene["steps"] if scene else load_schedule(args.schedule)
-    output = args.output.resolve()
+def prepare(args: argparse.Namespace, output: Path) -> tuple[Path, Path, dict[str, str], list[str]]:
+    """Create the isolated run folder; return the runner, the game and the launch environment."""
     environment, removed = launch_environment(args, output)
     output.mkdir(parents=True, exist_ok=False)
     if args.seed_data:
@@ -198,13 +197,18 @@ def run(args: argparse.Namespace) -> None:
     executable = args.binary.resolve(strict=True)
     if getattr(args, "pin_runner", False):
         executable = pin_runner(executable, output / "bin")
-    game = args.exe.resolve(strict=True)
-    waits = sum(float(step["wait"].get("timeout", 30)) for step in steps if "wait" in step)
-    duration = max(15.0, float(scene["timeout_seconds"]) if scene else float(steps[-1]["at"]) + waits + args.tail_seconds)
-    command = [str(executable), str(game), "--control-stdin", "--codepage", str(args.codepage),
-               "--seconds", str(duration), "--auto-dialog-ms", str(getattr(args, "auto_dialog_ms", 50)),
-               "--data-dir", str(output / "overlay"), "--report", str(output / "final.json"),
-               "--screenshot", str(output / "final.png")]
+    return executable, args.exe.resolve(strict=True), environment, removed
+
+
+def runner_command(args: argparse.Namespace, output: Path, executable: Path, game: Path,
+                   duration: float | None) -> list[str]:
+    """The adv-run command line; no wall-clock limit when duration is None."""
+    command = [str(executable), str(game), "--control-stdin", "--codepage", str(args.codepage)]
+    if duration is not None:
+        command.extend(["--seconds", str(duration)])
+    command.extend(["--auto-dialog-ms", str(getattr(args, "auto_dialog_ms", 50)),
+                    "--data-dir", str(output / "overlay"), "--report", str(output / "final.json"),
+                    "--screenshot", str(output / "final.png")])
     command.extend(["--wine", str(args.wine.resolve(strict=True)),
                     "--wine-prefix", str(output / "prefix")])
     if getattr(args, "host_profile", False):
@@ -228,81 +232,146 @@ def run(args: argparse.Namespace) -> None:
         command.extend(["--trace", str(output / "api.trace")])
     if getattr(args, "d3d9_sm3", False):
         command.append("--d3d9-sm3")
-    acknowledgement: queue.Queue[str | None] = queue.Queue()
-    actions = []
-    metadata = {"command": command, "binary_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
-                "guest_exe_sha256": hashlib.sha256(game.read_bytes()).hexdigest(),
-                "schedule": steps, "removed_diagnostics": removed,
-                "audio_device_expected": args.audio and args.mode != "headless",
-                "muted": getattr(args, "mute_audio", False) or args.capture_audio,
-                "diagnostic_capture": args.capture_audio,
-                "diagnostic_api_trace": args.trace,
-                "suitable_for_performance_comparison": not (args.capture_audio or args.trace)}
+    return command
+
+
+def session_metadata(args: argparse.Namespace, command: list[str], executable: Path, game: Path,
+                     removed: list[str]) -> dict:
+    return {"command": command, "binary_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+            "guest_exe_sha256": hashlib.sha256(game.read_bytes()).hexdigest(),
+            "removed_diagnostics": removed,
+            "audio_device_expected": args.audio and args.mode != "headless",
+            "muted": getattr(args, "mute_audio", False) or args.capture_audio,
+            "diagnostic_capture": args.capture_audio,
+            "diagnostic_api_trace": args.trace,
+            "suitable_for_performance_comparison": not (args.capture_audio or args.trace)}
+
+
+class Runner:
+    """The runner process and its acknowledged control channel.
+
+    Each command waits for its own `control ok|error` line, and one command is
+    in flight at a time, so several threads may send. A command whose
+    acknowledgement timed out leaves that line due; the next command first
+    consumes it, so later replies never pair with the wrong command.
+    """
+
+    def __init__(self, command: list[str], environment: dict[str, str], output: Path,
+                 stdout, stderr):
+        self.output = output
+        self.actions: list[dict] = []
+        self.overdue = 0
+        self.lock = threading.Lock()
+        self.acknowledgement: queue.Queue[str | None] = queue.Queue()
+        self.start = time.monotonic()
+        self.process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=stderr, text=True,
+                                        encoding="utf-8", errors="strict",
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.reader = threading.Thread(target=self._receive, args=(stdout,), daemon=True)
+        self.reader.start()
+
+    def _receive(self, log) -> None:
+        assert self.process.stdout is not None
+        try:
+            for line in self.process.stdout:
+                log.write(line)
+                log.flush()
+                if line.startswith("control "):
+                    self.acknowledgement.put(line.strip())
+        finally:
+            self.acknowledgement.put(None)
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.start
+
+    def send(self, line: str, timeout: float = 30, quiet: bool = False, check: bool = True,
+             echo: bool = True) -> str | None:
+        """Send one command and return its acknowledgement; raise if it failed and check is set."""
+        with self.lock:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"runner exited before {line!r}: {self.process.returncode}")
+            while self.overdue:
+                if self.acknowledgement.get(timeout=timeout) is None:
+                    raise RuntimeError(f"runner exited before {line!r}")
+                self.overdue -= 1
+            sent = self.elapsed()
+            assert self.process.stdin is not None
+            self.process.stdin.write(line + "\n")
+            self.process.stdin.flush()
+            try:
+                response = self.acknowledgement.get(timeout=timeout)
+            except queue.Empty:
+                self.overdue += 1
+                raise
+            if not quiet:
+                self.actions.append({"sent_seconds": sent, "ack_seconds": self.elapsed(),
+                                     "command": line, "ack": response})
+                (self.output / "actions.json").write_text(json.dumps(self.actions, indent=2),
+                                                          encoding="utf-8")
+        if check and not valid_acknowledgement(line, response):
+            raise RuntimeError(f"command failed: {line!r}: {response}")
+        if not quiet and echo:
+            print(f"{sent:.3f}s {response}", flush=True)
+        return response
+
+    def wait_for(self, wait: dict) -> None:
+        """Poll `windows` or `hit` until `wait` holds; raise when its timeout passes."""
+        query = "hit {} {}".format(*wait["hit"]) if "hit" in wait else "windows"
+        deadline = time.monotonic() + wait.get("timeout", 30)
+        first = None
+        while True:
+            met, first = wait_satisfied(wait, self.send(query, quiet=True), first)
+            if met:
+                return
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"wait timed out: {json.dumps(wait)}")
+            time.sleep(0.25)
+
+    def stop(self) -> None:
+        """Release Ctrl and close the runner, killing it if it does not exit."""
+        if self.process.poll() is None:
+            try:
+                assert self.process.stdin is not None
+                self.process.stdin.write("key-up 17\nclose\n")
+                self.process.stdin.flush()
+                self.process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                self.process.kill()
+                self.process.wait()
+        self.reader.join(timeout=5)
+
+
+def run(args: argparse.Namespace) -> None:
+    scene = None if args.schedule.suffix == ".jsonl" else load_scene(args.schedule)
+    steps = scene["steps"] if scene else load_schedule(args.schedule)
+    output = args.output.resolve()
+    executable, game, environment, removed = prepare(args, output)
+    waits = sum(float(step["wait"].get("timeout", 30)) for step in steps if "wait" in step)
+    duration = max(15.0, float(scene["timeout_seconds"]) if scene else float(steps[-1]["at"]) + waits + args.tail_seconds)
+    command = runner_command(args, output, executable, game, duration)
+    metadata = session_metadata(args, command, executable, game, removed)
+    metadata["schedule"] = steps
     (output / "session.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-    start = time.monotonic()
     with (output / "stdout.log").open("w", encoding="utf-8") as stdout, \
             (output / "stderr.log").open("w", encoding="utf-8") as stderr:
-        process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=stderr, text=True, encoding="utf-8", errors="strict",
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-
-        def receive() -> None:
-            assert process.stdout is not None
-            try:
-                for line in process.stdout:
-                    stdout.write(line)
-                    stdout.flush()
-                    if line.startswith("control "):
-                        acknowledgement.put(line.strip())
-            finally:
-                acknowledgement.put(None)
-
-        reader = threading.Thread(target=receive, daemon=True)
-        reader.start()
-
-        def send(line: str, timeout: float = 30, quiet: bool = False) -> str:
-            sent = time.monotonic() - start
-            if process.poll() is not None:
-                raise RuntimeError(f"runner exited before {line!r}: {process.returncode}")
-            assert process.stdin is not None
-            process.stdin.write(line + "\n")
-            process.stdin.flush()
-            response = acknowledgement.get(timeout=timeout)
-            if not quiet:
-                actions.append({"sent_seconds": sent, "ack_seconds": time.monotonic() - start,
-                                "command": line, "ack": response})
-                (output / "actions.json").write_text(json.dumps(actions, indent=2), encoding="utf-8")
-            if not valid_acknowledgement(line, response):
-                raise RuntimeError(f"command failed: {line!r}: {response}")
-            if not quiet:
-                print(f"{sent:.3f}s {response}", flush=True)
-            return response
-
+        runner = Runner(command, environment, output, stdout, stderr)
+        process, send = runner.process, runner.send
         try:
             for step in steps:
-                due = time.monotonic() - start if scene else step["at"]
+                due = runner.elapsed() if scene else step["at"]
                 if "delay_ms" in step:
                     send("resume")
                     due += step["delay_ms"] / 1000
-                while time.monotonic() - start < due:
+                while runner.elapsed() < due:
                     if process.poll() is not None:
-                        raise RuntimeError(f"runner exited at {time.monotonic() - start:.3f}s: {process.returncode}")
-                    time.sleep(min(0.05, max(0.001, due - (time.monotonic() - start))))
+                        raise RuntimeError(f"runner exited at {runner.elapsed():.3f}s: {process.returncode}")
+                    time.sleep(min(0.05, max(0.001, due - runner.elapsed())))
                 if "delay_ms" in step:
                     continue
                 if "wait" in step:
-                    wait = step["wait"]
-                    query = "hit {} {}".format(*wait["hit"]) if "hit" in wait else "windows"
-                    deadline = time.monotonic() + wait.get("timeout", 30)
-                    first = None
-                    while True:
-                        met, first = wait_satisfied(wait, send(query, quiet=True), first)
-                        if met:
-                            print(f"{time.monotonic() - start:.3f}s wait met {json.dumps(wait)}", flush=True)
-                            break
-                        if time.monotonic() > deadline:
-                            raise RuntimeError(f"wait timed out: {json.dumps(wait)}")
-                        time.sleep(0.25)
+                    runner.wait_for(step["wait"])
+                    print(f"{runner.elapsed():.3f}s wait met {json.dumps(step['wait'])}", flush=True)
                 elif "command" in step:
                     send(step["command"])
                 else:
@@ -311,7 +380,7 @@ def run(args: argparse.Namespace) -> None:
                         gate_ack = send(await_command(step["await"]), step["await"]["timeout_ms"] / 1000 + 30)
                     usage = process_usage(process.pid)
                     if usage is not None:
-                        usage["wall_seconds"] = time.monotonic() - start
+                        usage["wall_seconds"] = runner.elapsed()
                         (output / f"{name}.process.json").write_text(json.dumps(usage), encoding="utf-8")
                     report_path = output / f"{name}.json"
                     send(f"report {report_path}")
@@ -342,7 +411,7 @@ def run(args: argparse.Namespace) -> None:
                         send("reset-metrics")
             if scene and steps[-1].get("command", "").strip() != "close":
                 send("close")
-            result = process.wait(timeout=max(5, duration - (time.monotonic() - start) + 10))
+            result = process.wait(timeout=max(5, duration - runner.elapsed() + 10))
             if result:
                 raise RuntimeError(f"runner failed: {result}; see stderr.log and final.json")
             report = json.loads((output / "final.json").read_text(encoding="utf-8"))
@@ -362,25 +431,15 @@ def run(args: argparse.Namespace) -> None:
                     metadata["failure_capture_error"] = type(capture_error).__name__
             raise
         finally:
-            if process.poll() is None:
-                try:
-                    assert process.stdin is not None
-                    process.stdin.write("key-up 17\nclose\n")
-                    process.stdin.flush()
-                    process.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    process.kill()
-                    process.wait()
-            reader.join(timeout=5)
-            metadata.update(exit_code=process.returncode, wall_seconds=time.monotonic() - start)
+            runner.stop()
+            metadata.update(exit_code=process.returncode, wall_seconds=runner.elapsed())
             (output / "session.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_launch_arguments(parser: argparse.ArgumentParser) -> None:
+    """The options that choose how the runner starts, shared with tools/debug/hitode_control.py."""
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--exe", required=True, type=Path)
-    parser.add_argument("--schedule", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--wine", required=True, type=Path, help="Wine distribution; keep its prefix under OUTPUT")
     parser.add_argument("--host-profile", action="store_true", help="record host service costs under OUTPUT")
@@ -407,6 +466,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--headless-gpu", action="store_true")
     parser.add_argument("--no-time-skip", action="store_true")
     parser.add_argument("--perf-map", action="store_true")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_launch_arguments(parser)
+    parser.add_argument("--schedule", required=True, type=Path)
     parser.add_argument("--tail-seconds", type=float, default=3)
     return parser
 

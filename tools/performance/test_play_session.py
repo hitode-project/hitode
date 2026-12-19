@@ -7,6 +7,7 @@ import argparse
 import io
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -60,6 +61,25 @@ class PlaySessionTests(unittest.TestCase):
             self.assertEqual(usage["footprint_bytes"], 12288)
         with patch("play_session.sys.platform", "win32"):
             self.assertIsNone(play_session.process_usage(123))
+
+    def test_a_late_acknowledgement_never_answers_the_next_command(self):
+        stand_in = ("import sys, time\n"
+                    "for line in sys.stdin:\n"
+                    "    verb = line.split()[0]\n"
+                    "    if verb == 'menus': time.sleep(0.5)\n"
+                    "    print('control ok ' + line.strip(), flush=True)\n"
+                    "    if verb == 'close': break\n")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with (output / "stdout.log").open("w") as stdout, (output / "stderr.log").open("w") as stderr:
+                runner = play_session.Runner([sys.executable, "-c", stand_in], dict(os.environ),
+                                             output, stdout, stderr)
+                with self.assertRaises(play_session.queue.Empty):
+                    runner.send("menus", timeout=0.1, echo=False)
+                self.assertEqual(runner.send("key 13", echo=False), "control ok key 13")
+                self.assertEqual(runner.overdue, 0)
+                runner.stop()
+            self.assertEqual(runner.process.returncode, 0)
 
     def test_failure_preserves_the_frozen_scene_before_final_close(self):
         commands = []

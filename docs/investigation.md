@@ -26,7 +26,7 @@ target/scratch/<agent>/          # one-off scripts and intermediate files
 |---|---|---|
 | Startup hangs, error box, early exit | `sample_matrix.py --wine <dist> --only <id> --trace`, then the first failure in the report | `trace_hresult.py` summarizes failed HRESULTs. |
 | Smoke test after a personality change | `sample_matrix.py --wine <dist> --quick` over `tools/performance/startup-smoke.json`, then `matrix_gate.py --require-frames --frame-tolerance 1` | One game per engine for 10 seconds. A run with zero frames or a new structural warning is a regression. |
-| Wrong behavior after some interaction | Reproduce up to that step with a `play_session.py` schedule | `--trace` keeps `api.trace`. The control command `memory ADDR LEN` reads guest memory. |
+| Wrong behavior after some interaction | Explore to that step in a `hitode_control.py` session, then replay its `schedule.jsonl` with `play_session.py` | `--trace` keeps `api.trace`. The control command `memory ADDR LEN` reads guest memory. |
 | Wrong picture | A `checkpoint` or `capture` | `--gpu-software` compares adapters, and `trace_hresult.py` shows rendering failures. |
 
 Authored fixtures and generators for one area:
@@ -136,6 +136,25 @@ addresses and omit process-specific instruction forms and code sizes.
 - State: `windows` (presented frames, the displayed top-level window, focus, active and capture windows, and each top-level window's class and text) and `hit X Y` (the window a click there reaches, or `null`). Poll them to wait for a screen instead of sleeping a fixed time; `play_session.py` steps do this with `wait`.
 - Records: `capture PATH`, `report PATH` and `memory ADDR LEN`.
 - Measurement and flow: `reset-metrics`, `await-frame HASH TIMEOUT_MS ...`, `resume` and `close`.
+
+**Interactive sessions.** `tools/debug/hitode_control.py start` takes the launch options of `play_session.py` (`--binary`, `--exe`, `--wine`, `--output`, `--mode`, `--headless-gpu`, `--audio`, `--seed-data`, `--pin-runner` and the rest), prepares the run folder the same way and starts the runner under a background broker that holds its `--control-stdin`. The call returns once the session serves; the game then keeps running between commands, and each command is one shell call from any terminal or agent:
+
+```
+python3 tools/debug/hitode_control.py start --binary <bin>/adv-run --exe "$ADV_SAMPLES/<game>/<exe>" \
+    --wine <dist> --output target/investigations/<topic>/<run> --headless-gpu [--debug]
+python3 tools/debug/hitode_control.py status                   # frames, focus, visible windows
+python3 tools/debug/hitode_control.py shot title                # prints the PNG's path
+python3 tools/debug/hitode_control.py click 400 300
+python3 tools/debug/hitode_control.py key enter                 # names or virtual key numbers
+python3 tools/debug/hitode_control.py wait --timeout 60 frames 30
+python3 tools/debug/hitode_control.py checkpoint menu reset     # NAME.json, NAME.png, reset-metrics
+python3 tools/debug/hitode_control.py                           # prompt
+python3 tools/debug/hitode_control.py close
+```
+
+- Any control command above passes through and prints its acknowledgement; a failed one exits with status 1. `--pid` picks a session when several run, and `list` shows them.
+- Without `--seconds` the runner has no wall-clock limit, so end each session with `close`. `--debug` also serves the debugger, whose socket `status` names, so `hitode_debug.py` reads the same session.
+- Acknowledged input, waits, checkpoints and `close` are appended to `<run>/schedule.jsonl` with their times since launch; queries are left out. `play_session.py --schedule <run>/schedule.jsonl` replays the explored session into a new run folder.
 
 **Recording play.** `--record-input PATH`, or `ADV_RECORD_INPUT=PATH` for the launcher, writes the player's window input as a `.jsonl` schedule, one `{"at", "command"}` step per line, timed from process start. `play_session.py --schedule PATH.jsonl` replays it headless; add `checkpoint` steps by hand where captures are wanted. Steps run at their recorded time, so a build that runs slower may reach a screen later than the recorded click.
 
