@@ -2,6 +2,7 @@
 //! vertex decoder at draw time. Without programmable shaders a declaration is
 //! drawable only when every element names an input that decoder reads.
 use super::*;
+use adv_device::gpu::AttributeFormat;
 #[cfg(test)]
 mod tests;
 const IID_DECLARATION: Iid = [
@@ -88,6 +89,7 @@ fn fixed_layout(elements: &[[u8; 8]]) -> Result<fixed::Layout, &'static str> {
     }
     let mut position = None;
     let mut color = None;
+    let mut color_format = AttributeFormat::Bgra8Unorm;
     let mut texcoords = [None; 8];
     let mut size = 0;
     let mut streams = [0; 2];
@@ -103,7 +105,7 @@ fn fixed_layout(elements: &[[u8; 8]]) -> Result<fixed::Layout, &'static str> {
         }
         let offset = u32::from(u16::from_le_bytes([element[2], element[3]]));
         // (usage, usage index, type): POSITION FLOAT3, POSITIONT FLOAT4,
-        // COLOR0 D3DCOLOR and TEXCOORD0..7 FLOAT1..4 are FVF-equivalent inputs.
+        // COLOR0 D3DCOLOR or FLOAT4, and TEXCOORD0..7 FLOAT1..4.
         let bytes = match (element[6], element[7], element[4]) {
             (0, 0, 2) if position.is_none() => {
                 position = Some((offset, false));
@@ -115,10 +117,13 @@ fn fixed_layout(elements: &[[u8; 8]]) -> Result<fixed::Layout, &'static str> {
                 streams[0] = stream;
                 16
             }
-            (10, 0, 4) if color.is_none() => {
+            (10, 0, kind @ (3 | 4)) if color.is_none() => {
                 color = Some(offset);
                 streams[1] = stream;
-                4
+                if kind == 3 {
+                    color_format = AttributeFormat::Float4;
+                }
+                color_format.size()
             }
             (3, 0, 2) if normal.is_none() => {
                 normal = Some((stream, offset));
@@ -143,6 +148,7 @@ fn fixed_layout(elements: &[[u8; 8]]) -> Result<fixed::Layout, &'static str> {
         transformed,
         position,
         color,
+        color_format,
         normal,
         specular,
         texcoords,

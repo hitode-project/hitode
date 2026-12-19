@@ -193,9 +193,11 @@ Damage is unknown when a Flip frame does not begin by overwriting its whole targ
 **Verification**: Test
 **Basis**: Microsoft `D3DSWAPEFFECT` enumeration guarantees that FLIP rotates the front/back queue while preserving presented back-buffer contents.
 
-### GFX-D3D9-3 D3D9Ex factory probe
+### GFX-D3D9-3 D3D9Ex factory and device
 
-**Rule**: The D3D9 image MUST export `Direct3DCreate9Ex`. Without Ex support, it MUST clear a writable output pointer and return `D3DERR_NOTAVAILABLE`. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`.
+**Rule**: `Direct3DCreate9Ex` MUST accept the SDK versions in GFX-D3D9-1 and return a factory supporting both base and Ex interfaces on one identity. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`. `CreateDeviceEx` with a null display mode MUST use the base creation path and expose both device interfaces on one identity.
+
+A single-level DEFAULT depth texture MUST supply a depth surface whose binding keeps the texture alive.
 **Verification**: Test
 
 ## Direct3D 8
@@ -719,7 +721,7 @@ The domain shader consumes those points in the same expansion chunk.
 
 **Rule**: XYZRHW and POSITIONT draws MUST bypass the bound vertex shader while preserving its binding identity and continuing pixel shading. POSITIONT declarations MUST use offset-ordered stream 0 inputs. The generated vertex stage MUST map XYZRHW from raw streams and interpolate only the varyings the pixel stage reads.
 
-Pretransformed draws MUST retain index order.
+Pretransformed draws MUST retain index order. COLOR0 MUST preserve the declared FLOAT4 or D3DCOLOR format.
 **Verification**: Test
 
 ### GFX-INPUT-4 Fixed texture coordinates

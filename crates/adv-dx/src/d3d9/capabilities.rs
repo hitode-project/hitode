@@ -87,7 +87,7 @@ fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
         Format: 22,
     }
 }
-fn put<T: bytemuck::Pod>(env: &mut Env<'_>, output: GuestPtr<T>, value: T) -> u32 {
+pub(super) fn put<T: bytemuck::Pod>(env: &mut Env<'_>, output: GuestPtr<T>, value: T) -> u32 {
     if output.write(env.cpu, value).is_ok() {
         0
     } else {
@@ -232,7 +232,7 @@ fn check_format(
         return INVALID;
     }
     // Color surface/texture: sampled, dynamic or manual render-target mips.
-    // Autogen, sRGB, depth textures, cubes and volumes remain unadvertised.
+    // Autogen, sRGB, cubes and volumes remain unadvertised.
     // QUERY_FILTER asks for filtering beyond point sampling, which every
     // sampled 2D format here has. QUERY_POSTPIXELSHADER_BLENDING asks whether
     // post-pixel-shader blending works on render-target color formats.
@@ -247,7 +247,7 @@ fn check_format(
     let supported = vertex_texture_query
         || match (resource, usage) {
             (1, 0) => supports(env, check, format::Usage::Plain),
-            (1, 2) => depth::format(check).is_some(),
+            (1 | 3, 2) => !filter && depth::format(check).is_some(),
             (3, 0 | 0x200) => supports(env, check, format::Usage::Sampled),
             (1 | 3, 1) => target,
             _ => false,
@@ -639,6 +639,7 @@ mod tests {
             (1, 3, 21),
             (1, 1, 22),
             (2, 1, 75),
+            (2, 3, 75),
             (2, 1, 77),
             (2, 1, 80),
             (0x20000, 3, 21),
@@ -663,7 +664,7 @@ mod tests {
             );
         }
         for (usage, kind, format) in [
-            (2, 3, 75),
+            (0x20002, 3, 75),
             (1, 3, 26),
             (1, 1, 26),
             (2, 1, 70),

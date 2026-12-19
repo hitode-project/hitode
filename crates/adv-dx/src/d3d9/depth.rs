@@ -19,12 +19,13 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-fn make(
+pub(super) fn make(
     env: &mut Env<'_>,
     device: Id,
     width: u32,
     height: u32,
     value: u32,
+    kind: Kind,
 ) -> Result<(u32, Id), u32> {
     let format = format(value).ok_or(UNAVAILABLE)?;
     if width == 0
@@ -43,24 +44,33 @@ fn make(
             Error::Busy => OUT_OF_MEMORY,
             _ => DEVICE_LOST,
         })?;
-    resources::make(
-        env,
-        Resource::new_depth(
-            device,
-            D3DSURFACE_DESC {
-                Format: value,
-                Type: 1,
-                Usage: 2,
-                Pool: 0,
-                MultiSampleType: 0,
-                MultiSampleQuality: 0,
-                Width: width,
-                Height: height,
-            },
-            depth,
-        ),
-    )
-    .ok_or(OUT_OF_MEMORY)
+    let mut resource = Resource::new_depth(
+        device,
+        D3DSURFACE_DESC {
+            Format: value,
+            Type: 1,
+            Usage: 2,
+            Pool: 0,
+            MultiSampleType: 0,
+            MultiSampleQuality: 0,
+            Width: width,
+            Height: height,
+        },
+        depth,
+    );
+    if kind == Kind::Texture {
+        resource.kind = kind;
+        resource.levels.push(resources::Level {
+            desc: resource.desc,
+            offset: 0,
+            surface: None,
+            interface: None,
+            lock: None,
+            dirty: None,
+            upload_probe: None,
+        });
+    }
+    resources::make(env, resource).ok_or(OUT_OF_MEMORY)
 }
 pub(super) fn implicit(
     env: &mut Env<'_>,
@@ -76,6 +86,7 @@ pub(super) fn implicit(
         p.BackBufferWidth,
         p.BackBufferHeight,
         p.AutoDepthStencilFormat,
+        Kind::Surface,
     )?;
     if !com(env).retain_internal(&mut env.sys.objects, id) {
         release(env, pointer);
@@ -83,13 +94,6 @@ pub(super) fn implicit(
     }
     release(env, pointer);
     Ok(Some(id))
-}
-pub(super) fn release_binding(env: &mut Env<'_>, binding: Option<Id>) {
-    if let Some(id) = binding
-        && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id)
-    {
-        super::destroy(env, dead);
-    }
 }
 /// Bind the original depth owner, including a larger D3D depth image. The
 /// shared renderer clips commands to the logical color view without resizing Z.
@@ -132,7 +136,7 @@ pub(super) fn create(
     let device = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
-    let (pointer, _) = match make(env, device, width, height, format) {
+    let (pointer, _) = match make(env, device, width, height, format, Kind::Surface) {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -165,14 +169,16 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>) 
     if old == new {
         return 0;
     }
-    if new.is_some_and(|id| !com(env).retain_internal(&mut env.sys.objects, id)) {
+    if let Some(id) = new.map(|id| resources::binding_owner(env, id))
+        && !com(env).retain_internal(&mut env.sys.objects, id)
+    {
         return OUT_OF_MEMORY;
     }
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) {
         d.depth_stencil = new;
         d.hot.borrow_mut().target_version += 1;
     }
-    release_binding(env, old);
+    targets::release_binding(env, old);
     refresh_zbias(env, owner);
     0
 }

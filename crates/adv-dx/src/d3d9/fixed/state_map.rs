@@ -444,6 +444,7 @@ impl Layout {
             normal,
             specular,
             texcoords,
+            color_format: adv_device::gpu::AttributeFormat::Bgra8Unorm,
             streams: [0; 2],
             size,
         })
