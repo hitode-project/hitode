@@ -1374,7 +1374,13 @@ impl WorkerState {
                 lod_max: if spec.mip.is_some() {
                     u16::MAX
                 } else {
-                    (spec.first_level.min(255) * 256) as u16
+                    // Metal and Vulkan clamp implicit LOD to [lod_min, lod_max]
+                    // before choosing min vs mag filter. Clamping lod_max to 0
+                    // forces LOD <= 0 and always selects magFilter even when
+                    // minifying. With nearest mip filtering, +0.25 (64/256)
+                    // stays strictly below the 0.5 mip transition while letting
+                    // positive LOD select minFilter on the pinned mip level.
+                    (spec.first_level.min(255) * 256) as u16 + 64
                 },
                 anisotropy: 1,
                 compare: None,
@@ -4306,6 +4312,122 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
                 .uniform_reuses
                 .load(Ordering::Relaxed),
             5
+        );
+    }
+
+    // spec: GFX-SAMPLER-1
+    #[test]
+    fn unmipped_sampler_uses_min_filter_on_minification_and_mag_filter_on_magnification() {
+        let Some(mut gpu) = executor() else { return };
+        // 4x4 texture with 2 mip levels:
+        // - level 0: alternating black/white vertical columns
+        // - level 1 (2x2): solid red (BGRA = 0, 0, 255, 255) to detect accidental mip selection
+        let image = gpu.image_levels(4, 4, 2).unwrap();
+        let mut level0 = Vec::with_capacity(4 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..4 {
+                let c = if x % 2 == 0 { 0u8 } else { 255u8 };
+                level0.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        gpu.upload(
+            &image,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            16,
+            &level0,
+        )
+        .unwrap();
+        let mip1 = image.mip_level(1).unwrap();
+        let level1: Vec<u8> = [0u8, 0, 255, 255].repeat(4);
+        gpu.upload(
+            &mip1,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+            },
+            8,
+            &level1,
+        )
+        .unwrap();
+
+        let sampler = gpu::Sampler {
+            min: Filter::Linear,
+            mag: Filter::Nearest,
+            mip: None,
+            first_level: 0,
+            u: gpu::Address::Clamp,
+            v: gpu::Address::Clamp,
+            border_color: 0,
+        };
+
+        // Minification (4x4 -> 2x2): pixel (0, 0) samples u=0.25 (halfway between
+        // black texel 0 and white texel 1) and must use min=Linear on mip 0 (~128 gray),
+        // neither Nearest (0 or 255) nor mip 1 (red).
+        let min_target = gpu.target(2, 2, false).unwrap();
+        let mut min_state = DrawState::new(2, 2);
+        min_state.texture_op = gpu::TextureOp::Texture;
+        min_state.alpha_texture_op = gpu::TextureOp::Texture;
+        min_state.sampler = sampler;
+        gpu.draw(&min_target, &quad([1.; 4]), Some(&image), min_state)
+            .unwrap();
+        let min_px = read(&mut gpu, &min_target.image);
+        assert!(
+            (110..=145).contains(&min_px[0])
+                && (110..=145).contains(&min_px[1])
+                && (110..=145).contains(&min_px[2]),
+            "minified draw with min=Linear, mag=Nearest, mip=None must linearly filter mip 0, got BGRA {:?}",
+            &min_px[..4]
+        );
+
+        // Magnification (4x4 -> 8x8): pixel (1, 0) samples u=0.1875 (25% from black
+        // texel 0 toward white texel 1) and must use mag=Nearest on mip 0 (pure black).
+        let mag_target = gpu.target(8, 8, false).unwrap();
+        let mut mag_state = DrawState::new(8, 8);
+        mag_state.texture_op = gpu::TextureOp::Texture;
+        mag_state.alpha_texture_op = gpu::TextureOp::Texture;
+        mag_state.sampler = sampler;
+        gpu.draw(&mag_target, &quad([1.; 4]), Some(&image), mag_state)
+            .unwrap();
+        let mag_px = read(&mut gpu, &mag_target.image);
+        assert_eq!(
+            &mag_px[4..8],
+            &[0, 0, 0, 255],
+            "magnified draw with min=Linear, mag=Nearest, mip=None must use Nearest"
+        );
+
+        // Reverse pair (min=Nearest, mag=Linear, mip=None): minification must stay
+        // point-sampled on mip 0 (0 or 255, not mip 1 red) while magnification blends.
+        let reverse = gpu::Sampler {
+            min: Filter::Nearest,
+            mag: Filter::Linear,
+            ..sampler
+        };
+        min_state.sampler = reverse;
+        gpu.draw(&min_target, &quad([1.; 4]), Some(&image), min_state)
+            .unwrap();
+        let rev_min_px = read(&mut gpu, &min_target.image);
+        assert!(
+            rev_min_px[..4] == [0, 0, 0, 255] || rev_min_px[..4] == [255, 255, 255, 255],
+            "minified draw with min=Nearest, mag=Linear, mip=None must use Nearest on mip 0, got BGRA {:?}",
+            &rev_min_px[..4]
+        );
+        mag_state.sampler = reverse;
+        gpu.draw(&mag_target, &quad([1.; 4]), Some(&image), mag_state)
+            .unwrap();
+        let rev_mag_px = read(&mut gpu, &mag_target.image);
+        assert!(
+            (45..=85).contains(&rev_mag_px[4])
+                && (45..=85).contains(&rev_mag_px[5])
+                && (45..=85).contains(&rev_mag_px[6]),
+            "magnified draw with min=Nearest, mag=Linear, mip=None must linearly filter mip 0, got BGRA {:?}",
+            &rev_mag_px[4..8]
         );
     }
 }
