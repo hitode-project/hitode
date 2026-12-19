@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Attachment } from "svelte/attachments";
   import { t } from "../lib/i18n.svelte";
   import { region } from "../lib/overlay";
   import { defaultSubtitleStyle, prefs, savePrefs, subtitleBackground } from "../lib/prefs.svelte";
@@ -14,9 +15,11 @@
     compact: boolean;
     frame: Area | undefined;
     inset: number;
+    selectable: Attachment<HTMLElement>;
+    selecting: boolean;
     onopen: () => void;
   }
-  let { text, translation, problem, target, compact, frame, inset, onopen }: Props = $props();
+  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, onopen }: Props = $props();
   const style = $derived(prefs.subtitleStyle);
   const translatedColor = $derived(style.colorBy === "source" ? style.source["1"]
     : target && (style.language[target.color] ?? defaultSubtitleStyle.language.zh));
@@ -24,6 +27,7 @@
   const showOriginal = $derived(!style.translationOnly || !translation || !!problem);
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
   let bar = $state<HTMLDivElement>();
+  let dragging = $state(false);
   let drag: {
     id: number;
     x: number;
@@ -33,22 +37,38 @@
     scale: number;
     width: number;
     resize: boolean;
+    pressedTextAt: number | undefined;
   } | null = null;
 
-  function start(event: PointerEvent, resize: boolean) {
-    if (!bar?.parentElement || drag || event.button !== 0) return;
-    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  function start(event: PointerEvent) {
+    if (!movable || !bar?.parentElement || drag || event.button !== 0 || !event.isPrimary) return;
+    const element = event.target as Element;
+    if (element.closest("button")) return;
+    const overText = !!element.closest("[data-subtitle]");
+    if (overText && (selecting || event.pointerType === "mouse")) return;
+    if (!overText) bar.setPointerCapture(event.pointerId);
     drag = {
       id: event.pointerId, x: event.clientX, y: event.clientY, box: bar.getBoundingClientRect(),
       area: bar.parentElement.getBoundingClientRect(),
-      width: style.width, scale: style.scale, resize,
+      width: style.width, scale: style.scale, resize: !!element.closest(".resize"),
+      pressedTextAt: overText ? event.timeStamp : undefined,
     };
   }
 
   function move(event: PointerEvent) {
-    if (drag?.id !== event.pointerId) return;
+    if (!bar || drag?.id !== event.pointerId) return;
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
+    if (!dragging && drag.pressedTextAt !== undefined) {
+      // Leave a stationary press and subsequent handle drags to the system.
+      if (selecting || event.timeStamp - drag.pressedTextAt >= 300) {
+        drag = null;
+        return;
+      }
+      if (dx * dx + dy * dy < 64) return;
+      bar.setPointerCapture(event.pointerId);
+    }
+    dragging = true;
     const { box, area } = drag;
     if (drag.resize) {
       const ratio = 1 + (dx + dy) * 2 / box.width;
@@ -64,7 +84,16 @@
 
   function finish(event: PointerEvent) {
     if (drag?.id !== event.pointerId) return;
+    if (event.type === "lostpointercapture" && event.target !== bar) return;
     drag = null;
+    if (dragging) savePrefs();
+    dragging = false;
+  }
+
+  function toggleLock() {
+    drag = null;
+    dragging = false;
+    style.locked = !style.locked;
     savePrefs();
   }
 </script>
@@ -80,7 +109,8 @@
     style:--offset={style.position ? "0px" : `max(0px, max(4vh, ${(frame?.y ?? 0) + inset}px) - var(--safe-top))`}
     style:--count={showOriginal && (translation || problem) ? 2 : 1}
     style:--scale={style.scale / 100} style:--width={style.width / 100} style:--lines={style.lines}
-    onpointermove={move} onlostpointercapture={finish}
+    class:dragging onpointerdown={start} onpointermove={move}
+    onpointerup={finish} onpointercancel={finish} onlostpointercapture={finish}
     {@attach movable ? region : undefined}
   >
     <button aria-label={t("字幕与翻译")} title={t("字幕与翻译")} onclick={onopen} {@attach movable ? undefined : region}>
@@ -88,23 +118,22 @@
     </button>
     {#if text}
       <div class="line" role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
-        onpointerdown={(event) => movable && start(event, false)}>
-        {#if showOriginal}<span lang="ja">{text}</span>{/if}
+        {@attach movable ? selectable : undefined}>
+        {#if showOriginal}<span data-subtitle="original" lang="ja">{text}</span>{/if}
         {#if problem}
           <span class="problem" role="alert">{problem}</span>
         {:else if translation}
-          <span class="translation" lang={target?.lang} style:color={translatedColor ?? style.original}>{translation}</span>
+          <span data-subtitle="translation" class="translation" lang={target?.lang} style:color={translatedColor ?? style.original}>{translation}</span>
         {/if}
       </div>
     {/if}
     <button aria-label={lockLabel} title={lockLabel} aria-pressed={style.locked}
-      onclick={() => { style.locked = !style.locked; savePrefs(); }} {@attach movable ? undefined : region}>
+      onclick={toggleLock} {@attach movable ? undefined : region}>
       <Icon name={style.locked ? "lock" : "unlock"} size={17} />
     </button>
     {#if movable}
       <div class="resize" role="slider" tabindex="0" aria-label={t("缩放字幕框")} title={t("缩放字幕框")}
-        aria-valuemin={45} aria-valuemax={100} aria-valuenow={style.width}
-        onpointerdown={(event) => start(event, true)}>
+        aria-valuemin={45} aria-valuemax={100} aria-valuenow={style.width}>
         <Icon name="resize" size={15} />
       </div>
     {/if}
@@ -157,6 +186,8 @@
     overflow-wrap: anywhere;
   }
   .line span {
+    justify-self: center;
+    max-width: 100%;
     /* Share the safe height between both languages, down to whole lines. */
     --available: calc((100cqh - var(--offset) - 8px - 0.68em - var(--controls, 0px)) / var(--count));
     max-height: var(--available);
@@ -174,8 +205,14 @@
     .movable button:first-child { margin-left: 10px; }
     .movable .line { padding-left: calc(0.42em + 30px); }
   }
-  .movable .line { cursor: grab; pointer-events: auto; }
-  .movable .line:active { cursor: grabbing; }
+  .movable { cursor: grab; pointer-events: auto; touch-action: none; }
+  .dragging { cursor: grabbing; }
+  .movable:not(.dragging) [data-subtitle] {
+    cursor: text;
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
+  }
   button, .resize {
     all: unset;
     display: grid;
@@ -203,7 +240,7 @@
     padding: 5px;
     color: rgb(255 255 255 / 62%);
   }
-  .line, .resize { touch-action: none; -webkit-touch-callout: none; }
+  .resize { -webkit-touch-callout: none; }
   button:hover, button:active, .resize:hover, .resize:active { background: rgba(255, 255, 255, 0.14); }
   button:focus-visible, .resize:focus-visible { outline: 2px solid #8fb0f5; }
   @container (width < 272px) {

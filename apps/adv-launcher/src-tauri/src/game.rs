@@ -113,7 +113,10 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         let native_window = container.window().unwrap();
         native_window.setAcceptsMouseMovedEvents(true);
         let center = NSNotificationCenter::defaultCenter();
-        let mut observers = Vec::new();
+        let mut observers = vec![(
+            center.clone(),
+            crate::subtitle_menu::mac::observe(&center, handle.clone(), mtm),
+        )];
         for name in unsafe {
             [
                 NSWindowDidMiniaturizeNotification,

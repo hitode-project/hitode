@@ -265,6 +265,45 @@ pub fn enter_game_mode_if(
 }
 
 #[tauri::command]
+pub fn set_subtitle_menu(
+    window: tauri::WebviewWindow,
+    items: Vec<crate::subtitle_menu::Item>,
+) -> Result<(), String> {
+    let json = serde_json::to_string(&items).map_err(|e| e.to_string())?;
+    window
+        .with_webview(move |webview| {
+            webview.jni_handle().exec(move |env, activity, _| {
+                let result = env.new_string(json).and_then(|value| {
+                    env.call_method(
+                        activity,
+                        "setSubtitleMenu",
+                        "(Ljava/lang/String;)V",
+                        &[JValue::Object(&value)],
+                    )
+                });
+                if let Err(error) = result {
+                    log::error!("setSubtitleMenu: {error}");
+                    clear_jni_exception(env, "setSubtitleMenu");
+                }
+            });
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeSubtitleMenu(
+    mut env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    action: jni::objects::JString<'_>,
+) {
+    if let Some(app) = APP.get()
+        && let Ok(action) = env.get_string(&action)
+    {
+        crate::subtitle_menu::dispatch(app, &action.to_string_lossy());
+    }
+}
+
+#[tauri::command]
 pub fn set_launcher_back(app: AppHandle, enabled: bool) -> Result<(), String> {
     set_activity_flag(&app, "setLauncherBack", enabled).map_err(|error| error.to_string())
 }

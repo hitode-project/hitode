@@ -212,6 +212,10 @@ class MainActivity : TauriActivity() {
         else launcherBack.remove()
     }
 
+    fun setSubtitleMenu(items: String) {
+        container?.subtitleMenu?.update(items)
+    }
+
     fun openIssueInBrowser(url: String): Boolean {
         // Resolve against generic HTTPS handlers, but deliver the original URL.
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -1154,6 +1158,7 @@ class MainActivity : TauriActivity() {
     external fun nativePen(action: Int, x: Float, y: Float, eraser: Boolean, buttons: Int)
     external fun nativeFocusLost()
     external fun nativeSpenAction(action: Int)
+    external fun nativeSubtitleMenu(action: String)
     external fun nativePause()
     external fun nativeBack(edge: Int)
     external fun nativeResume()

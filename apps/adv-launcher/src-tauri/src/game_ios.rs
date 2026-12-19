@@ -188,6 +188,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         let webview = unsafe { &*native.inner().cast::<UIView>() };
         let router = handle.state::<OverlayState>().router.clone();
         let back = handle.clone();
+        crate::subtitle_menu::install(webview, handle.clone());
         let container = match GameContainer::new(webview, router, move |edge| {
             // Wake a hidden WebView so it can publish the new overlay.
             HOST.with_borrow_mut(|host| {

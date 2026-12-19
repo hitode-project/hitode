@@ -21,6 +21,7 @@
   let busy = $state(false);
   let note = $state("");
   let editor: HTMLTextAreaElement;
+  let nameEditor: HTMLTextAreaElement;
   const dirty = $derived(terms.trim() !== saved.terms || names.trim() !== saved.names || inherit !== (saved.inherit !== false));
   const catalog = $derived.by((): { source: MetadataSource; work: string } | undefined => {
     if (!work) return;
@@ -33,13 +34,19 @@
     }
   });
 
-  export async function addTerm(word: string) {
-    const line = terms.split("\n").find(row => original(row) === original(word));
-    if (!line) terms = (terms.trimEnd() ? terms.trimEnd() + "\n" : "") + word + " = ";
+  export async function addEntry(word: string, kind: "names" | "terms") {
+    const field = kind === "names" ? nameEditor : editor;
+    const table = field.value;
+    const line = table.split("\n").find(row => original(row) === original(word));
+    if (!line) {
+      const next = (table.trimEnd() ? table.trimEnd() + "\n" : "") + word + " = ";
+      if (kind === "names") names = next;
+      else terms = next;
+    }
     await tick();
-    editor.focus();
-    const pos = line ? terms.indexOf(line) + line.length : terms.length;
-    editor.setSelectionRange(pos, pos);
+    field.focus();
+    const pos = line ? table.indexOf(line) + line.length : field.value.length;
+    field.setSelectionRange(pos, pos);
   }
 
   async function transfer(action: "import" | "export" | "names") {
@@ -96,7 +103,7 @@
         </button>
       {/if}
     </div>
-    <textarea id="translation-names" rows="5" bind:value={names} placeholder={t("原名 = 译名")} autocapitalize="none" spellcheck="false"></textarea>
+    <textarea id="translation-names" bind:this={nameEditor} rows="5" bind:value={names} placeholder={t("原名 = 译名")} autocapitalize="none" spellcheck="false"></textarea>
   </div>
 </div>
 <div class="actions">

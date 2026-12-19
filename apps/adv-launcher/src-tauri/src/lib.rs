@@ -47,6 +47,8 @@ mod saves;
 mod screenshot;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod settings;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+mod subtitle_menu;
 mod sync_cloud;
 mod sync_lan;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -208,6 +210,7 @@ pub fn run() {
                 game::game_screenshot,
                 game::game_set_subtitles,
                 game::game_set_text_hook,
+                subtitle_menu::set_subtitle_menu,
                 translation::profiles::translation_config,
                 translation::profiles::save_translation_config,
                 translation::profiles::switch_translation_profile,
@@ -452,6 +455,7 @@ pub fn run() {
         host_info,
         android::open_issue_in_browser,
         android::set_launcher_back,
+        android::set_subtitle_menu,
         report::share_report,
         post_text,
         start_game,
@@ -613,6 +617,7 @@ pub fn run() {
         game::game_screenshot,
         game::game_set_subtitles,
         game::game_set_text_hook,
+        subtitle_menu::set_subtitle_menu,
         translation::profiles::translation_config,
         translation::profiles::save_translation_config,
         translation::profiles::switch_translation_profile,

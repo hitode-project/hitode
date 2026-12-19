@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { onHostEvent } from "../lib/bridge";
+  import { call, inTauri, onHostEvent } from "../lib/bridge";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import { globalVocabulary, mergeTables } from "../lib/glossary";
   import type { Novel } from "../lib/host";
@@ -48,6 +48,7 @@
   let tab = $state<Tab>("text");
   let reviewing = $state(false);
   let selected = $state<Dialogue>();
+  const browsing = $derived(reviewing || !!selected);
   let service = $state.raw<TranslationConfig>();
   const tabs = $derived<{ value: Tab; label: string }[]>([
     { value: "text", label: t("字幕") },
@@ -56,12 +57,13 @@
     { value: "style", label: t("外观") },
   ]);
   function pickTab(next: Tab) {
+    dismiss();
     tab = next;
     reviewing = false;
     selected = undefined;
   }
   $effect(() => {
-    if (!panel || !tabs.some(t => t.value === tab)) pickTab("text");
+    if (!panel || !tabs.some(t => t.value === tab)) untrack(() => pickTab("text"));
   });
 
   let switching = $state(false);
@@ -120,7 +122,104 @@
     if (preview?.source === live?.source && preview?.text === live?.text) return live;
     return preview && { text: preview.text, source: preview.source, translation: "" };
   });
-  const translation = $derived(live && pending === live && partial ? partial : live?.translation ?? "");
+  // Pin only the display. Reading, history and the active stream continue normally.
+  const display = $derived(current && {
+    text: current.text, source: current.source,
+    translation: current === pending && (panel || partial) ? partial : current.translation,
+    language: current === pending ? target?.lang : current.language,
+    waiting: current === pending,
+    problem: current === failed ? problem : "",
+  });
+  let pinned = $state.raw<typeof display>();
+  const visible = $derived(pinned ?? display);
+  let choice = $state.raw<{ text: string; original: boolean; below: boolean }>();
+  let fromButton = $state(false);
+  let menuInstalled = $state(inTauri);
+  let menuShown = $state(false);
+  const originalSelected = $derived(!!choice?.original);
+  const singleEntry = $derived(!choice || !/[\n=＝]/.test(choice.text));
+  const canTranslate = $derived(tab !== "streams" && !pending && !switching);
+  const menuItems = $derived.by(() => {
+    if (!originalSelected || !service?.model) return [];
+    return [
+      ...(canTranslate ? [{ action: "translate", title: t("用 Hitode 翻译") }] : []),
+      ...(singleEntry ? [
+        { action: "terms", title: t("加入术语表") },
+        { action: "names", title: t("加入人名表") },
+      ] : []),
+    ];
+  });
+  // WebKit installs a responder once. Android confirms each floating menu.
+  const integrated = $derived(!fromButton && (menuInstalled || menuShown));
+  function menuAction(action: string) {
+    if (action === "shown") {
+      menuShown = originalSelected;
+    } else if (choice?.original && menuItems.some(item => item.action === action)) {
+      if (action === "translate") translateSelection(choice.text);
+      if (action === "terms" || action === "names") void addEntry(choice.text, action);
+    }
+  }
+  let published = false;
+  function publishMenu(items: typeof menuItems) {
+    if (!published && !items.length) return;
+    published = !!items.length;
+    void call<boolean | null>("set_subtitle_menu", { items }, null).then(ready => menuInstalled = !!ready);
+  }
+  $effect(() => {
+    if (inTauri) publishMenu(fromButton ? [] : menuItems);
+  });
+
+  function dismiss() {
+    if (choice) window.getSelection()?.removeAllRanges();
+    choice = pinned = undefined;
+    menuShown = fromButton = false;
+  }
+
+  function selectable(node: HTMLElement) {
+    const stop = onHostEvent<string>("subtitle-menu", menuAction);
+    let pressing: number | undefined;
+    function press(event: PointerEvent) {
+      if (!event.isPrimary || event.button !== 0 || !(event.target as Element).closest("[data-subtitle]")) return;
+      pressing = event.pointerId;
+      fromButton = false;
+      pinned ??= display;
+    }
+    function refresh() {
+      const selection = window.getSelection();
+      const text = selection && !selection.isCollapsed && node.contains(selection.anchorNode)
+        ? selection.toString().trim() : "";
+      if (selection && text) {
+        const range = selection.getRangeAt(0);
+        pinned ??= display;
+        choice = {
+          text,
+          original: !!node.querySelector('[data-subtitle="original"]')?.contains(range.commonAncestorContainer),
+          below: !panel && range.getBoundingClientRect().top < innerHeight / 2,
+        };
+      } else {
+        choice = undefined;
+        if (pressing === undefined) dismiss();
+      }
+    }
+    function release(event: PointerEvent) {
+      if (pressing !== event.pointerId) return;
+      pressing = undefined;
+      refresh();
+    }
+    node.addEventListener("pointerdown", press);
+    document.addEventListener("selectionchange", refresh);
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
+    return () => {
+      stop();
+      publishMenu([]);
+      node.removeEventListener("pointerdown", press);
+      document.removeEventListener("selectionchange", refresh);
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
+      dismiss();
+    };
+  }
 
   $effect.pre(() => {
     // While choosing, show the combined preview without buying translations
@@ -210,7 +309,8 @@
   }
 
   function review() {
-    reviewing = !reviewing;
+    dismiss();
+    reviewing = !browsing;
     selected = reviewing ? history[0] : undefined;
   }
 
@@ -230,30 +330,34 @@
   let original = $state<HTMLElement>();
   let translated = $state<HTMLElement>();
   let notice = $state("");
-  function selectText() {
-    if (original) window.getSelection()?.selectAllChildren(original);
+  function toggleSelection() {
+    if (choice) dismiss();
+    else if (original) {
+      fromButton = true;
+      window.getSelection()?.selectAllChildren(original);
+    }
   }
   async function copyText(element: HTMLElement | undefined) {
     if (!element) return;
     try {
-      await navigator.clipboard.writeText(element.innerText);
+      await navigator.clipboard.writeText(choice?.text ?? element.innerText);
       notice = t("已复制");
     } catch {
-      window.getSelection()?.selectAllChildren(element);
+      if (!choice) window.getSelection()?.selectAllChildren(element);
       notice = t("无法写入剪贴板，请手动复制");
     }
   }
-  async function addTerm() {
-    const selection = window.getSelection();
-    const word = selection?.rangeCount && original?.contains(selection.getRangeAt(0).commonAncestorContainer)
-      ? selection.toString().trim() : "";
-    if (!word || word.includes("\n")) {
-      notice = t("请先选中原文中的词语。");
-      return;
-    }
+  function translateSelection(word: string) {
+    if (!panel) onopen();
+    pickTab("text");
+    selected = { text: word, source: t("选中文字"), translation: "" };
+    request(selected, true);
+  }
+  async function addEntry(word: string, kind: "names" | "terms") {
+    if (!panel) onopen();
     pickTab("vocabulary");
     await tick();
-    await glossary?.addTerm(word);
+    await glossary?.addEntry(word, kind);
   }
   $effect(() => {
     if (!notice) return;
@@ -261,6 +365,12 @@
     return () => clearTimeout(timer);
   });
 </script>
+
+{#snippet selectionActions()}
+  {#each menuItems as item}
+    <button class="quiet" onclick={() => menuAction(item.action)}>{item.title}</button>
+  {/each}
+{/snippet}
 
 {#if panel}
   <div class="panel" role="dialog" aria-modal="true" aria-label={t("字幕与翻译")}>
@@ -278,41 +388,36 @@
       <div class="inner scroll"><SubtitleAppearance {target} /></div>
     {:else if tab !== "vocabulary"}
       <div class="body">
-        <section class="reading scroll">
+        <section class="reading scroll" {@attach selectable}>
           <div class="heading">
             <Icon name="captions" />{t("日语原文")}
-            <span>{current?.source ?? ""}</span>
-            {#if tab === "text" && (live || history.length)}
-              <button class="quiet" onclick={review} aria-pressed={reviewing}>
-                <Icon name="clock" />{reviewing ? t("返回当前") : t("回看")}
+            <span>{visible?.source ?? ""}</span>
+            {#if tab === "text" && (live || selected || history.length)}
+              <button class="quiet" onclick={review} aria-pressed={browsing}>
+                <Icon name="clock" />{browsing ? t("返回当前") : t("回看")}
               </button>
             {/if}
           </div>
-          {#if current}
-            <p class="original" lang="ja" bind:this={original}>{current.text}</p>
-            {#if pending === current}
-              {#if partial}
-                <p class="original translated" lang={target?.lang}>{partial}</p>
-              {:else}
-                <p class="hint">{t("翻译中…")}</p>
-              {/if}
-            {:else if current.translation}
-              <p class="original translated" lang={current.language} bind:this={translated}>{current.translation}</p>
+          {#if visible}
+            <p class="original" data-subtitle="original" lang="ja" bind:this={original}>{visible.text}</p>
+            {#if visible.translation}
+              <p class="original translated" data-subtitle="translation" lang={visible.language} bind:this={translated}>{visible.translation}</p>
+            {:else if visible.waiting}
+              <p class="hint">{t("翻译中…")}</p>
             {/if}
-            {#if failed === current}<p class="error" role="alert">{problem}</p>{/if}
-            <div class="actions">
-              {#if service?.model && tab !== "streams"}
+            {#if visible.problem}<p class="error" role="alert">{visible.problem}</p>{/if}
+            <div class="actions" role="group" onpointerdown={e => choice && e.preventDefault()}>
+              {#if choice}
+                {#if !integrated}{@render selectionActions()}{/if}
+              {:else if service?.model && tab !== "streams"}
                 <button class="secondary" disabled={!!pending || switching} onclick={() => request(current, true)}>
-                  {current.translation || failed === current ? t("重新翻译") : t("翻译本句")}
+                  {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}
                 </button>
               {/if}
-              <button class="quiet" onclick={selectText}>{t("选中原文")}</button>
+              <button class="quiet" onclick={toggleSelection}>{choice ? t("取消选择") : t("选中原文")}</button>
               <button class="quiet" onclick={() => copyText(original)}>{t("复制")}</button>
-              {#if current.translation && pending !== current}
+              {#if !choice && visible.translation && !visible.waiting}
                 <button class="quiet" onclick={() => copyText(translated)}>{t("复制译文")}</button>
-              {/if}
-              {#if service?.model}
-                <button class="quiet" onpointerdown={e => e.preventDefault()} onclick={addTerm}>{t("加入术语表")}</button>
               {/if}
             </div>
             {#if notice}<p class="hint" role="status">{notice}</p>{/if}
@@ -327,7 +432,7 @@
             <div class="heading">{t("本局回看")}<span>{history.length}</span></div>
             {#if !history.length}<p class="empty">{t("暂无历史对话。")}</p>{/if}
             {#each history as entry (entry)}
-              <button class="quiet entry" aria-pressed={entry === selected} onclick={() => selected = entry}>
+              <button class="quiet entry" aria-pressed={entry === selected} onclick={() => { dismiss(); selected = entry; }}>
                 <span lang="ja">{entry.text}</span>
                 {#if entry.translation}<span lang={entry.language}>{entry.translation}</span>{/if}
               </button>
@@ -386,8 +491,14 @@
       <Icon name="eye" size={19} />
     </button>
   {:else}
-    <SubtitleBar text={live?.text ?? ""} {frame} {inset} {compact} {onopen} {translation}
-      problem={live && failed === live ? problem : ""} {target} />
+    <SubtitleBar text={visible?.text ?? ""} {frame} {inset} {compact} {onopen} {selectable} selecting={!!choice}
+      translation={visible?.translation ?? ""} problem={visible?.problem ?? ""} {target} />
+    {#if choice && !integrated && (menuItems.length || !inTauri)}
+      <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
+        {@render selectionActions()}
+        <button class="quiet" aria-label={t("取消选择")} onclick={dismiss}><Icon name="close" size={17} /></button>
+      </div>
+    {/if}
   {/if}
 {/if}
 
@@ -438,6 +549,27 @@
   .reading .actions { margin-top: auto; }
   .actions { flex-wrap: wrap; gap: 2px; }
   .actions button { white-space: nowrap; }
+  .selection {
+    position: absolute;
+    pointer-events: auto;
+    /* Isolate the temporary strip from Android WebView's selection repaint. */
+    transform: translateZ(0);
+    inset-inline: var(--safe-left) var(--safe-right);
+    top: max(12px, var(--safe-top));
+    margin: auto;
+    width: fit-content;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    padding-inline: 4px;
+    border-radius: 16px;
+    background: rgb(20 26 38 / 94%);
+    box-shadow: inset 0 0 0 1px #ffffff26, 0 3px 14px #0003;
+  }
+  .selection.below { top: auto; bottom: max(var(--safe-bottom), min(24%, 120px)); }
+  .selection .quiet { justify-content: center; min-width: 44px; min-height: 44px; color: white; padding: 0 10px; }
+  .selection .quiet:first-child:not(:only-child) { color: #badcff; font-weight: 550; }
+  .selection .quiet:hover, .selection .quiet:active { background: #ffffff20; border-radius: 12px; }
   .row { justify-content: space-between; min-height: 44px; container-type: inline-size; }
   .row :global(.sw)::before { content: ""; position: absolute; width: 100cqw; right: 0; top: -9px; bottom: -9px; }
   .secondary { background: var(--panel); font-size: 13px; padding-inline: 12px; margin-right: 3px; }
