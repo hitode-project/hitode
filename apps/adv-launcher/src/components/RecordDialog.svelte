@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { workLabel } from "../lib/metadata.svelte";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -111,7 +112,7 @@
         <dt>{t("累计时长")}</dt><dd class="tabular">{playTimeLabel(record.playMinutes)}</dd>
         <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(record.lastPlayed, library.now)}</dd>
         {#if record.vndb}
-          <dt>VNDB</dt><dd class="mono">{record.vndb.id}</dd>
+          <dt>{t("游戏资料")}</dt><dd>{workLabel(record.vndb.id)}</dd>
         {/if}
         {#if orphan}
           <dt>{t("存档")}</dt>

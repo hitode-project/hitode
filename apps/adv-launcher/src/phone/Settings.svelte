@@ -20,6 +20,7 @@
   import { jit } from "../lib/jit.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import UpdateSettings from "../components/UpdateSettings.svelte";
+  import MetadataSettings from "../components/MetadataSettings.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import { reportContents } from "../lib/fake-settings";
   import { nav } from "../lib/nav.svelte";
@@ -136,13 +137,7 @@
 
     <section class="sec" aria-labelledby="p-lib">
       <h2 id="p-lib">{t("游戏库")}</h2>
-        <div class="row">
-          <span class="t">{t("导入时自动搜索 VNDB")}</span>
-          <SettingsSwitch touch label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
-        </div>
-        <p class="credit">{t("资料来源：VNDB；封面版权属于原权利人。")}</p>
-
-
+      <MetadataSettings />
       <div class="row">
         <span class="t">{t("遮挡成人内容封面")}</span>
         <SettingsSwitch touch label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
@@ -374,10 +369,4 @@
     color: var(--fg3);
   }
 
-  .credit {
-    margin: 6px 0 4px;
-    font-size: 11px;
-    line-height: 1.5;
-    color: var(--fg3);
-  }
 </style>

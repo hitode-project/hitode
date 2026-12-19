@@ -137,7 +137,7 @@
               <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
             </button>
           {/if}
-          <button class="si" role="menuitem" onclick={() => metadata = true}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
+          <button class="si" role="menuitem" onclick={() => metadata = true}><span>{t("游戏资料")}</span><span>{t("搜索／关联资料…")}</span></button>
           <button class="si" role="menuitem" onclick={() => (editing = true)}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
             <span>{t("编辑标题…")}</span>

@@ -1,4 +1,5 @@
 /** Persisted launcher-wide preferences. */
+import type { MetadataSource } from "./metadata.svelte";
 import type { LibrarySort } from "./arrange";
 
 export type Theme = "system" | "light" | "dark";
@@ -54,9 +55,10 @@ export interface Prefs {
   pauseInBackground: boolean;
   showFps: boolean;
   subtitleStyle: SubtitleStyle;
-  /** Fetch titles and covers from VNDB. */
+  metadataSource: MetadataSource;
+  /** Automatic lookup applies only to the chosen source. */
   fetchVndb: boolean;
-  /** Whether the user has chosen automatic or manual VNDB lookup. */
+  /** Whether the user has chosen automatic or manual lookup. */
   vndbAsked: boolean;
   trackPlayTime: boolean;
   autoCheckUpdates: boolean;
@@ -100,6 +102,7 @@ const defaults: Prefs = {
   pauseInBackground: true,
   showFps: false,
   subtitleStyle: defaultSubtitleStyle,
+  metadataSource: "vndb",
   fetchVndb: false,
   vndbAsked: false,
   trackPlayTime: true,

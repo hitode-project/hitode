@@ -37,7 +37,7 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 - Text encoding is detected per game (Japanese / Simplified Chinese), with Traditional Chinese (Big5) selectable. Supports bundled video playback, registry import, and disc images (up to four mounted ISO, UDF, BIN/CUE, CCD, MDS/MDF or NRG images, with disc install and in-game swapping).
 
 **Player**
-- Library with folder scanning, disc installation, [VNDB](https://vndb.org/) metadata and covers, and play statistics.
+- Library with folder scanning, disc installation, metadata and covers from [VNDB](https://vndb.org/), [NextMoe](https://developer.nextmoe.dev/docs) or [Bangumi](https://bgm.tv/), and play statistics.
 - Automatic save and registry tracking, multiple save sets and backups, and end-to-end encrypted sync over LAN or cloud (S3 / WebDAV).
 - Built-in GPU upscaling filters (Anime4K, CuNNy, ArtCNN, k7_modernAnime), gamepad mapping, and mobile touch gestures with custom on-screen keys.
 

@@ -376,7 +376,7 @@
         <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(game.lastPlayed, library.now)}</dd>
         <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
         <DetailSaveRow gameId={game.id} />
-        <dt>VNDB</dt><dd><VndbLink {game} /></dd>
+        <dt>{t("游戏资料")}</dt><dd><VndbLink {game} /></dd>
         <dt>{t("编码")}</dt>
         <dd>
           <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>

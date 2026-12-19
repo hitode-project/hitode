@@ -27,6 +27,7 @@ mod jit_ios;
 mod library;
 #[cfg(desktop)]
 mod menu;
+mod metadata;
 #[cfg(mobile)]
 mod mobile_view;
 pub mod overlay;
@@ -48,7 +49,6 @@ mod settings;
 mod sync_cloud;
 mod sync_lan;
 mod update;
-mod vndb;
 
 use serde::Serialize;
 #[cfg(target_os = "macos")]
@@ -215,9 +215,10 @@ pub fn run() {
                 chrome::set_title_bar,
                 library::library_pick_folder,
                 library::library_list,
-                vndb::vndb_search,
-                vndb::vndb_apply,
-                vndb::vndb_unlink,
+                metadata::metadata_search,
+                metadata::metadata_characters,
+                metadata::metadata_apply,
+                metadata::metadata_unlink,
                 update::check_update,
                 update::install_update,
                 library::set_tracking,
@@ -337,9 +338,10 @@ pub fn run() {
         menu::set_menu_language,
         library::library_pick_folder,
         library::library_list,
-        vndb::vndb_search,
-        vndb::vndb_apply,
-        vndb::vndb_unlink,
+        metadata::metadata_search,
+        metadata::metadata_characters,
+        metadata::metadata_apply,
+        metadata::metadata_unlink,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -473,9 +475,10 @@ pub fn run() {
         settings::drive_fonts,
         library::library_pick_folder,
         library::library_list,
-        vndb::vndb_search,
-        vndb::vndb_apply,
-        vndb::vndb_unlink,
+        metadata::metadata_search,
+        metadata::metadata_characters,
+        metadata::metadata_apply,
+        metadata::metadata_unlink,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -623,9 +626,10 @@ pub fn run() {
         settings::drive_fonts,
         library::library_pick_folder,
         library::library_list,
-        vndb::vndb_search,
-        vndb::vndb_apply,
-        vndb::vndb_unlink,
+        metadata::metadata_search,
+        metadata::metadata_characters,
+        metadata::metadata_apply,
+        metadata::metadata_unlink,
         update::check_update,
         update::install_update,
         library::set_tracking,

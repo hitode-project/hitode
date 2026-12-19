@@ -28,7 +28,7 @@ pub struct LibraryGame {
     pub id: String,
     pub title: String,
     #[serde(default)]
-    pub vndb: Option<crate::vndb::Novel>,
+    pub vndb: Option<crate::metadata::Work>,
     pub folder: PathBuf,
     pub exe: String,
     pub codepage: u32,
@@ -82,7 +82,7 @@ pub struct PlayRecord {
     pub id: String,
     pub title: String,
     #[serde(default)]
-    pub vndb: Option<crate::vndb::Novel>,
+    pub vndb: Option<crate::metadata::Work>,
     pub exe: String,
     pub codepage: u32,
     pub last_played: Option<u64>,
@@ -141,7 +141,7 @@ pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
     record
 }
 
-fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
+fn normalize_vndb_cover(vndb: &mut Option<crate::metadata::Work>) {
     if let Some(vndb) = vndb
         && let Some(cover) = &mut vndb.cover
     {
@@ -153,7 +153,7 @@ fn normalize_game(game: &mut LibraryGame) {
     normalize_vndb_cover(&mut game.vndb);
 }
 
-fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::vndb::Novel>) -> bool {
+fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::metadata::Work>) -> bool {
     let Some(vndb) = vndb else {
         return false;
     };
@@ -406,7 +406,7 @@ impl Library {
     pub(crate) fn set_metadata(
         &mut self,
         id: &str,
-        mut novel: Option<crate::vndb::Novel>,
+        mut novel: Option<crate::metadata::Work>,
         title: Option<String>,
     ) -> io::Result<LibraryGame> {
         let dir = self.data_dir().to_path_buf();
@@ -1252,10 +1252,10 @@ mod tests {
     fn metadata_round_trip_preserves_display_names_and_game_state() {
         let (dir, mut lib) = fixture("vndb");
         let game = lib.add(&dir, "game.exe", 932, "My title").unwrap();
-        let vn = crate::vndb::Novel {
+        let vn = crate::metadata::Work {
             id: "v17".into(),
             title: "Database title".into(),
-            image: Some(crate::vndb::Image {
+            image: Some(crate::metadata::Image {
                 thumbnail: String::new(),
                 sexual: 2.0,
             }),
@@ -1758,7 +1758,7 @@ mod tests {
 
         // Played game with VNDB cover archives into records on removal.
         let game = lib.add(&folder_a, "game.exe", 932, "Star Island").unwrap();
-        let vn = crate::vndb::Novel {
+        let vn = crate::metadata::Work {
             id: "v42".into(),
             title: "Star Island Original".into(),
             alttitle: Some("スターアイランド".into()),

@@ -5135,7 +5135,8 @@ mod tests {
                 play_seconds: 0,
                 favorite: false,
                 nsfw: false,
-                vndb: Some(crate::vndb::Novel {
+                vndb: Some(crate::metadata::Work {
+                    vndb_id: None,
                     id: vndb_id.into(),
                     title: "Test Game".into(),
                     alttitle: None,

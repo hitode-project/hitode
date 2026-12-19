@@ -358,19 +358,19 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-VNDB-1 Metadata association
 
-**Rule**: VNDB links MUST preserve game files, identifiers and display names unless the user explicitly edits the display name. Import MUST list candidates, default to no link and link only the work the user chooses. Links MUST resolve only visual novel identifiers on VNDB.
+**Rule**: Catalog links MUST preserve game files, identifiers and display names unless the user explicitly edits the display name. Import MUST list candidates, default to no link and link only the work the user chooses. Catalog identifiers MUST distinguish sources, and only verified VNDB work IDs may supply VNDB sync keys or reports.
 **Applies to**: Launcher, desktop
 **Verification**: Test
 
 ### HOST-VNDB-2 Lookup consent
 
-**Rule**: The launcher MUST NOT send an automatic VNDB search at import before the user allows it in a one-time prompt. Dismissing the prompt MUST leave search manual, and the prompt MUST say that only game names are sent.
-**Applies to**: Launcher, desktop
-**Verification**: Review — the launcher frontend has no test runner.
+**Rule**: Automatic import search MUST require consent for the selected source and MUST reset when the default source changes. Dismissing the prompt MUST leave search manual, and the prompt MUST identify the source and say that only game names are sent. Character lookup MUST require a separate user action and preserve manually entered names.
+**Applies to**: Launcher
+**Verification**: Review — the import prompt and glossary are interactive views.
 
 ### HOST-UPDATE-1 Update check
 
-**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB and hitode-project pages.
+**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB, Bangumi subject and hitode-project pages.
 **Applies to**: Launcher
 **Verification**: Test
 

@@ -4,6 +4,9 @@
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { call, inTauri } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
+  import { MetadataSearch, metadataSources, sourceOf, workLabel, workTitles, workUrl, type MetadataSource } from "../lib/metadata.svelte";
+  import SettingsSeg from "./SettingsSeg.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { portal } from "../lib/portal";
@@ -18,14 +21,10 @@
   let query = $state(untrack(() => game.title));
   let title = $state(untrack(() => game.title));
   let selected = $state<Novel | null>(untrack(() => game.vndb ?? null));
-  let results = $state<Novel[]>([]);
-  let more = $state(false);
-  let page = $state(0);
-  let searched = $state(false);
-  let activeQuery = "";
-  let busy = $state(false);
+  const lookup = new MetadataSearch(untrack(() => game.vndb ? sourceOf(game.vndb.id) : prefs.metadataSource));
+  const results = $derived(lookup.results);
   let saving = $state(false);
-  let error = $state("");
+  const busy = $derived(lookup.busy || saving);
 
   /** A search first lists its best few; after a pick only the choice stays. */
   const FIRST = 5;
@@ -45,73 +44,69 @@
 
   $effect(() => nav.onBack(() => { dismiss(); return true; }));
 
-  async function search(next = false) {
-    if (!query.trim() || busy) return;
-    busy = true;
-    error = "";
-    const text = next ? activeQuery : query.trim();
-    const number = next ? page + 1 : 1;
+  function changeSource(source: MetadataSource) {
+    if (source === lookup.source || saving) return;
+    lookup.select(source);
+    selected = null;
+    collapsed = expanded = false;
+  }
+
+  function search(next = false, input = query) {
+    if (!input.trim() || busy) return;
     collapsed = false;
     if (!next) {
-      results = [];
       selected = null;
-      more = false;
-      searched = false;
       expanded = false;
     }
-    try {
-      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, page: number }, null);
-      if (!found) throw Error(t("请在桌面启动器中使用 VNDB"));
-      results = next ? [...results, ...found.results] : found.results;
-      more = found.more;
-      page = number;
-      activeQuery = text;
-      searched = true;
-      if (!next) selected = found.results.length === 1 ? found.results[0]! : null;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      busy = false;
-      saving = false;
-    }
+    return lookup.search(input, next);
+  }
+
+  function refresh(id: string) {
+    changeSource(sourceOf(id));
+    void search(false, id);
   }
 
   async function save() {
     if (!selected || busy || !title.trim()) return;
-    busy = true;
     saving = true;
-    error = "";
+    lookup.error = "";
     try {
-      const entry = await call<LibraryGame | null>("vndb_apply", { id: game.id, vn: selected.id, title: title.trim() }, null);
-      if (!entry) throw Error(t("请在桌面启动器中使用 VNDB"));
+      const entry = await call<LibraryGame | null>("metadata_apply", { id: game.id, work: selected.id, title: title.trim() }, null);
+      if (!entry) throw Error(t("请在启动器中关联游戏资料。"));
       library.put(entry);
       onclose();
     } catch (e) {
-      error = String(e);
+      lookup.error = String(e);
     } finally {
-      busy = false;
       saving = false;
     }
   }
 
   async function unlink() {
-    busy = true;
     saving = true;
-    error = "";
+    lookup.error = "";
     try {
-      const entry = await call<LibraryGame | null>("vndb_unlink", { id: game.id }, null);
+      const entry = await call<LibraryGame | null>("metadata_unlink", { id: game.id }, null);
       if (entry) {
         library.put(entry);
         onclose();
       }
     } catch (e) {
-      error = String(e);
+      lookup.error = String(e);
     } finally {
-      busy = false;
       saving = false;
     }
   }
 </script>
+
+{#snippet reference(id: string)}
+  {@const url = workUrl(id)}
+  {#if url}
+    <a class="ext-link mono" href={url} target="_blank" rel="noreferrer">{workLabel(id)}</a>
+  {:else}
+    <span class="mono">{workLabel(id)}</span>
+  {/if}
+{/snippet}
 
 <svelte:window
   onkeydown={(e) => {
@@ -127,21 +122,25 @@
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
     <header class="head">
-      <h2 id="vndb-heading">{t("VNDB 资料")}</h2>
+      <h2 id="vndb-heading">{t("游戏资料")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} onclick={dismiss} disabled={saving}>
         <Icon name="close" stroke={1.5} />
       </button>
     </header>
 
     <div class="body scroll">
+      <div>
+        <SettingsSeg label={t("资料来源")} variant={device.touch ? "phone-sheet" : "page"} value={lookup.source}
+          options={metadataSources} onpick={changeSource} />
+      </div>
       <form class="search-form" onsubmit={(e) => { e.preventDefault(); void search(); }}>
         <label class="field search-field">
           <Icon name="search" size={15} stroke={1.5} />
-          <span class="sr">{t("名称或 VNDB 链接")}</span>
+          <span class="sr">{lookup.placeholder}</span>
           <input
             bind:this={searchInput}
             lang="ja"
-            placeholder={t("名称或 VNDB 链接")}
+            placeholder={lookup.placeholder}
             bind:value={query}
             maxlength="200"
             disabled={busy}
@@ -152,11 +151,9 @@
 
       {#if game.vndb}
         <div class="linked-bar">
-          <a class="ext-link mono" href="https://vndb.org/{game.vndb.id}" target="_blank" rel="noreferrer">
-            VNDB · {game.vndb.id}
-          </a>
+          {@render reference(game.vndb.id)}
           <div class="linked-acts">
-            <button type="button" class="quiet sm" disabled={busy} onclick={() => { query = game.vndb!.id; void search(); }}>
+            <button type="button" class="quiet sm" disabled={busy} onclick={() => refresh(game.vndb!.id)}>
               {t("刷新当前资料")}
             </button>
             <button type="button" class="quiet sm danger" disabled={busy} onclick={unlink}>
@@ -169,13 +166,14 @@
       {#if busy}
         <p class="status-note" role="status">{t("正在获取资料…")}</p>
       {/if}
-      {#if error}
-        <p class="err-note" role="alert">{error}</p>
+      {#if lookup.error}
+        <p class="err-note" role="alert">{lookup.error}</p>
       {/if}
 
       {#if shown.length > 0}
         <div class="results">
           {#each shown as vn (vn.id)}
+            {@const names = workTitles(vn)}
             <button
               type="button"
               class="result"
@@ -196,12 +194,12 @@
                 </span>
               {/if}
               <span class="info">
-                <strong class="vn-title" lang="ja">{vn.alttitle || vn.title}</strong>
-                {#if vn.alttitle && vn.alttitle !== vn.title}
-                  <span class="vn-orig">{vn.title}</span>
+                <strong class="vn-title" lang={names.lang}>{names.main}</strong>
+                {#if names.other}
+                  <span class="vn-orig">{names.other}</span>
                 {/if}
                 <span class="vn-meta">
-                  <span class="mono">{vn.id}</span>
+                  <span class="mono">{workLabel(vn.id)}</span>
                   <span>· {vn.released ?? "—"}</span>
                   {#if vn.developers.length}<span>· {vn.developers.map((d) => d.name).join(" / ")}</span>{/if}
                 </span>
@@ -211,29 +209,28 @@
         </div>
       {/if}
 
-      {#if searched && results.length === 0}
+      {#if lookup.searched && results.length === 0}
         <p class="empty-note">{t("没有找到作品")}</p>
       {/if}
 
-      {#if (collapsed && selected) || (!expanded && results.length > FIRST) || more}
+      {#if (collapsed && selected) || (!expanded && results.length > FIRST) || lookup.more}
         <div class="list-acts">
           {#if collapsed && selected}
             <button type="button" class="quiet sm" disabled={busy} onclick={() => (collapsed = false)}>{t("更换作品")}</button>
           {:else if !expanded && results.length > FIRST}
             <button type="button" class="quiet sm" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", results.length)}</button>
-          {:else if more}
+          {:else if lookup.more}
             <button type="button" class="quiet sm" disabled={busy} onclick={() => search(true)}>{t("加载更多")}</button>
           {/if}
         </div>
       {/if}
 
       {#if selected}
+        {@const names = workTitles(selected)}
         <section class="detail">
           <div class="detail-head">
-            <h3 lang="ja">{selected.alttitle || selected.title}</h3>
-            <a class="ext-link mono" href="https://vndb.org/{selected.id}" target="_blank" rel="noreferrer">
-              vndb.org/{selected.id}
-            </a>
+            <h3 lang={names.lang}>{names.main}</h3>
+            {@render reference(selected.id)}
           </div>
           {#if selected.description}
             <p class="description scroll">{selected.description}</p>
@@ -242,16 +239,16 @@
             <label class="name-label">
               <span>{t("游戏库显示名称")}</span>
               <span class="field name-field">
-                <input lang="ja" bind:value={title} disabled={busy} />
+                <input lang={names.lang} bind:value={title} disabled={busy} />
               </span>
             </label>
             <button
               type="button"
               class="quiet sm"
               disabled={busy}
-              onclick={() => (title = selected!.alttitle || selected!.title)}
+              onclick={() => (title = names.main)}
             >
-              {t("使用作品原名")}
+              {sourceOf(selected.id) === "vndb" ? t("使用作品原名") : t("使用作品标题")}
             </button>
           </div>
         </section>
@@ -274,7 +271,7 @@
     z-index: 100;
     display: grid;
     place-items: center;
-    padding: 20px;
+    padding: 12px;
   }
   .scrim {
     all: unset;
@@ -569,6 +566,12 @@
     height: 36px;
     padding: 0 20px;
     border-radius: 18px;
+  }
+  @media (max-width: 480px), (max-height: 440px) {
+    .dialog { max-height: calc(100dvh - 32px); }
+    .body { padding: 12px; gap: 10px; }
+    .head, .foot { padding: 8px 12px; }
+    .linked-acts { flex-wrap: wrap; }
   }
   @keyframes fade {
     from { opacity: 0; }

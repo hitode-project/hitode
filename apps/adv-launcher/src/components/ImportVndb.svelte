@@ -2,11 +2,13 @@
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
-  import { call, inTauri } from "../lib/bridge";
+  import { inTauri } from "../lib/bridge";
   import type { Novel } from "../lib/host";
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
+  import { MetadataSearch, metadataSources, sourceOf, workLabel, workTitles, type MetadataSource } from "../lib/metadata.svelte";
+  import SettingsSeg from "./SettingsSeg.svelte";
   import ImportOption from "./ImportOption.svelte";
   import PhoneImportOption from "./PhoneImportOption.svelte";
   import VndbConsent from "./VndbConsent.svelte";
@@ -15,16 +17,9 @@
   const Row = untrack(() => (phone ? PhoneImportOption : ImportOption));
 
   let query = $state(untrack(() => pick.title));
-  let results = $state<Novel[]>([]);
-  let more = $state(false);
-  let page = 0;
-  let activeQuery = "";
-  let searched = $state(false);
-  let busy = $state(false);
-  let error = $state("");
+  const lookup = new MetadataSearch(untrack(() => prefs.metadataSource));
+  const results = $derived(lookup.results);
   let asking = $state(false);
-  /** Answers from an older search are dropped. */
-  let request = 0;
 
   /** The chosen work stays listed even when a new search does not return it. */
   const rows = $derived(pick.vndb && !results.some((vn) => vn.id === pick.vndb!.id) ? [pick.vndb, ...results] : results);
@@ -40,28 +35,16 @@
     collapsed = true;
   }
 
-  async function search(next = false): Promise<void> {
-    const text = next ? activeQuery : query.trim();
-    if (!text || !inTauri) return;
-    const id = ++request;
-    const number = next ? page + 1 : 1;
-    busy = true;
-    error = "";
+  function changeSource(source: MetadataSource) {
+    if (source === lookup.source) return;
+    lookup.select(source);
+    collapsed = expanded = false;
+  }
+
+  function search(next = false) {
     collapsed = false;
     if (!next) expanded = false;
-    try {
-      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, page: number }, null);
-      if (id !== request || !found) return;
-      results = next ? [...results, ...found.results] : found.results;
-      more = found.more;
-      page = number;
-      activeQuery = text;
-      searched = true;
-    } catch (e) {
-      if (id === request) error = String(e);
-    } finally {
-      if (id === request) busy = false;
-    }
+    return lookup.search(query, next);
   }
 
   function choose(automatic: boolean): void {
@@ -80,12 +63,14 @@
 </script>
 
 <fieldset>
-  <legend class="lbl">VNDB</legend>
+  <legend class="lbl">{t("游戏资料")}</legend>
+  <SettingsSeg label={t("资料来源")} variant={phone ? "phone" : "page"} value={lookup.source}
+    options={metadataSources} onpick={changeSource} />
   <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
-    <input type="search" lang="ja" aria-label={t("名称或 VNDB 链接")} placeholder={t("名称或 VNDB 链接")} bind:value={query} maxlength="200" />
-    <button class="quiet" disabled={!query.trim() || !inTauri}>{t("搜索")}</button>
+    <input type="search" aria-label={lookup.placeholder} placeholder={lookup.placeholder} bind:value={query} maxlength="200" />
+    <button class="quiet" disabled={lookup.busy || !query.trim() || !inTauri}>{t("搜索")}</button>
   </form>
-  <div class="stack" aria-busy={busy}>
+  <div class="stack" aria-busy={lookup.busy}>
     {#if !collapsed || pick.vndb === null}
       <div class="item" transition:slide={{ duration: 180 }}>
         <Row name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
@@ -94,14 +79,15 @@
       </div>
     {/if}
     {#each shown as vn (vn.id)}
+      {@const names = workTitles(vn)}
       <div class="item" transition:slide={{ duration: 180 }}>
       <Row name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
         <span class="thumb">
           {#if vn.image}<img src={vn.image.thumbnail} alt="" class:blur={prefs.blurAdult && vn.image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
         <span class="text">
-          <span class="name" lang="ja">{vn.alttitle || vn.title}</span>
-          <span class="meta" lang="ja">{[year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
+          <span class="name" lang={names.lang}>{names.main}</span>
+          <span class="meta">{[workLabel(vn.id), sourceOf(vn.id) !== "vndb" && names.other, year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
         </span>
       </Row>
       </div>
@@ -109,21 +95,21 @@
   </div>
   {#if collapsed && rows.length > 0}
     <button class="quiet more" onclick={() => (collapsed = false)}>{t("更换作品")}</button>
-  {:else if busy}
+  {:else if lookup.busy}
     <div class="note" role="status">{t("正在搜索…")}</div>
-  {:else if error}
-    <div class="note err" role="alert">{error}</div>
-  {:else if searched && results.length === 0}
+  {:else if lookup.error}
+    <div class="note err" role="alert">{lookup.error}</div>
+  {:else if lookup.searched && results.length === 0}
     <div class="note" role="status">{t("没有找到作品")}</div>
   {:else if !expanded && rows.length > FIRST}
     <button class="quiet more" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", rows.length)}</button>
-  {:else if more}
+  {:else if lookup.more}
     <button class="quiet more" onclick={() => void search(true)}>{t("加载更多")}</button>
   {/if}
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
-{#if asking}<VndbConsent onchoose={choose} />{/if}
+{#if asking}<VndbConsent source={lookup.source} onchoose={choose} />{/if}
 
 <style>
   fieldset {
@@ -143,7 +129,7 @@
     align-items: center;
     gap: 8px;
     height: 44px;
-    margin-bottom: 8px;
+    margin: 8px 0;
     padding: 0 6px 0 14px;
     border-radius: 10px;
     background: var(--field);

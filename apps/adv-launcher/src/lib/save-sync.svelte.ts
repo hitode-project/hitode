@@ -287,6 +287,7 @@ let mockStatus: LanStatusView = {
 };
 
 let mockWorkKeyOverrides: Record<string, string> = {};
+const previewWorkKey = (gameId: string) => mockWorkKeyOverrides[gameId] ?? "preview:" + gameId;
 let mockSyncCount = 0;
 let mockCloudStatus: CloudStatusView = {
   enabled: false,
@@ -486,7 +487,7 @@ export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView>
           : "none";
     return {
       gameId,
-      workKey: override ?? `vndb:v${gameId.replace(/\D/g, "") || "17"}`,
+      workKey: previewWorkKey(gameId),
       workKeyOverride: override,
       lanEnabled: mockStatus.enabled,
       pairedPeerCount: mockStatus.peers.length,
@@ -538,7 +539,7 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
     const peer = mockStatus.peers[0];
     if (!peer || !mockStatus.enabled) {
       return {
-        report: { gameId, workKey: `vndb:v17`, outcomes: [], headPublished: false },
+        report: { gameId, workKey: previewWorkKey(gameId), outcomes: [], headPublished: false },
         syncedPeers: [],
         unreachablePeers: [],
         appliedFromInbox: false,
@@ -550,13 +551,13 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
       return {
         report: {
           gameId,
-          workKey: "vndb:v17",
+          workKey: previewWorkKey(gameId),
           headPublished: false,
           outcomes: [
             {
               action: "conflict",
               kind: "localVsRemote",
-              workKey: "vndb:v17",
+              workKey: previewWorkKey(gameId),
               gameId,
               localSetId: "set_default",
               syncSetId: "default",
@@ -587,7 +588,7 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
     return {
       report: {
         gameId,
-        workKey: "vndb:v17",
+        workKey: previewWorkKey(gameId),
         headPublished: true,
         outcomes: [{ action: "upToDate", syncSetId: "default", revId: "rev_local_1" }],
       },
@@ -854,7 +855,7 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
     mockCloudStatus.lastSyncedAt = Date.now();
     return {
       gameId,
-      workKey: `vndb:v${gameId.replace(/\D/g, "") || "17"}`,
+      workKey: previewWorkKey(gameId),
       headPublished: true,
       outcomes: [{ action: "upToDate", syncSetId: "default", revId: "rev_cloud_1" }],
     };

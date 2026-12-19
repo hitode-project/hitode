@@ -483,11 +483,10 @@ pub fn resolve_work_key(
     {
         return Some(explicit.clone());
     }
-    if let Some(vndb) = &game.vndb {
-        let key = format!("vndb:{}", vndb.id);
-        if valid_work_key(&key) {
-            return Some(key);
-        }
+    if let Some(key) = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key)
+        && valid_work_key(&key)
+    {
+        return Some(key);
     }
     let folder = game_folder.unwrap_or_else(|| Path::new(&game.folder));
     if !game.exe.is_empty() {
@@ -4563,7 +4562,8 @@ mod tests {
 
             rename_device_identity(&data_dir, label).unwrap();
 
-            let vndb = vndb_id.map(|id| crate::vndb::Novel {
+            let vndb = vndb_id.map(|id| crate::metadata::Work {
+                vndb_id: None,
                 id: id.to_owned(),
                 title: "Test VN".into(),
                 alttitle: None,

@@ -274,7 +274,7 @@ export class ImportPick {
   exe = $state(-1);
   enc = $state<Enc>("ja");
   title = $state("");
-  /** The VNDB work the user chose; none links nothing. */
+  /** The work the user chose; none links nothing. */
   vndb = $state<Novel | null>(null);
   /** Why linking the chosen work failed after the game was added. */
   linkError = $state("");
@@ -435,7 +435,7 @@ export class ImportPick {
         // The game stays added if its metadata cannot be fetched.
         if (added && this.vndb) {
           try {
-            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: this.vndb.id, title }, null);
+            const linked = await call<LibraryGame | null>("metadata_apply", { id: added.id, work: this.vndb.id, title }, null);
             if (linked) library.put(linked);
           } catch (error) {
             this.linkError = String(error);

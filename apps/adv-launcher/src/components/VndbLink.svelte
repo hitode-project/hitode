@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { workLabel } from "../lib/metadata.svelte";
   import Vndb from "./Vndb.svelte";
   import { t } from "../lib/i18n.svelte";
   import type { Game } from "../lib/types";
@@ -6,7 +7,7 @@
   let open = $state(false);
 </script>
 <button class="vndb-link" onclick={() => (open = true)}>
-  {game.vndb?.id ?? t("未关联")} ›
+  {game.vndb ? workLabel(game.vndb.id) : t("未关联")} ›
 </button>
 {#if open}<Vndb {game} onclose={() => (open = false)} />{/if}
 

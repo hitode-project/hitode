@@ -37,7 +37,7 @@
 - 文字编码按游戏自动识别（日文 / 简体中文），也可切换繁体中文（Big5）；支持视频播放、注册表导入，以及光盘镜像安装与多盘挂载（最多 4 张，支持 ISO、UDF、BIN/CUE、CCD、MDS/MDF、NRG，游玩中可换盘）。
 
 **播放器**
-- 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/) 资料与封面，并记录游玩统计。
+- 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/)、[NextMoe](https://developer.nextmoe.dev/docs) 或 [Bangumi](https://bgm.tv/) 的资料与封面，并记录游玩统计。
 - 自动追踪游戏存档与注册表，支持多存档集与备份，以及局域网和云端（S3 / WebDAV）端到端加密同步。
 - 内置 Anime4K、CuNNy、ArtCNN、k7_modernAnime 超分滤镜；支持自定义手柄映射，以及移动端触控手势与自定义屏幕按键。
 

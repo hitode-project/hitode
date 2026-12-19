@@ -1,4 +1,4 @@
-//! Local VNDB cover image storage outside `library.json`.
+//! Local metadata cover image storage outside `library.json`.
 //!
 //! Covers are stored as raw binary image files under `<app_data_dir>/covers/`
 //! and served to the webview through the custom `cover` URI scheme, avoiding

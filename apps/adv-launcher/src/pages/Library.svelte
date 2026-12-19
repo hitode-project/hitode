@@ -491,7 +491,7 @@
             <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
             <DetailSaveRow gameId={game.id} />
             {#if game.engine}<dt>{t("引擎")}</dt><dd>{game.engine}</dd>{/if}
-            <dt>VNDB</dt><dd><VndbLink {game} /></dd>
+            <dt>{t("游戏资料")}</dt><dd><VndbLink {game} /></dd>
             <dt>{t("编码")}</dt>
             <dd>
               <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>

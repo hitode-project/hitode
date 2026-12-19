@@ -1601,7 +1601,7 @@ fn build_http_client(
         .timeout(request_timeout)
         .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")));
     #[cfg(target_os = "android")]
-    let builder = builder.tls_certs_only(crate::vndb::system_certificates()?);
+    let builder = builder.tls_certs_only(crate::metadata::system_certificates()?);
     builder
         .build()
         .map_err(|e| format!("init HTTP client: {e}"))
@@ -3036,7 +3036,8 @@ mod tests {
                 play_seconds: 0,
                 favorite: false,
                 nsfw: false,
-                vndb: Some(crate::vndb::Novel {
+                vndb: Some(crate::metadata::Work {
+                    vndb_id: None,
                     id: vndb_id.into(),
                     title: "Cloud Game".into(),
                     alttitle: None,
