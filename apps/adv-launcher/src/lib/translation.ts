@@ -1,4 +1,4 @@
-import { call, invokeHost, onHostEvent } from "./bridge";
+import { call, commandQueue, invokeHost, subscribeHost } from "./bridge";
 import { locale, t } from "./i18n.svelte";
 
 export const defaultContextTurns = 4;
@@ -65,8 +65,11 @@ export function switchTranslationProfile(id: string) {
   return invokeHost<TranslationConfig>("switch_translation_profile", { id });
 }
 
+// Order native command acknowledgements, never the model's response.
+const ordered = commandQueue();
+
 export function clearTranslationContext(revision: number) {
-  return call("clear_translation_context", { revision }, null);
+  return ordered(() => call("clear_translation_context", { revision }, null));
 }
 
 export function translationError(reason: unknown): string {
@@ -101,30 +104,35 @@ export function translationStream(show: (text: string, error: string, done: bool
   let active = "";
   let revision = 0;
   let sent: Instructions | undefined;
-  const stop = onHostEvent<Update>("game-translation", ({ request, text, done, error }) => {
+  const listener = subscribeHost<Update>("game-translation", ({ request, text, done, error }) => {
     if (request !== active) return;
     if (done) active = "";
     show(text, error ? translationError(error) : "", done);
   });
+  const ready = listener.ready.then(() => true, () => false);
 
   function submit(reading?: { text: string; readyAt: number; revision: number; instructions: Instructions },
     mode: "normal" | "retry" | "history" = "normal") {
     if (!reading && !active) return;
     const request = crypto.getRandomValues(new Uint32Array(4)).join("-");
     active = reading ? request : "";
-    const text = reading?.text ?? "";
-    const settleMs = reading ? Math.max(0, Math.ceil(reading.readyAt - performance.now())) : 0;
-    // Send the resolved language and its tables together on their first reading.
-    const instructions = reading && (reading.revision !== revision || reading.instructions !== sent)
-      ? reading.instructions : null;
-    if (reading) revision = reading.revision;
-    sent = reading?.instructions;
-    void call("game_translate", { request, text, settleMs, revision, instructions, mode }, null).catch((reason) => {
+    void ordered(async () => {
+      if (reading && !(await ready)) throw new Error("game-translation");
+      if (reading && request !== active) return;
+      const text = reading?.text ?? "";
+      const settleMs = reading ? Math.max(0, Math.ceil(reading.readyAt - performance.now())) : 0;
+      const instructions = reading && (reading.revision !== revision || reading.instructions !== sent)
+        ? reading.instructions : null;
+      const current = reading?.revision ?? revision;
+      await call("game_translate", { request, text, settleMs, revision: current, instructions, mode }, null);
+      revision = current;
+      sent = reading?.instructions;
+    }).catch((reason) => {
       if (request !== active) return;
       active = "";
       sent = undefined;
       show("", translationError(reason), true);
     });
   }
-  return { submit, close() { stop(); submit(); } };
+  return { submit, close() { listener.close(); submit(); } };
 }

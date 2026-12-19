@@ -740,8 +740,11 @@ pub async fn game_screenshot(
 }
 
 #[tauri::command]
-pub async fn game_set_subtitles(window: WebviewWindow, enabled: bool) -> Result<(), String> {
-    let sink = enabled.then(|| crate::play::subtitle_sink(window.clone()));
+pub async fn game_set_subtitles(
+    window: WebviewWindow,
+    subscription: Option<u32>,
+) -> Result<(), String> {
+    let sink = subscription.map(|id| crate::play::subtitle_sink(window.clone(), id));
     on_ui(window.app_handle(), move || {
         with_session(|_, session| session.set_subtitles(sink))
     })

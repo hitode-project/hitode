@@ -449,7 +449,7 @@ impl Playback {
 
 /// Original readings stay in this game window. The presentation boundary
 /// carries no guest addresses, buffers, or references to the running game.
-pub(crate) fn subtitle_sink(window: WebviewWindow) -> adv_shell::SubtitleSink {
+pub(crate) fn subtitle_sink(window: WebviewWindow, subscription: u32) -> adv_shell::SubtitleSink {
     #[derive(Clone, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Reading {
@@ -465,6 +465,7 @@ pub(crate) fn subtitle_sink(window: WebviewWindow) -> adv_shell::SubtitleSink {
         readings: Vec<Reading>,
         skipping: bool,
     }
+    let event = format!("game-subtitle-{subscription}");
     Box::new(move |lines, skipping| {
         let readings: Vec<_> = lines
             .into_iter()
@@ -485,11 +486,7 @@ pub(crate) fn subtitle_sink(window: WebviewWindow) -> adv_shell::SubtitleSink {
                 settle_ms: line.settle_delay.as_millis() as u64,
             })
             .collect();
-        let _ = window.emit_to(
-            window.label(),
-            "game-subtitle",
-            Batch { readings, skipping },
-        );
+        let _ = window.emit_to(window.label(), &event, Batch { readings, skipping });
     })
 }
 

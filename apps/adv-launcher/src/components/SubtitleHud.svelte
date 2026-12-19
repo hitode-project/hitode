@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { call, inTauri, onHostEvent } from "../lib/bridge";
+  import { call, commandQueue, inTauri, onHostEvent, subscribeHost } from "../lib/bridge";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import { globalVocabulary, mergeTables } from "../lib/glossary";
   import type { Novel } from "../lib/host";
@@ -58,6 +58,10 @@
   ]);
   function pickTab(next: Tab) {
     dismiss();
+    queuedSelection = undefined;
+    // A translated selection is transient. Unlike a history entry it has
+    // nowhere to receive a result after leaving this view.
+    if (selected && !reviewing && pending === selected) request();
     tab = next;
     reviewing = false;
     selected = undefined;
@@ -90,6 +94,7 @@
 
   function applyConfig(next: TranslationConfig) {
     if (service && next.revision <= service.revision) return;
+    if (service) pickTab(tab);
     automatic = false;
     error = "";
     service = next;
@@ -106,12 +111,13 @@
     }
   }
 
-  // Display fragments immediately. Only retire a line to the scrollback
-  // once it has settled or received a complete translation.
+  // Display fragments immediately. Even a cached translation can be a
+  // typewriter prefix, so coalesce extensions until the line has settled.
   const history = $state<Dialogue[]>([]);
   let live = $state<Dialogue>();
   let readyAt = 0;
   let pending = $state<Dialogue>();
+  let queuedSelection = $state<Dialogue>();
   let failed = $state<Dialogue>();
   let partial = $state("");
   let problem = $state("");
@@ -127,7 +133,7 @@
     text: current.text, source: current.source,
     translation: current === pending && (panel || partial) ? partial : current.translation,
     language: current === pending ? target?.lang : current.language,
-    waiting: current === pending,
+    waiting: current === pending || current === queuedSelection,
     problem: current === failed ? problem : "",
   });
   let pinned = $state.raw<typeof display>();
@@ -138,7 +144,7 @@
   let menuShown = $state(false);
   const originalSelected = $derived(!!choice?.original);
   const singleEntry = $derived(!choice || !/[\n=＝]/.test(choice.text));
-  const canTranslate = $derived(tab !== "streams" && !pending && !switching);
+  const canTranslate = $derived(tab !== "streams" && !switching);
   const menuItems = $derived.by(() => {
     if (!originalSelected || !service?.model) return [];
     return [
@@ -159,11 +165,13 @@
       if (action === "terms" || action === "names") void addEntry(choice.text, action);
     }
   }
+  const enqueueMenu = commandQueue();
   let published = false;
   function publishMenu(items: typeof menuItems) {
     if (!published && !items.length) return;
     published = !!items.length;
-    void call<boolean | null>("set_subtitle_menu", { items }, null).then(ready => menuInstalled = !!ready);
+    void enqueueMenu(() => call<boolean | null>("set_subtitle_menu", { items }, null))
+      .then(ready => menuInstalled = !!ready, () => menuInstalled = false);
   }
   $effect(() => {
     if (inTauri) publishMenu(fromButton ? [] : menuItems);
@@ -176,7 +184,6 @@
   }
 
   function selectable(node: HTMLElement) {
-    const stop = onHostEvent<string>("subtitle-menu", menuAction);
     let pressing: number | undefined;
     function press(event: PointerEvent) {
       if (!event.isPrimary || event.button !== 0 || !(event.target as Element).closest("[data-subtitle]")) return;
@@ -211,7 +218,6 @@
     window.addEventListener("pointerup", release, true);
     window.addEventListener("pointercancel", release, true);
     return () => {
-      stop();
       publishMenu([]);
       node.removeEventListener("pointerdown", press);
       document.removeEventListener("selectionchange", refresh);
@@ -228,7 +234,9 @@
     const next = reader.reading;
     untrack(() => {
       if (live && next && live.text === next.text && live.source === next.source) return;
-      if (live && (live.translation || performance.now() >= readyAt)) remember(history, live);
+      if (live && (performance.now() >= readyAt || (live.translation && !next?.text.startsWith(live.text)))) {
+        remember(history, live);
+      }
       readyAt = next?.readyAt ?? 0;
       live = next && { text: next.text, source: next.source, translation: "" };
     });
@@ -238,11 +246,13 @@
     if (!enabled) return;
     let connected = true;
     const stopReader = untrack(() => reader.connect(reason => { error = reason; enabled = false; }));
-    const changed = onHostEvent<TranslationConfig>("translation-config-changed", applyConfig);
-    void translationConfig().then(
-      config => { if (connected) applyConfig(config); },
-      reason => { if (connected) error = translationError(reason); },
-    );
+    const stopMenu = onHostEvent<string>("subtitle-menu", menuAction);
+    const changed = subscribeHost<TranslationConfig>("translation-config-changed", applyConfig);
+    void changed.ready.then(async () => {
+      if (!connected) return;
+      const config = await translationConfig();
+      if (connected) applyConfig(config);
+    }).catch(reason => { if (connected) error = translationError(reason); });
     const client = translationStream((value, message, done) => {
       if (!pending) return;
       if (!done) {
@@ -258,11 +268,14 @@
       }
       pending = undefined;
       partial = "";
+      if (queuedSelection) request(queuedSelection, true);
     });
     stream = client;
     return () => {
       connected = false;
-      changed();
+      stopMenu();
+      changed.close();
+      pickTab("text");
       stopReader();
       client.close();
       stream = service = undefined;
@@ -271,6 +284,7 @@
   });
 
   function request(item?: Dialogue, manual = false) {
+    if (!item || item === queuedSelection) queuedSelection = undefined;
     partial = problem = "";
     failed = undefined;
     pending = item;
@@ -309,9 +323,13 @@
   }
 
   function review() {
+    if (browsing) {
+      pickTab("text");
+      return;
+    }
     dismiss();
-    reviewing = !browsing;
-    selected = reviewing ? history[0] : undefined;
+    reviewing = true;
+    selected = history[0];
   }
 
   export function shortcut(action: SubtitleAction) {
@@ -351,7 +369,10 @@
     if (!panel) onopen();
     pickTab("text");
     selected = { text: word, source: t("选中文字"), translation: "" };
-    request(selected, true);
+    // The native menu may stay open across a new automatic request. Keep
+    // its action usable without discarding the in-flight dialogue.
+    if (pending) queuedSelection = selected;
+    else request(selected, true);
   }
   async function addEntry(word: string, kind: "names" | "terms") {
     if (!panel) onopen();

@@ -37,15 +37,21 @@
   export async function addEntry(word: string, kind: "names" | "terms") {
     const field = kind === "names" ? nameEditor : editor;
     const table = field.value;
-    const line = table.split("\n").find(row => original(row) === original(word));
-    if (!line) {
+    const key = original(word);
+    let pos: number | undefined;
+    for (const row of table.matchAll(/[^\n]+/g)) {
+      if (original(row[0]) !== key) continue;
+      pos = row.index + row[0].length;
+      break;
+    }
+    if (pos === undefined) {
       const next = (table.trimEnd() ? table.trimEnd() + "\n" : "") + word + " = ";
       if (kind === "names") names = next;
       else terms = next;
+      await tick();
+      pos = field.value.length;
     }
-    await tick();
     field.focus();
-    const pos = line ? table.indexOf(line) + line.length : field.value.length;
     field.setSelectionRange(pos, pos);
   }
 

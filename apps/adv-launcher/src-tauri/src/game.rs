@@ -518,13 +518,13 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
 }
 
 #[tauri::command]
-pub fn game_set_subtitles(window: WebviewWindow, enabled: bool) -> Result<(), String> {
+pub fn game_set_subtitles(window: WebviewWindow, subscription: Option<u32>) -> Result<(), String> {
     HOST.with_borrow(|host| {
         let session = host
             .as_ref()
             .and_then(|h| h.session.as_ref())
             .ok_or("no game is running")?;
-        session.set_subtitles(enabled.then(|| crate::play::subtitle_sink(window)));
+        session.set_subtitles(subscription.map(|id| crate::play::subtitle_sink(window, id)));
         Ok(())
     })
 }

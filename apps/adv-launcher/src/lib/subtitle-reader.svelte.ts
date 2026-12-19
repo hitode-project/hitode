@@ -1,8 +1,10 @@
 import { SvelteMap } from "svelte/reactivity";
-import { call, onHostEvent } from "./bridge";
+import { call, commandQueue, subscribeHost } from "./bridge";
 import { loadGameSetup, saveGameSetup } from "./fake-settings";
 import { t } from "./i18n.svelte";
 import { advanceLine, compose, restoreSources, type Change, type Cleanup, type Line, type SubtitleOptions } from "./subtitles";
+
+let nextSubscription = 0;
 
 export class SubtitleReader {
   readonly lines = new SvelteMap<string, Line>();
@@ -13,6 +15,7 @@ export class SubtitleReader {
   // An explicit choice can distinguish live instances with identical hints.
   private explicit = false;
   private codeRequest = 0;
+  private readonly sendReaderCommand = commandQueue();
   selected = $state.raw<string[]>([]);
   reading = $derived(compose(this.lines, this.selected.length ? this.selected :
     [this.manual || this.hook || this.gdi], this.options.clean ?? []));
@@ -96,7 +99,9 @@ export class SubtitleReader {
     this.error = "";
     this.busy = true;
     try {
-      await call("game_set_text_hook", { code }, null);
+      await this.sendReaderCommand(async () => {
+        if (request === this.codeRequest) await call("game_set_text_hook", { code }, null);
+      });
       if (request !== this.codeRequest) return;
       this.activeCode = code;
       if (code !== (this.options.code ?? "")) {
@@ -113,13 +118,17 @@ export class SubtitleReader {
 
   connect(failed: (reason: string) => void) {
     let connected = true;
+    let started = false;
     this.busy = true;
     this.error = "";
     const restore = () => {
       if (this.options.code) void this.setCode(this.options.code);
       else this.busy = false;
     };
-    const stop = onHostEvent<{ readings: Change[]; skipping: boolean }>("game-subtitle", ({ readings, skipping }) => {
+    // Batches from the previous reader can still be in transit after a restart.
+    const subscription = ++nextSubscription;
+    type Batch = { readings: Change[]; skipping: boolean };
+    const listener = subscribeHost<Batch>(`game-subtitle-${subscription}`, ({ readings, skipping }) => {
       this.skipping = skipping;
       const now = performance.now();
       let changed = false;
@@ -131,17 +140,22 @@ export class SubtitleReader {
       }
       if (changed && !this.explicit && this.options.sources?.length) this.restoreSelection();
     });
-    void call("game_set_subtitles", { enabled: true }, null).then(
-      () => { if (connected) restore(); },
-      reason => { if (connected) failed(String(reason)); },
-    );
+    // WebKit can deliver concurrent commands out of order. Finish the old
+    // subscription and install the listener before asking for fresh readings.
+    void listener.ready.then(() => this.sendReaderCommand(async () => {
+      if (!connected) return;
+      started = true;
+      await call("game_set_subtitles", { subscription }, null);
+      if (connected) restore();
+    })).catch(reason => { if (connected) failed(String(reason)); });
     return () => {
       connected = false;
-      stop();
+      listener.close();
       this.reset();
       this.skipping = false;
       this.busy = false;
-      void call("game_set_subtitles", { enabled: false }, null).catch(reason => this.error = String(reason));
+      if (started) void this.sendReaderCommand(() => call("game_set_subtitles", { subscription: null }, null))
+        .catch(reason => { this.error = String(reason); });
     };
   }
 }

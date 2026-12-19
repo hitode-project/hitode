@@ -60,6 +60,7 @@ type Turn = (Arc<str>, Arc<str>);
 
 #[derive(Default)]
 struct Cache {
+    generation: u64,
     recent: VecDeque<Turn>,
     // A suffix of completed network turns. Replaying a local hit doesn't
     // change the conversation the server has seen.
@@ -148,10 +149,15 @@ impl Session {
         self.cache = Default::default();
     }
 
-    fn cancel(&mut self) {
+    fn cancel(&mut self) -> u64 {
+        // Aborting cannot interrupt an executing poll. Revoke its right to
+        // commit under the same lock that protects completed turns.
+        let mut cache = self.cache.lock().unwrap();
+        cache.generation += 1;
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        cache.generation
     }
 
     fn set_instructions(&mut self, instructions: Instructions) {
@@ -169,7 +175,7 @@ impl Session {
         mode: Mode,
         send: impl Fn(Update<'_>) + Send + Sync + 'static,
     ) {
-        self.cancel();
+        let generation = self.cancel();
         if text.trim().is_empty() || self.instructions.target.is_empty() {
             return;
         }
@@ -211,12 +217,13 @@ impl Session {
             {
                 Ok(output) => {
                     let output: Arc<str> = output.into();
-                    cache.lock().unwrap().remember(
-                        mode,
-                        text,
-                        output.clone(),
-                        config.context_limit(),
-                    );
+                    {
+                        let mut cache = cache.lock().unwrap();
+                        if generation != cache.generation {
+                            return;
+                        }
+                        cache.remember(mode, text, output.clone(), config.context_limit());
+                    }
                     publish(&output, true, None);
                 }
                 Err(error) => publish("", true, Some(error)),

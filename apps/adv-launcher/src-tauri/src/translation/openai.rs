@@ -41,7 +41,13 @@ pub(super) fn request(
 pub(super) fn read(value: &Value, text: &mut String) -> Result<bool, Error> {
     let choice = &value["choices"][0];
     let reason = &choice["finish_reason"];
-    if !reason.is_null() && reason != "stop" {
+    if (!reason.is_null() && reason != "stop")
+        || ["message", "delta"].iter().any(|&part| {
+            choice[part]["refusal"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        })
+    {
         return Err("response");
     }
     if let Some(content) = choice["message"]["content"].as_str() {

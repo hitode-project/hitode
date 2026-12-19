@@ -20,6 +20,15 @@ fn chat_events_survive_arbitrary_network_boundaries() {
         assert_eq!(stream.text, "晚风起了。");
     }
     let mut stream = Stream::default();
+    stream
+        .push(b"data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n")
+        .unwrap();
+    assert_eq!(
+        stream.push(b"data: {\"choices\":[{\"delta\":{\"refusal\":\"blocked\"},\"finish_reason\":\"stop\"}]}\n\n"),
+        Err("response")
+    );
+    assert!(!stream.finished);
+    let mut stream = Stream::default();
     assert_eq!(
         stream.push(b"data: {\"error\":{\"message\":\"private\"}}\n\n"),
         Err("server")
