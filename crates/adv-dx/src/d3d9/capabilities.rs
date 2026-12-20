@@ -24,7 +24,7 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
+pub(super) fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
     adapter == 0
         && matches!(
             com(env).get::<Payload>(&env.sys.objects, this),
@@ -38,7 +38,14 @@ fn available(env: &Env<'_>) -> bool {
         .as_ref()
         .is_some_and(|g| g.check().is_ok())
 }
-fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
+fn supports(env: &Env<'_>, format: u32, usage: format::Usage) -> bool {
+    env.ext
+        .get::<State>()
+        .gpu
+        .as_ref()
+        .is_some_and(|gpu| format::storage(gpu, format, usage).is_some())
+}
+pub(super) fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     crate::ddraw::front::modes::sizes((width, height))
         .into_iter()
@@ -71,7 +78,15 @@ pub(super) fn effective_display(
         (width, height, refresh)
     }
 }
-fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
+pub(super) fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
+    if let Some(d) = env
+        .ext
+        .get::<State>()
+        .fullscreen
+        .and_then(|owner| device(env, owner))
+    {
+        return device_mode(env, d.parameters);
+    }
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     D3DDISPLAYMODE {
         Width: width,
@@ -80,7 +95,16 @@ fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
         Format: 22,
     }
 }
-fn put<T: bytemuck::Pod>(env: &mut Env<'_>, output: GuestPtr<T>, value: T) -> u32 {
+fn device_mode(env: &Env<'_>, p: D3DPRESENT_PARAMETERS) -> D3DDISPLAYMODE {
+    let (width, height, refresh) = effective_display(env, p);
+    D3DDISPLAYMODE {
+        Width: width,
+        Height: height,
+        RefreshRate: refresh,
+        Format: 22,
+    }
+}
+pub(super) fn put<T: bytemuck::Pod>(env: &mut Env<'_>, output: GuestPtr<T>, value: T) -> u32 {
     if output.write(env.cpu, value).is_ok() {
         0
     } else {
@@ -179,17 +203,12 @@ pub(super) fn device_display(
     if swap != 0 {
         return INVALID;
     }
-    let (width, height, refresh) = effective_display(env, d.parameters);
-    put(
-        env,
-        output,
-        D3DDISPLAYMODE {
-            Width: width,
-            Height: height,
-            RefreshRate: refresh,
-            Format: 22,
-        },
-    )
+    let mode = if d.extended {
+        mode_value(env)
+    } else {
+        device_mode(env, d.parameters)
+    };
+    put(env, output, mode)
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceType",level=implement)]
 fn check_type(
@@ -225,7 +244,7 @@ fn check_format(
         return INVALID;
     }
     // Color surface/texture: sampled, dynamic or manual render-target mips.
-    // Autogen, sRGB, depth textures, cubes and volumes remain unadvertised.
+    // Autogen, sRGB, cubes and volumes remain unadvertised.
     // QUERY_FILTER asks for filtering beyond point sampling, which every
     // sampled 2D format here has. QUERY_POSTPIXELSHADER_BLENDING asks whether
     // post-pixel-shader blending works on render-target color formats.
@@ -236,34 +255,18 @@ fn check_format(
         && resource == 3
         && matches!(check, 21 | 22)
         && env.ext.get::<State>().shader_caps.sm3;
+    let target = supports(env, check, format::Usage::RenderTarget);
     let supported = vertex_texture_query
-        || (matches!(check, 21..=23)
-            && match resource {
-                1 => usage == 0 || usage == 1,
-                3 => matches!(usage, 0 | 1 | 0x200),
-                _ => false,
-            })
-        || (check == 26
-            && match resource {
-                1 => usage == 0,
-                3 => matches!(usage, 0 | 0x200),
-                _ => false,
-            })
-        || (matches!(
-            check,
-            28 | super::format::L8
-                | super::format::DXT1
-                | super::format::DXT2
-                | super::format::DXT3
-                | super::format::DXT4
-                | super::format::DXT5
-        ) && resource == 3
-            && matches!(usage, 0 | 0x200))
-        || (resource == 1 && usage == 2 && depth::format(check).is_some());
+        || match (resource, usage) {
+            (1, 0) => supports(env, check, format::Usage::Plain),
+            (1 | 3, 2) => !filter && depth::format(check).is_some(),
+            (3, 0 | 0x200) => supports(env, check, format::Usage::Sampled),
+            (1 | 3, 1) => target,
+            _ => false,
+        };
     let supported = supported
-        && (!filter || resource == 3 && usage & 0x100000 == 0)
-        && (!post_ps_blend
-            || matches!(check, 21..=23) && matches!(resource, 1 | 3) && matches!(usage, 0 | 1));
+        && (!filter || resource == 3 && !vertex_texture_query)
+        && (!post_ps_blend || target && matches!(usage, 0 | 1));
     if available(env) && format == 22 && supported {
         0
     } else {
@@ -293,7 +296,7 @@ pub(super) fn check_multisample(
         return 0x8876086b;
     } // D3DERR_INVALIDDEVICE
     if !available(env)
-        || !(matches!(format, 21..=23) || depth::format(format).is_some())
+        || !(supports(env, format, format::Usage::RenderTarget) || depth::format(format).is_some())
         || samples != 0
     {
         adv_abi::record_probe_rejection(
@@ -323,7 +326,7 @@ fn check_depth(
         INVALID
     } else if available(env)
         && format == 22
-        && matches!(target, 21..=23)
+        && supports(env, target, format::Usage::RenderTarget)
         && depth::format(depth).is_some()
     {
         0
@@ -343,10 +346,7 @@ fn check_conversion(
     if !factory(env, this.addr(), adapter) || kind != 1 {
         return INVALID;
     }
-    if available(env)
-        && ((matches!(source, 21 | 22) && matches!(target, 21 | 22))
-            || (source == 23 && target == 23))
-    {
+    if available(env) && format::convertible(source, target) {
         0
     } else {
         UNAVAILABLE
@@ -383,7 +383,8 @@ pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
         DestBlendCaps: 0x7ff,
         ShadeCaps: 0x8 | 0x4000,
         TextureCaps: 1 | 4 | 0x40 | 0x4000,
-        TextureFilterCaps: 0x03000300 | 0x00030000,
+        TextureFilterCaps: stretch::FILTER_CAPS | 0x00030000,
+        StretchRectFilterCaps: stretch::FILTER_CAPS,
         TextureAddressCaps: 1 | 2 | 4 | 8 | 0x10,
         LineCaps: 1 | 4 | 8,
         MaxTextureWidth: texture_size,
@@ -394,11 +395,10 @@ pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
         MaxVertexW: 1.0,
         MaxActiveLights: 8,
         VertexProcessingCaps: 0x2 | 0x8 | 0x10 | 0x20,
-        FVFCaps: 1,
-        // DISABLE, SELECTARG1/2, MODULATE, ADD, BLENDDIFFUSEALPHA and BLENDTEXTUREALPHA.
-        TextureOpCaps: 1 | 2 | 4 | 8 | 0x40 | 0x800 | 0x1000,
-        MaxTextureBlendStages: 2,
-        MaxSimultaneousTextures: 2,
+        FVFCaps: fixed::state_map::BLEND_STAGES,
+        TextureOpCaps: fixed::state_map::TEXTURE_OPERATIONS,
+        MaxTextureBlendStages: fixed::state_map::BLEND_STAGES,
+        MaxSimultaneousTextures: fixed::state_map::BLEND_STAGES,
         MaxPointSize: if shader { 64.0 } else { 1.0 },
         MaxPrimitiveCount: 131072,
         MaxStreams: 16,
@@ -521,6 +521,11 @@ mod tests {
         let mut m = super::super::tests::machine();
         let gpu = Gpu::request(!cfg!(any(target_os = "macos", target_os = "android")))
             .expect("capability GPU fixture adapter");
+        let target565 = if gpu.supports_color_target(adv_device::gpu::TexelFormat::B5g6r5) {
+            0
+        } else {
+            UNAVAILABLE
+        };
         set_gpu(&mut m.ext, gpu).unwrap();
         let mut env = Env {
             context: m.sys.current,
@@ -538,7 +543,9 @@ mod tests {
         .unwrap();
         let this = GuestPtr::new(pointer);
         let value = caps(&env).unwrap();
-        assert_eq!(value.TextureOpCaps & 0x184f, 0x184f);
+        assert_eq!(value.TextureOpCaps, 0x1a7f);
+        assert_eq!(value.FVFCaps & 0xffff, 2);
+        assert_eq!(value.StretchRectFilterCaps, 0x03000300);
         assert_eq!(
             value.DevCaps & (0x10000 | 0x100000),
             0,
@@ -637,14 +644,14 @@ mod tests {
             (0x200, 3, 26),
             (0, 1, 26),
             (0, 3, 23),
-            (1, 3, 23),
-            (1, 1, 23),
+            (0, 1, 23),
             (0x200, 3, 23),
             (0x200, 3, 22),
             (0, 1, 21),
             (1, 3, 21),
             (1, 1, 22),
             (2, 1, 75),
+            (2, 3, 75),
             (2, 1, 77),
             (2, 1, 80),
             (0x20000, 3, 21),
@@ -659,11 +666,8 @@ mod tests {
             (0x20000, 3, super::super::format::DXT5),
             (0x80000, 3, 21),
             (0x80000, 3, 22),
-            (0x80000, 3, 23),
             (0x80000, 1, 21),
-            (0x80000, 1, 23),
             (0x80001, 3, 21),
-            (0x80001, 3, 23),
             (0xa0000, 3, 21),
         ] {
             assert_eq!(
@@ -672,7 +676,7 @@ mod tests {
             );
         }
         for (usage, kind, format) in [
-            (2, 3, 75),
+            (0x20002, 3, 75),
             (1, 3, 26),
             (1, 1, 26),
             (2, 1, 70),
@@ -695,12 +699,18 @@ mod tests {
             );
         }
         assert_eq!(check_depth(&mut env, this, 0, 1, 22, 21, 75), 0);
-        assert_eq!(check_depth(&mut env, this, 0, 1, 22, 23, 75), 0);
+        for (usage, kind) in [(1, 1), (1, 3), (0x80000, 1), (0x80000, 3), (0x80001, 3)] {
+            assert_eq!(
+                check_format(&mut env, this, 0, 1, 22, usage, kind, 23),
+                target565
+            );
+        }
+        assert_eq!(check_depth(&mut env, this, 0, 1, 22, 23, 75), target565);
         assert_eq!(check_conversion(&mut env, this, 0, 1, 23, 23), 0);
         assert_eq!(check_conversion(&mut env, this, 0, 1, 23, 21), UNAVAILABLE);
         assert_eq!(
             check_multisample(&mut env, this, 0, 1, 23, 1, 0, GuestPtr::new(0)),
-            0
+            target565
         );
         assert_eq!(check_type(&mut env, this, 0, 1, 22, 21, 0), 0);
         assert_eq!(check_type(&mut env, this, 0, 1, 99, 21, 0), UNAVAILABLE);

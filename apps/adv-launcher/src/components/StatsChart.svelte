@@ -48,6 +48,7 @@
 
 <section class="chart" aria-label={title}>
   <div class="readout" aria-live="polite">
+    <h2>{title}</h2>
     <span class="rl">{shown?.label ?? ""}</span>
     <span class="rv">{(shown?.hours ?? 0).toFixed(1)} {t("小时")}</span>
   </div>
@@ -94,15 +95,21 @@
     flex-direction: column;
     gap: 14px;
   }
-  :global(:root[data-theme="dark"]) .chart {
-    --chart-hi: #7da0f0;
-  }
+  :global([data-panels="cards"]) .bar { border-radius: 999px; opacity: .32; }
   .readout {
     display: flex;
     align-items: baseline;
     gap: 8px;
     font-variant-numeric: tabular-nums;
   }
+  h2 { margin: 0 auto 0 0; font-size: 14px; font-weight: 600; }
+  .readout { flex-wrap: wrap; }
+  :global([data-panels="cards"]) .tick { display: none; }
+  :global([data-panels="cards"]) .frame { padding: 10px 4px 20px; }
+  :global([data-panels="cards"]) .bar { width: 68%; min-height: 3px; }
+  :global([data-panels="cards"]) .col.on .bar { opacity: 1; }
+  :global([data-panels="cards"]) .col.hover:not(.on) .bar { opacity: .7; }
+  :global([data-device="phone"]) h2 { flex-basis: 100%; }
   .rl {
     font-size: 13px;
     color: var(--fg3);
@@ -116,6 +123,7 @@
   }
   .plot {
     position: relative;
+    contain: layout style;
   }
   .tick {
     position: absolute;
@@ -161,7 +169,7 @@
     border-radius: 3px 3px 0 0;
     background: var(--chart);
     opacity: 0.55;
-    transition: opacity 0.12s ease, background 0.12s ease;
+    transition: height 0.26s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.12s ease, background-color 0.12s ease;
   }
   .col.hover .bar {
     opacity: 0.8;

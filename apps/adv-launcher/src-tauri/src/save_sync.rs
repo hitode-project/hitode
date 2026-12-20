@@ -4575,6 +4575,7 @@ mod tests {
                 cover: None,
             });
             let game = LibraryGame {
+                custom_cover: None,
                 id: game_id.to_owned(),
                 title: "Test VN".into(),
                 folder: game_dir.clone(),

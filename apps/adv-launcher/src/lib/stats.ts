@@ -28,14 +28,15 @@ export interface StatsBucket {
   hours: number;
 }
 
-export interface StatsRankRow {
-  /** Null for the folded "其他 N 部" row. */
-  game: Game | null;
+interface RankValues {
   title: string;
   hours: number;
   /** Bar length relative to the top game, 0–100. */
   width: number;
 }
+
+export type RankedGame = RankValues & { game: Game };
+export type StatsRankRow = RankedGame | (RankValues & { game: null; games: RankedGame[] });
 
 export interface StatsScale {
   max: number;
@@ -70,7 +71,9 @@ const sum = (list: number[]) => list.reduce((a, b) => a + b, 0);
 /** Sum of `days` over the `count` days ending `endAgo` days before today. */
 function sumWindow(days: number[], endAgo: number, count: number): number {
   const end = days.length - endAgo;
-  return sum(days.slice(Math.max(0, end - count), Math.max(0, end)));
+  let total = 0;
+  for (let i = Math.max(0, end - count); i < end; i++) total += days[i]!;
+  return total;
 }
 
 /** Minutes in each month of `year` up to and including `lastMonth`; dates after `until` are excluded. */
@@ -99,16 +102,21 @@ export function niceScale(max: number): StatsScale {
 /** Per-game hours in the period, ranked; the tail folds into "其他 N 部". */
 function rank(entries: { game: Game; minutes: number }[]): StatsRankRow[] {
   const played = entries.filter((e) => e.minutes > 0).sort((a, b) => b.minutes - a.minutes);
-  const shown = played.length > RANK_LIMIT + 1 ? played.slice(0, RANK_LIMIT) : played;
-  const rest = played.slice(shown.length);
-  const top = (shown[0]?.minutes ?? 0) / 60;
-  const row = (game: Game | null, title: string, minutes: number): StatsRankRow => {
-    const hours = minutes / 60;
-    return { game, title, hours, width: top > 0 ? Math.min(100, (hours / top) * 100) : 0 };
-  };
-  const rows = shown.map((e) => row(e.game, e.game.title, e.minutes));
-  if (rest.length) rows.push(row(null, t("其他 {0} 部", rest.length), sum(rest.map((e) => e.minutes))));
-  return rows;
+  const top = played[0]?.minutes ?? 0;
+  const values = (title: string, minutes: number): RankValues => ({
+    title,
+    hours: minutes / 60,
+    width: top > 0 ? Math.min(100, (minutes / top) * 100) : 0,
+  });
+  const games = played.map(({ game, minutes }) => ({ game, ...values(game.title, minutes) }));
+  if (games.length <= RANK_LIMIT + 1) return games;
+
+  const rest = games.slice(RANK_LIMIT);
+  const minutes = sum(played.slice(RANK_LIMIT).map((entry) => entry.minutes));
+  return [
+    ...games.slice(0, RANK_LIMIT),
+    { game: null, games: rest, ...values(t("其他 {0} 部", rest.length), minutes) },
+  ];
 }
 
 function compare(diffHours: number, period: string): string {
@@ -118,14 +126,23 @@ function compare(diffHours: number, period: string): string {
 
 /** Everything the statistics screen shows for one range. */
 export function rangeStats(logs: PlayLog[], range: StatsRange, today: Date): RangeStats {
-  const len = Math.max(0, ...logs.map((l) => l.days.length));
-  // Align every log on today, padding shorter ones with older zero days.
-  const aligned = logs.map((l) => ({ game: l.game, days: [...Array<number>(len - l.days.length).fill(0), ...l.days] }));
-  const total = Array.from({ length: len }, (_, i) => sum(aligned.map((l) => l.days[i] ?? 0)));
+  // Weekly and monthly comparisons only need two periods. Accumulate
+  // backwards from today without copying and padding each game's history.
+  const limit = range === "week" ? 14 : range === "month" ? 60 : Infinity;
+  const len = logs.reduce((n, log) => Math.max(n, Math.min(limit, log.days.length)), 0);
+  const total = Array<number>(len).fill(0);
+  for (const { days } of logs) {
+    const offset = len - days.length;
+    for (let i = Math.max(0, -offset); i < days.length; i++) total[i + offset]! += days[i] ?? 0;
+  }
 
   if (range === "year") {
     const year = today.getFullYear();
     const month = today.getMonth();
+    // Count local calendar days once for the whole ranking, including leap
+    // days. Dividing elapsed milliseconds by 24 hours would fail across DST.
+    let yearDays = 0;
+    while (yearDays < len && dayBefore(today, yearDays).getFullYear() === year) yearDays++;
     const minutes = monthly(total, today, year, month, today);
     const sameDayLastYear = new Date(year - 1, month, today.getDate());
     const lastYear = sum(monthly(total, today, year - 1, month, sameDayLastYear));
@@ -138,7 +155,7 @@ export function rangeStats(logs: PlayLog[], range: StatsRange, today: Date): Ran
       buckets,
       scale: niceScale(Math.max(0, ...buckets.map((b) => b.hours))),
       labelEvery: 1,
-      rank: rank(aligned.map((l) => ({ game: l.game, minutes: sum(monthly(l.days, today, year, month, today)) }))),
+      rank: rank(logs.map((l) => ({ game: l.game, minutes: sumWindow(l.days, 0, yearDays) }))),
     };
   }
 
@@ -162,7 +179,7 @@ export function rangeStats(logs: PlayLog[], range: StatsRange, today: Date): Ran
     buckets,
     scale: niceScale(Math.max(0, ...buckets.map((b) => b.hours))),
     labelEvery: range === "week" ? 1 : 7,
-    rank: rank(aligned.map((l) => ({ game: l.game, minutes: sumWindow(l.days, 0, count) }))),
+    rank: rank(logs.map((l) => ({ game: l.game, minutes: sumWindow(l.days, 0, count) }))),
   };
 }
 
@@ -174,7 +191,32 @@ export function defaultBucket(buckets: StatsBucket[]): number {
 
 /** Play logs for the library: older days (from `older`) followed by `Game.daily`. */
 export function playLogs(games: Game[], now: number, older: (game: Game, now: number) => number[] = historyOlderDays): PlayLog[] {
-  return games.map((game) => ({ game, days: [...older(game, now), ...game.daily] }));
+  // Map stored days to slots once. Looking up 700 missing properties per
+  // reactive history object used to create dependencies on all of them.
+  if (older !== historyOlderDays) return games.map((game) => ({ game, days: [...older(game, now), ...game.daily] }));
+  const windows = new Map<number, Map<string, number[]>>();
+  return games.map((game) => {
+    const from = game.daily.length;
+    let slots = windows.get(from);
+    if (!slots) {
+      slots = new Map();
+      for (let i = 0; i < HISTORY_DAYS; i++) {
+        const key = localDay(now, from + HISTORY_DAYS - 1 - i);
+        // A timezone can skip an entire local date.
+        const existing = slots.get(key);
+        if (existing) existing.push(i);
+        else slots.set(key, [i]);
+      }
+      windows.set(from, slots);
+    }
+    const days = Array<number>(HISTORY_DAYS).fill(0);
+    for (const [day, seconds] of Object.entries(game.history)) {
+      const positions = slots.get(day);
+      if (positions) for (const index of positions) days[index] = Math.round(seconds / 60);
+    }
+    days.push(...game.daily);
+    return { game, days };
+  });
 }
 
 // ---- History before the 30-day window ------------------------------------
@@ -194,8 +236,13 @@ function localDay(now: number, ago: number): string {
  * Minutes played on `count` local days, oldest first, ending `from` days
  * before today, from the host's seconds per "YYYY-MM-DD".
  */
+export function dayWindow(now: number, from: number, count: number) {
+  const keys = Array.from({ length: count }, (_, i) => localDay(now, from + count - 1 - i));
+  return (daily: Record<string, number>) => keys.map((key) => Math.round((daily[key] ?? 0) / 60));
+}
+
 export function minutesByDay(daily: Record<string, number>, now: number, from: number, count: number): number[] {
-  return Array.from({ length: count }, (_, i) => Math.round((daily[localDay(now, from + count - 1 - i)] ?? 0) / 60));
+  return dayWindow(now, from, count)(daily);
 }
 
 /** The days before the 30-day window from the host's per-day record. */

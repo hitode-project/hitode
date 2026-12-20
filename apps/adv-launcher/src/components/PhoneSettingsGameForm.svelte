@@ -20,8 +20,8 @@
     formatZoom,
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
-  import { prefs } from "../lib/prefs.svelte";
-  import { library } from "../lib/library.svelte";
+  import Cover from "./Cover.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
   import type { Codepage } from "../lib/host";
@@ -34,7 +34,7 @@
   const form = new GameForm(untrack(() => game));
   const setup = $derived(form.setup);
   const fonts = GameForm.FONTS;
-  const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
+  const floating = $derived(appearance.cardPanels);
 </script>
 
 {#snippet head(key: OverrideKey, label: string, lang?: string)}
@@ -49,13 +49,13 @@
 {/snippet}
 
 <div class="screen">
-  <PhoneSettingsHeader />
+  <PhoneSettingsHeader title={t("此游戏的设置")} />
 
-  <main class="scroll" aria-labelledby="pg-title">
+  <main class="scroll settings-groups" aria-label={t("此游戏的设置")}>
     <div>
-      <h1 id="pg-title">{t("此游戏的设置")}</h1>
+      {#if !floating}<h1>{t("此游戏的设置")}</h1>{/if}
       <div class="game">
-        <span class="cv" aria-hidden="true"><span class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={hidden}></span></span>
+        <Cover {game} style="width: {floating ? 52 : 20}px; flex: none; border-radius: {floating ? 12 : 3}px" />
         <span lang="ja" class="ellipsis">{game.title}</span>
       </div>
     </div>
@@ -292,9 +292,6 @@
     display: flex;
     flex-direction: column;
   }
-  :global(:root[data-theme="dark"][data-accent="blue"]) .screen {
-    --mark: #6b93ee;
-  }
   main {
     flex: 1 1 0;
     min-height: 0;
@@ -322,23 +319,9 @@
     font-size: 15px;
     color: var(--fg2);
   }
-  .cv {
-    position: relative;
-    flex: 0 0 auto;
-    width: 20px;
-    aspect-ratio: 5 / 7;
-    border-radius: 3px;
-    overflow: hidden;
-    box-shadow: 0 0 0 1px var(--line);
-  }
-  .art {
-    position: absolute;
-    inset: 0;
-  }
-  .art.blur {
-    filter: blur(6px);
-    transform: scale(1.3);
-  }
+  :global([data-panels="cards"]) main { gap: 18px; }
+  :global([data-panels="cards"]) .game { font-size: 18px; font-weight: 600; color: var(--fg); gap: 18px; }
+  :global([data-panels="cards"]) .row { flex-wrap: wrap; padding-block: 4px; }
   .ellipsis {
     min-width: 0;
     white-space: nowrap;
@@ -587,8 +570,8 @@
     background: var(--field);
   }
   .cf-pill.on {
-    background: var(--mark);
-    color: #ffffff;
+    background: var(--accent-fill);
+    color: var(--on-accent);
   }
   .cf-range {
     width: 100%;

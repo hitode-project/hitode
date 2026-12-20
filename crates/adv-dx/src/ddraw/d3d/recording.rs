@@ -107,7 +107,8 @@ pub(super) fn flush<P: Presenter>(
     if queue.commands.is_empty() {
         return Ok(());
     }
-    let plan = queue.plan(Adapter::reason(boundary));
+    let granularity = gpu.device().caps().limits.render_area_granularity;
+    let plan = queue.plan(Adapter::reason(boundary), granularity);
     execute(queue, gpu, store, memory, plan)
 }
 
@@ -178,10 +179,8 @@ pub(super) fn present<P: Presenter>(
     counters: &mut Counters,
     (slot, size): (u128, (u32, u32)),
 ) -> Result<Region, CallError> {
-    let plan = queue.plan(Reason::Present {
-        slot,
-        verify: false,
-    });
+    let granularity = gpu.device().caps().limits.render_area_granularity;
+    let plan = queue.plan(Reason::Present { slot, full: false }, granularity);
     queue.present_damage(
         &plan,
         size,

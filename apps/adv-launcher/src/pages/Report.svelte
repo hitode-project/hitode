@@ -579,7 +579,7 @@
     padding: 0 20px;
   }
   .primary.big:disabled {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
   }
   .secondary.big:disabled {

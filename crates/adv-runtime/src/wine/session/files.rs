@@ -109,47 +109,6 @@ pub(super) struct Prepared {
     pub script: bool,
 }
 
-/// Whether `exe` carries an appended virtual filesystem bundle whose path
-/// matching strips `directory_len + 1` characters, assuming the program
-/// directory never ends with a backslash (which fails at a bare drive root,
-/// where `RtlDosPathNameToNtPathName_U` returns a trailing backslash).
-fn needs_subdirectory_launch(exe: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(exe) else {
-        return false;
-    };
-    let mut header = Vec::new();
-    if file
-        .by_ref()
-        .take(64 * 1024)
-        .read_to_end(&mut header)
-        .is_err()
-    {
-        return false;
-    }
-    let Ok(pe) = adv_pe::Pe::parse_headers(&header) else {
-        return false;
-    };
-    if pe.sections.iter().any(|section| {
-        section.name == ".ultra"
-            && pe.entry_rva >= section.virtual_address
-            && pe.entry_rva < section.virtual_address.saturating_add(section.mem_size())
-    }) {
-        return true;
-    }
-    let raw_end = pe
-        .sections
-        .iter()
-        .map(|section| u64::from(section.raw_offset) + u64::from(section.raw_size))
-        .max()
-        .unwrap_or(0);
-    if raw_end == 0 || file.seek(SeekFrom::Start(raw_end)).is_err() {
-        return false;
-    }
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic).is_ok() && &magic == b"XOJUMANJ"
-}
-
 /// `path` below `root` as a DOS path under `base`, which ends in a backslash.
 fn below(path: &Path, root: &Path, base: &str) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
@@ -179,15 +138,11 @@ fn absolute_dos(path: &str) -> bool {
 /// Wine's command interpreter, which runs scripts.
 const CMD: &str = r"C:\windows\system32\cmd.exe"; // privacy: allow authored guest path
 
-/// Where the program folder appears: on drive C: when it lies there, in
-/// Program Files for a bundled VFS program, otherwise on the first free drive.
 struct Placement {
     /// The host folder and its DOS directory, ending in a backslash.
     folder: Option<(PathBuf, String)>,
     /// The drive the folder takes, if any.
     drive: Option<char>,
-    /// The host directory `C:\Program Files` shows instead of the prefix's.
-    install: Option<PathBuf>,
 }
 
 fn place(
@@ -200,30 +155,25 @@ fn place(
         return Ok(Placement {
             folder: None,
             drive: None,
-            install: None,
         });
     };
     let game = std::path::absolute(exe.parent().ok_or("the program has no directory")?)
         .map_err(|e| e.to_string())?;
-    // Containment is decided on resolved paths; the drive links the path as given.
     let resolved = game.canonicalize().unwrap_or_else(|_| game.clone());
-    let (directory, drive, install) = if let Some(dos) = below(&resolved, drive_c, r"C:\") {
-        (with_slash(dos), None, None)
+    let (directory, drive) = if let Some(dos) = below(&resolved, drive_c, r"C:\") {
+        (with_slash(dos), None)
     } else if let Some(dos) = chosen.and_then(|chosen| chosen.dos(&resolved)) {
         // Installed through `install_dir`: where its setup put it.
-        (with_slash(dos), None, None)
-    } else if options.install_dir.is_none() && needs_subdirectory_launch(exe) {
-        (r"C:\Program Files\".to_owned(), None, Some(resolved))
+        (with_slash(dos), None)
     } else {
         let letter = free_drives(options, None)
             .next()
             .ok_or("no drive letter remains for the program directory")?;
-        (format!(r"{letter}:\"), Some(letter), None)
+        (format!(r"{letter}:\Games\"), Some(letter))
     };
     Ok(Placement {
         folder: Some((game, directory)),
         drive,
-        install,
     })
 }
 
@@ -265,15 +215,8 @@ pub(super) fn prepare(
 ) -> Result<Prepared, String> {
     let drive_c = drive_c(config, prefix);
     let chosen = installation(options, &drive_c)?;
-    let Placement {
-        folder,
-        drive,
-        install,
-    } = place(config, options, &drive_c, chosen.as_ref())?;
+    let Placement { folder, drive } = place(config, options, &drive_c, chosen.as_ref())?;
     let mut links: Vec<(char, PathBuf)> = Vec::new();
-    if let (Some(letter), Some((game, _))) = (drive, &folder) {
-        links.push((letter, game.clone()));
-    }
     let directory = folder
         .as_ref()
         .map_or_else(|| r"C:\".to_owned(), |(_, directory)| directory.clone());
@@ -293,14 +236,13 @@ pub(super) fn prepare(
             let path = path
                 .canonicalize()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            let dos = folder
-                .as_ref()
-                .and_then(|(game, directory)| {
+            let dos = below(&path, &drive_c, r"C:\")
+                .or_else(|| chosen.as_ref().and_then(|chosen| chosen.dos(&path)))
+                .or_else(|| {
+                    let (game, directory) = folder.as_ref()?;
                     let game = game.canonicalize().unwrap_or_else(|_| game.clone());
                     below(&path, &game, directory)
-                })
-                .or_else(|| below(&path, &drive_c, r"C:\"))
-                .or_else(|| chosen.as_ref().and_then(|chosen| chosen.dos(&path)));
+                });
             let dos = match dos {
                 Some(dos) => dos,
                 None => {
@@ -396,7 +338,7 @@ pub(super) fn prepare(
     } else {
         (image, host_image)
     };
-    let root = if options.cdroms.is_empty() && replacements.is_empty() {
+    let root = if drive.is_none() && options.cdroms.is_empty() && replacements.is_empty() {
         None
     } else {
         let root =
@@ -405,7 +347,14 @@ pub(super) fn prepare(
         std::fs::create_dir(&root).map_err(|e| e.to_string())?;
         Some(root.canonicalize().map_err(|e| e.to_string())?)
     };
-    let mut mounts = Mounts::new(chosen.or(install.map(Install::program)), root.clone());
+    let mut mounts = Mounts::new(chosen, root.clone());
+    if let (Some(letter), Some((game, _))) = (drive, &folder) {
+        let drive_root = root.as_ref().unwrap().join(letter.to_string());
+        mounts
+            .attach_game(letter, &drive_root, game)
+            .map_err(|e| e.to_string())?;
+        links.push((letter, drive_root));
+    }
     for (letter, volume) in discs {
         let path = root
             .as_ref()
@@ -463,36 +412,6 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use adv_pe::scn;
-    use adv_pe::write::DllWriter;
-
-    fn write_pe(path: &Path, entry_section: &str, overlay: &[u8]) {
-        let mut writer = DllWriter::new("test.exe", 0x0040_0000);
-        let text = writer
-            .section(
-                ".text",
-                vec![0xc3; 16],
-                16,
-                scn::CNT_CODE | scn::MEM_EXECUTE,
-            )
-            .unwrap();
-        let entry = if entry_section == ".text" {
-            text
-        } else {
-            writer
-                .section(
-                    entry_section,
-                    vec![0xc3; 16],
-                    16,
-                    scn::CNT_CODE | scn::MEM_EXECUTE,
-                )
-                .unwrap()
-        };
-        writer.set_entry(entry);
-        let mut bytes = writer.finish().unwrap();
-        bytes.extend_from_slice(overlay);
-        std::fs::write(path, bytes).unwrap();
-    }
 
     fn test_config<'a>(dist: &'a Path, prefix: &'a Path, exe: &'a Path) -> Config<'a> {
         Config {
@@ -537,7 +456,7 @@ mod tests {
             game.join("tools/config.exe"),
             elsewhere.join("patch.exe"),
         ] {
-            write_pe(&exe, ".text", b"");
+            std::fs::write(&exe, []).unwrap();
         }
         let start = |exe: Option<&Path>, options: &SessionOptions| {
             let config = Config {
@@ -592,12 +511,45 @@ mod tests {
         // One its setup made at the root of drive C: keeps that path (WINE-SES-15).
         let studio = root.join("custom/Studio/Game");
         std::fs::create_dir_all(&studio).unwrap();
-        write_pe(&studio.join("game.exe"), ".text", b"");
+        std::fs::write(studio.join("game.exe"), []).unwrap();
         std::fs::write(root.join("custom/.hitode-drive-c"), "Studio\n").unwrap();
         assert_eq!(
             start(Some(&studio.join("game.exe")), &into_custom).0,
             r"C:\Studio\Game\game.exe" // privacy: allow authored guest path
         );
+        let standalone = game.join("game.exe");
+        let prepared = prepare(
+            &test_config(&root, &prefix, &standalone),
+            &SessionOptions::default(),
+            &prefix,
+        )
+        .unwrap();
+        assert_eq!(prepared.start, r"D:\Games\"); // privacy: allow authored guest path
+        assert_eq!(prepared.image, r"D:\Games\game.exe"); // privacy: allow authored guest path
+        assert_eq!(
+            prepared.mounts.nt_name(&devices, &standalone),
+            r"\??\D:\Games\game.exe" // privacy: allow authored guest path
+        );
+        assert!(!devices.join("d:").join("elsewhere").exists());
+        drop(prepared);
+        // A nested prefix keeps its own drive, even for handles opened by the game.
+        link(&prefix.join("drive_c"), &devices.join("c:")).unwrap();
+        let launcher = root.join("launcher.exe");
+        std::fs::write(&launcher, []).unwrap();
+        let prepared = prepare(
+            &test_config(&root, &prefix, &launcher),
+            &program(Image::Host(installed.join("game.exe"))),
+            &prefix,
+        )
+        .unwrap();
+        assert_eq!(prepared.image, r"C:\Program Files\Vendor\Game\game.exe");
+        assert_eq!(
+            prepared
+                .mounts
+                .nt_name(&devices, &installed.join("game.exe")),
+            r"\??\C:\Program Files\Vendor\Game\game.exe" // privacy: allow authored guest path
+        );
+        drop(prepared);
         // A tool in the game folder starts in its own directory there.
         assert_eq!(
             start(
@@ -605,9 +557,9 @@ mod tests {
                 &program(Image::Host(game.join("tools/config.exe")))
             ),
             (
-                r"D:\tools\config.exe".into(), // privacy: allow authored guest path
-                r#""D:\tools\config.exe" /x"#.into(), // privacy: allow authored guest path
-                r"D:\tools\".into()            // privacy: allow authored guest path
+                r"D:\Games\tools\config.exe".into(), // privacy: allow authored guest path
+                r#""D:\Games\tools\config.exe" /x"#.into(), // privacy: allow authored guest path
+                r"D:\Games\tools\".into()            // privacy: allow authored guest path
             )
         );
         // A file outside it takes the next letter, after the discs.
@@ -645,8 +597,8 @@ mod tests {
             ),
             (
                 CMD.into(),
-                r#""C:\windows\system32\cmd.exe" /d /c ""D:\tools\restore.bat" /x""#.into(), // privacy: allow authored guest path
-                r"D:\tools\".into() // privacy: allow authored guest path
+                r#""C:\windows\system32\cmd.exe" /d /c ""D:\Games\tools\restore.bat" /x""#.into(), // privacy: allow authored guest path
+                r"D:\Games\tools\".into() // privacy: allow authored guest path
             )
         );
         let prepared = prepare(
@@ -668,62 +620,6 @@ mod tests {
             start(None, &program(Image::Guest(r"G:\INSTALL.CMD".into()))).1, // privacy: allow authored guest path
             r#""C:\windows\system32\cmd.exe" /d /c ""G:\INSTALL.CMD" /x""# // privacy: allow authored guest path
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn detects_bundled_vfs_executables_and_reuses_program_files() {
-        let root = std::env::temp_dir().join(format!("adv-files-detect-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let prefix = root.join("prefix");
-        std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
-
-        let plain = root.join("plain.exe");
-        write_pe(&plain, ".text", &[]);
-        assert!(!needs_subdirectory_launch(&plain));
-        let prepared = prepare(
-            &test_config(&root, &prefix, &plain),
-            &SessionOptions::default(),
-            &prefix,
-        )
-        .unwrap();
-        assert_eq!(prepared.start, r"D:\"); // privacy: allow authored guest drive path
-        assert_eq!(prepared.mounts.nt_name(&plain), None);
-
-        let ultra = root.join("ultra.exe");
-        write_pe(&ultra, ".ultra", &[]);
-        assert!(needs_subdirectory_launch(&ultra));
-        let prepared = prepare(
-            &test_config(&root, &prefix, &ultra),
-            &SessionOptions::default(),
-            &prefix,
-        )
-        .unwrap();
-        assert_eq!(prepared.start, r"C:\Program Files\");
-        assert_eq!(
-            prepared
-                .mounts
-                .nt_name(&ultra.canonicalize().unwrap())
-                .as_deref(),
-            Some(r"\??\C:\Program Files\ultra.exe")
-        );
-
-        let overlay = root.join("overlay.exe");
-        write_pe(&overlay, ".text", b"XOJUMANJ\0\0\0\0");
-        assert!(needs_subdirectory_launch(&overlay));
-
-        let custom_install = root.join("custom-install");
-        let options = SessionOptions {
-            install_dir: Some(custom_install.clone()),
-            ..SessionOptions::default()
-        };
-        let prepared = prepare(&test_config(&root, &prefix, &ultra), &options, &prefix).unwrap();
-        assert_eq!(prepared.start, r"D:\"); // privacy: allow authored guest drive path
-        assert_eq!(
-            prepared.mounts.nt_name(&ultra.canonicalize().unwrap()),
-            None
-        );
-
         let _ = std::fs::remove_dir_all(&root);
     }
 }

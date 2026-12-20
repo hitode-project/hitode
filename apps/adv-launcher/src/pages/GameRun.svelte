@@ -1,6 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
-  import Icon from "../components/Icon.svelte";
+  import GameSheetHeader from "../components/GameSheetHeader.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import { call, inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
@@ -285,8 +285,8 @@
   </main>
 {:else if device.phone}
   <div class="screen">
-    <PhoneSettingsHeader />
-    <main class="scroll phone-body" aria-labelledby="gr-title">
+    <PhoneSettingsHeader title={t("运行")} />
+    <main class="scroll phone-body settings-groups" aria-labelledby="gr-title">
       <div>
         <h1 id="gr-title" class="phone-h1">{t("运行")}</h1>
         <div class="phone-game">
@@ -307,32 +307,15 @@
   </div>
 {:else}
   <main class="scroll" style="flex: 1 1 0; min-height: 0; overflow: auto">
-    <div class="sheet" role="region" aria-labelledby="gr-title" aria-describedby="gr-game">
-      <div class="top">
-        <span class="th" aria-hidden="true">
-          <span
-            class="art {game.cover}"
-            style:background-size="cover"
-            style:background-position="center"
-            style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined}
-            class:blur={hidden}
-          ></span>
-        </span>
-        <div style="flex: 1; min-width: 0">
-          <h1 id="gr-title">{t("运行")}</h1>
-          <div id="gr-game" lang="ja" class="ellipsis" style="font-size: 13px; color: var(--fg2)">{game.title}</div>
-        </div>
-        <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}>
-          <Icon name="close" stroke={1.5} />
-        </button>
-      </div>
+    <div class="sheet game-sheet" role="region" aria-labelledby="gr-title" aria-describedby="gr-game">
+      <GameSheetHeader {game} title={t("运行")} prefix="gr" />
 
-      <div class="body">
+      <div class="body settings-groups section-grid">
         {@render content()}
       </div>
 
       <div class="foot">
-        <button class="quiet" style="margin-left: -10px" onclick={() => nav.go({ name: "game-settings", gameId: game.id })}>
+        <button class="quiet" onclick={() => nav.go({ name: "game-settings", gameId: game.id })}>
           {t("此游戏的设置…")}
         </button>
         <div style="flex: 1"></div>
@@ -399,22 +382,6 @@
     --pop: #222224;
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.3);
   }
-  .top {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    padding: 20px 18px 16px 24px;
-    border-bottom: 1px solid var(--line);
-  }
-  .th {
-    position: relative;
-    flex: 0 0 auto;
-    width: 34px;
-    aspect-ratio: 5 / 7;
-    border-radius: 4px;
-    overflow: hidden;
-    box-shadow: 0 0 0 1px var(--line);
-  }
   .art {
     position: absolute;
     inset: 0;
@@ -435,6 +402,7 @@
     flex-direction: column;
     gap: 28px;
   }
+  .foot .quiet { margin-left: -10px; }
   .foot {
     position: sticky;
     bottom: 0;

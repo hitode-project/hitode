@@ -148,14 +148,9 @@ pub(super) fn active(env: &Env<'_>, pointer: u32) -> bool {
                 &hot.fixed,
                 fixed::layout(env, pointer).ok().map(|l| l.transformed),
                 fixed::state_map::rules(&hot),
+                hot.stages(),
             ) != 0
-            || !matches!(
-                fixed::second_stage(
-                    &hot.fixed,
-                    [hot.texture.is_some(), hot.shaders.textures[1].is_some()],
-                ),
-                Ok(None)
-            )
+            || hot.stages().second().is_some()
     })
 }
 fn bounds(
@@ -280,23 +275,88 @@ pub(super) fn sampler_slot(sampler: u32) -> Option<usize> {
         _ => None,
     }
 }
-fn pretransformed(env: &Env<'_>, pointer: u32) -> Result<bool, u32> {
-    let d = device(env, pointer).ok_or(INVALID)?;
-    let hot = d.hot.borrow();
-    if let Some(id) = hot.buffers.declaration {
+// POSITIONT bypasses vertex processing even while a shader remains bound.
+// The binding itself stays visible to getters and state blocks.
+fn vertex_shader(env: &Env<'_>, hot: &HotDevice) -> Result<Option<Id>, u32> {
+    let Some(vertex) = hot.shaders.vertex else {
+        return Ok(None);
+    };
+    let transformed = if let Some(id) = hot.buffers.declaration {
         let Some(Payload::Declaration(declaration)) = com(env).get_identity(&env.sys.objects, id)
         else {
             return Err(INVALID);
         };
-        Ok(declaration
+        declaration
             .elements
             .iter()
             .take_while(|e| e[0] != 255)
-            .any(|e| e[6] == 9 && e[7] == 0))
+            .any(|e| e[6] == 9 && e[7] == 0)
     } else {
-        Ok(hot.fixed.fvf & 0x0e == 4)
+        hot.fixed.fvf & 0x0e == 4
+    };
+    Ok((!transformed).then_some(vertex))
+}
+
+/// Shader bindings are ordered vertex first. Guest resource slots put pixel
+/// samplers first. A fixed stage can require a binding without reading an image.
+struct Samplers {
+    slots: smallvec::SmallVec<[(bool, u8); 2]>,
+    reads: u32,
+}
+impl Samplers {
+    fn slot(vertex: bool, index: u8) -> usize {
+        usize::from(index) + if vertex { 16 } else { 0 }
+    }
+
+    fn resolve(
+        vs: Option<&Translation>,
+        ps: Option<&Translation>,
+        stages: fixed_core::Stages,
+    ) -> Result<Self, u32> {
+        let mut slots = smallvec::SmallVec::new();
+        let mut reads = 0;
+        for (vertex, program) in [(true, vs), (false, ps)] {
+            let Some(program) = program else { continue };
+            for sampler in &program.samplers {
+                if sampler.dimension != SamplerDimension::D2 {
+                    return Err(UNAVAILABLE);
+                }
+                slots.push((vertex, sampler.index));
+                reads |= 1 << Self::slot(vertex, sampler.index);
+            }
+        }
+        if ps.is_none() {
+            slots.push((false, 0));
+            if stages.second().is_some() {
+                slots.push((false, 1));
+            }
+            reads |= stages.sample_mask();
+        }
+        Ok(Self { slots, reads })
     }
 }
+
+pub(super) fn sample_mask(env: &Env<'_>, hot: &HotDevice) -> Result<u32, u32> {
+    let vertex = vertex_shader(env, hot)?;
+    if vertex.is_none() && hot.shaders.pixel.is_none() {
+        return Ok(hot.stages().sample_mask());
+    }
+    let translation = |id| {
+        shaders::bound(env, id)
+            .ok_or(INVALID)?
+            .translation
+            .as_ref()
+            .map(AsRef::as_ref)
+            .map_err(|_| UNAVAILABLE)
+    };
+    Ok(Samplers::resolve(
+        vertex.map(translation).transpose()?,
+        hot.shaders.pixel.map(translation).transpose()?,
+        hot.stages(),
+    )?
+    .reads)
+}
+
 pub(super) fn prepare(
     env: &mut Env<'_>,
     pointer: u32,
@@ -346,7 +406,7 @@ fn prepare_checked(
         device(env, pointer).unwrap().needs_reset,
     );
     let hot = hot_cell.borrow();
-    let has_texture = [hot.texture.is_some(), hot.shaders.textures[1].is_some()];
+    let stages = hot.stages();
     // Like Wine's DrawPrimitiveUP, allow immediate draws between scenes.
     if needs_reset || (!hot.scene && (up.is_none() || indices.is_some())) {
         return Err(INVALID);
@@ -354,16 +414,7 @@ fn prepare_checked(
     if vs_id.is_none() && ps_id.is_none() && hot.fixed.render[&152] != 0 {
         return Err(UNAVAILABLE);
     }
-    // POSITIONT/FVF XYZRHW bypasses vertex processing even while a vertex
-    // shader remains bound. Getter/state-block identity remains unchanged.
-    let vs = stage(
-        env,
-        if pretransformed(env, pointer)? {
-            None
-        } else {
-            vs_id
-        },
-    )?;
+    let vs = stage(env, vertex_shader(env, &hot)?)?;
     let ps = stage(env, ps_id)?;
     let vt = vs.as_ref().map(|s| s.translation.as_ref());
     let pt = ps.as_ref().map(|s| s.translation.as_ref());
@@ -402,6 +453,7 @@ fn prepare_checked(
             &hot.fixed,
             Some(layout.transformed),
             fixed::state_map::rules(&hot),
+            stages,
         ) != 0
             || layout.specular.is_some())
     {
@@ -467,7 +519,7 @@ fn prepare_checked(
         && ps_id.is_none()
         && features == 0
         && !instanced
-        && fixed::second_stage(&hot.fixed, has_texture).is_ok_and(|s| s.is_none());
+        && stages.second().is_none();
     if simple_fixed && matches!(kind, 2 | 3) {
         fixed::prepare_lines(&mut draw, &streams, output_indices.as_ref(), length)?;
         return Ok(draw);
@@ -520,39 +572,25 @@ fn prepare_checked(
         draw.state.topology = adv_device::gpu::Topology::Triangles;
         draw.state.cull = adv_device::gpu::Cull::None;
     }
-    let mut bindings = Vec::new();
-    let mut slots = Vec::new();
-    for (vertex, t) in [(true, vt), (false, pt)] {
-        if let Some(t) = t {
-            for sampler in &t.samplers {
-                if sampler.dimension != SamplerDimension::D2 {
-                    return Err(UNAVAILABLE);
-                }
-                let slot = if vertex {
-                    16 + usize::from(sampler.index)
-                } else {
-                    usize::from(sampler.index)
-                };
-                slots.push((vertex, sampler.index));
-                bindings.push(texture(env, pointer, slot, &draw.state)?);
+    let Samplers { slots, reads } = Samplers::resolve(vt, pt, stages)?;
+    let mut bindings = Vec::with_capacity(slots.len());
+    for &(vertex, index) in &slots {
+        let slot = Samplers::slot(vertex, index);
+        bindings.push(if !vertex && ps.is_none() && index == 0 {
+            ProgramTexture {
+                image: draw.image.clone(),
+                sampler: draw.state.sampler,
             }
-        }
-    }
-    let second = if ps.is_none() {
-        slots.push((false, 0));
-        bindings.push(ProgramTexture {
-            image: draw.image.clone(),
-            sampler: draw.state.sampler,
+        } else if reads & (1 << slot) != 0 {
+            texture(env, pointer, slot, &draw.state)?
+        } else {
+            ProgramTexture {
+                image: None,
+                sampler: draw.state.sampler,
+            }
         });
-        let second = fixed::second_stage(&hot.fixed, has_texture).map_err(|e| e.code)?;
-        if second.is_some() {
-            slots.push((false, 1));
-            bindings.push(texture(env, pointer, 1, &draw.state)?);
-        }
-        second
-    } else {
-        None
-    };
+    }
+    let second = stages.second();
 
     let v = draw.state.viewport;
     let mut parameters = [[0; 4]; 40];
@@ -576,7 +614,7 @@ fn prepare_checked(
     parameters[2][3] = u32::from(expand_points);
     parameters[13] = second.unwrap_or_default();
     parameters[36] = fixed_core::tnl::color(hot.fixed.render[&60]).map(f32::to_bits);
-    parameters[37] = lowered.stage_zero;
+    parameters[37] = stages.first();
     parameters[38] = lowered.raster_parameters;
     parameters[15][0] = fixed_layout.map_or(0, |l| if l.transformed { 1 } else { 2 });
     parameters[3] = [
@@ -619,15 +657,7 @@ fn prepare_checked(
         }
     }
     let mut usage = [vt, pt].map(|t| t.map_or(Default::default(), |t| t.constants));
-    let mut extra = Vec::new();
-    for (n, stage) in hot.fixed.stage_slots.iter().enumerate() {
-        if usage[1].registers[4] & (1 << (32 + n)) != 0 {
-            extra.push((288 + n, [7, 8, 9, 10].map(|k| stage[&k])));
-        }
-        if usage[1].registers[4] & (1 << (40 + n)) != 0 {
-            extra.push((296 + n, [stage[&22], stage[&23], 0, 0]));
-        }
-    }
+    let extra = shaders::bump_constants(&hot.fixed, usage[1]);
     let pixel_constants = hot.shaders.pixel_constants.snapshot(usage[1], &extra);
     let vertex_constants = if let Some(variant) = &variant {
         let (snapshot, registers) = variant

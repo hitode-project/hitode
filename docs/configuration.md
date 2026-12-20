@@ -70,6 +70,31 @@ The optional manual input accepts a subset of LunaHook x86 H-Codes. String types
 ## Launcher runtime and library settings
 
 `adv-launcher.prefs` stores interface language (`auto`, Chinese, Japanese or English), playtime tracking (on), background pause (on), Ctrl behavior (hold), FPS display (off), volume (70%) and mute (off).
+Choose a style in Settings > Appearance. Desktop and phone use the same appearance preferences. Float is the default style and uses the selected accent for its background (solid, tonal, blended by default, or contrasting). Classic uses neutral surfaces. Upgrading from a version before Float became the default switches the style to Float once. The launcher remembers any subsequent selection. All styles follow the system light or dark mode unless overridden. The accent defaults to blue and can also be sky, teal, green, amber, pink, violet or graphite.
+
+The library opens without a selected game unless a link or return action targets one. Click empty grid space, press Escape or close the detail panel to clear the selection. Filtering out the selected game clears it as well. The compact player does not select a card. With no selection, an arrow key starts navigation at the first visible card.
+
+The Recently played category shows games last played less than seven days ago. The sort of the same name orders the current category without filtering it.
+
+Float opens the desktop library with the most recently played game in a compact player. Sorting and filtering do not change that choice. With no sessions, the player stays hidden. Click the player or a card to open details. Use the chevron, click empty grid space or press Escape to collapse details into the player. Click empty space again or press Escape to dismiss the player for this visit. The grid and toolbar move together unless reduced motion is enabled. A narrow window uses a sheet. On phones, the first row holds search, sorting, statistics, import and settings. Tapping search expands the field across the toolbar. The four category filters stay available below in the same frosted style as the desktop sidebar. The highlight slides between filters horizontally on phones and vertically in the sidebar unless reduced motion is enabled. When space is tight, the categories switch to icons only. The game detail keeps the launch button, favorite, settings and more actions in one row at every width. Covers fade under the navigation as the library scrolls. The compact player at the bottom identifies the last available game by cover and title. Tap the summary for details or the play button to resume. Scrolling the library dismisses the compact player at every window size.
+
+Immersive shows a featured game and a strip of covers. Swipe horizontally or use Left and Right to switch games. Open All games to search, filter or arrange the library. Escape returns to the featured game. The background follows the visible cover, with Solid, Glow, Sunbeams (default) and Type variants saved separately from Float's background.
+
+In either style, use Ctrl/Command+F or / to focus search. Enter selects the first result. Down moves keyboard focus into the results. Returning from save management restores the selected game.
+
+Collage uses the accent to choose an illustrated day or night scene. The palette previews all eight scenes in the current light or dark mode. Stickers and the player thumbnail follow each cover's aspect ratio. On phones the player shows the name of the selected game. Click the same sticker again, click empty space or press Escape to clear selection. Scrolling hides the player until scrolling stops. Clearing the selection keeps it hidden. Drag a sticker with the mouse or hold and drag on touch to change the order, including when stickers are tilted. Align stickers straightens each row without changing the order. Holding a sticker near the bottom scrolls only to the last row and its player clearance. The illustration covers that entire area during a drag.
+
+The palette reveals the new illustration from the selected swatch. During a window resize the illustration stays visible and the stickers scale together, then move into their new rows when the drag stops. Reduced motion skips the transitions, including the Immersive drawer, moving backgrounds and Collage player.
+
+Collage remembers its size separately from the grid. Use the cover size slider in Arrange or on the wide toolbar (65–155%). With pinch zoom enabled, use two fingers or Ctrl/Command plus the mouse wheel. The slider and pinch gestures preview the size continuously and save it when the gesture ends. Ctrl/Command with plus or minus also changes the size and Ctrl/Command with zero resets it.
+
+Float uses a two-column layout for settings and play statistics on wide windows. The statistics summary highlights the most-played game in the chosen period. The game menu keeps shortcuts together, beside the settings on short desktop windows and near the top of the phone drawer. The in-game controller and radial editors share their controls with the Settings pages. In the browser development server, starting an available game opens a simulated scene for testing the pause menu. No executable runs. Single-game imports preview the selected VNDB thumbnail at its original aspect ratio. In the browser preview, VNDB candidates come from the in-memory sample library without a network search.
+
+The style registry in `skins.ts` pairs each skin with a shared layout and grid gap. Use `data-layout` for common layout rules and `data-skin` for palette or shape overrides. The light or dark mode and accent remain independent. Visible covers supply local hues for details and shadows when the webview allows pixel access. Hidden, missing or unreadable artwork uses the accent hue.
+
+Library covers with a width-to-height ratio of at least 1.3 span two columns when possible. Cards crop from the center and the detail view shows the full image.
+
+Card text (title and brand where available) is centered by default. All styles and layouts share the same choice of left-aligned, centered or hidden text. Players who previously hid titles keep that choice. Hiding text preserves accessible names, search and detail titles. Unavailable games are dimmed by default. Turning off dimming leaves status badges, recovery actions and launch restrictions in place.
 Per-game settings in `adv-launcher.game-settings` override proportional scaling with integer, stretch or mobile custom aspect/zoom modes (`customAspect`, `customZoom`) and Ctrl hold with toggle mode. On mobile, selecting custom scaling also offers an interactive full-screen frame ratio editor from the pause drawer.
 Launch arguments are stored there for each executable. The launcher passes the text as typed when it starts that executable as the game's main program. An empty field keeps the default command line.
 The launcher offers Japanese (932), Simplified Chinese (936) and Traditional Chinese (950 / Big5) for game text when importing games and in per-game settings.
@@ -98,7 +123,16 @@ Both JIT and mobile guidance choices use `adv-launcher.prefs` and survive launch
 Choose VNDB (default), NextMoe or Bangumi as the metadata source in Settings. Search a single source by title or its own ID, ten results per page. VNDB visual novel links and Bangumi subject links also work. Import defaults to no link. Only the selected work is linked. A manual source choice during a lookup does not change the default.
 
 Automatic import search requires consent for the default source. Dismissing the prompt leaves search manual. Changing the default resets consent. Only game names are sent for automatic searches. Settings and consent live in `adv-launcher.prefs`. The library stores metadata in `library.json` and caches thumbnails in `covers/`. Refreshing a link preserves the editable display name.
+
+Search and import previews use VNDB thumbnails. Settings → Cover lookup sets the cover quality for imports, links, cover selections and refreshes. High (default) keeps the original. Medium downloads the original and saves a JPEG at quality 85, fitting the longer edge within 1280 pixels without upscaling. Low requests the thumbnail directly. Original downloads are limited to 2 MiB and 16 megapixels. If downloading, processing or caching the original fails, the launcher tries the thumbnail.
+The launcher stores the image in `covers/` and its filename with the metadata in `library.json`. Refreshing preserves the independently editable display name. Existing covers stay in place until refreshed.
 Unlinking leaves the display name and game data intact and disables automatic reassociation for that entry.
+
+After selecting a VNDB work during import, use Choose cover. For an existing game use Change cover in its menu, even without a VNDB link. The picker lists distinct package fronts and digital images from the work's releases. Drag inside the frame to move it, drag an edge or corner to resize it, or use the zoom slider or a two-finger pinch. Free mode allows independent changes to width and height. Import keeps a thumbnail draft until confirmation. Changing the selected work drops the draft. Saving requests only the selected cover and applies the same relative crop to the downloaded image. Local JPEG, PNG and WebP files up to 24 MiB are processed on the device. The saved image is limited to 2 MiB.
+
+Settings → Cover lookup refreshes the filtered games by linked VNDB ID and shows their VNDB titles alongside any different display names. Batch updates skip custom covers unless Replace custom covers is selected. Search unlinked games sends those titles only on request and leaves each match for review. Choose a cover for a candidate before applying its metadata. Closing the picker returns to the selected candidate without discarding the search. Stop finishes the current request. Leaving the page stops the queue. Failed updates keep the previous art.
+
+Settings → Storage → Manage covers opens the same list. Cover files count separately from data and runtime files. Cleanup removes only unreferenced images and temporary files. Custom covers are stored separately from the VNDB link, survive unlinking and stay with archived play records. Reset cover restores the cached default or retrieves it from VNDB when needed. Browser preview changes last for the session.
 
 ## Environment variables
 
@@ -235,8 +269,9 @@ It writes the final stop reason and full guest exit code even on a guest failure
 control snapshots retain `running` until execution stops. Ctrl acceleration uses the shared live key policy for
 eligible delays and stays disabled once a child process has been created.
 `--cdrom` accepts `.iso`, raw `.bin`/`.img`/`.mdf`, `.cue`, `.ccd`, `.mds` and `.nrg` images and reads
-their first data track with the shared ISO9660/Joliet reader. The program directory keeps its path
-when it lies on drive C: and otherwise takes the first unmounted letter from D: onward.
+their first data track with the shared ISO9660/Joliet reader. Programs on drive C: keep their paths.
+External game folders appear under `Games` on the first free drive from D: onward.
+Writes under `Games` go to the original game folder. The drive root is read-only.
 `--program` starts another program on the same drives instead of the EXE (WINE-SES-12): a DOS path
 on a mounted disc, such as its setup, or a host file. Without an EXE it runs on its own, as a
 disc's setup does; `--codepage auto` then reads the program, from its disc when it lies on one. `--install-dir` redirects `C:\Program Files` to the

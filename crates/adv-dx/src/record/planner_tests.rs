@@ -51,7 +51,7 @@ fn readback_retires_only_the_observed_version_and_its_inputs() {
     recording.admit(draw(12, 3, VIEW, &[source], &[(output, true)]));
     recording.admit(draw(13, 1, VIEW, &[], &[(source, true)]));
 
-    let plan = recording.plan(Reason::Readback(output));
+    let plan = recording.plan(Reason::Readback(output), (1, 1));
     let payloads = |plan: &Plan<_>, recording: &Recording<_>| {
         (recording.cursor.ops..recording.commands.len())
             .filter_map(|n| plan.at(recording, n).map(|step| *step.payload))
@@ -67,7 +67,7 @@ fn readback_retires_only_the_observed_version_and_its_inputs() {
     );
     recording.end(Some(plan));
 
-    let plan = recording.plan(Reason::Wait);
+    let plan = recording.plan(Reason::Wait, (1, 1));
     assert_eq!(payloads(&plan, &recording), [11, 13]);
     assert!(!recording.observes(output, false));
 
@@ -85,7 +85,7 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
     let last = Rect { x: 112, ..first };
     let reason = Reason::Present {
         slot: 1,
-        verify: false,
+        full: false,
     };
     let record_frame = |recording: &mut Recording<_>, value| {
         let mut clear = draw(1, 1, VIEW, &[], &[]);
@@ -98,7 +98,7 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
         recording.admit(draw(value, 1, last, &[], &[(output, false)]));
     };
     record_frame(&mut recording, 10);
-    let plan = recording.plan(reason);
+    let plan = recording.plan(reason, (1, 1));
     recording.retire(
         &plan,
         Cursor {
@@ -110,7 +110,7 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
     recording.finish(0, Some(1));
 
     record_frame(&mut recording, 20);
-    let plan = recording.plan(reason);
+    let plan = recording.plan(reason, (1, 1));
     let clipped = plan.at(&recording, 0).unwrap().scissors.unwrap();
     assert_eq!(clipped.len(), 2);
     recording.retire(

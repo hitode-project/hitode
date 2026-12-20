@@ -8,6 +8,7 @@ export const icons = {
   unlock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0M8 10v1"/>',
   resize: '<path d="M3 13 13 3M9 13l4-4"/>',
   camera: '<path d="M2 5.2h2.7l1.2-1.7h4.2l1.2 1.7H14v7.3H2z"/><circle cx="8" cy="8.8" r="2.3"/>',
+  image: '<rect x="2" y="2.8" width="12" height="10.4" rx="1.6"/><circle cx="5.6" cy="6.2" r="1.1"/><path d="M2.6 11.4l3.3-3.2 2.4 2.3 1.7-1.7 3.4 3"/>',
   radial: '<circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="1.6"/><path d="M8 2v2.6M8 11.4V14M2 8h2.6M11.4 8H14"/>',
   grid: '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>',
   clock: '<circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/>',

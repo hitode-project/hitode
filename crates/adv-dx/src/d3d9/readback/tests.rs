@@ -256,6 +256,7 @@ fn actual_windowed_lockable_parameters_preserve_flags_and_use_client_size() {
             },
             0,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -275,7 +276,10 @@ fn actual_windowed_lockable_parameters_preserve_flags_and_use_client_size() {
             ..parameters
         },
     ] {
-        assert!(matches!(normalize(&env, bad, 0, None), Err(UNAVAILABLE)));
+        assert!(matches!(
+            normalize(&env, bad, 0, None, false),
+            Err(UNAVAILABLE)
+        ));
     }
 }
 
@@ -528,7 +532,7 @@ fn cpu_surface_and_texture_level_locks_keep_pending_draws_recorded() {
 
 // spec: GFX-REC-1
 #[test]
-fn front_buffer_data_captures_presented_pixels_and_validates_inputs() {
+fn front_buffer_data_before_first_present_reads_initial_target_and_validates_inputs() {
     let mut f = super::super::stretch::tests::Fixture::new();
     let (width, height) = (16, 12);
     let destination = f.surface(width, height, 21, 2);
@@ -569,7 +573,7 @@ fn front_buffer_data_captures_presented_pixels_and_validates_inputs() {
     ));
 }
 
-// spec: GFX-CAP-1, GFX-COPY-1, GFX-COPY-2
+// spec: GFX-CAP-1, GFX-COPY-1, GFX-COPY-2, GFX-COPY-4
 #[test]
 fn r5g6b5_render_targets_sample_opaque_and_read_back_packed() {
     let mut f = super::super::stretch::tests::Fixture::new();
@@ -578,10 +582,17 @@ fn r5g6b5_render_targets_sample_opaque_and_read_back_packed() {
         .tables
         .insert("IDirect3DTexture9", 0);
     let output = f.packet(0u32);
-    f.okay(
+    let result = f.call(
         "IDirect3DDevice9::CreateTexture",
         &[f.device, 4, 3, 1, 1, 23, 0, output, 0],
     );
+    let gpu = f.m.ext.get::<State>().gpu.as_ref().unwrap();
+    if !gpu.supports_color_target(adv_device::gpu::TexelFormat::B5g6r5) {
+        assert_eq!(f.finish(result), UNAVAILABLE);
+        assert_eq!(f.m.cpu.read_u32(output).unwrap(), 0);
+        return;
+    }
+    assert_eq!(f.finish(result), 0);
     let texture = f.m.cpu.read_u32(output).unwrap();
     f.okay("IDirect3DTexture9::GetSurfaceLevel", &[texture, 0, output]);
     let rt_surface = f.m.cpu.read_u32(output).unwrap();
@@ -597,7 +608,18 @@ fn r5g6b5_render_targets_sample_opaque_and_read_back_packed() {
     );
     f.okay(
         "IDirect3DDevice9::Clear",
-        &[f.device, 0, 0, 1, 0x00123456, 1f32.to_bits(), 0],
+        &[f.device, 0, 0, 1, 0x00234567, 1f32.to_bits(), 0],
+    );
+    // Blue 0x67 distinguishes truncation from rounding to the nearest UNORM.
+    let right = f.packet(RECT {
+        left: 2,
+        top: 0,
+        right: 4,
+        bottom: 3,
+    });
+    f.okay(
+        "IDirect3DDevice9::ColorFill",
+        &[f.device, rt_surface, right, 0x00234567],
     );
 
     let argb_target = f.render_target(4, 3, 21);
@@ -669,7 +691,7 @@ fn r5g6b5_render_targets_sample_opaque_and_read_back_packed() {
     f.okay("IDirect3DDevice9::EndScene", &[f.device]);
     f.okay("IDirect3DDevice9::SetTexture", &[f.device, 0, 0]);
     let sampled = f.image(argb_target);
-    assert_eq!(&f.pixels(&sampled)[..4], &[0x56, 0x34, 0x12, 0xff]);
+    assert_eq!(f.pixels(&sampled), [0x63, 0x45, 0x21, 0xff].repeat(4 * 3));
 
     // Standalone lockable R5G6B5 render target + StretchRect + GetRenderTargetData.
     f.okay(
@@ -677,6 +699,8 @@ fn r5g6b5_render_targets_sample_opaque_and_read_back_packed() {
         &[f.device, 4, 3, 23, 0, 0, 1, output, 0],
     );
     let standalone = f.m.cpu.read_u32(output).unwrap();
+    let copied = |s: &State| s.gpu.as_ref().unwrap().stats().image_copy_bytes;
+    let before = copied(f.m.ext.get::<State>());
     f.okay(
         "IDirect3DDevice9::StretchRect",
         &[f.device, rt_surface, 0, standalone, 0, 0],
@@ -686,7 +710,8 @@ fn r5g6b5_render_targets_sample_opaque_and_read_back_packed() {
         "IDirect3DDevice9::GetRenderTargetData",
         &[f.device, standalone, sysmem],
     );
-    let expected = u16::from_le_bytes(format::pack(23, 0x00123456).unwrap().try_into().unwrap());
+    assert_eq!(copied(f.m.ext.get::<State>()) - before, 4 * 3 * 2);
+    let expected = u16::from_le_bytes(format::pack(23, 0x00234567).unwrap().try_into().unwrap());
     let locked = f.lock(sysmem, 0, 0x10);
     assert_eq!(locked.Pitch, 8);
     assert_eq!(f.m.cpu.read_u16(locked.pBits).unwrap(), expected);

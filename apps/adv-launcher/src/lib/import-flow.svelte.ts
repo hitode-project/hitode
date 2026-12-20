@@ -1,5 +1,7 @@
 import { t } from "./i18n.svelte";
 import { call, inTauri } from "./bridge";
+import { prefs } from "./prefs.svelte";
+import { prepareCover, type CoverDraft } from "./cover-art";
 import {
   addToLibrary,
   CODEPAGES,
@@ -276,6 +278,7 @@ export class ImportPick {
   title = $state("");
   /** The work the user chose; none links nothing. */
   vndb = $state<Novel | null>(null);
+  cover = $state.raw<CoverDraft | null>(null);
   /** Why linking the chosen work failed after the game was added. */
   linkError = $state("");
   adding = $state(false);
@@ -360,12 +363,14 @@ export class ImportPick {
       const customTitle = this.title.trim() !== "" && this.title !== this.inspection?.title ? this.title : null;
       const previousEnc = this.enc;
       const previousVndb = this.vndb;
+      const previousCover = this.cover;
       this.#show(inspection, null);
       if (customTitle !== null) this.title = customTitle;
       const sameExe = previousExe ? inspection.exes.findIndex((e) => e.arch !== "x64" && e.path.toLowerCase() === previousExe) : -1;
       if (sameExe >= 0) this.exe = sameExe;
       this.enc = previousEnc;
       this.vndb = previousVndb;
+      this.cover = previousCover;
     } catch (error) {
       if (controller.signal.aborted) return;
       this.error = String(error);
@@ -378,6 +383,7 @@ export class ImportPick {
     this.copyableUri = copyable;
     this.title = inspection.title;
     this.vndb = null;
+    this.cover = null;
     this.addedId = null;
     const usable = inspection.exes.findIndex((e) => e.arch !== "x64");
     const suggested = inspection.suggested;
@@ -407,7 +413,13 @@ export class ImportPick {
   setTitle(v: string): void {
     this.#edit(() => (this.title = v));
   }
+  setCover(draft: CoverDraft | null): void {
+    this.linkError = "";
+    this.#edit(() => (this.cover = draft));
+  }
   setVndb(v: Novel | null): void {
+    this.linkError = "";
+    if (v?.id !== this.vndb?.id) this.cover = null;
     this.#edit(() => (this.vndb = v));
   }
 
@@ -429,20 +441,36 @@ export class ImportPick {
     this.linkError = "";
     try {
       const title = this.title.trim();
+      const vn = this.vndb;
+      let custom = null;
+      if (vn && this.cover) {
+        try {
+          custom = await prepareCover(vn, this.cover);
+        } catch (error) {
+          this.linkError = String(error);
+          return;
+        }
+      }
       if (inTauri) {
         const added = await libraryAdd(inspection.folder, exe.name, CODEPAGES[this.enc], title);
         if (added) this.addedId = library.put(added).id;
         // The game stays added if its metadata cannot be fetched.
-        if (added && this.vndb) {
+        if (added && vn) {
           try {
-            const linked = await call<LibraryGame | null>("metadata_apply", { id: added.id, work: this.vndb.id, title }, null);
+            const linked = await call<LibraryGame | null>("metadata_apply", { id: added.id, work: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
             if (linked) library.put(linked);
           } catch (error) {
             this.linkError = String(error);
           }
         }
       } else {
-        this.addedId = addToLibrary(title, this.enc, inspection.folder);
+        this.addedId = addToLibrary(title, this.enc, inspection.folder, vn, exe.name);
+        const added = library.get(this.addedId);
+        if (added && custom) {
+          added.customCover = custom.data;
+          added.coverUrl = custom.data;
+          added.nsfw ||= custom.adult;
+        }
       }
     } catch (error) {
       this.error = String(error);

@@ -64,6 +64,7 @@ fn limits() -> Limits {
         storage_offset_alignment: 256,
         sample_counts: 7,
         tile: (0, 0),
+        render_area_granularity: (1, 1),
         push_constant_bytes: 128,
         max_sampler_lod_bias: 16.0,
         max_viewports: 16,

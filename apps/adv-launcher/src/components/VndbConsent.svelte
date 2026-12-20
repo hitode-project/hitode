@@ -2,7 +2,7 @@
   import { t } from "../lib/i18n.svelte";
   import { sourceInfo, type MetadataSource } from "../lib/metadata.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { portal } from "../lib/portal";
+  import Portal from "./Portal.svelte";
 
   /** Called once with the user's choice; dismissing chooses manual search. */
   let { source, onchoose }: { source: MetadataSource; onchoose: (automatic: boolean) => void } = $props();
@@ -12,7 +12,8 @@
   $effect(() => nav.onBack(() => { onchoose(false); return true; }));
 </script>
 
-<div class="backdrop" use:portal>
+<Portal>
+  <div class="backdrop">
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={() => onchoose(false)}></button>
   <div
     class="dialog"
@@ -38,6 +39,7 @@
     </div>
   </div>
 </div>
+</Portal>
 
 <style>
   .backdrop {

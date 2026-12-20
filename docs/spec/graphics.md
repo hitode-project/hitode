@@ -193,10 +193,16 @@ Damage is unknown when a Flip frame does not begin by overwriting its whole targ
 **Verification**: Test
 **Basis**: Microsoft `D3DSWAPEFFECT` enumeration guarantees that FLIP rotates the front/back queue while preserving presented back-buffer contents.
 
-### GFX-D3D9-3 D3D9Ex factory probe
+### GFX-D3D9-3 D3D9Ex factory and device
 
-**Rule**: The D3D9 image MUST export `Direct3DCreate9Ex`. Without Ex support, it MUST clear a writable output pointer and return `D3DERR_NOTAVAILABLE`. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`.
+**Rule**: `Direct3DCreate9Ex` MUST accept the SDK versions in GFX-D3D9-1 and return a factory supporting both base and Ex interfaces on one identity. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`. `CreateDeviceEx` MUST expose both device interfaces on one identity.
 **Verification**: Test
+
+- Ex mode queries report the adapter's active progressive X8R8G8B8 mode and identity rotation. The factory and device also accept rotation-only queries. `CreateDeviceEx` and `ResetEx` require a matching fullscreen mode or a null mode when windowed.
+- DISCARD and FLIP accept up to 30 back buffers on Ex devices. COPY accepts one.
+- Ex devices retain resources and render state across reset. Reset rebinds the implicit targets and sizes the viewport and scissor to the back buffer, preserving the depth range.
+- Failed `ResetEx` makes `CheckDeviceState` report device loss until a successful reset. `TestCooperativeLevel` still succeeds. Hidden or minimized destinations report `S_PRESENT_OCCLUDED` independently of refresh pacing. When another device owns fullscreen, the occluded device MUST NOT publish a frame.
+- Ex render targets, depth surfaces and plain surfaces with zero extra usage follow the base creation rules. A single-level DEFAULT depth texture MUST supply a depth surface whose binding keeps the texture alive.
 
 ## Direct3D 8
 
@@ -296,6 +302,7 @@ Flush limits are 4096 commands or 64 MiB of upload and vertex data. Readback bou
 
 Full clears and full copies replace previous dependencies; partial clears, partial copies and draws retain them. Whole-image upload snapshots are identified by their texels and replace previous pixel dependencies. Partial uploads receive fresh identities and preserve earlier writes. A partial flush or a private presentation without the shared output prevents elision of that frame. DISCARD presentation may rotate independently reconstructible targets; destination-dependent frames preserve writable contents using an immutable GPU snapshot.
 Clear identities MUST include only the selected value and extent of each written color, depth or stencil component. Draws MUST read only the enabled depth/stencil tests.
+Draws MUST track texture dependencies only for samplers read by the active shader pair or fixed stages. POSITIONT bypasses vertex shader reads. Changing an unused texture binding MUST preserve draw reuse.
 Unchanged setters MUST preserve their state category generations and keys. State changes MUST advance the affected generations and maintain history-independent category identities. Fixed-state categories retain shared immutable maps and complete content keys. Identical map insertions preserve that category's key; arbitrary mutable access invalidates it.
 Fixed-state category reads MUST use dense SDK selector tables, and state-block membership and copying MUST use bounded slot bitmaps without per-member heap allocation.
 Fixed draws MUST retain their raw vertex streams and index order. Vertex buffer draws MUST see guest-writable stream contents when they are admitted.
@@ -316,7 +323,7 @@ On-demand counters MUST report logical commands, physical draws with and without
 **Rule**: Each target subresource MUST accumulate recording-time differences, including sampled content and retained destination dependencies. Changed, added, or removed entries MUST damage both old and new bounds. Damage MUST be a cell region (DEV-FRAME-5) without promoting bounded damage to the whole target based on coverage alone.
 **Verification**: Test
 
-At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the scalar vertex shader interpreter with float inputs. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
+At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the scalar vertex shader interpreter with float inputs. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Clear MUST intersect each requested rectangle with the viewport and enabled scissor, preserving pixels between rectangles. An empty intersection writes nothing. Across a suspension, all rectangles MUST retain the original color and depth-stencil bindings. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
 Clears and copies MUST compare their written region independently of its old destination values, including partial clears of padded depth/stencil attachments. Draws bounded inside an earlier clear, copy, or upload in the same generation also compare independently of pre-frame destination values. Proven reads of regions overwritten in both generations, or of a settled target before its first write, propagate those differences. Attachment histories MUST use their own extent; execution clips MUST remain inside the logical color view. Depth and stencil changes MUST contribute to required execution and tested draws without directly enlarging published color damage. A proven attachment read MUST propagate the changes of the version it reads at the same pixel coordinates.
 Sampled writes with unchanged command inputs MAY realign past removed writes and compare their source changes, while retaining the removed writes' bounds.
 
@@ -327,7 +334,7 @@ Intermediate color damage MUST propagate through proven axis-aligned copies and 
 **Rule**: Present MUST replay the recording once in record order, running each write once per disjoint scissor of its own plan. Reads MUST bind the version they met when recorded, and every executed pixel MUST read inputs holding those versions there. Clip state MUST clear after execution, including Busy and failure paths.
 **Verification**: Test
 
-Each allocation carries the cells where it differs from its content's current version. Every change marks them in all allocations of that content, and executing an allocation clears its own. An allocation that never held the content, or is stale everywhere, redraws fully. A content's last proven overwrite starts its final chain, which ends the frame settled. Its writes share one scissor set covering the stale cells, cells later writes read from earlier chain versions, and cells earlier versions wrote in place. Earlier versions are transient and execute only the cells their readers need. Reads of the final version need nothing, since the allocation holds it outside the chain's scissors. Writes putting several final chains in one command share their scissors. The plan walks the writes backward once, cutting each write's scissors before asking its inputs. Changes are computed per generation and matched to the previous frame's generation by their first write. A generation appending to a known retained version changes at most where its writes drew. An external read of an intermediate final-chain version executes that storage's chain whole. A late demand on writes the pass already cut executes that chain whole and replans, at most once per chain. Scissors are at most eight disjoint rectangles covering the needed cells; more coarsen the cells, and inputs follow the coarsened scissors. Proven reads use the inverse sampling mapping; clamped edges reach every coordinate beyond them, and wrapped reads include both edges. A busy write resumes after the scissors it finished. Nonrotating targets are current after every frame. Clears, including depth and stencil, and copies respect the clip; uploads run without scissors once their written cells are covered by the chain. Early flushes that only execute (readback, waits, the command limit) keep damage history and run their writes whole. The chains those writes belong to execute whole that frame; lock, DC, Reset and Release flushes invalidate the history. A render-target readback executes only the writes the observed version depends on, and those keeping their order with them. Those are reads before their writes and earlier writes of what they write. A clear runs only the aspects needed; the other writes stay recorded, in order, for presentation. A readback skips the flush when its version repeats the previous frame's final version write for write. None of those writes may have executed yet, and the slot then already holds the version. DISCARD rotation requires an initial full overwrite so replay reconstructs stale slots exactly. Accumulating frames restore the last logical backbuffer when necessary and keep the snapshot path. Early reads restore that baseline too. Diagnostic verification executes full frames while still computing damage and reading the actual presented allocation. No presentation cadence or audio behavior changes.
+Each allocation carries the cells where it differs from its content's current version. Every change marks them in all allocations of that content, and executing an allocation clears its own. An allocation that never held the content, or is stale everywhere, redraws fully. A content's last proven overwrite starts its final chain, which ends the frame settled. Its writes share one scissor set covering the stale cells, cells later writes read from earlier chain versions, and cells earlier versions wrote in place. Earlier versions are transient and execute only the cells their readers need. Reads of the final version need nothing, since the allocation holds it outside the chain's scissors. Writes putting several final chains in one command share their scissors. The plan walks the writes backward once, cutting each write's scissors before asking its inputs. Changes are computed per generation and matched to the previous frame's generation by their first write. A generation appending to a known retained version changes at most where its writes drew. An external read of an intermediate final-chain version executes that storage's chain whole. A late demand on writes the pass already cut executes that chain whole and replans, at most once per chain. Scissors are at most eight disjoint rectangles covering the needed cells; more coarsen the cells, and inputs follow the coarsened scissors. Group execution scissors align outward to `lcm(CELL, granularity)` clamped to the target extent, where `granularity` is the GPU's render-area granularity. Proven reads use the inverse sampling mapping; clamped edges reach every coordinate beyond them, and wrapped reads include both edges. A busy write resumes after the scissors it finished. Nonrotating targets are current after every frame. Clears, including depth and stencil, and copies respect the clip; uploads run without scissors once their written cells are covered by the chain. Early flushes that only execute (readback, waits, the command limit) keep damage history and run their writes whole. The chains those writes belong to execute whole that frame; lock, DC, Reset and Release flushes invalidate the history. A render-target readback executes only the writes the observed version depends on, and those keeping their order with them. Those are reads before their writes and earlier writes of what they write. A clear runs only the aspects needed; the other writes stay recorded, in order, for presentation. A readback skips the flush when its version repeats the previous frame's final version write for write. None of those writes may have executed yet, and the slot then already holds the version. DISCARD rotation requires an initial full overwrite so replay reconstructs stale slots exactly. Accumulating frames restore the last logical backbuffer when necessary and keep the snapshot path. Early reads restore that baseline too. Diagnostic verification executes full frames while still computing damage and reading the actual presented allocation. No presentation cadence or audio behavior changes.
 Immutable snapshot presentation MUST preserve known color damage, just as rotating presentation does. Draws whose conservative bounds do not intersect the required execution region MUST be omitted before backend submission.
 Changes to presentation rectangles MUST preserve rendering history while preventing unchanged-frame elision.
 COPY MUST preserve front-buffer pixels outside its destination. It MUST reuse overlap with the same source mapping where the retained front and the backbuffer delta are known. New coverage and a changed mapping require copying the affected destination pixels. A new front or a changed publication source requires full published damage.
@@ -444,12 +451,21 @@ Present in a 60 Hz display slot return immediately and caps subsequent Presents
 in the same slot at that slot's vsync boundary, throttling uncapped render loops
 without double-pacing self-timed 60 Hz games or headless runs.
 
+`WaitForVBlank` waits for the next refresh. Ex `DONOTWAIT` returns
+`D3DERR_WASSTILLDRAWING` when a previous boundary or the frame budget
+prevents admission. A busy submission MUST preserve pending commands without
+advancing the refresh boundary or replaying completed work. The latency setting accepts 1–30 within the shared
+queue limit, with zero restoring the default of three.
+
 ### GFX-SWAP-1 Implicit swap chain
 
 **Rule**: `GetSwapChain(0)` MUST return one stable, AddRef'd `IDirect3DSwapChain9` identity retained internally until device destruction. Its presentation, backbuffer, display mode and front-buffer capture methods MUST use the device's existing behavior, including pacing and damage. Higher indices MUST return `D3DERR_INVALIDCALL`, and additional swap chains MUST return `D3DERR_NOTAVAILABLE`.
 **Verification**: Test
 
-`QueryInterface` supports `IUnknown` and `IDirect3DSwapChain9`. Public references
+`QueryInterface` supports `IUnknown` and `IDirect3DSwapChain9`. On Ex devices
+the same object supports `IDirect3DSwapChain9Ex` and counts successful
+presentations through both interfaces. Fullscreen `DONOTFLIP` waits without
+publishing or incrementing the count. Public references
 retain the device; `GetDevice` adds a device reference. `GetPresentParameters`
 returns the normalized device parameters, including after Reset. `CreateDevice`
 and `Reset` accept and preserve the advisory `D3DPRESENTFLAG_VIDEO` bit.
@@ -458,9 +474,8 @@ refresh phase, with one modeled blanking line after the visible rows; sustained
 busy-wait polling yields in bounded timed steps up to the vertical blank
 boundary and delivers `InVBlank` on wakeup so narrow blanking windows are not
 missed. Nonzero Present flags are unsupported.
-Front-buffer capture retains the device method's unsupported failure contract.
-Like Wine, windowed presentation accepts equal-size source and destination
-rectangles independently of swap effect.
+After Present, both GetFrontBufferData methods MUST capture the last successfully submitted image for DISCARD, FLIP and COPY. Later writes stay invisible until submission. The destination MUST be an unlocked A8R8G8B8 system-memory surface matching the submitted extent.
+Windowed presentation accepts source and destination rectangles independently of swap effect. Clipping a stretched presentation MUST retain the original sampling coordinates. Partial updates MUST preserve pixels outside the visible destination from the last successful submission, including after a full-frame Present or a failed update.
 
 ### GFX-QUERY-1 Nonblocking queries
 
@@ -531,6 +546,8 @@ The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
 **Rule**: Caps and creation results MUST describe executable guest capabilities. Unsupported shader or declaration combinations MUST fail explicitly rather than succeed without drawing.
 **Verification**: Test
+
+For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on plain surfaces, sampled textures, dynamic textures and render targets. Restoring a managed texture MUST preserve its sampling format and alpha interpretation.
 
 ### GFX-CAP-2 Shader versions
 
@@ -625,7 +642,7 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Device and parent queries | GetDevice and GetDirect3D return AddRef'd interfaces; resource type matches the concrete object. |
 | Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
 | Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
-| Device queries | One implicit swap chain. ValidateDevice accepts stage zero combinations supported by either fixed draw path. It reports one pass or rejects an unsupported active second stage. |
+| Device queries | One implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |
 
@@ -648,7 +665,7 @@ apply the border color per tap, and cube gathers address across face boundaries.
 
 ### GFX-SHADER-4 State blocks and Reset
 
-**Rule**: State blocks MUST preserve recorded stage membership without changing live state during recording. Reset MUST clear bindings, constants, and recording while preserving independently referenced shader objects.
+**Rule**: State blocks MUST preserve recorded stage membership without changing live state during recording. On non-Ex devices, Reset MUST clear bindings, constants, and recording while preserving independently referenced shader objects.
 **Verification**: Test
 
 Capture and Apply track versions per state category and inspect values only in
@@ -717,7 +734,7 @@ The domain shader consumes those points in the same expansion chunk.
 
 **Rule**: XYZRHW and POSITIONT draws MUST bypass the bound vertex shader while preserving its binding identity and continuing pixel shading. POSITIONT declarations MUST use offset-ordered stream 0 inputs. The generated vertex stage MUST map XYZRHW from raw streams and interpolate only the varyings the pixel stage reads.
 
-Pretransformed draws MUST retain index order.
+Pretransformed draws MUST retain index order. COLOR0 MUST preserve the declared FLOAT4 or D3DCOLOR format.
 **Verification**: Test
 
 ### GFX-INPUT-4 Fixed texture coordinates
@@ -744,7 +761,7 @@ Pretransformed draws MUST retain index order.
 |---|---|
 | Set/Get and state blocks | MUST preserve stream frequency values. |
 | Unsupported divisors | MUST return D3DERR_NOTAVAILABLE. |
-| Reset | MUST restore every stream frequency to one. |
+| Reset | MUST restore every stream frequency to one on non-Ex devices. |
 
 ### GFX-INPUT-8 FVF state and implicit declarations
 
@@ -913,6 +930,8 @@ SM4–5 WGSL emission and scalar execution MUST agree on typed view values, reso
 ### GFX-COPY-1 Texture destinations and RGBX
 
 **Rule**: Texture surfaces used by `StretchRect` MUST retain their container ownership until asynchronous completion. RGBX-to-ARGB copies MUST produce opaque alpha and preserve pixels outside the destination rectangle. Copies MUST NOT consume or modify guest drawing state.
+Copies MUST track reads and writes at the selected mip levels. StretchRect MUST reject copies within one allocation before recording.
+StretchRect MUST scale in-bounds source rectangles into render targets with NONE, POINT or LINEAR. NONE and POINT use nearest sampling. StretchRectFilterCaps MUST report point and linear filtering for both minification and magnification.
 **Verification**: Test
 
 ### GFX-COPY-2 Lockable render targets
@@ -932,11 +951,11 @@ CPU-only surfaces and managed texture-level locks preserve pending recorded comm
 ### GFX-FIXED-2 Fog, texture factor and shading
 
 **Rule**: Fixed draws MUST implement D3D9 fog and point scaling as exceptions to GFX-INPUT-5, plus texture factor, shading, blend factors, depth bias and sRGB. Fog and specular MUST follow texture combining without changing the combined alpha. Fixed vertex stages MUST run on the shared GPU shader path and specialize on layout, lighting, fog and point-scaling inputs.
-Fixed texture stages MUST apply supported operations to both configured arguments, including when the two arguments use the same source. D3D9 MUST advertise MODULATE, ADD, BLENDDIFFUSEALPHA and BLENDTEXTUREALPHA. Both stages MUST interpolate color and alpha from argument two to argument one. BLENDDIFFUSEALPHA MUST use the original diffuse alpha. BLENDTEXTUREALPHA MUST use the current stage's sampled texture alpha.
+Fixed texture stages MUST apply supported operations to their selected arguments, including when both arguments use the same source. D3D9 MUST advertise DISABLE, SELECTARG1, SELECTARG2, MODULATE, MODULATE2X, MODULATE4X, ADD, SUBTRACT, BLENDDIFFUSEALPHA and BLENDTEXTUREALPHA. Both stages MUST interpolate color and alpha from argument two to argument one. BLENDDIFFUSEALPHA MUST use the original diffuse alpha. BLENDTEXTUREALPHA MUST use the current stage's sampled texture alpha.
 **Verification**: Test
 **Basis**: Microsoft Direct3D 9 fog formulas, texture arguments and shading modes.
 
-A fixed texture stage whose first color argument selects an unbound texture ends the cascade at that stage.
+A disabled color operation or an unbound texture selected by the first color argument ends the cascade before that stage, including its alpha operation. Unused arguments and disabled stages MUST remain readable through getters and state blocks without affecting sampling, validation or draw reuse.
 
 ### GFX-COPY-3 System-memory surface uploads
 
@@ -948,6 +967,8 @@ A fixed texture stage whose first color argument selects an unbound texture ends
 **Rule**: DEFAULT offscreen plain surfaces MUST accept every format CheckDeviceFormat advertises for plain surfaces. ColorFill MUST store the D3DCOLOR truncated to the surface format, as a locked write of that texel would. Lock readback MUST return exactly those packed texels.
 **Verification**: Test
 **Basis**: Wine d3d9 `colorfill_test`, which passes on Windows.
+
+R5G6B5 render targets MUST retain 5/6/5 precision for GPU sampling and CPU readback. Clear and ColorFill MUST truncate the same channel bits. Capability checks and creation require backing that supports rendering, blending and filtered sampling.
 
 ### GFX-STATE-1 Neutral fixed state
 

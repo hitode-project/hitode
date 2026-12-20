@@ -3,16 +3,21 @@
   import { device } from "../lib/device.svelte";
   import { gameStorage } from "../lib/game-storage.svelte";
   import { t } from "../lib/i18n.svelte";
+  import StorageRow from "./StorageRow.svelte";
   import { storageSize } from "../lib/storage";
 
-  onMount(() => { void gameStorage.refresh().catch(console.error); });
+  onMount(() => {
+    void gameStorage.refresh().catch(console.error);
+    void gameStorage.measureUnusedCovers().catch(console.error);
+  });
 
   const summary = $derived(gameStorage.summary);
   const gameFiles = $derived(summary?.gameFilesBytes ?? 0);
   const envBytes = $derived(summary?.envBytes ?? 0);
   const cacheBytes = $derived(summary?.cacheBytes ?? 0);
   const shotBytes = $derived(summary?.screenshotsBytes ?? 0);
-  const totalBytes = $derived(gameFiles + envBytes + cacheBytes + shotBytes);
+  const coverBytes = $derived(summary?.coverBytes ?? 0);
+  const totalBytes = $derived(gameFiles + envBytes + cacheBytes + shotBytes + coverBytes);
   const denom = $derived(Math.max(totalBytes, 1));
   const filesPct = $derived(gameFiles > 0 ? Math.max(2, (gameFiles / denom) * 100) : 0);
   const envPct = $derived(envBytes > 0 ? Math.max(2, (envBytes / denom) * 100) : 0);
@@ -31,10 +36,11 @@
     <div
       class="usage"
       role="img"
-      aria-label={t("总计 {0}：游戏文件 {1}，数据与运行环境 {2}，缓存 {3}", storageSize(totalBytes), storageSize(gameFiles), storageSize(envBytes), storageSize(cacheBytes)) + (shotBytes > 0 ? t("，截图 {0}", storageSize(shotBytes)) : "")}
+      aria-label={t("总计 {0}：游戏文件 {1}，数据与运行环境 {2}，缓存 {3}", storageSize(totalBytes), storageSize(gameFiles), storageSize(envBytes), storageSize(cacheBytes)) + (shotBytes > 0 ? t("，截图 {0}", storageSize(shotBytes)) : "") + t("，封面 {0}", storageSize(coverBytes))}
     >
       {#if gameFiles > 0}<span class="files" style:width="{filesPct}%"></span>{/if}
       {#if shotBytes > 0}<span class="shots" style:width="{shotPct}%"></span>{/if}
+      {#if coverBytes > 0}<span class="covers" style:width="{Math.max(2, coverBytes / denom * 100)}%"></span>{/if}
       {#if envBytes > 0}<span class="env" style:width="{envPct}%"></span>{/if}
       {#if cacheBytes > 0}<span class="cache" style:width="{cachePct}%"></span>{/if}
     </div>
@@ -45,10 +51,12 @@
       {#if shotBytes > 0}
         <span class="key"><i class="shots"></i>{t("截图")} {storageSize(shotBytes)}</span>
       {/if}
+      <span class="key"><i class="covers"></i>{t("封面")} {storageSize(coverBytes)}</span>
       <span class="key"><i class="env"></i>{t("数据与运行环境")} {storageSize(envBytes)}</span>
       <span class="key"><i class="cache"></i>{t("缓存")} {storageSize(cacheBytes)}</span>
     </div>
   </div>
+  <StorageRow label={t("管理封面")} page="covers" bytes={coverBytes} unused={gameStorage.orphanCoverBytes} />
 {/if}
 
 <style>
@@ -94,6 +102,7 @@
   .files {
     background: var(--accent);
   }
+  .covers { background: #2da794; }
   .shots {
     background: var(--accent);
     opacity: 0.55;

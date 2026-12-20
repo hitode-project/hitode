@@ -5125,6 +5125,7 @@ mod tests {
             save_sync::rename_device_identity(&data_dir, device_name).unwrap();
 
             let game = LibraryGame {
+                custom_cover: None,
                 id: format!("g_{tag}"),
                 title: "Test Game".into(),
                 folder: game_dir.clone(),

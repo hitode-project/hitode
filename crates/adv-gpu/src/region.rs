@@ -6,6 +6,47 @@ use crate::Rect;
 /// Side of a damage cell in pixels.
 pub const CELL: u32 = 8;
 
+/// Least common multiple of `a` and `b`, treating `0` as `1`.
+pub fn lcm(a: u32, b: u32) -> u32 {
+    let a = a.max(1);
+    let b = b.max(1);
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    (a / x).saturating_mul(b)
+}
+
+/// Expands `rect` outward to multiples of `granularity`, clamped to `extent`.
+/// Empty rectangles and unit granularities are returned unchanged.
+pub fn align_rect(rect: Rect, granularity: (u32, u32), extent: (u32, u32)) -> Rect {
+    let gx = granularity.0.max(1);
+    let gy = granularity.1.max(1);
+    if rect.w == 0 || rect.h == 0 || (gx == 1 && gy == 1) {
+        return rect;
+    }
+    let x = rect.x / gx * gx;
+    let y = rect.y / gy * gy;
+    let right = rect
+        .x
+        .saturating_add(rect.w)
+        .div_ceil(gx)
+        .saturating_mul(gx)
+        .min(extent.0);
+    let bottom = rect
+        .y
+        .saturating_add(rect.h)
+        .div_ceil(gy)
+        .saturating_mul(gy)
+        .min(extent.1);
+    Rect {
+        x,
+        y,
+        w: right.saturating_sub(x),
+        h: bottom.saturating_sub(y),
+    }
+}
+
 /// Changed pixels of an image, one bit per [`CELL`]-square cell. It covers
 /// every changed pixel; cells on the right and bottom edges may be partial.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -716,5 +757,33 @@ mod tests {
         region.reset((32, 24), false);
         assert!(region.is_empty());
         assert_eq!(region.area(), 0);
+    }
+
+    #[test]
+    fn lcm_and_align_rect_round_outward_and_clamp() {
+        assert_eq!(lcm(16, 0), 16);
+        assert_eq!(lcm(16, 1), 16);
+        assert_eq!(lcm(CELL, 16), 16);
+        assert_eq!(lcm(CELL, 12), 24);
+        assert_eq!(
+            align_rect(rect(0, 488, 800, 112), (16, 16), (800, 600)),
+            rect(0, 480, 800, 120)
+        );
+        assert_eq!(
+            align_rect(rect(0, 480, 800, 120), (16, 16), (800, 600)),
+            rect(0, 480, 800, 120)
+        );
+        assert_eq!(
+            align_rect(rect(0, 488, 800, 112), (1, 1), (800, 600)),
+            rect(0, 488, 800, 112)
+        );
+        assert_eq!(
+            align_rect(rect(8, 28, 16, 12), (16, 16), (32, 40)),
+            rect(0, 16, 32, 24)
+        );
+        assert_eq!(
+            align_rect(rect(8, 8, 0, 8), (16, 16), (32, 40)),
+            rect(8, 8, 0, 8)
+        );
     }
 }

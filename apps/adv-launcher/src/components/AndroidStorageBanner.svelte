@@ -52,7 +52,7 @@
     padding: 0 14px;
     border: none;
     border-radius: 16px;
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     font-size: 13px;
     font-weight: 500;

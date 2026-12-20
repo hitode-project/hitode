@@ -4,7 +4,7 @@
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { portal } from "../lib/portal";
+  import Portal from "./Portal.svelte";
   import type { Game } from "../lib/types";
 
   let { game, onclose }: { game: Game; onclose: () => void } = $props();
@@ -50,7 +50,8 @@
   }}
 />
 
-<div class="backdrop" use:portal>
+<Portal>
+  <div class="backdrop">
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title-heading">
     <form onsubmit={save}>
@@ -76,6 +77,7 @@
     </form>
   </div>
 </div>
+</Portal>
 
 <style>
   .backdrop {

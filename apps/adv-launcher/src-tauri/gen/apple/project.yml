@@ -45,10 +45,12 @@ targets:
       path: adv-launcher_iOS/Info.plist
       properties:
         LSRequiresIPhoneOS: true
+        CADisableMinimumFrameDurationOnPhone: true
         # iOS 27 advertises the RemotePairing port, which changes at each boot;
         # LAN save sync advertises and discovers `_hitode-sync._tcp`.
         NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp]
         NSLocalNetworkUsageDescription: Connect on the local network for LocalDevVPN JIT and LAN save sync.
+        UIStatusBarHidden: true
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]
         UISupportedInterfaceOrientations:
@@ -63,8 +65,8 @@ targets:
         # Finder file sharing also exposes the app's Documents folder.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        CFBundleShortVersionString: 0.3.3
-        CFBundleVersion: "0.3.3"
+        CFBundleShortVersionString: 0.3.4
+        CFBundleVersion: "0.3.4"
     entitlements:
       path: adv-launcher_iOS/adv-launcher_iOS.entitlements
     scheme:
@@ -131,8 +133,8 @@ targets:
       path: JitHelper/Info.plist
       properties:
         CFBundleDisplayName: Hitode JIT
-        CFBundleShortVersionString: 0.3.3
-        CFBundleVersion: "0.3.3"
+        CFBundleShortVersionString: 0.3.4
+        CFBundleVersion: "0.3.4"
         NSLocalNetworkUsageDescription: Connect to this device through LocalDevVPN to enable JIT.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.ar.viewer

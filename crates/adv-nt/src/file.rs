@@ -786,11 +786,7 @@ fn object_id(env: &mut Env<'_>, handle: u32, out: u32) -> Result<(), Error> {
 
 /// Reverse host redirects before naming paths through the drive links.
 pub(crate) fn nt_name(env: &Env<'_>, host: &std::path::Path) -> String {
-    let mounts = volume::mounts(env);
-    let host = mounts.original(host);
-    mounts
-        .nt_name(host)
-        .unwrap_or_else(|| path::nt_name(&env.ext.get::<Files>().dosdevices, host))
+    volume::mounts(env).nt_name(&env.ext.get::<Files>().dosdevices, host)
 }
 
 /// Resolve DOS device links held by the server when no host drive resolves the name.

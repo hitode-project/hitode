@@ -602,11 +602,43 @@ impl Encoder {
         let dynamic = modern.contains(Modern::DYNAMIC_RENDERING) && reads == 0;
         let mut barriers = Vec::with_capacity(desc.colors.len() * 2 + 1);
         let mut attachment_handles = ArrayVec::<vk::Image, 17>::new();
-        let mut dimensions = Extent {
-            width: desc.area.x + desc.area.w,
-            height: desc.area.y + desc.area.h,
-            depth_or_layers: 1,
+        let mut dimensions = desc.colors.last().map_or(
+            Extent {
+                width: desc.area.x + desc.area.w,
+                height: desc.area.y + desc.area.h,
+                depth_or_layers: 1,
+            },
+            |color| color.view.inner.size(),
+        );
+        if let Some(depth) = &desc.depth_stencil {
+            let size = depth.view.inner.size();
+            dimensions = if desc.colors.is_empty() {
+                size
+            } else {
+                Extent {
+                    width: dimensions.width.min(size.width),
+                    height: dimensions.height.min(size.height),
+                    ..dimensions
+                }
+            };
+        }
+        // Resolve passes are not expanded: MSAA sources are typically
+        // TRANSIENT, so widening renderArea would resolve undefined samples
+        // into the border of the resolve target.
+        let has_resolve = desc.colors.iter().any(|c| c.resolve.is_some());
+        let render_area = if !has_resolve {
+            crate::region::align_rect(
+                desc.area,
+                self.shared.context.caps.limits.render_area_granularity,
+                (dimensions.width, dimensions.height),
+            )
+        } else {
+            desc.area
         };
+        let expanded = render_area != desc.area;
+        #[cfg(feature = "counters")]
+        let expansion_counts = expanded.then(|| count_expansion_promotions(desc));
+        let mut clear_attachments = ArrayVec::<vk::ClearAttachment, 9>::new();
         let mut needs_empty_pass = false;
         let mut input_views = [vk::ImageView::null(); 8];
         let begin_info = if dynamic {
@@ -617,7 +649,7 @@ impl Encoder {
             let mut stencil_info = None;
             for (slot, color) in color_slots(slots).zip(&desc.colors) {
                 let view = &color.view.inner;
-                dimensions = view.size();
+                let preserve = preserve_attachment(view, expanded);
                 if matches!(color.load, Load::Clear(_)) || color.resolve.is_some() {
                     needs_empty_pass = true;
                 }
@@ -632,29 +664,13 @@ impl Encoder {
                         | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                 );
-                let clear = match color.load {
-                    Load::Clear(value) => vk::ClearValue {
-                        color: if view.0.format.is_uint() {
-                            vk::ClearColorValue {
-                                uint32: value.map(|v| v as u32),
-                            }
-                        } else if view.0.format.is_sint() {
-                            vk::ClearColorValue {
-                                int32: value.map(|v| v as i32),
-                            }
-                        } else {
-                            vk::ClearColorValue {
-                                float32: value.map(|v| v as f32),
-                            }
-                        },
-                    },
-                    _ => vk::ClearValue::default(),
-                };
+                let clear = color_clear_value(&color.load, view.0.format);
+                push_color_clear(&mut clear_attachments, slot, &color.load, clear, preserve);
                 let mut info = vk::RenderingAttachmentInfo::default()
                     .image_view(view.0.handle)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(load_op(&color.load, none))
-                    .store_op(store_op(color.store, none))
+                    .load_op(expanded_load(&color.load, preserve, none))
+                    .store_op(expanded_store(color.store, preserve, none))
                     .clear_value(clear);
                 if let Some(resolve) = color.resolve {
                     let view = &resolve.inner;
@@ -681,16 +697,7 @@ impl Encoder {
             }
             if let Some(depth) = &desc.depth_stencil {
                 let view = &depth.view.inner;
-                let size = view.size();
-                dimensions = if desc.colors.is_empty() {
-                    size
-                } else {
-                    Extent {
-                        width: dimensions.width.min(size.width),
-                        height: dimensions.height.min(size.height),
-                        ..dimensions
-                    }
-                };
+                let preserve = preserve_attachment(view, expanded);
                 if matches!(depth.depth.0, Load::Clear(_))
                     || matches!(depth.stencil.0, Load::Clear(_))
                 {
@@ -718,25 +725,22 @@ impl Encoder {
                     vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                         | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 );
-                let clear = vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: match depth.depth.0 {
-                            Load::Clear(v) => v,
-                            _ => 0.0,
-                        },
-                        stencil: match depth.stencil.0 {
-                            Load::Clear(v) => v,
-                            _ => 0,
-                        },
-                    },
-                };
+                let clear = depth_clear_value(&depth.depth.0, &depth.stencil.0);
+                push_depth_stencil_clear(
+                    &mut clear_attachments,
+                    view.0.format,
+                    &depth.depth.0,
+                    &depth.stencil.0,
+                    clear,
+                    preserve,
+                );
                 if view.0.format.has_depth() {
                     depth_info = Some(
                         vk::RenderingAttachmentInfo::default()
                             .image_view(view.0.handle)
                             .image_layout(layout)
-                            .load_op(load_op(&depth.depth.0, none))
-                            .store_op(store_op(depth.depth.1, none))
+                            .load_op(expanded_load(&depth.depth.0, preserve, none))
+                            .store_op(expanded_store(depth.depth.1, preserve, none))
                             .clear_value(clear),
                     );
                 }
@@ -745,8 +749,8 @@ impl Encoder {
                         vk::RenderingAttachmentInfo::default()
                             .image_view(view.0.handle)
                             .image_layout(layout)
-                            .load_op(load_op(&depth.stencil.0, none))
-                            .store_op(store_op(depth.stencil.1, none))
+                            .load_op(expanded_load(&depth.stencil.0, preserve, none))
+                            .store_op(expanded_store(depth.stencil.1, preserve, none))
                             .clear_value(clear),
                     );
                 }
@@ -780,7 +784,7 @@ impl Encoder {
                     stages |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
                     input_views[slot] = view.0.handle;
                 }
-                dimensions = view.size();
+                let preserve = preserve_attachment(view, expanded);
                 if matches!(color.load, Load::Clear(_)) || color.resolve.is_some() {
                     needs_empty_pass = true;
                 }
@@ -794,29 +798,13 @@ impl Encoder {
                     access,
                     stages,
                 );
-                let clear = match color.load {
-                    Load::Clear(value) => vk::ClearValue {
-                        color: if view.0.format.is_uint() {
-                            vk::ClearColorValue {
-                                uint32: value.map(|v| v as u32),
-                            }
-                        } else if view.0.format.is_sint() {
-                            vk::ClearColorValue {
-                                int32: value.map(|v| v as i32),
-                            }
-                        } else {
-                            vk::ClearColorValue {
-                                float32: value.map(|v| v as f32),
-                            }
-                        },
-                    },
-                    _ => vk::ClearValue::default(),
-                };
+                let clear = color_clear_value(&color.load, view.0.format);
+                push_color_clear(&mut clear_attachments, slot, &color.load, clear, preserve);
                 let index = attachments.len() as u32;
                 attachments.push(attachment(
                     view,
-                    load_op(&color.load, none),
-                    store_op(color.store, none),
+                    expanded_load(&color.load, preserve, none),
+                    expanded_store(color.store, preserve, none),
                     vk::AttachmentLoadOp::DONT_CARE,
                     vk::AttachmentStoreOp::DONT_CARE,
                     layout,
@@ -857,16 +845,7 @@ impl Encoder {
             }
             if let Some(depth) = &desc.depth_stencil {
                 let view = &depth.view.inner;
-                let size = view.size();
-                dimensions = if desc.colors.is_empty() {
-                    size
-                } else {
-                    Extent {
-                        width: dimensions.width.min(size.width),
-                        height: dimensions.height.min(size.height),
-                        ..dimensions
-                    }
-                };
+                let preserve = preserve_attachment(view, expanded);
                 if matches!(depth.depth.0, Load::Clear(_))
                     || matches!(depth.stencil.0, Load::Clear(_))
                 {
@@ -894,28 +873,25 @@ impl Encoder {
                     vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                         | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 );
-                let clear = vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: match depth.depth.0 {
-                            Load::Clear(v) => v,
-                            _ => 0.0,
-                        },
-                        stencil: match depth.stencil.0 {
-                            Load::Clear(v) => v,
-                            _ => 0,
-                        },
-                    },
-                };
+                let clear = depth_clear_value(&depth.depth.0, &depth.stencil.0);
+                push_depth_stencil_clear(
+                    &mut clear_attachments,
+                    view.0.format,
+                    &depth.depth.0,
+                    &depth.stencil.0,
+                    clear,
+                    preserve,
+                );
                 depth_ref = Some(vk::AttachmentReference {
                     attachment: attachments.len() as u32,
                     layout,
                 });
                 attachments.push(attachment(
                     view,
-                    load_op(&depth.depth.0, none),
-                    store_op(depth.depth.1, none),
-                    load_op(&depth.stencil.0, none),
-                    store_op(depth.stencil.1, none),
+                    expanded_load(&depth.depth.0, preserve, none),
+                    expanded_store(depth.depth.1, preserve, none),
+                    expanded_load(&depth.stencil.0, preserve, none),
+                    expanded_store(depth.stencil.1, preserve, none),
                     layout,
                 ));
                 views.push(view.0.handle);
@@ -947,6 +923,11 @@ impl Encoder {
             inner: RenderPass {
                 encoder: self,
                 area: desc.area,
+                render_area,
+                layers: dimensions.depth_or_layers,
+                clear_attachments,
+                #[cfg(feature = "counters")]
+                expansion_counts,
                 begin_info,
                 attachment_handles,
                 input_views,
@@ -1752,6 +1733,11 @@ enum PassBegin {
 pub(crate) struct RenderPass<'e> {
     pub(super) encoder: &'e mut Encoder,
     area: Rect,
+    render_area: Rect,
+    layers: u32,
+    clear_attachments: ArrayVec<vk::ClearAttachment, 9>,
+    #[cfg(feature = "counters")]
+    expansion_counts: Option<(u64, u64)>,
     begin_info: PassBegin,
     attachment_handles: ArrayVec<vk::Image, 17>,
     input_views: [vk::ImageView; 8],
@@ -1843,7 +1829,7 @@ impl RenderPass<'_> {
                 layers,
             } => {
                 let mut info = vk::RenderingInfo::default()
-                    .render_area(rect(self.area))
+                    .render_area(rect(self.render_area))
                     .layer_count(*layers)
                     .color_attachments(colors);
                 if let Some(depth) = depth {
@@ -1868,7 +1854,7 @@ impl RenderPass<'_> {
                 let info = vk::RenderPassBeginInfo::default()
                     .render_pass(pass)
                     .framebuffer(framebuffer)
-                    .render_area(rect(self.area))
+                    .render_area(rect(self.render_area))
                     .clear_values(clears);
                 unsafe {
                     context.device.cmd_begin_render_pass(
@@ -1878,6 +1864,31 @@ impl RenderPass<'_> {
                     );
                 }
                 self.begun = true;
+            }
+        }
+        #[cfg(feature = "counters")]
+        if let Some((loads, stores)) = self.expansion_counts {
+            use std::sync::atomic::Ordering::Relaxed;
+            context.expanded_passes.fetch_add(1, Relaxed);
+            if loads > 0 {
+                context.promoted_loads.fetch_add(loads, Relaxed);
+            }
+            if stores > 0 {
+                context.promoted_stores.fetch_add(stores, Relaxed);
+            }
+        }
+        if !self.clear_attachments.is_empty() && self.area.w > 0 && self.area.h > 0 {
+            let clear_rect = vk::ClearRect {
+                rect: rect(self.area),
+                base_array_layer: 0,
+                layer_count: self.layers,
+            };
+            unsafe {
+                context.device.cmd_clear_attachments(
+                    command,
+                    &self.clear_attachments,
+                    &[clear_rect],
+                );
             }
         }
         unsafe {
@@ -2471,5 +2482,130 @@ impl ComputePass<'_> {
                 );
             }
         }
+    }
+}
+
+fn preserve_attachment(view: &resource::ImageView, expanded: bool) -> bool {
+    expanded && !view.image().desc().usage.contains(Usage::TRANSIENT)
+}
+
+#[cfg(feature = "counters")]
+fn count_expansion_promotions(desc: &RenderPassDesc<'_>) -> (u64, u64) {
+    let mut loads = 0u64;
+    let mut stores = 0u64;
+    for color in &desc.colors {
+        if preserve_attachment(&color.view.inner, true) {
+            loads += u64::from(matches!(color.load, Load::Clear(_) | Load::DontCare));
+            stores += u64::from(color.store == Store::DontCare);
+        }
+    }
+    if let Some(depth) = &desc.depth_stencil {
+        let view = &depth.view.inner;
+        if preserve_attachment(view, true) {
+            if view.0.format.has_depth() {
+                loads += u64::from(matches!(depth.depth.0, Load::Clear(_) | Load::DontCare));
+                stores += u64::from(depth.depth.1 == Store::DontCare);
+            }
+            if view.0.format.has_stencil() {
+                loads += u64::from(matches!(depth.stencil.0, Load::Clear(_) | Load::DontCare));
+                stores += u64::from(depth.stencil.1 == Store::DontCare);
+            }
+        }
+    }
+    (loads, stores)
+}
+
+fn expanded_load<T>(load: &Load<T>, preserve: bool, none: bool) -> vk::AttachmentLoadOp {
+    if preserve && matches!(load, Load::Clear(_) | Load::DontCare) {
+        vk::AttachmentLoadOp::LOAD
+    } else {
+        load_op(load, none)
+    }
+}
+
+fn expanded_store(store: Store, preserve: bool, none: bool) -> vk::AttachmentStoreOp {
+    if preserve && store == Store::DontCare {
+        vk::AttachmentStoreOp::STORE
+    } else {
+        store_op(store, none)
+    }
+}
+
+fn color_clear_value(load: &Load<[f64; 4]>, format: Format) -> vk::ClearValue {
+    match load {
+        Load::Clear(value) => vk::ClearValue {
+            color: if format.is_uint() {
+                vk::ClearColorValue {
+                    uint32: value.map(|v| v as u32),
+                }
+            } else if format.is_sint() {
+                vk::ClearColorValue {
+                    int32: value.map(|v| v as i32),
+                }
+            } else {
+                vk::ClearColorValue {
+                    float32: value.map(|v| v as f32),
+                }
+            },
+        },
+        _ => vk::ClearValue::default(),
+    }
+}
+
+fn depth_clear_value(depth: &Load<f32>, stencil: &Load<u32>) -> vk::ClearValue {
+    vk::ClearValue {
+        depth_stencil: vk::ClearDepthStencilValue {
+            depth: match depth {
+                Load::Clear(v) => *v,
+                _ => 0.0,
+            },
+            stencil: match stencil {
+                Load::Clear(v) => *v,
+                _ => 0,
+            },
+        },
+    }
+}
+
+fn push_color_clear(
+    out: &mut ArrayVec<vk::ClearAttachment, 9>,
+    slot: usize,
+    load: &Load<[f64; 4]>,
+    clear_value: vk::ClearValue,
+    preserve: bool,
+) {
+    if preserve && matches!(load, Load::Clear(_)) {
+        out.push(vk::ClearAttachment {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            color_attachment: slot as u32,
+            clear_value,
+        });
+    }
+}
+
+fn push_depth_stencil_clear(
+    out: &mut ArrayVec<vk::ClearAttachment, 9>,
+    format: Format,
+    depth: &Load<f32>,
+    stencil: &Load<u32>,
+    clear_value: vk::ClearValue,
+    preserve: bool,
+) {
+    if !preserve {
+        return;
+    }
+    let mut aspect_mask = vk::ImageAspectFlags::empty();
+    if format.has_depth() && matches!(depth, Load::Clear(_)) {
+        aspect_mask |= vk::ImageAspectFlags::DEPTH;
+    }
+    if format.has_stencil() && matches!(stencil, Load::Clear(_)) {
+        aspect_mask |= vk::ImageAspectFlags::STENCIL;
+    }
+    if !aspect_mask.is_empty() {
+        out.push(vk::ClearAttachment {
+            aspect_mask,
+            color_attachment: 0,
+            clear_value,
+        });
     }
 }

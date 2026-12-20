@@ -8,6 +8,7 @@ pub use crate::record::Counters;
 use crate::record::{self, Cursor, Front as _, ResourceKey as Content};
 #[cfg(feature = "d3d9-counters")]
 use crate::record::{lookup, lookups};
+use crate::shader::Stage;
 use rustc_hash::FxHashMap as HashMap;
 pub(super) mod damage;
 mod encode;
@@ -15,8 +16,7 @@ mod fast;
 mod key;
 mod reuse;
 pub mod trace;
-pub(super) use key::hash;
-pub(super) use key::rect;
+pub(super) use key::{hash, outputs};
 pub(super) use reuse::{bound, indexed, up};
 pub(super) type DrawStateIdentity = (u128, Option<Id>, Option<Id>, Option<Id>, u128, u128);
 
@@ -28,12 +28,12 @@ pub(super) fn draw_state_identity(env: &Env<'_>, pointer: u32) -> (u128, bool) {
 pub(super) fn draw_state_identity_of(env: &Env<'_>, d: &Device) -> (u128, bool) {
     let hot = d.hot.borrow();
     let identity = (
-        hot.fixed.draw_key(),
+        hot.fixed_draw_key(),
         hot.shaders.vertex,
         hot.shaders.pixel,
         hot.buffers.declaration,
-        constant_key(env, hot.shaders.vertex, &hot.shaders.vertex_constants),
-        constant_key(env, hot.shaders.pixel, &hot.shaders.pixel_constants),
+        constant_key(env, &hot, Stage::Vertex),
+        constant_key(env, &hot, Stage::Pixel),
     );
     if let Some((last, key)) = hot.draw_key.get()
         && last == identity
@@ -45,12 +45,18 @@ pub(super) fn draw_state_identity_of(env: &Env<'_>, d: &Device) -> (u128, bool) 
     (key, true)
 }
 
-fn constant_key(env: &Env<'_>, id: Option<Id>, constants: &shaders::Constants) -> u128 {
-    constants.key(
-        id.and_then(|id| shaders::bound(env, id))
-            .and_then(|s| s.translation.as_ref().ok())
-            .map_or(Default::default(), |t| t.constants),
-    )
+fn constant_key(env: &Env<'_>, hot: &HotDevice, stage: Stage) -> u128 {
+    let usage = hot
+        .shaders
+        .binding(stage)
+        .and_then(|id| shaders::bound(env, id))
+        .and_then(|s| s.translation.as_ref().ok())
+        .map_or(Default::default(), |t| t.constants);
+    let constants = hot.shaders.constants(stage);
+    match stage {
+        Stage::Vertex => constants.key(usage, &[]),
+        Stage::Pixel => constants.key(usage, &shaders::bump_constants(&hot.fixed, usage)),
+    }
 }
 
 #[cfg(test)]
@@ -128,9 +134,12 @@ pub(super) struct Recording {
     pub(super) rotate: bool,
     held_uploads: Vec<(Id, Option<u32>)>,
     binding_cache: Option<key::Bindings>,
-    active: Option<u64>,
+    pub(super) active: Option<u64>,
+    nonblocking: bool,
     next: u64,
-    last_copy: Option<(u32, presentation::Copy)>,
+    /// Borrowed surface id of the last successful submission, before FLIP rotation.
+    pub(super) submitted: Option<u32>,
+    pub(super) last_copy: Option<(u32, presentation::Copy)>,
     presented: Option<(Completion, Option<u64>)>,
     readback: Option<adv_device::gpu::Readback>,
     job: Option<adv_sync::background::Task>,
@@ -765,6 +774,9 @@ fn enter(env: &mut Env<'_>, owner: Id, token: u64, reason: Reason) -> Result<(),
         Some(n) if n != token => Err(Error::Busy),
         Some(_) => Ok(()),
         None => {
+            let granularity = env.ext.get::<State>().gpu.as_ref().map_or((1, 1), |gpu| {
+                gpu.device().caps().limits.render_area_granularity
+            });
             let (f, counters) = frame_and_counters(env, owner);
             f.active = Some(token);
             let counter_reason = if matches!(reason, Reason::Query) {
@@ -781,7 +793,7 @@ fn enter(env: &mut Env<'_>, owner: Id, token: u64, reason: Reason) -> Result<(),
                 ) {
                     f.readback_targets.clear();
                 }
-                f.plan = Some(f.core.plan(reason));
+                f.plan = Some(f.core.plan(reason, granularity));
                 f.reuse.invalidate();
             }
             counters.flushes[counter_reason as usize] += 1;
@@ -854,6 +866,7 @@ pub(super) fn flush(
         let mut command = f.core.commands[head].take().unwrap();
         let original = if let Operation::Clear {
             target,
+            outputs,
             rectangle,
             color,
             depth,
@@ -868,6 +881,7 @@ pub(super) fn flush(
             let original =
                 (retains_aspects && rest != (None, None, None)).then(|| Operation::Clear {
                     target: target.clone(),
+                    outputs: *outputs,
                     rectangle: *rectangle,
                     color: *color,
                     depth: *depth,
@@ -877,6 +891,7 @@ pub(super) fn flush(
                 f.core.commands[head] = Some(Recorded {
                     operation: Operation::Clear {
                         target: target.clone(),
+                        outputs: *outputs,
                         rectangle: *rectangle,
                         color: rest.0,
                         depth: rest.1,
@@ -1155,13 +1170,55 @@ fn text_origin(operation: &Operation) -> crate::text::Origin {
             copy: None,
         },
         Operation::Copy {
-            rectangle, region, ..
-        } => crate::text::Origin {
-            upload: None,
-            copy: crate::text::rect_map(*region, *rectangle),
-        },
+            source,
+            rectangle,
+            region,
+            filter,
+            ..
+        } => {
+            let (scale, offset) = adv_device::gpu::BlitMapping::between(*rectangle, *region)
+                .sampling(*filter, [source.width(), source.height()]);
+            crate::text::Origin {
+                upload: None,
+                copy: Some(adv_machine::text_records::Map { scale, offset }),
+            }
+        }
         _ => Default::default(),
     }
+}
+
+/// Keep the command flush, any dirty uploads and the final publication under
+/// the same admission policy. No guest code runs until this call returns.
+pub(super) fn try_present(
+    env: &mut Env<'_>,
+    owner: Id,
+    submit: impl FnOnce(&mut Env<'_>) -> Outcome,
+) -> Outcome {
+    let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
+        return Outcome::Return(UNAVAILABLE);
+    };
+    let previous = gpu.replace_nonblocking_admission(true);
+    frame(env, owner).nonblocking = true;
+    let result = submit(env);
+    frame(env, owner).nonblocking = false;
+    env.ext
+        .get::<State>()
+        .gpu
+        .as_ref()
+        .unwrap()
+        .replace_nonblocking_admission(previous);
+    result
+}
+
+/// A busy encoder retains the unexecuted command suffix. Once published,
+/// diagnostic readback must resume internally instead of presenting twice.
+pub(super) fn retry_present(env: &mut Env<'_>, owner: Id, operation: &Operation) -> bool {
+    let f = frame(env, owner);
+    if !f.nonblocking || f.presented.is_some() {
+        return false;
+    }
+    cancel(env, operation);
+    true
 }
 
 pub(super) fn present_operation(
@@ -1202,8 +1259,8 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
     };
     let p = d.parameters;
     let whole = |w, h| adv_device::surface::Rect { x: 0, y: 0, w, h };
-    let (destination, source) = match copy {
-        Some(copy) => match copy.rects() {
+    let (destination, map) = match copy {
+        Some(copy) => match copy.mapping([p.BackBufferWidth, p.BackBufferHeight]) {
             Some(rects) => rects,
             None => return,
         },
@@ -1214,11 +1271,14 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
             else {
                 return;
             };
-            (whole(w, h), whole(p.BackBufferWidth, p.BackBufferHeight))
+            let destination = whole(w, h);
+            let Some(map) =
+                crate::text::rect_map(destination, whole(p.BackBufferWidth, p.BackBufferHeight))
+            else {
+                return;
+            };
+            (destination, map)
         }
-    };
-    let Some(map) = crate::text::rect_map(destination, source) else {
-        return;
     };
     let source = key::content(env, back_buffer, None, 0);
     let source = crate::text::resource(source);
@@ -1254,15 +1314,7 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     if repeat && !verify {
         let provider = env.ext.get::<State>().provider;
         // COPY presents the preserved destination, even on an elided frame.
-        let front = if copy.is_some() {
-            let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, *owner)
-            else {
-                unreachable!()
-            };
-            device.front.unwrap()
-        } else {
-            *surface
-        };
+        let front = frame(env, *owner).submitted.unwrap();
         let serial = (provider.repeat)(env.ext, front)?;
         env.ext.get_mut::<State>().frames.eliminated_frames += 1;
         finish(
@@ -1276,13 +1328,22 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         return Ok(Completion::Presented(serial, *deadline));
     }
     if frame(env, *owner).plan.is_none() {
-        let provider = env.ext.get::<State>().provider;
+        let state = env.ext.get::<State>();
+        let provider = state.provider;
+        let granularity = state.gpu.as_ref().map_or((1, 1), |gpu| {
+            gpu.device().caps().limits.render_area_granularity
+        });
         let image = (provider.target)(env.ext, *surface).unwrap().image;
         let slot = hash(image.id());
         let size = (image.width(), image.height());
         let (f, counters) = frame_and_counters(env, *owner);
-        let plan = f.core.plan(record::Reason::Present { slot, verify });
-        f.rotate = !flip && f.core.rotatable(slot);
+        // A DONOTWAIT retry can follow other guest draws. Execute whole commands
+        // on the same target so abandoning this plan preserves the completed prefix.
+        let full = verify || f.nonblocking;
+        let plan = f
+            .core
+            .plan(record::Reason::Present { slot, full }, granularity);
+        f.rotate = !flip && !f.nonblocking && f.core.rotatable(slot);
         if verify && copy.is_none() {
             f.verify_image = Some(image);
         }
@@ -1322,20 +1383,32 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         unlock(env, *owner, *token);
         return Err(Error::Device("recorded D3D9 device lost".into()));
     }
-    if frame(env, *owner).presented.is_none() {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, *owner) else {
+        unreachable!()
+    };
+    if d.frame.presented.is_none() {
         env.ext
             .get::<State>()
             .gpu
             .as_ref()
             .ok_or_else(|| Error::Unavailable("D3D9 GPU is absent".into()))?
-            .admit_present()?;
+            .admit_present_with_limit(d.max_latency, false)?;
         let completion = Payload::encode(env, operation)?;
         let Completion::Presented(serial, _) = completion else {
             unreachable!()
         };
         let visible =
             (env.ext.get::<State>().provider.presentation_serial)(env.ext).map(|_| serial);
-        frame(env, *owner).presented = Some((completion, visible));
+        let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, *owner)
+        else {
+            unreachable!()
+        };
+        d.frame.submitted = Some(if copy.is_some() {
+            d.front.unwrap()
+        } else {
+            *surface
+        });
+        d.frame.presented = Some((completion, visible));
     }
     if verify {
         verify_pixels(env, *owner, *surface, copy.is_some(), repeat)?;
@@ -1359,7 +1432,11 @@ fn finish(
     let (f, counters) = frame_and_counters(env, owner);
     f.core.finish_metrics(counters);
     unlock(env, owner, token);
-    let f = frame(env, owner);
+    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
+        unreachable!()
+    };
+    d.present_count = d.present_count.wrapping_add(1);
+    let f = &mut d.frame;
     f.core.finish(presentation, serial);
     f.rotate = false;
     f.verify_image = None;

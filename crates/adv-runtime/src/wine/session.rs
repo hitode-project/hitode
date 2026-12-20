@@ -4,9 +4,10 @@
 //! The prefix keeps Wine's state between runs. A new one starts from the
 //! installation's prefix template, what `wineboot --init` makes of an empty
 //! prefix. Its system32 links to the Wine installation's modules, as a prefix
-//! holds them. The program directory uses D: or the next letter free of optical
-//! mounts. A Host boots the prefix server once and keeps its volatile state
-//! between games. Game fonts are installed after wineboot has finished.
+//! holds them. Outside drive C:, the program directory appears as `Games` on
+//! D: or the next letter free of optical mounts. A Host boots the prefix server once
+//! and keeps its volatile state between games. Game fonts are installed
+//! after wineboot has finished.
 mod debug;
 mod files;
 mod fonts;

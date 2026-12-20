@@ -106,9 +106,6 @@ impl Identity {
 /// record in it names for later sessions (WINE-SES-15).
 pub struct Install {
     folder: PathBuf,
-    roots: Option<Roots>,
-}
-struct Roots {
     /// Names at the root of the prefix's drive C:, which stay there.
     kept: Vec<String>,
     /// Root folders of drive C: that lie in the chosen folder.
@@ -134,13 +131,6 @@ fn names(component: &str, long: &str) -> bool {
 }
 
 impl Install {
-    /// `C:\Program Files` alone, as a bundled program's folder.
-    pub fn program(folder: PathBuf) -> Self {
-        Self {
-            folder,
-            roots: None,
-        }
-    }
     /// The folder the player chose, over the prefix's drive C: at `drive_c`.
     pub fn chosen(folder: PathBuf, drive_c: &Path) -> Self {
         let mut kept: Vec<String> = SYSTEM.iter().map(|name| (*name).to_owned()).collect();
@@ -159,10 +149,8 @@ impl Install {
             .collect();
         Self {
             folder,
-            roots: Some(Roots {
-                kept,
-                moved: RefCell::new(moved),
-            }),
+            kept,
+            moved: RefCell::new(moved),
         }
     }
     pub fn folder(&self) -> &Path {
@@ -170,9 +158,7 @@ impl Install {
     }
     /// The root folder of drive C: named `first` lies in the chosen folder.
     pub fn holds_root(&self, first: &str) -> bool {
-        self.roots
-            .as_ref()
-            .is_some_and(|roots| roots.moved.borrow().iter().any(|moved| names(first, moved)))
+        self.moved.borrow().iter().any(|moved| names(first, moved))
     }
     /// The host path of `C:\{first}\{tail}` when this folder holds it. A
     /// new root folder is recorded before it is made; a name the folder holds
@@ -181,8 +167,7 @@ impl Install {
         if names(first, "Program Files") {
             return Some(self.folder.join(tail));
         }
-        let roots = self.roots.as_ref()?;
-        if first.is_empty() || roots.kept.iter().any(|kept| names(first, kept)) {
+        if first.is_empty() || self.kept.iter().any(|kept| names(first, kept)) {
             return None;
         }
         if !self.holds_root(first) {
@@ -199,7 +184,7 @@ impl Install {
             if taken {
                 return None;
             }
-            let mut moved = roots.moved.borrow_mut();
+            let mut moved = self.moved.borrow_mut();
             moved.push(first.to_owned());
             std::fs::create_dir_all(&self.folder)
                 .and_then(|()| std::fs::write(self.folder.join(RECORD), moved.join("\n") + "\n"))
@@ -229,6 +214,7 @@ pub struct Mounts(Rc<Namespace>);
 struct Namespace {
     registered: Cell<bool>,
     install: Option<Install>,
+    game: Option<GameDrive>,
     root: Option<PathBuf>,
     /// A drive's medium changes in place (WINE-SES-13); open files keep theirs.
     volumes: RefCell<BTreeMap<char, Rc<Mounted>>>,
@@ -236,6 +222,11 @@ struct Namespace {
     removed: RefCell<Vec<(char, PathBuf)>>,
     identities: RefCell<HashMap<(u64, u64), Rc<Identity>>>,
     replaced: Vec<Replaced>,
+}
+struct GameDrive {
+    letter: char,
+    root: PathBuf,
+    folder: PathBuf,
 }
 /// A host file the guest sees in place of another (NT-FILE-5).
 struct Replaced {
@@ -276,6 +267,7 @@ impl Mounts {
         Self(Rc::new(Namespace {
             registered: Cell::new(false),
             install,
+            game: None,
             root,
             volumes: RefCell::new(BTreeMap::new()),
             removed: RefCell::new(Vec::new()),
@@ -286,6 +278,19 @@ impl Mounts {
     /// Publish this namespace once, shared by wineboot, the game and its children.
     pub(crate) fn begin_registration(&self) -> bool {
         !self.0.registered.replace(true)
+    }
+    /// Expose the game below an isolated drive root (WINE-SES-1). Only the
+    /// directory entry lives here. File opens use the original directory so
+    /// the write journal still names the files after the session ends.
+    pub fn attach_game(&mut self, letter: char, root: &Path, game: &Path) -> io::Result<()> {
+        let ns = Rc::get_mut(&mut self.0).expect("mounts precede process startup");
+        std::fs::create_dir_all(root.join("Games"))?;
+        ns.game = Some(GameDrive {
+            letter,
+            root: root.to_owned(),
+            folder: game.canonicalize()?,
+        });
+        Ok(())
     }
     /// Called before the namespace is shared with any process.
     pub fn attach(
@@ -382,6 +387,16 @@ impl Mounts {
             return None;
         }
         let letter = drive.as_bytes()[0].to_ascii_uppercase() as char;
+        if let Some(game) = &self.0.game
+            && letter == game.letter
+        {
+            let rest = rest.strip_prefix('\\').unwrap_or(rest);
+            let (first, tail) = rest.split_once('\\').unwrap_or((rest, ""));
+            if first.eq_ignore_ascii_case("Games") {
+                return Some(path::lookup_under(game.folder.clone(), tail, false));
+            }
+            return Some(path::lookup_under(game.root.clone(), rest, false));
+        }
         if letter == 'C'
             && let Some(install) = &self.0.install
         {
@@ -504,11 +519,17 @@ impl Mounts {
         Ok(())
     }
     pub fn read_only(&self, host: &Path) -> bool {
+        // Never acknowledge writes to the temporary parent of Games.
         self.0
-            .volumes
-            .borrow()
-            .values()
-            .any(|mount| host.starts_with(&mount.root))
+            .game
+            .as_ref()
+            .is_some_and(|game| host.starts_with(&game.root))
+            || self
+                .0
+                .volumes
+                .borrow()
+                .values()
+                .any(|mount| host.starts_with(&mount.root))
             || self
                 .0
                 .removed
@@ -516,21 +537,25 @@ impl Mounts {
                 .iter()
                 .any(|(_, root)| host.starts_with(root))
     }
-    pub fn nt_name(&self, host: &Path) -> Option<String> {
+    pub fn nt_name(&self, devices: &Path, host: &Path) -> String {
+        let host = self.original(host);
         if let Some(install) = self.0.install.as_ref()
             && let Some(dos) = install.dos(host)
         {
-            return Some(format!(r"\??\{dos}"));
+            return format!(r"\??\{dos}");
         }
-        let resolved = host.canonicalize().unwrap_or_else(|_| {
-            match (
-                host.parent().and_then(|parent| parent.canonicalize().ok()),
-                host.file_name(),
-            ) {
-                (Some(parent), Some(name)) => parent.join(name),
-                _ => host.to_owned(),
-            }
-        });
+        let resolved = path::resolve(host);
+        if let Some(name) = self.disc_name(&resolved) {
+            return name;
+        }
+        let game = self
+            .0
+            .game
+            .as_ref()
+            .map(|game| (game.letter, game.folder.as_path()));
+        path::drive_name(devices, &resolved, game)
+    }
+    fn disc_name(&self, resolved: &Path) -> Option<String> {
         let format_drive = |letter: char, root: &Path| -> Option<String> {
             let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
             let rel = resolved.strip_prefix(&root).ok()?;
@@ -728,11 +753,6 @@ mod tests {
             Some(r"C:\Program Files\Vendor\game.exe")
         );
         assert_eq!(later.dos(&folder).as_deref(), Some(r"C:\Program Files"));
-        // A bundled program's folder is Program Files alone.
-        assert_eq!(
-            Install::program(folder.clone()).host("Studio", "a.txt"),
-            None
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -863,28 +883,21 @@ mod tests {
         // against a pre-swap CurrentDirectory handle reach the new disc in D:,
         // and open handles on the old disc keep their DOS path instead of unix.
         assert_eq!(
-            mounts.nt_name(&mount_root).as_deref(),
-            Some(r"\??\D:\") // privacy: allow authored guest path
+            mounts.nt_name(&root, &mount_root),
+            r"\??\D:\" // privacy: allow authored guest path
         );
         assert_eq!(
-            mounts
-                .nt_name(&mount_root.join("disc1_0000.dat"))
-                .as_deref(),
-            Some(r"\??\D:\disc1_0000.dat") // privacy: allow authored guest path
+            mounts.nt_name(&root, &mount_root.join("disc1_0000.dat")),
+            r"\??\D:\disc1_0000.dat" // privacy: allow authored guest path
         );
         assert_eq!(
-            mounts
-                .nt_name(&disc2_root.join("disc2_0000.dat"))
-                .as_deref(),
-            Some(r"\??\D:\disc2_0000.dat") // privacy: allow authored guest path
+            mounts.nt_name(&root, &disc2_root.join("disc2_0000.dat")),
+            r"\??\D:\disc2_0000.dat" // privacy: allow authored guest path
         );
-        let relative_from_old_cwd: Vec<u16> = format!(
-            "{}{}",
-            mounts.nt_name(&mount_root).unwrap(),
-            "disc2_0000.dat"
-        )
-        .encode_utf16()
-        .collect();
+        let relative_from_old_cwd: Vec<u16> =
+            format!("{}{}", mounts.nt_name(&root, &mount_root), "disc2_0000.dat")
+                .encode_utf16()
+                .collect();
         assert_eq!(
             mounts.lookup(&root, &relative_from_old_cwd),
             Some(Ok(Lookup::Found(disc2_root.join("disc2_0000.dat"))))

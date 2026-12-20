@@ -282,10 +282,36 @@ impl Constants {
         self.fingerprint.set(Some(key));
         true
     }
-    pub(super) fn key(&self, usage: adv_device::constants::ConstantUsage) -> u128 {
-        self.capture(usage, &[], false).as_ref().unwrap().key
+    pub(super) fn key(
+        &self,
+        usage: adv_device::constants::ConstantUsage,
+        extra: &[(usize, [u32; 4])],
+    ) -> u128 {
+        self.capture(usage, extra, false).as_ref().unwrap().key
     }
 }
+
+/// Legacy pixel shaders read selected bump registers through their constant
+/// block. Draw reuse and the GPU snapshot must see exactly the same words.
+pub(super) fn bump_constants(
+    fixed: &fixed::Fixed,
+    usage: adv_device::constants::ConstantUsage,
+) -> smallvec::SmallVec<[(usize, [u32; 4]); 2]> {
+    let mut extra = smallvec::SmallVec::new();
+    let mask = usage.registers[4] >> 32;
+    if mask != 0 {
+        for (n, stage) in fixed.stage_slots.iter().enumerate() {
+            if mask & (1 << n) != 0 {
+                extra.push((288 + n, [7, 8, 9, 10].map(|k| stage[&k])));
+            }
+            if mask & (1 << (8 + n)) != 0 {
+                extra.push((296 + n, [stage[&22], stage[&23], 0, 0]));
+            }
+        }
+    }
+    extra
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Bindings {
     pub vertex: Option<Id>,

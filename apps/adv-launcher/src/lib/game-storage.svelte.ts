@@ -27,6 +27,7 @@ export interface StorageSummary {
   cacheBytes: number;
   /** Every game's screenshots (screenshot.rs). */
   screenshotsBytes: number;
+  coverBytes: number;
 }
 
 /** One game's screenshot folder; storage lists only folders that hold one. */
@@ -73,6 +74,20 @@ const MB = 1_048_576;
 const GB = 1_073_741_824;
 
 class GameStorage {
+  orphanCoverBytes = $state(preview ? 262144 : 0);
+
+  async measureUnusedCovers() {
+    this.orphanCoverBytes = await call("cover_orphans", { remove: false }, this.orphanCoverBytes);
+  }
+
+  async cleanUnusedCovers() {
+    const freed = await call("cover_orphans", { remove: true }, this.orphanCoverBytes);
+    if (preview && this.summary) {
+      this.summary.coverBytes = Math.max(0, this.summary.coverBytes - freed);
+      this.orphanCoverBytes = 0;
+    }
+    await Promise.all([this.measureUnusedCovers(), this.refreshSummary()]);
+  }
   folders = $state<GameCopy[]>(preview ? [
     { id: "star-island", directory: `${PREVIEW_IMPORTS}/star-island`, name: "Star Island", bytes: 3.4 * GB },
     { id: "rainy-bookshop", directory: `${PREVIEW_IMPORTS}/rainy-bookshop`, name: "Rainy Bookshop", bytes: 2.1 * GB },
@@ -89,6 +104,7 @@ class GameStorage {
     envBytes: 248 * MB,
     cacheBytes: 148 * MB,
     screenshotsBytes: 36 * MB,
+    coverBytes: 6 * MB,
   } : null);
 
   screenshots = $state<ScreenshotFolder[]>(preview ? [

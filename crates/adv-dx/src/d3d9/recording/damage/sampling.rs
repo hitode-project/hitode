@@ -28,26 +28,22 @@ pub(in crate::d3d9::recording) fn prepare(
             region,
             filter,
             ..
-        } if reads.len() == 1 => Mapping::new(
-            [
-                f64::from(rectangle.w) / f64::from(region.w),
-                f64::from(rectangle.h) / f64::from(region.h),
-            ],
-            [
-                f64::from(rectangle.x)
-                    - f64::from(region.x) * f64::from(rectangle.w) / f64::from(region.w),
-                f64::from(rectangle.y)
-                    - f64::from(region.y) * f64::from(rectangle.h) / f64::from(region.h),
-            ],
-            if *filter == Filter::Linear { 0.5 } else { 0. },
-            full(source),
-        )
-        .map(|mapping| {
-            smallvec::smallvec![Read {
-                source: reads[0],
-                mapping,
-            }]
-        }),
+        } if reads.len() == 1 => {
+            let (scale, offset) = adv_device::gpu::BlitMapping::between(*rectangle, *region)
+                .sampling(*filter, [source.width(), source.height()]);
+            Mapping::new(
+                scale,
+                offset,
+                if *filter == Filter::Linear { 0.5 } else { 0. },
+                full(source),
+            )
+            .map(|mapping| {
+                smallvec::smallvec![Read {
+                    source: reads[0],
+                    mapping,
+                }]
+            })
+        }
         Operation::Draw(draw) => draw_reads(env, device, draw)
             .inspect_err(|why| super::super::trace::unmapped(why))
             .ok(),

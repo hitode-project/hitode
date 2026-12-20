@@ -581,17 +581,10 @@ fn map(r: Rect, from: (u32, u32), to: (u32, u32)) -> Rect {
     }
 }
 fn tile_size(caps: &CompositorCaps) -> (u32, u32) {
-    fn aligned(n: u32) -> u32 {
-        if n == 0 {
-            return 16;
-        }
-        let (mut a, mut b) = (16, n);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        16 / a * n
-    }
-    (aligned(caps.tile.0), aligned(caps.tile.1))
+    (
+        adv_gpu::region::lcm(16, caps.tile.0),
+        adv_gpu::region::lcm(16, caps.tile.1),
+    )
 }
 /// The region covering exactly `rects`.
 fn covering(size: (u32, u32), rects: &[Rect]) -> Region {
@@ -614,36 +607,18 @@ fn tiles(
     let mut cover = Region::empty(target);
     for r in damage.rects() {
         let r = Rect::from(r);
-        cover.add(
-            {
-                let x = r.x.saturating_sub(reach);
-                let y = r.y.saturating_sub(reach);
-                let r = Rect {
-                    x,
-                    y,
-                    w: end_x(r).saturating_add(reach).min(canvas.0) - x,
-                    h: end_y(r).saturating_add(reach).min(canvas.1) - y,
-                };
-                let r = rotate(map(r, canvas, output), output, rotation);
-                let x = r.x / size.0 * size.0;
-                let y = r.y / size.1 * size.1;
-                Rect {
-                    x,
-                    y,
-                    w: end_x(r)
-                        .div_ceil(size.0)
-                        .saturating_mul(size.0)
-                        .min(target.0)
-                        - x,
-                    h: end_y(r)
-                        .div_ceil(size.1)
-                        .saturating_mul(size.1)
-                        .min(target.1)
-                        - y,
-                }
-            }
-            .into(),
-        );
+        cover.add({
+            let x = r.x.saturating_sub(reach);
+            let y = r.y.saturating_sub(reach);
+            let r = Rect {
+                x,
+                y,
+                w: end_x(r).saturating_add(reach).min(canvas.0) - x,
+                h: end_y(r).saturating_add(reach).min(canvas.1) - y,
+            };
+            let r = rotate(map(r, canvas, output), output, rotation);
+            adv_gpu::region::align_rect(r.into(), size, target)
+        });
     }
     const MAX_TILES: usize = 64;
     let mut parts = Vec::new();

@@ -25,6 +25,28 @@
     -webkit-backdrop-filter: blur(12px);
     display: flex;
   }
+  :global([data-panels="cards"]) footer {
+    bottom: max(12px, var(--safe-bottom));
+    left: calc(16px + var(--safe-left));
+    right: calc(16px + var(--safe-right));
+    padding: 7px;
+    gap: 10px;
+    z-index: 2;
+    align-items: stretch;
+    background: var(--panel);
+    border-radius: 99px;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: var(--shadow);
+  }
+  :global([data-panels="cards"]) footer :global(button) {
+    height: auto;
+    min-height: 52px;
+    padding: 8px 15px;
+    border-radius: 99px;
+    text-align: center;
+  }
+  :global([data-panels="cards"]) footer :global(.primary:not(:disabled)) { box-shadow: var(--button-shadow); }
   footer :global(.primary) {
     flex: 1;
     height: 48px;
@@ -34,7 +56,7 @@
   }
   /* The board dims the disabled button rather than greying it. */
   footer :global(.primary:disabled) {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
     opacity: 0.45;
   }

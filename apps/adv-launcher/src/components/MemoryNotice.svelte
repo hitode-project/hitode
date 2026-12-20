@@ -4,7 +4,7 @@
   import { inTauri } from "../lib/bridge";
   import { jit } from "../lib/jit.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { portal } from "../lib/portal";
+  import Portal from "./Portal.svelte";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
 
   /** The guide's answer, which tells both installations apart in full. */
@@ -26,7 +26,8 @@
 </script>
 
 <!-- iOS, once: installations from before IOS-MEM-4 lack the memory extension. -->
-<div class="backdrop" use:portal>
+<Portal>
+  <div class="backdrop">
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={close}></button>
   <div
     class="dialog"
@@ -56,6 +57,7 @@
     </div>
   </div>
 </div>
+</Portal>
 
 <style>
   .backdrop {

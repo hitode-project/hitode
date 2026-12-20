@@ -1,7 +1,61 @@
+<script module lang="ts">
+  // Reuse the ratio measured by a sticker before a detail image loads.
+  // A replacement URL invalidates it without retaining old image elements.
+  const aspects = new WeakMap<object, { url: string; ratio: number }>();
+
+  // Spread grid-tile hue sampling across frames so an initial burst of cover
+  // loads never blocks painting with dozens of synchronous canvas readbacks.
+  const hueQueue: (() => void)[] = [];
+  let hueFrame = 0;
+  function scheduleHue(task: () => void) {
+    hueQueue.push(task);
+    if (hueFrame) return;
+    hueFrame = requestAnimationFrame(function drain() {
+      hueFrame = 0;
+      const deadline = performance.now() + 4;
+      while (hueQueue.length && performance.now() < deadline) hueQueue.shift()!();
+      if (hueQueue.length) hueFrame = requestAnimationFrame(drain);
+    });
+  }
+
+  // Share one observer across windowed covers so far-offscreen tiles release
+  // decoded RGBA bitmaps while keeping a generous scroll buffer pre-mounted.
+  const windowCallbacks = new WeakMap<Element, (visible: boolean) => void>();
+  const windowObservers = new Map<string, IntersectionObserver>();
+  function observeWindow(node: Element, onChange: (visible: boolean) => void): () => void {
+    if (typeof IntersectionObserver === "undefined") {
+      onChange(true);
+      return () => {};
+    }
+    const margin = document.documentElement.dataset.device === "phone" ? "900px 600px" : "2400px 800px";
+    let observer = windowObservers.get(margin);
+    if (!observer) {
+      observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            windowCallbacks.get(entry.target)?.(entry.isIntersecting);
+          }
+        },
+        { rootMargin: margin },
+      );
+      windowObservers.set(margin, observer);
+    }
+    windowCallbacks.set(node, onChange);
+    observer.observe(node);
+    return () => {
+      observer.unobserve(node);
+      windowCallbacks.delete(node);
+    };
+  }
+</script>
+
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { untrack } from "svelte";
+  import { fade } from "svelte/transition";
+  import { coverHue, peekCoverHue } from "../lib/cover-hue";
   import { library } from "../lib/library.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
 
   interface Props {
@@ -9,23 +63,148 @@
     /** Extra content over the art (badges, reveal buttons). */
     children?: Snippet<[{ hidden: boolean }]>;
     style?: string;
+    measure?: (url: string, ratio: number) => void;
+    hero?: boolean;
+    lazy?: boolean;
+    /** Unmount far-offscreen `<img>` elements to release decoded cover bitmaps. */
+    windowed?: boolean;
+    onart?: ((image: HTMLImageElement | undefined) => void) | undefined;
+    blend?: boolean;
+    ontint?: ((hue: number | undefined) => void) | undefined;
   }
 
-  let { game, children, style = "" }: Props = $props();
+  let {
+    game, children, style = "", measure, ontint, onart,
+    hero = false, blend = false, lazy = false, windowed = false,
+  }: Props = $props();
+
+  let host = $state<HTMLElement>();
+  let inWindow = $state(untrack(() => !windowed || !lazy));
+  $effect(() => {
+    if (!windowed || !host) {
+      inWindow = true;
+      return;
+    }
+    return observeWindow(host, (visible) => {
+      inWindow = visible;
+    });
+  });
+
+  // Retain only lightweight metadata unless the caller needs the live image element.
+  let loaded = $state.raw<{ url: string; ratio: number; image?: HTMLImageElement }>();
+  // Hold the old dimensions until the incoming image has a natural size.
+  const ratio = $derived.by(() => {
+    if (loaded && loaded.url === game.coverUrl) return loaded.ratio;
+    const known = aspects.get(game);
+    if (known && known.url === game.coverUrl) return known.ratio;
+    return blend && game.coverUrl && loaded ? loaded.ratio : 5 / 7;
+  });
 
   /** Adult covers stay blurred until revealed in the detail panel. */
   const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
+
+  let deferredHue = $state.raw<{ url: string; value: number | undefined }>();
+  let pendingHueImage: { url: string; image: HTMLImageElement } | undefined;
+  const cachedTint = $derived.by(() => {
+    if (!ontint || hidden || !loaded || loaded.url !== game.coverUrl || !loaded.image) {
+      return { hit: false, hue: undefined as number | undefined };
+    }
+    return peekCoverHue(loaded.image, game);
+  });
+  $effect(() => {
+    const ready = loaded;
+    const url = game.coverUrl;
+    const needsTileHue = !ontint && !!measure && appearance.floatingLibrary;
+    const needsDetailHue = !!ontint && !cachedTint.hit;
+    if (hidden || !ready || ready.url !== url || (!needsTileHue && !needsDetailHue)) {
+      deferredHue = undefined;
+      return;
+    }
+    if (deferredHue && deferredHue.url === url) return;
+    const img = pendingHueImage?.url === url ? pendingHueImage.image : ready.image;
+    if (!img) return;
+    let canceled = false;
+    scheduleHue(() => {
+      if (canceled || ready.url !== game.coverUrl) return;
+      deferredHue = { url: ready.url, value: coverHue(img, game) };
+      if (pendingHueImage?.image === img) pendingHueImage = undefined;
+    });
+    return () => { canceled = true; };
+  });
+  const hue = $derived(
+    ontint
+      ? (cachedTint.hit ? cachedTint.hue : deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined)
+      : (deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined),
+  );
+  $effect(() => {
+    const value = hue;
+    untrack(() => ontint?.(value));
+  });
+  $effect(() => {
+    const next = !game.coverUrl || hidden ? undefined : loaded?.url === game.coverUrl ? loaded.image : null;
+    if (next !== null) untrack(() => onart?.(next));
+  });
 </script>
 
-<div class="cv" class:gone={game.offline === "missing"} class:unplugged={game.offline === "disk"} {style}>
+{#snippet photo(url: string)}
+  <img
+    loading={lazy ? "lazy" : "eager"} decoding="async" src={url} alt="" draggable="false"
+    onload={(event) => {
+      const img = event.currentTarget;
+      if (!(img instanceof HTMLImageElement) || !img.naturalHeight || url !== game.coverUrl) return;
+      const aspect = img.naturalWidth / img.naturalHeight;
+      if (measure || hero) aspects.set(game, { url, ratio: aspect });
+      if (ontint || onart) {
+        loaded = { url, ratio: aspect, image: img };
+      } else if (hero || measure) {
+        if (measure && appearance.floatingLibrary && !hidden) pendingHueImage = { url, image: img };
+        loaded = { url, ratio: aspect };
+      }
+      measure?.(url, aspect);
+    }}
+    onerror={(event) => {
+      if (event.currentTarget instanceof HTMLImageElement) event.currentTarget.hidden = true;
+      if (url !== game.coverUrl) return;
+      if (blend || onart) loaded = undefined;
+      pendingHueImage = undefined;
+      onart?.(undefined);
+      measure?.(url, 0);
+    }}
+  />
+{/snippet}
+
+<div
+  bind:this={host}
+  class="cv"
+  class:hero
+  class:tile={!!measure}
+  style:--cover-hue={hue}
+  style:--ratio={hero ? ratio : undefined}
+  class:gone={prefs.dimOfflineCards && game.offline === "missing"}
+  class:unplugged={prefs.dimOfflineCards && game.offline === "disk"}
+  {style}
+>
   <div
     class="art {game.cover}"
     class:placeholder={!game.coverUrl}
-    style:background-size="cover"
-    style:background-position="center"
-    style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined}
     class:blur={hidden}
-  ></div>
+  >
+    {#if game.coverUrl && inWindow}
+      {@const url = game.coverUrl}
+      {#if blend && !hidden}
+        <!-- A new key even on A → B → A: resuming an outgoing image would
+             skip its load event and leave B's dimensions on A. -->
+        {@const frame = { url }}
+        {#key frame}
+          <div class="frame" out:fade={{ duration: 210 }}>
+            {@render photo(frame.url)}
+          </div>
+        {/key}
+      {:else}
+        {#key url}{@render photo(url)}{/key}
+      {/if}
+    {/if}
+  </div>
   {@render children?.({ hidden })}
 </div>
 
@@ -35,12 +214,51 @@
     aspect-ratio: 5 / 7;
     border-radius: 6px;
     overflow: hidden;
+    contain: layout style paint;
     box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.06);
-    transition: transform 0.18s ease, box-shadow 0.18s ease;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
+  .tile {
+    height: var(--cover-height);
+    aspect-ratio: auto;
+    border-radius: var(--cover-radius);
+    flex: none;
+    box-shadow: var(--shadow, 0 0 0 1px var(--line), 0 3px 7px rgba(0, 0, 0, 0.1));
+  }
+  :global([data-layout="floating"]) .cv:is(.tile, .hero) {
+    --art-shadow: oklch(.46 .12 var(--cover-hue, var(--hue)) / .38);
+    box-shadow: 0 2px 4px var(--line), 0 16px 24px -12px var(--art-shadow);
+  }
+  :global([data-layout="floating"]) .cv.hero {
+    border-radius: 24px;
+    box-shadow: 0 0 0 5px var(--panel), 0 25px 42px -10px var(--art-shadow);
+  }
+  .hero {
+    align-self: center;
+    width: min(100%, calc(var(--hero-height, 320px) * var(--ratio)));
+    aspect-ratio: var(--ratio);
+    flex: none;
+    border-radius: 14px;
+    box-shadow: var(--shadow, 0 14px 30px rgba(0, 0, 0, .18));
+  }
+  img {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center;
+    pointer-events: none;
+  }
+  .hero img { object-fit: contain; }
+  .frame { position: absolute; inset: 0; pointer-events: none; }
+  /* The outgoing frame fades over the new one. The box ends at the image's
+     natural ratio, so only the intermediate frames need to crop. */
+  .frame:not(:last-child) { z-index: 1; }
+  .hero .frame img { object-fit: cover; }
   .art {
     position: absolute;
     inset: 0;
+    transition: filter 0.25s ease, transform 0.25s ease, opacity 0.2s ease;
   }
   .art.placeholder::after {
     content: "";
@@ -62,5 +280,8 @@
   }
   .unplugged .art {
     opacity: 0.72;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cv, .art { transition: none; }
   }
 </style>

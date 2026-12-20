@@ -1,6 +1,6 @@
 import { flushSync, tick } from "svelte";
 import { inTauri } from "./bridge";
-import { device } from "./device.svelte";
+import { claimMotion, device } from "./device.svelte";
 import type { LibraryFilter } from "./types";
 
 /** Which screen edge triggered a mobile swipe-back gesture, when known. */
@@ -14,6 +14,8 @@ export type Route =
   | { name: "scan" }
   | { name: "install"; gameId?: string }
   | { name: "settings" }
+  | { name: "appearance" }
+  | { name: "covers" }
   | { name: "gamepad" }
   | { name: "radial" }
   | { name: "subtitles" }
@@ -32,7 +34,7 @@ export type Route =
 
 const HOME: Route = { name: "library", filter: "all" };
 const FILTERS = ["all", "recent", "favorite", "unstarted"];
-const PLAIN = ["stats", "import", "scan", "settings", "gamepad", "radial", "subtitles", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
+const PLAIN = ["stats", "import", "scan", "settings", "appearance", "covers", "gamepad", "radial", "subtitles", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
 const PER_GAME = ["game-settings", "game-saves", "game-run", "game-files", "report", "launch", "game", "install"];
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */
@@ -107,6 +109,7 @@ class Navigator {
       scrollTop: this.#readScroll(),
       focusKey: this.#focusHooks?.capture() ?? null,
     });
+    if (this.#history.length > 50) this.#history.shift();
     this.#show(route, route.name === this.#target.name ? "fade" : "forward");
     this.#sync();
   }
@@ -145,15 +148,20 @@ class Navigator {
     this.#pendingScroll = restoreScrollTop ?? null;
     this.#pendingFocus = restoreFocusKey ?? null;
     this.#stopScrollRestore();
-    if (typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
+    // A document snapshot blocks further taps while the filter capsule slides.
+    // The floating library animates its own results instead.
+    const filtering = from.name === "library" && to.name === "library" &&
+      typeof document !== "undefined" && document.documentElement.dataset.layout !== "split";
+    if (filtering || typeof document === "undefined" || !document.startViewTransition || from.name === "game" || to.name === "game") {
       this.#commit();
       return;
     }
-    document.documentElement.dataset.motion = motion;
+    const releaseMotion = claimMotion(motion);
     // Changes asked for before the old screen is captured land together.
-    document.startViewTransition(() => {
+    const transition = document.startViewTransition(() => {
       this.#commit();
     });
+    void transition?.finished.then(releaseMotion, releaseMotion);
   }
 
   #commit(): void {
@@ -196,9 +204,11 @@ class Navigator {
     // Pages that populate their list asynchronously (e.g. SaveStorage / GameStorage)
     // grow after mount; retry until the target offset is reachable or the user scrolls.
     let done = false;
+    let roFrame = 0;
     const stop = () => {
       if (done) return;
       done = true;
+      if (roFrame) cancelAnimationFrame(roFrame);
       mo.disconnect();
       ro?.disconnect();
       clearTimeout(timer);
@@ -216,7 +226,18 @@ class Navigator {
     mo.observe(el, { childList: true, subtree: true });
     let ro: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(apply);
+      ro = new ResizeObserver(() => {
+        if (done) return;
+        if (typeof requestAnimationFrame === "undefined") {
+          apply();
+          return;
+        }
+        if (roFrame) cancelAnimationFrame(roFrame);
+        roFrame = requestAnimationFrame(() => {
+          roFrame = 0;
+          apply();
+        });
+      });
       ro.observe(el);
       if (el.firstElementChild) ro.observe(el.firstElementChild);
     }

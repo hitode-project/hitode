@@ -1,9 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import Cover from "../components/Cover.svelte";
-  import Icon from "../components/Icon.svelte";
-  import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
-  import { device } from "../lib/device.svelte";
+  import Subpage from "../components/Subpage.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -152,171 +150,154 @@
   }
 </script>
 
-{#if device.phone}<PhoneSettingsHeader />{/if}
-<main class="scroll wrap">
-  <div class="page">
-    {#if !device.phone}
-      <button class="quiet back" onclick={() => { if (!nav.requestBack()) nav.back(); }}>
-        <Icon name="chevron-left" size={15} />
-        {t("返回")}
-      </button>
-    {/if}
+<Subpage title={t("管理存档")} grouped summary={loading ? "" : storageSize(saveOverview.totalBytes)}>
+  {#if error}<p class="alert" role="alert">{error}</p>{/if}
+  {#if status}<p class="status" role="status">{status}</p>{/if}
+  {#if pendingConfirm}
+    <div class="notice tx-row" role="alertdialog">
+      <div class="tx-info"><strong>{pendingConfirm.text}</strong></div>
+      <div class="tx-acts">
+        <button class="primary sm destructive-button" disabled={busy} onclick={() => void confirmPending()}>
+          {pendingConfirm.label}
+        </button>
+        <button class="quiet sm" onclick={() => (pendingConfirm = null)}>{t("取消")}</button>
+      </div>
+    </div>
+  {/if}
 
-    <div class="head">
-      <h1>{t("管理存档")}</h1>
-      {#if !loading}
-        <span class="sub tabular">{storageSize(saveOverview.totalBytes)}</span>
-      {/if}
+  {#if pendingTxs.length}
+    <div class="tx-list">
+      {#each pendingTxs as tx (tx.txId)}
+        <div class="notice tx-row" role="alert">
+          <div class="tx-info">
+            <strong>{gameTitle(tx.gameId)}</strong>
+            <span>{t("上次存档切换未完成")}</span>
+          </div>
+          <div class="tx-acts">
+            <button class="primary sm" disabled={busy} onclick={() => void recoverTx(tx.gameId, "rollback")}>
+              {t("回滚原存档")}
+            </button>
+            <button class="quiet sm" disabled={busy} onclick={() => void recoverTx(tx.gameId, "retry")}>
+              {t("继续完成")}
+            </button>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if loading}
+    <p class="sub">{t("正在处理…")}</p>
+  {:else}
+    <div class="toolbar">
+      <label class="sel-all">
+        <input
+          type="checkbox"
+          checked={allSelected}
+          disabled={saveOverview.games.length === 0}
+          onchange={(e) => toggleAll(e.currentTarget.checked)}
+        />
+        <span>{selectedIds.length ? t("已选 {0} 项", selectedIds.length) : t("全选")}</span>
+      </label>
+      <div class="batch-acts">
+        <button class="secondary sm" disabled={busy || !selectedIds.length} onclick={() => void batchBackup()}>
+          {t("批量备份")}
+        </button>
+        <button class="primary sm" disabled={busy || !selectedIds.length} onclick={() => void batchExport(false)}>
+          {t("批量导出…")}
+        </button>
+        <button class="quiet sm" disabled={busy} onclick={() => pruneAll()}>
+          {t("清理旧备份")}
+        </button>
+      </div>
     </div>
 
-    {#if error}<p class="alert" role="alert">{error}</p>{/if}
-    {#if status}<p class="status" role="status">{status}</p>{/if}
-    {#if pendingConfirm}
-      <div class="notice tx-row" role="alertdialog">
-        <div class="tx-info"><strong>{pendingConfirm.text}</strong></div>
-        <div class="tx-acts">
-          <button class="primary sm destructive-button" disabled={busy} onclick={() => void confirmPending()}>
-            {pendingConfirm.label}
-          </button>
-          <button class="quiet sm" onclick={() => (pendingConfirm = null)}>{t("取消")}</button>
-        </div>
-      </div>
-    {/if}
-
-    {#if pendingTxs.length}
-      <div class="tx-list">
-        {#each pendingTxs as tx (tx.txId)}
-          <div class="notice tx-row" role="alert">
-            <div class="tx-info">
-              <strong>{gameTitle(tx.gameId)}</strong>
-              <span>{t("上次存档切换未完成")}</span>
-            </div>
-            <div class="tx-acts">
-              <button class="primary sm" disabled={busy} onclick={() => void recoverTx(tx.gameId, "rollback")}>
-                {t("回滚原存档")}
-              </button>
-              <button class="quiet sm" disabled={busy} onclick={() => void recoverTx(tx.gameId, "retry")}>
-                {t("继续完成")}
-              </button>
-            </div>
+    <section class="sec full-width">
+      <div class="rows item-grid">
+        {#each saveOverview.games as row (row.gameId)}
+          {@const game = library.get(row.gameId)}
+          <div class="row">
+            <label class="pick">
+              <input
+                type="checkbox"
+                checked={!!selected[row.gameId]}
+                onchange={(e) => {
+                  selected = { ...selected, [row.gameId]: e.currentTarget.checked };
+                }}
+              />
+              {#if game}
+                <Cover {game} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
+              {/if}
+              <div class="info">
+                <div class="title ellipsis" lang="ja">{game?.title ?? row.gameId}</div>
+                <div class="sub tabular">
+                  {t("{0} 个存档集 · {1} 份备份", row.setCount, row.backupCount)}{#if row.bytes > 0} · {storageSize(row.bytes)}{/if}
+                </div>
+              </div>
+            </label>
+            <button
+              class="quiet sm"
+              onclick={() => nav.go({ name: "game-saves", gameId: row.gameId })}
+            >
+              {t("打开")}
+            </button>
           </div>
         {/each}
       </div>
-    {/if}
+    </section>
 
-    {#if loading}
-      <p class="sub">{t("正在处理…")}</p>
-    {:else}
-      <div class="toolbar">
-        <label class="sel-all">
-          <input
-            type="checkbox"
-            checked={allSelected}
-            disabled={saveOverview.games.length === 0}
-            onchange={(e) => toggleAll(e.currentTarget.checked)}
-          />
-          <span>{selectedIds.length ? t("已选 {0} 项", selectedIds.length) : t("全选")}</span>
-        </label>
-        <div class="batch-acts">
-          <button class="secondary sm" disabled={busy || !selectedIds.length} onclick={() => void batchBackup()}>
-            {t("批量备份")}
-          </button>
-          <button class="primary sm" disabled={busy || !selectedIds.length} onclick={() => void batchExport(false)}>
-            {t("批量导出…")}
-          </button>
-          <button class="quiet sm" disabled={busy} onclick={() => pruneAll()}>
-            {t("清理旧备份")}
+    {#if saveOverview.orphans.length}
+      <section class="sec orphan-sec full-width">
+        <div class="sec-head">
+          <h2>{t("未关联备份")}</h2>
+          <button class="quiet sm danger-text" disabled={busy} onclick={() => deleteOrphans(null)}>
+            {t("全部删除")}
           </button>
         </div>
-      </div>
-
-      <section class="sec">
         <div class="rows">
-          {#each saveOverview.games as row (row.gameId)}
-            {@const game = library.get(row.gameId)}
+          {#each saveOverview.orphans as orphan (orphan.gameId)}
+            {@const record = library.record(orphan.gameId)}
             <div class="row">
-              <label class="pick">
-                <input
-                  type="checkbox"
-                  checked={!!selected[row.gameId]}
-                  onchange={(e) => {
-                    selected = { ...selected, [row.gameId]: e.currentTarget.checked };
-                  }}
-                />
-                {#if game}
-                  <Cover {game} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
+              <div class="orphan-lead">
+                {#if record}
+                  <Cover game={record} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
                 {/if}
                 <div class="info">
-                  <div class="title ellipsis" lang="ja">{game?.title ?? row.gameId}</div>
+                  {#if record}
+                    <div class="title ellipsis" lang="ja">{record.title}</div>
+                  {:else}
+                    <div class="mono ellipsis">{orphan.gameId}</div>
+                  {/if}
                   <div class="sub tabular">
-                    {t("{0} 个存档集 · {1} 份备份", row.setCount, row.backupCount)}{#if row.bytes > 0} · {storageSize(row.bytes)}{/if}
+                    {t("{0} 个存档集 · {1} 份备份", orphan.setCount, orphan.backupCount)} · {storageSize(orphan.bytes)}
                   </div>
                 </div>
-              </label>
-              <button
-                class="quiet sm"
-                onclick={() => nav.go({ name: "game-saves", gameId: row.gameId })}
-              >
-                {t("打开")}
-              </button>
+              </div>
+              <div class="row-acts">
+                {#if record}
+                  <button
+                    class="quiet sm"
+                    disabled={busy || library.relocating !== null}
+                    onclick={() => void reimportOrphan(orphan.gameId)}
+                  >
+                    {t("重新导入…")}
+                  </button>
+                {/if}
+                <button
+                  class="quiet sm danger-text"
+                  disabled={busy}
+                  onclick={() => deleteOrphans(orphan.gameId)}
+                >
+                  {t("删除")}
+                </button>
+              </div>
             </div>
           {/each}
         </div>
       </section>
-
-      {#if saveOverview.orphans.length}
-        <section class="sec orphan-sec">
-          <div class="sec-head">
-            <h2>{t("未关联备份")}</h2>
-            <button class="quiet sm danger-text" disabled={busy} onclick={() => deleteOrphans(null)}>
-              {t("全部删除")}
-            </button>
-          </div>
-          <div class="rows">
-            {#each saveOverview.orphans as orphan (orphan.gameId)}
-              {@const record = library.record(orphan.gameId)}
-              <div class="row">
-                <div class="orphan-lead">
-                  {#if record}
-                    <Cover game={record} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
-                  {/if}
-                  <div class="info">
-                    {#if record}
-                      <div class="title ellipsis" lang="ja">{record.title}</div>
-                    {:else}
-                      <div class="mono ellipsis">{orphan.gameId}</div>
-                    {/if}
-                    <div class="sub tabular">
-                      {t("{0} 个存档集 · {1} 份备份", orphan.setCount, orphan.backupCount)} · {storageSize(orphan.bytes)}
-                    </div>
-                  </div>
-                </div>
-                <div class="row-acts">
-                  {#if record}
-                    <button
-                      class="quiet sm"
-                      disabled={busy || library.relocating !== null}
-                      onclick={() => void reimportOrphan(orphan.gameId)}
-                    >
-                      {t("重新导入…")}
-                    </button>
-                  {/if}
-                  <button
-                    class="quiet sm danger-text"
-                    disabled={busy}
-                    onclick={() => deleteOrphans(orphan.gameId)}
-                  >
-                    {t("删除")}
-                  </button>
-                </div>
-              </div>
-            {/each}
-          </div>
-        </section>
-      {/if}
     {/if}
-  </div>
-</main>
+  {/if}
+</Subpage>
 
 <style>
   .destructive-button {
@@ -324,43 +305,6 @@
   }
   :global(:root[data-theme="dark"]) .destructive-button {
     color: var(--bg);
-  }
-  .wrap {
-    flex: 1 1 0;
-    min-height: 0;
-    overflow: auto;
-  }
-  .page {
-    box-sizing: border-box;
-    max-width: 640px;
-    margin: 0 auto;
-    padding: 36px 32px calc(56px + var(--safe-bottom));
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-  }
-  :global(:root[data-device="phone"]) .page {
-    padding: 8px calc(20px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(20px + var(--safe-left));
-  }
-  .back {
-    align-self: flex-start;
-    margin: 0 0 -6px -8px;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  h1 {
-    margin: 0;
-    font-size: 26px;
-    line-height: 1.25;
-    font-weight: 600;
-    letter-spacing: -0.01em;
   }
   h2 {
     margin: 0;

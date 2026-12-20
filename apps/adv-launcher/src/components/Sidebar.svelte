@@ -1,21 +1,15 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import LibraryFilters from "./LibraryFilters.svelte";
   import Icon from "./Icon.svelte";
-  import type { IconName } from "../lib/icons";
-  import { library } from "../lib/library.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
-  import type { LibraryFilter } from "../lib/types";
-
-  const filters: { filter: LibraryFilter; label: string; icon: IconName }[] = [
-    { filter: "all", label: t("全部游戏"), icon: "grid" },
-    { filter: "recent", label: t("最近游玩"), icon: "clock" },
-    { filter: "favorite", label: t("收藏"), icon: "star" },
-    { filter: "unstarted", label: t("未开始"), icon: "unstarted" },
-  ];
-
+  const floating = $derived(appearance.floatingLibrary || appearance.gallery);
   const route = $derived(nav.route);
   const inSettings = $derived(
     route.name === "settings" ||
+    route.name === "appearance" ||
+    route.name === "covers" ||
       route.name === "game-storage" ||
       route.name === "screenshot-storage" ||
       route.name === "save-storage" ||
@@ -27,26 +21,17 @@
   );
 </script>
 
-<nav class="side" aria-label={t("分类")}>
+<nav class="side" class:floating class:nav-capsule={floating} aria-label={t("分类")}>
   <div class="drag" data-tauri-drag-region></div>
   <div class="navlabel">{t("游戏库")}</div>
-  {#each filters as f (f.filter)}
-    <button
-      class="nav"
-      class:on={route.name === "library" && route.filter === f.filter}
-      aria-current={route.name === "library" && route.filter === f.filter ? "page" : undefined}
-      onclick={() => nav.home(f.filter)}
-    >
-      <Icon name={f.icon} />
-      <span>{f.label}</span><span class="n">{library.count(f.filter)}</span>
-    </button>
-  {/each}
+  <LibraryFilters variant={floating ? "rail" : "list"} filter={route.name === "library" ? route.filter : undefined} />
   <div class="navlabel">{t("记录")}</div>
-  <button class="nav" class:on={route.name === "stats"} aria-current={route.name === "stats" ? "page" : undefined} onclick={() => nav.go({ name: "stats" })}>
-    <Icon name="chart" /><span>{t("游玩统计")}</span>
+  <div class="rail-divider" aria-hidden="true"></div>
+  <button class="nav" aria-label={t("游玩统计")} class:on={route.name === "stats"} aria-current={route.name === "stats" ? "page" : undefined} onclick={() => nav.go({ name: "stats" })}>
+    <Icon name="chart" /><span>{floating ? t("统计") : t("游玩统计")}</span>
   </button>
-  <div style="flex: 1"></div>
-  <button class="nav" class:on={inSettings} aria-current={inSettings ? "page" : undefined} onclick={() => nav.go({ name: "settings" })}>
+  <div class="spacer"></div>
+  <button class="nav" aria-label={t("设置")} class:on={inSettings} aria-current={inSettings ? "page" : undefined} onclick={() => nav.go({ name: "settings" })}>
     <Icon name="sliders" /><span>{t("设置")}</span>
   </button>
 </nav>
@@ -54,14 +39,22 @@
 <style>
   .side {
     position: relative;
-    flex: 0 0 220px;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
+  }
+  .side:not(.floating) {
+    flex: 0 0 220px;
     gap: 2px;
     padding: 44px 12px 16px;
     background: var(--side);
     border-right: 1px solid var(--line);
+  }
+  .spacer {
+    flex: 1;
+  }
+  .rail-divider {
+    display: none;
   }
   /* Room for the macOS traffic lights; the window is dragged from here. */
   .drag {
@@ -70,20 +63,47 @@
     height: 40px;
   }
   /* Touch has no traffic lights or window to drag, only the status bar. */
-  :global(:root[data-touch]) .side {
+  :global(:root[data-touch]) .side:not(.floating) {
     padding: calc(var(--safe-top) + 16px) 12px calc(var(--safe-bottom) + 16px) calc(var(--safe-left) + 12px);
   }
   /* Finger-sized rows, whichever page sits beside the sidebar. */
-  :global(:root[data-touch]) .nav {
+  :global(:root[data-touch]) .side:not(.floating) :global(.nav) {
     height: 44px;
     font-size: 15px;
   }
   :global(:root[data-touch]) .drag {
     display: none;
   }
-  @media (max-width: 760px) {
-    .side {
-      display: none;
-    }
+  .side:not(.floating) :global(.nav) { border-radius: 9px; height: 36px; }
+  /* The floating rail sits beside the scroll area over the smooth canvas, so it
+     keeps the shared glass fill and concentric radii without an idle blur pass. */
+  .side.floating {
+    align-self: center;
+    flex: 0 0 74px;
+    margin-left: calc(var(--safe-left, 0px) + 16px);
+    max-height: calc(100% - 76px);
+    overflow-y: auto;
+    scrollbar-width: none;
+    --nav-height: clamp(46px, 7.6vh, 54px);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .floating .drag, .floating .navlabel, .floating .spacer { display: none; }
+  .floating .rail-divider {
+    display: block;
+    flex: none;
+    height: 1px;
+    margin: 4px 12px;
+    background: var(--line);
+  }
+  .floating .nav { flex: none; }
+  @media (max-width: 900px) {
+    .side:not(.floating) { flex-basis: 162px; }
+  }
+  @media (max-width: 680px) {
+    .side:not(.floating) { flex-basis: 56px; padding-inline: 6px; }
+    .side:not(.floating) :global(.nav) { justify-content: center; }
+    .side:not(.floating) .navlabel, .side:not(.floating) :global(.nav span) { display: none; }
+    .side.floating { flex-basis: 68px; margin-left: 8px; }
   }
 </style>

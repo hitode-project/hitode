@@ -172,6 +172,7 @@ pub(super) fn query(raw: &ProtocolObject<dyn MTLDevice>) -> Caps {
             storage_offset_alignment: if apple { 16 } else { 256 },
             sample_counts,
             tile: if apple { (32, 32) } else { (0, 0) },
+            render_area_granularity: (1, 1),
             push_constant_bytes: 0,
             max_sampler_lod_bias: if raw.supportsFamily(MTLGPUFamily::Apple10) {
                 16.0

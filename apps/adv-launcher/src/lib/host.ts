@@ -14,6 +14,7 @@ export interface Novel {
   image: { thumbnail: string; sexual: number } | null; cover?: string | null;
 }
 export interface LibraryGame {
+  customCover?: string | null;
   vndb: Novel | null;
   id: string; title: string; folder: string; exe: string; codepage: Codepage;
   addedAt: number; lastPlayed: number | null; playSeconds: number;
@@ -26,6 +27,7 @@ export interface LibraryGame {
   programFiles?: string;
 }
 export interface PlayRecord {
+  customCover?: string | null;
   id: string; title: string; vndb: Novel | null; exe: string; codepage: Codepage;
   lastPlayed: number | null; playSeconds: number; favorite: boolean; nsfw: boolean;
   sessions: PlaySession[]; daily: Record<string, number>; archivedAt: number;

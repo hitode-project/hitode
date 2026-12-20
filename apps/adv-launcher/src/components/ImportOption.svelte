@@ -19,13 +19,32 @@
 </script>
 
 <!-- One choice of a radio group, drawn as a selectable row. -->
-<label class="opt" class:on={checked} class:disabled {style}>
+<label class="opt" class:radio={check} class:on={checked} class:disabled {style}>
   <input type="radio" {name} {checked} {disabled} onchange={onpick} />
   {@render children()}
   {#if check}<span class="chk"><Icon name="check" stroke={1.8} /></span>{/if}
 </label>
 
 <style>
+  :global([data-panels="cards"]) .radio {
+    min-height: 46px;
+    border-radius: 18px;
+    padding: 2px 14px;
+    gap: 12px;
+  }
+  :global([data-panels="cards"]) .radio.on { background: var(--control-fill); }
+  :global([data-panels="cards"]) .radio .chk { display: none; }
+  :global([data-panels="cards"]) .radio::before {
+    content: "";
+    flex: none;
+    width: 19px;
+    height: 19px;
+    box-sizing: border-box;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--fg3) 45%, transparent);
+  }
+  :global([data-panels="cards"]) .radio.on::before { border: 6px solid var(--accent); }
+  :global([data-device="phone"]) .opt { gap: 10px; padding-inline: 10px; min-height: 52px; }
   .opt.disabled {
     opacity: 0.5;
     cursor: default;

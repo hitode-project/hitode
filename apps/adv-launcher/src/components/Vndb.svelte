@@ -2,26 +2,32 @@
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
+  import CoverEditor from "./CoverEditor.svelte";
+  import { prepareCover, type CoverDraft } from "../lib/cover-art";
   import Icon from "./Icon.svelte";
   import { call, inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
-  import { MetadataSearch, metadataSources, sourceOf, workLabel, workTitles, workUrl, type MetadataSource } from "../lib/metadata.svelte";
+  import { MetadataSearch, type Candidates, metadataSources, sourceOf, workLabel, workTitles, workUrl, type MetadataSource } from "../lib/metadata.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { portal } from "../lib/portal";
+  import Portal from "./Portal.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import type { LibraryGame, Novel } from "../lib/host";
   import type { Game } from "../lib/types";
 
-  let { game, onclose }: { game: Game; onclose: () => void } = $props();
+  let { game, onclose, initial, onapplied }: { game: Game; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
+  const candidates = untrack(() => initial);
+  let editing = $state(false);
+  // Undefined keeps an existing override. Explicitly choosing the default clears it.
+  let draft = $state.raw<CoverDraft | null | undefined>();
   let searchInput = $state<HTMLInputElement>();
-  onMount(() => searchInput?.focus({ preventScroll: true }));
+  onMount(() => { if (!candidates) searchInput?.focus({ preventScroll: true }); });
 
-  let query = $state(untrack(() => game.title));
+  let query = $state(untrack(() => game.vndb?.title || game.title));
   let title = $state(untrack(() => game.title));
   let selected = $state<Novel | null>(untrack(() => game.vndb ?? null));
-  const lookup = new MetadataSearch(untrack(() => game.vndb ? sourceOf(game.vndb.id) : prefs.metadataSource));
+  const lookup = new MetadataSearch(untrack(() => game.vndb ? sourceOf(game.vndb.id) : prefs.metadataSource), candidates, untrack(() => query));
   const results = $derived(lookup.results);
   let saving = $state(false);
   const busy = $derived(lookup.busy || saving);
@@ -47,6 +53,7 @@
   function changeSource(source: MetadataSource) {
     if (source === lookup.source || saving) return;
     lookup.select(source);
+    draft = undefined;
     selected = null;
     collapsed = expanded = false;
   }
@@ -56,6 +63,7 @@
     collapsed = false;
     if (!next) {
       selected = null;
+      draft = undefined;
       expanded = false;
     }
     return lookup.search(input, next);
@@ -71,9 +79,31 @@
     saving = true;
     lookup.error = "";
     try {
-      const entry = await call<LibraryGame | null>("metadata_apply", { id: game.id, work: selected.id, title: title.trim() }, null);
+      const custom = draft ? await prepareCover(selected, draft) : null;
+      const useDefault = draft === null;
+      if (!inTauri) {
+        const target = library.get(game.id);
+        if (!target) return;
+        target.vndb = selected;
+        target.title = title.trim();
+        target.brand = selected.developers.map((d) => d.name).join(" / ");
+        target.year = Number(selected.released?.slice(0, 4)) || 0;
+        if (custom || useDefault) target.customCover = custom?.data ?? null;
+        target.nsfw ||= custom?.adult ?? false;
+        delete library.revealed[target.id];
+        target.coverUrl = target.customCover ?? selected.cover ?? selected.image?.thumbnail;
+        target.nsfw ||= (selected.image?.sexual ?? 0) >= 1;
+        onapplied?.();
+        onclose();
+        return;
+      }
+      const entry = await call<LibraryGame | null>("metadata_apply", {
+        id: game.id, work: selected.id, title: title.trim(), custom, useDefault, quality: prefs.coverQuality,
+      }, null);
       if (!entry) throw Error(t("请在启动器中关联游戏资料。"));
       library.put(entry);
+      delete library.revealed[game.id];
+      onapplied?.();
       onclose();
     } catch (e) {
       lookup.error = String(e);
@@ -86,6 +116,16 @@
     saving = true;
     lookup.error = "";
     try {
+      if (!inTauri) {
+        const target = library.get(game.id);
+        if (!target) return;
+        target.vndb = null;
+        target.brand = "";
+        target.year = 0;
+        target.coverUrl = target.customCover ?? undefined;
+        onclose();
+        return;
+      }
       const entry = await call<LibraryGame | null>("metadata_unlink", { id: game.id }, null);
       if (entry) {
         library.put(entry);
@@ -110,7 +150,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape") {
+    if (!editing && e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -118,7 +158,11 @@
   }}
 />
 
-<div class="backdrop" use:portal>
+{#if editing && selected}
+  <CoverEditor novel={selected} draft={draft ?? null} onpick={(value) => (draft = value)} onclose={() => (editing = false)} />
+{/if}
+<Portal>
+  <div class="backdrop">
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
     <header class="head">
@@ -146,7 +190,7 @@
             disabled={busy}
           />
         </label>
-        <button class="primary search-btn" disabled={busy || !query.trim() || !inTauri}>{t("搜索")}</button>
+        <button class="primary search-btn" disabled={busy || !query.trim()}>{t("搜索")}</button>
       </form>
 
       {#if game.vndb}
@@ -180,7 +224,11 @@
               transition:slide={{ duration: 180 }}
               class:on={selected?.id === vn.id}
               disabled={busy}
-              onclick={() => { selected = vn; collapsed = true; }}
+              onclick={() => {
+                if (selected?.id !== vn.id) draft = undefined;
+                selected = vn;
+                collapsed = true;
+              }}
               aria-pressed={selected?.id === vn.id}
             >
               {#if vn.image}
@@ -228,6 +276,14 @@
       {#if selected}
         {@const names = workTitles(selected)}
         <section class="detail">
+          {#if draft}
+            <div class="preview" style:--ratio={draft.ratio}>
+              <img src={draft.choice.image.thumbnail} alt="" referrerpolicy="no-referrer"
+                style:width={100 / draft.box.w + "%"} style:height={100 / draft.box.h + "%"}
+                style:translate={(-100 * draft.box.x) + "% " + (-100 * draft.box.y) + "%"}
+                class:blur={prefs.blurAdult && draft.choice.image.sexual >= 1} />
+            </div>
+          {/if}
           <div class="detail-head">
             <h3 lang={names.lang}>{names.main}</h3>
             {@render reference(selected.id)}
@@ -256,6 +312,9 @@
     </div>
 
     <footer class="foot">
+      {#if selected}
+        <button type="button" class="quiet art" disabled={busy} onclick={() => editing = true}>{t("选择封面")}</button>
+      {/if}
       <button type="button" class="quiet" onclick={dismiss} disabled={saving}>{t("关闭")}</button>
       {#if selected}
         <button type="button" class="primary" disabled={busy || !title.trim()} onclick={save}>{t("应用资料")}</button>
@@ -263,6 +322,7 @@
     </footer>
   </div>
 </div>
+</Portal>
 
 <style>
   .backdrop {
@@ -562,16 +622,26 @@
     display: inline-flex;
     align-items: center;
   }
+  .preview {
+    position: relative;
+    overflow: hidden;
+    align-self: center;
+    aspect-ratio: var(--ratio);
+    width: min(100%, 140px * var(--ratio));
+    border-radius: 8px;
+  }
+  .preview img { position: absolute; inset: 0 auto auto 0; max-width: none; }
+  .foot .art { margin-right: auto; color: var(--accent); }
+  .foot { flex-wrap: wrap; }
   .foot .primary {
     height: 36px;
     padding: 0 20px;
     border-radius: 18px;
   }
-  @media (max-width: 480px), (max-height: 440px) {
-    .dialog { max-height: calc(100dvh - 32px); }
-    .body { padding: 12px; gap: 10px; }
-    .head, .foot { padding: 8px 12px; }
-    .linked-acts { flex-wrap: wrap; }
+  @media (max-width: 420px) {
+    .body { padding: 14px; }
+    .foot { padding: 12px; gap: 4px; }
+    .foot .quiet, .foot .primary { padding: 0 10px; }
   }
   @keyframes fade {
     from { opacity: 0; }

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
+  import { fly } from "svelte/transition";
   import { t, locale } from "./lib/i18n.svelte";
   import { call, onHostEvent } from "./lib/bridge";
   import AndroidStorageBanner from "./components/AndroidStorageBanner.svelte";
@@ -14,9 +16,12 @@
   import { androidStorage } from "./lib/android-access.svelte";
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
+  import { LibraryView } from "./lib/library.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
-  import { prefs } from "./lib/prefs.svelte";
+  import { releaseCoverHueMemory } from "./lib/cover-hue";
+  import { skinAttributes } from "./lib/skins";
+  import { appearance, prefs } from "./lib/prefs.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
   import Game from "./pages/Game.svelte";
@@ -36,6 +41,10 @@
   import SaveSync from "./pages/SaveSync.svelte";
   import Scan from "./pages/Scan.svelte";
   import ScreenshotStorage from "./pages/ScreenshotStorage.svelte";
+  import GalleryLibrary from "./pages/GalleryLibrary.svelte";
+  import CoverManager from "./components/CoverManager.svelte";
+  import SettingsAppearance from "./components/SettingsAppearance.svelte";
+  import Subpage from "./components/Subpage.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
@@ -46,10 +55,9 @@
   import PhoneLibrary from "./phone/Library.svelte";
   import PhoneReport from "./phone/Report.svelte";
   import PhoneScan from "./phone/Scan.svelte";
-  import PhoneSettings from "./phone/Settings.svelte";
-  import PhoneStats from "./phone/Stats.svelte";
 
   let backupError = $state("");
+  const reducedMotion = new MediaQuery("(prefers-reduced-motion: reduce)");
   $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
@@ -79,12 +87,14 @@
    */
   const flow = $derived(route.name === "launch" || route.name === "report" || route.name === "scan" || route.name === "import");
   const phonePage = $derived(device.phone || (device.touch && flow));
-  const sidebar = $derived(!device.phone && !fullscreen);
+  const gallery = $derived(route.name === "library" && appearance.gallery);
+  const sidebar = $derived(!device.phone && !fullscreen && !gallery);
 
   $effect(() => {
     const root = document.documentElement;
     root.lang = locale() === "zh" ? "zh-CN" : locale();
     root.dataset.theme = prefs.theme === "system" ? (systemDark ? "dark" : "light") : prefs.theme;
+    Object.assign(root.dataset, skinAttributes(appearance.skin, prefs.backdrop));
     root.dataset.accent = prefs.accent;
     root.dataset.screen = route.name;
     root.dataset.platform = device.platform;
@@ -98,7 +108,18 @@
     void call("set_menu_language", { language: locale() }, null).catch(console.error);
   });
 
-  $effect(() => setGameActive(route.name === "game"));
+  $effect(() => {
+    const inGame = route.name === "game";
+    setGameActive(inGame);
+    if (inGame) releaseCoverHueMemory();
+  });
+  $effect(() => {
+    const onHide = () => {
+      if (document.hidden) releaseCoverHueMemory();
+    };
+    document.addEventListener("visibilitychange", onHide);
+    return () => document.removeEventListener("visibilitychange", onHide);
+  });
   $effect(() => spatialNav.install());
   $effect(() => {
     if (!prefs.autoCheckUpdates || route.name !== "library") return;
@@ -123,7 +144,7 @@
 
 {#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />{/if}
 {#if backupError}
-  <div class="backup-error" role="alert">
+  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: reducedMotion.current ? 0 : 200 }}>
     <span class="backup-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
     <span class="backup-msg">{backupError}</span>
     <button type="button" class="quiet" onclick={() => (backupError = "")}>{t("关闭")}</button>
@@ -147,24 +168,35 @@
       class="content"
       class:page={sidebar}
       class:column={phonePage && !device.phone && route.name !== "launch"}
-      class:inset={device.touch && !phonePage}
+      class:inset={device.touch && !phonePage && !gallery}
     >
       {#if !phonePage}<JitBanner />{/if}
       {#if !phonePage && route.name === "library"}<UpdateNotice /><AndroidStorageBanner />{/if}
       {#if route.name === "library"}
-        {#if phonePage}<PhoneLibrary filter={route.filter} />{:else}<Library filter={route.filter} />{/if}
+        {@const view = untrack(() => new LibraryView())}
+        {#if gallery}
+          <GalleryLibrary {view} filter={route.filter} />
+        {:else if phonePage}
+          <PhoneLibrary {view} filter={route.filter} />
+        {:else}
+          <Library {view} filter={route.filter} />
+        {/if}
       {:else if route.name === "install"}
         {#key route.gameId}
           {#if phonePage}<PhoneInstall gameId={route.gameId} />{:else}<Install gameId={route.gameId} />{/if}
         {/key}
       {:else if route.name === "stats"}
-        {#if phonePage}<PhoneStats />{:else}<Stats />{/if}
+        <Stats />
       {:else if route.name === "import"}
         {#if phonePage}<PhoneImport />{:else}<Import />{/if}
       {:else if route.name === "scan"}
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "settings"}
-        {#if phonePage}<PhoneSettings />{:else}<Settings />{/if}
+        <Settings />
+      {:else if route.name === "covers"}
+        <Subpage title={t("封面刮削")}><CoverManager /></Subpage>
+      {:else if route.name === "appearance"}
+        <Subpage title={t("外观")}><SettingsAppearance phone={device.phone} /></Subpage>
       {:else if route.name === "gamepad"}
         <Gamepad />
       {:else if route.name === "radial"}
@@ -240,7 +272,7 @@
     position: relative;
     height: 100%;
     display: flex;
-    background: var(--bg);
+    background: var(--canvas, var(--bg));
     color: var(--fg);
     overflow: hidden;
   }
@@ -256,6 +288,11 @@
   }
   .page {
     view-transition-name: page;
+  }
+  /* A persistent named layer can prevent Chromium from blurring the covers
+     behind floating controls. Keep it only while capturing and animating. */
+  :global(:root[data-layout="floating"]:not(:active-view-transition)) .page {
+    view-transition-name: none;
   }
   .column {
     align-items: center;

@@ -25,6 +25,14 @@
     justify-content: flex-end;
     gap: 8px;
   }
+  :global([data-panels="cards"]) .bar {
+    width: fit-content;
+    margin-bottom: 24px;
+    padding: 10px;
+    border-radius: 99px;
+    background: var(--panel);
+    box-shadow: var(--shadow);
+  }
   /* The adding flows use the larger footer buttons of their boards. */
   .bar :global(.primary) {
     height: 40px;

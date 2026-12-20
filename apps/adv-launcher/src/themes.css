@@ -1,0 +1,137 @@
+/* Design tokens and shared controls, matching the launcher design boards. */
+:root {
+  --font-ui: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-ja: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Noto Sans JP", "Yu Gothic UI", "Meiryo UI", var(--font-ui);
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --chart: var(--accent);
+  color-scheme: light;
+  --bg: #fafafa;
+  --side: #f1f1f3;
+  --panel: #fdfdfd;
+  --line: rgba(24, 24, 22, 0.09);
+  --fg: #1b1b1e;
+  --fg2: #54545a;
+  --fg3: #68686f;
+  --field: rgba(24, 24, 22, 0.06);
+  --hover: rgba(24, 24, 22, 0.05);
+  --sel: rgba(24, 24, 22, 0.08);
+  --danger: #c0392b;
+  --pop: #ffffff;
+  --accent-fill: var(--swatch, #3767d6);
+  --accent: var(--accent-fill);
+  --cover-radius: 12px;
+  --on-accent: #ffffff;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #151517;
+  --side: #1b1b1e;
+  --panel: #19191c;
+  --line: rgba(255, 255, 255, 0.08);
+  --fg: #ececee;
+  --fg2: #b0b0b5;
+  --fg3: #96969c;
+  --field: rgba(255, 255, 255, 0.07);
+  --hover: rgba(255, 255, 255, 0.05);
+  --sel: rgba(255, 255, 255, 0.09);
+  --danger: #ef6b5c;
+  --pop: #222224;
+  --accent: var(--highlight, #98baff);
+}
+/* Swatches and the selected palette share a single set of colors. Dark
+   surfaces use lighter ink for text, icons and outlines than filled controls. */
+[data-accent="blue"]     { --swatch: #3767d6; --highlight: #98baff; --hue: 256; --near: 205; --chroma: 1; }
+[data-accent="sky"]      { --swatch: #0075ae; --highlight: #89c3e9; --hue: 238; --near: 195; --chroma: .95; }
+[data-accent="teal"]     { --swatch: #067b77; --highlight: #91c7c2; --hue: 190; --near: 150; --chroma: .8; }
+[data-accent="green"]    { --swatch: #2d7556; --highlight: #9ac7ac; --hue: 160; --near: 205; --chroma: .75; }
+[data-accent="amber"]    { --swatch: #a25e11; --highlight: #deb089; --hue: 68;  --near: 40;  --chroma: .8; }
+[data-accent="pink"]     { --swatch: #bb4080; --highlight: #ef9ec2; --hue: 352; --near: 300; --chroma: .75; }
+[data-accent="violet"]   { --swatch: #7c5bc5; --highlight: #bfaef4; --hue: 295; --near: 250; --chroma: .85; }
+[data-accent="graphite"] { --swatch: #3f3f44; --highlight: #dcdcdf; --hue: 262; --near: 262; --chroma: .1; }
+:root[data-theme="dark"] [data-accent="graphite"],
+:root[data-theme="dark"][data-accent="graphite"] { --swatch: #dcdcdf; --on-accent: #17171a; }
+
+/* Keep --bg a solid color for controls and overlays. Only the shell paints the canvas. */
+:root:is([data-layout="floating"], [data-layout="immersive"], [data-layout="collage"]) {
+  --cover-radius: 20px;
+  --nav-inset: 6px;
+  --nav-radius: 20px;
+}
+:root[data-material="raised"] {
+  --panel-radius: 34px;
+  --section-padding: 24px;
+  --page-width: 1184px;
+  --overview-width: 1152px;
+  --section-gap: 22px;
+  --control-fill: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  --glass-fill: color-mix(in srgb, var(--panel) 78%, transparent);
+  --glass-blur: blur(12px) saturate(1.12);
+  --toast-blur: blur(20px);
+  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .56), 0 0 0 1px var(--line), 0 8px 20px -8px var(--shade, rgb(0 0 0 / .18));
+  --button-shadow: 0 12px 18px -7px color-mix(in srgb, var(--accent-fill) 66%, transparent);
+  --dialog-radius: 40px;
+  --panel: #fff;
+  --side: var(--panel);
+  --bg-solid: var(--bg);
+  --bg-tonal: linear-gradient(var(--side), var(--bg));
+  --bg-blended: var(--bg);
+  --bg-warm: var(--bg-tonal);
+  --shadow: 0 0 0 1px var(--line), 0 8px 24px var(--line);
+}
+:root[data-layout="floating"][data-device="phone"] {
+  --cover-radius: 15px;
+}
+:root[data-panels="cards"][data-device="phone"] {
+  --section-padding: 18px;
+  --section-gap: 16px;
+}
+:root[data-material="raised"][data-theme="dark"] {
+  --panel: #25262c;
+  --glass-fill: color-mix(in srgb, var(--panel) 74%, transparent);
+  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .1), 0 0 0 1px var(--line), 0 10px 24px -8px rgb(0 0 0 / .42);
+}
+@supports (color: oklch(0.5 0 0)) {
+  :root[data-material="raised"] {
+    --bg-solid: oklch(.95 calc(.022 * var(--chroma)) var(--hue));
+    --wash: oklch(.9 calc(.05 * var(--chroma)) var(--hue));
+    --base: oklch(.972 calc(.011 * var(--chroma)) var(--hue));
+    --start: oklch(.88 calc(.064 * var(--chroma)) var(--hue));
+    --end: oklch(.91 calc(.052 * var(--chroma)) var(--near));
+    --warm: oklch(.93 .04 65);
+    --shade: oklch(.42 calc(.12 * var(--chroma)) var(--hue) / .36);
+    --shadow: 0 0 0 1px var(--line), 0 2px 5px -1px var(--line), 0 20px 38px -16px var(--shade);
+    --bg-tonal: linear-gradient(var(--wash), var(--base) 80%);
+    --bg-blended: radial-gradient(85% 100% at 0 0, var(--start), transparent),
+      radial-gradient(85% 95% at 100% 100%, var(--end), transparent), var(--base);
+    --bg-warm: linear-gradient(var(--wash), var(--base) 55%, var(--warm));
+  }
+  :root[data-material="raised"][data-theme="dark"] {
+    --panel: oklch(.295 calc(.03 * var(--chroma)) var(--hue));
+    --bg-solid: oklch(.235 calc(.025 * var(--chroma)) var(--hue));
+    --wash: oklch(.31 calc(.06 * var(--chroma)) var(--hue));
+    --base: oklch(.22 calc(.026 * var(--chroma)) var(--hue));
+    --start: oklch(.345 calc(.075 * var(--chroma)) var(--hue));
+    --end: oklch(.31 calc(.05 * var(--chroma)) var(--near));
+    --warm: oklch(.3 .032 50);
+    --shade: oklch(.06 calc(.03 * var(--chroma)) var(--hue) / .75);
+  }
+}
+:root[data-backdrop="blended"] { --canvas: var(--bg-blended); }
+:root[data-backdrop="tonal"] { --canvas: var(--bg-tonal); }
+:root[data-backdrop="solid"] { --canvas: var(--bg-solid); }
+:root[data-backdrop="warm"] { --canvas: var(--bg-warm); }
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --toast-blur: none;
+  }
+  :root[data-material="raised"] {
+    --glass-fill: var(--panel);
+    --glass-blur: none;
+  }
+}
+
+:root:is([data-layout="immersive"], [data-layout="collage"]) {
+  --canvas: var(--bg-blended);
+  --cover-radius: 14px;
+}
+:root[data-layout="collage"] { --panel-radius: 26px; }

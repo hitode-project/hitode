@@ -59,12 +59,19 @@ pub struct RenderPassDesc<'a> {
     /// The only region the pass may change, normally the damage being redrawn.
     /// Load operations (including `Clear` and `DontCare`), draws and stores
     /// apply inside it only; every attachment keeps its contents outside it.
-    /// Vulkan passes it as `renderArea`. Metal clamps every scissor to it, and
-    /// where its load actions would act on the whole attachment (a `Clear`
-    /// with an area smaller than the target) it loads and clears the area with
-    /// a draw instead; `DontCare` loads without clearing so contents outside
-    /// the area stay preserved. Loads and stores outside it are not paid on
-    /// either backend.
+    /// Metal clamps every scissor to it, and where its load actions would act
+    /// on the whole attachment (a `Clear` with an area smaller than the
+    /// target) it loads and clears the area with a draw instead; `DontCare`
+    /// loads without clearing so contents outside the area stay preserved.
+    /// Vulkan passes `area` as `renderArea`, expanded outward to multiples of
+    /// [`crate::Limits::render_area_granularity`] (clamped to the attachment
+    /// extent) whenever no color attachment has a resolve target. When
+    /// expanded, non-transient attachments promote `Clear` and `DontCare`
+    /// loads to `Load` (replaying `Clear` inside the original `area` via
+    /// `vkCmdClearAttachments`) and promote `DontCare` stores to `Store` so
+    /// the expanded border stays intact while draws remain scissored to
+    /// `area`; resolve passes are not expanded so undefined transient MSAA
+    /// samples are not resolved into the border.
     pub area: Rect,
     /// Write GPU timestamps at the pass's start and end into `(set, first)` and
     /// `(set, first + 1)`. Needs [`crate::Features::TIMESTAMPS`]. Timestamps

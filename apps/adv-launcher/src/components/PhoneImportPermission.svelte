@@ -148,9 +148,6 @@
     --scrim: rgba(0, 0, 0, 0.5);
     --sheet: #1e1e20;
   }
-  :global(:root[data-theme="dark"][data-accent="blue"]) .layer {
-    --badge: #7da0f0;
-  }
   .scrim {
     all: unset;
     position: absolute;

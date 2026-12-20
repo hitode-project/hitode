@@ -27,12 +27,12 @@ pub use depth::{DepthFormat, Stencil, StencilFace, StencilOp};
 pub use native::test_support;
 
 pub use native::{
-    BlockTexture, BufferRange, BufferWindow, CapturedWindow, Depth, Dispatch, DispatchArguments,
-    DrawArguments, Expand, ExpansionBinding, ExpansionDispatch, ExpansionDraw, ExpansionPrelude,
-    ExpansionRegion, ExpansionWindow, Gpu, Image, ImageAlias, ImageId, ImageRegion, ModernColor,
-    ModernDepth, ModernDraw, ModernShader, ModernTransfer, Predicate, QuerySlot, Readback,
-    SlotBindings, Slots, Staged, StorageBinding, Target, TimestampDisjoint, TransferBuffer,
-    UniformWindow, decode_bc, decoded_bc_format,
+    BlitMapping, BlockTexture, BufferRange, BufferWindow, CapturedWindow, Depth, Dispatch,
+    DispatchArguments, DrawArguments, Expand, ExpansionBinding, ExpansionDispatch, ExpansionDraw,
+    ExpansionPrelude, ExpansionRegion, ExpansionWindow, Gpu, Image, ImageAlias, ImageId,
+    ImageRegion, ModernColor, ModernDepth, ModernDraw, ModernShader, ModernTransfer, Predicate,
+    QuerySlot, Readback, SlotBindings, Slots, Staged, StorageBinding, Target, TimestampDisjoint,
+    TransferBuffer, UniformWindow, decode_bc, decoded_bc_format,
 };
 pub use programmable::{
     Attribute, AttributeFormat, ConstantBlock, Program, ProgramTexture, ProgrammableDraw,
@@ -89,6 +89,16 @@ pub enum TexelFormat {
     B5g6r5,
     Bgra4,
     A8,
+}
+
+impl TexelFormat {
+    pub fn bytes(self) -> u32 {
+        match self {
+            Self::A8 => 1,
+            Self::B5g6r5 | Self::Bgra4 => 2,
+            Self::Bgra8 | Self::Bgrx8 => 4,
+        }
+    }
 }
 
 /// Whether sampled alpha is stored or implicitly one (RGBX color images).
@@ -333,6 +343,9 @@ pub struct Traffic {
     pub submissions: u64,
     pub upload_bytes: u64,
     pub readback_bytes: u64,
+    pub expanded_passes: u64,
+    pub promoted_loads: u64,
+    pub promoted_stores: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

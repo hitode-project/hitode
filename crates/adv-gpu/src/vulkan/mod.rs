@@ -68,6 +68,15 @@ impl Device {
         )
     }
 
+    #[cfg(feature = "counters")]
+    pub(crate) fn render_area_expansions(&self) -> crate::queue::RenderAreaExpansions {
+        crate::queue::RenderAreaExpansions {
+            passes: self.0.expanded_passes.load(Ordering::Relaxed),
+            promoted_loads: self.0.promoted_loads.load(Ordering::Relaxed),
+            promoted_stores: self.0.promoted_stores.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -82,6 +91,12 @@ pub(crate) struct Context {
     descriptor_updates: AtomicU64,
     #[cfg(feature = "counters")]
     descriptor_pushes: AtomicU64,
+    #[cfg(feature = "counters")]
+    expanded_passes: AtomicU64,
+    #[cfg(feature = "counters")]
+    promoted_loads: AtomicU64,
+    #[cfg(feature = "counters")]
+    promoted_stores: AtomicU64,
     _entry: ash::Entry,
     instance: ash::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,

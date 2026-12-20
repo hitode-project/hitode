@@ -1,5 +1,6 @@
 import { call, inTauri } from "./bridge";
 import type { Novel } from "./host";
+import { previewNovels } from "./fake-import";
 import { t } from "./i18n.svelte";
 
 export type MetadataSource = "vndb" | "nextmoe" | "bangumi";
@@ -42,6 +43,13 @@ export function vndbId(work: Novel): string | null {
   return id && /^v[1-9]\d*$/.test(id) ? id : null;
 }
 
+export type Candidates = { results: Novel[]; more: boolean };
+
+export async function searchNovels(source: MetadataSource, query: string, page = 1): Promise<Candidates> {
+  if (!inTauri) return { results: previewNovels(query), more: false };
+  return call<Candidates>("metadata_search", { source, query, page }, { results: [], more: false });
+}
+
 /** One source per search. A late page must never replace another source's results. */
 export class MetadataSearch {
   source = $state<MetadataSource>("vndb");
@@ -54,8 +62,15 @@ export class MetadataSearch {
   #page = 0;
   #query = "";
 
-  constructor(source: MetadataSource) {
+  constructor(source: MetadataSource, initial?: Candidates, query = "") {
     this.source = source;
+    if (initial) {
+      this.results = initial.results;
+      this.more = initial.more;
+      this.searched = true;
+      this.#page = 1;
+      this.#query = query;
+    }
   }
 
   get placeholder(): string {
@@ -72,14 +87,14 @@ export class MetadataSearch {
 
   async search(input: string, next: boolean) {
     const query = next ? this.#query : input.trim();
-    if (!query || this.busy || !inTauri) return;
+    if (!query || this.busy) return;
     if (!next) this.select(this.source);
     const id = ++this.#request;
     const page = next ? this.#page + 1 : 1;
     this.busy = true;
     this.error = "";
     try {
-      const found = await call("metadata_search", { query, page, source: this.source }, { results: [] as Novel[], more: false });
+      const found = await searchNovels(this.source, query, page);
       if (id !== this.#request) return;
       this.results = next ? [...this.results, ...found.results] : found.results;
       this.more = found.more;

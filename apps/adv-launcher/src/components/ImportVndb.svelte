@@ -5,20 +5,22 @@
   import { inTauri } from "../lib/bridge";
   import type { Novel } from "../lib/host";
   import type { ImportPick } from "../lib/import-flow.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { previewNovels } from "../lib/fake-import";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import { MetadataSearch, metadataSources, sourceOf, workLabel, workTitles, type MetadataSource } from "../lib/metadata.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import ImportOption from "./ImportOption.svelte";
-  import PhoneImportOption from "./PhoneImportOption.svelte";
+  import CoverEditor from "./CoverEditor.svelte";
   import VndbConsent from "./VndbConsent.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
-  const Row = untrack(() => (phone ? PhoneImportOption : ImportOption));
 
+  const floating = $derived(appearance.cardPanels);
   let query = $state(untrack(() => pick.title));
   const lookup = new MetadataSearch(untrack(() => prefs.metadataSource));
   const results = $derived(lookup.results);
+  let editingCover = $state(false);
   let asking = $state(false);
 
   /** The chosen work stays listed even when a new search does not return it. */
@@ -32,7 +34,7 @@
 
   function pickNovel(vn: Novel | null): void {
     pick.setVndb(vn);
-    collapsed = true;
+    collapsed = vn !== null;
   }
 
   function changeSource(source: MetadataSource) {
@@ -54,7 +56,10 @@
   }
 
   onMount(() => {
-    if (!inTauri) return;
+    if (!inTauri) {
+      lookup.results = previewNovels().slice(0, 3);
+      return;
+    }
     if (!prefs.vndbAsked) asking = true;
     else if (prefs.fetchVndb) void search();
   });
@@ -62,37 +67,43 @@
   const year = (vn: Novel) => vn.released?.slice(0, 4);
 </script>
 
-<fieldset>
+<fieldset class:floating>
   <legend class="lbl">{t("游戏资料")}</legend>
+  {#if !collapsed || !floating || !pick.vndb}
   <SettingsSeg label={t("资料来源")} variant={phone ? "phone" : "page"} value={lookup.source}
     options={metadataSources} onpick={changeSource} />
   <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
     <input type="search" aria-label={lookup.placeholder} placeholder={lookup.placeholder} bind:value={query} maxlength="200" />
-    <button class="quiet" disabled={lookup.busy || !query.trim() || !inTauri}>{t("搜索")}</button>
+    <button class="quiet" disabled={lookup.busy || !query.trim()}>{t("搜索")}</button>
   </form>
+  {/if}
   <div class="stack" aria-busy={lookup.busy}>
     {#if !collapsed || pick.vndb === null}
       <div class="item" transition:slide={{ duration: 180 }}>
-        <Row name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
+        <ImportOption name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
           <span class="name">{t("不关联")}</span>
-        </Row>
+        </ImportOption>
       </div>
     {/if}
     {#each shown as vn (vn.id)}
       {@const names = workTitles(vn)}
+      {@const image = vn.id === pick.vndb?.id ? pick.cover?.choice.image ?? vn.image : vn.image}
       <div class="item" transition:slide={{ duration: 180 }}>
-      <Row name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
+      <ImportOption name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
         <span class="thumb">
-          {#if vn.image}<img src={vn.image.thumbnail} alt="" class:blur={prefs.blurAdult && vn.image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
+          {#if image}<img src={image.thumbnail} alt="" class:blur={prefs.blurAdult && image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
         <span class="text">
           <span class="name" lang={names.lang}>{names.main}</span>
           <span class="meta">{[workLabel(vn.id), sourceOf(vn.id) !== "vndb" && names.other, year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
         </span>
-      </Row>
+      </ImportOption>
       </div>
     {/each}
   </div>
+  {#if pick.vndb && !pick.addedId && pick.chosenInLibrary === null}
+    <button class="quiet more select-art" disabled={pick.adding} onclick={() => editingCover = true}>{t("选择封面")}</button>
+  {/if}
   {#if collapsed && rows.length > 0}
     <button class="quiet more" onclick={() => (collapsed = false)}>{t("更换作品")}</button>
   {:else if lookup.busy}
@@ -109,6 +120,9 @@
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
+{#if editingCover && pick.vndb}
+  <CoverEditor novel={pick.vndb} draft={pick.cover} onpick={(draft) => pick.setCover(draft)} onclose={() => editingCover = false} />
+{/if}
 {#if asking}<VndbConsent source={lookup.source} onchoose={choose} />{/if}
 
 <style>
@@ -116,6 +130,12 @@
     all: unset;
     display: block;
   }
+  .floating .lbl { color: var(--accent); font-weight: 600; }
+  .floating .linkf { background: var(--control-fill); border-radius: 22px; }
+  .floating .thumb { border-radius: 8px; width: auto; max-width: 78px; }
+  .floating .thumb img { width: auto; max-width: 78px; }
+  .floating .name { white-space: normal; overflow-wrap: anywhere; }
+  .floating .text { padding-block: 8px; }
   .lbl {
     margin: 0 0 12px;
     padding: 0;
@@ -207,6 +227,7 @@
   .note.err {
     color: var(--danger);
   }
+  .select-art { color: var(--accent); background: var(--sel); padding: 7px 14px; border-radius: 20px; font-weight: 600; }
   .more {
     margin: 6px 0 0 8px;
   }

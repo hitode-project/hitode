@@ -1,11 +1,14 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
+  import { fade, fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
+  import CoverEditor from "./CoverEditor.svelte";
+  let cover = $state(false);
   import Vndb from "./Vndb.svelte";
   let metadata = $state(false);
   import EditTitle from "./EditTitle.svelte";
   let editing = $state(false);
   import Icon from "./Icon.svelte";
-  import { device } from "../lib/device.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type RemovableCopy } from "../lib/game-storage.svelte";
   import { nav, type Route } from "../lib/nav.svelte";
@@ -42,11 +45,19 @@
     return () => { active = false; };
   });
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
+  const centered = new MediaQuery("(max-height: 540px) and (min-width: 540px), (min-width: 700px)");
+  const subdialog = $derived(cover || metadata || editing);
+
   function back() {
     if (removing) return true;
-    if (metadata) metadata = false;
+    if (cover) cover = false;
+    else if (metadata) metadata = false;
     else if (editing) editing = false;
-    else if (view === "confirm") view = "menu";
+    else if (view === "confirm") {
+      view = "menu";
+      sheet?.focus({ preventScroll: true });
+    }
     else onclose();
     return true;
   }
@@ -54,12 +65,18 @@
   $effect(() => nav.onBack(back));
 
   let drag: { id: number; x: number; y: number } | null = null;
+  let dragging = $state(false);
   let offset = $state(0);
 
   function dragStart(event: PointerEvent & { currentTarget: HTMLElement }) {
-    if ((!device.simulated && device.platform !== "ios") || !event.isPrimary || event.button !== 0) return;
+    if (centered.current || !event.isPrimary || event.button !== 0) return;
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    event.currentTarget.setPointerCapture(event.pointerId);
+    dragging = true;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer.
+    }
   }
 
   function dragMove(event: PointerEvent) {
@@ -73,17 +90,20 @@
     const dy = event.clientY - drag.y;
     const dismiss = event.type === "pointerup" && dy >= 64 && dy > Math.abs(event.clientX - drag.x);
     drag = null;
+    dragging = false;
     offset = 0;
     if (dismiss) back();
   }
 
   let sheet = $state<HTMLElement>();
   $effect(() => {
-    sheet?.focus();
+    // Closing a nested editor removes the focused input. Put Escape and
+    // keyboard navigation back on the underlying sheet.
+    if (!subdialog) sheet?.focus({ preventScroll: true });
   });
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !subdialog) {
       e.preventDefault();
       back();
     }
@@ -112,14 +132,28 @@
 
 </script>
 
+<svelte:window {onkeydown} />
+
+{#if cover}<CoverEditor {game} onclose={() => (cover = false)} />{/if}
 {#if metadata}<Vndb {game} onclose={() => (metadata = false)} />{/if}
 
 {#if editing}<EditTitle {game} onclose={() => (editing = false)} />{/if}
 
+{#if !subdialog}
 <div class="pm">
-  <button class="scrim" aria-label={t("关闭")} onclick={back}></button>
-    <div class="sheet" role="dialog" aria-modal="true" aria-label={t("更多操作")} tabindex="-1" bind:this={sheet} {onkeydown} style:translate={offset ? `0 ${offset}px` : undefined}>
-      <div class="grab-area" class:draggable={device.platform === "ios" || device.simulated} aria-hidden="true"
+  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade={{ duration: reduced.current ? 0 : 180 }}></button>
+    <div
+      class="sheet"
+      class:dragging
+      role="dialog"
+      aria-modal="true"
+      aria-label={t("更多操作")}
+      tabindex="-1"
+      bind:this={sheet}
+      style:translate={offset ? `0 ${offset}px` : undefined}
+      transition:fly={{ y: centered.current ? 14 : 260, duration: reduced.current ? 0 : centered.current ? 170 : 240 }}
+    >
+      <div class="grab-area" class:draggable={!centered.current} aria-hidden="true"
         onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd} onlostpointercapture={dragEnd}>
         <div class="grab"></div>
       </div>
@@ -137,7 +171,14 @@
               <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
             </button>
           {/if}
-          <button class="si" role="menuitem" onclick={() => metadata = true}><span>{t("游戏资料")}</span><span>{t("搜索／关联资料…")}</span></button>
+          <button class="si" role="menuitem" onclick={() => cover = true}>
+            <span class="ic"><Icon name="image" size={20} stroke={1.3} /></span>
+            <span>{t("更换封面")}</span>
+          </button>
+          <button class="si" role="menuitem" onclick={() => metadata = true}>
+            <span class="ic vndb-tag" aria-hidden="true">VN</span>
+            <span>{t("搜索／关联资料…")}</span>
+          </button>
           <button class="si" role="menuitem" onclick={() => (editing = true)}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
             <span>{t("编辑标题…")}</span>
@@ -152,7 +193,7 @@
             <span>{t("报告问题…")}</span>
           </button>
           <div class="sep" role="separator"></div>
-          <button class="si danger" role="menuitem" onclick={() => (view = "confirm")}>
+          <button class="si danger" role="menuitem" onclick={() => { view = "confirm"; sheet?.focus({ preventScroll: true }); }}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6.3 4.5V3h3.4v1.5M4 4.5l.6 8.6a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9L12 4.5"></path></svg>
             <span>{t("从游戏库移除")}</span>
           </button>
@@ -175,6 +216,7 @@
       {/if}
     </div>
 </div>
+{/if}
 
 <style>
   /* Tokens of the phone manage board that app.css does not define. */
@@ -200,17 +242,16 @@
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 20;
+    z-index: 42;
     background: var(--scrim);
     cursor: pointer;
-    animation: fade 0.2s ease-out;
   }
   .sheet {
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 21;
+    z-index: 43;
     box-sizing: border-box;
     max-width: 480px;
     margin: 0 auto;
@@ -223,7 +264,10 @@
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
     outline: none;
     scrollbar-width: none;
-    animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: translate 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .sheet.dragging {
+    transition: none;
   }
   @keyframes pop {
     from {
@@ -303,8 +347,19 @@
   }
   .si .ic {
     flex: 0 0 auto;
+    width: 20px;
     display: grid;
+    place-items: center;
     color: var(--fg2);
+  }
+  .vndb-tag {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    padding: 3px 0;
+    border-radius: 4px;
+    border: 1.2px solid currentColor;
   }
   .si .r {
     margin-left: auto;
@@ -317,6 +372,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
+    transition: opacity 0.16s ease;
   }
   .ck.on {
     opacity: 1;
@@ -401,7 +457,6 @@
       border-radius: 18px;
       border: 1px solid var(--line);
       box-shadow: 0 20px 54px rgba(0, 0, 0, 0.32);
-      animation: pop 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
     }
     .grab-area,
     .menu-cancel {

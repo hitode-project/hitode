@@ -529,6 +529,60 @@ fn command_and_byte_limits_flush_complete_ordered_work_and_disable_partial_frame
     );
 }
 
+// spec: GFX-REC-1, GFX-REC-4, GFX-REC-5
+#[test]
+fn suspended_rectangle_clear_keeps_its_original_outputs() {
+    let mut f = fixture();
+    let d = f.device;
+    let owner = id(&mut f);
+    let other = f.render_target(16, 12, 21);
+    let areas = f.packet([[0i32, 0, 8, 12], [8, 0, 16, 12]]);
+    frame(&mut env(&mut f), owner).force_limit();
+    let pause =
+        test_support::pause_submissions(f.m.ext.get::<State>().gpu.as_ref().unwrap()).unwrap();
+    let result = f.call(
+        "IDirect3DDevice9::Clear",
+        &[d, 2, areas, 1, 0xffff0000, 0, 0],
+    );
+    assert!(matches!(result, Outcome::Block { .. }));
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, other]);
+    drop(pause);
+    assert_eq!(f.finish(result), 0);
+    let mut e = env(&mut f);
+    let other = com(&e).identity::<Payload>(&e.sys.objects, other).unwrap();
+    let other = key::content(&e, other, None, 0);
+    assert!(frame(&mut e, owner).core.contents.get(&other).is_none());
+    let image = f.image(f.back);
+    assert_eq!(f.pixels(&image), [0, 0, 255, 255].repeat(16 * 12));
+}
+
+// spec: GFX-REC-4
+#[test]
+fn clear_rectangles_intersect_the_scissor_without_clearing_between_them() {
+    let mut f = fixture();
+    let d = f.device;
+    clear(&mut f, 0xff000000);
+    let bounds = f.packet([2i32, 1, 10, 6]);
+    let areas = f.packet([[-1i32, 0, 4, 3], [8, 4, 12, 7], [0, 9, 10, 11]]);
+    f.okay("IDirect3DDevice9::SetScissorRect", &[d, bounds]);
+    f.okay("IDirect3DDevice9::SetRenderState", &[d, 174, 1]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[d, 3, areas, 1, 0xffff0000, 0, 0],
+    );
+    let outside = f.packet([16i32, 0, 17, 1]);
+    f.okay("IDirect3DDevice9::SetScissorRect", &[d, outside]);
+    clear(&mut f, 0xff00ff00);
+    let image = f.image(f.back);
+    let pixels = f.pixels(&image);
+    for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i % 16, i / 16);
+        let red = (2..4).contains(&x) && (1..3).contains(&y)
+            || (8..10).contains(&x) && (4..6).contains(&y);
+        assert_eq!(*p, [0, 0, if red { 255 } else { 0 }, 255]);
+    }
+}
+
 // spec: GFX-REC-2, GFX-SHADER-4
 #[test]
 fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
@@ -540,8 +594,11 @@ fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
         let fresh = hot.fixed.fingerprint();
         assert_eq!(hot.fixed.key(), fresh);
         let empty = xxhash_rust::xxh3::Xxh3::new().digest128();
+        let mut uncached = hot.fixed.clone();
+        uncached.invalidate_key();
+        let bound = [hot.texture.is_some(), hot.shaders.textures[1].is_some()];
         let expected = hash((
-            fresh,
+            uncached.draw_key(Some(bound)),
             hot.shaders.vertex,
             hot.shaders.pixel,
             hot.buffers.declaration,
@@ -578,6 +635,17 @@ fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
     draw(&mut f);
     let mut old = check(&mut f);
     let original = old;
+    for args in [[d, 0, 1, 2], [d, 2, 2, 1]] {
+        f.okay("IDirect3DDevice9::SetTextureStageState", &args);
+        let new = check(&mut f);
+        assert_ne!(new.0, old.0);
+        assert_eq!(new.1, old.1);
+        old = new;
+    }
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 0, 1, 4]);
+    f.okay("IDirect3DDevice9::SetTextureStageState", &[d, 2, 2, 2]);
+    assert_eq!(check(&mut f), original);
+    old = original;
     let output = f.packet(0u32);
     f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, output]);
     let block = f.m.cpu.read_u32(output).unwrap();
@@ -599,8 +667,7 @@ fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
     let plane = f.packet([1f32, 0., 0., 0.]);
     for (method, args) in [
         ("SetRenderState", vec![d, 22, 1]),
-        ("SetTextureStageState", vec![d, 0, 1, 2]),
-        ("SetTextureStageState", vec![d, 2, 2, 1]),
+        ("SetTextureStageState", vec![d, 0, 2, 0]),
         ("SetSamplerState", vec![d, 0, 1, 3]),
         ("SetSamplerState", vec![d, 1, 1, 3]),
         ("SetTransform", vec![d, 256, matrix]),

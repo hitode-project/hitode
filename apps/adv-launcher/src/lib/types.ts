@@ -7,12 +7,12 @@ export interface Game {
   id: string;
   vndb?: Novel | null;
   coverUrl?: string | undefined;
+  customCover?: string | null;
   title: string;
   brand: string;
   year: number;
   /** Placeholder cover class from covers.css until real cover art is wired. */
   cover: string;
-  engine: string;
   /** Guest ANSI code page; 932 is Japanese. */
   codepage: number;
   /** Folder of the game as mounted; shown when it is offline. */

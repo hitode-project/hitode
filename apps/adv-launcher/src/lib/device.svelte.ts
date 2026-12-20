@@ -1,6 +1,18 @@
 import { flushSync } from "svelte";
 import { hostInfo, inTauri } from "./bridge";
 
+let motionToken = 0;
+
+/** Sets `data-motion` for a View Transition and returns a cleanup guarded against newer transitions. */
+export function claimMotion(motion: string): () => void {
+  const root = document.documentElement;
+  const token = ++motionToken;
+  root.dataset.motion = motion;
+  return () => {
+    if (token === motionToken) delete root.dataset.motion;
+  };
+}
+
 function guessPlatform(): string {
   const ua = navigator.userAgent;
   if (/Android/.test(ua)) return "android";
@@ -33,6 +45,7 @@ class Device {
   readonly touch = $derived(this.platform === "android" || this.platform === "ios" || this.simulated);
   #narrow = $state(false);
   #roomy = $state(false);
+  #resizePending = false;
   readonly phone = $derived(this.touch ? !this.#roomy : this.#narrow);
 
   constructor() {
@@ -40,7 +53,7 @@ class Device {
     const roomy = matchMedia("(min-width: 760px) and (min-height: 600px)");
     this.#narrow = narrow.matches;
     this.#roomy = roomy.matches;
-    const resize = () => this.#resize(narrow.matches, roomy.matches);
+    const resize = () => this.#resize(narrow, roomy);
     narrow.addEventListener("change", resize);
     roomy.addEventListener("change", resize);
     if (inTauri) {
@@ -69,22 +82,32 @@ class Device {
    * Applies a window size change, crossfading when it swaps the layout. The
    * game screen changes at once: it is transparent over the native game view.
    */
-  #resize(narrow: boolean, roomy: boolean): void {
+  #resize(narrow: MediaQueryList, roomy: MediaQueryList): void {
+    // A single resize can cross both breakpoints. Read the latest values
+    // when the snapshot is ready, even if the user already resized again.
+    if (this.#resizePending) return;
     const apply = () => {
-      this.#narrow = narrow;
-      this.#roomy = roomy;
+      this.#narrow = narrow.matches;
+      this.#roomy = roomy.matches;
     };
     const root = document.documentElement;
-    const swaps = (this.touch ? !roomy : narrow) !== this.phone;
+    const swaps = (this.touch ? !roomy.matches : narrow.matches) !== this.phone;
     if (!swaps || !document.startViewTransition || root.dataset.screen === "game") {
       apply();
       return;
     }
-    root.dataset.motion = "fade";
-    document.startViewTransition(() => {
+    const releaseMotion = claimMotion("fade");
+    this.#resizePending = true;
+    const transition = document.startViewTransition(() => {
+      this.#resizePending = false;
       apply();
       flushSync();
     });
+    const done = () => {
+      this.#resizePending = false;
+      releaseMotion();
+    };
+    void transition?.finished.then(done, done);
   }
 }
 

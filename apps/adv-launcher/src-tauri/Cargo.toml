@@ -37,6 +37,11 @@ hmac = "0.12.1"
 zeroize = "1.9"
 reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
 base64 = "0.23"
+image-webp = "0.2.5"
+jpeg-decoder = { version = "0.3.2", default-features = false }
+jpeg-encoder = "0.6.1"
+png = "0.18.1"
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
 miniz_oxide = "0.9"
 sha2 = "0.10.9"
 fontdb = { version = "0.24", default-features = false, features = ["fs"] }
@@ -72,7 +77,7 @@ log.workspace = true
 plist = "1.8"
 objc2 = "0.6.4"
 block2 = "0.6.2"
-objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSNotification", "NSOperation", "NSTimer", "block2"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSNotification", "NSOperation", "NSString", "NSTimer", "block2"] }
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "UIAction", "UIApplication", "UIImage", "UIMenu", "UIMenuBuilder", "UIMenuElement", "UIMenuSystem", "UIFeedbackGenerator", "UIResponder", "UISelectionFeedbackGenerator", "UIView", "objc2-core-foundation"] }
 

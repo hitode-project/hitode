@@ -14,7 +14,7 @@
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject},
+    runtime::{AnyClass, AnyObject, Bool, NSObject},
     sel,
 };
 use objc2_app_kit::{
@@ -49,15 +49,84 @@ thread_local! {
     static PAUSE: RefCell<Option<Accessory>> = const { RefCell::new(None) };
 }
 
-/// Makes the main window opaque from launch; the config's `transparent` is
-/// for the webview.
+/// Makes the main window opaque from launch and enables native ProMotion
+/// refresh rates in its WKWebView; the config's `transparent` is for the webview.
 pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
         let native = window.ns_window()?;
         // SAFETY: Tauri keeps the NSWindow alive while its WebviewWindow exists.
         paint(unsafe { &*native.cast::<NSWindow>() }, false);
+        enable_high_refresh_rate(&window);
     }
     Ok(())
+}
+
+/// Disables WebKit's default 60fps rendering cap on ProMotion displays so
+/// `requestAnimationFrame`, scrolling, and gestures run at the native refresh
+/// rate. Every private selector is checked via `respondsToSelector:` so newer
+/// macOS builds where WebKit manages ProMotion natively remain a safe no-op.
+fn enable_high_refresh_rate(window: &WebviewWindow) {
+    let _ = window.with_webview(|webview| {
+        // SAFETY: `webview.inner()` is Tauri's main-thread `WKWebView`, and each
+        // private WebKit selector is guarded with `respondsToSelector:` first.
+        unsafe {
+            let wk: *mut AnyObject = webview.inner().cast();
+            if wk.is_null() {
+                return;
+            }
+            let config: *mut AnyObject = msg_send![wk, configuration];
+            if config.is_null() {
+                return;
+            }
+            let prefs: *mut AnyObject = msg_send![config, preferences];
+            if prefs.is_null() {
+                return;
+            }
+            let set_sel = sel!(_setEnabled:forFeature:);
+            let can_set: bool = msg_send![prefs, respondsToSelector: set_sel];
+            if !can_set {
+                return;
+            }
+            let features_sel = sel!(_features);
+            let prefs_class: *const AnyClass = msg_send![prefs, class];
+            let features: *mut AnyObject = if !prefs_class.is_null() && {
+                let ok: bool = msg_send![prefs_class, respondsToSelector: features_sel];
+                ok
+            } {
+                msg_send![prefs_class, _features]
+            } else {
+                let ok: bool = msg_send![prefs, respondsToSelector: features_sel];
+                if !ok {
+                    return;
+                }
+                msg_send![prefs, _features]
+            };
+            if features.is_null() {
+                return;
+            }
+            let count: usize = msg_send![features, count];
+            let target = ns_string!("PreferPageRenderingUpdatesNear60FPSEnabled");
+            for i in 0..count {
+                let feature: *mut AnyObject = msg_send![features, objectAtIndex: i];
+                if feature.is_null() {
+                    continue;
+                }
+                let has_key: bool = msg_send![feature, respondsToSelector: sel!(key)];
+                if !has_key {
+                    continue;
+                }
+                let key: *mut AnyObject = msg_send![feature, key];
+                if key.is_null() {
+                    continue;
+                }
+                let matches: bool = msg_send![key, isEqualToString: target];
+                if matches {
+                    let _: () = msg_send![prefs, _setEnabled: Bool::NO, forFeature: feature];
+                    break;
+                }
+            }
+        }
+    });
 }
 
 fn paint(native: &NSWindow, game: bool) {

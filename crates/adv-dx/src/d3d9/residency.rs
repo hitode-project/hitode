@@ -231,9 +231,11 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
         );
         return UNAVAILABLE;
     };
-    let stored = format::texture_storage(gpu, format);
-    let target = match gpu.texture_levels(width, height, count, stored) {
-        Ok(target) => target.with_alpha_mode(targets::alpha_mode(format)),
+    let Some(storage) = format::storage(gpu, format, format::Usage::Sampled) else {
+        return UNAVAILABLE;
+    };
+    let target = match storage.allocate(gpu, width, height, count) {
+        Ok(target) => target,
         Err(error) => {
             return match gpu_error(error) {
                 Outcome::Return(error) => error,

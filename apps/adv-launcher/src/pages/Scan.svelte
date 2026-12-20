@@ -13,7 +13,7 @@
 </script>
 
 <main class="scroll" style="flex: 1 1 0; min-height: 0; overflow: auto">
-  <div class="col">
+  <div class="col theme-panel">
     <header>
       <h1>{t("添加文件夹")}</h1>
       <div class="mono" style="margin-top: 8px">{scan.root}</div>
@@ -107,6 +107,16 @@
     color: var(--fg3);
     white-space: nowrap;
   }
+  :global([data-panels="cards"]) .col {
+    margin: 32px auto;
+    width: calc(100% - 52px);
+    padding: 32px;
+    gap: 26px;
+    background-image: linear-gradient(var(--control-fill), transparent 36%);
+  }
+  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
+  :global([data-panels="cards"]) .row { border-radius: 16px; }
+  :global([data-panels="cards"]) .row.on { background: var(--control-fill); }
   .col {
     max-width: 720px;
     margin: 0 auto;
@@ -229,8 +239,8 @@
     opacity: 0;
   }
   .row.on .box {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--accent-fill);
+    border-color: var(--accent-fill);
   }
   .row.on .box :global(svg) {
     opacity: 1;

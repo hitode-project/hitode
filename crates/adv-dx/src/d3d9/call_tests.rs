@@ -1039,6 +1039,7 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
     let sender = builder.sender(8, 8).unwrap();
     let _service = builder.start().unwrap();
     let provider = SurfaceProvider {
+        front_image: |_, _| unreachable!(),
         allocator: test_allocator(),
         dc: test_dc(),
         insert: |ext, target| {
@@ -1395,6 +1396,12 @@ fn direct_unavailable_options_are_reported_once_by_the_full_handler() {
     let returned: [u32; 3] = GuestPtr::new(results).read(&f.m.cpu).unwrap();
     assert_eq!(returned, [UNAVAILABLE; 3]);
     let diagnostics = f.m.ext.get::<adv_abi::ApiDiagnostics>();
+    assert!(
+        diagnostics
+            .warnings
+            .keys()
+            .any(|(_, reason)| reason.contains("Stage=0x0; Type=0x1; Value=0x8"))
+    );
     assert_eq!(diagnostics.warnings.len(), 3);
     assert_eq!(diagnostics.warnings.values().sum::<u64>(), 3);
 }

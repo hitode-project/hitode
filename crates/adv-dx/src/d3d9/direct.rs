@@ -126,6 +126,28 @@ impl HotDevice {
         hot.refresh_all();
         hot
     }
+    fn fixed_bindings(&self) -> Option<[bool; 2]> {
+        self.shaders
+            .pixel
+            .is_none()
+            .then_some([self.texture.is_some(), self.shaders.textures[1].is_some()])
+    }
+    pub(super) fn stages(&self) -> crate::fixed::Stages {
+        self.fixed_bindings()
+            .map(|bound| self.fixed.stages(bound))
+            .unwrap_or_default()
+    }
+    pub(super) fn sampled_textures(&self, mask: u32) -> impl Iterator<Item = (usize, Id)> + '_ {
+        std::iter::once(self.texture)
+            .chain(self.shaders.textures[1..].iter().copied())
+            .enumerate()
+            .filter_map(move |(slot, id)| {
+                id.filter(|_| mask & (1 << slot) != 0).map(|id| (slot, id))
+            })
+    }
+    pub(super) fn fixed_draw_key(&self) -> u128 {
+        self.fixed.draw_key(self.fixed_bindings())
+    }
     pub(super) fn class_key(&self, class: usize) -> u128 {
         use recording::hash;
         let f = &self.fixed;

@@ -19,28 +19,22 @@
     if (index >= 0) return last - index;
     return columns > (choices[last] ?? 0) ? 0 : last;
   });
-  const at = (value: number) => (last > 0 ? (value / last) * 100 : 0);
+  const ratio = $derived(last > 0 ? stop / last : 0);
 </script>
 
-<div class="size" title={t("每行 {0} 个", columns)}>
-  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-    <rect x="2" y="2" width="5" height="5" rx="1" /><rect x="9" y="2" width="5" height="5" rx="1" /><rect x="2" y="9" width="5" height="5" rx="1" /><rect x="9" y="9" width="5" height="5" rx="1" />
-  </svg>
-  <div class="slider">
+<div class="size" title={t("{0} 列", columns)}>
+  <div class="slider" style:--pos={ratio}>
     <div class="track">
       <div class="rail"></div>
-      {#each choices as _, i (i)}<span class="tick" style:left="{at(i)}%"></span>{/each}
-      <div class="thumb" style:left="{at(stop)}%"></div>
+      <div class="fill"></div>
+      <div class="thumb"></div>
     </div>
     <input
       type="range" min="0" max={last} step="1" value={stop}
-      aria-label={t("封面大小")} aria-valuetext={t("每行 {0} 个", columns)}
+      aria-label={t("封面大小")} aria-valuetext={t("{0} 列", columns)}
       oninput={(e) => onpick(choices[last - Number(e.currentTarget.value)]!)}
     />
   </div>
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-    <rect x="2.5" y="2.5" width="11" height="11" rx="2" />
-  </svg>
 </div>
 
 <style>
@@ -52,43 +46,41 @@
   }
   .slider {
     position: relative;
-    width: 88px;
+    width: 76px;
     height: 28px;
   }
   .track {
     position: absolute;
     inset: 0 7px;
   }
-  .rail {
+  .rail, .fill {
     position: absolute;
-    left: 0;
-    right: 0;
     top: 50%;
-    height: 3px;
-    margin-top: -1.5px;
-    border-radius: 2px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 99px;
     background: var(--line);
   }
-  .tick {
-    position: absolute;
-    top: 50%;
-    width: 3px;
-    height: 3px;
-    margin: -1.5px 0 0 -1.5px;
-    border-radius: 2px;
-    background: var(--fg3);
-    opacity: 0.6;
+  .rail { width: 100%; box-shadow: inset 0 0 0 1px var(--line); }
+  .fill {
+    width: 100%;
+    transform-origin: left center;
+    transform: scaleX(var(--pos, 0));
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
+  .fill, .thumb { background: var(--fg3); }
+  :global([data-layout="floating"]) :is(.fill, .thumb) { background: var(--accent-fill); }
   .thumb {
     position: absolute;
     top: 50%;
+    left: 0;
     width: 14px;
     height: 14px;
     margin: -7px 0 0 -7px;
-    border-radius: 7px;
-    background: #fff;
-    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.3);
-    transition: left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1.5px var(--panel), 0 1px 4px rgba(0, 0, 0, 0.24);
+    transform: translate3d(calc(var(--pos, 0) * 62px), 0, 0);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
   input {
     position: absolute;
@@ -104,7 +96,7 @@
     outline-offset: 2px;
   }
   @media (prefers-reduced-motion: reduce) {
-    .thumb {
+    .fill, .thumb {
       transition: none;
     }
   }

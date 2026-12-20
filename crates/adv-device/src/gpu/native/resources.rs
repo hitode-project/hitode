@@ -29,12 +29,12 @@ fn format(format: TexelFormat) -> adv_gpu::Format {
 }
 
 fn stores(device: &adv_gpu::Device, texel: TexelFormat) -> bool {
-    // The public caps API has no transfer bits; COPY_DST is requested at
-    // resource creation alongside the reported sampled capability.
+    // Stored textures are sampled with both point and linear filters.
+    // COPY_DST is requested at creation because caps have no transfer bits.
     device
         .caps()
         .format(format(texel))
-        .contains(adv_gpu::FormatCaps::SAMPLED)
+        .contains(adv_gpu::FormatCaps::SAMPLED | adv_gpu::FormatCaps::FILTERED)
 }
 
 fn fixed(
@@ -190,6 +190,11 @@ impl Image {
             },
         }
     }
+    /// Level addressed by a surface copy or upload through this view.
+    pub fn base_mip(&self) -> u32 {
+        self.id().level.unwrap_or(0)
+    }
+
     pub fn mip_levels(&self) -> u32 {
         match &self.storage {
             Storage::Fixed { image, level, .. } => {
@@ -433,13 +438,31 @@ impl Gpu {
         })
     }
     pub fn target_levels(&self, width: u32, height: u32, levels: u32) -> Result<Target, Error> {
+        self.color_target_levels(width, height, levels, TexelFormat::Bgra8)
+    }
+
+    pub fn supports_color_target(&self, texel: TexelFormat) -> bool {
+        use adv_gpu::FormatCaps as C;
+        self.device
+            .caps()
+            .format(format(texel))
+            .contains(C::COLOR | C::BLEND | C::SAMPLED | C::FILTERED)
+    }
+
+    pub fn color_target_levels(
+        &self,
+        width: u32,
+        height: u32,
+        levels: u32,
+        texel: TexelFormat,
+    ) -> Result<Target, Error> {
         Ok(Target {
             image: fixed(
                 &self.device,
                 width,
                 height,
                 levels,
-                TexelFormat::Bgra8,
+                texel,
                 Usage::SAMPLED | Usage::COPY_DST | Usage::COLOR | Usage::COPY_SRC,
             )?,
             depth: None,

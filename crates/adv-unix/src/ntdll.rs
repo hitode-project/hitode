@@ -178,11 +178,7 @@ fn dos_file_name(env: &mut Env<'_>) -> Outcome {
         false if disposition == FILE_OPEN => return Outcome::Return(status::OBJECT_NAME_NOT_FOUND),
         false => status::NO_SUCH_FILE,
     };
-    let mounts = volume::mounts(env);
-    let original = mounts.original(&host);
-    let nt = mounts
-        .nt_name(original)
-        .unwrap_or_else(|| path::nt_name(&env.ext.get::<Files>().dosdevices, original));
+    let nt = volume::mounts(env).nt_name(&env.ext.get::<Files>().dosdevices, &host);
     let dos = match nt.strip_prefix(r"\??\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
         _ => format!(r"\\{}", &nt[2..]),

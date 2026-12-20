@@ -352,7 +352,7 @@ fn position_inputs(layout: VertexLayout) -> Vec<Input> {
         inputs.push(Input {
             stream: layout.streams[1] as usize,
             offset,
-            format: AttributeFormat::Bgra8Unorm,
+            format: layout.color_format,
             register: 1,
         });
     }
