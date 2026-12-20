@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.hardware.BatteryState
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -83,6 +84,7 @@ class MainActivity : TauriActivity() {
     private var previousOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var previousKeepScreenOn = false
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val displayManager by lazy { getSystemService(DisplayManager::class.java) }
     private val inputManager by lazy { getSystemService(InputManager::class.java) }
     private val nsdManager by lazy { getSystemService(NsdManager::class.java) }
     private val wifiManager by lazy { applicationContext.getSystemService(WifiManager::class.java) }
@@ -136,6 +138,11 @@ class MainActivity : TauriActivity() {
         override fun onInputDeviceAdded(deviceId: Int) = syncGamepadDevice(deviceId)
         override fun onInputDeviceChanged(deviceId: Int) = syncGamepadDevice(deviceId)
         override fun onInputDeviceRemoved(deviceId: Int) = removeGamepadDevice(deviceId)
+    }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = applyPreferredRefreshRate()
+        override fun onDisplayChanged(displayId: Int) = applyPreferredRefreshRate()
+        override fun onDisplayRemoved(displayId: Int) = applyPreferredRefreshRate()
     }
 
     private data class TrackedGamepad(
@@ -196,6 +203,8 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         applyGameBars()
+        applyPreferredRefreshRate()
+        displayManager?.registerDisplayListener(displayListener, mainHandler)
         inputManager?.registerInputDeviceListener(gamepadListener, mainHandler)
     }
 
@@ -307,6 +316,35 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    /** Opt into the active display's highest refresh rate (built-in or external). */
+    private fun applyPreferredRefreshRate() {
+        runCatching {
+            val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val currentMode = currentDisplay.mode ?: return
+            val bestMode = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            val params = window.attributes
+            @Suppress("DEPRECATION")
+            val sameRate = params.preferredRefreshRate == bestMode.refreshRate
+            if (params.preferredDisplayModeId != bestMode.modeId || !sameRate) {
+                params.preferredDisplayModeId = bestMode.modeId
+                @Suppress("DEPRECATION")
+                params.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = params
+            }
+        }
+    }
+
     private fun requestAudioFocus() {
         val granted = audioManager.requestAudioFocus(audioRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         if (granted) nativeAudioDuck(false)
@@ -331,6 +369,7 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        applyPreferredRefreshRate()
         if (gameMode) requestAudioFocus()
         updateGameState()
         runCatching { nativeSystemDeviceName(readSystemDeviceName()) }
@@ -362,7 +401,10 @@ class MainActivity : TauriActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyGameBars()
+        if (hasFocus) {
+            applyGameBars()
+            applyPreferredRefreshRate()
+        }
         // AND-APP-14: a system panel the pen's side button summoned takes that press.
         if (!hasFocus) nativeFocusLost()
     }
@@ -393,6 +435,7 @@ class MainActivity : TauriActivity() {
         }
         nativeDestroy()
         stopGamepadTick()
+        displayManager?.unregisterDisplayListener(displayListener)
         inputManager?.unregisterInputDeviceListener(gamepadListener)
         unregisterNoisyReceiver()
         if (gameMode) abandonAudioFocus()

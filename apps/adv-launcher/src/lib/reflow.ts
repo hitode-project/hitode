@@ -5,7 +5,7 @@ import type { LibraryFilter } from "./types";
 // each card from where it was. Measurements include running animations, so a
 // change in the middle of one continues from what is on screen.
 
-const EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+const EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 /** The id of the animations played here. */
 export const REFLOW = "reflow";
 
@@ -125,12 +125,12 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
   }
   // Write phase: apply transformOrigin and start animations.
   for (const { card, dx, dy, cover, captions, resized, scaleX, scaleY, foot, setOrigin } of moves) {
-    card.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], options);
+    card.animate([{ transform: `translate3d(${dx}px, ${dy}px, 0)` }, { transform: "none" }], options);
     if (!resized || !cover) continue;
     // A static origin: an animated one would keep the animation off the compositor.
     if (setOrigin) cover.style.transformOrigin = "0 0";
     cover.animate([{ transform: `scale(${scaleX}, ${scaleY})` }, { transform: "none" }], options);
-    for (const caption of captions) caption.animate([{ transform: `translateY(${foot}px)` }, { transform: "none" }], options);
+    for (const caption of captions) caption.animate([{ transform: `translate3d(0, ${foot}px, 0)` }, { transform: "none" }], options);
   }
 }
 

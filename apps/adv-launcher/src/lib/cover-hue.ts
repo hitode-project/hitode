@@ -88,17 +88,26 @@ function cacheKey(raw: string): string {
 const MAX_HUES = 128;
 const hues = new Map<string, number | undefined>();
 const inlineHues = new WeakMap<object, { key: string; hue: number | undefined }>();
-export function coverHue(image: HTMLImageElement, owner?: object): number | undefined {
+export function peekCoverHue(image: HTMLImageElement, owner?: object): { hit: boolean; hue: number | undefined } {
   const key = image.currentSrc || image.src;
   if (owner && key.startsWith("data:")) {
     const known = inlineHues.get(owner);
-    if (known?.key === key) return known.hue;
-  } else if (hues.has(key)) {
+    if (known?.key === key) return { hit: true, hue: known.hue };
+    return { hit: false, hue: undefined };
+  }
+  if (hues.has(key)) {
     const val = hues.get(key);
     hues.delete(key);
     hues.set(key, val);
-    return val;
+    return { hit: true, hue: val };
   }
+  return { hit: false, hue: undefined };
+}
+
+export function coverHue(image: HTMLImageElement, owner?: object): number | undefined {
+  const cached = peekCoverHue(image, owner);
+  if (cached.hit) return cached.hue;
+  const key = image.currentSrc || image.src;
   const pixels = sample(image);
   const hue = pixels && dominantHue(pixels);
   // Never retain an inline cover beyond the lifetime of its game.

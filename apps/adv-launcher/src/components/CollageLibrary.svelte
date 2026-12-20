@@ -345,14 +345,22 @@
     if (scroller) holdPaper(scroller.scrollTop - before);
   }
   // Input may arrive in bursts or at half the screen refresh rate. Keep only
-  // the latest target and interpolate between samples on the display clock.
-  function drawZoom() {
+  // the latest target and interpolate smoothly on any refresh rate (60–240Hz).
+  let lastZoomTick = 0;
+  function drawZoom(now: number) {
     frame = 0;
-    if (!board || !pinchAt) return;
+    if (!board || !pinchAt) {
+      lastZoomTick = 0;
+      return;
+    }
     const target = density / scale;
-    factor = reduced.current || Math.abs(target - factor) < .001 ? target : factor + (target - factor) * .65;
+    const dt = lastZoomTick ? Math.min((now - lastZoomTick) / 1000, 0.05) : 1 / 120;
+    lastZoomTick = now;
+    const alpha = 1 - Math.exp(-dt * 48);
+    factor = reduced.current || Math.abs(target - factor) < .001 ? target : factor + (target - factor) * alpha;
     board.style.transform = `scale(${factor})`;
     if (factor !== target) frame = requestAnimationFrame(drawZoom);
+    else lastZoomTick = 0;
   }
 
   function pinch(multiplier: number, at: { x: number; y: number }) {
@@ -395,6 +403,7 @@
   async function finishPinch() {
     cancelAnimationFrame(frame);
     frame = 0;
+    lastZoomTick = 0;
     lastMultiplier = 1;
     if (!pinchAt || !board || !scroller) return;
     const grid = board, shelf = scroller;

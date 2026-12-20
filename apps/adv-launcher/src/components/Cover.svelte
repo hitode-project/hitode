@@ -21,26 +21,29 @@
   // Share one observer across windowed covers so far-offscreen tiles release
   // decoded RGBA bitmaps while keeping a generous scroll buffer pre-mounted.
   const windowCallbacks = new WeakMap<Element, (visible: boolean) => void>();
-  let windowObserver: IntersectionObserver | null = null;
+  const windowObservers = new Map<string, IntersectionObserver>();
   function observeWindow(node: Element, onChange: (visible: boolean) => void): () => void {
     if (typeof IntersectionObserver === "undefined") {
       onChange(true);
       return () => {};
     }
-    if (!windowObserver) {
-      windowObserver = new IntersectionObserver(
+    const margin = document.documentElement.dataset.device === "phone" ? "900px 600px" : "2400px 800px";
+    let observer = windowObservers.get(margin);
+    if (!observer) {
+      observer = new IntersectionObserver(
         (entries) => {
           for (const entry of entries) {
             windowCallbacks.get(entry.target)?.(entry.isIntersecting);
           }
         },
-        { rootMargin: "900px 600px" },
+        { rootMargin: margin },
       );
+      windowObservers.set(margin, observer);
     }
     windowCallbacks.set(node, onChange);
-    windowObserver.observe(node);
+    observer.observe(node);
     return () => {
-      windowObserver?.unobserve(node);
+      observer.unobserve(node);
       windowCallbacks.delete(node);
     };
   }
@@ -50,7 +53,7 @@
   import type { Snippet } from "svelte";
   import { untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { coverHue } from "../lib/cover-hue";
+  import { coverHue, peekCoverHue } from "../lib/cover-hue";
   import { library } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
@@ -102,13 +105,18 @@
 
   let deferredHue = $state.raw<{ url: string; value: number | undefined }>();
   let pendingHueImage: { url: string; image: HTMLImageElement } | undefined;
-  const syncHue = $derived(loaded && loaded.url === game.coverUrl && loaded.image && !hidden && ontint
-    ? coverHue(loaded.image, game)
-    : undefined);
+  const cachedTint = $derived.by(() => {
+    if (!ontint || hidden || !loaded || loaded.url !== game.coverUrl || !loaded.image) {
+      return { hit: false, hue: undefined as number | undefined };
+    }
+    return peekCoverHue(loaded.image, game);
+  });
   $effect(() => {
     const ready = loaded;
     const url = game.coverUrl;
-    if (ontint || hidden || !ready || ready.url !== url || !measure || !appearance.floatingLibrary) {
+    const needsTileHue = !ontint && !!measure && appearance.floatingLibrary;
+    const needsDetailHue = !!ontint && !cachedTint.hit;
+    if (hidden || !ready || ready.url !== url || (!needsTileHue && !needsDetailHue)) {
       deferredHue = undefined;
       return;
     }
@@ -123,7 +131,11 @@
     });
     return () => { canceled = true; };
   });
-  const hue = $derived(ontint ? syncHue : deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined);
+  const hue = $derived(
+    ontint
+      ? (cachedTint.hit ? cachedTint.hue : deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined)
+      : (deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined),
+  );
   $effect(() => ontint?.(hue));
   $effect(() => {
     if (!game.coverUrl || hidden) onart?.(undefined);
@@ -201,7 +213,7 @@
     overflow: hidden;
     contain: layout style paint;
     box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.06);
-    transition: transform 0.18s ease, box-shadow 0.18s ease;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .tile {
     height: var(--cover-height);
