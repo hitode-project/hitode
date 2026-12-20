@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
+  import { fade, scale } from "svelte/transition";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -13,6 +15,7 @@
 
   let { record, onclose }: { record: Game; onclose: () => void } = $props();
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let busy = $state(false);
   let confirmDelete = $state(false);
   let error = $state("");
@@ -79,8 +82,8 @@
 />
 
 <div class="backdrop" use:portal>
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading">
+  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:fade={{ duration: reduced.current ? 0 : 160 }}></button>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:scale={{ start: 0.96, duration: reduced.current ? 0 : 180 }}>
     <header class="head">
       <h2 id="record-dialog-heading">{t("游玩记录")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} disabled={busy || reimporting} onclick={dismiss}>

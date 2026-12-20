@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
+  import { fade, fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import StickerSize from "./StickerSize.svelte";
@@ -35,6 +37,38 @@
     sheet?.focus();
   });
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
+  const landscape = new MediaQuery("(max-height: 540px) and (min-width: 540px)");
+
+  let drag: { id: number; x: number; y: number } | null = null;
+  let dragging = $state(false);
+  let offset = $state(0);
+
+  function dragStart(event: PointerEvent & { currentTarget: HTMLElement }) {
+    if (landscape.current || !event.isPrimary || event.button !== 0) return;
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    dragging = true;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer.
+    }
+  }
+  function dragMove(event: PointerEvent) {
+    if (drag?.id !== event.pointerId) return;
+    const dy = event.clientY - drag.y;
+    offset = dy > Math.abs(event.clientX - drag.x) ? dy : 0;
+  }
+  function dragEnd(event: PointerEvent) {
+    if (drag?.id !== event.pointerId) return;
+    const dy = event.clientY - drag.y;
+    const dismiss = event.type === "pointerup" && dy >= 64 && dy > Math.abs(event.clientX - drag.x);
+    drag = null;
+    dragging = false;
+    offset = 0;
+    if (dismiss) onclose();
+  }
+
   function pick(sort: LibrarySort) {
     prefs.librarySort = sort;
     savePrefs();
@@ -42,10 +76,30 @@
 </script>
 
 <div class="pa">
-  <button class="scrim" aria-label={t("关闭")} onclick={onclose}></button>
-  <div class="sheet" role="dialog" aria-modal="true" aria-label={t("排列")} tabindex="-1" bind:this={sheet}
-    onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), onclose())}>
-    <div class="grab" aria-hidden="true"></div>
+  <button class="scrim" aria-label={t("关闭")} onclick={onclose} transition:fade={{ duration: reduced.current ? 0 : 180 }}></button>
+  <div
+    class="sheet"
+    class:dragging
+    role="dialog"
+    aria-modal="true"
+    aria-label={t("排列")}
+    tabindex="-1"
+    bind:this={sheet}
+    style:translate={offset ? `0 ${offset}px` : undefined}
+    transition:fly={landscape.current ? { x: 280, duration: reduced.current ? 0 : 220 } : { y: 260, duration: reduced.current ? 0 : 240 }}
+    onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), onclose())}
+  >
+    <div
+      class="grab-area"
+      aria-hidden="true"
+      onpointerdown={dragStart}
+      onpointermove={dragMove}
+      onpointerup={dragEnd}
+      onpointercancel={dragEnd}
+      onlostpointercapture={dragEnd}
+    >
+      <div class="grab"></div>
+    </div>
     <div class="head">{t("排序")}</div>
     <div role="radiogroup" aria-label={t("排序")}>
       {#each sorts as s (s.value)}
@@ -92,17 +146,16 @@
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 20;
+    z-index: 42;
     background: var(--scrim);
     cursor: pointer;
-    animation: fade 0.2s ease-out;
   }
   .sheet {
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 21;
+    z-index: 43;
     box-sizing: border-box;
     max-width: 480px;
     margin: 0 auto;
@@ -115,36 +168,21 @@
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
     outline: none;
     scrollbar-width: none;
-    animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: translate 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
-  @keyframes slide-left {
-    from {
-      transform: translateX(100%);
-    }
-    to {
-      transform: none;
-    }
+  .sheet.dragging {
+    transition: none;
   }
-  @keyframes up {
-    from {
-      transform: translateY(100%);
-    }
-    to {
-      transform: none;
-    }
-  }
-  @keyframes fade {
-    from {
-      opacity: 0;
-    }
-    to {
-      opacity: 1;
-    }
+  .grab-area {
+    display: grid;
+    place-items: center;
+    min-height: 24px;
+    touch-action: none;
+    cursor: grab;
   }
   .grab {
     width: 36px;
     height: 5px;
-    margin: 5px auto 4px;
     border-radius: 3px;
     background: var(--line);
   }
@@ -173,6 +211,7 @@
     display: flex;
     color: var(--accent);
     opacity: 0;
+    transition: opacity 0.16s ease;
   }
   .ck.on {
     opacity: 1;
@@ -238,9 +277,8 @@
       border-radius: 20px 0 0 20px;
       border-left: 1px solid var(--line);
       box-shadow: -12px 0 36px rgba(0, 0, 0, 0.24);
-      animation: slide-left 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
     }
-    .grab {
+    .grab-area {
       display: none;
     }
     .head {

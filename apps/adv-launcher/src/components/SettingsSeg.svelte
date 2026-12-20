@@ -59,6 +59,7 @@
     color: var(--fg2);
     cursor: pointer;
     white-space: nowrap;
+    transition: background-color 0.18s ease, color 0.16s ease, box-shadow 0.18s ease;
   }
   .sheet button {
     height: 28px;
@@ -102,5 +103,8 @@
   :global(:root[data-theme="dark"]) .sheet,
   :global(:root[data-theme="dark"]) .phone-sheet {
     --seg-on: #3a3a3e;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: none; }
   }
 </style>

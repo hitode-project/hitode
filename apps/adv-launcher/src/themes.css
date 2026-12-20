@@ -66,6 +66,7 @@
   --control-fill: color-mix(in srgb, var(--accent) 10%, var(--panel));
   --glass-fill: color-mix(in srgb, var(--panel) 58%, transparent);
   --glass-blur: blur(14px) saturate(1.25);
+  --toast-blur: blur(20px);
   --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .24), 0 0 0 1px var(--line), 0 8px 22px -6px rgb(0 0 0 / .24);
   --button-shadow: 0 12px 18px -7px color-mix(in srgb, var(--accent-fill) 66%, transparent);
   --dialog-radius: 40px;
@@ -116,6 +117,9 @@
 :root[data-backdrop="solid"] { --canvas: var(--bg-solid); }
 :root[data-backdrop="warm"] { --canvas: var(--bg-warm); }
 @media (prefers-reduced-transparency: reduce) {
+  :root {
+    --toast-blur: none;
+  }
   :root[data-material="raised"] {
     --glass-fill: var(--panel);
     --glass-blur: none;

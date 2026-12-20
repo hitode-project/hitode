@@ -168,7 +168,11 @@
   }
   function start(e: PointerEvent & { currentTarget: HTMLButtonElement }) {
     if (e.button !== 0 || points.size >= 2) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer.
+    }
     points.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (points.size === 2) {
       pinch = { distance: distance(), zoom };
@@ -176,6 +180,7 @@
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
     const handle = e.target instanceof HTMLElement ? (e.target.dataset.handle ?? "") : "";
     drag = { x: e.clientX, y: e.clientY, box, w: rect.width, h: rect.height, handle };
   }
@@ -183,6 +188,12 @@
     if (!points.delete(e.pointerId)) return;
     pinch = undefined;
     drag = undefined;
+  }
+  function wheel(e: WheelEvent) {
+    if (!ready || hidden || saving) return;
+    e.preventDefault();
+    const factor = Math.exp(-Math.max(-60, Math.min(60, e.deltaY)) / 240);
+    zoom = clamp(Math.round(zoom * factor * 100) / 100, 1, 5);
   }
   function pan(e: PointerEvent & { currentTarget: HTMLButtonElement }) {
     if (!points.has(e.pointerId)) return;
@@ -241,27 +252,42 @@
               aria-label={t("拖动调整裁切区域")}
               onpointerdown={start}
               onpointermove={pan}
+              onpointerup={end}
+              onpointercancel={end}
               onlostpointercapture={end}
+              onwheel={wheel}
               onkeydown={keys}
               disabled={!ready || hidden || saving}
             >
-              <img
-                src={choice.image.thumbnail}
-                referrerpolicy="no-referrer"
-                alt=""
-                draggable="false"
-                class:blur={hidden}
-                onload={(e) => {
-                  const img = e.currentTarget as HTMLImageElement;
-                  source = choice?.dims ? choice.dims[0] / choice.dims[1] : img.naturalWidth / img.naturalHeight;
-                  ready = true;
-                  if (mode !== -1) free = clamp(source, 0.3, 3);
-                }}
-                onerror={() => {
-                  ready = false;
-                  error = t("图片过大或无法读取");
-                }}
-              />
+              <span class="media">
+                <img
+                  src={choice.image.thumbnail}
+                  referrerpolicy="no-referrer"
+                  alt=""
+                  draggable="false"
+                  class:blur={hidden}
+                  onload={(e) => {
+                    const img = e.currentTarget as HTMLImageElement;
+                    const natural = img.naturalHeight > 0 ? img.naturalWidth / img.naturalHeight : 1;
+                    source = choice?.dims && choice.dims[1] > 0 ? choice.dims[0] / choice.dims[1] : natural;
+                    ready = true;
+                    if (mode !== -1) free = clamp(source, 0.3, 3);
+                  }}
+                  onerror={() => {
+                    ready = false;
+                    error = t("图片过大或无法读取");
+                  }}
+                />
+                {#if ready && !hidden}
+                  <span
+                    class="mask"
+                    style:left={box.x * 100 + "%"}
+                    style:top={box.y * 100 + "%"}
+                    style:width={box.w * 100 + "%"}
+                    style:height={box.h * 100 + "%"}
+                  ></span>
+                {/if}
+              </span>
               {#if ready && !hidden}<span
                   class="frame"
                   style:left={box.x * 100 + "%"}
@@ -317,7 +343,7 @@
         />{Math.round(zoom * 100)}%</label
       >
       <div class="hint">
-        <small>{t("拖动边角缩放，拖动框内移动")}</small><button class="quiet" disabled={saving} onclick={reset}
+        <small>{t("拖动边角缩放，拖动框内移动")}</small><button class="quiet" disabled={!ready || saving || hidden || (mode === 0 && zoom === 1 && cx === 0.5 && cy === 0.5)} onclick={reset}
           >{t("重置")}</button
         >
       </div>
@@ -453,6 +479,9 @@
     height: clamp(180px, 38dvh, 366px);
     background: var(--field);
     border-radius: 16px;
+    padding: 10px;
+    box-sizing: border-box;
+    overflow: hidden;
     position: relative;
     display: grid;
     place-items: center;
@@ -461,19 +490,33 @@
   .picture {
     padding: 0;
     position: relative;
-    overflow: hidden;
+    overflow: visible;
     touch-action: none;
     cursor: move;
     user-select: none;
-    width: min(100%, calc(clamp(180px, 38dvh, 366px) * var(--aspect)));
+    width: min(100%, calc((clamp(180px, 38dvh, 366px) - 20px) * var(--aspect)));
     aspect-ratio: var(--aspect);
     border: none;
     background: none;
   }
-  .picture img {
+  .media {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    display: block;
+    pointer-events: none;
+  }
+  .media img {
     width: 100%;
     height: 100%;
     display: block;
+    pointer-events: none;
+    transition: filter 0.24s ease, transform 0.24s ease;
+  }
+  .mask {
+    position: absolute;
+    box-sizing: border-box;
+    box-shadow: 0 0 0 700px #040811a6;
     pointer-events: none;
   }
   .blur {
@@ -486,7 +529,6 @@
   .frame {
     position: absolute;
     box-sizing: border-box;
-    box-shadow: 0 0 0 700px #040811a6;
     inset: auto;
     border: 2px solid #fffe;
   }
@@ -601,8 +643,8 @@
     cursor: pointer;
   }
   .ratios button[aria-pressed="true"] {
-    background: var(--accent);
-    color: white;
+    background: var(--accent-fill);
+    color: var(--on-accent);
   }
   label {
     font-size: 13px;
@@ -699,7 +741,7 @@
       height: clamp(154px, 27dvh, 250px);
     }
     .picture {
-      width: min(100%, calc(clamp(154px, 27dvh, 250px) * var(--aspect)));
+      width: min(100%, calc((clamp(154px, 27dvh, 250px) - 20px) * var(--aspect)));
     }
     header,
     footer {

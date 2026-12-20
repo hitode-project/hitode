@@ -196,7 +196,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 :root button {
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.2s ease, filter 0.15s ease, transform 0.18s ease, box-shadow 0.18s ease;
 }
-:root button:not(:disabled):active {
+:root button:not(:disabled, .card, .sticker, .picture, .scrim, .shade):active {
   opacity: 0.6;
   transition-duration: 0s;
 }

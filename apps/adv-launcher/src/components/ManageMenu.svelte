@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
+  import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
@@ -38,6 +40,7 @@
     onsettings,
   }: Props = $props();
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let confirming = $state(false);
   let copyInfo = $state<RemovableCopy | null>(null);
   let deleteCopy = $state(false);
@@ -95,7 +98,9 @@
   function onkeydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
       e.preventDefault();
-      onclose();
+      if (removing) return;
+      if (confirming) confirming = false;
+      else onclose();
       return;
     }
     const list = items();
@@ -138,6 +143,7 @@
   tabindex="-1"
   bind:this={menu}
   {onkeydown}
+  transition:fly={{ y: -4, duration: reduced.current ? 0 : 140 }}
 >
   {#if !confirming}
     {#if onlaunch}
@@ -166,8 +172,14 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
-    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={oncover}>{t("更换封面")}</button>
-    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}><span>VNDB</span><span>{t("搜索／关联资料…")}</span></button>
+    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={oncover}>
+      <span class="ic"><Icon name="image" size={15} /></span>
+      <span>{t("更换封面")}</span>
+    </button>
+    <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}>
+      <span class="ic vndb-tag" aria-hidden="true">VN</span>
+      <span>VNDB {t("搜索／关联资料…")}</span>
+    </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onrename}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
       <span>{t("编辑标题…")}</span>
@@ -220,7 +232,6 @@
     display: flex;
     flex-direction: column;
     outline: none;
-    animation: pop 0.14s ease-out;
   }
   :global([data-layout="floating"]) .menu {
     background: var(--panel);
@@ -267,8 +278,19 @@
   }
   .mi .ic {
     flex: 0 0 auto;
+    width: 16px;
     display: grid;
+    place-items: center;
     color: var(--fg2);
+  }
+  .vndb-tag {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    padding: 2px 0;
+    border-radius: 3px;
+    border: 1.2px solid currentColor;
   }
   .mi:hover:not(:disabled) {
     background: var(--hover);
@@ -293,6 +315,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
+    transition: opacity 0.15s ease;
   }
   .ck.on {
     opacity: 1;
