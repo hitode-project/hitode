@@ -22,7 +22,8 @@ pub(super) fn complete(cfg: &OsConfig) -> io::Result<()> {
         return Ok(());
     };
     let template = std::fs::read(template)?;
-    let Some(filled) = fill(cfg, &template) else {
+    let root = cfg.guest_root.trim_end_matches('\\');
+    let Some(filled) = fill(cfg, &template, root) else {
         return Ok(());
     };
     let profile = ci_path(
@@ -38,6 +39,22 @@ pub(super) fn complete(cfg: &OsConfig) -> io::Result<()> {
     );
     let state = ci_path(&profile, &[name]);
     if state.exists() {
+        // External games used to start at the drive root. Only replace that
+        // generated file, allowing for the game rewriting CRLF as LF.
+        if let Some((drive, _)) = root.split_once('\\')
+            && drive.ends_with(':')
+            && let Some(old) = fill(cfg, &template, drive)
+        {
+            let current = std::fs::read(&state)?;
+            let keep = |b: &u8| *b != b'\r';
+            if current
+                .into_iter()
+                .filter(keep)
+                .eq(old.into_iter().filter(keep))
+            {
+                return super::host::write(&state, &filled);
+            }
+        }
         return Ok(());
     }
     // Portable saves already map the profile's save folder onto the game's.
@@ -53,14 +70,13 @@ pub(super) fn complete(cfg: &OsConfig) -> io::Result<()> {
 }
 
 /// The template with its empty install path and executable filled in.
-fn fill(cfg: &OsConfig, template: &[u8]) -> Option<Vec<u8>> {
+fn fill(cfg: &OsConfig, template: &[u8], root: &str) -> Option<Vec<u8>> {
     let empty = |tag: &str| {
         let element = format!("<{tag}></{tag}>").into_bytes();
         template.windows(element.len()).position(|w| w == element)
     };
     let (path, exe) = (empty("InstallPath")?, empty("RunExe")?);
     let codec = crate::Codec::new(cfg.codepage);
-    let root = cfg.guest_root.trim_end_matches('\\');
     let mut filled = Vec::with_capacity(template.len() + 64);
     let mut at = 0;
     for (start, tag, value) in [
@@ -117,6 +133,36 @@ mod tests {
         std::fs::write(&save, b"progress").unwrap();
         complete(&cfg).unwrap();
         assert_eq!(std::fs::read(&save).unwrap(), b"progress");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // spec: HOST-SAVE-5
+    #[test]
+    fn moving_below_the_drive_root_updates_only_the_generated_state() {
+        let root = std::env::temp_dir().join(format!("adv-installer-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = config(&root);
+        cfg.guest_root = r"D:\".into(); // privacy: allow authored guest path
+        complete(&cfg).unwrap();
+        let state = profile(&cfg).join(cfg.exe_name.replace(".exe", "_inst.xml"));
+        let save = profile(&cfg).join("Save/onemes.dat");
+        std::fs::write(&save, b"progress").unwrap();
+        let old = std::fs::read_to_string(&state)
+            .unwrap()
+            .replace("\r\n", "\n");
+        std::fs::write(&state, &old).unwrap();
+
+        cfg.guest_root = r"D:\Games\".into(); // privacy: allow authored guest path
+        complete(&cfg).unwrap();
+        let updated = std::fs::read_to_string(&state).unwrap();
+        let expected = old.replace("D:", r"D:\Games"); // privacy: allow authored guest path
+        assert_eq!(updated.replace("\r\n", "\n"), expected);
+        assert_eq!(std::fs::read(&save).unwrap(), b"progress");
+
+        let custom = old.replace(&cfg.exe_name, "other.exe");
+        std::fs::write(&state, &custom).unwrap();
+        complete(&cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), custom);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
