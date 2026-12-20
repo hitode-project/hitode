@@ -136,10 +136,13 @@
       ? (cachedTint.hit ? cachedTint.hue : deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined)
       : (deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined),
   );
-  $effect(() => ontint?.(hue));
   $effect(() => {
-    if (!game.coverUrl || hidden) onart?.(undefined);
-    else if (loaded?.url === game.coverUrl && loaded.image) onart?.(loaded.image);
+    const value = hue;
+    untrack(() => ontint?.(value));
+  });
+  $effect(() => {
+    const next = !game.coverUrl || hidden ? undefined : loaded?.url === game.coverUrl ? loaded.image : null;
+    if (next !== null) untrack(() => onart?.(next));
   });
 </script>
 

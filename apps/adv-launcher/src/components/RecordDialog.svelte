@@ -8,7 +8,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { portal } from "../lib/portal";
+  import Portal from "./Portal.svelte";
   import { saveOverview } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
   import type { Game } from "../lib/types";
@@ -81,7 +81,8 @@
   }}
 />
 
-<div class="backdrop" use:portal>
+<Portal>
+  <div class="backdrop">
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:fade={{ duration: reduced.current ? 0 : 160 }}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:scale={{ start: 0.96, duration: reduced.current ? 0 : 180 }}>
     <header class="head">
@@ -149,6 +150,7 @@
     </footer>
   </div>
 </div>
+</Portal>
 
 <style>
   .backdrop {

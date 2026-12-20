@@ -8,7 +8,7 @@
   import { call, inTauri } from "../lib/bridge";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { portal } from "../lib/portal";
+  import Portal from "./Portal.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import type { LibraryGame, Novel } from "../lib/host";
   import type { Game } from "../lib/types";
@@ -164,7 +164,8 @@
 {#if editing && selected}
   <CoverEditor novel={selected} draft={draft ?? null} onpick={(value) => (draft = value)} onclose={() => (editing = false)} />
 {/if}
-<div class="backdrop" use:portal>
+<Portal>
+  <div class="backdrop">
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
     <header class="head">
@@ -322,6 +323,7 @@
     </footer>
   </div>
 </div>
+</Portal>
 
 <style>
   .backdrop {

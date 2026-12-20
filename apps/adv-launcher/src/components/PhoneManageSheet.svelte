@@ -103,7 +103,7 @@
   });
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !e.isComposing && !subdialog) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !subdialog) {
       e.preventDefault();
       back();
     }
@@ -132,6 +132,8 @@
 
 </script>
 
+<svelte:window {onkeydown} />
+
 {#if cover}<CoverEditor {game} onclose={() => (cover = false)} />{/if}
 {#if metadata}<Vndb {game} onclose={() => (metadata = false)} />{/if}
 
@@ -148,7 +150,6 @@
       aria-label={t("更多操作")}
       tabindex="-1"
       bind:this={sheet}
-      {onkeydown}
       style:translate={offset ? `0 ${offset}px` : undefined}
       transition:fly={{ y: centered.current ? 14 : 260, duration: reduced.current ? 0 : centered.current ? 170 : 240 }}
     >

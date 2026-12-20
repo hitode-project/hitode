@@ -73,7 +73,15 @@
     prefs.librarySort = sort;
     savePrefs();
   }
+  function onkeydown(e: KeyboardEvent) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
+      e.preventDefault();
+      onclose();
+    }
+  }
 </script>
+
+<svelte:window {onkeydown} />
 
 <div class="pa">
   <button class="scrim" aria-label={t("关闭")} onclick={onclose} transition:fade={{ duration: reduced.current ? 0 : 180 }}></button>
@@ -87,7 +95,6 @@
     bind:this={sheet}
     style:translate={offset ? `0 ${offset}px` : undefined}
     transition:fly={landscape.current ? { x: 280, duration: reduced.current ? 0 : 220 } : { y: 260, duration: reduced.current ? 0 : 240 }}
-    onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), onclose())}
   >
     <div
       class="grab-area"

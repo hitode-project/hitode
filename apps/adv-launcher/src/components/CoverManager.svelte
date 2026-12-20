@@ -22,8 +22,10 @@
   let running = $state(false),
     stopping = $state(false),
     cleaning = $state(false);
-  let editing = $state<Game>(),
-    linking = $state<Game>();
+  let editingId = $state<string | null>(null),
+    linkingId = $state<string | null>(null);
+  const editing = $derived(editingId ? library.get(editingId) : undefined);
+  const linking = $derived(linkingId ? library.get(linkingId) : undefined);
   const unused = $derived(gameStorage.orphanCoverBytes);
   let error = $state(""),
     current = $state(""),
@@ -171,7 +173,7 @@
         <button
           class="edit"
           disabled={running}
-          onclick={() => (editing = game)}
+          onclick={() => (editingId = game.id)}
           aria-label={t("更换封面") + " · " + game.title}
         >
           <span class="art"><Cover {game} lazy windowed /></span>
@@ -186,10 +188,10 @@
             {:else if result?.state === "done"}<small class="ok">{t("已更新")}</small>{/if}
           </span></button
         >
-        {#if !game.vndb}<button class="quiet" disabled={running} onclick={() => (linking = game)}
+        {#if !game.vndb}<button class="quiet" disabled={running} onclick={() => (linkingId = game.id)}
             >{result?.candidates ? t("确认作品") : t("关联")}</button
           >{/if}
-        <button class="quiet" disabled={running} onclick={() => (editing = game)}>{t("选图")}</button>
+        <button class="quiet" disabled={running} onclick={() => (editingId = game.id)}>{t("选图")}</button>
       </div>
     {:else}<p>{t("没有找到作品")}</p>{/each}
   </div>
@@ -197,7 +199,7 @@
 {#if editing}<CoverEditor
     game={editing}
     onclose={() => {
-      editing = undefined;
+      editingId = null;
       void storage();
     }}
   />{/if}
@@ -207,7 +209,7 @@
     {game}
     initial={outcomes[game.id]?.candidates}
     onapplied={() => finish(game)}
-    onclose={() => (linking = undefined)}
+    onclose={() => (linkingId = null)}
   />
 {/if}
 
