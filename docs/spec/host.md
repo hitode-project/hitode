@@ -466,6 +466,7 @@ On Android and iOS, projected dialogs follow the guest's z-order, enabled state 
 
 **Rule**: A game folder holding an empty Silky's Plus `<exe>_inst.xml` template MUST get the installer's per-user state on first run. The filled file MUST name the guest game root and executable, and the `save` template MUST be copied beside it unless portable saves serve it.
 Installer state MUST use the active stack's backing directory for the guest C drive.
+When a game moves below its drive root, the host MUST update the generated drive-root paths without replacing custom state or saves.
 **Verification**: Test
 
 ### HOST-SAVE-6 Tracked save profiles
