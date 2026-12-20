@@ -258,6 +258,7 @@ export function attachControl(options: ControlOptions): (node: Element) => () =>
 
     function onPointerCancel(raw: Event) {
       const event = raw as PointerEvent;
+      if (event.type === "lostpointercapture" && event.target && event.target !== node) return;
       if (pending && pending.id === event.pointerId) {
         const wasTapOnly = pending.tapOnly;
         clearPending();

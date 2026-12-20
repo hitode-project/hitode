@@ -160,6 +160,7 @@
   }
 
   function endDrag(event: PointerEvent) {
+    if (event.type === "lostpointercapture" && event.target !== event.currentTarget) return;
     if (drag?.pointer !== event.pointerId) return;
     if (event.type === "pointerup") {
       moveDrag(event);
