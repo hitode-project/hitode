@@ -51,6 +51,10 @@ export class PinchLayout {
   /** Screen corner of the first card, the origin of every slot. */
   #left: number;
   #top: number;
+  #top0: number;
+  #scroll0: number;
+  #view: { top: number; bottom: number };
+  #reduced: boolean;
   /** How far the list could scroll at the start (below zero when it was short), and the grid's height then. */
   #room: number;
   #tall: number;
@@ -98,10 +102,13 @@ export class PinchLayout {
     this.#width = grid.getBoundingClientRect().width;
     this.#ratio = cover.height / this.#column(columns);
     this.#caption = card.height - cover.height;
+    this.#reduced = reducedMotion();
     this.#left = card.left;
-    this.#top = card.top;
+    this.#top = this.#top0 = card.top;
     const view = scroller.getBoundingClientRect();
-    const foot = grid.getBoundingClientRect().bottom - view.top + scroller.scrollTop + parseFloat(getComputedStyle(scroller).paddingBottom);
+    this.#view = { top: view.top, bottom: view.bottom };
+    this.#scroll0 = scroller.scrollTop;
+    const foot = grid.getBoundingClientRect().bottom - view.top + this.#scroll0 + parseFloat(getComputedStyle(scroller).paddingBottom);
     this.#room = foot - scroller.clientHeight;
     this.#c = this.#target = this.#gear = columns;
     this.#tall = this.#bottom(columns);
@@ -131,9 +138,19 @@ export class PinchLayout {
     this.#run();
   }
 
+  /** Aborts an in-flight pinch and restores the cards without applying a layout change. */
+  cancel(): void {
+    if (this.#frame) {
+      cancelAnimationFrame(this.#frame);
+      this.#frame = 0;
+    }
+    this.#clear();
+  }
+
   /** A new gesture, maybe while the last one still settles: it starts from what is on screen. */
   #grab(at: Point) {
     this.#held = true;
+    this.#top = this.#top0 - (this.#scroller.scrollTop - this.#scroll0);
     this.#from = this.#column(this.#c);
     this.#at = at;
     // The card nearest the fingers, and how far down it they are, stays under them.
@@ -152,7 +169,7 @@ export class PinchLayout {
     this.#frame = 0;
     const dt = Math.min((now - this.#then) / 1000, 1 / 30);
     this.#then = now;
-    if (reducedMotion()) {
+    if (this.#reduced) {
       [this.#c, this.#v] = [this.#target, 0];
     } else {
       this.#v += (OMEGA * OMEGA * (this.#target - this.#c) - 2 * ZETA * OMEGA * this.#v) * dt;
@@ -169,16 +186,17 @@ export class PinchLayout {
   };
 
   #render() {
+    const scroll = this.#scroller.scrollTop;
+    this.#top = this.#top0 - (scroll - this.#scroll0);
     const c = this.#c;
     const anchor = this.#place(this.#anchor.index, c);
     const keep = this.#at.y - this.#top - anchor.y - this.#anchor.along * this.#height(anchor.w);
     // Shown as the list could scroll at this count: the grid's top never comes
     // below the top of the list, nor its foot above the bottom, so laying the
     // count out at the end needs no scroll the list cannot make.
-    const scroll = this.#scroller.scrollTop;
     const room = Math.max(0, this.#room - (this.#tall - this.#bottom(c)));
     this.#shift = Math.min(Math.max(keep, scroll - room), scroll);
-    const view = this.#scroller.getBoundingClientRect();
+    const view = this.#view;
     // The cards on screen now or at the start, and those between.
     for (const group of this.#groups) {
       const first = Math.min(this.#firstBelow(group, view.top - MARGIN, c), this.#firstBelow(group, view.top - MARGIN, this.#n0, 0));
@@ -205,6 +223,7 @@ export class PinchLayout {
       card.style.transformOrigin = "";
       card.style.willChange = "";
     }
+    this.#touched.clear();
     this.#grid.classList.remove("pinching");
   }
 

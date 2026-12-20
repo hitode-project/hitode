@@ -1,6 +1,6 @@
 import { flushSync, tick } from "svelte";
 import { inTauri } from "./bridge";
-import { device } from "./device.svelte";
+import { claimMotion, device } from "./device.svelte";
 import type { LibraryFilter } from "./types";
 
 /** Which screen edge triggered a mobile swipe-back gesture, when known. */
@@ -108,6 +108,7 @@ class Navigator {
       scrollTop: this.#readScroll(),
       focusKey: this.#focusHooks?.capture() ?? null,
     });
+    if (this.#history.length > 50) this.#history.shift();
     this.#show(route, route.name === this.#target.name ? "fade" : "forward");
     this.#sync();
   }
@@ -154,11 +155,12 @@ class Navigator {
       this.#commit();
       return;
     }
-    document.documentElement.dataset.motion = motion;
+    const releaseMotion = claimMotion(motion);
     // Changes asked for before the old screen is captured land together.
-    document.startViewTransition(() => {
+    const transition = document.startViewTransition(() => {
       this.#commit();
     });
+    void transition?.finished.then(releaseMotion, releaseMotion);
   }
 
   #commit(): void {
@@ -201,9 +203,11 @@ class Navigator {
     // Pages that populate their list asynchronously (e.g. SaveStorage / GameStorage)
     // grow after mount; retry until the target offset is reachable or the user scrolls.
     let done = false;
+    let roFrame = 0;
     const stop = () => {
       if (done) return;
       done = true;
+      if (roFrame) cancelAnimationFrame(roFrame);
       mo.disconnect();
       ro?.disconnect();
       clearTimeout(timer);
@@ -221,7 +225,18 @@ class Navigator {
     mo.observe(el, { childList: true, subtree: true });
     let ro: ResizeObserver | undefined;
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(apply);
+      ro = new ResizeObserver(() => {
+        if (done) return;
+        if (typeof requestAnimationFrame === "undefined") {
+          apply();
+          return;
+        }
+        if (roFrame) cancelAnimationFrame(roFrame);
+        roFrame = requestAnimationFrame(() => {
+          roFrame = 0;
+          apply();
+        });
+      });
       ro.observe(el);
       if (el.firstElementChild) ro.observe(el.firstElementChild);
     }

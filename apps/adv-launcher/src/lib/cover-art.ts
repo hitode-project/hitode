@@ -64,19 +64,29 @@ export async function versions(vn: Novel, page: number): Promise<Choices> {
   const src = vn.cover || vn.image?.thumbnail;
   if (!src) return { results: [], more: false };
   const image = await decodeImage(src);
-  const results: Choice[] = [16 / 9, 1, 5 / 7].map((ratio, i) => {
-    const crop = cropBox(image.naturalWidth / image.naturalHeight, ratio, 1, 0.5, 0.5);
-    const canvas = render(image, crop, 2400);
-    return {
-      image: { thumbnail: render(image, crop, 220).toDataURL("image/jpeg", 0.7), sexual: vn.image?.sexual ?? 0 },
-      original: canvas.toDataURL("image/jpeg", 0.96),
-      dims: [canvas.width, canvas.height],
-      title: vn.title,
-      kind: i === 0 ? "dig" : "pkgfront",
-      release: "preview-" + i,
-    };
-  });
-  return { results, more: false };
+  try {
+    const results: Choice[] = [16 / 9, 1, 5 / 7].map((ratio, i) => {
+      const crop = cropBox(image.naturalWidth / image.naturalHeight, ratio, 1, 0.5, 0.5);
+      const canvas = render(image, crop, 2400);
+      const thumb = render(image, crop, 220);
+      try {
+        return {
+          image: { thumbnail: thumb.toDataURL("image/jpeg", 0.7), sexual: vn.image?.sexual ?? 0 },
+          original: canvas.toDataURL("image/jpeg", 0.96),
+          dims: [canvas.width, canvas.height] as [number, number],
+          title: vn.title,
+          kind: i === 0 ? "dig" : "pkgfront",
+          release: "preview-" + i,
+        };
+      } finally {
+        canvas.width = canvas.height = 0;
+        thumb.width = thumb.height = 0;
+      }
+    });
+    return { results, more: false };
+  } finally {
+    image.src = "";
+  }
 }
 
 async function source(game: Pick<Game, "id" | "vndb">, choice: Choice) {
@@ -109,22 +119,26 @@ async function encode(game: Pick<Game, "id" | "vndb">, choice: Choice, box: Crop
   if (inTauri && box.w === 1 && box.h === 1 && choice.kind !== "local" && choice.kind !== "current")
     return original;
   const image = await decodeImage(original);
-  if (box.w === 1 && box.h === 1 && choice.kind !== "local" &&
-      original.startsWith("data:image/") && original.length < (limit * 4) / 3) return original;
+  try {
+    if (box.w === 1 && box.h === 1 && choice.kind !== "local" &&
+        original.startsWith("data:image/") && original.length < (limit * 4) / 3) return original;
 
-  // Encode asynchronously. Only the winning blob crosses the Base64 bridge.
-  const edge = Math.max(image.naturalWidth * box.w, image.naturalHeight * box.h);
-  for (let size = edge; ; size = Math.floor(size * 0.75)) {
-    const canvas = render(image, box, size);
-    try {
-      for (const type of ["image/png", "image/jpeg"]) {
-        const blob = await encodeBlob(canvas, type);
-        if (blob && blob.size > 0 && blob.size <= limit) return asDataUrl(blob);
+    // Encode asynchronously. Only the winning blob crosses the Base64 bridge.
+    const edge = Math.max(image.naturalWidth * box.w, image.naturalHeight * box.h);
+    for (let size = edge; ; size = Math.floor(size * 0.75)) {
+      const canvas = render(image, box, size);
+      try {
+        for (const type of ["image/png", "image/jpeg"]) {
+          const blob = await encodeBlob(canvas, type);
+          if (blob && blob.size > 0 && blob.size <= limit) return await asDataUrl(blob);
+        }
+      } finally {
+        canvas.width = canvas.height = 0;
       }
-    } finally {
-      canvas.width = canvas.height = 0;
+      if (size < 800) throw Error(t("图片过大或无法读取"));
     }
-    if (size < 800) throw Error(t("图片过大或无法读取"));
+  } finally {
+    image.src = "";
   }
 }
 

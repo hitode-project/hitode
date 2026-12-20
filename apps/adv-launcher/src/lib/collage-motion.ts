@@ -77,8 +77,8 @@ export function settleZoom(
   }
 }
 
-const petals = Array.from({ length: 192 }, (_, i) => {
-  const a = (Math.PI * i) / 96;
+const petals = Array.from({ length: 96 }, (_, i) => {
+  const a = (Math.PI * i) / 48;
   return { x: Math.cos(a), y: Math.sin(a), radius: 1 + 0.035 * Math.cos(24 * a) };
 });
 
@@ -106,14 +106,14 @@ export function spread(
       return `${origin.x + r * p.x}px ${origin.y + r * p.y}px`;
     }).join(",") +
     ")";
-  const drawing = scene.querySelector<HTMLElement>(".drawing")!;
-  const rim = drawing.previousElementSibling!;
+  const drawing = scene.querySelector<HTMLElement>(".drawing");
+  const rim = drawing?.previousElementSibling;
   const open = (layer: Element, r: number) => layer.animate(
     { clipPath: [wave(r), wave(radius + r)] },
     { duration: 920, easing: "cubic-bezier(.38,.06,.4,1)" },
   );
-  open(rim, small ? 12 : 20);
-  const reveal = open(drawing, 0);
+  if (rim) open(rim, small ? 12 : 20);
+  const reveal = drawing ? open(drawing, 0) : scene.animate([], { duration: 0 });
   // Keep the same wave timing without forcing style and layout on each card.
   const range = rowRange(layout, viewport.top - grid.top, viewport.bottom - grid.top);
   for (let i = range.start; i < range.end; i++) {
@@ -143,12 +143,20 @@ export function spread(
     animations.push(
       cat.animate(
         { translate: ["0 64px", "0 0"] },
-        { duration: 500, delay: 420 + Math.min(9, i) * 70, fill: "backwards", easing: "cubic-bezier(.2,1.5,.4,1)" },
+        {
+          duration: 500,
+          delay: 420 + Math.min(9, i) * 70,
+          fill: "backwards",
+          composite: "add",
+          easing: "cubic-bezier(.2,1.5,.4,1)",
+        },
       ),
     );
   });
   const count = small ? 9 : 14;
   burst.style.setProperty("--motif", motif);
+  const frag = document.createDocumentFragment();
+  const bits: { bit: HTMLElement; x: number; y: number; rot: number; duration: number; delay: number }[] = [];
   for (let k = 0; k < count; k++) {
     const random = (salt: number) => variation(`bit${serial}-${k}`, salt);
     const angle = ((k + random(1) * 0.7) / count) * Math.PI * 2;
@@ -164,18 +172,27 @@ export function spread(
       top: source.y - viewport.top - size / 2 + "px",
       background: "var(--motif) center/contain no-repeat",
     });
-    burst.append(bit);
-    const x = Math.cos(angle) * distance,
-      y = Math.sin(angle) * distance + 46;
+    frag.append(bit);
+    bits.push({
+      bit,
+      x: Math.cos(angle) * distance,
+      y: Math.sin(angle) * distance + 46,
+      rot: (random(4) - 0.5) * 300,
+      duration: 850 + random(5) * 350,
+      delay: random(6) * 90,
+    });
+  }
+  burst.append(frag);
+  for (const { bit, x, y, rot, duration, delay } of bits) {
     animations.push(
       bit.animate(
         [
           { opacity: 0, transform: "translate(0,0) rotate(0deg) scale(.2)" },
           { opacity: 1, offset: 0.14 },
           { opacity: 1, offset: 0.62 },
-          { opacity: 0, transform: `translate(${x}px,${y}px) rotate(${(random(4) - 0.5) * 300}deg) scale(1)` },
+          { opacity: 0, transform: `translate(${x}px,${y}px) rotate(${rot}deg) scale(1)` },
         ],
-        { duration: 850 + random(5) * 350, delay: random(6) * 90, easing: "cubic-bezier(.15,.6,.4,1)" },
+        { duration, delay, easing: "cubic-bezier(.15,.6,.4,1)" },
       ),
     );
   }

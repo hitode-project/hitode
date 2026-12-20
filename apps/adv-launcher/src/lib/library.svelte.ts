@@ -115,6 +115,20 @@ class Library {
   #recentNow = $state(Date.now());
   #recent = $derived(recentGames(this.games, this.#recentNow));
   #recentSet = $derived(new Set(this.#recent.items));
+  #counts = $derived.by(() => {
+    let favorite = 0;
+    let unstarted = 0;
+    for (const game of this.games) {
+      if (game.favorite) favorite++;
+      if (game.lastPlayed === null) unstarted++;
+    }
+    return {
+      all: this.games.length,
+      recent: this.#recent.items.length,
+      favorite,
+      unstarted,
+    };
+  });
   /** An explicit detail destination or a return from a completed session. */
   focus = $state<string | { afterPlay: string } | null>(null);
   /** Game id currently running through `relocate`, and any copy progress status. */
@@ -236,13 +250,7 @@ class Library {
   }
 
   count(filter: LibraryFilter): number {
-    if (filter === "all") return this.games.length;
-    if (filter === "recent") return this.#recent.items.length;
-    let total = 0;
-    for (const game of this.games) {
-      if (filter === "favorite" ? game.favorite : game.lastPlayed === null) total++;
-    }
-    return total;
+    return this.#counts[filter];
   }
 
   /** Puts an entry the host returned in place of the one with its id (or appends it). */

@@ -9,4 +9,5 @@ export function illustrations(phone: boolean): {
   cats(items: { id: string }[], positions: Record<string, Sticker>, border: number, dark: boolean): { s: string }[];
   cap(id: string, width: number, over: number): string;
   flakes(id: string, count: number, min: number, max: number, alpha: number): string;
+  clear(): void;
 };

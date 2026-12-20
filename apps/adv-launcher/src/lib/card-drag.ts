@@ -60,8 +60,33 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     pointer: number; card: HTMLElement; id: string; index: number; start: string; ids: string[]; slots: { x: number; y: number }[];
     center?: { x: number; y: number };
     grab: { x: number; y: number }; stick: number; x: number; y: number; frame: number;
+    view: { top: number; bottom: number }; lastScroll: number;
   } | null = null;
   let swallowClick = false;
+  let swallowTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearClickSwallow() {
+    swallowClick = false;
+    if (swallowTimer !== null) {
+      clearTimeout(swallowTimer);
+      swallowTimer = null;
+    }
+    window.removeEventListener("click", windowClick, true);
+  }
+
+  function windowClick(event: MouseEvent) {
+    if (!swallowClick || event.detail === 0) return;
+    clearClickSwallow();
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function armClickSwallow() {
+    clearClickSwallow();
+    swallowClick = true;
+    window.addEventListener("click", windowClick, true);
+    swallowTimer = setTimeout(clearClickSwallow, 400);
+  }
 
   const cardOf = (target: EventTarget | null) =>
     target instanceof Element ? (target.closest("[data-id]") as HTMLElement | null) : null;
@@ -82,7 +107,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     // A second finger is a pinch, not a hold.
     if (!event.isPrimary) return endPress();
     if (event.button !== 0) return;
-    swallowClick = false;
+    clearClickSwallow();
     const card = cardOf(event.target);
     if (!card) return;
     const touch = event.pointerType !== "mouse";
@@ -121,7 +146,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     const held = press.lifted && event.type === "pointerup" ? press.card.dataset.id : undefined;
     endPress();
     if (held !== undefined) {
-      swallowClick = true;
+      armClickSwallow();
       options.onhold?.(held);
     }
   }
@@ -142,6 +167,8 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
       x: column * stepX, y: row * stepY,
     }));
     const ids = cards.map((c) => c.dataset.id!);
+    const scroller = options.scroller ?? grid.parentElement!;
+    const view = gridViewport(scroller);
     drag = {
       pointer: press!.pointer, card, id: card.dataset.id!,
       ids, index: cards.indexOf(card), start: ids.join(),
@@ -150,16 +177,31 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
       grab: { x: press!.x - box.left - card.offsetLeft, y: press!.y - box.top - card.offsetTop },
       stick: stepX * STICK,
       x: event.clientX, y: event.clientY, frame: 0,
+      view: { top: view.top, bottom: view.bottom }, lastScroll: 0,
     };
     endPress();
+    clearClickSwallow();
     swallowClick = true;
-    grid.setPointerCapture(drag.pointer);
+    try {
+      grid.setPointerCapture(drag.pointer);
+    } catch {
+      // Synthetic or inactive pointers cannot be captured.
+    }
     for (const running of card.getAnimations({ subtree: true })) if (running.id === REFLOW) running.cancel();
+    card.style.willChange = "transform";
     card.classList.add("dragging");
     grid.classList.add("arranging");
     if (stickers) options.onpreview(drag.ids);
     window.addEventListener("scroll", schedule, true);
-    window.addEventListener("resize", schedule);
+    window.addEventListener("resize", onResize);
+    schedule();
+  }
+
+  function onResize() {
+    if (!drag) return;
+    const scroller = options.scroller ?? grid.parentElement!;
+    const view = gridViewport(scroller);
+    drag.view = { top: view.top, bottom: view.bottom };
     schedule();
   }
 
@@ -170,7 +212,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
   function stop(pending: number) {
     cancelAnimationFrame(pending);
     window.removeEventListener("scroll", schedule, true);
-    window.removeEventListener("resize", schedule);
+    window.removeEventListener("resize", onResize);
   }
 
   /** Once per frame: scroll near an edge, follow the pointer, find the slot under the card. */
@@ -178,16 +220,32 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     if (!drag) return;
     drag.frame = 0;
     const scroller = options.scroller ?? grid.parentElement!;
-    const view = gridViewport(scroller);
+    // Batch all DOM reads before any scrollTop or style writes.
+    const box = grid.getBoundingClientRect();
+    let boxTop = box.top;
+    const cardOffsetX = drag.center ? drag.card.offsetLeft : 0;
+    const cardOffsetY = drag.center ? drag.card.offsetTop : 0;
+    const { view } = drag;
     const speed = drag.y < view.top + EDGE ? drag.y - (view.top + EDGE) : drag.y > view.bottom - EDGE ? drag.y - (view.bottom - EDGE) : 0;
     if (speed) {
-      const top = scroller.scrollTop;
-      scroller.scrollTop = top + Math.max(-1, Math.min(1, speed / EDGE)) * 16;
-      if (scroller.scrollTop !== top) schedule();
+      const now = performance.now();
+      const dt = drag.lastScroll ? now - drag.lastScroll : 16.667;
+      drag.lastScroll = now;
+      const step = Math.min(dt, 50) / 16.667;
+      const prevTop = scroller.scrollTop;
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const targetTop = Math.max(0, Math.min(maxScroll, prevTop + Math.max(-1, Math.min(1, speed / EDGE)) * 16 * step));
+      const actualDelta = targetTop - prevTop;
+      if (actualDelta !== 0) {
+        scroller.scrollTop = targetTop;
+        boxTop -= actualDelta;
+        schedule();
+      }
+    } else {
+      drag.lastScroll = 0;
     }
-    const box = grid.getBoundingClientRect();
     const x = drag.x - box.left - drag.grab.x;
-    const y = drag.y - box.top - drag.grab.y;
+    const y = drag.y - boxTop - drag.grab.y;
     // The nearest slot, with the current one favoured, so a card held on
     // the line between two slots does not make its neighbours flip back and forth.
     const cx = x + (drag.center?.x ?? 0);
@@ -210,15 +268,21 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
       options.onpreview(drag.ids);
       const card = drag.card;
       void tick().then(() => {
-        // A sticker row can rewrap on insertion. Re-anchor in the same
-        // paint as its neighbours instead of jumping for one frame.
-        if (drag?.center && drag.card === card)
+        // A sticker row can rewrap on insertion. Refresh slot centers and re-anchor
+        // in the same paint as its neighbours instead of matching stale coordinates.
+        if (drag?.center && drag.card === card) {
+          const updatedCards = [...grid.children] as HTMLElement[];
+          drag.slots = updatedCards.map((c) => ({
+            x: c.offsetLeft + c.offsetWidth / 2,
+            y: c.offsetTop + c.offsetHeight / 2,
+          }));
           card.style.translate = `${x - card.offsetLeft}px ${y - card.offsetTop}px`;
+        }
         play(grid, before, { skip: card });
       });
     }
     const slot = drag.center
-      ? { x: drag.card.offsetLeft, y: drag.card.offsetTop }
+      ? { x: cardOffsetX, y: cardOffsetY }
       : drag.slots[drag.index]!;
     drag.card.style.translate = `${x - slot.x}px ${y - slot.y}px`;
   }
@@ -229,7 +293,12 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     const { card, id, ids, start, frame: pending, pointer } = drag;
     drag = null;
     stop(pending);
-    if (grid.hasPointerCapture(pointer)) grid.releasePointerCapture(pointer);
+    armClickSwallow();
+    try {
+      if (grid.hasPointerCapture(pointer)) grid.releasePointerCapture(pointer);
+    } catch {
+      // Pointer may already be released or disconnected.
+    }
     const before = measure(grid);
     card.style.translate = "";
     card.classList.remove("dragging", "lifted");
@@ -240,6 +309,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     await tick();
     play(grid, before);
     await Promise.allSettled(card.getAnimations().map((a) => a.finished));
+    card.style.willChange = "";
     card.classList.remove("settling");
   }
 
@@ -270,7 +340,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
 
   function click(event: MouseEvent) {
     if (!swallowClick || event.detail === 0) return;
-    swallowClick = false;
+    clearClickSwallow();
     event.preventDefault();
     event.stopImmediatePropagation();
   }
@@ -302,7 +372,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
 
   const listeners = [
     ["pointerdown", down], ["pointermove", move], ["pointerup", up], ["pointercancel", up],
-    ["contextmenu", contextmenu],
+    ["lostpointercapture", up], ["contextmenu", contextmenu],
   ] as const;
   for (const [name, handler] of listeners) grid.addEventListener(name, handler as EventListener);
   grid.addEventListener("click", click, true);
@@ -317,7 +387,15 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     },
     destroy() {
       endPress();
-      if (drag) stop(drag.frame);
+      clearClickSwallow();
+      if (drag) {
+        stop(drag.frame);
+        drag.card.style.translate = "";
+        drag.card.style.willChange = "";
+        drag.card.classList.remove("dragging", "lifted");
+        grid.classList.remove("arranging");
+        drag = null;
+      }
       for (const [name, handler] of listeners) grid.removeEventListener(name, handler as EventListener);
       grid.removeEventListener("click", click, true);
       grid.removeEventListener("touchmove", touchmove);

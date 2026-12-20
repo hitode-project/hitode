@@ -87,29 +87,49 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
   for (const animation of cancel) animation.cancel();
   if (!motion) return;
   const options = { duration, easing: EASE, id: REFLOW };
-  const visible = cards.flatMap(({ card, from, art }) => {
+  // Read phase: measure all visible cards and origins before any style or animation writes.
+  const moves: {
+    card: HTMLElement;
+    dx: number;
+    dy: number;
+    cover: HTMLElement | undefined;
+    captions: HTMLElement[];
+    resized: boolean;
+    scaleX: number;
+    scaleY: number;
+    foot: number;
+    setOrigin: boolean;
+  }[] = [];
+  for (const { card, from, art } of cards) {
     const to = card.getBoundingClientRect();
-    if (!seen(from) && !seen(to)) return [];
+    if (!seen(from) && !seen(to)) continue;
     const [cover, ...captions] = card.children as unknown as HTMLElement[];
     const target = cover?.getBoundingClientRect() ?? to;
-    return [{ card, from, art, to, cover, captions, target }];
-  });
-  for (const { card, from, art, to, cover, captions, target } of visible) {
-    const dx = from.left - to.left;
-    const dy = from.top - to.top;
     // A double cover includes the gap. At one column it loses its span
     // entirely, so a width change cannot predict the vertical scale.
     if (!target.width || !target.height) continue;
+    const dx = from.left - to.left;
+    const dy = from.top - to.top;
     const scaleX = art.width / target.width;
     const scaleY = art.height / target.height;
     const resized = Math.abs(scaleX - 1) > 0.002 || Math.abs(scaleY - 1) > 0.002;
     if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && !resized) continue;
+    let setOrigin = false;
+    if (resized && cover) {
+      const inline = cover.style.transformOrigin;
+      if (inline !== "0 0" && inline !== "0px 0px") {
+        setOrigin = getComputedStyle(cover).transformOrigin !== "0px 0px";
+      }
+    }
+    moves.push({ card, dx, dy, cover, captions, resized, scaleX, scaleY, foot: art.height - target.height, setOrigin });
+  }
+  // Write phase: apply transformOrigin and start animations.
+  for (const { card, dx, dy, cover, captions, resized, scaleX, scaleY, foot, setOrigin } of moves) {
     card.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], options);
     if (!resized || !cover) continue;
     // A static origin: an animated one would keep the animation off the compositor.
-    cover.style.transformOrigin = "0 0";
+    if (setOrigin) cover.style.transformOrigin = "0 0";
     cover.animate([{ transform: `scale(${scaleX}, ${scaleY})` }, { transform: "none" }], options);
-    const foot = art.height - target.height;
     for (const caption of captions) caption.animate([{ transform: `translateY(${foot}px)` }, { transform: "none" }], options);
   }
 }
@@ -156,7 +176,9 @@ export async function resize(grid: HTMLElement, scroller: HTMLElement, apply: ()
 // retrigger the transition. The control and scroller share an offset parent.
 export function watchOverlap(control: HTMLElement, scroller: HTMLElement, art: Element, set: (over: boolean) => void) {
   let observer: IntersectionObserver | undefined;
-  const resize = new ResizeObserver(() => {
+  let frame = 0;
+  const measureOverlap = () => {
+    frame = 0;
     const top = control.offsetTop - scroller.offsetTop;
     const left = control.offsetLeft - scroller.offsetLeft;
     const bottom = scroller.clientHeight - top - control.offsetHeight;
@@ -165,10 +187,15 @@ export function watchOverlap(control: HTMLElement, scroller: HTMLElement, art: E
     observer?.disconnect();
     observer = new IntersectionObserver(([entry]) => set(!!entry?.isIntersecting), { root: scroller, rootMargin });
     observer.observe(art);
+  };
+  const resize = new ResizeObserver(() => {
+    if (frame) cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(measureOverlap);
   });
   resize.observe(scroller);
   resize.observe(control);
   return () => {
+    if (frame) cancelAnimationFrame(frame);
     resize.disconnect();
     observer?.disconnect();
     set(false);

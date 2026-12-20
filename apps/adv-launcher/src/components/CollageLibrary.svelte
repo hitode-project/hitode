@@ -1,3 +1,14 @@
+<script module lang="ts">
+  const flower =
+    "polygon(" +
+    Array.from({ length: 144 }, (_, i) => {
+      const a = (Math.PI * i) / 72,
+        r = 46 + 3.8 * Math.cos(a * 12);
+      return `${50 + r * Math.cos(a)}% ${50 + r * Math.sin(a)}%`;
+    }).join(",") +
+    ")";
+</script>
+
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { MediaQuery, SvelteMap } from "svelte/reactivity";
@@ -32,7 +43,7 @@
     query,
     filter,
     preview = $bindable(),
-    overlap = $bindable(),
+    onoverlap,
   }: {
     items: Game[];
     selected: Game | undefined;
@@ -45,7 +56,7 @@
     query: string;
     filter: LibraryFilter;
     preview: string[] | null;
-    overlap: number;
+    onoverlap?: (value: number) => void;
   } = $props();
   const small = new MediaQuery("(max-width: 700px), (max-height: 510px)");
   const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
@@ -63,7 +74,17 @@
   let factor = 1;
   let lastMultiplier = 1;
   let frame = 0;
-  onDestroy(() => cancelAnimationFrame(frame));
+  let ratioFrame = 0;
+  let overlapFrame = 0;
+  let lastOverlap = -1;
+  const pendingRatios = new Map<string, number>();
+  onDestroy(() => {
+    cancelAnimationFrame(frame);
+    cancelAnimationFrame(ratioFrame);
+    cancelAnimationFrame(overlapFrame);
+    pendingRatios.clear();
+    onoverlap?.(0);
+  });
   // Pinches anchor at the fingers. Toolbar and keyboard changes keep the
   // first visible sticker in view while the shelf rearranges around it.
   let scale = $state(prefs.stickerScale);
@@ -83,9 +104,13 @@
     void import("../lib/collage-art.js").then((module) => (art = module));
   });
   let compactLayout = $state(untrack(() => small.current));
-  const mobileArt = $derived(art?.illustrations(true));
-  const desktopArt = $derived(art?.illustrations(false));
-  const draw = $derived(compactLayout ? mobileArt : desktopArt);
+  // Instantiate only the active breakpoint's illustration cache so mobile and
+  // desktop SVG caches are never retained simultaneously.
+  const draw = $derived(art?.illustrations(compactLayout));
+  $effect(() => {
+    const active = draw;
+    return () => active?.clear();
+  });
   export function scenePreview(accent: Accent) {
     return draw?.preview(accent, dark);
   }
@@ -102,9 +127,10 @@
   $effect(() => {
     const target = available, compact = small.current, instant = reduced.current;
     const grid = board, shelf = scroller;
+    const busy = !!pinchAt || !!preview;
     // Keep resetting the timer during a height-only drag past the short
     // window breakpoint, even when the grid width stays constant.
-    if (!grid || !shelf || !target || !windowHeight) return;
+    if (!grid || !shelf || !target || !windowHeight || busy) return;
     return untrack(() => {
       function apply() {
         fitting = false;
@@ -113,7 +139,7 @@
         width = target;
         compactLayout = compact;
       }
-      if (!width || instant || pinchAt || preview || !items.length ||
+      if (!width || instant || !items.length ||
           (target === width && compactLayout === compact)) {
         apply();
         return;
@@ -176,28 +202,37 @@
   const textureHeight = $derived(
     compactLayout ? 1170 : Math.min(3600, Math.ceil((tileHeight * 1280) / Math.max(300, width) / 64) * 64),
   );
+  let lastCats: { s: string }[] = [];
   const cats = $derived.by(() => {
-    if (prefs.accent !== "graphite" || !draw || !width) return [];
+    if (prefs.accent !== "graphite" || !draw || !width) return (lastCats = []);
+    if (preview || pinchAt) return lastCats;
     const group = items.slice(0, 100);
     const positions = Object.fromEntries(group.map((g, i) => [g.id, layout.positions[i]!]));
-    return draw.cats(group, positions, layout.border, dark);
+    return (lastCats = draw.cats(group, positions, layout.border, dark));
   });
-  const flower = $derived(
-    "polygon(" +
-      Array.from({ length: 144 }, (_, i) => {
-        const a = (Math.PI * i) / 72,
-          r = 46 + 3.8 * Math.cos(a * 12);
-        return `${50 + r * Math.cos(a)}% ${50 + r * Math.sin(a)}%`;
-      }).join(",") +
-      ")",
-  );
   const layers = $derived([
     ["far", compactLayout ? 26 : 46, 0.8, 1.9, 0.7, 34, 11],
     ["mid", compactLayout ? 13 : 20, 1.8, compactLayout ? 3.1 : 3.8, 0.92, 21, 8],
     ["near", compactLayout ? 4 : 6, 3.6, compactLayout ? 4.6 : 6, 1, 13, 6],
   ] as const);
+  function flushRatios() {
+    ratioFrame = 0;
+    if (!pendingRatios.size) return;
+    for (const [url, value] of pendingRatios) {
+      if (ratios.get(url) !== value) ratios.set(url, value);
+    }
+    pendingRatios.clear();
+    if (ratios.size > items.length + 32) {
+      const live = new Set(items.map((g) => g.coverUrl).filter((u): u is string => !!u));
+      for (const url of ratios.keys()) {
+        if (!live.has(url)) ratios.delete(url);
+      }
+    }
+  }
   function ratio(url: string, value: number) {
-    if (value > 0) ratios.set(url, value);
+    if (!(value > 0) || ratios.get(url) === value) return;
+    pendingRatios.set(url, value);
+    if (!ratioFrame) ratioFrame = requestAnimationFrame(flushRatios);
   }
   // Scrolling only parks the player. A cleared selection must never be
   // reconstructed by a delayed scroll event.
@@ -214,9 +249,17 @@
       revealing = false;
     }, 420);
   }
-  function scroll(e: Event & { currentTarget: HTMLElement }) {
-    const progress = Math.min(1, Math.max(0, e.currentTarget.scrollTop / (small.current ? 32 : 48)));
-    overlap = progress * progress * (3 - 2 * progress);
+  function reportOverlap() {
+    overlapFrame = 0;
+    if (!scroller || !onoverlap) return;
+    const progress = Math.min(1, Math.max(0, scroller.scrollTop / (small.current ? 32 : 48)));
+    const eased = progress * progress * (3 - 2 * progress);
+    if (eased === lastOverlap) return;
+    lastOverlap = eased;
+    onoverlap(eased);
+  }
+  function scroll() {
+    if (onoverlap && !overlapFrame) overlapFrame = requestAnimationFrame(reportOverlap);
     if (!selected || paused) return;
     if (!revealing) moving = true;
     settle();
@@ -316,8 +359,8 @@
     if (fitting || !board || !scroller || !items.length || !(multiplier > 0) || !Number.isFinite(multiplier)) return;
     // Reverse immediately after hitting a limit, even on a long wheel gesture.
     const value = pinchAt ? density * (multiplier / lastMultiplier) : scale * multiplier;
-    lastMultiplier = multiplier;
     previewSize(value, at);
+    lastMultiplier = multiplier;
   }
 
   export function slider(value: number, commit: boolean) {
@@ -342,6 +385,7 @@
     if (!pinchAt) {
       const rect = board.getBoundingClientRect();
       pinchAt = at;
+      lastMultiplier = 1;
       board.style.transformOrigin = `${at.x - rect.left}px ${at.y - rect.top}px`;
     }
     density = Math.min(1.55, Math.max(0.65, value));
@@ -351,6 +395,7 @@
   async function finishPinch() {
     cancelAnimationFrame(frame);
     frame = 0;
+    lastMultiplier = 1;
     if (!pinchAt || !board || !scroller) return;
     const grid = board, shelf = scroller;
     const before = layout, point = pinchAt, shown = factor;
@@ -401,10 +446,19 @@
   onDestroy(() => stopMotion?.());
 
   // Reuse the exact SVG across recolors and visits to the same texture
-  // size. Keep the incoming and outgoing layers alive during a reveal.
-  const papers = new Map<string, { url: string; img: HTMLImageElement; ready: Promise<void> }>();
+  // size while keeping peak decoded bitmap memory tightly bounded.
+  const papers = new Map<string, { url: string; ready: Promise<void> }>();
   function paperKey(accent: Accent, night: boolean, compact: boolean, texture: number) {
     return `${accent}-${night}-${compact}-${texture}`;
+  }
+  function trimPapers(limit: number) {
+    if (papers.size <= limit) return;
+    for (const [id, candidate] of papers) {
+      if (papers.size <= limit) break;
+      if (frames.some((layer) => layer.url === candidate.url)) continue;
+      URL.revokeObjectURL(candidate.url);
+      papers.delete(id);
+    }
   }
   function paper(art: NonNullable<typeof draw>, accent: Accent, night: boolean, compact: boolean, texture: number) {
     const key = paperKey(accent, night, compact, texture);
@@ -416,31 +470,41 @@
     }
     const svg = art.background(accent, night, texture, true);
     const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
-    const img = new Image();
+    let img: HTMLImageElement | null = new Image();
     img.src = url;
-    const entry = { url, img, ready: img.decode().catch(() => {}) };
+    // Release the detached HTMLImageElement reference once decoded so the
+    // browser does not pin an extra full-page bitmap beside the CSS cache.
+    const ready = img.decode().catch(() => {}).finally(() => { img = null; });
+    const entry = { url, ready };
     papers.set(key, entry);
-    if (papers.size > 16) {
-      for (const [id, candidate] of papers) {
-        if (frames.some((layer) => layer.url === candidate.url)) continue;
-        URL.revokeObjectURL(candidate.url);
-        papers.delete(id);
-        break;
-      }
-    }
+    trimPapers(compact ? 3 : 4);
     return entry;
   }
+  $effect(() => {
+    const onHide = () => {
+      if (document.hidden) trimPapers(1);
+    };
+    document.addEventListener("visibilitychange", onHide);
+    return () => document.removeEventListener("visibilitychange", onHide);
+  });
   onDestroy(() => {
     for (const { url } of papers.values()) URL.revokeObjectURL(url);
     papers.clear();
   });
 
-  // Warm one illustration at a time between gestures, never all eight on tap.
+  // Warm at most 2 nearby illustrations between gestures to stay within the
+  // bounded paper cache without spiking Retina/mobile bitmap RAM.
   $effect(() => {
     const art = draw;
     if (!art || !palette || previous || fitting || pinchAt || preview || !width || !sceneHeight) return;
     const compact = compactLayout, night = dark, texture = textureHeight, active = prefs.accent;
-    const pending = ACCENTS.filter((a) => a.value !== active && !papers.has(paperKey(a.value, night, compact, texture)));
+    const activeIdx = ACCENTS.findIndex((a) => a.value === active);
+    const ordered = activeIdx >= 0
+      ? [...ACCENTS.slice(activeIdx + 1), ...ACCENTS.slice(0, activeIdx)]
+      : ACCENTS;
+    const pending = ordered
+      .filter((a) => a.value !== active && !papers.has(paperKey(a.value, night, compact, texture)))
+      .slice(0, compact ? 1 : 2);
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let idle: number | undefined;
@@ -505,7 +569,7 @@
         const source = origin ?? { x: innerWidth * 0.8, y: 60 };
         const effects = spread(scene, board, burst, source, art!.motif(accent, night), compact, ++serial, layout);
         reveal = effects.reveal;
-        const timer = setTimeout(effects.clear, 1500);
+        const timer = setTimeout(effects.clear, 1680);
         stopMotion = () => {
           clearTimeout(timer);
           effects.clear();
@@ -569,7 +633,7 @@
         </div>
       {/each}
       {#if cats.length}
-        <div class="cats" out:fade={{ duration: reduced.current ? 0 : 260 }}>
+        <div class="cats" in:fade={{ duration: reduced.current ? 0 : 220 }} out:fade={{ duration: reduced.current ? 0 : 260 }}>
           {#each cats as cat}<i style={cat.s}></i>{/each}
         </div>
       {/if}
@@ -581,7 +645,7 @@
       <div
         class="grid stickers"
         data-stickers
-        class:zoomable={prefs.pinchZoom || !!pinchAt || fitting}
+        class:zoomable={!!pinchAt || fitting}
         class:compact={compactLayout}
         style:width={fitting ? width + "px" : undefined}
         style:scale={fitting ? fit : undefined}
@@ -632,7 +696,7 @@
             <!-- Keep the layout animation independent of the paper's rotation. -->
             <span class="mount"
               ><span class="paper">
-                <Cover {game} measure={ratio} />
+                <Cover {game} measure={ratio} lazy={i >= 24} windowed />
                 {#if !game.coverUrl}<span class="fallback">{game.title}</span>{/if}
                 {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge"
                     >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
@@ -652,7 +716,7 @@
 </main>
 <div class="burst" bind:this={burst} aria-hidden="true"></div>
 {#if snow && draw && !reduced.current}
-  <div class="snowfall" out:fade={{ duration: reduced.current ? 0 : 300 }}>
+  <div class="snowfall" class:paused out:fade={{ duration: reduced.current ? 0 : 300 }}>
     {#each layers as [id, count, min, max, alpha, time, sway]}
       <div
         aria-hidden="true"
@@ -690,9 +754,9 @@
               {#if small.current}
                 {lastPlayedLabel(game.lastPlayed, library.now)}
               {:else}
-                {bylineLabel(game.brand, game.year)} · {lastPlayedLabel(game.lastPlayed, library.now)} · {playTimeLabel(
-                  game.playMinutes,
-                )}
+                {[bylineLabel(game.brand, game.year), lastPlayedLabel(game.lastPlayed, library.now), playTimeLabel(game.playMinutes)]
+                  .filter(Boolean)
+                  .join(" · ")}
               {/if}
             </small>
           </span>
@@ -777,9 +841,7 @@
   }
   @media (prefers-reduced-motion: no-preference) {
     .cats i {
-      transition:
-        top 0.32s ease-out,
-        left 0.32s ease-out;
+      transition: translate 0.32s ease-out;
     }
   }
   @keyframes develop {
@@ -834,6 +896,11 @@
   .sticker:global(.lifted),
   .sticker:global(.settling) {
     z-index: 9;
+  }
+  :global(:root) .sticker:not(:disabled):active,
+  :global(:root) .sticker:global(.dragging),
+  :global(:root) .sticker:global(.lifted) {
+    opacity: 1;
   }
   .mount,
   .paper {
@@ -936,15 +1003,20 @@
     inset: 0;
     pointer-events: none;
     z-index: 4;
+    contain: strict;
   }
   .snow {
     position: absolute;
     inset: calc(-1 * var(--distance)) -20px 0;
     background-size: var(--distance);
+    will-change: transform;
     animation:
       fall linear infinite,
       sway ease-in-out alternate infinite,
       develop ease both;
+  }
+  .snowfall.paused .snow {
+    animation-play-state: paused;
   }
   @keyframes fall {
     to {
@@ -1108,8 +1180,8 @@
       display: none;
     }
     .player :global(.collage .ghost) {
-      width: 38px;
-      height: 38px;
+      width: 44px;
+      height: 44px;
     }
     .player :global(.collage .primary) {
       width: clamp(76px, 22vw, 92px);

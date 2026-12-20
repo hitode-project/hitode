@@ -33,12 +33,20 @@ const TOUCH_GAIN = 0.75;
  */
 export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
   let pinch = initial;
-  let gesture: { source: "wheel" | "webkit" | "touch"; at: Point; scale: number; span: number; armed: boolean; scroll: boolean } | null = null;
+  let gesture: {
+    source: "wheel" | "webkit" | "touch";
+    at: Point;
+    scale: number;
+    span: number;
+    armed: boolean;
+    scroll: boolean;
+    ids?: [number, number];
+  } | null = null;
   let wheelTimer: ReturnType<typeof setTimeout> | undefined;
 
-  function start(source: "wheel" | "webkit" | "touch", at: Point, span = 0): boolean {
+  function start(source: "wheel" | "webkit" | "touch", at: Point, span = 0, ids?: [number, number]): boolean {
     if (!pinch.enabled || (gesture && gesture.source !== source)) return false;
-    gesture ??= { source, at, scale: 1, span, armed: source !== "touch", scroll: false };
+    gesture ??= { source, at, scale: 1, span, armed: source !== "touch", scroll: false, ...(ids ? { ids } : {}) };
     return true;
   }
 
@@ -49,6 +57,8 @@ export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
   }
 
   function end() {
+    clearTimeout(wheelTimer);
+    wheelTimer = undefined;
     if (!gesture) return;
     const { armed } = gesture;
     gesture = null;
@@ -83,32 +93,54 @@ export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
     end();
   }
 
-  const span = (touches: TouchList) =>
-    Math.hypot(touches[0]!.clientX - touches[1]!.clientX, touches[0]!.clientY - touches[1]!.clientY);
-  const middle = (touches: TouchList) =>
-    ({ x: (touches[0]!.clientX + touches[1]!.clientX) / 2, y: (touches[0]!.clientY + touches[1]!.clientY) / 2 });
+  const span = (a: Touch, b: Touch) =>
+    Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const middle = (a: Touch, b: Touch) =>
+    ({ x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 });
+  const pair = (touches: TouchList, ids?: [number, number]): [Touch, Touch] | null => {
+    if (touches.length < 2) return null;
+    if (!ids) return touches.length === 2 ? [touches[0]!, touches[1]!] : null;
+    let first: Touch | undefined;
+    let second: Touch | undefined;
+    for (let i = 0; i < touches.length; i++) {
+      const t = touches[i]!;
+      if (first === undefined && t.identifier === ids[0]) first = t;
+      else if (second === undefined && t.identifier === ids[1]) second = t;
+    }
+    return first && second ? [first, second] : null;
+  };
 
   function ontouchstart(event: TouchEvent) {
     if (event.touches.length !== 2) return;
-    start("touch", middle(event.touches), Math.max(1, span(event.touches)));
+    const a = event.touches[0]!;
+    const b = event.touches[1]!;
+    const ids: [number, number] | undefined =
+      typeof a.identifier === "number" && typeof b.identifier === "number"
+        ? [a.identifier, b.identifier]
+        : undefined;
+    start("touch", middle(a, b), Math.max(1, span(a, b)), ids);
   }
   function ontouchmove(event: TouchEvent) {
-    if (gesture?.source !== "touch" || gesture.scroll || event.touches.length !== 2) return;
+    if (gesture?.source !== "touch" || gesture.scroll) return;
+    const active = pair(event.touches, gesture.ids);
+    if (!active) return;
     // The list already scrolls, and the browser keeps these fingers for it.
     if (!event.cancelable) return void (gesture.scroll = true);
     // Held from the first move: Chromium keeps a gesture it saw move unhindered.
     event.preventDefault();
-    const now = span(event.touches);
+    const [a, b] = active;
+    const now = span(a, b);
     if (!gesture.armed) {
       if (Math.abs(now - gesture.span) < (pinch.continuous ? CONTINUOUS_SLOP : TOUCH_SLOP)) return;
       gesture.armed = true;
-      gesture.at = middle(event.touches);
+      gesture.at = middle(a, b);
       if (!pinch.continuous) gesture.span = Math.max(1, now);
     }
     update((now / gesture.span) ** TOUCH_GAIN);
   }
   function ontouchend(event: TouchEvent) {
-    if (gesture?.source === "touch" && event.touches.length < 2) end();
+    if (gesture?.source !== "touch") return;
+    if (event.touches.length < 2 || (gesture.ids && !pair(event.touches, gesture.ids))) end();
   }
 
   const listeners = [
@@ -123,9 +155,12 @@ export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
   ] as const;
   for (const [name, handler, options] of listeners) node.addEventListener(name, handler as EventListener, options);
   return {
-    update(next) { pinch = next; },
+    update(next) {
+      pinch = next;
+      if (!next.enabled && gesture) end();
+    },
     destroy() {
-      clearTimeout(wheelTimer);
+      end();
       for (const [name, handler] of listeners) node.removeEventListener(name, handler as EventListener);
     },
   };

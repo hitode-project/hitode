@@ -137,29 +137,48 @@ const scenes = {
 
 export function illustrations(PH) {
   const cache = new Map();
+  const MAX_CACHE = 160;
   const once = (key, build) => {
-    if (cache.size > 180) cache.clear();
-    if (!cache.has(key)) cache.set(key, build());
-    return cache.get(key);
+    if (cache.has(key)) {
+      const value = cache.get(key);
+      cache.delete(key);
+      cache.set(key, value);
+      return value;
+    }
+    const value = build();
+    if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value);
+    cache.set(key, value);
+    return value;
   };
   // where is there room? walk up from every cover's top edge until something is in the way
   const catSpots = (list, pos, BD, dk) => {
     const S = PH ? 0.6 : 0.92,
+      pad = PH ? 0 : 27,
       box = list.map((v) => {
         const p = pos[v.id],
           w = p.w + BD * 2,
           h = p.h + BD * 2,
           a = (p.tilt * Math.PI) / 180;
-        return { p, w, h, c: Math.cos(a), s: Math.sin(a), x: p.x + w / 2, y: p.y + h / 2 };
+        return {
+          p,
+          w,
+          h,
+          c: Math.cos(a),
+          s: Math.sin(a),
+          x: p.x + w / 2,
+          y: p.y + h / 2,
+          maxR: Math.hypot(w / 2, h / 2 + pad),
+        };
       });
     const hit = (X, Y, me) =>
       box.some((b) => {
         if (b === me) return false;
         const dx = X - b.x,
-          dy = Y - b.y,
-          u = dx * b.c + dy * b.s,
+          dy = Y - b.y;
+        if (Math.abs(dx) >= b.maxR || Math.abs(dy) >= b.maxR) return false;
+        const u = dx * b.c + dy * b.s,
           v = -dx * b.s + dy * b.c;
-        return Math.abs(u) < b.w / 2 && v > -b.h / 2 && v < b.h / 2 + (PH ? 0 : 27);
+        return Math.abs(u) < b.w / 2 && v > -b.h / 2 && v < b.h / 2 + pad;
       });
     const at = (b, u, v) => [b.x + u * b.c - v * b.s, b.y + u * b.s + v * b.c];
     const free = (b, u, hw, dir, max) => {
@@ -235,7 +254,7 @@ export function illustrations(PH) {
     return r.map(([k, X, Y, t]) => {
       const [x0, y0, w, h] = CATS[k][0].split(" ").map((v) => v * CK[k]);
       return {
-        s: `position:absolute;z-index:0;pointer-events:none;left:${N2(X + x0 * S)}px;top:${N2(Y + y0 * S)}px;width:${N2(w * S)}px;height:${N2(h * S)}px;transform-origin:${(-x0 / w) * 100}% ${(-y0 / h) * 100}%;transform:rotate(${N2(t)}deg);background:${once("cat" + k + (dk ? "!" : ""), () => uri(CATS[k][0], dk ? CATS[k][1].replaceAll(FUR, MOONCAT).replace("#ef8f9a", "#b9606e").replace("#fbd0d4", "#e3a3ab") : CATS[k][1]))} 0 0/100% 100%`,
+        s: `position:absolute;z-index:0;pointer-events:none;left:0;top:0;translate:${N2(X + x0 * S)}px ${N2(Y + y0 * S)}px;width:${N2(w * S)}px;height:${N2(h * S)}px;transform-origin:${(-x0 / w) * 100}% ${(-y0 / h) * 100}%;transform:rotate(${N2(t)}deg);background:${once("cat" + k + (dk ? "!" : ""), () => uri(CATS[k][0], dk ? CATS[k][1].replaceAll(FUR, MOONCAT).replace("#ef8f9a", "#b9606e").replace("#fbd0d4", "#e3a3ab") : CATS[k][1]))} 0 0/100% 100%`,
       };
     });
   };
@@ -670,41 +689,42 @@ export function illustrations(PH) {
   };
   const CE = PH ? 10 : 15,
     cap = (id, w, over) => {
-      const m = Math.max(2, Math.round((w - 16) / (PH ? 24 : 36))),
-        xs = [0, ...Array.from({ length: m + 1 }, (_, k) => 7 + ((w - 14) * k) / m), w],
-        L = xs.length - 1,
-        hi = xs.map((x, k) => [
-          x,
-          k === 0 || k === L ? CE : k === 1 || k === L - 1 ? CE * 0.42 : seed(id, 40 + k) * CE * 0.42,
-        ]),
-        lo = (f) =>
-          xs
-            .map((x, k) => [
-              x,
-              k === 0 || k === L
-                ? CE
-                : CE + over * (k === 1 || k === L - 1 ? 0.5 : 0.2 + seed(id, 70 + k) * 0.95) * f,
-            ])
-            .reverse();
-      const run = (p) =>
-          p
-            .slice(1)
-            .map(([x, y], i) => {
-              const [a, b] = p[i],
-                q = (a + x) / 2,
-                e = i === 0 || i === p.length - 2;
-              return e
-                ? i === 0
-                  ? `Q${N2(a)},${N2(y)} ${N2(x)},${N2(y)}`
-                  : `Q${N2(x)},${N2(b)} ${N2(x)},${N2(y)}`
-                : `C${N2(q)},${N2(b)} ${N2(q)},${N2(y)} ${N2(x)},${N2(y)}`;
-            })
-            .join(" "),
-        H = CE + over * 1.3,
-        at = (f, c) => `<path d="M0,${CE} ${run(hi)} ${run(lo(f))} Z" fill="${c}"/>`;
-      return once("cap" + id + w.toFixed(0), () =>
-        uri(`0 0 ${N2(w)} ${N2(H)}`, at(1, "#b9cdf2") + at(0.55, "#fbfdff")),
-      );
+      const qw = Math.max(8, Math.round(w / 8) * 8);
+      return once(`cap:${id}:${qw}:${N2(over)}`, () => {
+        const m = Math.max(2, Math.round((qw - 16) / (PH ? 24 : 36))),
+          xs = [0, ...Array.from({ length: m + 1 }, (_, k) => 7 + ((qw - 14) * k) / m), qw],
+          L = xs.length - 1,
+          hi = xs.map((x, k) => [
+            x,
+            k === 0 || k === L ? CE : k === 1 || k === L - 1 ? CE * 0.42 : seed(id, 40 + k) * CE * 0.42,
+          ]),
+          lo = (f) =>
+            xs
+              .map((x, k) => [
+                x,
+                k === 0 || k === L
+                  ? CE
+                  : CE + over * (k === 1 || k === L - 1 ? 0.5 : 0.2 + seed(id, 70 + k) * 0.95) * f,
+              ])
+              .reverse();
+        const run = (p) =>
+            p
+              .slice(1)
+              .map(([x, y], i) => {
+                const [a, b] = p[i],
+                  q = (a + x) / 2,
+                  e = i === 0 || i === p.length - 2;
+                return e
+                  ? i === 0
+                    ? `Q${N2(a)},${N2(y)} ${N2(x)},${N2(y)}`
+                    : `Q${N2(x)},${N2(b)} ${N2(x)},${N2(y)}`
+                  : `C${N2(q)},${N2(b)} ${N2(q)},${N2(y)} ${N2(x)},${N2(y)}`;
+              })
+              .join(" "),
+          H = CE + over * 1.3,
+          at = (f, c) => `<path d="M0,${CE} ${run(hi)} ${run(lo(f))} Z" fill="${c}"/>`;
+        return uri(`0 0 ${N2(qw)} ${N2(H)}`, at(1, "#b9cdf2") + at(0.55, "#fbfdff"));
+      });
     };
   const FL = PH ? 420 : 640,
     flakes = (id, n, lo, hi, al) =>
@@ -938,5 +958,8 @@ export function illustrations(PH) {
     cats: catSpots,
     cap,
     flakes,
+    clear() {
+      cache.clear();
+    },
   };
 }

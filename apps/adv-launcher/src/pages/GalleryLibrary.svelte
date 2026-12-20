@@ -29,6 +29,7 @@
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
   import { CardSize } from "../lib/card-size.svelte";
+  import { columnsFor } from "../lib/arrange";
   import { gridZoom } from "../lib/grid-zoom";
   import { adjacentCard } from "../lib/card-drag";
   import type { Game, LibraryFilter } from "../lib/types";
@@ -47,21 +48,22 @@
   let input = $state<HTMLInputElement>();
   const collapsible = $derived(collage && !inlineSearch.current);
   const expanded = $derived(collapsible && (searching || !!query));
-  function expandSearch(node: HTMLElement) {
+  function expandSearch(_node: HTMLElement) {
     if (reduced.current || !collapsible) return { duration: 0 };
-    const distance = Math.max(0, node.offsetWidth - node.offsetHeight);
     return {
-      duration: 270,
+      duration: 240,
       easing: (t: number) => 1 - (1 - t) ** 3,
-      css: (t: number) => `clip-path: inset(-4px ${distance * (1 - t) - 4}px -4px -4px round 99px);opacity:${t}`,
+      css: (t: number) =>
+        `transform-origin:left center;transform:translateX(${(1 - t) * -10}px) scaleX(${0.75 + 0.25 * t});opacity:${t}`,
     };
   }
   let palette = $state(false);
   let shelf = $state<CollageLibrary>();
   onDestroy(() => {
     // Preserve explicit picks across settings and import visits, never
-    // turning the initial featured cover into a grid selection.
-    if (!library.focus && view.detailOpen) library.focus = view.selectedId;
+    // turning the initial featured cover into a grid selection or carrying
+    // a gallery pick into another skin on the library route.
+    if (nav.route.name !== "library" && !library.focus && view.detailOpen) library.focus = view.selectedId;
   });
   let sorting = $state(false);
   let inspector = $state(false);
@@ -69,8 +71,14 @@
   let undo = $state(false);
   let overview = $state(false);
   let last = $state<string | null>(null);
-  let overlap = $state(0);
+  let headerEl = $state<HTMLElement>();
   let headerHeight = $state(0);
+  const headSize = $derived(Math.round(headerHeight));
+  function setOverlap(value: number) {
+    if (!headerEl) return;
+    headerEl.style.setProperty("--overlap", String(value));
+    headerEl.classList.toggle("scrolled", value > 0.001);
+  }
   const items = $derived(library.visible(filter, query, preview));
   const selected = $derived(items.find((g) => g.id === view.selectedId));
   // A featured cover is a preview, not an implicit selection in the grid.
@@ -132,7 +140,7 @@
     if (canClose && !manage && !sorting) return nav.onBack(close);
   });
   $effect(() => {
-    if (view.selectedId && !selected && library.games.length) {
+    if (view.selectedId && !selected) {
       view.clearSelection();
       inspector = false;
     }
@@ -182,7 +190,8 @@
           "stickerScale",
           e.key === "0" ? 1 : Math.max(0.65, Math.min(1.55, Math.round(prefs.stickerScale * 20 + delta * 2) / 20)),
         );
-      else if (e.key !== "0") size.set(size.columns - delta);
+      else if (e.key === "0") size.set(columnsFor(size.width, Math.max(size.minimum, phone ? 96 : 144), size.gap));
+      else size.set(size.columns - delta);
       return;
     }
     if (feature || collage || !size.grid || !items.length || !e.key.startsWith("Arrow")) return;
@@ -197,7 +206,7 @@
 <svelte:window onkeydown={keys} />
 
 {#snippet toolbar(home: boolean)}
-  <header inert={palette} style:--overlap={overlap} bind:clientHeight={headerHeight} data-tauri-drag-region>
+  <header bind:this={headerEl} inert={palette} bind:clientHeight={headerHeight} data-tauri-drag-region>
     {#if home}
       <button class="tool all" aria-label={t("全部游戏")} onclick={browse}
         ><Icon name="grid" />{t("全部游戏")}<small>{items.length}</small></button
@@ -274,7 +283,7 @@
   class="gallery-page"
   class:collage
   class:aligned={collage && prefs.tidyCollage}
-  style:--head-size={headerHeight + "px"}
+  style:--head-size={headSize + "px"}
   inert={!!manage || inspector || sorting}
 >
   {#if !library.games.length}
@@ -300,7 +309,7 @@
       inspect={() => (inspector = true)}
       {clear}
       bind:preview
-      bind:overlap
+      onoverlap={setOverlap}
     />
   {:else}
     <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: reduced.current ? 0 : 360 }}>
@@ -360,7 +369,7 @@
     </div>
   {/if}
   {#if undo}
-    <div class="undo" role="status">
+    <div class="undo" role="status" transition:fly={{ y: 16, duration: reduced.current ? 0 : 200 }}>
       {t("已从游戏库移除")}
       <button
         class="quiet"
@@ -540,7 +549,13 @@
   .search button {
     border: 0;
     background: none;
+    flex: none;
+    display: grid;
+    place-items: center;
+    height: 26px;
     width: 26px;
+    padding: 0;
+    margin-right: -4px;
     cursor: pointer;
   }
   .overview {
@@ -601,7 +616,15 @@
     position: absolute;
     z-index: -1;
     inset: 0 0 -36px;
-    opacity: var(--overlap);
+    opacity: var(--overlap, 0);
+  }
+  .collage header:not(:global(.scrolled))::before,
+  .collage header:not(:global(.scrolled))::after {
+    visibility: hidden;
+  }
+  .collage header:not(:global(.scrolled))::before {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
   .collage header::before {
     background-color: color-mix(in srgb, var(--header) 83%, transparent);
@@ -610,6 +633,13 @@
     --edge-fade: linear-gradient(#000 calc(100% - 54px), #000b calc(100% - 36px), transparent);
     -webkit-mask-image: var(--edge-fade);
     mask-image: var(--edge-fade);
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .collage header::before {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      background-color: var(--header);
+    }
   }
   .collage header::after {
     background: linear-gradient(transparent calc(100% - 52px), #1522350c calc(100% - 36px), transparent);
@@ -620,15 +650,13 @@
       background:
         linear-gradient(var(--header), var(--header)) top/100% calc(100% - 10px) no-repeat,
         radial-gradient(12px 9px at 50% 0, var(--header) 72%, transparent 100%) bottom/24px 10px repeat-x;
-      opacity: calc(var(--overlap) * 0.47);
+      opacity: calc(var(--overlap, 0) * 0.47);
     }
   }
   @media (prefers-reduced-motion: no-preference) {
     .collage header::before,
     .collage header::after {
-      transition:
-        opacity 0.14s ease-out,
-        background-color 0.34s ease;
+      transition: background-color 0.34s ease;
     }
   }
   .scrim {

@@ -1,6 +1,18 @@
 import { flushSync } from "svelte";
 import { hostInfo, inTauri } from "./bridge";
 
+let motionToken = 0;
+
+/** Sets `data-motion` for a View Transition and returns a cleanup guarded against newer transitions. */
+export function claimMotion(motion: string): () => void {
+  const root = document.documentElement;
+  const token = ++motionToken;
+  root.dataset.motion = motion;
+  return () => {
+    if (token === motionToken) delete root.dataset.motion;
+  };
+}
+
 function guessPlatform(): string {
   const ua = navigator.userAgent;
   if (/Android/.test(ua)) return "android";
@@ -84,13 +96,18 @@ class Device {
       apply();
       return;
     }
-    root.dataset.motion = "fade";
+    const releaseMotion = claimMotion("fade");
     this.#resizePending = true;
-    document.startViewTransition(() => {
+    const transition = document.startViewTransition(() => {
       this.#resizePending = false;
       apply();
       flushSync();
     });
+    const done = () => {
+      this.#resizePending = false;
+      releaseMotion();
+    };
+    void transition?.finished.then(done, done);
   }
 }
 

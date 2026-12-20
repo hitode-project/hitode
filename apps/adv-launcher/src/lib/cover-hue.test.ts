@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { coverPalette, dominantHue, paletteField, coverHue } from "./cover-hue.ts";
+import { coverPalette, dominantHue, paletteField, paletteFieldSurface, coverHue, releaseCoverHueMemory } from "./cover-hue.ts";
 
 test("neutral and transparent cover pixels leave the accent as fallback", () => {
   assert.equal(dominantHue(new Uint8ClampedArray([255, 255, 255, 255, 255, 0, 0, 0])), undefined);
@@ -72,4 +72,54 @@ test("the scalable immersive field keeps all eight ellipses in CSS stacking orde
   assert.deepEqual(ellipses.map(m => Number(m[1])), [7, 1, 3, 5, 6, 8, 2, 0]);
   assert.equal(image.match(/width="104" height="140"/g)?.length, 8);
   assert.equal(image.match(/stop-opacity="0"/g)?.length, 8);
+});
+
+test("paletteFieldSurface falls back to SVG without DOM and caches rendered PNG surfaces", () => {
+  const colors = Array.from({ length: 9 }, (_, i) => `oklch(0.8 0.1 ${i * 10})`);
+  assert.equal(paletteFieldSurface(colors), paletteField(colors));
+
+  let renders = 0;
+  let fillStyle = "";
+  const context = {
+    get fillStyle() { return fillStyle; },
+    set fillStyle(value: string) { fillStyle = value; },
+    fillRect() {},
+    save() {},
+    restore() {},
+    translate() {},
+    scale() {},
+    createRadialGradient() {
+      return { addColorStop() {} };
+    },
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => context,
+    toDataURL: () => {
+      renders++;
+      return `data:image/png;base64,fake${renders}`;
+    },
+  };
+  Object.defineProperty(globalThis, "document", {
+    configurable: true, value: { createElement: () => canvas },
+  });
+  try {
+    const first = paletteFieldSurface(colors);
+    const second = paletteFieldSurface(colors);
+    assert.equal(first, 'url("data:image/png;base64,fake1") 0 0 / 100% 100% no-repeat');
+    assert.equal(second, first);
+    assert.equal(renders, 1);
+    assert.equal(canvas.width, 64);
+    assert.equal(canvas.height, 64);
+    releaseCoverHueMemory();
+    assert.equal(canvas.width, 0);
+    assert.equal(canvas.height, 0);
+    const third = paletteFieldSurface(colors);
+    assert.equal(third, 'url("data:image/png;base64,fake2") 0 0 / 100% 100% no-repeat');
+    assert.equal(renders, 2);
+  } finally {
+    releaseCoverHueMemory();
+    Reflect.deleteProperty(globalThis, "document");
+  }
 });

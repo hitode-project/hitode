@@ -42,6 +42,8 @@ let gameActive = false;
 let frame = 0;
 let lastSent = "";
 let listening = false;
+let observer: MutationObserver | null = null;
+const onActivity = () => schedule();
 const listeners = new Set<(input: OverlayInput) => void>();
 
 const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => schedule());
@@ -81,7 +83,8 @@ export function shown(node: Element): () => void {
 /** Switches between the game screen (regions apply) and every other screen (the webview takes all input). */
 export function setGameActive(active: boolean): void {
   gameActive = active;
-  listen();
+  if (active) listen();
+  else unlisten();
   schedule();
 }
 
@@ -168,19 +171,34 @@ function settling(): boolean {
 }
 
 function listen(): void {
-  if (listening) return;
+  if (listening || typeof window === "undefined" || typeof document === "undefined") return;
   listening = true;
-  const update = () => schedule();
-  window.addEventListener("resize", update);
-  document.addEventListener("scroll", update, { capture: true, passive: true });
-  document.addEventListener("focusin", update);
-  document.addEventListener("focusout", update);
-  document.addEventListener("transitionrun", update);
-  document.addEventListener("animationstart", update);
-  new MutationObserver(update).observe(document.documentElement, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    attributeFilter: ["class", "style", "hidden", "open"],
-  });
+  window.addEventListener("resize", onActivity);
+  document.addEventListener("scroll", onActivity, { capture: true, passive: true });
+  document.addEventListener("focusin", onActivity);
+  document.addEventListener("focusout", onActivity);
+  document.addEventListener("transitionrun", onActivity);
+  document.addEventListener("animationstart", onActivity);
+  if (typeof MutationObserver !== "undefined") {
+    observer = new MutationObserver(onActivity);
+    observer.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "hidden", "open"],
+    });
+  }
+}
+
+function unlisten(): void {
+  if (!listening) return;
+  listening = false;
+  window.removeEventListener("resize", onActivity);
+  document.removeEventListener("scroll", onActivity, true);
+  document.removeEventListener("focusin", onActivity);
+  document.removeEventListener("focusout", onActivity);
+  document.removeEventListener("transitionrun", onActivity);
+  document.removeEventListener("animationstart", onActivity);
+  observer?.disconnect();
+  observer = null;
 }

@@ -57,9 +57,9 @@
     },
   }}
 >
-  {#each items as game (game.id)}
+  {#each items as game, i (game.id)}
     {@const blocked = permissionBlocked(game)}
-    <LibraryCard {game} {size} {phone} {blocked} selected={!minimized && selected === game.id}
+    <LibraryCard {game} {size} {phone} {blocked} lazy={i >= 24} selected={!minimized && selected === game.id}
       onfocus={() => { if (spatialNav.active) onselect?.(game.id); }}
       onclick={() => onpick(game)}
       oncontextmenu={oncontext ? (event) => oncontext?.(event, game) : undefined}

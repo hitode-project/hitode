@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
   import { cubicInOut } from "svelte/easing";
   import { fade, fly } from "svelte/transition";
+  import { permissionBlocked } from "../lib/android-access.svelte";
   import { call, inTauri } from "../lib/bridge";
-  import { imagePalette, paletteField } from "../lib/cover-hue";
+  import { imagePalette, paletteFieldSurface } from "../lib/cover-hue";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
+  import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game } from "../lib/types";
@@ -40,7 +42,18 @@
   let actions = $state<HTMLElement>();
   let direction = $state(1);
   let art = $state<HTMLImageElement>();
+  let artForId = $state("");
+  const ratios = new Map<string, number>();
   let duration = $state(0);
+  let prevBackground = untrack(() => prefs.immersiveBackground);
+  const washDuration = $derived.by(() => {
+    if (reduced.current) return 0;
+    if (background !== prevBackground) return Math.max(duration, 280);
+    return duration;
+  });
+  $effect(() => {
+    prevBackground = background;
+  });
   let palette = $state.raw<ReturnType<typeof imagePalette>>();
   const hue = $derived(palette?.hue ?? "var(--hue)");
   const dark = $derived(!!palette?.dark);
@@ -50,7 +63,7 @@
         base = dark ? ".24" : ".92";
       return `linear-gradient(oklch(${top} .09 ${hue}), oklch(${base} .045 ${hue}))`;
     }
-    return paletteField(palette.colors);
+    return paletteFieldSurface(palette.colors);
   });
   const beams = [
     [
@@ -80,6 +93,11 @@
   async function loaded(image: HTMLImageElement | undefined, id: string) {
     if (game.id !== id) return;
     art = image;
+    artForId = id;
+    if (image?.naturalHeight) {
+      if (ratios.size >= 128) ratios.delete(ratios.keys().next().value!);
+      ratios.set(id, image.naturalWidth / image.naturalHeight);
+    }
     const serial = ++request;
     let next = image && imagePalette(image);
     // Custom-protocol covers display normally but may taint the canvas.
@@ -87,8 +105,8 @@
     if (image && !next && inTauri) {
       const url = game.coverUrl;
       const stale = () => serial !== request || game.id !== id || game.coverUrl !== url;
+      const local = new Image();
       try {
-        const local = new Image();
         local.src = await call<string>("cover_current", { id }, "");
         if (stale()) return;
         await local.decode();
@@ -96,6 +114,8 @@
         next = imagePalette(local, image.currentSrc || image.src);
       } catch {
         // Missing or unreadable art uses the theme fallback.
+      } finally {
+        local.src = "";
       }
       if (stale()) return;
     }
@@ -109,16 +129,36 @@
   let w = $state(0),
     h = $state(0);
   const coverWidth = $derived.by(() => {
-    const ratio = art ? art.naturalWidth / art.naturalHeight : 5 / 7;
+    const currentArt = art && artForId === game.id ? art : undefined;
+    const ratio = currentArt
+      ? currentArt.naturalWidth / currentArt.naturalHeight
+      : (ratios.get(game.id) ?? 5 / 7);
     return Math.min(
       w,
       h * ratio,
       520,
       496 * ratio,
       Math.sqrt(Math.min(165000, w * h * 0.6) * ratio),
-      (art?.naturalWidth ?? 520) * 1.06,
+      (currentArt?.naturalWidth ?? 520) * 1.06,
     );
   });
+  let coverClick: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => clearTimeout(coverClick));
+  function clickCover(e: MouseEvent, target: Game) {
+    if (e.target instanceof Element && e.target.closest("button")) return;
+    clearTimeout(coverClick);
+    if (e.detail >= 2) return;
+    coverClick = setTimeout(() => {
+      coverClick = undefined;
+      if (game.id === target.id && !paused) inspect();
+    }, 220);
+  }
+  function launchCover(e: MouseEvent, target: Game) {
+    if (e.target instanceof Element && e.target.closest("button")) return;
+    clearTimeout(coverClick);
+    coverClick = undefined;
+    if (!permissionBlocked(target) && !target.offline) nav.go({ name: "launch", gameId: target.id });
+  }
   function step(delta: number) {
     if (items.length < 2) return;
     direction = delta;
@@ -176,6 +216,9 @@
     const down = (e: PointerEvent) => {
       if (e.isPrimary && !e.button) origin = { id: e.pointerId, x: e.clientX, y: e.clientY };
     };
+    const cancel = (e: PointerEvent) => {
+      if (origin && e.pointerId === origin.id) origin = undefined;
+    };
     const up = (e: PointerEvent) => {
       if (!origin || e.pointerId !== origin.id) return;
       const dx = e.clientX - origin.x,
@@ -183,26 +226,30 @@
       origin = undefined;
       if (Math.abs(dx) <= Math.max(50, Math.abs(dy))) return;
       step(dx < 0 ? 1 : -1);
-      const skip = (e: MouseEvent) => e.stopImmediatePropagation();
-      node.addEventListener("click", skip, { once: true, capture: true });
-      setTimeout(() => node.removeEventListener("click", skip, true), 300);
+      if (e.target instanceof Node && node.contains(e.target)) {
+        const skip = (event: MouseEvent) => event.stopImmediatePropagation();
+        node.addEventListener("click", skip, { once: true, capture: true });
+        setTimeout(() => node.removeEventListener("click", skip, true), 300);
+      }
     };
     node.addEventListener("pointerdown", down);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
     return {
       destroy() {
         node.removeEventListener("pointerdown", down);
         window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", cancel);
       },
     };
   }
 </script>
 
 <svelte:window onkeydown={key} />
-<div class="immersed" class:dark style:--ink-hue={hue} style:--duration={duration + "ms"}>
-  <div class="sky" aria-hidden="true">
-    {#key painted.id}
-      <div class="wash" class:solid={background === "solid"} out:fade={{ duration, easing: cubicInOut }}>
+<div class="immersed" class:dark style:--ink-hue={hue} style:--duration={washDuration + "ms"}>
+  <div class="sky" class:paused aria-hidden="true">
+    {#key `${painted.id}|${background}`}
+      <div class="wash" class:solid={background === "solid"} out:fade={{ duration: washDuration, easing: cubicInOut }}>
         <div class="colors" style:background={gradient}></div>
         {#if background === "beam"}
           <div
@@ -215,7 +262,7 @@
                 style:width={ray[1] + "%"}
                 style:--distance={54 + i * 44 + "px"}
                 style:animation-delay={-i * 4 + "s,0s"}
-                style:animation-duration={13 + i * 5 + "s," + (duration + 260 + i * 160) + "ms"}
+                style:animation-duration={13 + i * 5 + "s," + (washDuration + 260 + i * 160) + "ms"}
               ></i>{/each}
           </div>
         {:else if background === "type"}
@@ -224,13 +271,17 @@
       </div>
     {/key}
   </div>
-  <div class="stage" use:swipe>
+  <main class="stage" use:swipe>
     <div class="artbox" bind:clientWidth={w} bind:clientHeight={h}>
       {#key game.id}
         {@const id = game.id}
+        {@const currentGame = game}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div
           class="art"
           style:width={coverWidth + "px"}
+          onclick={(e) => clickCover(e, currentGame)}
+          ondblclick={(e) => launchCover(e, currentGame)}
           in:fly={{ x: direction * 90, duration: reduced.current ? 0 : 380 }}
           out:fly={{ x: -direction * 46, duration: reduced.current ? 0 : 360 }}
         >
@@ -264,7 +315,7 @@
         </GameActions>
       </div>
     </div>
-  </div>
+  </main>
   <div class="strip" bind:this={strip}>
     {#each items as item, i (item.id)}
       <button
@@ -276,7 +327,7 @@
           pick(item);
         }}
       >
-        <Cover game={item} hero />
+        <Cover game={item} hero lazy={Math.abs(i - index) > 6} windowed />
       </button>
     {/each}
   </div>
@@ -310,8 +361,17 @@
     overflow: hidden;
     pointer-events: none;
   }
+  .sky,
+  .wash {
+    contain: strict;
+  }
   .sky {
     isolation: isolate;
+  }
+  .sky.paused .colors,
+  .sky.paused .beams i,
+  .sky.paused .type {
+    animation-play-state: paused;
   }
   .colors {
     position: absolute;
@@ -355,18 +415,26 @@
   }
   @media (prefers-reduced-motion: no-preference) {
     .type {
+      will-change: transform;
       animation: roll 90s linear infinite;
     }
     .beams i {
+      will-change: transform;
       animation:
         drift ease-in-out infinite alternate,
         beam-in cubic-bezier(0.2, 0.7, 0.2, 1) both;
     }
     .wash:not(.solid) .colors {
+      will-change: transform;
       animation: light 26s ease-in-out infinite alternate;
     }
     .words {
       animation: words 0.4s cubic-bezier(0.2, 0.8, 0.25, 1) calc(var(--duration) * 0.38) both;
+    }
+    .title {
+      transition:
+        opacity 0.18s ease,
+        transform 0.18s ease;
     }
     .copy :global(.immersive .primary) {
       transition:
@@ -383,6 +451,10 @@
         background-color 0.22s;
     }
     @media (hover: hover) {
+      .title:hover {
+        opacity: 0.76;
+        transform: translateY(-1px);
+      }
       .prev:hover {
         transform: translateX(-3px);
         background: #ffffffbe;
@@ -456,6 +528,7 @@
     position: absolute;
     display: grid;
     place-items: center;
+    cursor: pointer;
   }
   .art :global(.cv.hero) {
     width: 100%;
@@ -590,7 +663,8 @@
     opacity: 0.72;
     transition:
       transform 0.25s,
-      opacity 0.25s;
+      opacity 0.25s,
+      box-shadow 0.25s ease;
     border-radius: 10px;
   }
   .strip :global(.cv.hero) {

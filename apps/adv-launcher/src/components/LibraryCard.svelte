@@ -13,9 +13,10 @@
     blocked: boolean;
     selected?: boolean;
     phone?: boolean;
+    lazy?: boolean;
   }
 
-  let { game, size, blocked, selected = false, phone = false, ...events }: Props = $props();
+  let { game, size, blocked, selected = false, phone = false, lazy = false, ...events }: Props = $props();
   const wide = $derived(game.coverUrl && size.wide.has(game.coverUrl));
   const dimmed = $derived(prefs.dimOfflineCards && (!!game.offline || blocked));
   const status = $derived(game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
@@ -39,7 +40,7 @@
         ? `${game.title}，${t("找不到文件夹")}`
         : game.title}
 >
-  <Cover {game} measure={size.measureCover}>
+  <Cover {game} {lazy} windowed measure={size.measureCover}>
     {#snippet children({ hidden })}
       {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
       {#if dimmed}
@@ -68,7 +69,18 @@
     gap: 10px;
     cursor: pointer;
     min-width: 0;
+    contain: layout style;
     transition: scale 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
+  }
+  .card > :global(.cv) {
+    transform-origin: 0 0;
+  }
+  @supports (overflow-clip-margin: 48px) {
+    :global(.grid:not(.pinching, .arranging)) .card {
+      content-visibility: auto;
+      overflow-clip-margin: 48px;
+      contain-intrinsic-size: auto 240px;
+    }
   }
   /* Arranging (card-drag.ts): the held card rises above the others. */
   .card:global(.lifted),
@@ -104,9 +116,11 @@
     opacity: 0;
     transition-duration: 0.08s;
   }
-  :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
-    transform: translateY(-2px);
-    box-shadow: 0 0 0 1px var(--line), 0 8px 20px rgba(0, 0, 0, 0.12);
+  @media (hover: hover) {
+    :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
+      transform: translateY(-2px);
+      box-shadow: 0 0 0 1px var(--line), 0 8px 20px rgba(0, 0, 0, 0.12);
+    }
   }
   .card.on :global(.cv) {
     box-shadow: 0 0 0 2.5px var(--bg), 0 0 0 5px var(--accent);
@@ -200,9 +214,11 @@
     transform: translateY(-8px) scale(1.048);
     box-shadow: 0 0 0 4px var(--panel), 0 22px 32px -8px var(--art-shadow);
   }
-  :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
-    transform: translateY(-6px);
-    box-shadow: 0 18px 26px -8px var(--art-shadow);
+  @media (hover: hover) {
+    :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
+      transform: translateY(-6px);
+      box-shadow: 0 18px 26px -8px var(--art-shadow);
+    }
   }
   .phone .badge, .phone .veil { font-size: 10px; padding: 2px 6px; }
   @media (prefers-reduced-motion: reduce) {

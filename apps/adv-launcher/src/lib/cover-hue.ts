@@ -50,6 +50,7 @@ function histogram(pixels: Uint8ClampedArray, cells?: Cell[]) {
 
 // Preserve the backing store between reads. A failed cross-origin read
 // must reset the canvas before the next (possibly local) cover.
+let sampleCanvas: HTMLCanvasElement | undefined;
 let ctx: CanvasRenderingContext2D | null | undefined;
 function sample(image: HTMLImageElement) {
   if (!ctx) {
@@ -57,19 +58,34 @@ function sample(image: HTMLImageElement) {
     canvas.height = canvas.width = 24;
     ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return;
+    sampleCanvas = canvas;
   }
   try {
     ctx.clearRect(0, 0, 24, 24);
     ctx.drawImage(image, 0, 0, 24, 24);
     return ctx.getImageData(0, 0, 24, 24).data;
   } catch {
+    if (sampleCanvas) sampleCanvas.width = sampleCanvas.height = 0;
+    sampleCanvas = undefined;
     ctx = undefined;
     // Some webviews can display a custom-protocol image but deny pixel access.
     return undefined;
   }
 }
 
+/** Short fingerprint for inline `data:` URIs so global caches never pin multi-MB strings. */
+function cacheKey(raw: string): string {
+  if (!raw.startsWith("data:") || raw.length <= 256) return raw;
+  let hash = 2166136261;
+  const step = Math.max(1, Math.floor(raw.length / 64));
+  for (let i = 0; i < raw.length; i += step) {
+    hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619);
+  }
+  return `inline:${raw.length}:${(hash >>> 0).toString(36)}:${raw.slice(-16)}`;
+}
+
 // The floating grid already sampled the cover before the detail opens.
+const MAX_HUES = 128;
 const hues = new Map<string, number | undefined>();
 const inlineHues = new WeakMap<object, { key: string; hue: number | undefined }>();
 export function coverHue(image: HTMLImageElement, owner?: object): number | undefined {
@@ -77,14 +93,19 @@ export function coverHue(image: HTMLImageElement, owner?: object): number | unde
   if (owner && key.startsWith("data:")) {
     const known = inlineHues.get(owner);
     if (known?.key === key) return known.hue;
-  } else if (hues.has(key)) return hues.get(key);
+  } else if (hues.has(key)) {
+    const val = hues.get(key);
+    hues.delete(key);
+    hues.set(key, val);
+    return val;
+  }
   const pixels = sample(image);
   const hue = pixels && dominantHue(pixels);
   // Never retain an inline cover beyond the lifetime of its game.
   if (key.startsWith("data:")) {
     if (owner) inlineHues.set(owner, { key, hue });
   } else if (key) {
-    if (hues.size >= 256) hues.delete(hues.keys().next().value!);
+    if (hues.size >= MAX_HUES) hues.delete(hues.keys().next().value!);
     hues.set(key, hue);
   }
   return hue;
@@ -113,15 +134,21 @@ export function coverPalette(pixels: Uint8ClampedArray) {
   return { hue, colors, dark, gray, fromLeft: left > right };
 }
 
+const MAX_PALETTES = 48;
 const palettes = new Map<string, ReturnType<typeof coverPalette>>();
 export function imagePalette(image: HTMLImageElement, key = image.currentSrc || image.src) {
-  const cached = palettes.get(key);
-  if (cached) return cached;
+  const slot = cacheKey(key);
+  const cached = palettes.get(slot);
+  if (cached) {
+    palettes.delete(slot);
+    palettes.set(slot, cached);
+    return cached;
+  }
   const pixels = sample(image);
   if (!pixels) return;
   const palette = coverPalette(pixels);
-  if (palettes.size >= 100) palettes.delete(palettes.keys().next().value!);
-  palettes.set(key, palette);
+  if (palettes.size >= MAX_PALETTES) palettes.delete(palettes.keys().next().value!);
+  palettes.set(slot, palette);
   return palette;
 }
 
@@ -142,4 +169,98 @@ export function paletteField(colors: string[]): string {
       `<rect x="${x}" y="${y}" width="104" height="140" fill="url(#g${i})"/>`;
   }
   return `url("data:image/svg+xml,${encodeURIComponent(svg + "</svg>")}") 0 0 / 100% 100% no-repeat`;
+}
+
+const SURFACE_SIZE = 64;
+const MAX_FIELD_SURFACES = 20;
+const fieldSurfaces = new Map<string, string>();
+let surfaceCanvas: HTMLCanvasElement | undefined;
+let surfaceCtx: CanvasRenderingContext2D | null | undefined;
+
+/** Releases cached offscreen canvases and rasterized surfaces while a game runs or the app hides. */
+export function releaseCoverHueMemory(): void {
+  fieldSurfaces.clear();
+  if (surfaceCanvas) surfaceCanvas.width = surfaceCanvas.height = 0;
+  surfaceCanvas = undefined;
+  surfaceCtx = undefined;
+  if (sampleCanvas) sampleCanvas.width = sampleCanvas.height = 0;
+  sampleCanvas = undefined;
+  ctx = undefined;
+}
+
+function transparentStop(color: string): string {
+  if (color.endsWith(")") && !color.includes("/")) {
+    return `${color.slice(0, -1)} / 0)`;
+  }
+  return "transparent";
+}
+
+function renderPaletteSurface(colors: string[]): string | null {
+  if (typeof document === "undefined" || colors.length < 9) return null;
+  try {
+    if (!surfaceCanvas || !surfaceCtx) {
+      const canvas = document.createElement("canvas");
+      canvas.width = SURFACE_SIZE;
+      canvas.height = SURFACE_SIZE;
+      const context = canvas.getContext("2d");
+      if (
+        !context ||
+        typeof canvas.toDataURL !== "function" ||
+        typeof context.createRadialGradient !== "function"
+      ) {
+        return null;
+      }
+      surfaceCanvas = canvas;
+      surfaceCtx = context;
+    }
+    const base = colors[4]!;
+    // Verify the canvas parser accepts the color format (e.g. oklch).
+    surfaceCtx.fillStyle = "#010203";
+    surfaceCtx.fillStyle = base;
+    if (base !== "#010203" && surfaceCtx.fillStyle === "#010203") return null;
+    surfaceCtx.fillRect(0, 0, SURFACE_SIZE, SURFACE_SIZE);
+    const at = [6, 50, 96];
+    const layers = [0, 2, 8, 6, 5, 3, 1, 7];
+    const scale = SURFACE_SIZE / 100;
+    for (let n = layers.length - 1; n >= 0; n--) {
+      const i = layers[n]!;
+      const color = colors[i]!;
+      const cx = at[i % 3]! * scale;
+      const cy = at[Math.floor(i / 3)]! * scale;
+      surfaceCtx.save();
+      surfaceCtx.translate(cx, cy);
+      surfaceCtx.scale(52 * scale, 70 * scale);
+      const grad = surfaceCtx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      grad.addColorStop(0, color);
+      grad.addColorStop(1, transparentStop(color));
+      surfaceCtx.fillStyle = grad;
+      surfaceCtx.fillRect(-1, -1, 2, 2);
+      surfaceCtx.restore();
+    }
+    const url = surfaceCanvas.toDataURL("image/png");
+    if (!url.startsWith("data:image/png;base64,")) return null;
+    return `url("${url}") 0 0 / 100% 100% no-repeat`;
+  } catch {
+    surfaceCanvas = undefined;
+    surfaceCtx = undefined;
+    return null;
+  }
+}
+
+/** Rasterizes the nine-cell radial gradient field to a cached 96x96 PNG surface, falling back to SVG. */
+export function paletteFieldSurface(colors: string[]): string {
+  const key = colors.join("|");
+  const cached = fieldSurfaces.get(key);
+  if (cached) {
+    fieldSurfaces.delete(key);
+    fieldSurfaces.set(key, cached);
+    return cached;
+  }
+  const rendered = renderPaletteSurface(colors);
+  if (!rendered) return paletteField(colors);
+  if (fieldSurfaces.size >= MAX_FIELD_SURFACES) {
+    fieldSurfaces.delete(fieldSurfaces.keys().next().value!);
+  }
+  fieldSurfaces.set(key, rendered);
+  return rendered;
 }

@@ -174,7 +174,7 @@
           onclick={() => (editing = game)}
           aria-label={t("更换封面") + " · " + game.title}
         >
-          <span class="art"><Cover {game} lazy /></span>
+          <span class="art"><Cover {game} lazy windowed /></span>
           <span class="meta"
             ><strong>{game.vndb?.title || game.title}</strong>
             <small
@@ -259,6 +259,7 @@
     height: 38px;
     border-radius: 20px;
     color: var(--fg2);
+    transition: background-color 0.18s ease, color 0.16s ease;
   }
   .quality button[aria-pressed="true"] {
     background: var(--accent-fill);
@@ -314,6 +315,8 @@
     border-top: 1px solid var(--line);
     gap: 4px;
     padding: 10px 0;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 83px;
   }
   .edit {
     flex: 1;
