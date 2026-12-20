@@ -141,7 +141,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .scroll { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 
-.nav { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 7px; font-size: 13px; color: var(--fg2); cursor: pointer; }
+.nav { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 7px; font-size: 13px; color: var(--fg2); cursor: pointer; transition: background-color 0.18s ease, color 0.18s ease; }
 .nav:hover { background: var(--hover); }
 .nav.on { background: var(--sel); color: var(--fg); font-weight: 500; }
 .nav:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

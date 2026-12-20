@@ -331,7 +331,8 @@
   function blank(e: MouseEvent) {
     if (paused) return;
     const slot = board?.parentElement;
-    if (e.target === board || e.target === slot || e.target === slot?.parentElement || e.target === scroller) clear();
+    const flow = slot?.parentElement;
+    if (e.target === board || e.target === slot || e.target === flow || e.target === flow?.parentElement || e.target === scroller) clear();
   }
   function move(ids: string[], id: string) {
     library.move(ids, id);
@@ -647,22 +648,22 @@
         </div>
       {/if}
     </div>
-    {#if !items.length}<p>{t("没有匹配的游戏")}</p>{/if}
-    <!-- Keep the painted board at its packed size. Only the scroll extent
-         and compositor transform follow intermediate window widths. -->
-    <div bind:clientWidth={available} style:height={fitting ? pivot + (layout.height - pivot) * fit + "px" : undefined}>
-      <div
-        class="grid stickers"
-        data-stickers
-        class:zoomable={!!pinchAt || fitting}
-        class:compact={compactLayout}
-        style:width={fitting ? width + "px" : undefined}
-        style:scale={fitting ? fit : undefined}
-        style:transform-origin={fitting ? `0 ${pivot}px` : undefined}
-        bind:this={board}
-        style:height={layout.height + "px"}
-        use:fadeOnFilter={filter}
-        use:cardDrag={{
+    <div class="stickers-flow" use:fadeOnFilter={{ filter, axis: "x" }}>
+      {#if !items.length}<p>{t("没有匹配的游戏")}</p>{/if}
+      <!-- Keep the painted board at its packed size. Only the scroll extent
+           and compositor transform follow intermediate window widths. -->
+      <div bind:clientWidth={available} style:height={fitting ? pivot + (layout.height - pivot) * fit + "px" : undefined}>
+        <div
+          class="grid stickers"
+          data-stickers
+          class:zoomable={!!pinchAt || fitting}
+          class:compact={compactLayout}
+          style:width={fitting ? width + "px" : undefined}
+          style:scale={fitting ? fit : undefined}
+          style:transform-origin={fitting ? `0 ${pivot}px` : undefined}
+          bind:this={board}
+          style:height={layout.height + "px"}
+          use:cardDrag={{
           scroller,
           movable: !query.trim(),
           selected: selected?.id ?? null,
@@ -719,6 +720,7 @@
             >
           </button>
         {/each}
+        </div>
       </div>
     </div>
   </div>

@@ -33,39 +33,40 @@
   let moved = $state("");
 </script>
 
-{#if items.length === 0}
-  <div class="none" class:phone>{t("没有匹配的游戏")}</div>
-{/if}
 <span class="sr" aria-live="polite">{moved}</span>
-<div
-  class="grid" class:phone class:covers-only={prefs.cardText === "hidden"}
-  style:grid-template-columns={size.template}
-  style:--cover-height={size.height}
-  style:--grid-gap={size.gap + "px"}
-  bind:this={size.grid}
-  use:fadeOnFilter={appearance.floatingLibrary ? filter : null}
-  bind:clientWidth={size.width}
-  use:cardDrag={{
-    movable: !query.trim(),
-    selected,
-    onhold: device.touch ? onhold : null,
-    onpreview: (ids) => (preview = ids),
-    onmove: (ids, id) => {
-      library.move(ids, id);
-      onselect?.(id);
-      moved = t("已移到第 {0} 位", ids.indexOf(id) + 1);
-    },
-  }}
->
-  {#each items as game, i (game.id)}
-    {@const blocked = permissionBlocked(game)}
-    <LibraryCard {game} {size} {phone} {blocked} lazy={i >= 24} windowed={phone || items.length > 60} selected={!minimized && selected === game.id}
-      onfocus={() => { if (spatialNav.active) onselect?.(game.id); }}
-      onclick={() => onpick(game)}
-      oncontextmenu={oncontext ? (event) => oncontext?.(event, game) : undefined}
-      ondblclick={phone ? undefined : () => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
-    />
-  {/each}
+<div class="grid-flow" use:fadeOnFilter={{ filter, axis: phone || appearance.gallery ? "x" : "y" }}>
+  {#if items.length === 0}
+    <div class="none" class:phone>{t("没有匹配的游戏")}</div>
+  {/if}
+  <div
+    class="grid" class:phone class:covers-only={prefs.cardText === "hidden"}
+    style:grid-template-columns={size.template}
+    style:--cover-height={size.height}
+    style:--grid-gap={size.gap + "px"}
+    bind:this={size.grid}
+    bind:clientWidth={size.width}
+    use:cardDrag={{
+      movable: !query.trim(),
+      selected,
+      onhold: device.touch ? onhold : null,
+      onpreview: (ids) => (preview = ids),
+      onmove: (ids, id) => {
+        library.move(ids, id);
+        onselect?.(id);
+        moved = t("已移到第 {0} 位", ids.indexOf(id) + 1);
+      },
+    }}
+  >
+    {#each items as game, i (game.id)}
+      {@const blocked = permissionBlocked(game)}
+      <LibraryCard {game} {size} {phone} {blocked} lazy={i >= 24} windowed={phone || items.length > 60} selected={!minimized && selected === game.id}
+        onfocus={() => { if (spatialNav.active) onselect?.(game.id); }}
+        onclick={() => onpick(game)}
+        oncontextmenu={oncontext ? (event) => oncontext?.(event, game) : undefined}
+        ondblclick={phone ? undefined : () => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
+      />
+    {/each}
+  </div>
 </div>
 
 <style>

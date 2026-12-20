@@ -67,7 +67,8 @@
   });
   let sorting = $state(false);
   let inspector = $state(false);
-  let manage = $state<Game>();
+  let manageId = $state<string | null>(null);
+  const manage = $derived(manageId ? library.get(manageId) : undefined);
   let undo = $state(false);
   let overview = $state(false);
   let last = $state<string | null>(null);
@@ -110,7 +111,7 @@
     if (target) pick(target);
   }
   function more(game: Game) {
-    manage = game;
+    manageId = game.id;
   }
   function clear() {
     view.clearSelection();
@@ -144,6 +145,9 @@
       view.clearSelection();
       inspector = false;
     }
+  });
+  $effect(() => {
+    if (manageId && !manage) manageId = null;
   });
   $effect(() => {
     if (!undo) return;
@@ -314,30 +318,32 @@
   {:else}
     <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: reduced.current ? 0 : 360 }}>
       {@render toolbar(false)}
-      <main
-        class="overview"
-        bind:this={size.scroller}
-        use:gridZoom={{
-          enabled: prefs.pinchZoom,
-          onpinch: (scale, at) => size.pinch(scale, at),
-          onend: () => size.pinchEnd(),
-        }}
-      >
-        <LibraryGrid
-          {size}
-          {items}
-          {filter}
-          {query}
-          {phone}
-          bind:preview
-          onpick={pick}
-          onhold={(id) => (manage = library.get(id))}
-          oncontext={(e, g) => {
-            e.preventDefault();
-            more(g);
+      <div class="overview-stage">
+        <main
+          class="overview"
+          bind:this={size.scroller}
+          use:gridZoom={{
+            enabled: prefs.pinchZoom,
+            onpinch: (scale, at) => size.pinch(scale, at),
+            onend: () => size.pinchEnd(),
           }}
-        />
-      </main>
+        >
+          <LibraryGrid
+            {size}
+            {items}
+            {filter}
+            {query}
+            {phone}
+            bind:preview
+            onpick={pick}
+            onhold={(id) => (manageId = id)}
+            oncontext={(e, g) => {
+              e.preventDefault();
+              more(g);
+            }}
+          />
+        </main>
+      </div>
     </div>
   {/if}
   {#if palette}
@@ -398,9 +404,6 @@
     aria-label={t("游戏详情")}
     inert={!!manage}
   >
-    <button class="icon-btn x" aria-label={t("关闭详情")} onclick={() => (inspector = false)}>
-      <span><Icon name="close" size={18} /></span>
-    </button>
     <div class="inspector-body">
       <DetailCover {game} />
       <h2>{game.title}</h2>
@@ -417,9 +420,9 @@
   <PhoneManageSheet
     game={manage}
     returnTo={current?.id ?? null}
-    onclose={() => (manage = undefined)}
+    onclose={() => (manageId = null)}
     onremoved={(deleted) => {
-      manage = undefined;
+      manageId = null;
       inspector = false;
       undo = !deleted;
     }}
@@ -558,10 +561,29 @@
     margin-right: -4px;
     cursor: pointer;
   }
-  .overview {
-    overflow: auto;
+  /* Keep the top fade mask on a non-scrolling wrapper so WebKit keeps the
+     drawer scroller on its 120Hz composited async scrolling path. */
+  .overview-stage {
     flex: 1;
-    padding: 20px var(--edge) calc(var(--safe-bottom) + 40px);
+    min-height: 0;
+    display: flex;
+    margin-top: calc(-1 * var(--head-size, 78px));
+    --fade: linear-gradient(
+      to bottom,
+      transparent calc(var(--head-size, 78px) - 44px),
+      #0002 calc(var(--head-size, 78px) - 24px),
+      #0009 calc(var(--head-size, 78px) - 4px),
+      #000 calc(var(--head-size, 78px) + 20px)
+    );
+    -webkit-mask-image: var(--fade);
+    mask-image: var(--fade);
+  }
+  .overview {
+    overflow: hidden auto;
+    flex: 1;
+    min-height: 0;
+    padding: calc(var(--head-size, 78px) + 20px) var(--edge) calc(var(--safe-bottom) + 40px);
+    scroll-padding-top: calc(var(--head-size, 78px) + 20px);
     --cover-radius: 16px;
   }
   .collage {
@@ -736,41 +758,23 @@
   .inspector-body {
     max-height: calc(92vh - var(--safe-top) - var(--safe-bottom));
     overflow: auto;
+    scrollbar-width: none;
     border-radius: inherit;
     box-sizing: border-box;
-    padding: 20px;
+    padding: 22px 20px 24px;
     display: flex;
     flex-direction: column;
     gap: 16px;
     --hero-height: 30vh;
+  }
+  .inspector-body::-webkit-scrollbar {
+    display: none;
   }
   .inspector h2 {
     margin: 0;
     text-align: center;
     overflow-wrap: anywhere;
   }
-  /* Anchor to the panel rim, outside the scroll area and art layout. */
-  .inspector .x {
-    position: absolute;
-    z-index: 1;
-    top: max(-24px, -4vh);
-    right: max(-22px, 4px - 3vw);
-    width: 44px;
-    height: 44px;
-    border-radius: 50%;
-    background: transparent;
-  }
-  .x span {
-    display: grid;
-    place-items: center;
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    background: var(--panel);
-    color: var(--fg);
-    box-shadow: 0 2px 8px #0002, 0 0 0 1px var(--line);
-  }
-  .x:hover span { color: var(--accent); }
   .tools {
     position: relative;
   }

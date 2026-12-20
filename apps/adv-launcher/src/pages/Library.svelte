@@ -7,7 +7,7 @@
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
-  import { anchorAt, resize, watchOverlap } from "../lib/reflow";
+  import { anchorAt, fadeOnFilter, resize, watchOverlap } from "../lib/reflow";
   import DetailExtras from "../components/DetailExtras.svelte";
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
@@ -386,7 +386,7 @@
   <div class="body" class:floating class:minimized class:docked={!!detail && !narrow.current}>
     <div class="collection" inert={narrow.current && !!detail}>
       <header bind:this={toolbar} class:over-art={toolbarOverArt} data-tauri-drag-region>
-        <div class="heading" class:sr={floating} data-tauri-drag-region>
+        <div class="heading" class:sr={floating} data-tauri-drag-region use:fadeOnFilter={{ filter: floating ? null : filter, axis: "y" }}>
           <h1>{t(LIBRARY_FILTERS.find((f) => f.filter === filter)!.label)}</h1>
           <span class="count">{items.length}</span>
         </div>
@@ -444,7 +444,7 @@
           {#if floating}
             <Icon name="chevron-right" stroke={1.5} />
           {:else}
-            <span><Icon name="close" size={16} stroke={1.75} /></span>
+            <span><Icon name="close" size={14} stroke={1.7} /></span>
           {/if}
         </button>
         <div class="detail-stage">
@@ -675,9 +675,17 @@
     box-sizing: border-box;
     overflow-x: hidden;
     overflow-y: auto;
+    scrollbar-width: none;
     padding: 28px;
     display: flex;
     flex-direction: column;
+  }
+  .detail-body::-webkit-scrollbar {
+    display: none;
+  }
+  /* Lower wider art clear of the top-right close button in the split layout. */
+  .body:not(.floating) .detail-body > :global(.hero) {
+    margin-top: clamp(0px, (var(--ratio, 0.714) - 0.72) * 160px, 24px);
   }
   .d-close {
     display: grid;
@@ -689,26 +697,36 @@
     height: 40px;
     border-radius: 20px;
   }
-  /* Keep the glyph inside the existing corner gutter, with a larger hit area. */
+  /* Keep the close button cleanly inset with a generous circular hit area. */
   .body:not(.floating) .d-close {
-    top: 0;
-    right: 0;
-    width: 44px;
-    height: 44px;
-    padding: 0 0 10px 10px;
+    top: 10px;
+    right: 10px;
+    width: 36px;
+    height: 36px;
     background: transparent;
     border-radius: 50%;
   }
   .d-close span {
     display: grid;
     place-items: center;
-    width: 26px;
-    height: 26px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
-    background: var(--panel);
-    box-shadow: 0 1px 4px #0002;
+    background: color-mix(in srgb, var(--panel) 78%, transparent);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    color: var(--fg2);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--line);
+    transition: background-color 0.16s ease, color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .d-close:hover span { color: var(--accent); }
+  .d-close:hover span {
+    background: var(--panel);
+    color: var(--fg);
+    transform: scale(1.05);
+  }
+  .d-close:active span {
+    transform: scale(0.94);
+  }
   .detail h2 {
     margin: 24px 0 6px;
     font-size: 22px;

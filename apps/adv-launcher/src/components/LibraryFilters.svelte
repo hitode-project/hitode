@@ -94,8 +94,12 @@
     all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
     gap: 6px; padding-inline: clamp(10px,1.6vw,24px); height: var(--tool-height, 46px);
     border-radius: 99px; font-size: 15px; font-weight: 600; white-space: nowrap;
+    transition: background-color 0.22s ease, color 0.22s ease, box-shadow 0.22s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .gallery .nav.on { color: var(--on-accent); background: var(--accent-fill); }
+  @media (prefers-reduced-motion: reduce) {
+    .gallery .nav { transition: none; }
+  }
   .gallery .nav:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
   @media(max-width: 670px) {
     .filters.gallery { width: 100%; }

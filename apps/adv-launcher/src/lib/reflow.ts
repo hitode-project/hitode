@@ -28,18 +28,46 @@ export function reducedMotion(): boolean {
   return matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-/** Fade in new filter results without blocking the toolbar or resetting the grid. */
-export function fadeOnFilter(grid: HTMLElement, filter: LibraryFilter | null) {
-  let fade: Animation | undefined;
+const FILTER_ORDER: Record<LibraryFilter, number> = {
+  all: 0,
+  recent: 1,
+  favorite: 2,
+  unstarted: 3,
+};
+
+export interface FilterTransition {
+  filter: LibraryFilter | null;
+  axis?: "x" | "y";
+}
+
+/**
+ * Play a compositor-only directional fade and gentle slide whenever the active
+ * library filter changes, matching the navigation bar's axis.
+ */
+export function fadeOnFilter(node: HTMLElement, param: LibraryFilter | FilterTransition | null) {
+  let anim: Animation | undefined;
+  let current = typeof param === "string" || param === null ? param : param.filter;
   return {
-    update(next: LibraryFilter | null) {
-      fade?.cancel();
-      if (filter && next && next !== filter && !reducedMotion()) {
-        fade = grid.animate({ opacity: [0.55, 1] }, { duration: 180, easing: "ease-out" });
+    update(nextParam: LibraryFilter | FilterTransition | null) {
+      const next = typeof nextParam === "string" || nextParam === null ? nextParam : nextParam.filter;
+      const axis = nextParam && typeof nextParam === "object" ? (nextParam.axis ?? "x") : "x";
+      if (current && next && next !== current) {
+        anim?.cancel();
+        if (!reducedMotion()) {
+          const dir = Math.sign(FILTER_ORDER[next] - FILTER_ORDER[current]) || 1;
+          const shift = axis === "y" ? `translate3d(0, ${dir * 12}px, 0)` : `translate3d(${dir * 16}px, 0, 0)`;
+          anim = node.animate(
+            [
+              { opacity: 0, transform: shift },
+              { opacity: 1, transform: "translate3d(0, 0, 0)" },
+            ],
+            { duration: 240, easing: EASE },
+          );
+        }
       }
-      filter = next;
+      current = next;
     },
-    destroy() { fade?.cancel(); },
+    destroy() { anim?.cancel(); },
   };
 }
 

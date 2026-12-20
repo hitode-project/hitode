@@ -500,6 +500,7 @@
     font-size: 13px;
     white-space: nowrap;
     cursor: pointer;
+    transition: background-color 0.18s ease, color 0.18s ease;
   }
   .chips :global(.chip.on) {
     background: var(--fg);
@@ -612,7 +613,8 @@
   }
   @keyframes rise { from { transform: translate3d(0, 36px, 0); opacity: 0; } }
   .floating .detail-grid { padding: 20px; box-sizing: border-box; }
-  .floating .page-body, .grid-wrap.floating { scrollbar-width: none; }
+  .page-body, .grid-wrap.floating { scrollbar-width: none; }
+  .page-body::-webkit-scrollbar, .grid-wrap.floating::-webkit-scrollbar { display: none; }
   .back { display: flex; margin-left: -12px; }
   .floating .back { margin-left: 2px; }
   .floating .back .icon-btn { background: var(--panel); box-shadow: var(--shadow); }
