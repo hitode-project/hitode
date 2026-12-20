@@ -46,6 +46,7 @@
     bind:this={size.grid}
     bind:clientWidth={size.width}
     use:cardDrag={{
+      scroller: size.scroller,
       movable: !query.trim(),
       selected,
       onhold: device.touch ? onhold : null,

@@ -60,6 +60,7 @@
     offset = dy > Math.abs(event.clientX - drag.x) ? dy : 0;
   }
   function dragEnd(event: PointerEvent) {
+    if (event.type === "lostpointercapture" && event.target !== event.currentTarget) return;
     if (drag?.id !== event.pointerId) return;
     const dy = event.clientY - drag.y;
     const dismiss = event.type === "pointerup" && dy >= 64 && dy > Math.abs(event.clientX - drag.x);

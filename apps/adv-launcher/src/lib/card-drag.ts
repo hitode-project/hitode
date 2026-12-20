@@ -141,6 +141,9 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
   }
 
   function up(event: PointerEvent) {
+    // On touch devices, implicit capture starts on the hit card/child; transferring
+    // capture to `grid` fires a bubbling `lostpointercapture` from that child.
+    if (event.type === "lostpointercapture" && event.target !== grid) return;
     if (drag?.pointer === event.pointerId) return void finish(event.type === "pointerup");
     if (press?.pointer !== event.pointerId) return;
     const held = press.lifted && event.type === "pointerup" ? press.card.dataset.id : undefined;
