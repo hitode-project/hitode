@@ -14,11 +14,12 @@
 .nav-capsule .nav {
   flex-direction: column;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   padding: 0 2px;
-  height: var(--nav-height, clamp(48px, 9vh, 60px));
+  height: var(--nav-height, clamp(46px, 7.6vh, 54px));
   border-radius: var(--nav-radius);
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
   text-align: center;
   line-height: 1.2;
   overflow-wrap: anywhere;
@@ -26,6 +27,7 @@
 :root .nav-capsule .nav.on {
   background: var(--accent-fill);
   color: var(--on-accent);
+  box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--accent-fill) 55%, transparent);
 }
 :root .nav-capsule .nav.on .n { color: inherit; }
 /* Shared surfaces for library details, statistics and settings. */
@@ -194,7 +196,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
    eases away. Raised specificity outranks the `all: unset` of row buttons. */
 :root { -webkit-tap-highlight-color: transparent; }
 :root button {
-  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.2s ease, filter 0.15s ease, transform 0.18s ease, box-shadow 0.18s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, opacity 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 :root button:not(:disabled, .card, .sticker, .picture, .scrim, .shade):active {
   opacity: 0.6;

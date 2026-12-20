@@ -56,9 +56,9 @@
   .rail, .fill {
     position: absolute;
     top: 50%;
-    height: 7px;
-    margin-top: -3.5px;
-    border-radius: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 99px;
     background: var(--line);
   }
   .rail { width: 100%; box-shadow: inset 0 0 0 1px var(--line); }
@@ -66,7 +66,7 @@
     width: 100%;
     transform-origin: left center;
     transform: scaleX(var(--pos, 0));
-    transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .fill, .thumb { background: var(--fg3); }
   :global([data-layout="floating"]) :is(.fill, .thumb) { background: var(--accent-fill); }
@@ -77,10 +77,10 @@
     width: 14px;
     height: 14px;
     margin: -7px 0 0 -7px;
-    border-radius: 7px;
-    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.3);
-    transform: translateX(calc(var(--pos, 0) * 62px));
-    transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1.5px var(--panel), 0 1px 4px rgba(0, 0, 0, 0.24);
+    transform: translate3d(calc(var(--pos, 0) * 62px), 0, 0);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
   input {
     position: absolute;

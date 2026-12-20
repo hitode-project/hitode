@@ -144,8 +144,8 @@
           const dx = headerBefore[i]! - after[i]!;
           if (Math.abs(dx) > 0.5) {
             el.animate(
-              [{ transform: `translateX(${dx}px)` }, { transform: "none" }],
-              { duration, easing: "cubic-bezier(.2, .8, .2, 1)" },
+              [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: "none" }],
+              { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
             );
           }
         });
@@ -403,6 +403,7 @@
         <div class="tools">
           {#if size.choices.length > 1}
             <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
+            {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
           {/if}
           <label class="pill sort">
             <span>{sorts.find((s) => s.value === prefs.librarySort)?.label}</span>
@@ -417,12 +418,14 @@
         <AddGameButton compact={floating} />
       </header>
 
-      <main class="scroll grid-wrap" bind:this={size.scroller}
-        use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
-        <LibraryGrid {size} {items} {filter} {query} bind:preview {minimized} selected={detail || spatialNav.active ? current?.id ?? null : null}
-          onhold={(id) => (manageId = id)} onselect={(id) => (view.selectedId = id)}
-          onpick={pick} oncontext={openContextMenu} />
-      </main>
+      <div class="grid-stage">
+        <main class="scroll grid-wrap" bind:this={size.scroller}
+          use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
+          <LibraryGrid {size} {items} {filter} {query} bind:preview {minimized} selected={detail || spatialNav.active ? current?.id ?? null : null}
+            onhold={(id) => (manageId = id)} onselect={(id) => (view.selectedId = id)}
+            onpick={pick} oncontext={openContextMenu} />
+        </main>
+      </div>
     </div>
 
     {#if narrow.current && detail}
@@ -444,41 +447,43 @@
             <span><Icon name="close" size={16} stroke={1.75} /></span>
           {/if}
         </button>
-        <div class="scroll detail-body" bind:this={detailBody}>
-          <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
-          <div class="info" class:theme-panel={floating} class:cover-wash={floating}>
-            {#key game.id}
-              <h2 lang="ja">{game.title}</h2>
-              {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
-            {/key}
+        <div class="detail-stage">
+          <div class="scroll detail-body" bind:this={detailBody}>
+            <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
+            <div class="info" class:theme-panel={floating} class:cover-wash={floating}>
+              {#key game.id}
+                <h2 lang="ja">{game.title}</h2>
+                {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
+              {/key}
 
-            <GameActions {game}>
-              <div class="more">
-                <button
-                  class="ghost"
-                  aria-label={t("更多操作")}
-                  aria-haspopup="menu"
-                  aria-expanded={popup === "menu"}
-                  bind:this={moreButton}
-                  onclick={() => (popup = popup === "menu" ? "none" : "menu")}
-                >
-                  <Icon name="more" />
-                </button>
-                {#if popup === "menu"}
-                  <ManageMenu {game} onclose={closePopup}
-                    oncover={() => (popup = "cover")} onvndb={() => (popup = "vndb")} onrename={() => (popup = "rename")} onremove={(copy) => remove(game, copy)} />
-                {/if}
-              </div>
-            </GameActions>
-            {#if game.offline === "missing" && !permissionBlocked(game)}
-              <button class="quiet remove" onclick={() => void remove(game)}>{t("从游戏库移除")}</button>
-            {/if}
+              <GameActions {game}>
+                <div class="more">
+                  <button
+                    class="ghost"
+                    aria-label={t("更多操作")}
+                    aria-haspopup="menu"
+                    aria-expanded={popup === "menu"}
+                    bind:this={moreButton}
+                    onclick={() => (popup = popup === "menu" ? "none" : "menu")}
+                  >
+                    <Icon name="more" />
+                  </button>
+                  {#if popup === "menu"}
+                    <ManageMenu {game} onclose={closePopup}
+                      oncover={() => (popup = "cover")} onvndb={() => (popup = "vndb")} onrename={() => (popup = "rename")} onremove={(copy) => remove(game, copy)} />
+                  {/if}
+                </div>
+              </GameActions>
+              {#if game.offline === "missing" && !permissionBlocked(game)}
+                <button class="quiet remove" onclick={() => void remove(game)}>{t("从游戏库移除")}</button>
+              {/if}
 
-            <div class="rule"></div>
-            <DetailMetadata {game} />
-          </div>
-          <div class="extras" class:theme-panel={floating}>
-            <DetailExtras {game} />
+              <div class="rule"></div>
+              <DetailMetadata {game} />
+            </div>
+            <div class="extras" class:theme-panel={floating}>
+              <DetailExtras {game} />
+            </div>
           </div>
         </div>
       </aside>
@@ -636,6 +641,12 @@
     min-height: 0;
     display: flex;
   }
+  .grid-stage {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
   .grid-wrap {
     flex: 1 1 0;
     min-width: 0;
@@ -653,6 +664,10 @@
     width: 340px;
     min-width: 0;
     --hero-height: clamp(235px, 42vh, 348px);
+  }
+  .detail-stage {
+    height: 100%;
+    min-height: 0;
   }
   .detail-body {
     position: relative;
@@ -729,20 +744,20 @@
   }
   .floating {
     --detail-width: 368px;
-    --toolbar-height: 56px;
+    --toolbar-height: 46px;
   }
   .floating header {
     position: relative;
     z-index: 1;
-    padding: 24px 22px 0 26px;
-    gap: 14px;
+    padding: 20px 22px 0 26px;
+    gap: 12px;
   }
   /* The header follows the sliding panel. The grid changes column count
      once and reflows inside a full-width scroller, so moving tiles stay visible. */
   @media (min-width: 1101px) {
     .floating {
       --travel: calc(var(--detail-width) - 12px);
-      --slide: .32s cubic-bezier(.2, .8, .2, 1);
+      --slide: .3s cubic-bezier(.22, 1, .36, 1);
     }
     .floating header {
       padding-right: 34px;
@@ -759,49 +774,72 @@
     backdrop-filter: var(--glass-blur);
   }
   .floating .search, .floating .tools, .floating header :global(.add-game > button), .floating .d-close {
-    transition: background-color .22s, box-shadow .22s, translate .22s ease-out, transform .18s;
+    transition: background-color .18s ease, transform .18s cubic-bezier(.22, 1, .36, 1);
   }
-  @media (prefers-reduced-motion: no-preference) {
-    .floating header.over-art .search, .floating header.over-art .tools,
-    .floating header.over-art :global(.add-game > button), .floating .d-close.over-art {
-      translate: 0 -3px;
-    }
+  .floating header.over-art .search, .floating header.over-art .tools,
+  .floating header.over-art :global(.add-game > button), .floating .d-close.over-art {
+    background: color-mix(in srgb, var(--panel) 84%, transparent);
   }
   .floating .search, .floating .tools, .floating header :global(.add-game > button) {
+    box-sizing: border-box;
     color: var(--fg);
     height: var(--toolbar-height);
     border-radius: 99px;
   }
   .floating .search {
-    width: min(42%, 320px);
-    padding-inline: 22px;
+    width: min(42%, 300px);
+    padding-inline: 16px;
     margin-right: auto;
-    gap: 12px;
+    gap: 10px;
+    color: var(--fg2);
   }
+  .floating .search input { font-size: 13.5px; }
   .floating header :global(.add-game > button) { width: var(--toolbar-height); }
-  .floating .tools { padding: 0 20px 0 14px; flex-direction: row-reverse; }
-  .floating .sort { color: var(--fg); }
-  /* Scroll behind the controls without moving the first row at rest. */
-  .floating .grid-wrap {
-    overflow-anchor: none;
+  .floating .tools {
+    padding: 6px 16px 6px 6px;
+    gap: 10px;
+    flex-direction: row-reverse;
+  }
+  .tools-sep {
+    flex: none;
+    width: 1px;
+    height: 18px;
+    background: var(--line);
+  }
+  .floating .sort {
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--fg);
+  }
+  /* Keep the fade mask on a non-scrolling wrapper so WebKit keeps the scroller
+     on its 120Hz composited async scrolling path. */
+  .floating .grid-stage {
     margin-top: calc(-1 * var(--toolbar-height));
-    padding: calc(var(--toolbar-height) + 36px) 24px 68px 26px;
-    scroll-padding-top: calc(var(--toolbar-height) + 24px);
-    --fade: linear-gradient(to bottom, transparent 16px, #0001 34px, #0005 56px, #000c 76px, #000 90px);
+    --fade: linear-gradient(to bottom, transparent 12px, #0001 28px, #0006 48px, #000d 66px, #000 80px);
     -webkit-mask-image: var(--fade);
     mask-image: var(--fade);
+  }
+  .floating .grid-wrap {
+    overflow-anchor: none;
+    padding: calc(var(--toolbar-height) + 32px) 24px 68px 26px;
+    scroll-padding-top: calc(var(--toolbar-height) + 20px);
   }
   .floating.minimized .grid-wrap { padding-bottom: 120px; }
   .floating .detail {
     --hero-height: clamp(170px, 35vh, 302px);
-    --cover-motion: .32s cubic-bezier(.2, .8, .2, 1);
+    --cover-motion: .3s cubic-bezier(.22, 1, .36, 1);
     background: transparent;
+  }
+  .floating .detail-stage {
+    -webkit-mask-image: linear-gradient(transparent, #000 20px, #000 calc(100% - 16px), transparent);
+    mask-image: linear-gradient(transparent, #000 20px, #000 calc(100% - 16px), transparent);
   }
   .floating .detail-body {
     container-type: inline-size;
     padding: 29px 26px 24px;
     scrollbar-width: none;
-    mask-image: linear-gradient(transparent, #000 20px, #000 calc(100% - 16px), transparent);
   }
   .floating .detail-body > :global(.hero) {
     z-index: 1;
@@ -851,7 +889,7 @@
   @container (max-width: 600px) {
     .floating header { padding: 16px 16px 0; gap: 8px; }
     .floating .search { padding-inline: 12px; }
-    .floating .tools { padding-inline: 6px; }
+    .floating .tools { padding: 6px 10px 6px 6px; gap: 6px; }
     .floating .grid-wrap { padding-inline: 16px; }
   }
   @media (max-width: 1100px) {
