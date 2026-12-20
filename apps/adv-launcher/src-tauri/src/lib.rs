@@ -120,31 +120,35 @@ pub fn run() {
         .manage(game_storage::Activity::default())
         .manage(sync_lan::LanRuntime::default())
         .plugin(tauri_plugin_opener::init())
-        .register_uri_scheme_protocol("cover", |ctx, request| {
-            use tauri::Manager;
-            let response = ctx
-                .app_handle()
-                .path()
-                .app_data_dir()
-                .ok()
-                .and_then(|dir| covers::read_for_protocol(&dir, request.uri().path()))
-                .map(|(mime, bytes)| {
-                    tauri::http::Response::builder()
-                        .status(200)
-                        .header(tauri::http::header::CONTENT_TYPE, mime)
-                        .header(
-                            tauri::http::header::CACHE_CONTROL,
-                            "public, max-age=31536000, immutable",
-                        )
-                        .body(bytes)
+        .register_asynchronous_uri_scheme_protocol("cover", |ctx, request, responder| {
+            // File reads can block the webview thread when a refresh replaces
+            // several visible covers. Only the owned handle crosses threads.
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                use tauri::Manager;
+                let response = app
+                    .path()
+                    .app_data_dir()
+                    .ok()
+                    .and_then(|dir| covers::read_for_protocol(&dir, request.uri().path()))
+                    .map(|(mime, bytes)| {
+                        tauri::http::Response::builder()
+                            .status(200)
+                            .header(tauri::http::header::CONTENT_TYPE, mime)
+                            .header(
+                                tauri::http::header::CACHE_CONTROL,
+                                "public, max-age=31536000, immutable",
+                            )
+                            .body(bytes)
+                    });
+                responder.respond(match response {
+                    Some(Ok(reply)) => reply,
+                    _ => tauri::http::Response::builder()
+                        .status(404)
+                        .body(Vec::new())
+                        .unwrap(),
                 });
-            match response {
-                Some(Ok(reply)) => reply,
-                _ => tauri::http::Response::builder()
-                    .status(404)
-                    .body(Vec::new())
-                    .unwrap(),
-            }
+            });
         });
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_storage::init());

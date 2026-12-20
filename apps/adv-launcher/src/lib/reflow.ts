@@ -43,7 +43,21 @@ export function fadeOnFilter(grid: HTMLElement, filter: LibraryFilter | null) {
   };
 }
 
-const reflowing = (card: Element) => card.getAnimations({ subtree: true }).filter((a) => a.id === REFLOW);
+// One animation query for the entire grid. A card, its cover and its
+// captions share a reflow; leave unrelated hover and entrance effects alone.
+function reflowing(grid: HTMLElement) {
+  const result = new Map<Element, Animation[]>();
+  for (const animation of grid.getAnimations({ subtree: true })) {
+    if (animation.id !== REFLOW) continue;
+    const target = (animation.effect as KeyframeEffect | null)?.target;
+    const card = target?.closest("[data-id]");
+    if (!card || card.parentElement !== grid) continue;
+    const existing = result.get(card);
+    if (existing) existing.push(animation);
+    else result.set(card, [animation]);
+  }
+  return result;
+}
 
 /**
  * Animates the cards of `grid` from their rects in `before` to their places
@@ -57,16 +71,20 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
   const motion = !reducedMotion();
   const view = { top: -200, bottom: innerHeight + 200 };
   const seen = (r: DOMRect) => r.bottom > view.top && r.top < view.bottom;
-  // Layout reads first, then cancels, then rect reads: one layout pass.
-  const cards = ([...grid.children] as HTMLElement[]).flatMap((card) => {
+  const running = reflowing(grid);
+  const cards: { card: HTMLElement; from: DOMRect; art: DOMRect }[] = [];
+  const cancel: Animation[] = [];
+  for (const card of grid.children as unknown as HTMLElement[]) {
     const from = before.get(card);
-    if (!from || card === skip) return [];
-    const placed = from.x === card.offsetLeft && from.y === card.offsetTop && from.w === card.offsetWidth;
-    const running = reflowing(card);
-    if (placed && running.length) return [];
-    return [{ card, from: from.rect, art: from.cover, running }];
-  });
-  for (const { running } of cards) for (const animation of running) animation.cancel();
+    if (!from || card === skip) continue;
+    const effects = running.get(card);
+    if (effects) {
+      if (from.x === card.offsetLeft && from.y === card.offsetTop && from.w === card.offsetWidth) continue;
+      cancel.push(...effects);
+    }
+    if (motion) cards.push({ card, from: from.rect, art: from.cover });
+  }
+  for (const animation of cancel) animation.cancel();
   if (!motion) return;
   const options = { duration, easing: EASE, id: REFLOW };
   const visible = cards.flatMap(({ card, from, art }) => {
@@ -104,14 +122,14 @@ export function gridViewport(scroller: HTMLElement) {
 }
 
 /** The card nearest the point (default: the top-left of the visible grid), for keeping it in place. */
-export function anchorAt(grid: HTMLElement, scroller: HTMLElement, point?: { x: number; y: number }): HTMLElement | null {
+export function anchorAt(grid: HTMLElement, scroller: HTMLElement, point?: { x: number; y: number }, snapshot?: Snapshot): HTMLElement | null {
   const view = gridViewport(scroller);
   const x = point?.x ?? view.left;
   const y = point?.y ?? view.top;
   let best: HTMLElement | null = null;
   let distance = Infinity;
   for (const card of grid.children as unknown as HTMLElement[]) {
-    const r = card.getBoundingClientRect();
+    const r = snapshot?.get(card)?.rect ?? card.getBoundingClientRect();
     if (r.bottom < view.top || r.top > view.bottom) continue;
     const d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
     if (d < distance) [best, distance] = [card, d];
@@ -124,9 +142,9 @@ export function anchorAt(grid: HTMLElement, scroller: HTMLElement, point?: { x: 
  * where it is on screen, and animates the grid into the new layout.
  */
 export async function resize(grid: HTMLElement, scroller: HTMLElement, apply: () => void, point?: { x: number; y: number }): Promise<void> {
-  const anchor = anchorAt(grid, scroller, point);
-  const top = anchor ? anchor.getBoundingClientRect().top : 0;
   const before = measure(grid);
+  const anchor = anchorAt(grid, scroller, point, before);
+  const top = anchor ? before.get(anchor)!.rect.top : 0;
   apply();
   await tick();
   // The anchor's layout top goes where it was seen.

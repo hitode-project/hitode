@@ -1,3 +1,4 @@
+import { prefs } from "./prefs.svelte";
 import { call, inTauri } from "./bridge";
 import type { Game } from "./types";
 import type { LibraryGame, Novel } from "./host";
@@ -84,28 +85,45 @@ async function source(game: Pick<Game, "id" | "vndb">, choice: Choice) {
   if (choice.kind === "current") return call("cover_current", { id: game.id }, "");
   return call(
     "vndb_cover_source",
-    { vn: game.vndb?.id, release: choice.release ?? null, thumbnail: choice.image.thumbnail },
+    { vn: game.vndb?.id, release: choice.release ?? null, thumbnail: choice.image.thumbnail, quality: prefs.coverQuality },
     "",
   );
 }
 
+function encodeBlob(canvas: HTMLCanvasElement, type: string) {
+  return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, 0.95));
+}
+
+function asDataUrl(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function encode(game: Pick<Game, "id" | "vndb">, choice: Choice, box: Crop) {
   const original = await source(game, choice);
-  const image = await decodeImage(original);
-  if (
-    box.w === 1 &&
-    box.h === 1 &&
-    choice.kind !== "local" &&
-    original.startsWith("data:image/") &&
-    original.length < (limit * 4) / 3
-  )
+  // The host already validated the VNDB bytes and their dimensions.
+  if (inTauri && box.w === 1 && box.h === 1 && choice.kind !== "local" && choice.kind !== "current")
     return original;
-  for (let size = Math.max(image.naturalWidth, image.naturalHeight); ; size = Math.floor(size * 0.75)) {
+  const image = await decodeImage(original);
+  if (box.w === 1 && box.h === 1 && choice.kind !== "local" &&
+      original.startsWith("data:image/") && original.length < (limit * 4) / 3) return original;
+
+  // Encode asynchronously. Only the winning blob crosses the Base64 bridge.
+  const edge = Math.max(image.naturalWidth * box.w, image.naturalHeight * box.h);
+  for (let size = edge; ; size = Math.floor(size * 0.75)) {
     const canvas = render(image, box, size);
-    const data = canvas.toDataURL("image/png");
-    if (data !== "data:," && data.length < (limit * 4) / 3) return data;
-    const jpg = canvas.toDataURL("image/jpeg", 0.95);
-    if (jpg !== "data:," && jpg.length < (limit * 4) / 3) return jpg;
+    try {
+      for (const type of ["image/png", "image/jpeg"]) {
+        const blob = await encodeBlob(canvas, type);
+        if (blob && blob.size > 0 && blob.size <= limit) return asDataUrl(blob);
+      }
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
     if (size < 800) throw Error(t("图片过大或无法读取"));
   }
 }
@@ -136,7 +154,7 @@ export async function refreshCover(game: Game, replace: boolean) {
   if (inTauri) {
     const entry = await call<LibraryGame | null>(
       "vndb_refresh_cover",
-      { id: game.id, vn: coverQuery(game), replace },
+      { id: game.id, vn: coverQuery(game), replace, quality: prefs.coverQuality },
       null,
     );
     if (!entry) throw Error(t("保存失败"));

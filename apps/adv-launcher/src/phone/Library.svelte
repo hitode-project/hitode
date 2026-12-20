@@ -253,9 +253,9 @@
     <LibraryGrid phone {size} {items} {filter} query={search} bind:preview
       onhold={(id) => (manageId = id)} onpick={(game) => openDetail(game.id)} />
   </main>
-  {#if resume}
+  {#if resume && !current}
     <ResumeGame phone game={resume} scroller={grid} ondismiss={view.dismiss}
-      visible={!view.dismissed && !searching && !current && !undoToast}
+      visible={!view.dismissed && !searching && !undoToast}
       now={library.now} onexpand={(game) => openDetail(game.id)} />
   {/if}
 {/if}
@@ -312,7 +312,7 @@
 {/if}
 
 <style>
-  .tools { display: contents; }
+  .top:not(.floating) .tools { display: contents; }
   .top.floating {
     position: relative;
     z-index: 3;
@@ -356,6 +356,7 @@
     font-size: 15px;
   }
   .top.floating .tools {
+    display: flex;
     --nav-inset: 5px;
     grid-area: 1 / 2 / 2 / 3;
     position: absolute;
@@ -544,7 +545,7 @@
     z-index: 5;
     overflow: hidden;
   }
-  .page.animate {
+  .page.animate:not(.floating) {
     animation: in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   @keyframes in {
@@ -563,8 +564,14 @@
     -webkit-backdrop-filter: var(--glass-blur);
     backdrop-filter: var(--glass-blur);
   }
-  .page.floating.animate { animation-name: rise; animation-duration: .32s; }
-  @keyframes rise { from { transform: translateY(18%); opacity: 0; } }
+  /* Keep the full-screen blur stationary. Only composite the detail content
+     during entry, without sampling a different slice of the grid every frame. */
+  @media (prefers-reduced-motion: no-preference) {
+    .page.floating.animate .page-body {
+      animation: rise .26s cubic-bezier(.2, .8, .2, 1);
+    }
+  }
+  @keyframes rise { from { transform: translate3d(0, 36px, 0); opacity: 0; } }
   .floating .detail-grid { padding: 20px; box-sizing: border-box; }
   .floating .page-body, .grid-wrap.floating { scrollbar-width: none; }
   .back { display: flex; margin-left: -12px; }
@@ -690,7 +697,7 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .page.floating.animate, .page.animate,
+    .page.animate:not(.floating),
     .toast {
       animation: none;
     }

@@ -17,6 +17,7 @@
 
   let { game, size, blocked, selected = false, phone = false, ...events }: Props = $props();
   const wide = $derived(game.coverUrl && size.wide.has(game.coverUrl));
+  const dimmed = $derived(prefs.dimOfflineCards && (!!game.offline || blocked));
   const status = $derived(game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
 </script>
 
@@ -27,7 +28,7 @@
   style:grid-column={size.columns > 1 && wide ? "span 2" : undefined}
   class:on={selected}
   class:phone
-  class:gone={prefs.dimOfflineCards && (game.offline !== null || blocked)}
+  class:gone={dimmed}
   title={prefs.cardText === "hidden" ? game.title : undefined}
   {...events}
   aria-label={game.offline === "disk"
@@ -41,7 +42,7 @@
   <Cover {game} measure={size.measureCover}>
     {#snippet children({ hidden })}
       {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
-      {#if game.offline || blocked}
+      {#if dimmed}
         <span class="badge" aria-hidden="true">
           <Icon name={blocked ? "shield" : "unlink"} size={12} stroke={1.6} />
           <span>{status}</span>
@@ -144,6 +145,25 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* Keep the same caption height for every row during pinch and drag. */
+  .phone.card { gap: 7px; }
+  .phone .names {
+    min-height: 54px;
+    gap: 2px;
+    padding-inline: 0;
+  }
+  .phone .ttl {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .phone .sub { font-size: 11px; }
   .veil {
     position: absolute;
     left: 50%;

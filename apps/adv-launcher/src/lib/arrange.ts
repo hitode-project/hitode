@@ -32,13 +32,27 @@ export function lastPlayedGame<T extends Pick<Game, "lastPlayed">>(games: readon
   return latest;
 }
 
+/** Keep the fields separate: a query cannot span a title and its brand. */
+export function searchTerms({ title, brand, vndb }: Pick<Game, "title" | "brand" | "vndb">): string[] {
+  const terms = [title.toLowerCase(), brand.toLowerCase()];
+  if (vndb) {
+    if (vndb.title) terms.push(vndb.title.toLowerCase());
+    if (vndb.alttitle) terms.push(vndb.alttitle.toLowerCase());
+    for (const name of vndb.aliases ?? []) if (name) terms.push(name.toLowerCase());
+  }
+  return terms;
+}
+
+let collator: Intl.Collator | undefined;
+
 /** The games in display order. Ties keep the custom order. */
 export function sortGames(games: readonly Game[], sort: LibrarySort): Game[] {
   const list = [...games];
-  const collator = new Intl.Collator("ja");
   if (sort === "recent") list.sort((a, b) => (b.lastPlayed ?? -1) - (a.lastPlayed ?? -1));
-  if (sort === "title") list.sort((a, b) => collator.compare(a.title, b.title));
-  if (sort === "brand") list.sort((a, b) => collator.compare(a.brand, b.brand) || collator.compare(a.title, b.title));
+  if (sort === "title" || sort === "brand") {
+    const { compare } = collator ??= new Intl.Collator("ja");
+    list.sort((a, b) => (sort === "brand" && compare(a.brand, b.brand)) || compare(a.title, b.title));
+  }
   if (sort === "year") list.sort((a, b) => b.year - a.year);
   return list;
 }

@@ -57,7 +57,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
   let options = initial;
   let press: { pointer: number; card: HTMLElement; x: number; y: number; touch: boolean; timer: ReturnType<typeof setTimeout> | null; lifted: boolean } | null = null;
   let drag: {
-    pointer: number; card: HTMLElement; id: string; start: string; ids: string[]; slots: { x: number; y: number }[];
+    pointer: number; card: HTMLElement; id: string; index: number; start: string; ids: string[]; slots: { x: number; y: number }[];
     center?: { x: number; y: number };
     grab: { x: number; y: number }; stick: number; x: number; y: number; frame: number;
   } | null = null;
@@ -103,6 +103,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     if (drag?.pointer === event.pointerId) {
       drag.x = event.clientX;
       drag.y = event.clientY;
+      schedule();
       return;
     }
     if (press?.pointer !== event.pointerId) return;
@@ -140,10 +141,10 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     })) : slotsFor(grid, cards.indexOf(card)).map(({ column, row }) => ({
       x: column * stepX, y: row * stepY,
     }));
+    const ids = cards.map((c) => c.dataset.id!);
     drag = {
       pointer: press!.pointer, card, id: card.dataset.id!,
-      ids: cards.map((c) => c.dataset.id!),
-      start: cards.map((c) => c.dataset.id!).join(),
+      ids, index: cards.indexOf(card), start: ids.join(),
       slots,
       ...(stickers ? { center: { x: card.offsetWidth / 2, y: card.offsetHeight / 2 } } : {}),
       grab: { x: press!.x - box.left - card.offsetLeft, y: press!.y - box.top - card.offsetTop },
@@ -157,16 +158,33 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     card.classList.add("dragging");
     grid.classList.add("arranging");
     if (stickers) options.onpreview(drag.ids);
-    drag.frame = requestAnimationFrame(frame);
+    window.addEventListener("scroll", schedule, true);
+    window.addEventListener("resize", schedule);
+    schedule();
+  }
+
+  function schedule() {
+    if (drag && !drag.frame) drag.frame = requestAnimationFrame(frame);
+  }
+
+  function stop(pending: number) {
+    cancelAnimationFrame(pending);
+    window.removeEventListener("scroll", schedule, true);
+    window.removeEventListener("resize", schedule);
   }
 
   /** Once per frame: scroll near an edge, follow the pointer, find the slot under the card. */
   function frame() {
     if (!drag) return;
+    drag.frame = 0;
     const scroller = options.scroller ?? grid.parentElement!;
     const view = gridViewport(scroller);
     const speed = drag.y < view.top + EDGE ? drag.y - (view.top + EDGE) : drag.y > view.bottom - EDGE ? drag.y - (view.bottom - EDGE) : 0;
-    if (speed) scroller.scrollTop += Math.max(-1, Math.min(1, speed / EDGE)) * 16;
+    if (speed) {
+      const top = scroller.scrollTop;
+      scroller.scrollTop = top + Math.max(-1, Math.min(1, speed / EDGE)) * 16;
+      if (scroller.scrollTop !== top) schedule();
+    }
     const box = grid.getBoundingClientRect();
     const x = drag.x - box.left - drag.grab.x;
     const y = drag.y - box.top - drag.grab.y;
@@ -174,16 +192,21 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     // the line between two slots does not make its neighbours flip back and forth.
     const cx = x + (drag.center?.x ?? 0);
     const cy = y + (drag.center?.y ?? 0);
-    const distance = (i: number) => Math.hypot(drag!.slots[i]!.x - cx, drag!.slots[i]!.y - cy);
-    let index = drag.ids.indexOf(drag.id);
-    let best = distance(index) - drag.stick;
-    drag.slots.forEach((_, i) => {
-      const d = distance(i);
-      if (d < best) [index, best] = [i, d];
-    });
+    let index = drag.index;
+    const current = drag.slots[index]!;
+    // Keep the same sticky radius and tie order with one square root
+    // instead of one per slot on every pointer frame.
+    const radius = Math.max(0, Math.hypot(current.x - cx, current.y - cy) - drag.stick);
+    let best = radius * radius;
+    for (let i = 0; i < drag.slots.length && best > 0; i++) {
+      const slot = drag.slots[i]!;
+      const d = (slot.x - cx) ** 2 + (slot.y - cy) ** 2;
+      if (d < best) { index = i; best = d; }
+    }
     if (drag.ids[index] !== drag.id) {
       const before = measure(grid);
       drag.ids = moveTo(drag.ids, drag.id, index);
+      drag.index = index;
       options.onpreview(drag.ids);
       const card = drag.card;
       void tick().then(() => {
@@ -196,9 +219,8 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     }
     const slot = drag.center
       ? { x: drag.card.offsetLeft, y: drag.card.offsetTop }
-      : drag.slots[drag.ids.indexOf(drag.id)]!;
+      : drag.slots[drag.index]!;
     drag.card.style.translate = `${x - slot.x}px ${y - slot.y}px`;
-    drag.frame = requestAnimationFrame(frame);
   }
 
   /** Drops the card where it is shown (or puts everything back) and settles it into its slot. */
@@ -206,7 +228,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     if (!drag) return;
     const { card, id, ids, start, frame: pending, pointer } = drag;
     drag = null;
-    cancelAnimationFrame(pending);
+    stop(pending);
     if (grid.hasPointerCapture(pointer)) grid.releasePointerCapture(pointer);
     const before = measure(grid);
     card.style.translate = "";
@@ -295,7 +317,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
     },
     destroy() {
       endPress();
-      if (drag) cancelAnimationFrame(drag.frame);
+      if (drag) stop(drag.frame);
       for (const [name, handler] of listeners) grid.removeEventListener(name, handler as EventListener);
       grid.removeEventListener("click", click, true);
       grid.removeEventListener("touchmove", touchmove);

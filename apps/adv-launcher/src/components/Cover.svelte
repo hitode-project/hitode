@@ -1,3 +1,9 @@
+<script module lang="ts">
+  // Reuse the ratio measured by a sticker before a detail image loads.
+  // A replacement URL invalidates it without retaining old image elements.
+  const aspects = new WeakMap<object, { url: string; ratio: number }>();
+</script>
+
 <script lang="ts">
   import type { Snippet } from "svelte";
   import { fade } from "svelte/transition";
@@ -13,22 +19,28 @@
     style?: string;
     measure?: (url: string, ratio: number) => void;
     hero?: boolean;
+    lazy?: boolean;
     onart?: ((image: HTMLImageElement | undefined) => void) | undefined;
     blend?: boolean;
     ontint?: ((hue: number | undefined) => void) | undefined;
   }
 
-  let { game, children, style = "", measure, ontint, onart, hero = false, blend = false }: Props = $props();
+  let { game, children, style = "", measure, ontint, onart, hero = false, blend = false, lazy = false }: Props = $props();
 
   let loaded = $state<{ url: string; ratio: number; image: HTMLImageElement }>();
   // Hold the old dimensions until the incoming image has a natural size.
-  const ratio = $derived(loaded && (loaded.url === game.coverUrl || (blend && game.coverUrl)) ? loaded.ratio : 5 / 7);
+  const ratio = $derived.by(() => {
+    if (loaded && loaded.url === game.coverUrl) return loaded.ratio;
+    const known = aspects.get(game);
+    if (known && known.url === game.coverUrl) return known.ratio;
+    return blend && game.coverUrl && loaded ? loaded.ratio : 5 / 7;
+  });
 
   /** Adult covers stay blurred until revealed in the detail panel. */
   const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 
   const hue = $derived(loaded && loaded.url === game.coverUrl && !hidden &&
-    (ontint || (measure && appearance.floatingLibrary)) ? coverHue(loaded.image) : undefined);
+    (ontint || (measure && appearance.floatingLibrary)) ? coverHue(loaded.image, game) : undefined);
   $effect(() => ontint?.(hue));
   $effect(() => {
     if (!game.coverUrl || hidden) onart?.(undefined);
@@ -38,11 +50,12 @@
 
 {#snippet photo(url: string)}
   <img
-    src={url} alt="" draggable="false"
+    loading={lazy ? "lazy" : "eager"} decoding="async" src={url} alt="" draggable="false"
     onload={(event) => {
       const img = event.currentTarget;
       if (!(img instanceof HTMLImageElement) || !img.naturalHeight || url !== game.coverUrl) return;
       const aspect = img.naturalWidth / img.naturalHeight;
+      if (measure || hero) aspects.set(game, { url, ratio: aspect });
       if (hero || measure || ontint || onart) loaded = { url, ratio: aspect, image: img };
       measure?.(url, aspect);
     }}
@@ -62,8 +75,8 @@
   class:tile={!!measure}
   style:--cover-hue={hue}
   style:--ratio={hero ? ratio : undefined}
-  class:gone={(!measure || prefs.dimOfflineCards) && game.offline === "missing"}
-  class:unplugged={(!measure || prefs.dimOfflineCards) && game.offline === "disk"}
+  class:gone={prefs.dimOfflineCards && game.offline === "missing"}
+  class:unplugged={prefs.dimOfflineCards && game.offline === "disk"}
   {style}
 >
   <div

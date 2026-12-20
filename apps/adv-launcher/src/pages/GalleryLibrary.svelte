@@ -230,7 +230,7 @@
           <button class="tool" aria-label={t("搜索")} onclick={search}><Icon name="search" size={18} /></button>
         {/if}
         {#if !home}
-          {#if collage}<StickerSize compact />{/if}
+          {#if collage}<StickerSize compact onsize={(value, commit) => shelf?.slider(value, commit)} />{/if}
           <button class="tool" aria-label={t("排列")} title={t("排列")} onclick={() => (sorting = true)}>
             <span class="sort"
               >{t(
@@ -289,6 +289,7 @@
     {@render toolbar(false)}
     <CollageLibrary
       bind:this={shelf}
+      {palette}
       {items}
       {selected}
       {pick}
@@ -388,17 +389,19 @@
     aria-label={t("游戏详情")}
     inert={!!manage}
   >
-    <button class="ghost x" aria-label={t("关闭详情")} onclick={() => (inspector = false)}
-      ><Icon name="close" /></button
-    >
-    <DetailCover {game} />
-    <h2>{game.title}</h2>
-    <GameActions {game}
-      ><button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}><Icon name="more" /></button
-      ></GameActions
-    >
-    <DetailMetadata {game} />
-    <DetailExtras {game} />
+    <button class="icon-btn x" aria-label={t("关闭详情")} onclick={() => (inspector = false)}>
+      <span><Icon name="close" size={18} /></span>
+    </button>
+    <div class="inspector-body">
+      <DetailCover {game} />
+      <h2>{game.title}</h2>
+      <GameActions {game}
+        ><button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}><Icon name="more" /></button
+        ></GameActions
+      >
+      <DetailMetadata {game} />
+      <DetailExtras {game} />
+    </div>
   </div>
 {/if}
 {#if manage}
@@ -415,7 +418,7 @@
 {/if}
 {#if sorting}
   <PhoneArrangeSheet
-    {collage}
+    onsize={collage ? (value, commit) => shelf?.slider(value, commit) : undefined}
     choices={collage ? [] : size.choices}
     columns={size.columns}
     oncolumns={(n) => size.set(n)}
@@ -696,12 +699,18 @@
   .inspector {
     position: fixed;
     left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
+    top: calc(50% + (var(--safe-top) - var(--safe-bottom)) / 2);
+    /* Keep percentage centering independent of the fly transform. */
+    translate: -50% -50%;
     width: min(420px, 94vw);
-    max-height: calc(92% - var(--safe-top) - var(--safe-bottom));
+    padding: 0;
+  }
+  .inspector-body {
+    max-height: calc(92vh - var(--safe-top) - var(--safe-bottom));
     overflow: auto;
+    border-radius: inherit;
     box-sizing: border-box;
+    padding: 20px;
     display: flex;
     flex-direction: column;
     gap: 16px;
@@ -712,12 +721,28 @@
     text-align: center;
     overflow-wrap: anywhere;
   }
-  .x {
+  /* Anchor to the panel rim, outside the scroll area and art layout. */
+  .inspector .x {
     position: absolute;
-    right: 12px;
-    top: 12px;
     z-index: 1;
+    top: max(-24px, -4vh);
+    right: max(-22px, 4px - 3vw);
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: transparent;
   }
+  .x span {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--panel);
+    color: var(--fg);
+    box-shadow: 0 2px 8px #0002, 0 0 0 1px var(--line);
+  }
+  .x:hover span { color: var(--accent); }
   .tools {
     position: relative;
   }
@@ -818,6 +843,13 @@
       justify-content: space-between;
     }
 
+    .collage .commands {
+      /* Seven controls including Add. Keep a second row available on
+         exceptionally narrow split screens and devices with large insets. */
+      flex-wrap: wrap;
+      gap: 4px;
+      --tool-height: clamp(36px, calc((100vw - 60px) / 7), 44px);
+    }
     .collage header {
       padding-bottom: 10px;
     }
@@ -830,6 +862,10 @@
     .tool.all {
       font-size: 13px;
     }
+  }
+  @media (max-width: 295px) {
+    .collage .commands { justify-content: center; gap: 6px 10px; --tool-height: 42px; }
+    .collage .tools .search.overlay { margin-block: auto; }
   }
   @media (max-width: 378px) {
     .all :global(svg) {

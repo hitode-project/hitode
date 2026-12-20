@@ -14,7 +14,8 @@
 
   let range = $state<StatsRange>("month");
   let pick = $state<number | null>(null);
-  const data = $derived(rangeStats(playLogs(library.allForStats, library.now, inTauri ? historyOlderDays : fakeOlderDays), range, new Date(library.now)));
+  const logs = $derived(playLogs(library.allForStats, library.now, inTauri ? historyOlderDays : fakeOlderDays));
+  const data = $derived(rangeStats(logs, range, new Date(library.now)));
   const selected = $derived(pick ?? defaultBucket(data.buckets));
   const thumb = $derived(device.phone ? 28 : 30);
 </script>

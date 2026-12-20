@@ -186,6 +186,13 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         sync_ios_device_name();
         // with_webview supplies the retained WKWebView on the main thread.
         let webview = unsafe { &*native.inner().cast::<UIView>() };
+        // The launcher and games share tao's root controller. Only games
+        // change orientation and defer edge gestures.
+        // SAFETY: with_webview provides the live controller on the main thread.
+        let controller = native.view_controller().cast::<AnyObject>();
+        unsafe {
+            let _: () = msg_send![controller, setPrefersStatusBarHidden: true];
+        }
         let router = handle.state::<OverlayState>().router.clone();
         let back = handle.clone();
         let container = match GameContainer::new(webview, router, move |edge| {
@@ -373,7 +380,7 @@ fn set_game_mode(active: bool) {
 
 /// Limits tao's root view controller to landscape, or to all orientations
 /// but upside down, and asks the scene to rotate now: iOS 16 and later only
-/// rotate when asked. A game also hides the status bar and defers edge gestures.
+/// rotate when asked. A game also defers edge gestures.
 fn hold_landscape(view: &UIView, landscape: bool) {
     // UIInterfaceOrientationMaskLandscape, or AllButUpsideDown.
     let mask: usize = if landscape { 24 } else { 26 };
@@ -391,7 +398,6 @@ fn hold_landscape(view: &UIView, landscape: bool) {
         let _: () = msg_send![controller, setSupportedInterfaceOrientations: mask];
         let _: () = msg_send![controller, setNeedsUpdateOfSupportedInterfaceOrientations];
         // tao's setters request the appearance updates themselves.
-        let _: () = msg_send![controller, setPrefersStatusBarHidden: landscape];
         // Auto-hiding makes every touch reveal the indicator and suppresses
         // edge deferral. Keep it dim during play, with a second swipe needed
         // to activate system gestures, as in Moonlight's touch controls.

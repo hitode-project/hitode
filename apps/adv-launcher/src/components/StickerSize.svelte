@@ -1,8 +1,19 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import { prefs } from "../lib/prefs.svelte";
-  import { setPref } from "../lib/settings-form.svelte";
-  let { compact = false }: { compact?: boolean } = $props();
+  import { onDestroy } from "svelte";
+  let { compact = false, onsize }: {
+    compact?: boolean;
+    onsize: (value: number, commit: boolean) => void;
+  } = $props();
+  let draft = $state<number>();
+  const percent = $derived(draft ?? Math.round(prefs.stickerScale * 100));
+  function finish() {
+    if (draft === undefined) return;
+    onsize(draft / 100, true);
+    draft = undefined;
+  }
+  onDestroy(finish);
 </script>
 
 <label class:compact>
@@ -13,11 +24,18 @@
     max="155"
     step="5"
     aria-label={t("封面大小")}
-    value={Math.round(prefs.stickerScale * 100)}
-    aria-valuetext={Math.round(prefs.stickerScale * 100) + "%"}
-    oninput={(e) => setPref("stickerScale", Number(e.currentTarget.value) / 100)}
+    value={percent}
+    aria-valuetext={percent + "%"}
+    oninput={(e) => {
+      draft = Number(e.currentTarget.value);
+      onsize(draft / 100, false);
+    }}
+    onchange={finish}
+    onpointerup={finish}
+    onpointercancel={finish}
+    onblur={finish}
   />
-  {#if !compact}<output>{Math.round(prefs.stickerScale * 100)}%</output>{/if}
+  {#if !compact}<output>{percent}%</output>{/if}
 </label>
 
 <style>

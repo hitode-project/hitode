@@ -277,7 +277,7 @@ export function illustrations(PH) {
           `<g transform="translate(${x} ${-h + y})"><rect x="-12" y="-13" width="24" height="26" rx="4" fill="#ffd98c"/><path d="M0,-13 V13 M-12,0 H12" stroke="${c}" stroke-width="2.6"/><path d="M-15,15 H15" stroke="#dfe9fb" stroke-width="5" stroke-linecap="round"/></g>`,
       )
       .join("");
-  const night = (kind, W, HH) => {
+  const night = (kind, W, HH, raw) => {
     const S = PH ? 0.62 : 1,
       R = (a, b) => seed("nt" + kind + a, b),
       big = W === 1280 || W === 390,
@@ -665,7 +665,8 @@ export function illustrations(PH) {
       for (const [x, y, z] of M) o += orb(x, y, z * 170, "mo") + G(x, y, -8, z, crescent);
       if (!big) o += G(W * 0.38, HH * 0.97, 0, (1.5 * W) / 360, CATP.sit[1].replace(FUR, MOONCAT));
     }
-    return `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}</defs>${o}</svg>`).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}</defs>${o}</svg>`;
+    return raw ? svg : `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
   };
   const CE = PH ? 10 : 15,
     cap = (id, w, over) => {
@@ -718,8 +719,8 @@ export function illustrations(PH) {
           }).join(""),
         ),
       );
-  const backdrop = (kind, W, HH) => {
-    if (kind.startsWith("n")) return night(kind, W, HH);
+  const backdrop = (kind, W, HH, raw = false) => {
+    if (kind.startsWith("n")) return night(kind, W, HH, raw);
     const S = PH ? 0.62 : 1,
       R = (a, b) => seed("bd" + kind + a, b),
       n = Math.ceil(HH / (PH ? 300 : 360)),
@@ -896,7 +897,7 @@ export function illustrations(PH) {
       for (const [x, y, z] of hero) o += G(x, y, 0, z, wood(5));
     }
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}${kind === "wood" ? woodDefs : ""}</defs>${o}</svg>`;
-    return `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
+    return raw ? svg : `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
   };
   // Small cutouts of the same illustrations for the palette transition.
   const motifs = {
@@ -930,9 +931,9 @@ export function illustrations(PH) {
         uri("-60 -60 120 120", (kind === "wood" ? `<defs>${woodDefs}</defs>` : "") + motifs[kind]()),
       );
     },
-    background(accent, dark, height) {
+    background(accent, dark, height, raw = false) {
       const kind = (scenes[accent] ?? scenes.blue)[Number(dark)];
-      return backdrop(kind, PH ? 390 : 1280, height);
+      return backdrop(kind, PH ? 390 : 1280, height, raw);
     },
     cats: catSpots,
     cap,

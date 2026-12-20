@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { illustrations } from "./collage-art.js";
-import { stickers } from "./collage.ts";
+import { stickers, rowRange, stickerTraits, paperOffset } from "./collage.ts";
+import { gridZoom } from "./grid-zoom.ts";
 
 const items = Array.from({ length: 80 }, (_, index) => ({
   id: String(index),
@@ -62,9 +63,88 @@ test("each accent has a distinct scalable day and night illustration at both wid
         const scene = decodeURIComponent(art.background(accent, dark, 950));
         assert.ok(scene.includes('viewBox="0 0 ' + (phone ? 390 : 1280) + ' 950"'));
         assert.doesNotMatch(scene, /NaN|undefined|Infinity|href="https?:/);
+        const svg = art.background(accent, dark, 950, true);
+        assert.equal(scene, 'url("data:image/svg+xml,' + svg + '")');
         scenes.add(scene);
       }
     }
     assert.equal(scenes.size, 16);
+  }
+});
+
+test("collage pinch keeps the initial spread, while column zoom waits for a deliberate gesture", () => {
+  for (const continuous of [true, false]) {
+    const node = new EventTarget();
+    const scales: number[] = [];
+    let ends = 0;
+    const action = gridZoom(node as HTMLElement, {
+      continuous, enabled: true, onpinch: (scale) => scales.push(scale), onend: () => ends++,
+    });
+    const touch = (type: string, span: number) => {
+      const touches = span ? [{ clientX: 0, clientY: 0 }, { clientX: span, clientY: 0 }] : [];
+      node.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { touches }));
+    };
+    touch("touchstart", 100);
+    touch("touchmove", 102);
+    assert.deepEqual(scales, []);
+    touch("touchmove", 106);
+    assert.deepEqual(scales, continuous ? [1.06 ** 0.75] : []);
+    touch("touchmove", 130);
+    assert.equal(scales.at(-1), continuous ? 1.3 ** 0.75 : 1);
+    touch("touchcancel", 0);
+    touch("touchend", 0);
+    assert.equal(ends, 1);
+    action?.destroy?.();
+  }
+});
+
+test("collage wheel zoom limits large notches and preserves small trackpad steps", () => {
+  const node = new EventTarget();
+  const scales: number[] = [];
+  const action = gridZoom(node as HTMLElement, {
+    enabled: true, continuous: true, onpinch: (scale) => scales.push(scale), onend: () => {},
+  });
+  for (const deltaY of [-100, 100, -1]) {
+    const event = Object.assign(new Event("wheel", { cancelable: true }), { ctrlKey: true, deltaY });
+    node.dispatchEvent(event);
+    assert.ok(event.defaultPrevented);
+  }
+  action?.destroy?.();
+  assert.ok(scales[0]! > 1.1 && scales[0]! < 1.2);
+  assert.ok(Math.abs(scales[1]! - 1) < 1e-10);
+  assert.ok(Math.abs(scales[2]! - Math.exp(0.01)) < 1e-10);
+});
+
+test("cached sticker geometry and row culling match a full scan across breakpoints", () => {
+  const cached = items.map((item) => ({ ...item, traits: stickerTraits(item.id) }));
+  for (const width of [276, 620, 701, 1260]) {
+    for (const density of [0.65, 1, 1.55]) {
+      for (const tidy of [false, true]) {
+        const args = [width, width <= 700, tidy, true, width > 700, density] as const;
+        const layout = stickers(cached, ...args);
+        assert.deepEqual(layout, stickers(items, ...args));
+        const { positions, border, height } = layout;
+        for (let top = -500; top < height + 500; top += 97) {
+          const bottom = top + 412;
+          const { start, end } = rowRange(layout, top, bottom);
+          const visible = (p: (typeof positions)[number]) => p.y + p.h + 2 * border >= top && p.y <= bottom;
+          assert.deepEqual(positions.slice(start, end).filter(visible), positions.filter(visible));
+        }
+      }
+    }
+  }
+});
+
+test("paper stays anchored when a reflow scrolls across multiple tiles", () => {
+  for (const height of [1065, 2914, 3600]) {
+    for (const delta of [0, 1, -1, 2546, -1521, -18.5, height * 3, -height * 4, height * 6 + 22]) {
+      const offset = paperOffset(delta, height);
+      assert.ok(offset <= 0 && offset > -height);
+      assert.ok(Number.isInteger((delta - offset) / height));
+      for (const scene of [568, 936, 8742, 14733]) {
+        const count = Math.ceil((scene - offset) / height);
+        assert.ok(offset + count * height >= scene);
+      }
+    }
   }
 });

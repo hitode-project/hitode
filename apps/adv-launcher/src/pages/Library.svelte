@@ -407,7 +407,11 @@
       <aside class="detail open" class:cover-wash={!floating} aria-label={t("游戏详情")} style:--cover-hue={tint}
         transition:fly={{ x: "100%", duration: reduced.current ? 0 : floating && !narrow.current ? 320 : 220 }}>
         <button class="icon-btn d-close" bind:this={closeButton} class:over-art={closeOverArt} onclick={closeSheet} aria-label={floating && !narrow.current ? t("收起详情") : t("关闭详情")}>
-          <Icon name={floating ? "chevron-right" : "close"} stroke={1.5} />
+          {#if floating}
+            <Icon name="chevron-right" stroke={1.5} />
+          {:else}
+            <span><Icon name="close" size={16} stroke={1.75} /></span>
+          {/if}
         </button>
         <div class="scroll detail-body" bind:this={detailBody}>
           <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
@@ -619,6 +623,26 @@
     height: 40px;
     border-radius: 20px;
   }
+  /* Keep the glyph inside the existing corner gutter, with a larger hit area. */
+  .body:not(.floating) .d-close {
+    top: 0;
+    right: 0;
+    width: 44px;
+    height: 44px;
+    padding: 0 0 10px 10px;
+    background: transparent;
+    border-radius: 50%;
+  }
+  .d-close span {
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--panel);
+    box-shadow: 0 1px 4px #0002;
+  }
+  .d-close:hover span { color: var(--accent); }
   .detail h2 {
     margin: 24px 0 6px;
     font-size: 22px;

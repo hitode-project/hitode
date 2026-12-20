@@ -107,7 +107,7 @@
         return;
       }
       const entry = await call<LibraryGame | null>("vndb_apply", {
-        id: game.id, vn: selected.id, title: title.trim(), custom, useDefault,
+        id: game.id, vn: selected.id, title: title.trim(), custom, useDefault, quality: prefs.coverQuality,
       }, null);
       if (!entry) throw Error(t("请在桌面启动器中使用 VNDB"));
       library.put(entry);

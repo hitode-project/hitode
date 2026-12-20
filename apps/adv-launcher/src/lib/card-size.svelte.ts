@@ -40,13 +40,19 @@ export class CardSize {
     return this.width ? (width * 7) / 5 + "px" : "auto";
   }
 
+  // Two 13px lines can fit roughly ten CJK characters at this width.
+  // Cover-only mode keeps the full range of smaller sizes.
+  get minimum(): number {
+    return this.#key === "cardPhone" && prefs.cardText !== "hidden" ? Math.max(this.#min, 72) : this.#min;
+  }
+
   /** Column counts that fit, fewest first. */
   get choices(): number[] {
-    return columnChoices(this.width, this.gap, this.#min, this.#max);
+    return columnChoices(this.width, this.gap, this.minimum, this.#max);
   }
 
   get columns(): number {
-    return columnsFor(this.width, prefs[this.#key], this.gap);
+    return columnsFor(this.width, Math.max(this.minimum, prefs[this.#key]), this.gap);
   }
 
   /** The grid's CSS columns track list. */

@@ -3,7 +3,8 @@
   import { MediaQuery } from "svelte/reactivity";
   import { cubicInOut } from "svelte/easing";
   import { fade, fly } from "svelte/transition";
-  import { imagePalette } from "../lib/cover-hue";
+  import { call, inTauri } from "../lib/bridge";
+  import { imagePalette, paletteField } from "../lib/cover-hue";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
@@ -40,7 +41,7 @@
   let direction = $state(1);
   let art = $state<HTMLImageElement>();
   let duration = $state(0);
-  let palette = $state<ReturnType<typeof imagePalette>>();
+  let palette = $state.raw<ReturnType<typeof imagePalette>>();
   const hue = $derived(palette?.hue ?? "var(--hue)");
   const dark = $derived(!!palette?.dark);
   const gradient = $derived.by(() => {
@@ -49,14 +50,7 @@
         base = dark ? ".24" : ".92";
       return `linear-gradient(oklch(${top} .09 ${hue}), oklch(${base} .045 ${hue}))`;
     }
-    const at = [6, 50, 96];
-    return [0, 2, 8, 6, 5, 3, 1, 7]
-      .map(
-        (i) =>
-          `radial-gradient(52% 70% at ${at[i % 3]}% ${at[Math.floor(i / 3)]}%, ${palette!.colors[i]}, transparent)`,
-      )
-      .concat(palette.colors[4]!)
-      .join(",");
+    return paletteField(palette.colors);
   });
   const beams = [
     [
@@ -82,10 +76,29 @@
   ] as const;
   let painted = $state({ id: "", title: "" });
   const rays = $derived(beams[Array.from(painted.id).reduce((v, c) => (v * 31 + c.charCodeAt(0)) >>> 0, 7) % 4]!);
-  function loaded(image: HTMLImageElement | undefined, id: string) {
+  let request = 0;
+  async function loaded(image: HTMLImageElement | undefined, id: string) {
     if (game.id !== id) return;
     art = image;
-    const next = image && imagePalette(image);
+    const serial = ++request;
+    let next = image && imagePalette(image);
+    // Custom-protocol covers display normally but may taint the canvas.
+    // Read only the selected, revealed cover through the existing native API.
+    if (image && !next && inTauri) {
+      const url = game.coverUrl;
+      const stale = () => serial !== request || game.id !== id || game.coverUrl !== url;
+      try {
+        const local = new Image();
+        local.src = await call<string>("cover_current", { id }, "");
+        if (stale()) return;
+        await local.decode();
+        if (stale()) return;
+        next = imagePalette(local, image.currentSrc || image.src);
+      } catch {
+        // Missing or unreadable art uses the theme fallback.
+      }
+      if (stale()) return;
+    }
     const prev = untrack(() => palette);
     const angle = Math.abs((next?.hue ?? 0) - (prev?.hue ?? 0));
     duration =
@@ -122,7 +135,7 @@
     const id = game.id;
     void tick().then(() => {
       if (!strip || game.id !== id) return;
-      const tile = strip.querySelector<HTMLElement>("[aria-pressed=true]");
+      const tile = strip.children[index] as HTMLElement | undefined;
       if (tile)
         strip.scrollTo({
           left: tile.offsetLeft - (strip.clientWidth - tile.offsetWidth) / 2,
@@ -140,13 +153,18 @@
       document.querySelector(".add-game .options, [role=dialog]")
     )
       return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      step(event.key === "ArrowLeft" ? -1 : 1);
+      event.preventDefault();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return;
     const choices = Array.from(actions?.querySelectorAll<HTMLButtonElement>("button") ?? []).filter(
       (el) => el.offsetWidth,
     );
     choices.sort((a, b) => Number(getComputedStyle(a).order) - Number(getComputedStyle(b).order));
     const active = choices.findIndex((el) => el === document.activeElement);
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") step(event.key === "ArrowLeft" ? -1 : 1);
-    else if (event.key === "ArrowUp" && active <= 0) browse();
+    if (event.key === "ArrowUp" && active <= 0) browse();
     else if (event.key === "ArrowDown" || event.key === "ArrowUp")
       choices[Math.min(choices.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))]?.focus();
     else if (event.key === "Enter" && document.activeElement === document.body && !event.repeat) choices[0]?.click();
@@ -597,6 +615,7 @@
     }
     .copy :global(.game-actions.immersive) {
       flex-direction: row;
+      align-items: center;
       width: 100%;
       gap: 7px;
     }
@@ -609,6 +628,7 @@
       color: #203040;
     }
     .copy :global(.immersive .primary) {
+      height: 48px;
       width: auto;
       flex: 1;
       font-size: 15px;
@@ -665,6 +685,7 @@
   @media (max-width: 360px), (min-width: 621px) and (max-width: 700px) {
     .copy :global(.immersive > button:not(.primary)) {
       width: 38px;
+      height: 38px;
     }
   }
   @media (prefers-reduced-motion: reduce) {

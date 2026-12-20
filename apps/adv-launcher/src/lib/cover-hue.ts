@@ -1,8 +1,12 @@
+// Exact 8-bit sRGB transfer curve, shared by all cover samples.
+const linear = Float64Array.from({ length: 256 }, (_, x) =>
+  x <= 10 ? x / 3294.6 : ((x / 255 + 0.055) / 1.055) ** 2.4,
+);
+
 function pixelLab(pixels: Uint8ClampedArray, i: number) {
-  const linear = (x: number) => x <= 10 ? x / 3294.6 : ((x / 255 + 0.055) / 1.055) ** 2.4;
-  const r = linear(pixels[i]!);
-  const g = linear(pixels[i + 1]!);
-  const b = linear(pixels[i + 2]!);
+  const r = linear[pixels[i]!]!;
+  const g = linear[pixels[i + 1]!]!;
+  const b = linear[pixels[i + 2]!]!;
   const l = Math.cbrt(0.4122 * r + 0.5363 * g + 0.0515 * b);
   const m = Math.cbrt(0.2119 * r + 0.6807 * g + 0.1074 * b);
   const s = Math.cbrt(0.0883 * r + 0.2817 * g + 0.6300 * b);
@@ -13,13 +17,30 @@ function pixelLab(pixels: Uint8ClampedArray, i: number) {
 
 /** A small OKLab hue histogram, weighted toward colorful, opaque pixels. */
 export function dominantHue(pixels: Uint8ClampedArray): number | undefined {
+  return histogram(pixels);
+}
+
+interface Cell { l: number; a: number; b: number; n: number }
+
+/** Share the color conversion with the nine immersive cells. Both sums
+ * retain the original row order, including how they handle partial alpha. */
+function histogram(pixels: Uint8ClampedArray, cells?: Cell[]) {
   const bins = Array<number>(36).fill(0);
   for (let i = 0; i < pixels.length; i += 4) {
-    const { x, y } = pixelLab(pixels, i);
+    const alpha = pixels[i + 3]!;
+    if (!alpha) continue;
+    const { lightness, x, y } = pixelLab(pixels, i);
+    if (cells && alpha >= 128) {
+      const cell = cells[Math.floor(i / (4 * 24 * 8)) * 3 + Math.floor(i / 32) % 3]!;
+      cell.l += lightness;
+      cell.a += x;
+      cell.b += y;
+      cell.n++;
+    }
     const chroma = Math.hypot(x, y);
     if (chroma < 0.035) continue;
     const bin = (Math.round(Math.atan2(y, x) * 18 / Math.PI) + 36) % 36;
-    bins[bin]! += chroma * pixels[i + 3]!;
+    bins[bin]! += chroma * alpha;
   }
   // Pool adjacent hues across the zero-degree boundary as well.
   const scores = bins.map((v, i) => 2 * v + bins[(i + 35) % 36]! + bins[(i + 1) % 36]!);
@@ -27,41 +48,53 @@ export function dominantHue(pixels: Uint8ClampedArray): number | undefined {
   return peak ? scores.indexOf(peak) * 10 : undefined;
 }
 
-// Reuse one small readback buffer for the grid. Resetting its size also
-// clears the origin flag after a webview denied access to a previous image.
-let canvas: HTMLCanvasElement | undefined;
-
+// Preserve the backing store between reads. A failed cross-origin read
+// must reset the canvas before the next (possibly local) cover.
+let ctx: CanvasRenderingContext2D | null | undefined;
 function sample(image: HTMLImageElement) {
-  canvas ??= document.createElement("canvas");
-  if (canvas.height !== 24) canvas.height = 24;
-  canvas.width = 24;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return;
+  if (!ctx) {
+    const canvas = document.createElement("canvas");
+    canvas.height = canvas.width = 24;
+    ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return;
+  }
   try {
+    ctx.clearRect(0, 0, 24, 24);
     ctx.drawImage(image, 0, 0, 24, 24);
     return ctx.getImageData(0, 0, 24, 24).data;
   } catch {
+    ctx = undefined;
     // Some webviews can display a custom-protocol image but deny pixel access.
     return undefined;
   }
 }
 
-export function coverHue(image: HTMLImageElement): number | undefined {
+// The floating grid already sampled the cover before the detail opens.
+const hues = new Map<string, number | undefined>();
+const inlineHues = new WeakMap<object, { key: string; hue: number | undefined }>();
+export function coverHue(image: HTMLImageElement, owner?: object): number | undefined {
+  const key = image.currentSrc || image.src;
+  if (owner && key.startsWith("data:")) {
+    const known = inlineHues.get(owner);
+    if (known?.key === key) return known.hue;
+  } else if (hues.has(key)) return hues.get(key);
   const pixels = sample(image);
-  return pixels && dominantHue(pixels);
+  const hue = pixels && dominantHue(pixels);
+  // Never retain an inline cover beyond the lifetime of its game.
+  if (key.startsWith("data:")) {
+    if (owner) inlineHues.set(owner, { key, hue });
+  } else if (key) {
+    if (hues.size >= 256) hues.delete(hues.keys().next().value!);
+    hues.set(key, hue);
+  }
+  return hue;
 }
 
 /** Average opaque pixels in each ninth of a 24 by 24 thumbnail in OKLab. */
 export function coverPalette(pixels: Uint8ClampedArray) {
-  const hue = dominantHue(pixels) ?? 250;
-  const cells = Array.from({ length: 9 }, (_, cell) => {
-    let l = 0, a = 0, b = 0, n = 0;
-    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
-      const offset = 4 * ((Math.floor(cell / 3) * 8 + y) * 24 + cell % 3 * 8 + x);
-      if (pixels[offset + 3]! < 128) continue;
-      const p = pixelLab(pixels, offset);
-      l += p.lightness; a += p.x; b += p.y; n++;
-    }
+  const totals = Array.from({ length: 9 }, () => ({ l: 0, a: 0, b: 0, n: 0 }));
+  const hue = histogram(pixels, totals) ?? 250;
+  const cells = totals.map(({ l, a, b, n }) => {
     const chroma = n ? Math.hypot(a, b) / n : 0;
     return {
       light: n ? l / n : .85, chroma,
@@ -81,8 +114,7 @@ export function coverPalette(pixels: Uint8ClampedArray) {
 }
 
 const palettes = new Map<string, ReturnType<typeof coverPalette>>();
-export function imagePalette(image: HTMLImageElement) {
-  const key = image.currentSrc || image.src;
+export function imagePalette(image: HTMLImageElement, key = image.currentSrc || image.src) {
   const cached = palettes.get(key);
   if (cached) return cached;
   const pixels = sample(image);
@@ -91,4 +123,23 @@ export function imagePalette(image: HTMLImageElement) {
   if (palettes.size >= 100) palettes.delete(palettes.keys().next().value!);
   palettes.set(key, palette);
   return palette;
+}
+
+// A single scalable image lets the renderer cache the composite while
+// different covers fade over one another. The viewBox is in percentages.
+export function paletteField(colors: string[]): string {
+  const at = [6, 50, 96];
+  const layers = [0, 2, 8, 6, 5, 3, 1, 7];
+  let svg = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" preserveAspectRatio="none">';
+  svg += `<rect width="100" height="100" fill="${colors[4]}"/>`;
+  // SVG paints back to front. Each ellipse has the original 52% and 70%
+  // radii, with the same hue at both stops so only opacity changes.
+  for (let n = layers.length - 1; n >= 0; n--) {
+    const i = layers[n]!, color = colors[i]!;
+    const x = at[i % 3]! - 52, y = at[Math.floor(i / 3)]! - 70;
+    svg += `<radialGradient id="g${i}"><stop stop-color="${color}"/>` +
+      `<stop offset="1" stop-color="${color}" stop-opacity="0"/></radialGradient>` +
+      `<rect x="${x}" y="${y}" width="104" height="140" fill="url(#g${i})"/>`;
+  }
+  return `url("data:image/svg+xml,${encodeURIComponent(svg + "</svg>")}") 0 0 / 100% 100% no-repeat`;
 }

@@ -1,5 +1,6 @@
 import { t } from "./i18n.svelte";
 import { call, inTauri } from "./bridge";
+import { prefs } from "./prefs.svelte";
 import { prepareCover, type CoverDraft } from "./cover-art";
 import {
   addToLibrary,
@@ -456,7 +457,7 @@ export class ImportPick {
         // The game stays added if its metadata cannot be fetched.
         if (added && vn) {
           try {
-            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false }, null);
+            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
             if (linked) library.put(linked);
           } catch (error) {
             this.linkError = String(error);

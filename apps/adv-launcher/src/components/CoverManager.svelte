@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { prefs } from "../lib/prefs.svelte";
+  import { setPref } from "../lib/settings-form.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage } from "../lib/game-storage.svelte";
   import { storageSize } from "../lib/storage";
@@ -12,6 +14,7 @@
   import Vndb from "./Vndb.svelte";
   import Icon from "./Icon.svelte";
 
+  const qualities = [["high", "高"], ["medium", "中"], ["low", "低"]] as const;
   let query = $state(""),
     replace = $state(false),
     includeNames = $state(false),
@@ -114,6 +117,15 @@
       >{t("清理")} {storageSize(unused)}</button
     >
   </div>
+  <div class="quality">
+    <strong>{t("封面质量")}</strong>
+    <div role="group" aria-label={t("封面质量")}>
+      {#each qualities as [value, label]}
+        <button aria-pressed={prefs.coverQuality === value} disabled={running}
+          onclick={() => setPref("coverQuality", value)}>{t(label)}</button>
+      {/each}
+    </div>
+  </div>
   <div class="bar">
     <label class="field"
       ><Icon name="search" size={16} /><input
@@ -162,7 +174,7 @@
           onclick={() => (editing = game)}
           aria-label={t("更换封面") + " · " + game.title}
         >
-          <span class="art"><Cover {game} /></span>
+          <span class="art"><Cover {game} lazy /></span>
           <span class="meta"
             ><strong>{game.vndb?.title || game.title}</strong>
             <small
@@ -222,8 +234,40 @@
     justify-content: space-between;
     flex-wrap: wrap;
   }
+  .quality {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+  }
+  .quality > div {
+    display: flex;
+    padding: 3px;
+    border-radius: 22px;
+    background: var(--field);
+  }
+  .quality button {
+    all: unset;
+    flex: 1;
+    text-align: center;
+    cursor: pointer;
+    font-size: 13px;
+    min-width: 44px;
+    padding: 0 7px;
+    height: 38px;
+    border-radius: 20px;
+    color: var(--fg2);
+  }
+  .quality button[aria-pressed="true"] {
+    background: var(--accent-fill);
+    color: var(--on-accent);
+  }
+  .quality button:focus-visible { outline: 2px solid var(--accent); }
+  .quality button:disabled { cursor: default; opacity: .65; }
   .bar {
-    margin: 18px 0 12px;
+    margin: 16px 0 12px;
   }
   .bar .field {
     flex: 1;

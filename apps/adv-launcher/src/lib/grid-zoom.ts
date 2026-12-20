@@ -5,6 +5,8 @@ type Point = { x: number; y: number };
 export interface Pinch {
   /** Off: pinches pass through untouched. */
   enabled: boolean;
+  /** A freely scaled surface responds sooner than the stepped column grid. */
+  continuous?: boolean;
   /** The gesture so far: `scale` against its start, which was at `at` on screen. */
   onpinch: (scale: number, at: Point) => void;
   /** The fingers lifted. */
@@ -15,6 +17,7 @@ export interface Pinch {
 const WHEEL_END_MS = 160;
 /** Two fingers on a screen pinch only once their distance changed this much (px)… */
 const TOUCH_SLOP = 24;
+const CONTINUOUS_SLOP = 4;
 /** …and then scale the covers by this power of their spread, a little less than one to one. */
 const TOUCH_GAIN = 0.75;
 
@@ -25,7 +28,7 @@ const TOUCH_GAIN = 0.75;
  * held. One source owns a gesture until it ends.
  *
  * A second finger is often an accident: two fingers on a screen pinch only
- * after their distance changes by `TOUCH_SLOP`, and not at all when they
+ * after their distance changes beyond the threshold, and not when they
  * land on a list that is already scrolling.
  */
 export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
@@ -55,7 +58,10 @@ export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
   function onwheel(event: WheelEvent) {
     if ((!event.ctrlKey && !event.metaKey) || !start("wheel", { x: event.clientX, y: event.clientY })) return;
     event.preventDefault();
-    update(gesture!.scale * Math.exp(-Math.max(-50, Math.min(50, event.deltaY)) / 100));
+    // A single mouse notch can report 100 pixels. Keep small trackpad
+    // deltas intact without jumping straight to either zoom limit.
+    const limit = pinch.continuous ? 14 : 50;
+    update(gesture!.scale * Math.exp(-Math.max(-limit, Math.min(limit, event.deltaY)) / 100));
     clearTimeout(wheelTimer);
     wheelTimer = setTimeout(end, WHEEL_END_MS);
   }
@@ -84,7 +90,7 @@ export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
 
   function ontouchstart(event: TouchEvent) {
     if (event.touches.length !== 2) return;
-    start("touch", middle(event.touches), span(event.touches));
+    start("touch", middle(event.touches), Math.max(1, span(event.touches)));
   }
   function ontouchmove(event: TouchEvent) {
     if (gesture?.source !== "touch" || gesture.scroll || event.touches.length !== 2) return;
@@ -94,8 +100,10 @@ export const gridZoom: Action<HTMLElement, Pinch> = (node, initial) => {
     event.preventDefault();
     const now = span(event.touches);
     if (!gesture.armed) {
-      if (Math.abs(now - gesture.span) < TOUCH_SLOP) return;
-      Object.assign(gesture, { armed: true, span: now, at: middle(event.touches) });
+      if (Math.abs(now - gesture.span) < (pinch.continuous ? CONTINUOUS_SLOP : TOUCH_SLOP)) return;
+      gesture.armed = true;
+      gesture.at = middle(event.touches);
+      if (!pinch.continuous) gesture.span = Math.max(1, now);
     }
     update((now / gesture.span) ** TOUCH_GAIN);
   }

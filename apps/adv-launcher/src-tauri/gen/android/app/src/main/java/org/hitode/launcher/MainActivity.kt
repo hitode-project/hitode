@@ -195,6 +195,7 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        applyGameBars()
         inputManager?.registerInputDeviceListener(gamepadListener, mainHandler)
     }
 
@@ -292,7 +293,7 @@ class MainActivity : TauriActivity() {
     }
 
     fun reapplyGameBars() {
-        if (gameMode) applyGameBars()
+        applyGameBars()
     }
 
     private fun applyGameBars() {
@@ -300,7 +301,10 @@ class MainActivity : TauriActivity() {
         bars.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (gameMode) bars.hide(WindowInsetsCompat.Type.systemBars())
-        else bars.show(WindowInsetsCompat.Type.systemBars())
+        else {
+            bars.show(WindowInsetsCompat.Type.navigationBars())
+            bars.hide(WindowInsetsCompat.Type.statusBars())
+        }
     }
 
     private fun requestAudioFocus() {
@@ -358,7 +362,7 @@ class MainActivity : TauriActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && gameMode) applyGameBars()
+        if (hasFocus) applyGameBars()
         // AND-APP-14: a system panel the pen's side button summoned takes that press.
         if (!hasFocus) nativeFocusLost()
     }

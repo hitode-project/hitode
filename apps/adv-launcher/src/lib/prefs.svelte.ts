@@ -35,6 +35,7 @@ export interface Prefs {
   showFps: boolean;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
+  coverQuality: "high" | "medium" | "low";
   /** Whether the user has chosen automatic or manual VNDB lookup. */
   vndbAsked: boolean;
   trackPlayTime: boolean;
@@ -86,6 +87,7 @@ const defaults: Prefs = {
   pauseInBackground: true,
   showFps: false,
   fetchVndb: false,
+  coverQuality: "high",
   vndbAsked: false,
   trackPlayTime: true,
   autoCheckUpdates: true,
@@ -118,6 +120,7 @@ function load(): Prefs {
       }
       delete saved.showCardTitles;
       const values = { ...defaults, ...saved };
+      if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .65 || values.stickerScale > 1.55)
         values.stickerScale = defaults.stickerScale;
       // Older profiles stored Columns even when the player never chose a style.
