@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
+  import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
   import AndroidStorageSetting from "../components/AndroidStorageSetting.svelte";
@@ -25,6 +27,7 @@
   import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let contentsOpen = $state(false);
   const phone = $derived(device.phone);
   const touch = $derived(phone || device.touch);
@@ -208,7 +211,7 @@
         </button>
       </div>
       {#if contentsOpen}
-        <div id="g-fb-contents" class="contents">
+        <div id="g-fb-contents" class="contents" transition:slide={{ duration: reduced.current ? 0 : 200 }}>
           <dl>
             {#each reportContents as c (c.label)}
               <dt>{t(c.label)}</dt>

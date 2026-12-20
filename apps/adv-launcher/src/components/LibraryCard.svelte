@@ -13,10 +13,13 @@
     blocked: boolean;
     selected?: boolean;
     phone?: boolean;
+    lazy?: boolean;
+    windowed?: boolean;
   }
 
-  let { game, size, blocked, selected = false, phone = false, ...events }: Props = $props();
+  let { game, size, blocked, selected = false, phone = false, lazy = false, windowed = false, ...events }: Props = $props();
   const wide = $derived(game.coverUrl && size.wide.has(game.coverUrl));
+  const dimmed = $derived(prefs.dimOfflineCards && (!!game.offline || blocked));
   const status = $derived(game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
 </script>
 
@@ -27,7 +30,7 @@
   style:grid-column={size.columns > 1 && wide ? "span 2" : undefined}
   class:on={selected}
   class:phone
-  class:gone={prefs.dimOfflineCards && (game.offline !== null || blocked)}
+  class:gone={dimmed}
   title={prefs.cardText === "hidden" ? game.title : undefined}
   {...events}
   aria-label={game.offline === "disk"
@@ -38,10 +41,10 @@
         ? `${game.title}，${t("找不到文件夹")}`
         : game.title}
 >
-  <Cover {game} measure={size.measureCover}>
+  <Cover {game} {lazy} {windowed} measure={size.measureCover}>
     {#snippet children({ hidden })}
       {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
-      {#if game.offline || blocked}
+      {#if dimmed}
         <span class="badge" aria-hidden="true">
           <Icon name={blocked ? "shield" : "unlink"} size={12} stroke={1.6} />
           <span>{status}</span>
@@ -67,7 +70,11 @@
     gap: 10px;
     cursor: pointer;
     min-width: 0;
-    transition: scale 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
+    contain: layout style;
+    transition: scale 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  }
+  .card > :global(.cv) {
+    transform-origin: 0 0;
   }
   /* Arranging (card-drag.ts): the held card rises above the others. */
   .card:global(.lifted),
@@ -103,9 +110,11 @@
     opacity: 0;
     transition-duration: 0.08s;
   }
-  :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
-    transform: translateY(-2px);
-    box-shadow: 0 0 0 1px var(--line), 0 8px 20px rgba(0, 0, 0, 0.12);
+  @media (hover: hover) {
+    :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
+      transform: translateY(-2px);
+      box-shadow: 0 0 0 1px var(--line), 0 8px 20px rgba(0, 0, 0, 0.12);
+    }
   }
   .card.on :global(.cv) {
     box-shadow: 0 0 0 2.5px var(--bg), 0 0 0 5px var(--accent);
@@ -144,6 +153,25 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* Keep the same caption height for every row during pinch and drag. */
+  .phone.card { gap: 7px; }
+  .phone .names {
+    min-height: 54px;
+    gap: 2px;
+    padding-inline: 0;
+  }
+  .phone .ttl {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .phone .sub { font-size: 11px; }
   .veil {
     position: absolute;
     left: 50%;
@@ -175,14 +203,16 @@
     white-space: nowrap;
   }
 
-  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .32s cubic-bezier(.2,1.5,.4,1), box-shadow .32s; }
+  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .24s cubic-bezier(.22, 1, .36, 1); }
   :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv) {
-    transform: translateY(-8px) scale(1.048);
-    box-shadow: 0 0 0 4px var(--panel), 0 22px 32px -8px var(--art-shadow);
+    transform: translate3d(0, -7px, 0) scale(1.04);
+    box-shadow: 0 0 0 3.5px var(--panel), 0 20px 28px -10px var(--art-shadow);
   }
-  :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
-    transform: translateY(-6px);
-    box-shadow: 0 18px 26px -8px var(--art-shadow);
+  @media (hover: hover) {
+    :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
+      transform: translate3d(0, -5px, 0);
+      box-shadow: 0 16px 24px -10px var(--art-shadow);
+    }
   }
   .phone .badge, .phone .veil { font-size: 10px; padding: 2px 6px; }
   @media (prefers-reduced-motion: reduce) {

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { prefs } from "../lib/prefs.svelte";
+  import { setPref } from "../lib/settings-form.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage } from "../lib/game-storage.svelte";
   import { storageSize } from "../lib/storage";
@@ -12,6 +14,7 @@
   import Vndb from "./Vndb.svelte";
   import Icon from "./Icon.svelte";
 
+  const qualities = [["high", "高"], ["medium", "中"], ["low", "低"]] as const;
   let query = $state(""),
     replace = $state(false),
     includeNames = $state(false),
@@ -19,8 +22,10 @@
   let running = $state(false),
     stopping = $state(false),
     cleaning = $state(false);
-  let editing = $state<Game>(),
-    linking = $state<Game>();
+  let editingId = $state<string | null>(null),
+    linkingId = $state<string | null>(null);
+  const editing = $derived(editingId ? library.get(editingId) : undefined);
+  const linking = $derived(linkingId ? library.get(linkingId) : undefined);
   const unused = $derived(gameStorage.orphanCoverBytes);
   let error = $state(""),
     current = $state(""),
@@ -114,6 +119,15 @@
       >{t("清理")} {storageSize(unused)}</button
     >
   </div>
+  <div class="quality">
+    <strong>{t("封面质量")}</strong>
+    <div role="group" aria-label={t("封面质量")}>
+      {#each qualities as [value, label]}
+        <button aria-pressed={prefs.coverQuality === value} disabled={running}
+          onclick={() => setPref("coverQuality", value)}>{t(label)}</button>
+      {/each}
+    </div>
+  </div>
   <div class="bar">
     <label class="field"
       ><Icon name="search" size={16} /><input
@@ -159,10 +173,10 @@
         <button
           class="edit"
           disabled={running}
-          onclick={() => (editing = game)}
+          onclick={() => (editingId = game.id)}
           aria-label={t("更换封面") + " · " + game.title}
         >
-          <span class="art"><Cover {game} /></span>
+          <span class="art"><Cover {game} lazy windowed /></span>
           <span class="meta"
             ><strong>{game.vndb?.title || game.title}</strong>
             <small
@@ -174,10 +188,10 @@
             {:else if result?.state === "done"}<small class="ok">{t("已更新")}</small>{/if}
           </span></button
         >
-        {#if !game.vndb}<button class="quiet" disabled={running} onclick={() => (linking = game)}
+        {#if !game.vndb}<button class="quiet" disabled={running} onclick={() => (linkingId = game.id)}
             >{result?.candidates ? t("确认作品") : t("关联")}</button
           >{/if}
-        <button class="quiet" disabled={running} onclick={() => (editing = game)}>{t("选图")}</button>
+        <button class="quiet" disabled={running} onclick={() => (editingId = game.id)}>{t("选图")}</button>
       </div>
     {:else}<p>{t("没有找到作品")}</p>{/each}
   </div>
@@ -185,7 +199,7 @@
 {#if editing}<CoverEditor
     game={editing}
     onclose={() => {
-      editing = undefined;
+      editingId = null;
       void storage();
     }}
   />{/if}
@@ -195,7 +209,7 @@
     {game}
     initial={outcomes[game.id]?.candidates}
     onapplied={() => finish(game)}
-    onclose={() => (linking = undefined)}
+    onclose={() => (linkingId = null)}
   />
 {/if}
 
@@ -222,8 +236,41 @@
     justify-content: space-between;
     flex-wrap: wrap;
   }
+  .quality {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+  }
+  .quality > div {
+    display: flex;
+    padding: 3px;
+    border-radius: 22px;
+    background: var(--field);
+  }
+  .quality button {
+    all: unset;
+    flex: 1;
+    text-align: center;
+    cursor: pointer;
+    font-size: 13px;
+    min-width: 44px;
+    padding: 0 7px;
+    height: 38px;
+    border-radius: 20px;
+    color: var(--fg2);
+    transition: background-color 0.18s ease, color 0.16s ease;
+  }
+  .quality button[aria-pressed="true"] {
+    background: var(--accent-fill);
+    color: var(--on-accent);
+  }
+  .quality button:focus-visible { outline: 2px solid var(--accent); }
+  .quality button:disabled { cursor: default; opacity: .65; }
   .bar {
-    margin: 18px 0 12px;
+    margin: 16px 0 12px;
   }
   .bar .field {
     flex: 1;
@@ -270,6 +317,8 @@
     border-top: 1px solid var(--line);
     gap: 4px;
     padding: 10px 0;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 83px;
   }
   .edit {
     flex: 1;

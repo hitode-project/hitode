@@ -16,9 +16,9 @@ import {
   type LibraryGame,
   type PlayRecord,
 } from "./host";
-import { placeAmong, recentGames, sortGames } from "./arrange";
+import { placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
-import { minutesByDay } from "./stats";
+import { dayWindow } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
 import type { Game, LibraryFilter } from "./types";
 
@@ -39,7 +39,7 @@ export function placeholderCover(id: string): string {
 }
 
 /** The page model of a library entry, including linked VNDB metadata. */
-export function toGame(g: LibraryGame, now: number): Game {
+export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
   return {
     id: g.id,
     title: g.title,
@@ -57,7 +57,7 @@ export function toGame(g: LibraryGame, now: number): Game {
     favorite: g.favorite,
     nsfw: g.nsfw,
     offline: g.offline,
-    daily: minutesByDay(g.daily, now, 0, 30),
+    daily: days(g.daily),
     history: g.daily,
     lastSummary: g.lastRun?.summary ?? null,
     sessions30: g.sessions.length,
@@ -66,7 +66,7 @@ export function toGame(g: LibraryGame, now: number): Game {
 }
 
 /** Converts an archived host play record into the shared Game shape for stats and save labels. */
-export function recordToGame(r: PlayRecord, now: number): Game {
+export function recordToGame(r: PlayRecord, now: number, days = dayWindow(now, 0, 30)): Game {
   return {
     id: r.id,
     title: r.title,
@@ -84,7 +84,7 @@ export function recordToGame(r: PlayRecord, now: number): Game {
     favorite: r.favorite,
     nsfw: r.nsfw,
     offline: null,
-    daily: minutesByDay(r.daily, now, 0, 30),
+    daily: days(r.daily),
     history: r.daily,
     lastSummary: null,
     sessions30: r.sessions.length,
@@ -101,6 +101,11 @@ export function recordToGame(r: PlayRecord, now: number): Game {
  */
 class Library {
   games = $state<Game[]>(inTauri ? [] : fakeLibrary());
+  // Lazy derived indexes follow replacements, reorders and edits to the
+  // fields they read. Neither typing nor a drag preview changes the source.
+  #byId = $derived(new Map(this.games.map((game) => [game.id, game] as const)));
+  #terms = $derived(new Map(this.games.map((game) => [game, searchTerms(game)] as const)));
+  #ordered = $derived(sortGames(this.games, prefs.librarySort));
   /** Archived play records for games removed from the active library. */
   records = $state<Game[]>(inTauri ? [] : fakeRecords());
   /** Adult covers the user revealed this session; they blur again on restart. */
@@ -109,6 +114,21 @@ class Library {
   now = $state(Date.now());
   #recentNow = $state(Date.now());
   #recent = $derived(recentGames(this.games, this.#recentNow));
+  #recentSet = $derived(new Set(this.#recent.items));
+  #counts = $derived.by(() => {
+    let favorite = 0;
+    let unstarted = 0;
+    for (const game of this.games) {
+      if (game.favorite) favorite++;
+      if (game.lastPlayed === null) unstarted++;
+    }
+    return {
+      all: this.games.length,
+      recent: this.#recent.items.length,
+      favorite,
+      unstarted,
+    };
+  });
   /** An explicit detail destination or a return from a completed session. */
   focus = $state<string | { afterPlay: string } | null>(null);
   /** Game id currently running through `relocate`, and any copy progress status. */
@@ -150,8 +170,9 @@ class Library {
       this.#loaded = true;
       this.now = Date.now();
       this.#recentNow = this.now;
-      this.games = list.map((g) => toGame(g, this.now));
-      this.records = recs.map((r) => recordToGame(r, this.now));
+      const days = dayWindow(this.now, 0, 30);
+      this.games = list.map((g) => toGame(g, this.now, days));
+      this.records = recs.map((r) => recordToGame(r, this.now, days));
     } catch (error) {
       console.error("library_list failed", error);
     }
@@ -166,7 +187,7 @@ class Library {
   }
 
   get(id: string): Game | undefined {
-    return this.games.find((g) => g.id === id);
+    return this.#byId.get(id);
   }
 
   record(id: string): Game | undefined {
@@ -176,25 +197,31 @@ class Library {
   /** Active library games plus archived play records, for play statistics. */
   get allForStats(): Game[] {
     if (!this.records.length) return this.games;
-    const active = new Set(this.games.map((g) => g.id));
+    const active = this.#byId;
     return [...this.games, ...this.records.filter((r) => !active.has(r.id))];
   }
 
   /** Drag previews already carry the visible order, including the current filter. */
   visible(filter: LibraryFilter, query: string, preview: string[] | null): Game[] {
-    return preview
-      ? preview.flatMap((id) => this.get(id) ?? [])
-      : sortGames(this.filtered(filter, query), prefs.librarySort);
-  }
-
-  /** The games of a category matching the search, in library order. */
-  filtered(filter: LibraryFilter, query: string): Game[] {
+    if (preview) {
+      const result: Game[] = [];
+      const games = this.#byId;
+      for (const id of preview) {
+        const game = games.get(id);
+        if (game) result.push(game);
+      }
+      return result;
+    }
     const q = query.trim().toLowerCase();
-    const games = filter === "recent" ? this.#recent.items : this.games;
-    return games.filter((g) => {
+    // Stable sorts retain library order for ties, even when filtered later.
+    if (!q && filter === "all") return this.#ordered;
+    const terms = q ? this.#terms : null;
+    const recent = filter === "recent" ? this.#recentSet : null;
+    return this.#ordered.filter((g) => {
+      if (recent && !recent.has(g)) return false;
       if (filter === "favorite" && !g.favorite) return false;
       if (filter === "unstarted" && g.lastPlayed !== null) return false;
-      return !q || g.title.toLowerCase().includes(q) || g.brand.toLowerCase().includes(q) || [g.vndb?.title, g.vndb?.alttitle, ...(g.vndb?.aliases ?? [])].some((name) => name?.toLowerCase().includes(q));
+      return !terms || terms.get(g)!.some((term) => term.includes(q));
     });
   }
 
@@ -204,14 +231,14 @@ class Library {
    * on screen moves, and games outside `visible` keep their places.
    */
   move(visible: string[], id: string): void {
-    const order = placeAmong(sortGames(this.games, prefs.librarySort).map((g) => g.id), visible, id);
+    const order = placeAmong(this.#ordered.map((g) => g.id), visible, id);
     prefs.librarySort = "custom";
     savePrefs();
     void this.#reorder(order);
   }
 
   async #reorder(ids: string[]): Promise<void> {
-    const byId = new Map(this.games.map((g) => [g.id, g]));
+    const byId = this.#byId;
     this.games = ids.map((id) => byId.get(id)!);
     if (!inTauri) return;
     try {
@@ -223,7 +250,7 @@ class Library {
   }
 
   count(filter: LibraryFilter): number {
-    return this.filtered(filter, "").length;
+    return this.#counts[filter];
   }
 
   /** Puts an entry the host returned in place of the one with its id (or appends it). */
@@ -256,7 +283,8 @@ class Library {
     this.games = this.games.filter((g) => g.id !== id);
     if (inTauri) {
       void libraryRecords().then((recs) => {
-        this.records = recs.map((r) => recordToGame(r, this.now));
+        const days = dayWindow(this.now, 0, 30);
+        this.records = recs.map((r) => recordToGame(r, this.now, days));
       }).catch((error) => console.error("library_records failed", error));
     } else if (game.playMinutes > 0 || game.lastPlayed !== null) {
       const archived: Game = { ...game, path: "", offline: null, archived: true, archivedAt: Date.now() };

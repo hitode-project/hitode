@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { arrowIndex, cardFor, columnChoices, columnsFor, coverSlots, lastPlayedGame, moveTo, placeAmong, recentGames } from "./arrange.ts";
+import type { Game } from "./types";
+import { arrowIndex, cardFor, columnChoices, columnsFor, coverSlots, lastPlayedGame, moveTo, placeAmong, recentGames, searchTerms, sortGames } from "./arrange.ts";
 
 test("the compact player ignores unplayed games and keeps the first tie", () => {
   const unplayed = { lastPlayed: null };
@@ -70,5 +71,27 @@ test("each drag target matches the packed grid after dropping at that index", ()
         }
       }
     }
+  }
+});
+
+test("search includes native titles and aliases without matching across fields", () => {
+  const terms = searchTerms({
+    title: "Summer", brand: "Studio",
+    vndb: { id: "v1", title: "夏", alttitle: "NATSU", aliases: ["Another Name"],
+      released: null, description: null, developers: [], image: null },
+  });
+  assert.deepEqual(terms, ["summer", "studio", "夏", "natsu", "another name"]);
+  assert.ok(!terms.some((term) => term.includes("merstu")));
+  assert.deepEqual(searchTerms({ title: "月", brand: "" }), ["月", ""]);
+});
+
+test("filtering a sorted library preserves the original tie order in every mode", () => {
+  const items = ["B", "C", "A", "B"].map((title, i) => ({
+    title, brand: "Studio", id: String(i), year: 2026, lastPlayed: null,
+  })) as Game[];
+  const match = (g: Game) => g.title !== "C";
+  for (const sort of ["brand", "title", "recent", "year", "custom"] as const) {
+    assert.deepEqual(sortGames(items, sort).filter(match), sortGames(items.filter(match), sort));
+    assert.deepEqual(sortGames(items, sort).filter(g => g.title === "B").map(g => g.id), ["0", "3"]);
   }
 });

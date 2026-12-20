@@ -123,6 +123,7 @@
   }
   .plot {
     position: relative;
+    contain: layout style;
   }
   .tick {
     position: absolute;
@@ -168,7 +169,7 @@
     border-radius: 3px 3px 0 0;
     background: var(--chart);
     opacity: 0.55;
-    transition: opacity 0.12s ease, background 0.12s ease;
+    transition: height 0.26s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.12s ease, background-color 0.12s ease;
   }
   .col.hover .bar {
     opacity: 0.8;

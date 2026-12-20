@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
+  import { fade, fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -9,6 +11,7 @@
 
   $effect(() => selectSheet.install());
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const open = $derived(selectSheet.open);
   let vw = $state(typeof window === "undefined" ? 0 : window.innerWidth);
   let vh = $state(typeof window === "undefined" ? 0 : window.innerHeight);
@@ -75,7 +78,7 @@
 
 {#if open}
   <div class="ss" class:pop={popover}>
-    <button class="scrim" aria-label={t("关闭")} onclick={() => selectSheet.close()}></button>
+    <button class="scrim" aria-label={t("关闭")} onclick={() => selectSheet.close()} transition:fade={{ duration: reduced.current ? 0 : 150 }}></button>
     <div
       class="sheet"
       class:popover
@@ -86,6 +89,7 @@
       tabindex="-1"
       bind:this={sheet}
       {onkeydown}
+      transition:fly={{ y: popover ? -6 : 240, duration: reduced.current ? 0 : popover ? 140 : 220 }}
     >
       {#if open.title}<div class="name">{open.title}</div>{/if}
       <div role="listbox" aria-label={open.title || t("选择")} class="items">
@@ -134,7 +138,6 @@
     inset: 0;
     z-index: 1000;
     background: var(--scrim);
-    animation: fade 0.16s ease-out;
   }
   .sheet {
     position: fixed;
@@ -154,7 +157,6 @@
     color: var(--fg);
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
     outline: none;
-    animation: up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .sheet.popover {
     right: auto;
@@ -165,7 +167,6 @@
     border-radius: 14px;
     border: 1px solid var(--line);
     box-shadow: 0 16px 44px rgba(0, 0, 0, 0.26), 0 2px 8px rgba(0, 0, 0, 0.12);
-    animation: pop 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   @keyframes up {
     from {

@@ -4,6 +4,7 @@
   import { lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
@@ -51,7 +52,7 @@
       <Cover {game} style="width: 44px; flex: none; border-radius: 16px" />
       <span class="summary">
         <span class="ttl" lang="ja">{game.title}</span>
-        <span class="sub">{unavailable ??
+        <span class="sub">{(prefs.dimOfflineCards ? unavailable : undefined) ??
           lastPlayedLabel(game.lastPlayed, now) + " · " + playTimeLabel(game.playMinutes)}</span>
       </span>
     </button>

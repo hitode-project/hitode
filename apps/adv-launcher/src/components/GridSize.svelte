@@ -19,15 +19,15 @@
     if (index >= 0) return last - index;
     return columns > (choices[last] ?? 0) ? 0 : last;
   });
-  const at = (value: number) => (last > 0 ? (value / last) * 100 : 0);
+  const ratio = $derived(last > 0 ? stop / last : 0);
 </script>
 
 <div class="size" title={t("{0} 列", columns)}>
-  <div class="slider">
+  <div class="slider" style:--pos={ratio}>
     <div class="track">
       <div class="rail"></div>
-      <div class="fill" style:width="{at(stop)}%"></div>
-      <div class="thumb" style:left="{at(stop)}%"></div>
+      <div class="fill"></div>
+      <div class="thumb"></div>
     </div>
     <input
       type="range" min="0" max={last} step="1" value={stop}
@@ -56,23 +56,31 @@
   .rail, .fill {
     position: absolute;
     top: 50%;
-    height: 7px;
-    margin-top: -3.5px;
-    border-radius: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 99px;
     background: var(--line);
   }
   .rail { width: 100%; box-shadow: inset 0 0 0 1px var(--line); }
+  .fill {
+    width: 100%;
+    transform-origin: left center;
+    transform: scaleX(var(--pos, 0));
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
   .fill, .thumb { background: var(--fg3); }
   :global([data-layout="floating"]) :is(.fill, .thumb) { background: var(--accent-fill); }
   .thumb {
     position: absolute;
     top: 50%;
+    left: 0;
     width: 14px;
     height: 14px;
     margin: -7px 0 0 -7px;
-    border-radius: 7px;
-    box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.3);
-    transition: left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+    border-radius: 50%;
+    box-shadow: 0 0 0 1.5px var(--panel), 0 1px 4px rgba(0, 0, 0, 0.24);
+    transform: translate3d(calc(var(--pos, 0) * 62px), 0, 0);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
   input {
     position: absolute;
@@ -88,7 +96,7 @@
     outline-offset: 2px;
   }
   @media (prefers-reduced-motion: reduce) {
-    .thumb {
+    .fill, .thumb {
       transition: none;
     }
   }

@@ -18,6 +18,8 @@ export class CardSize {
   #max: number;
   /** The pinch in progress, until it rests. */
   #pinch: PinchLayout | null = null;
+  #pendingWide = new Map<string, boolean>();
+  #wideFrame = 0;
 
   /** Content width of the grid, bound by the page. */
   width = $state(0);
@@ -27,9 +29,30 @@ export class CardSize {
 
   /** The image may change when a game is linked to a different entry. */
   measureCover = (url: string, ratio: number) => {
-    if (ratio >= 1.3) this.wide.add(url);
-    else this.wide.delete(url);
+    const isWide = ratio >= 1.3;
+    if (this.wide.has(url) === isWide && !this.#pendingWide.has(url)) return;
+    this.#pendingWide.set(url, isWide);
+    if (typeof requestAnimationFrame === "undefined") {
+      this.#flushWide();
+      return;
+    }
+    if (!this.#wideFrame) {
+      this.#wideFrame = requestAnimationFrame(() => this.#flushWide());
+    }
   };
+
+  #flushWide(): void {
+    this.#wideFrame = 0;
+    if (!this.#pendingWide.size) return;
+    for (const [url, isWide] of this.#pendingWide) {
+      if (isWide) {
+        if (!this.wide.has(url)) this.wide.add(url);
+      } else if (this.wide.has(url)) {
+        this.wide.delete(url);
+      }
+    }
+    this.#pendingWide.clear();
+  }
 
   get gap(): number {
     return this.#key === "cardPhone" ? appearance.skin.phoneGap : appearance.skin.gridGap;
@@ -40,13 +63,19 @@ export class CardSize {
     return this.width ? (width * 7) / 5 + "px" : "auto";
   }
 
+  // Two 13px lines can fit roughly ten CJK characters at this width.
+  // Cover-only mode keeps the full range of smaller sizes.
+  get minimum(): number {
+    return this.#key === "cardPhone" && prefs.cardText !== "hidden" ? Math.max(this.#min, 72) : this.#min;
+  }
+
   /** Column counts that fit, fewest first. */
   get choices(): number[] {
-    return columnChoices(this.width, this.gap, this.#min, this.#max);
+    return columnChoices(this.width, this.gap, this.minimum, this.#max);
   }
 
   get columns(): number {
-    return columnsFor(this.width, prefs[this.#key], this.gap);
+    return columnsFor(this.width, Math.max(this.minimum, prefs[this.#key]), this.gap);
   }
 
   /** The grid's CSS columns track list. */
@@ -84,6 +113,12 @@ export class CardSize {
 
   pinchEnd(): void {
     this.#pinch?.release();
+  }
+
+  cancelPinch(): void {
+    if (!this.#pinch) return;
+    this.#pinch.cancel();
+    this.#pinch = null;
   }
 
   #apply(columns: number) {

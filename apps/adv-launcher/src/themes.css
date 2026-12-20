@@ -54,8 +54,8 @@
 /* Keep --bg a solid color for controls and overlays. Only the shell paints the canvas. */
 :root:is([data-layout="floating"], [data-layout="immersive"], [data-layout="collage"]) {
   --cover-radius: 20px;
-  --nav-inset: 7px;
-  --nav-radius: 24px;
+  --nav-inset: 6px;
+  --nav-radius: 20px;
 }
 :root[data-material="raised"] {
   --panel-radius: 34px;
@@ -64,9 +64,10 @@
   --overview-width: 1152px;
   --section-gap: 22px;
   --control-fill: color-mix(in srgb, var(--accent) 10%, var(--panel));
-  --glass-fill: color-mix(in srgb, var(--panel) 58%, transparent);
-  --glass-blur: blur(14px) saturate(1.25);
-  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .24), 0 0 0 1px var(--line), 0 8px 22px -6px rgb(0 0 0 / .24);
+  --glass-fill: color-mix(in srgb, var(--panel) 78%, transparent);
+  --glass-blur: blur(12px) saturate(1.12);
+  --toast-blur: blur(20px);
+  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .56), 0 0 0 1px var(--line), 0 8px 20px -8px var(--shade, rgb(0 0 0 / .18));
   --button-shadow: 0 12px 18px -7px color-mix(in srgb, var(--accent-fill) 66%, transparent);
   --dialog-radius: 40px;
   --panel: #fff;
@@ -84,7 +85,11 @@
   --section-padding: 18px;
   --section-gap: 16px;
 }
-:root[data-material="raised"][data-theme="dark"] { --panel: #25262c; }
+:root[data-material="raised"][data-theme="dark"] {
+  --panel: #25262c;
+  --glass-fill: color-mix(in srgb, var(--panel) 74%, transparent);
+  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .1), 0 0 0 1px var(--line), 0 10px 24px -8px rgb(0 0 0 / .42);
+}
 @supports (color: oklch(0.5 0 0)) {
   :root[data-material="raised"] {
     --bg-solid: oklch(.95 calc(.022 * var(--chroma)) var(--hue));
@@ -116,6 +121,9 @@
 :root[data-backdrop="solid"] { --canvas: var(--bg-solid); }
 :root[data-backdrop="warm"] { --canvas: var(--bg-warm); }
 @media (prefers-reduced-transparency: reduce) {
+  :root {
+    --toast-blur: none;
+  }
   :root[data-material="raised"] {
     --glass-fill: var(--panel);
     --glass-blur: none;

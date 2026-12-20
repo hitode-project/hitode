@@ -44,6 +44,7 @@ interface SavedLayerFocus {
 function isVisible(el: Element): el is HTMLElement {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
   if (el.closest('[inert], [aria-hidden="true"], .occluded, .gamepad-hint-bar')) return false;
+  if (el.getClientRects().length === 0) return false;
   const style = getComputedStyle(el);
   if (style.display === "none" || style.visibility === "hidden") return false;
   const rect = el.getBoundingClientRect();
@@ -226,6 +227,7 @@ class SpatialNav {
   #scrollY = 0;
   #scrollRaf = 0;
   #lastScrollTs = 0;
+  #scrollTarget: HTMLElement | null = null;
   #mouseOrigin: { x: number; y: number } | null = null;
   #lastLayer: HTMLElement | null = null;
   #layerStack: SavedLayerFocus[] = [];
@@ -267,6 +269,7 @@ class SpatialNav {
     if (!this.active) return;
     this.#layerStack = [];
     this.#lastLayer = null;
+    this.#scrollTarget = null;
     void tick().then(() => {
       if (!this.active) return;
       const layer = findActiveLayer();
@@ -426,6 +429,7 @@ class SpatialNav {
 
   #syncLayerFocus(): void {
     const layer = findActiveLayer();
+    if (layer !== this.#lastLayer) this.#scrollTarget = null;
     if (nav.route.name === "game" && layer === document.body && !this.#overlayClaims) {
       this.exitPadMode();
       return;
@@ -665,7 +669,10 @@ class SpatialNav {
     const dt = Math.max(0, (now - this.#lastScrollTs) / 1000);
     this.#lastScrollTs = now;
     const { dx, dy } = scrollDelta(this.#scrollX, this.#scrollY, dt);
-    const scroller = findScrollContainer(findActiveLayer());
+    if (!this.#scrollTarget || !this.#scrollTarget.isConnected) {
+      this.#scrollTarget = findScrollContainer(findActiveLayer());
+    }
+    const scroller = this.#scrollTarget;
     if (scroller) {
       if (Math.abs(dy) > 0.1) scroller.scrollTop += dy;
       if (Math.abs(dx) > 0.1) scroller.scrollLeft += dx;
@@ -676,6 +683,7 @@ class SpatialNav {
   #stopScroll(): void {
     this.#scrollX = 0;
     this.#scrollY = 0;
+    this.#scrollTarget = null;
     if (this.#scrollRaf) {
       cancelAnimationFrame(this.#scrollRaf);
       this.#scrollRaf = 0;

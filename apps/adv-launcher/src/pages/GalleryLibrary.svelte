@@ -29,6 +29,7 @@
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
   import { CardSize } from "../lib/card-size.svelte";
+  import { columnsFor } from "../lib/arrange";
   import { gridZoom } from "../lib/grid-zoom";
   import { adjacentCard } from "../lib/card-drag";
   import type { Game, LibraryFilter } from "../lib/types";
@@ -47,30 +48,38 @@
   let input = $state<HTMLInputElement>();
   const collapsible = $derived(collage && !inlineSearch.current);
   const expanded = $derived(collapsible && (searching || !!query));
-  function expandSearch(node: HTMLElement) {
+  function expandSearch(_node: HTMLElement) {
     if (reduced.current || !collapsible) return { duration: 0 };
-    const distance = Math.max(0, node.offsetWidth - node.offsetHeight);
     return {
-      duration: 270,
+      duration: 240,
       easing: (t: number) => 1 - (1 - t) ** 3,
-      css: (t: number) => `clip-path: inset(-4px ${distance * (1 - t) - 4}px -4px -4px round 99px);opacity:${t}`,
+      css: (t: number) =>
+        `transform-origin:left center;transform:translateX(${(1 - t) * -10}px) scaleX(${0.75 + 0.25 * t});opacity:${t}`,
     };
   }
   let palette = $state(false);
   let shelf = $state<CollageLibrary>();
   onDestroy(() => {
     // Preserve explicit picks across settings and import visits, never
-    // turning the initial featured cover into a grid selection.
-    if (!library.focus && view.detailOpen) library.focus = view.selectedId;
+    // turning the initial featured cover into a grid selection or carrying
+    // a gallery pick into another skin on the library route.
+    if (nav.route.name !== "library" && !library.focus && view.detailOpen) library.focus = view.selectedId;
   });
   let sorting = $state(false);
   let inspector = $state(false);
-  let manage = $state<Game>();
+  let manageId = $state<string | null>(null);
+  const manage = $derived(manageId ? library.get(manageId) : undefined);
   let undo = $state(false);
   let overview = $state(false);
   let last = $state<string | null>(null);
-  let overlap = $state(0);
+  let headerEl = $state<HTMLElement>();
   let headerHeight = $state(0);
+  const headSize = $derived(Math.round(headerHeight));
+  function setOverlap(value: number) {
+    if (!headerEl) return;
+    headerEl.style.setProperty("--overlap", String(value));
+    headerEl.classList.toggle("scrolled", value > 0.001);
+  }
   const items = $derived(library.visible(filter, query, preview));
   const selected = $derived(items.find((g) => g.id === view.selectedId));
   // A featured cover is a preview, not an implicit selection in the grid.
@@ -102,7 +111,7 @@
     if (target) pick(target);
   }
   function more(game: Game) {
-    manage = game;
+    manageId = game.id;
   }
   function clear() {
     view.clearSelection();
@@ -132,10 +141,13 @@
     if (canClose && !manage && !sorting) return nav.onBack(close);
   });
   $effect(() => {
-    if (view.selectedId && !selected && library.games.length) {
+    if (view.selectedId && !selected) {
       view.clearSelection();
       inspector = false;
     }
+  });
+  $effect(() => {
+    if (manageId && !manage) manageId = null;
   });
   $effect(() => {
     if (!undo) return;
@@ -182,7 +194,8 @@
           "stickerScale",
           e.key === "0" ? 1 : Math.max(0.65, Math.min(1.55, Math.round(prefs.stickerScale * 20 + delta * 2) / 20)),
         );
-      else if (e.key !== "0") size.set(size.columns - delta);
+      else if (e.key === "0") size.set(columnsFor(size.width, Math.max(size.minimum, phone ? 96 : 144), size.gap));
+      else size.set(size.columns - delta);
       return;
     }
     if (feature || collage || !size.grid || !items.length || !e.key.startsWith("Arrow")) return;
@@ -197,7 +210,7 @@
 <svelte:window onkeydown={keys} />
 
 {#snippet toolbar(home: boolean)}
-  <header inert={palette} style:--overlap={overlap} bind:clientHeight={headerHeight} data-tauri-drag-region>
+  <header bind:this={headerEl} inert={palette} bind:clientHeight={headerHeight} data-tauri-drag-region>
     {#if home}
       <button class="tool all" aria-label={t("全部游戏")} onclick={browse}
         ><Icon name="grid" />{t("全部游戏")}<small>{items.length}</small></button
@@ -230,7 +243,7 @@
           <button class="tool" aria-label={t("搜索")} onclick={search}><Icon name="search" size={18} /></button>
         {/if}
         {#if !home}
-          {#if collage}<StickerSize compact />{/if}
+          {#if collage}<StickerSize compact onsize={(value, commit) => shelf?.slider(value, commit)} />{/if}
           <button class="tool" aria-label={t("排列")} title={t("排列")} onclick={() => (sorting = true)}>
             <span class="sort"
               >{t(
@@ -274,7 +287,7 @@
   class="gallery-page"
   class:collage
   class:aligned={collage && prefs.tidyCollage}
-  style:--head-size={headerHeight + "px"}
+  style:--head-size={headSize + "px"}
   inert={!!manage || inspector || sorting}
 >
   {#if !library.games.length}
@@ -289,6 +302,7 @@
     {@render toolbar(false)}
     <CollageLibrary
       bind:this={shelf}
+      {palette}
       {items}
       {selected}
       {pick}
@@ -299,35 +313,37 @@
       inspect={() => (inspector = true)}
       {clear}
       bind:preview
-      bind:overlap
+      onoverlap={setOverlap}
     />
   {:else}
     <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: reduced.current ? 0 : 360 }}>
       {@render toolbar(false)}
-      <main
-        class="overview"
-        bind:this={size.scroller}
-        use:gridZoom={{
-          enabled: prefs.pinchZoom,
-          onpinch: (scale, at) => size.pinch(scale, at),
-          onend: () => size.pinchEnd(),
-        }}
-      >
-        <LibraryGrid
-          {size}
-          {items}
-          {filter}
-          {query}
-          {phone}
-          bind:preview
-          onpick={pick}
-          onhold={(id) => (manage = library.get(id))}
-          oncontext={(e, g) => {
-            e.preventDefault();
-            more(g);
+      <div class="overview-stage">
+        <main
+          class="overview"
+          bind:this={size.scroller}
+          use:gridZoom={{
+            enabled: prefs.pinchZoom,
+            onpinch: (scale, at) => size.pinch(scale, at),
+            onend: () => size.pinchEnd(),
           }}
-        />
-      </main>
+        >
+          <LibraryGrid
+            {size}
+            {items}
+            {filter}
+            {query}
+            {phone}
+            bind:preview
+            onpick={pick}
+            onhold={(id) => (manageId = id)}
+            oncontext={(e, g) => {
+              e.preventDefault();
+              more(g);
+            }}
+          />
+        </main>
+      </div>
     </div>
   {/if}
   {#if palette}
@@ -359,7 +375,7 @@
     </div>
   {/if}
   {#if undo}
-    <div class="undo" role="status">
+    <div class="undo" role="status" transition:fly={{ y: 16, duration: reduced.current ? 0 : 200 }}>
       {t("已从游戏库移除")}
       <button
         class="quiet"
@@ -388,26 +404,25 @@
     aria-label={t("游戏详情")}
     inert={!!manage}
   >
-    <button class="ghost x" aria-label={t("关闭详情")} onclick={() => (inspector = false)}
-      ><Icon name="close" /></button
-    >
-    <DetailCover {game} />
-    <h2>{game.title}</h2>
-    <GameActions {game}
-      ><button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}><Icon name="more" /></button
-      ></GameActions
-    >
-    <DetailMetadata {game} />
-    <DetailExtras {game} />
+    <div class="inspector-body">
+      <DetailCover {game} />
+      <h2>{game.title}</h2>
+      <GameActions {game}
+        ><button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}><Icon name="more" /></button
+        ></GameActions
+      >
+      <DetailMetadata {game} />
+      <DetailExtras {game} />
+    </div>
   </div>
 {/if}
 {#if manage}
   <PhoneManageSheet
     game={manage}
     returnTo={current?.id ?? null}
-    onclose={() => (manage = undefined)}
+    onclose={() => (manageId = null)}
     onremoved={(deleted) => {
-      manage = undefined;
+      manageId = null;
       inspector = false;
       undo = !deleted;
     }}
@@ -415,7 +430,7 @@
 {/if}
 {#if sorting}
   <PhoneArrangeSheet
-    {collage}
+    onsize={collage ? (value, commit) => shelf?.slider(value, commit) : undefined}
     choices={collage ? [] : size.choices}
     columns={size.columns}
     oncolumns={(n) => size.set(n)}
@@ -537,13 +552,38 @@
   .search button {
     border: 0;
     background: none;
+    flex: none;
+    display: grid;
+    place-items: center;
+    height: 26px;
     width: 26px;
+    padding: 0;
+    margin-right: -4px;
     cursor: pointer;
   }
-  .overview {
-    overflow: auto;
+  /* Keep the top fade mask on a non-scrolling wrapper so WebKit keeps the
+     drawer scroller on its 120Hz composited async scrolling path. */
+  .overview-stage {
     flex: 1;
-    padding: 20px var(--edge) calc(var(--safe-bottom) + 40px);
+    min-height: 0;
+    display: flex;
+    margin-top: calc(-1 * var(--head-size, 78px));
+    --fade: linear-gradient(
+      to bottom,
+      transparent calc(var(--head-size, 78px) - 44px),
+      #0002 calc(var(--head-size, 78px) - 24px),
+      #0009 calc(var(--head-size, 78px) - 4px),
+      #000 calc(var(--head-size, 78px) + 20px)
+    );
+    -webkit-mask-image: var(--fade);
+    mask-image: var(--fade);
+  }
+  .overview {
+    overflow: hidden auto;
+    flex: 1;
+    min-height: 0;
+    padding: calc(var(--head-size, 78px) + 20px) var(--edge) calc(var(--safe-bottom) + 40px);
+    scroll-padding-top: calc(var(--head-size, 78px) + 20px);
     --cover-radius: 16px;
   }
   .collage {
@@ -598,7 +638,15 @@
     position: absolute;
     z-index: -1;
     inset: 0 0 -36px;
-    opacity: var(--overlap);
+    opacity: var(--overlap, 0);
+  }
+  .collage header:not(:global(.scrolled))::before,
+  .collage header:not(:global(.scrolled))::after {
+    visibility: hidden;
+  }
+  .collage header:not(:global(.scrolled))::before {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
   .collage header::before {
     background-color: color-mix(in srgb, var(--header) 83%, transparent);
@@ -607,6 +655,13 @@
     --edge-fade: linear-gradient(#000 calc(100% - 54px), #000b calc(100% - 36px), transparent);
     -webkit-mask-image: var(--edge-fade);
     mask-image: var(--edge-fade);
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .collage header::before {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      background-color: var(--header);
+    }
   }
   .collage header::after {
     background: linear-gradient(transparent calc(100% - 52px), #1522350c calc(100% - 36px), transparent);
@@ -617,15 +672,13 @@
       background:
         linear-gradient(var(--header), var(--header)) top/100% calc(100% - 10px) no-repeat,
         radial-gradient(12px 9px at 50% 0, var(--header) 72%, transparent 100%) bottom/24px 10px repeat-x;
-      opacity: calc(var(--overlap) * 0.47);
+      opacity: calc(var(--overlap, 0) * 0.47);
     }
   }
   @media (prefers-reduced-motion: no-preference) {
     .collage header::before,
     .collage header::after {
-      transition:
-        opacity 0.14s ease-out,
-        background-color 0.34s ease;
+      transition: background-color 0.34s ease;
     }
   }
   .scrim {
@@ -696,27 +749,31 @@
   .inspector {
     position: fixed;
     left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
+    top: calc(50% + (var(--safe-top) - var(--safe-bottom)) / 2);
+    /* Keep percentage centering independent of the fly transform. */
+    translate: -50% -50%;
     width: min(420px, 94vw);
-    max-height: calc(92% - var(--safe-top) - var(--safe-bottom));
+    padding: 0;
+  }
+  .inspector-body {
+    max-height: calc(92vh - var(--safe-top) - var(--safe-bottom));
     overflow: auto;
+    scrollbar-width: none;
+    border-radius: inherit;
     box-sizing: border-box;
+    padding: 22px 20px 24px;
     display: flex;
     flex-direction: column;
     gap: 16px;
     --hero-height: 30vh;
   }
+  .inspector-body::-webkit-scrollbar {
+    display: none;
+  }
   .inspector h2 {
     margin: 0;
     text-align: center;
     overflow-wrap: anywhere;
-  }
-  .x {
-    position: absolute;
-    right: 12px;
-    top: 12px;
-    z-index: 1;
   }
   .tools {
     position: relative;
@@ -818,6 +875,13 @@
       justify-content: space-between;
     }
 
+    .collage .commands {
+      /* Seven controls including Add. Keep a second row available on
+         exceptionally narrow split screens and devices with large insets. */
+      flex-wrap: wrap;
+      gap: 4px;
+      --tool-height: clamp(36px, calc((100vw - 60px) / 7), 44px);
+    }
     .collage header {
       padding-bottom: 10px;
     }
@@ -830,6 +894,10 @@
     .tool.all {
       font-size: 13px;
     }
+  }
+  @media (max-width: 295px) {
+    .collage .commands { justify-content: center; gap: 6px 10px; --tool-height: 42px; }
+    .collage .tools .search.overlay { margin-block: auto; }
   }
   @media (max-width: 378px) {
     .all :global(svg) {

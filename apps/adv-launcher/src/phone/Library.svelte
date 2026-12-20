@@ -4,6 +4,8 @@
 
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
+  import { fade, fly } from "svelte/transition";
   import DetailExtras from "../components/DetailExtras.svelte";
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
@@ -34,6 +36,7 @@
 
   let { filter, view }: { filter: LibraryFilter; view: LibraryView } = $props();
 
+  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const floating = $derived(appearance.floatingLibrary);
   let toolbar = $state<HTMLElement>();
   let overArt = $state(false);
@@ -144,13 +147,18 @@
 }} />
 
 {#snippet searchField()}
-  <label class="field" class:search-pill={floating} class:nav-capsule={floating}>
+  <label class="field" class:search-pill={floating} class:nav-capsule={floating} class:active-search={floating}>
     <Icon name="search" size={floating ? 18 : 16} stroke={1.6} />
     <span class="sr">{t("搜索")}</span>
     <input type="search" placeholder={t("搜索标题或品牌")} bind:this={searchInput} bind:value={query}
       onkeydown={(event) => {
         if (event.key === "Escape" && !event.isComposing && !query) toggleSearch();
       }} />
+    {#if query}
+      <button type="button" class="clear-search" aria-label={t("清除")} onclick={() => { query = ""; searchInput?.focus(); }}>
+        <Icon name="close" size={14} stroke={1.7} />
+      </button>
+    {/if}
   </label>
 {/snippet}
 
@@ -238,7 +246,7 @@
   <AndroidStorageBanner />
 
   {#if searching && !floating}
-    <div class="search">
+    <div class="search" transition:fly={{ y: -8, duration: reduced.current ? 0 : 160 }}>
       {@render searchField()}
       {@render cancelSearch()}
     </div>
@@ -253,9 +261,9 @@
     <LibraryGrid phone {size} {items} {filter} query={search} bind:preview
       onhold={(id) => (manageId = id)} onpick={(game) => openDetail(game.id)} />
   </main>
-  {#if resume}
+  {#if resume && !current}
     <ResumeGame phone game={resume} scroller={grid} ondismiss={view.dismiss}
-      visible={!view.dismissed && !searching && !current && !undoToast}
+      visible={!view.dismissed && !searching && !undoToast}
       now={library.now} onexpand={(game) => openDetail(game.id)} />
   {/if}
 {/if}
@@ -263,8 +271,17 @@
 {#if current}
   {@const game = current}
   {@const blocked = permissionBlocked(game)}
-  <div class="page" class:floating class:cover-wash={!floating} style:--cover-hue={tint}
-    class:animate={animateDetail} role="dialog" aria-label={t("游戏详情")}>
+  <div
+    class="page"
+    class:floating
+    class:cover-wash={!floating}
+    style:--cover-hue={tint}
+    class:animate={animateDetail}
+    role="dialog"
+    aria-label={t("游戏详情")}
+    in:fade={{ duration: reduced.current || !animateDetail ? 0 : floating ? 180 : 0 }}
+    out:fly={floating ? { y: 28, duration: reduced.current ? 0 : 200 } : { x: 24, duration: reduced.current ? 0 : 180 }}
+  >
     <div class="page-body">
       <div class="back">
         <button class="icon-btn" onclick={closeDetail} aria-label={t("返回游戏库")}>
@@ -305,14 +322,14 @@
 {/if}
 
 {#if undoToast}
-  <div class="toast" role="status">
+  <div class="toast" role="status" transition:fly={{ y: 16, duration: reduced.current ? 0 : 200 }}>
     <span style="flex: 1">{t("已从游戏库移除")}</span>
     <button onclick={() => { void library.undoRemove(); undoToast = false; }}>{t("撤销")}</button>
   </div>
 {/if}
 
 <style>
-  .tools { display: contents; }
+  .top:not(.floating) .tools { display: contents; }
   .top.floating {
     position: relative;
     z-index: 3;
@@ -322,9 +339,6 @@
     grid-template-columns: minmax(0, 1fr) minmax(min-content, var(--tools-width));
     gap: 12px;
     padding: calc(var(--safe-top) + 12px) calc(var(--safe-right) + 16px) 0 calc(var(--safe-left) + 16px);
-  }
-  .top.floating.searching {
-    grid-template-columns: minmax(0, 1fr) minmax(min-content, 46px);
   }
   .top.floating .search-pill {
     grid-area: 1 / 1;
@@ -339,6 +353,32 @@
     color: var(--fg2);
     font-size: 15px;
     cursor: text;
+  }
+  /* Overlay across the tools column while searching to avoid animating grid tracks. */
+  .top.floating .search-pill.active-search {
+    grid-area: 1 / 1 / 2 / 3;
+    margin-right: 58px;
+    z-index: 2;
+    animation: pill-in .2s cubic-bezier(.2, .8, .2, 1);
+  }
+  @keyframes pill-in {
+    from { opacity: 0.72; transform: translateX(-8px); }
+  }
+  .clear-search {
+    all: unset;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    margin-right: -4px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--fg3);
+    cursor: pointer;
+  }
+  .clear-search:active {
+    background: var(--hover);
+    color: var(--fg);
   }
   .search-pill input { font-size: 16px; }
   @media (max-width: 350px) {
@@ -356,6 +396,7 @@
     font-size: 15px;
   }
   .top.floating .tools {
+    display: flex;
     --nav-inset: 5px;
     grid-area: 1 / 2 / 2 / 3;
     position: absolute;
@@ -376,9 +417,8 @@
     .top.floating :is(.tools, .quiet) { transition: none; }
   }
   @media (prefers-reduced-motion: no-preference) {
-    .top.floating { transition: grid-template-columns .28s cubic-bezier(.32, 0, .2, 1); }
     .top.floating :is(.tools, .quiet) {
-      transition: opacity .15s ease-out .12s, transform .18s ease-out .1s, visibility 0s .1s;
+      transition: opacity .15s ease-out .06s, transform .18s ease-out .04s, visibility 0s .04s;
     }
     .top.floating :is(.tools, .quiet)[inert] {
       transition: opacity .1s ease-in, transform .12s ease-in, visibility 0s .12s;
@@ -460,6 +500,7 @@
     font-size: 13px;
     white-space: nowrap;
     cursor: pointer;
+    transition: background-color 0.18s ease, color 0.18s ease;
   }
   .chips :global(.chip.on) {
     background: var(--fg);
@@ -544,7 +585,7 @@
     z-index: 5;
     overflow: hidden;
   }
-  .page.animate {
+  .page.animate:not(.floating) {
     animation: in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   @keyframes in {
@@ -563,10 +604,17 @@
     -webkit-backdrop-filter: var(--glass-blur);
     backdrop-filter: var(--glass-blur);
   }
-  .page.floating.animate { animation-name: rise; animation-duration: .32s; }
-  @keyframes rise { from { transform: translateY(18%); opacity: 0; } }
+  /* Keep the full-screen blur stationary. Only composite the detail content
+     during entry, without sampling a different slice of the grid every frame. */
+  @media (prefers-reduced-motion: no-preference) {
+    .page.floating.animate .page-body {
+      animation: rise .26s cubic-bezier(.2, .8, .2, 1);
+    }
+  }
+  @keyframes rise { from { transform: translate3d(0, 36px, 0); opacity: 0; } }
   .floating .detail-grid { padding: 20px; box-sizing: border-box; }
-  .floating .page-body, .grid-wrap.floating { scrollbar-width: none; }
+  .page-body, .grid-wrap.floating { scrollbar-width: none; }
+  .page-body::-webkit-scrollbar, .grid-wrap.floating::-webkit-scrollbar { display: none; }
   .back { display: flex; margin-left: -12px; }
   .floating .back { margin-left: 2px; }
   .floating .back .icon-btn { background: var(--panel); box-shadow: var(--shadow); }
@@ -639,7 +687,6 @@
     color: var(--bg);
     font-size: 14px;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
-    animation: fade 0.2s ease-out;
   }
   .toast button {
     all: unset;
@@ -690,8 +737,8 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .page.floating.animate, .page.animate,
-    .toast {
+    .page.animate:not(.floating),
+    .top.floating .search-pill.active-search {
       animation: none;
     }
   }

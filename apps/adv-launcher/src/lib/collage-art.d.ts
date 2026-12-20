@@ -5,8 +5,9 @@ import type { Sticker } from "./collage";
 export function illustrations(phone: boolean): {
   preview(accent: Accent, dark: boolean): string;
   motif(accent: Accent, dark: boolean): string;
-  background(accent: Accent, dark: boolean, height: number): string;
+  background(accent: Accent, dark: boolean, height: number, raw?: boolean): string;
   cats(items: { id: string }[], positions: Record<string, Sticker>, border: number, dark: boolean): { s: string }[];
   cap(id: string, width: number, over: number): string;
   flakes(id: string, count: number, min: number, max: number, alpha: number): string;
+  clear(): void;
 };

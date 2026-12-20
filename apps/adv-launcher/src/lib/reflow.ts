@@ -5,7 +5,7 @@ import type { LibraryFilter } from "./types";
 // each card from where it was. Measurements include running animations, so a
 // change in the middle of one continues from what is on screen.
 
-const EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+const EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 /** The id of the animations played here. */
 export const REFLOW = "reflow";
 
@@ -28,22 +28,64 @@ export function reducedMotion(): boolean {
   return matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-/** Fade in new filter results without blocking the toolbar or resetting the grid. */
-export function fadeOnFilter(grid: HTMLElement, filter: LibraryFilter | null) {
-  let fade: Animation | undefined;
+const FILTER_ORDER: Record<LibraryFilter, number> = {
+  all: 0,
+  recent: 1,
+  favorite: 2,
+  unstarted: 3,
+};
+
+export interface FilterTransition {
+  filter: LibraryFilter | null;
+  axis?: "x" | "y";
+}
+
+/**
+ * Play a compositor-only directional fade and gentle slide whenever the active
+ * library filter changes, matching the navigation bar's axis.
+ */
+export function fadeOnFilter(node: HTMLElement, param: LibraryFilter | FilterTransition | null) {
+  let anim: Animation | undefined;
+  let current = typeof param === "string" || param === null ? param : param.filter;
   return {
-    update(next: LibraryFilter | null) {
-      fade?.cancel();
-      if (filter && next && next !== filter && !reducedMotion()) {
-        fade = grid.animate({ opacity: [0.55, 1] }, { duration: 180, easing: "ease-out" });
+    update(nextParam: LibraryFilter | FilterTransition | null) {
+      const next = typeof nextParam === "string" || nextParam === null ? nextParam : nextParam.filter;
+      const axis = nextParam && typeof nextParam === "object" ? (nextParam.axis ?? "x") : "x";
+      if (current && next && next !== current) {
+        anim?.cancel();
+        if (!reducedMotion()) {
+          const dir = Math.sign(FILTER_ORDER[next] - FILTER_ORDER[current]) || 1;
+          const shift = axis === "y" ? `translate3d(0, ${dir * 12}px, 0)` : `translate3d(${dir * 16}px, 0, 0)`;
+          anim = node.animate(
+            [
+              { opacity: 0, transform: shift },
+              { opacity: 1, transform: "translate3d(0, 0, 0)" },
+            ],
+            { duration: 240, easing: EASE },
+          );
+        }
       }
-      filter = next;
+      current = next;
     },
-    destroy() { fade?.cancel(); },
+    destroy() { anim?.cancel(); },
   };
 }
 
-const reflowing = (card: Element) => card.getAnimations({ subtree: true }).filter((a) => a.id === REFLOW);
+// One animation query for the entire grid. A card, its cover and its
+// captions share a reflow; leave unrelated hover and entrance effects alone.
+function reflowing(grid: HTMLElement) {
+  const result = new Map<Element, Animation[]>();
+  for (const animation of grid.getAnimations({ subtree: true })) {
+    if (animation.id !== REFLOW) continue;
+    const target = (animation.effect as KeyframeEffect | null)?.target;
+    const card = target?.closest("[data-id]");
+    if (!card || card.parentElement !== grid) continue;
+    const existing = result.get(card);
+    if (existing) existing.push(animation);
+    else result.set(card, [animation]);
+  }
+  return result;
+}
 
 /**
  * Animates the cards of `grid` from their rects in `before` to their places
@@ -57,42 +99,66 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
   const motion = !reducedMotion();
   const view = { top: -200, bottom: innerHeight + 200 };
   const seen = (r: DOMRect) => r.bottom > view.top && r.top < view.bottom;
-  // Layout reads first, then cancels, then rect reads: one layout pass.
-  const cards = ([...grid.children] as HTMLElement[]).flatMap((card) => {
+  const running = reflowing(grid);
+  const cards: { card: HTMLElement; from: DOMRect; art: DOMRect }[] = [];
+  const cancel: Animation[] = [];
+  for (const card of grid.children as unknown as HTMLElement[]) {
     const from = before.get(card);
-    if (!from || card === skip) return [];
-    const placed = from.x === card.offsetLeft && from.y === card.offsetTop && from.w === card.offsetWidth;
-    const running = reflowing(card);
-    if (placed && running.length) return [];
-    return [{ card, from: from.rect, art: from.cover, running }];
-  });
-  for (const { running } of cards) for (const animation of running) animation.cancel();
+    if (!from || card === skip) continue;
+    const effects = running.get(card);
+    if (effects) {
+      if (from.x === card.offsetLeft && from.y === card.offsetTop && from.w === card.offsetWidth) continue;
+      cancel.push(...effects);
+    }
+    if (motion) cards.push({ card, from: from.rect, art: from.cover });
+  }
+  for (const animation of cancel) animation.cancel();
   if (!motion) return;
   const options = { duration, easing: EASE, id: REFLOW };
-  const visible = cards.flatMap(({ card, from, art }) => {
+  // Read phase: measure all visible cards and origins before any style or animation writes.
+  const moves: {
+    card: HTMLElement;
+    dx: number;
+    dy: number;
+    cover: HTMLElement | undefined;
+    captions: HTMLElement[];
+    resized: boolean;
+    scaleX: number;
+    scaleY: number;
+    foot: number;
+    setOrigin: boolean;
+  }[] = [];
+  for (const { card, from, art } of cards) {
     const to = card.getBoundingClientRect();
-    if (!seen(from) && !seen(to)) return [];
+    if (!seen(from) && !seen(to)) continue;
     const [cover, ...captions] = card.children as unknown as HTMLElement[];
     const target = cover?.getBoundingClientRect() ?? to;
-    return [{ card, from, art, to, cover, captions, target }];
-  });
-  for (const { card, from, art, to, cover, captions, target } of visible) {
-    const dx = from.left - to.left;
-    const dy = from.top - to.top;
     // A double cover includes the gap. At one column it loses its span
     // entirely, so a width change cannot predict the vertical scale.
     if (!target.width || !target.height) continue;
+    const dx = from.left - to.left;
+    const dy = from.top - to.top;
     const scaleX = art.width / target.width;
     const scaleY = art.height / target.height;
     const resized = Math.abs(scaleX - 1) > 0.002 || Math.abs(scaleY - 1) > 0.002;
     if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && !resized) continue;
-    card.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], options);
+    let setOrigin = false;
+    if (resized && cover) {
+      const inline = cover.style.transformOrigin;
+      if (inline !== "0 0" && inline !== "0px 0px") {
+        setOrigin = getComputedStyle(cover).transformOrigin !== "0px 0px";
+      }
+    }
+    moves.push({ card, dx, dy, cover, captions, resized, scaleX, scaleY, foot: art.height - target.height, setOrigin });
+  }
+  // Write phase: apply transformOrigin and start animations.
+  for (const { card, dx, dy, cover, captions, resized, scaleX, scaleY, foot, setOrigin } of moves) {
+    card.animate([{ transform: `translate3d(${dx}px, ${dy}px, 0)` }, { transform: "none" }], options);
     if (!resized || !cover) continue;
     // A static origin: an animated one would keep the animation off the compositor.
-    cover.style.transformOrigin = "0 0";
+    if (setOrigin) cover.style.transformOrigin = "0 0";
     cover.animate([{ transform: `scale(${scaleX}, ${scaleY})` }, { transform: "none" }], options);
-    const foot = art.height - target.height;
-    for (const caption of captions) caption.animate([{ transform: `translateY(${foot}px)` }, { transform: "none" }], options);
+    for (const caption of captions) caption.animate([{ transform: `translate3d(0, ${foot}px, 0)` }, { transform: "none" }], options);
   }
 }
 
@@ -104,14 +170,14 @@ export function gridViewport(scroller: HTMLElement) {
 }
 
 /** The card nearest the point (default: the top-left of the visible grid), for keeping it in place. */
-export function anchorAt(grid: HTMLElement, scroller: HTMLElement, point?: { x: number; y: number }): HTMLElement | null {
+export function anchorAt(grid: HTMLElement, scroller: HTMLElement, point?: { x: number; y: number }, snapshot?: Snapshot): HTMLElement | null {
   const view = gridViewport(scroller);
   const x = point?.x ?? view.left;
   const y = point?.y ?? view.top;
   let best: HTMLElement | null = null;
   let distance = Infinity;
   for (const card of grid.children as unknown as HTMLElement[]) {
-    const r = card.getBoundingClientRect();
+    const r = snapshot?.get(card)?.rect ?? card.getBoundingClientRect();
     if (r.bottom < view.top || r.top > view.bottom) continue;
     const d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
     if (d < distance) [best, distance] = [card, d];
@@ -124,9 +190,9 @@ export function anchorAt(grid: HTMLElement, scroller: HTMLElement, point?: { x: 
  * where it is on screen, and animates the grid into the new layout.
  */
 export async function resize(grid: HTMLElement, scroller: HTMLElement, apply: () => void, point?: { x: number; y: number }): Promise<void> {
-  const anchor = anchorAt(grid, scroller, point);
-  const top = anchor ? anchor.getBoundingClientRect().top : 0;
   const before = measure(grid);
+  const anchor = anchorAt(grid, scroller, point, before);
+  const top = anchor ? before.get(anchor)!.rect.top : 0;
   apply();
   await tick();
   // The anchor's layout top goes where it was seen.
@@ -138,7 +204,9 @@ export async function resize(grid: HTMLElement, scroller: HTMLElement, apply: ()
 // retrigger the transition. The control and scroller share an offset parent.
 export function watchOverlap(control: HTMLElement, scroller: HTMLElement, art: Element, set: (over: boolean) => void) {
   let observer: IntersectionObserver | undefined;
-  const resize = new ResizeObserver(() => {
+  let frame = 0;
+  const measureOverlap = () => {
+    frame = 0;
     const top = control.offsetTop - scroller.offsetTop;
     const left = control.offsetLeft - scroller.offsetLeft;
     const bottom = scroller.clientHeight - top - control.offsetHeight;
@@ -147,10 +215,15 @@ export function watchOverlap(control: HTMLElement, scroller: HTMLElement, art: E
     observer?.disconnect();
     observer = new IntersectionObserver(([entry]) => set(!!entry?.isIntersecting), { root: scroller, rootMargin });
     observer.observe(art);
+  };
+  const resize = new ResizeObserver(() => {
+    if (frame) cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(measureOverlap);
   });
   resize.observe(scroller);
   resize.observe(control);
   return () => {
+    if (frame) cancelAnimationFrame(frame);
     resize.disconnect();
     observer?.disconnect();
     set(false);

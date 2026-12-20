@@ -14,14 +14,15 @@ use block2::RcBlock;
 use objc2::{
     MainThreadMarker, class, msg_send,
     rc::{Allocated, Retained},
-    runtime::{AnyObject, ProtocolObject},
+    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
+    sel,
 };
 use objc2_avf_audio::{
     AVAudioSession, AVAudioSessionCategoryPlayback, AVAudioSessionInterruptionNotification,
     AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString,
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString, ns_string,
 };
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
@@ -184,8 +185,16 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle().clone();
     window.with_webview(move |native| {
         sync_ios_device_name();
+        enable_high_refresh_rate(native.inner().cast());
         // with_webview supplies the retained WKWebView on the main thread.
         let webview = unsafe { &*native.inner().cast::<UIView>() };
+        // The launcher and games share tao's root controller. Only games
+        // change orientation and defer edge gestures.
+        // SAFETY: with_webview provides the live controller on the main thread.
+        let controller = native.view_controller().cast::<AnyObject>();
+        unsafe {
+            let _: () = msg_send![controller, setPrefersStatusBarHidden: true];
+        }
         let router = handle.state::<OverlayState>().router.clone();
         let back = handle.clone();
         let container = match GameContainer::new(webview, router, move |edge| {
@@ -294,6 +303,70 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Disables WebKit's default 60fps rendering cap on ProMotion iPhones, iPads,
+/// and external high-refresh displays. Guarded with `respondsToSelector:` so
+/// future iOS versions remain a safe no-op.
+fn enable_high_refresh_rate(wk: *mut AnyObject) {
+    // SAFETY: `wk` is Tauri's main-thread `WKWebView`, and every private WebKit
+    // selector is verified via `respondsToSelector:` before sending.
+    unsafe {
+        if wk.is_null() {
+            return;
+        }
+        let config: *mut AnyObject = msg_send![wk, configuration];
+        if config.is_null() {
+            return;
+        }
+        let prefs: *mut AnyObject = msg_send![config, preferences];
+        if prefs.is_null() {
+            return;
+        }
+        let set_sel = sel!(_setEnabled:forFeature:);
+        let can_set: bool = msg_send![prefs, respondsToSelector: set_sel];
+        if !can_set {
+            return;
+        }
+        let features_sel = sel!(_features);
+        let prefs_class: *const AnyClass = msg_send![prefs, class];
+        let features: *mut AnyObject = if !prefs_class.is_null() && {
+            let ok: bool = msg_send![prefs_class, respondsToSelector: features_sel];
+            ok
+        } {
+            msg_send![prefs_class, _features]
+        } else {
+            let ok: bool = msg_send![prefs, respondsToSelector: features_sel];
+            if !ok {
+                return;
+            }
+            msg_send![prefs, _features]
+        };
+        if features.is_null() {
+            return;
+        }
+        let count: usize = msg_send![features, count];
+        let target = ns_string!("PreferPageRenderingUpdatesNear60FPSEnabled");
+        for i in 0..count {
+            let feature: *mut AnyObject = msg_send![features, objectAtIndex: i];
+            if feature.is_null() {
+                continue;
+            }
+            let has_key: bool = msg_send![feature, respondsToSelector: sel!(key)];
+            if !has_key {
+                continue;
+            }
+            let key: *mut AnyObject = msg_send![feature, key];
+            if key.is_null() {
+                continue;
+            }
+            let matches: bool = msg_send![key, isEqualToString: target];
+            if matches {
+                let _: () = msg_send![prefs, _setEnabled: Bool::NO, forFeature: feature];
+                break;
+            }
+        }
+    }
+}
+
 fn trim_memory() {
     HOST.with_borrow(|host| {
         if let Some(session) = &host.session {
@@ -373,7 +446,7 @@ fn set_game_mode(active: bool) {
 
 /// Limits tao's root view controller to landscape, or to all orientations
 /// but upside down, and asks the scene to rotate now: iOS 16 and later only
-/// rotate when asked. A game also hides the status bar and defers edge gestures.
+/// rotate when asked. A game also defers edge gestures.
 fn hold_landscape(view: &UIView, landscape: bool) {
     // UIInterfaceOrientationMaskLandscape, or AllButUpsideDown.
     let mask: usize = if landscape { 24 } else { 26 };
@@ -391,7 +464,6 @@ fn hold_landscape(view: &UIView, landscape: bool) {
         let _: () = msg_send![controller, setSupportedInterfaceOrientations: mask];
         let _: () = msg_send![controller, setNeedsUpdateOfSupportedInterfaceOrientations];
         // tao's setters request the appearance updates themselves.
-        let _: () = msg_send![controller, setPrefersStatusBarHidden: landscape];
         // Auto-hiding makes every touch reveal the indicator and suppresses
         // edge deferral. Keep it dim during play, with a second swipe needed
         // to activate system gestures, as in Moonlight's touch controls.

@@ -6,8 +6,8 @@
   import { flushSync, onDestroy, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
-  import { fly } from "svelte/transition";
-  import { anchorAt, resize, watchOverlap } from "../lib/reflow";
+  import { fade, fly } from "svelte/transition";
+  import { anchorAt, fadeOnFilter, resize, watchOverlap } from "../lib/reflow";
   import DetailExtras from "../components/DetailExtras.svelte";
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
@@ -90,7 +90,7 @@
 
   // Filtering or removing the selection leaves the grid unselected.
   $effect(() => {
-    if (view.selectedId && !current && library.games.length) {
+    if (view.selectedId && !current) {
       view.clearSelection();
       popup = "none";
     }
@@ -117,6 +117,7 @@
   }
 
   // Reuse the zoom animation and its scroll anchor when the detail column changes width.
+  // FLIP the header controls with compositor transforms instead of animating margin-right.
   function setDetailOpen(open: boolean, anchorId = current?.id) {
     const apply = () => {
       if (open) view.detailOpen = true;
@@ -127,6 +128,8 @@
       apply();
       return;
     }
+    const headerItems = toolbar ? Array.from(toolbar.children) as HTMLElement[] : [];
+    const headerBefore = !reduced.current ? headerItems.map((el) => el.getBoundingClientRect().left) : [];
     const rect = anchorId
       ? grid.querySelector(`.card[data-id="${CSS.escape(anchorId)}"]`)?.getBoundingClientRect()
       : undefined;
@@ -134,6 +137,19 @@
     void resize(grid, scroller, () => {
       flushSync(apply);
       size.width = grid.clientWidth;
+      if (headerBefore.length) {
+        const duration = floating ? 320 : 220;
+        const after = headerItems.map((el) => el.getBoundingClientRect().left);
+        headerItems.forEach((el, i) => {
+          const dx = headerBefore[i]! - after[i]!;
+          if (Math.abs(dx) > 0.5) {
+            el.animate(
+              [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: "none" }],
+              { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+            );
+          }
+        });
+      }
     }, point);
   }
 
@@ -177,7 +193,11 @@
 
   function closePopup() {
     popup = "none";
-    moreButton?.focus();
+    if (moreButton) {
+      moreButton.focus();
+    } else if (view.selectedId) {
+      size.grid?.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(view.selectedId)}"]`)?.focus({ preventScroll: true });
+    }
   }
 
   async function remove(game: Game, copy: GameCopy | null = null) {
@@ -305,6 +325,12 @@
         searchInput?.select();
         return;
       }
+      if (event.key === "0") {
+        event.preventDefault();
+        const mid = size.choices[Math.floor(size.choices.length / 2)];
+        if (mid) size.set(mid);
+        return;
+      }
       const step = event.key === "-" ? 1 : event.key === "=" || event.key === "+" ? -1 : 0;
       if (!step) return;
       event.preventDefault();
@@ -360,7 +386,7 @@
   <div class="body" class:floating class:minimized class:docked={!!detail && !narrow.current}>
     <div class="collection" inert={narrow.current && !!detail}>
       <header bind:this={toolbar} class:over-art={toolbarOverArt} data-tauri-drag-region>
-        <div class="heading" class:sr={floating} data-tauri-drag-region>
+        <div class="heading" class:sr={floating} data-tauri-drag-region use:fadeOnFilter={{ filter: floating ? null : filter, axis: "y" }}>
           <h1>{t(LIBRARY_FILTERS.find((f) => f.filter === filter)!.label)}</h1>
           <span class="count">{items.length}</span>
         </div>
@@ -368,10 +394,16 @@
           <Icon name="search" size={15} stroke={1.5} />
           <span class="sr">{t("搜索")}</span>
           <input bind:this={searchInput} type="search" placeholder={t("搜索标题或品牌")} bind:value={query} />
+          {#if query}
+            <button type="button" class="clear-search" aria-label={t("清除")} onclick={() => { query = ""; searchInput?.focus(); }}>
+              <Icon name="close" size={13} stroke={1.7} />
+            </button>
+          {/if}
         </label>
         <div class="tools">
           {#if size.choices.length > 1}
             <GridSize choices={size.choices} columns={size.columns} onpick={(n) => size.set(n)} />
+            {#if floating}<span class="tools-sep" aria-hidden="true"></span>{/if}
           {/if}
           <label class="pill sort">
             <span>{sorts.find((s) => s.value === prefs.librarySort)?.label}</span>
@@ -386,16 +418,18 @@
         <AddGameButton compact={floating} />
       </header>
 
-      <main class="scroll grid-wrap" bind:this={size.scroller}
-        use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
-        <LibraryGrid {size} {items} {filter} {query} bind:preview {minimized} selected={current?.id ?? null}
-          onhold={(id) => (manageId = id)} onselect={(id) => (view.selectedId = id)}
-          onpick={pick} oncontext={openContextMenu} />
-      </main>
+      <div class="grid-stage">
+        <main class="scroll grid-wrap" bind:this={size.scroller}
+          use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
+          <LibraryGrid {size} {items} {filter} {query} bind:preview {minimized} selected={detail || spatialNav.active ? current?.id ?? null : null}
+            onhold={(id) => (manageId = id)} onselect={(id) => (view.selectedId = id)}
+            onpick={pick} oncontext={openContextMenu} />
+        </main>
+      </div>
     </div>
 
     {#if narrow.current && detail}
-      <button class="shade" onclick={closeSheet} aria-label={t("关闭详情")}></button>
+      <button class="shade" onclick={closeSheet} aria-label={t("关闭详情")} transition:fade={{ duration: reduced.current ? 0 : 200 }}></button>
     {/if}
     {#if floating && compactGame}
       {@const game = compactGame}
@@ -407,43 +441,49 @@
       <aside class="detail open" class:cover-wash={!floating} aria-label={t("游戏详情")} style:--cover-hue={tint}
         transition:fly={{ x: "100%", duration: reduced.current ? 0 : floating && !narrow.current ? 320 : 220 }}>
         <button class="icon-btn d-close" bind:this={closeButton} class:over-art={closeOverArt} onclick={closeSheet} aria-label={floating && !narrow.current ? t("收起详情") : t("关闭详情")}>
-          <Icon name={floating ? "chevron-right" : "close"} stroke={1.5} />
+          {#if floating}
+            <Icon name="chevron-right" stroke={1.5} />
+          {:else}
+            <span><Icon name="close" size={14} stroke={1.7} /></span>
+          {/if}
         </button>
-        <div class="scroll detail-body" bind:this={detailBody}>
-          <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
-          <div class="info" class:theme-panel={floating} class:cover-wash={floating}>
-            {#key game.id}
-              <h2 lang="ja">{game.title}</h2>
-              {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
-            {/key}
+        <div class="detail-stage">
+          <div class="scroll detail-body" bind:this={detailBody}>
+            <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
+            <div class="info" class:theme-panel={floating} class:cover-wash={floating}>
+              {#key game.id}
+                <h2 lang="ja">{game.title}</h2>
+                {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
+              {/key}
 
-            <GameActions {game}>
-              <div class="more">
-                <button
-                  class="ghost"
-                  aria-label={t("更多操作")}
-                  aria-haspopup="menu"
-                  aria-expanded={popup === "menu"}
-                  bind:this={moreButton}
-                  onclick={() => (popup = popup === "menu" ? "none" : "menu")}
-                >
-                  <Icon name="more" />
-                </button>
-                {#if popup === "menu"}
-                  <ManageMenu {game} onclose={closePopup}
-                    oncover={() => (popup = "cover")} onvndb={() => (popup = "vndb")} onrename={() => (popup = "rename")} onremove={(copy) => remove(game, copy)} />
-                {/if}
-              </div>
-            </GameActions>
-            {#if game.offline === "missing" && !permissionBlocked(game)}
-              <button class="quiet remove" onclick={() => void remove(game)}>{t("从游戏库移除")}</button>
-            {/if}
+              <GameActions {game}>
+                <div class="more">
+                  <button
+                    class="ghost"
+                    aria-label={t("更多操作")}
+                    aria-haspopup="menu"
+                    aria-expanded={popup === "menu"}
+                    bind:this={moreButton}
+                    onclick={() => (popup = popup === "menu" ? "none" : "menu")}
+                  >
+                    <Icon name="more" />
+                  </button>
+                  {#if popup === "menu"}
+                    <ManageMenu {game} onclose={closePopup}
+                      oncover={() => (popup = "cover")} onvndb={() => (popup = "vndb")} onrename={() => (popup = "rename")} onremove={(copy) => remove(game, copy)} />
+                  {/if}
+                </div>
+              </GameActions>
+              {#if game.offline === "missing" && !permissionBlocked(game)}
+                <button class="quiet remove" onclick={() => void remove(game)}>{t("从游戏库移除")}</button>
+              {/if}
 
-            <div class="rule"></div>
-            <DetailMetadata {game} />
-          </div>
-          <div class="extras" class:theme-panel={floating}>
-            <DetailExtras {game} />
+              <div class="rule"></div>
+              <DetailMetadata {game} />
+            </div>
+            <div class="extras" class:theme-panel={floating}>
+              <DetailExtras {game} />
+            </div>
           </div>
         </div>
       </aside>
@@ -494,6 +534,7 @@
     class="undo-toast"
     role="status"
     aria-live="polite"
+    transition:fly={{ y: 12, duration: reduced.current ? 0 : 200 }}
     onmouseenter={() => (undoHover = true)}
     onmouseleave={() => (undoHover = false)}
   >
@@ -546,6 +587,25 @@
     border-radius: 99px;
     padding-inline: 14px;
   }
+  .clear-search {
+    all: unset;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    margin-right: -4px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--fg3);
+    cursor: pointer;
+  }
+  .clear-search:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  .clear-search:focus-visible {
+    outline: 2px solid var(--accent);
+  }
   .search:focus-within, .sort:has(select:focus-visible) {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -581,6 +641,12 @@
     min-height: 0;
     display: flex;
   }
+  .grid-stage {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+  }
   .grid-wrap {
     flex: 1 1 0;
     min-width: 0;
@@ -599,15 +665,27 @@
     min-width: 0;
     --hero-height: clamp(235px, 42vh, 348px);
   }
+  .detail-stage {
+    height: 100%;
+    min-height: 0;
+  }
   .detail-body {
     position: relative;
     height: 100%;
     box-sizing: border-box;
     overflow-x: hidden;
     overflow-y: auto;
+    scrollbar-width: none;
     padding: 28px;
     display: flex;
     flex-direction: column;
+  }
+  .detail-body::-webkit-scrollbar {
+    display: none;
+  }
+  /* Lower wider art clear of the top-right close button in the split layout. */
+  .body:not(.floating) .detail-body > :global(.hero) {
+    margin-top: clamp(0px, (var(--ratio, 0.714) - 0.72) * 160px, 24px);
   }
   .d-close {
     display: grid;
@@ -618,6 +696,36 @@
     width: 40px;
     height: 40px;
     border-radius: 20px;
+  }
+  /* Keep the close button cleanly inset with a generous circular hit area. */
+  .body:not(.floating) .d-close {
+    top: 10px;
+    right: 10px;
+    width: 36px;
+    height: 36px;
+    background: transparent;
+    border-radius: 50%;
+  }
+  .d-close span {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--panel) 78%, transparent);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    color: var(--fg2);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--line);
+    transition: background-color 0.16s ease, color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .d-close:hover span {
+    background: var(--panel);
+    color: var(--fg);
+    transform: scale(1.05);
+  }
+  .d-close:active span {
+    transform: scale(0.94);
   }
   .detail h2 {
     margin: 24px 0 6px;
@@ -654,24 +762,23 @@
   }
   .floating {
     --detail-width: 368px;
-    --toolbar-height: 56px;
+    --toolbar-height: 46px;
   }
   .floating header {
     position: relative;
     z-index: 1;
-    padding: 24px 22px 0 26px;
-    gap: 14px;
+    padding: 20px 22px 0 26px;
+    gap: 12px;
   }
   /* The header follows the sliding panel. The grid changes column count
      once and reflows inside a full-width scroller, so moving tiles stay visible. */
   @media (min-width: 1101px) {
     .floating {
       --travel: calc(var(--detail-width) - 12px);
-      --slide: .32s cubic-bezier(.2, .8, .2, 1);
+      --slide: .3s cubic-bezier(.22, 1, .36, 1);
     }
     .floating header {
       padding-right: 34px;
-      transition: margin-right var(--slide);
     }
     .floating.docked header, .floating.docked :global(.grid) { margin-right: var(--travel); }
     .floating .detail { width: var(--detail-width); }
@@ -685,49 +792,72 @@
     backdrop-filter: var(--glass-blur);
   }
   .floating .search, .floating .tools, .floating header :global(.add-game > button), .floating .d-close {
-    transition: background-color .22s, box-shadow .22s, translate .22s ease-out, transform .18s;
+    transition: background-color .18s ease, transform .18s cubic-bezier(.22, 1, .36, 1);
   }
-  @media (prefers-reduced-motion: no-preference) {
-    .floating header.over-art .search, .floating header.over-art .tools,
-    .floating header.over-art :global(.add-game > button), .floating .d-close.over-art {
-      translate: 0 -3px;
-    }
+  .floating header.over-art .search, .floating header.over-art .tools,
+  .floating header.over-art :global(.add-game > button), .floating .d-close.over-art {
+    background: color-mix(in srgb, var(--panel) 84%, transparent);
   }
   .floating .search, .floating .tools, .floating header :global(.add-game > button) {
+    box-sizing: border-box;
     color: var(--fg);
     height: var(--toolbar-height);
     border-radius: 99px;
   }
   .floating .search {
-    width: min(42%, 320px);
-    padding-inline: 22px;
+    width: min(42%, 300px);
+    padding-inline: 16px;
     margin-right: auto;
-    gap: 12px;
+    gap: 10px;
+    color: var(--fg2);
   }
+  .floating .search input { font-size: 13.5px; }
   .floating header :global(.add-game > button) { width: var(--toolbar-height); }
-  .floating .tools { padding: 0 20px 0 14px; flex-direction: row-reverse; }
-  .floating .sort { color: var(--fg); }
-  /* Scroll behind the controls without moving the first row at rest. */
-  .floating .grid-wrap {
-    overflow-anchor: none;
+  .floating .tools {
+    padding: 6px 16px 6px 6px;
+    gap: 10px;
+    flex-direction: row-reverse;
+  }
+  .tools-sep {
+    flex: none;
+    width: 1px;
+    height: 18px;
+    background: var(--line);
+  }
+  .floating .sort {
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--fg);
+  }
+  /* Keep the fade mask on a non-scrolling wrapper so WebKit keeps the scroller
+     on its 120Hz composited async scrolling path. */
+  .floating .grid-stage {
     margin-top: calc(-1 * var(--toolbar-height));
-    padding: calc(var(--toolbar-height) + 36px) 24px 68px 26px;
-    scroll-padding-top: calc(var(--toolbar-height) + 24px);
-    --fade: linear-gradient(to bottom, transparent 16px, #0001 34px, #0005 56px, #000c 76px, #000 90px);
+    --fade: linear-gradient(to bottom, transparent 12px, #0001 28px, #0006 48px, #000d 66px, #000 80px);
     -webkit-mask-image: var(--fade);
     mask-image: var(--fade);
+  }
+  .floating .grid-wrap {
+    overflow-anchor: none;
+    padding: calc(var(--toolbar-height) + 32px) 24px 68px 26px;
+    scroll-padding-top: calc(var(--toolbar-height) + 20px);
   }
   .floating.minimized .grid-wrap { padding-bottom: 120px; }
   .floating .detail {
     --hero-height: clamp(170px, 35vh, 302px);
-    --cover-motion: .32s cubic-bezier(.2, .8, .2, 1);
+    --cover-motion: .3s cubic-bezier(.22, 1, .36, 1);
     background: transparent;
+  }
+  .floating .detail-stage {
+    -webkit-mask-image: linear-gradient(transparent, #000 20px, #000 calc(100% - 16px), transparent);
+    mask-image: linear-gradient(transparent, #000 20px, #000 calc(100% - 16px), transparent);
   }
   .floating .detail-body {
     container-type: inline-size;
     padding: 29px 26px 24px;
     scrollbar-width: none;
-    mask-image: linear-gradient(transparent, #000 20px, #000 calc(100% - 16px), transparent);
   }
   .floating .detail-body > :global(.hero) {
     z-index: 1;
@@ -777,7 +907,7 @@
   @container (max-width: 600px) {
     .floating header { padding: 16px 16px 0; gap: 8px; }
     .floating .search { padding-inline: 12px; }
-    .floating .tools { padding-inline: 6px; }
+    .floating .tools { padding: 6px 10px 6px 6px; gap: 6px; }
     .floating .grid-wrap { padding-inline: 16px; }
   }
   @media (max-width: 1100px) {
@@ -788,12 +918,22 @@
     }
     .floating .detail { width: min(var(--detail-width), 100%); box-shadow: none; }
     .shade { display: block; }
-    /* Fade only the library content, keeping the canvas continuous across
-       the sidebar and safe areas. The clear layer still dismisses the sheet. */
-    .floating .shade { background: transparent; }
-    .floating .collection[inert] { opacity: .48; filter: blur(3px); }
+    /* Static blur on the fading shade avoids per-frame full-tree Gaussian re-blur. */
+    .floating .shade {
+      background: color-mix(in srgb, var(--bg) 16%, transparent);
+      -webkit-backdrop-filter: blur(3px);
+      backdrop-filter: blur(3px);
+    }
+    .floating .collection[inert] { opacity: .52; }
     @media (prefers-reduced-motion: no-preference) {
-      .floating .collection { transition: opacity .22s ease, filter .22s ease; }
+      .floating .collection { transition: opacity .22s ease; }
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      .floating .shade {
+        background: rgba(0, 0, 0, 0.24);
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+      }
     }
   }
   .undo-toast {
@@ -801,7 +941,7 @@
     left: 50%;
     bottom: 24px;
     transform: translateX(-50%);
-    z-index: 60;
+    z-index: 30;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -809,10 +949,9 @@
     padding: 7px 8px 7px 14px;
     border-radius: 14px;
     background: color-mix(in srgb, var(--pop) 92%, transparent);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: var(--toast-blur, blur(20px));
+    -webkit-backdrop-filter: var(--toast-blur, blur(20px));
     box-shadow: 0 0 0 1px var(--line), 0 14px 36px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
-    animation: undo-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   :global(:root[data-theme="dark"]) .undo-toast {
     box-shadow: 0 0 0 1px var(--line), 0 16px 40px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.2);

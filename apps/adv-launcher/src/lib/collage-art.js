@@ -137,29 +137,48 @@ const scenes = {
 
 export function illustrations(PH) {
   const cache = new Map();
+  const MAX_CACHE = 160;
   const once = (key, build) => {
-    if (cache.size > 180) cache.clear();
-    if (!cache.has(key)) cache.set(key, build());
-    return cache.get(key);
+    if (cache.has(key)) {
+      const value = cache.get(key);
+      cache.delete(key);
+      cache.set(key, value);
+      return value;
+    }
+    const value = build();
+    if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value);
+    cache.set(key, value);
+    return value;
   };
   // where is there room? walk up from every cover's top edge until something is in the way
   const catSpots = (list, pos, BD, dk) => {
     const S = PH ? 0.6 : 0.92,
+      pad = PH ? 0 : 27,
       box = list.map((v) => {
         const p = pos[v.id],
           w = p.w + BD * 2,
           h = p.h + BD * 2,
           a = (p.tilt * Math.PI) / 180;
-        return { p, w, h, c: Math.cos(a), s: Math.sin(a), x: p.x + w / 2, y: p.y + h / 2 };
+        return {
+          p,
+          w,
+          h,
+          c: Math.cos(a),
+          s: Math.sin(a),
+          x: p.x + w / 2,
+          y: p.y + h / 2,
+          maxR: Math.hypot(w / 2, h / 2 + pad),
+        };
       });
     const hit = (X, Y, me) =>
       box.some((b) => {
         if (b === me) return false;
         const dx = X - b.x,
-          dy = Y - b.y,
-          u = dx * b.c + dy * b.s,
+          dy = Y - b.y;
+        if (Math.abs(dx) >= b.maxR || Math.abs(dy) >= b.maxR) return false;
+        const u = dx * b.c + dy * b.s,
           v = -dx * b.s + dy * b.c;
-        return Math.abs(u) < b.w / 2 && v > -b.h / 2 && v < b.h / 2 + (PH ? 0 : 27);
+        return Math.abs(u) < b.w / 2 && v > -b.h / 2 && v < b.h / 2 + pad;
       });
     const at = (b, u, v) => [b.x + u * b.c - v * b.s, b.y + u * b.s + v * b.c];
     const free = (b, u, hw, dir, max) => {
@@ -235,7 +254,7 @@ export function illustrations(PH) {
     return r.map(([k, X, Y, t]) => {
       const [x0, y0, w, h] = CATS[k][0].split(" ").map((v) => v * CK[k]);
       return {
-        s: `position:absolute;z-index:0;pointer-events:none;left:${N2(X + x0 * S)}px;top:${N2(Y + y0 * S)}px;width:${N2(w * S)}px;height:${N2(h * S)}px;transform-origin:${(-x0 / w) * 100}% ${(-y0 / h) * 100}%;transform:rotate(${N2(t)}deg);background:${once("cat" + k + (dk ? "!" : ""), () => uri(CATS[k][0], dk ? CATS[k][1].replaceAll(FUR, MOONCAT).replace("#ef8f9a", "#b9606e").replace("#fbd0d4", "#e3a3ab") : CATS[k][1]))} 0 0/100% 100%`,
+        s: `position:absolute;z-index:0;pointer-events:none;left:0;top:0;translate:${N2(X + x0 * S)}px ${N2(Y + y0 * S)}px;width:${N2(w * S)}px;height:${N2(h * S)}px;transform-origin:${(-x0 / w) * 100}% ${(-y0 / h) * 100}%;transform:rotate(${N2(t)}deg);background:${once("cat" + k + (dk ? "!" : ""), () => uri(CATS[k][0], dk ? CATS[k][1].replaceAll(FUR, MOONCAT).replace("#ef8f9a", "#b9606e").replace("#fbd0d4", "#e3a3ab") : CATS[k][1]))} 0 0/100% 100%`,
       };
     });
   };
@@ -277,7 +296,7 @@ export function illustrations(PH) {
           `<g transform="translate(${x} ${-h + y})"><rect x="-12" y="-13" width="24" height="26" rx="4" fill="#ffd98c"/><path d="M0,-13 V13 M-12,0 H12" stroke="${c}" stroke-width="2.6"/><path d="M-15,15 H15" stroke="#dfe9fb" stroke-width="5" stroke-linecap="round"/></g>`,
       )
       .join("");
-  const night = (kind, W, HH) => {
+  const night = (kind, W, HH, raw) => {
     const S = PH ? 0.62 : 1,
       R = (a, b) => seed("nt" + kind + a, b),
       big = W === 1280 || W === 390,
@@ -665,45 +684,47 @@ export function illustrations(PH) {
       for (const [x, y, z] of M) o += orb(x, y, z * 170, "mo") + G(x, y, -8, z, crescent);
       if (!big) o += G(W * 0.38, HH * 0.97, 0, (1.5 * W) / 360, CATP.sit[1].replace(FUR, MOONCAT));
     }
-    return `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}</defs>${o}</svg>`).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}</defs>${o}</svg>`;
+    return raw ? svg : `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
   };
   const CE = PH ? 10 : 15,
     cap = (id, w, over) => {
-      const m = Math.max(2, Math.round((w - 16) / (PH ? 24 : 36))),
-        xs = [0, ...Array.from({ length: m + 1 }, (_, k) => 7 + ((w - 14) * k) / m), w],
-        L = xs.length - 1,
-        hi = xs.map((x, k) => [
-          x,
-          k === 0 || k === L ? CE : k === 1 || k === L - 1 ? CE * 0.42 : seed(id, 40 + k) * CE * 0.42,
-        ]),
-        lo = (f) =>
-          xs
-            .map((x, k) => [
-              x,
-              k === 0 || k === L
-                ? CE
-                : CE + over * (k === 1 || k === L - 1 ? 0.5 : 0.2 + seed(id, 70 + k) * 0.95) * f,
-            ])
-            .reverse();
-      const run = (p) =>
-          p
-            .slice(1)
-            .map(([x, y], i) => {
-              const [a, b] = p[i],
-                q = (a + x) / 2,
-                e = i === 0 || i === p.length - 2;
-              return e
-                ? i === 0
-                  ? `Q${N2(a)},${N2(y)} ${N2(x)},${N2(y)}`
-                  : `Q${N2(x)},${N2(b)} ${N2(x)},${N2(y)}`
-                : `C${N2(q)},${N2(b)} ${N2(q)},${N2(y)} ${N2(x)},${N2(y)}`;
-            })
-            .join(" "),
-        H = CE + over * 1.3,
-        at = (f, c) => `<path d="M0,${CE} ${run(hi)} ${run(lo(f))} Z" fill="${c}"/>`;
-      return once("cap" + id + w.toFixed(0), () =>
-        uri(`0 0 ${N2(w)} ${N2(H)}`, at(1, "#b9cdf2") + at(0.55, "#fbfdff")),
-      );
+      const qw = Math.max(8, Math.round(w / 8) * 8);
+      return once(`cap:${id}:${qw}:${N2(over)}`, () => {
+        const m = Math.max(2, Math.round((qw - 16) / (PH ? 24 : 36))),
+          xs = [0, ...Array.from({ length: m + 1 }, (_, k) => 7 + ((qw - 14) * k) / m), qw],
+          L = xs.length - 1,
+          hi = xs.map((x, k) => [
+            x,
+            k === 0 || k === L ? CE : k === 1 || k === L - 1 ? CE * 0.42 : seed(id, 40 + k) * CE * 0.42,
+          ]),
+          lo = (f) =>
+            xs
+              .map((x, k) => [
+                x,
+                k === 0 || k === L
+                  ? CE
+                  : CE + over * (k === 1 || k === L - 1 ? 0.5 : 0.2 + seed(id, 70 + k) * 0.95) * f,
+              ])
+              .reverse();
+        const run = (p) =>
+            p
+              .slice(1)
+              .map(([x, y], i) => {
+                const [a, b] = p[i],
+                  q = (a + x) / 2,
+                  e = i === 0 || i === p.length - 2;
+                return e
+                  ? i === 0
+                    ? `Q${N2(a)},${N2(y)} ${N2(x)},${N2(y)}`
+                    : `Q${N2(x)},${N2(b)} ${N2(x)},${N2(y)}`
+                  : `C${N2(q)},${N2(b)} ${N2(q)},${N2(y)} ${N2(x)},${N2(y)}`;
+              })
+              .join(" "),
+          H = CE + over * 1.3,
+          at = (f, c) => `<path d="M0,${CE} ${run(hi)} ${run(lo(f))} Z" fill="${c}"/>`;
+        return uri(`0 0 ${N2(qw)} ${N2(H)}`, at(1, "#b9cdf2") + at(0.55, "#fbfdff"));
+      });
     };
   const FL = PH ? 420 : 640,
     flakes = (id, n, lo, hi, al) =>
@@ -718,8 +739,8 @@ export function illustrations(PH) {
           }).join(""),
         ),
       );
-  const backdrop = (kind, W, HH) => {
-    if (kind.startsWith("n")) return night(kind, W, HH);
+  const backdrop = (kind, W, HH, raw = false) => {
+    if (kind.startsWith("n")) return night(kind, W, HH, raw);
     const S = PH ? 0.62 : 1,
       R = (a, b) => seed("bd" + kind + a, b),
       n = Math.ceil(HH / (PH ? 300 : 360)),
@@ -896,7 +917,7 @@ export function illustrations(PH) {
       for (const [x, y, z] of hero) o += G(x, y, 0, z, wood(5));
     }
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}${kind === "wood" ? woodDefs : ""}</defs>${o}</svg>`;
-    return `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
+    return raw ? svg : `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
   };
   // Small cutouts of the same illustrations for the palette transition.
   const motifs = {
@@ -930,12 +951,15 @@ export function illustrations(PH) {
         uri("-60 -60 120 120", (kind === "wood" ? `<defs>${woodDefs}</defs>` : "") + motifs[kind]()),
       );
     },
-    background(accent, dark, height) {
+    background(accent, dark, height, raw = false) {
       const kind = (scenes[accent] ?? scenes.blue)[Number(dark)];
-      return backdrop(kind, PH ? 390 : 1280, height);
+      return backdrop(kind, PH ? 390 : 1280, height, raw);
     },
     cats: catSpots,
     cap,
     flakes,
+    clear() {
+      cache.clear();
+    },
   };
 }
