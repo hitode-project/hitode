@@ -57,11 +57,17 @@ pub(super) fn refresh_hot_id(env: &Env<'_>, device_id: Id) {
 }
 
 pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
-    let old = match com(env).get_identity_mut(&mut env.sys.objects, device) {
-        Some(Payload::Device(d)) => d.render_target.take(),
-        _ => None,
+    let (old, secondary) = match com(env).get_identity_mut(&mut env.sys.objects, device) {
+        Some(Payload::Device(d)) => (
+            d.render_target.take(),
+            std::mem::take(&mut d.secondary_render_targets),
+        ),
+        _ => (None, [None; 3]),
     };
     release_binding(env, old);
+    for binding in secondary {
+        release_binding(env, binding);
+    }
     refresh_hot_id(env, device);
 }
 
@@ -188,8 +194,49 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     let Some(d) = device(env, this.addr()) else {
         return INVALID;
     };
-    if index != 0 || surface.is_null() {
+    if index >= 4 || (index == 0 && surface.is_null()) {
         return INVALID;
+    }
+    if (1..=3).contains(&index) {
+        let slot = (index - 1) as usize;
+        let old = d.secondary_render_targets[slot];
+        let device_id = com(env)
+            .identity::<Payload>(&env.sys.objects, this.addr())
+            .unwrap();
+        let new = if surface.is_null() {
+            None
+        } else {
+            let Some(r) = resources::resource(env, surface.addr()) else {
+                return INVALID;
+            };
+            if r.kind != Kind::Surface
+                || r.device != device_id
+                || r.desc.Usage & 1 == 0
+                || r.desc.Pool != 0
+            {
+                return INVALID;
+            }
+            Some(
+                com(env)
+                    .identity::<Payload>(&env.sys.objects, surface.addr())
+                    .unwrap(),
+            )
+        };
+        if old != new {
+            if let Some(new_id) = new {
+                let owner = resources::binding_owner(env, new_id);
+                if !com(env).retain_internal(&mut env.sys.objects, owner) {
+                    return OUT_OF_MEMORY;
+                }
+            }
+            if let Some(Payload::Device(d)) =
+                com(env).get_identity_mut(&mut env.sys.objects, device_id)
+            {
+                d.secondary_render_targets[slot] = new;
+            }
+            release_binding(env, old);
+        }
+        return 0;
     }
     let old = d.render_target;
     let device_id = com(env)
@@ -237,12 +284,22 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
 
 #[win32(d3d9,name="IDirect3DDevice9::GetRenderTarget",level=implement)]
 pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: GuestPtr<u32>) -> u32 {
-    if output.write(env.cpu, 0).is_err() || index != 0 {
+    if output.write(env.cpu, 0).is_err() || index >= 4 {
         return INVALID;
     }
-    let id = match current(env, this.addr()) {
-        Ok(id) => id,
-        Err(error) => return error,
+    let id = if index == 0 {
+        match current(env, this.addr()) {
+            Ok(id) => id,
+            Err(error) => return error,
+        }
+    } else {
+        let Some(d) = device(env, this.addr()) else {
+            return INVALID;
+        };
+        match d.secondary_render_targets[(index - 1) as usize] {
+            Some(id) => id,
+            None => return 0x88760866, // D3DERR_NOTFOUND
+        }
     };
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return INVALID;

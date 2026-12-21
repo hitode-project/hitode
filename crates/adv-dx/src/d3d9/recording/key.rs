@@ -138,6 +138,10 @@ pub(super) struct Bindings {
     pub(super) samples: SmallVec<[Content; 4]>,
 }
 
+pub(in crate::d3d9) fn color_output(env: &Env<'_>, id: Id) -> Content {
+    content(env, id, None, 0)
+}
+
 pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 3] {
     let depth = d.depth_stencil.map(|id| ResourceIdentity::resolve(env, id));
     [
