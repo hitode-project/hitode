@@ -566,6 +566,7 @@ pub(super) struct Batch {
     pub backwards: bool,
     pub alias: Vec<(usize, usize, bool)>,
     pub frame: Vec<Frame>,
+    pub alignments: Vec<Affine>,
     pub crossings: Vec<Stream>,
     pub prefix_charge: u64,
     pub recovery: Vec<(Value, Affine)>,
@@ -683,10 +684,23 @@ impl Batch {
             recovery.push((param, value));
         }
         let mut frame = Vec::new();
+        let mut alignments = Vec::new();
         let mut crossings = Vec::new();
         for block in &loop_.blocks {
             for &(_, op) in &func.blocks[block.0 as usize].insts {
                 match op {
+                    Op::Aligned { addr, .. } => {
+                        // MOVDQA checks the same low bits on every iteration.
+                        let mut addr = defs.affine(addr);
+                        let iv = loop_.ivs.iter().find(|iv| iv.base == addr.base)?;
+                        if iv.stride % 16 != 0 {
+                            return None;
+                        }
+                        addr.offset &= 15;
+                        if !alignments.contains(&addr) {
+                            alignments.push(addr);
+                        }
+                    }
                     Op::FrameDisjoint { base, lo, hi, .. } => {
                         if !defs.invariant(&loop_.blocks, base) {
                             return None;
@@ -735,6 +749,7 @@ impl Batch {
             backwards,
             alias,
             frame,
+            alignments,
             crossings,
             prefix_charge,
             recovery,

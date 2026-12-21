@@ -196,6 +196,11 @@ impl Emitter<'_> {
         self.batch_trip(batch.loop_.trip, lanes, scalar);
         self.batch_minimum(price, scalar);
 
+        for &addr in &batch.alignments {
+            self.batch_address(addr, T, U);
+            self.asm.emit(and_imm(W, T, T, 15));
+            self.asm.cbz(W, true, T, scalar);
+        }
         if self.row_budget.is_none() {
             for &span in &batch.spans {
                 self.batch_range(span, batch.backwards, pages, scalar, batch.loop_.eip);

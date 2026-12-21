@@ -1619,6 +1619,12 @@ pub const fn vld_interleaved_post(channels: u32, arr: Arr, rt: VReg, rn: Reg) ->
     vld_interleaved(channels, arr, rt, rn) | 0x009F_0000
 }
 
+/// `ld1/st1 {vt.16b, ..., vt+3.16b}, [rn], #64`: four consecutive vectors.
+pub const fn vtransfer_four_post(write: bool, rt: VReg, rn: Reg) -> u32 {
+    let base = if write { 0x4C9F_2000 } else { 0x4CDF_2000 };
+    base | rn.number() << 5 | rt.number()
+}
+
 /// `ld1r {vt.<arr>}, [rn]`: load one element and replicate to every lane.
 pub const fn vld1r(arr: Arr, rt: VReg, rn: Reg) -> u32 {
     0x0D40_C000 | arr.q() | arr.log2() << 10 | rn.number() << 5 | rt.number()
@@ -2473,6 +2479,14 @@ mod tests {
             (
                 vld_interleaved_post(4, Arr::B16, v(0), r(16)),
                 "ld4 { v0.16b, v1.16b, v2.16b, v3.16b }, [x16], #64",
+            ),
+            (
+                vtransfer_four_post(false, v(16), r(0)),
+                "ld1 { v16.16b, v17.16b, v18.16b, v19.16b }, [x0], #64",
+            ),
+            (
+                vtransfer_four_post(true, v(20), r(1)),
+                "st1 { v20.16b, v21.16b, v22.16b, v23.16b }, [x1], #64",
             ),
             (vld1r(Arr::S4, v(0), r(16)), "ld1r { v0.4s }, [x16]"),
             (vld1r(Arr::D2, v(1), r(17)), "ld1r { v1.2d }, [x17]"),

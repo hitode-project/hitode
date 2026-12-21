@@ -404,7 +404,10 @@ impl LoopKernel for Vector {
         }
         for group in &groups {
             let s = group[0].1;
-            if group.len() > 4
+            // Full vectors use the twelve allocator slots directly. Narrower
+            // columns need an interleaved transfer, which takes at most four.
+            let limit = if s.width == 16 { 12 } else { 4 };
+            if group.len() > limit
                 || s.stride != 0
                     && s.stride.unsigned_abs() != group.len() as u32 * u32::from(s.width)
             {
@@ -446,9 +449,9 @@ impl LoopKernel for Vector {
         } else if width >= 8 {
             if !paths.selects.is_empty()
                 || !matches!(width, 8 | 16)
-                || groups.iter().any(|g| {
-                    g[0].1.stride != 0 && (g[0].1.width != width || width == 16 && g.len() != 1)
-                })
+                || groups
+                    .iter()
+                    .any(|g| g[0].1.stride != 0 && g[0].1.width != width)
             {
                 return None;
             }
@@ -636,6 +639,7 @@ impl<'a> Values<'a> {
                     | Op::Load { .. }
                     | Op::Store { .. }
                     | Op::PageCross { .. }
+                    | Op::Aligned { .. }
                     | Op::FrameDisjoint { .. }
                     | Op::Validate
                     | Op::FpValidate { .. }
@@ -2568,6 +2572,36 @@ impl Builder<'_> {
     }
 
     fn allocate(&self) -> Option<AllocatedCode> {
+        // For a plain forward copy the checked pointers advance in lockstep
+        // with the IVs. Keep them in batch scratch registers across strips.
+        if self.shape == Shape::Packed(16)
+            && let [load, store] = self.insts.as_slice()
+            && let (OpCode::Load(src), OpCode::Store(dst)) = (&load.op, &store.op)
+            && load.outputs == store.inputs
+            && src.count.is_multiple_of(4)
+            && src.stream.stride > 0
+            && dst.stream.stride > 0
+        {
+            use crate::translate::lower::{X0, X1};
+            let mut preheader = Vec::new();
+            let mut body = Vec::new();
+            for (stream, ptr) in [(src.stream, X0), (dst.stream, X1)] {
+                preheader.push(Step::Address(stream, mov(Size::X, ptr, ADDRESS)));
+                for i in (0..src.count).step_by(4) {
+                    body.push(Step::Word(vtransfer_four_post(
+                        stream.write(),
+                        VReg::new(16 + i as u8),
+                        ptr,
+                    )));
+                }
+            }
+            return Some(AllocatedCode {
+                preheader,
+                body,
+                unroll2: None,
+                epilogue: Vec::new(),
+            });
+        }
         let max_hoist = self
             .insts
             .iter()
@@ -2615,6 +2649,27 @@ impl Builder<'_> {
             emit_addr(code, vldr(size, dst, ADDRESS, 0));
             if s.width < 16 {
                 code.push(Step::Word(vdup_lane(arr, dst, dst, 0)));
+            }
+            return;
+        }
+        // Adjacent full vectors are already packed. Use the allocated registers
+        // directly, without interleaving lanes or moving through temporaries.
+        if self.shape == Shape::Packed(16) && regs.len() > 1 {
+            let pair = if write { stp_v } else { ldp_v };
+            for (i, chunk) in regs.chunks(2).enumerate() {
+                let offset = (i * 32) as i32;
+                let word = if let &[a, b] = chunk {
+                    pair(VSize::Q, Index::Offset, a, b, ADDRESS, offset)
+                } else if write {
+                    vstr(VMem::Q, chunk[0], ADDRESS, offset as u32)
+                } else {
+                    vldr(VMem::Q, chunk[0], ADDRESS, offset as u32)
+                };
+                if i == 0 {
+                    emit_addr(code, word);
+                } else {
+                    code.push(Step::Word(word));
+                }
             }
             return;
         }

@@ -2311,6 +2311,38 @@ fn vector_data(seed: u64) -> Vec<u8> {
     (0..4096).map(|_| rng.next() as u8).collect()
 }
 
+// spec: A64-OPT-10, A64-OPT-6
+#[test]
+fn adjacent_vector_transfers_preserve_overlap_alignment_and_tail_state() {
+    let image = Image::loop_body(|a, head, _| {
+        for i in 0..4 {
+            a.movdqa(xmm1, xmmword_ptr(esi + i * 32)).unwrap();
+            a.movdqa(xmm2, xmmword_ptr(esi + i * 32 + 16)).unwrap();
+            a.movdqa(xmmword_ptr(edi + i * 32), xmm1).unwrap();
+            a.movdqa(xmmword_ptr(edi + i * 32 + 16), xmm2).unwrap();
+        }
+        a.lea(esi, dword_ptr(esi + 128)).unwrap();
+        a.lea(edi, dword_ptr(edi + 128)).unwrap();
+        latch(a, head);
+    });
+    for dst in [OUTPUT, DATA + 16, OUTPUT + 1] {
+        let mut cpu = initial(29);
+        cpu.regs[7] = dst;
+        let mut trial = Trial::new(&image, &cpu, "adjacent vectors", &[], |m| {
+            m.write(DATA, &vector_data(317)).unwrap();
+        });
+        vector_install(&mut trial, cpu, 2);
+        if dst == OUTPUT + 1 {
+            let outcome = trial.live.run(trial.stop, 4096).unwrap();
+            assert!(matches!(outcome, RunOutcome::Trap { vector: 13, .. }));
+            assert_eq!(outcome, trial.reference.run(trial.stop, 4096).unwrap());
+            trial.same_state();
+        } else {
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+        }
+    }
+}
+
 // spec: A64-OPT-6, A64-FLAG-3
 #[test]
 fn resident_head_load_fault_keeps_arrival_flags() {
