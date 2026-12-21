@@ -658,6 +658,11 @@ pub(crate) fn output_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
             filter::VIDEO_SUBTYPES
                 .iter()
                 .map(|&sub| MediaType::video_rgb(sub, width, height, frame))
+                .chain(
+                    width
+                        .is_multiple_of(2)
+                        .then(|| MediaType::video_uyvy(width, height, frame)),
+                )
                 .collect()
         }
         CodecFormat::Audio { rate, channels, .. } => {

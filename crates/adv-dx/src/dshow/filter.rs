@@ -1051,7 +1051,21 @@ fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Outcome> {
             if a1 == 0 {
                 return r(E_POINTER);
             }
-            let types = offered_types(env, pin);
+            let mut types = offered_types(env, pin);
+            if let Some(connected) = env
+                .ext
+                .get::<State>()
+                .pins
+                .get(&pin)
+                .and_then(|p| (p.peer != 0).then(|| p.mt.clone()).flatten())
+            {
+                types.retain(|t| {
+                    t.sub != connected.sub
+                        || t.format_type != connected.format_type
+                        || t.format != connected.format
+                });
+                types.insert(0, connected);
+            }
             match super::create(
                 env,
                 &[Face::EnumMediaTypes],
@@ -1747,6 +1761,11 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
     VIDEO_SUBTYPES
         .iter()
         .map(|&sub| MediaType::video_rgb(sub, width, height, frame))
+        .chain(
+            width
+                .is_multiple_of(2)
+                .then(|| MediaType::video_uyvy(width, height, frame)),
+        )
         .collect()
 }
 
@@ -2182,6 +2201,7 @@ fn describe(mt: &MediaType) -> String {
         s if s == MEDIASUBTYPE_RGB24 => "RGB24",
         s if s == MEDIASUBTYPE_RGB565 => "RGB565",
         s if s == MEDIASUBTYPE_RGB555 => "RGB555",
+        s if s == MEDIASUBTYPE_UYVY => "UYVY",
         s if s == MEDIASUBTYPE_PCM => "PCM",
         _ => "other",
     };

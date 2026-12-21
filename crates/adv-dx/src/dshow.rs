@@ -192,6 +192,7 @@ pub(crate) const MEDIASUBTYPE_RGB565: Iid = amovie(0xe436_eb7b);
 pub(crate) const MEDIASUBTYPE_RGB555: Iid = amovie(0xe436_eb7c);
 pub(crate) const MEDIASUBTYPE_RGB24: Iid = amovie(0xe436_eb7d);
 pub(crate) const MEDIASUBTYPE_RGB32: Iid = amovie(0xe436_eb7e);
+pub(crate) const MEDIASUBTYPE_UYVY: Iid = fourcc_type(u32::from_le_bytes(*b"UYVY"));
 pub(crate) const MEDIASUBTYPE_PCM: Iid = fourcc_type(0x0000_0001);
 pub(crate) const FORMAT_VIDEOINFO: Iid = guid(
     0x0558_9f80,
@@ -1180,6 +1181,33 @@ impl MediaType {
         Self {
             major: MEDIATYPE_VIDEO,
             sub,
+            fixed_size: true,
+            temporal: false,
+            sample_size: image,
+            format_type: FORMAT_VIDEOINFO,
+            format,
+        }
+    }
+
+    pub fn video_uyvy(width: u32, height: u32, frame_100ns: i64) -> Self {
+        let compression = u32::from_le_bytes(*b"UYVY");
+        let stride = (width * 2 + 3) & !3;
+        let image = stride * height;
+        let mut format = vec![0u8; 88];
+        let bit_rate = (u64::from(image) * 8 * 10_000_000 / frame_100ns.max(1) as u64) as u32;
+        format[32..36].copy_from_slice(&bit_rate.to_le_bytes());
+        format[40..48].copy_from_slice(&frame_100ns.to_le_bytes());
+        let header = &mut format[48..88];
+        header[0..4].copy_from_slice(&40u32.to_le_bytes());
+        header[4..8].copy_from_slice(&width.to_le_bytes());
+        header[8..12].copy_from_slice(&height.to_le_bytes());
+        header[12..14].copy_from_slice(&1u16.to_le_bytes());
+        header[14..16].copy_from_slice(&16u16.to_le_bytes());
+        header[16..20].copy_from_slice(&compression.to_le_bytes());
+        header[20..24].copy_from_slice(&image.to_le_bytes());
+        Self {
+            major: MEDIATYPE_VIDEO,
+            sub: MEDIASUBTYPE_UYVY,
             fixed_size: true,
             temporal: false,
             sample_size: image,

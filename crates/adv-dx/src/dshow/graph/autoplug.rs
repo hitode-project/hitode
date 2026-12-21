@@ -508,6 +508,26 @@ fn through_sink(
     )
 }
 
+/// After connecting `source` directly to `middle` on `filter`, render any free
+/// output pins of `filter` (such as a `SampleGrabber` inserted by the app).
+pub(super) fn onward_render(
+    env: &mut Env<'_>,
+    graph: u32,
+    source: u32,
+    filter: u32,
+    middle: u32,
+    existing: bool,
+    then: Hr,
+) -> Outcome {
+    let plug = Plug {
+        graph,
+        sink: 0,
+        existing,
+        members_only: false,
+    };
+    onward(env, plug, source, filter, middle, 0, then)
+}
+
 fn onward(
     env: &mut Env<'_>,
     plug: Plug,
@@ -652,7 +672,18 @@ fn mapped(env: &mut Env<'_>, plug: Plug, source: u32, depth: u32, then: Hr) -> O
                 return then(env, VFW_E_CANNOT_CONNECT);
             }
             let finish: Hr = Box::new(move |env, hr| {
-                guest_call(env, mapper, 2, vec![], move |env, _| then(env, hr))
+                guest_call(env, mapper, 2, vec![], move |env, _| {
+                    if failed(hr) && plug.sink == 0 && filter::host_pin(env, source).is_none() {
+                        return super::render::guest_video(
+                            env,
+                            plug.graph,
+                            source,
+                            plug.existing,
+                            then,
+                        );
+                    }
+                    then(env, hr)
+                })
             });
             media_types(
                 env,

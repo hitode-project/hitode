@@ -461,13 +461,15 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
         24 => MEDIASUBTYPE_RGB24,
         16 if mt.sub == MEDIASUBTYPE_RGB565 => MEDIASUBTYPE_RGB565,
         16 if mt.sub == MEDIASUBTYPE_RGB555 => MEDIASUBTYPE_RGB555,
+        16 if mt.sub == crate::dshow::MEDIASUBTYPE_UYVY => crate::dshow::MEDIASUBTYPE_UYVY,
         _ => return None,
     };
+    let top_down = raw_height < 0 || sub == crate::dshow::MEDIASUBTYPE_UYVY;
     Some(PixelFormat {
         sub,
         width: width as u32,
         height,
-        top_down: raw_height < 0,
+        top_down,
         frame_100ns,
     })
 }
@@ -482,6 +484,7 @@ pub(crate) fn accepts_input(mt: &MediaType) -> bool {
             MEDIASUBTYPE_RGB24,
             MEDIASUBTYPE_RGB565,
             MEDIASUBTYPE_RGB555,
+            crate::dshow::MEDIASUBTYPE_UYVY,
         ]
         .contains(&mt.sub)
 }
@@ -1960,6 +1963,28 @@ fn to_bgra_into(src: &[u8], fmt: PixelFormat, dst: &mut Vec<u8>) -> Result<(), u
                 d[1] = s[1];
                 d[2] = s[2];
                 d[3] = 0xff;
+            }
+        } else if fmt.sub == crate::dshow::MEDIASUBTYPE_UYVY {
+            for (s, d) in srow
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(drow.as_chunks_mut::<8>().0.iter_mut())
+            {
+                let u = i32::from(s[0]) - 128;
+                let y0 = (i32::from(s[1]) - 16).max(0);
+                let v = i32::from(s[2]) - 128;
+                let y1 = (i32::from(s[3]) - 16).max(0);
+                let r_off = 409 * v + 128;
+                let g_off = -100 * u - 208 * v + 128;
+                let b_off = 516 * u + 128;
+                for (i, yv) in [y0, y1].into_iter().enumerate() {
+                    let c = 298 * yv;
+                    d[i * 4] = ((c + b_off) >> 8).clamp(0, 255) as u8;
+                    d[i * 4 + 1] = ((c + g_off) >> 8).clamp(0, 255) as u8;
+                    d[i * 4 + 2] = ((c + r_off) >> 8).clamp(0, 255) as u8;
+                    d[i * 4 + 3] = 0xff;
+                }
             }
         } else if fmt.sub == MEDIASUBTYPE_RGB565 {
             for (s, d) in srow

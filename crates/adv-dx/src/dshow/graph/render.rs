@@ -599,13 +599,23 @@ fn next_filter(
         if hr != S_OK || enumerator == 0 {
             return next_filter(env, out, filters, scratch, existing_only, then);
         }
-        next_pin(env, out, filters, enumerator, scratch, existing_only, then)
+        next_pin(
+            env,
+            out,
+            filter,
+            filters,
+            enumerator,
+            scratch,
+            existing_only,
+            then,
+        )
     })
 }
 
 fn next_pin(
     env: &mut Env<'_>,
     out: u32,
+    filter: u32,
     filters: VecDeque<u32>,
     enumerator: u32,
     scratch: u32,
@@ -628,7 +638,16 @@ fn next_pin(
             guest_call(env, pin, 9, vec![scratch + 8], move |env, hr| {
                 if hr != S_OK || env.cpu.read_u32(scratch + 8).unwrap_or(OUTPUT) != INPUT {
                     return guest_call(env, pin, 2, vec![], move |env, _| {
-                        next_pin(env, out, filters, enumerator, scratch, existing_only, then)
+                        next_pin(
+                            env,
+                            out,
+                            filter,
+                            filters,
+                            enumerator,
+                            scratch,
+                            existing_only,
+                            then,
+                        )
                     });
                 }
                 let _ = env.cpu.write_u32(scratch + 12, 0);
@@ -640,6 +659,7 @@ fn next_pin(
                                 next_pin(
                                     env,
                                     out,
+                                    filter,
                                     filters,
                                     enumerator,
                                     scratch,
@@ -651,27 +671,63 @@ fn next_pin(
                     }
                     if hr != VFW_E_NOT_CONNECTED {
                         return guest_call(env, pin, 2, vec![], move |env, _| {
-                            next_pin(env, out, filters, enumerator, scratch, existing_only, then)
+                            next_pin(
+                                env,
+                                out,
+                                filter,
+                                filters,
+                                enumerator,
+                                scratch,
+                                existing_only,
+                                then,
+                            )
                         });
                     }
                     guest_call(env, out, 3, vec![pin, 0], move |env, hr| {
-                        guest_call(env, pin, 2, vec![], move |env, _| {
-                            if hr != S_OK {
-                                return next_pin(
+                        if hr != S_OK {
+                            return guest_call(env, pin, 2, vec![], move |env, _| {
+                                next_pin(
                                     env,
                                     out,
+                                    filter,
                                     filters,
                                     enumerator,
                                     scratch,
                                     existing_only,
                                     then,
-                                );
-                            }
-                            guest_call(env, enumerator, 2, vec![], move |env, _| {
-                                free(env, scratch);
-                                then(env, vec![S_OK])
-                            })
-                        })
+                                )
+                            });
+                        }
+                        let owner = state(env).pins[&out].filter;
+                        let graph = state(env).filters[&owner].graph;
+                        super::autoplug::onward_render(
+                            env,
+                            graph,
+                            out,
+                            filter,
+                            pin,
+                            existing_only,
+                            Box::new(move |env, onward_hr| {
+                                guest_call(env, pin, 2, vec![], move |env, _| {
+                                    if onward_hr & 0x8000_0000 != 0 {
+                                        return next_pin(
+                                            env,
+                                            out,
+                                            filter,
+                                            filters,
+                                            enumerator,
+                                            scratch,
+                                            existing_only,
+                                            then,
+                                        );
+                                    }
+                                    guest_call(env, enumerator, 2, vec![], move |env, _| {
+                                        free(env, scratch);
+                                        then(env, vec![onward_hr])
+                                    })
+                                })
+                            }),
+                        )
                     })
                 })
             })
@@ -681,6 +737,57 @@ fn next_pin(
 
 #[cfg(test)]
 mod guest_tests;
+/// Connect a guest output pin (such as a `SampleGrabber` inserted by the app)
+/// to the graph's host `VideoRenderer`, creating one when permitted.
+pub(super) fn guest_video(
+    env: &mut Env<'_>,
+    graph: u32,
+    out: u32,
+    existing_only: bool,
+    then: Box<dyn FnOnce(&mut Env<'_>, u32) -> Outcome>,
+) -> Outcome {
+    let existing = available_renderer(env, graph, Role::VideoRenderer);
+    if existing_only && existing.is_none() {
+        return then(env, VFW_E_RENDERER_NOT_FOUND);
+    }
+    if env.ext.try_get::<VideoProvider>().is_none() {
+        return then(env, VFW_E_CANNOT_RENDER);
+    }
+    let created = existing.is_none();
+    let renderer = match existing {
+        Some(renderer) => renderer,
+        None => match member(
+            env,
+            graph,
+            Role::VideoRenderer,
+            CLSID_VIDEO_RENDER,
+            "Video Renderer",
+        ) {
+            Ok(renderer) => renderer,
+            Err(hr) => return then(env, hr),
+        },
+    };
+    let input_pin = endpoint(env, renderer, INPUT);
+    let input_face = state(env).pins[&input_pin].faces[0];
+    let outcome = filter::connect(env, out, input_face, 0);
+    after(
+        env,
+        outcome,
+        Box::new(move |env, results| {
+            let hr = results[0];
+            if hr & 0x8000_0000 != 0 && created {
+                let entry = g(env, graph);
+                if let Some(index) = entry.members.iter().position(|m| m.host == Some(renderer)) {
+                    entry.leave(index);
+                }
+                state(env).filters.get_mut(&renderer).unwrap().graph = 0;
+                release(env, renderer);
+            }
+            then(env, hr)
+        }),
+    )
+}
+
 fn system_video(env: &mut Env<'_>, graph: u32, out: u32, existing_only: bool) -> u32 {
     let existing = available_renderer(env, graph, Role::VideoRenderer);
     if existing_only && existing.is_none() {

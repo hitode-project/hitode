@@ -479,6 +479,53 @@ pub(crate) fn write_rgb(
     ok
 }
 
+/// Convert retained decoder planes directly into a top-down packed UYVY422 buffer,
+/// reusing the thread-local `SwsContext`.
+pub(crate) fn write_uyvy(
+    source: &frame::Video,
+    color: YuvColor,
+    stride: usize,
+    out: &mut [u8],
+) -> bool {
+    let (width, height) = (source.width(), source.height());
+    let min_stride = (width as usize).saturating_mul(2);
+    if width == 0
+        || height == 0
+        || !width.is_multiple_of(2)
+        || stride < min_stride
+        || out.len() < stride * height as usize
+    {
+        return false;
+    }
+    with_scaler(
+        source.format(),
+        Pixel::UYVY422,
+        width,
+        height,
+        color,
+        |scaler| unsafe {
+            let src = &*source.as_ptr();
+            let mut dst = [
+                out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ];
+            let strides = [stride as i32, 0, 0, 0];
+            ff::ffi::sws_scale(
+                scaler.as_mut_ptr(),
+                src.data.as_ptr().cast(),
+                src.linesize.as_ptr(),
+                0,
+                height as i32,
+                dst.as_mut_ptr(),
+                strides.as_ptr(),
+            ) == height as i32
+        },
+    )
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

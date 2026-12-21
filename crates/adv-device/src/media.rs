@@ -172,6 +172,26 @@ impl VideoFrame {
         }
     }
 
+    /// Convert directly from decoded YUV planes into a top-down packed UYVY422 buffer.
+    /// Returns `false` when no native YUV planes are retained and callers should fall back.
+    pub fn write_uyvy(&self, stride: usize, out: &mut [u8]) -> bool {
+        #[cfg(all(feature = "gpu", feature = "media"))]
+        {
+            if let Some(picture) = &self.picture {
+                return picture.write_uyvy(stride, out);
+            }
+            if let Some(cpu) = &self.cpu {
+                return planes::write_uyvy(&cpu.frame, cpu.color, stride, out);
+            }
+            false
+        }
+        #[cfg(not(all(feature = "gpu", feature = "media")))]
+        {
+            let _ = (stride, out);
+            false
+        }
+    }
+
     pub fn into_surface(self) -> crate::surface::VideoFrame {
         #[cfg(not(feature = "gpu"))]
         {

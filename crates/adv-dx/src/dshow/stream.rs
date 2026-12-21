@@ -1299,6 +1299,24 @@ fn convert_rgb<'a>(
     if width != frame.width || height.unsigned_abs() != frame.height {
         return None;
     }
+    if mt.sub == MEDIASUBTYPE_UYVY {
+        if bits != 16 || !width.is_multiple_of(2) {
+            return None;
+        }
+        let row_bytes = width as usize * 2;
+        let stride = (row_bytes + 3) & !3;
+        let total = stride * frame.height as usize;
+        let out = buffer(total)?;
+        if !frame.write_uyvy(stride, out) {
+            return None;
+        }
+        if stride > row_bytes {
+            for row in out.chunks_mut(stride) {
+                row[row_bytes..].fill(0);
+            }
+        }
+        return Some(total);
+    }
     let format = match bits {
         32 => RgbFormat::Bgrx,
         24 => RgbFormat::Bgr24,
@@ -1343,6 +1361,39 @@ pub(crate) fn convert_bgra_into(
     );
     if w < width as usize || h < rows as usize || stride > w * bytes_per {
         out.fill(0);
+    }
+    if mt.sub == MEDIASUBTYPE_UYVY {
+        let stride = ((width as usize * 2) + 3) & !3;
+        let total = stride * rows as usize;
+        out.resize(total, 0);
+        out.fill(0);
+        let (w, h) = (
+            (width.min(frame_width) & !1) as usize,
+            rows.min(frame_height) as usize,
+        );
+        for y in 0..h {
+            let src = &bgra[y * frame_width as usize * 4..];
+            let dst = &mut out[y * stride..];
+            for x in (0..w).step_by(2) {
+                let (b0, g0, r0) = (
+                    i32::from(src[x * 4]),
+                    i32::from(src[x * 4 + 1]),
+                    i32::from(src[x * 4 + 2]),
+                );
+                let (b1, g1, r1) = (
+                    i32::from(src[(x + 1) * 4]),
+                    i32::from(src[(x + 1) * 4 + 1]),
+                    i32::from(src[(x + 1) * 4 + 2]),
+                );
+                let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                let (r, g, b) = ((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2);
+                let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                dst[x * 2..x * 2 + 4].copy_from_slice(&[u, y0, v, y1]);
+            }
+        }
+        return;
     }
     let rgb565 = mt.sub == MEDIASUBTYPE_RGB565;
     for y in 0..h {
