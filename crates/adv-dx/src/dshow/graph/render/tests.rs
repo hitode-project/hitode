@@ -725,8 +725,19 @@ fn reused_multi_input_vmr_failure_preserves_existing_connections() {
     // Case 1: Input1 connected to host decoder; guest attempt on Input0 fails allocator.
     {
         let (mut m, graph, out) = grabber();
-        let (_, [input0, input1]) = add_two_input_vmr(&mut m, graph);
+        let (vmr, [input0, input1]) = add_two_input_vmr(&mut m, graph);
         connect(&mut env(&mut m), out, input1).unwrap();
+        let v = m
+            .ext
+            .get_mut::<State>()
+            .filters
+            .get_mut(&vmr)
+            .unwrap()
+            .vmr
+            .as_mut()
+            .unwrap();
+        v.mode = 4; // VMRMode_Renderless
+        v.surfaces.push(DATA + 0x700);
         m.ext.get_mut::<Renderer>().fail_allocator = true;
         let result = guest_video(
             &mut env(&mut m),
@@ -739,6 +750,10 @@ fn reused_multi_input_vmr_failure_preserves_existing_connections() {
         let state = m.ext.get::<State>();
         assert_eq!(state.pins[&input0].peer, 0);
         assert_eq!(state.pins[&input1].peer, out);
+        assert_eq!(
+            state.filters[&vmr].vmr.as_ref().unwrap().surfaces,
+            [DATA + 0x700]
+        );
         assert_eq!(state.pins[&out].peer, input1);
         let fake = m.ext.get::<Renderer>();
         assert_eq!(fake.refs[&PINS[0]], 1);
@@ -747,17 +762,23 @@ fn reused_multi_input_vmr_failure_preserves_existing_connections() {
 
     // Case 2: Input1 connected to guest output; host system_video on Input0 fails synchronously.
     {
-        let (mut m, graph, out) = grabber();
+        let (mut m, graph, _) = grabber();
         let (_, [input0, input1]) = add_two_input_vmr(&mut m, graph);
         let input1_face = m.ext.get::<State>().pins[&input1].faces[0];
         let conn = filter::connect(&mut env(&mut m), PINS[0], input1_face, 0);
         assert_eq!(finish(&mut m, conn), S_OK);
-        // Make the host output incompatible so system_video fails without touching Input1.
-        let decoder = m.ext.get::<State>().pins[&out].filter;
-        let state = m.ext.get_mut::<State>();
-        state.filters.get_mut(&decoder).unwrap().role = Role::AudioDecoder;
-        state.pins.get_mut(&out).unwrap().major = MEDIATYPE_AUDIO;
-        let hr = system_video(&mut env(&mut m), graph, out, true);
+        // A decoder without an upstream connection has no formats to offer.
+        let decoder = member(
+            &mut env(&mut m),
+            graph,
+            Role::VideoDecoder,
+            CLSID_MPEG_VIDEO_CODEC,
+            "Unconnected decoder",
+        )
+        .unwrap();
+        let out = endpoint(&env(&mut m), decoder, OUTPUT);
+        let result = pin(&mut env(&mut m), graph, out);
+        let hr = finish(&mut m, result);
         assert_ne!(hr & 0x8000_0000, 0);
         let state = m.ext.get::<State>();
         assert_eq!(state.pins[&input0].peer, 0);

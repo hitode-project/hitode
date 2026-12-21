@@ -382,7 +382,9 @@ Before stopping a guest source that feeds a DMO, wake the host waits and begin f
 
 ### MEDIA-VIDEO-14 Renderless VMR ownership
 
-**Rule**: Renderless VMR MUST retain the guest allocator-presenter and DirectDraw device and allocate surfaces during allocator configuration. Samples MUST populate those surfaces and invoke PrepareSurface followed by PresentImage with their timestamps. Renderless VMR MUST NOT publish frames through the host video provider.
+**Rule**: Renderless VMR MUST retain the guest allocator-presenter and DirectDraw device and allocate RGB32 surfaces during allocator configuration.
+It MUST retain shared surfaces until the last input disconnects and MUST NOT publish frames through the host video provider.
+Samples MUST populate those surfaces and invoke PrepareSurface followed by PresentImage with their timestamps.
 **Verification**: Test
 
 Withdrawn: MEDIA-VIDEO-15
