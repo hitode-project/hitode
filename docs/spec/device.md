@@ -123,6 +123,7 @@ Comparing against the last publication keeps every slot's damage history complet
 
 **Rule**: DirectSound and waveOut MUST share mixing and playback time. Stable PCM views, generations, and retirement acknowledgments MUST prevent reads from retired or reused storage.
 With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and an ended buffer's cursors MUST match.
+An explicit Unlock MUST replace unconsumed staged PCM in the committed range only when the original Lock starts ahead of play and excludes play. Its exclusive end MAY equal play. Both pieces of a wrapped Lock MUST use that same range test.
 A stopped buffer's cursors MUST both hold where it stopped, and Play MUST resume there.
 A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
 DirectShow graph time and WASAPI's IAudioClock MUST follow the heard position: the device position less the output latency, never stepping back. Graph time MUST count from the device position at its start or seek, so video waits out the output latency. Host-rendered graph audio MUST be timed by the device position since that start, a latency ahead of graph time. IAudioClock MUST stay within the frames written.
