@@ -2281,6 +2281,21 @@ pub(super) fn disconnect_owned(env: &mut Env<'_>, pin: u32) -> VecDeque<Call> {
     calls
 }
 
+/// Disconnect one host pin and its connected peer, returning guest releases.
+pub(super) fn disconnect_pair(env: &mut Env<'_>, pin: u32) -> VecDeque<Call> {
+    let mut calls = VecDeque::new();
+    let peer = state(env).pins[&pin].peer;
+    if peer != 0 {
+        if let Some(peer) = host_pin(env, peer) {
+            calls.extend(disconnect_owned(env, peer));
+        } else {
+            calls.push_back(Call(peer, 5, vec![]));
+        }
+    }
+    calls.extend(disconnect_owned(env, pin));
+    calls
+}
+
 /// Graph removal disconnects both ends; individual IPin::Disconnect only owns
 /// its own end. Keep the host filter alive until these guest callbacks finish.
 pub(super) fn disconnect_filter(env: &mut Env<'_>, filter: u32) -> VecDeque<Call> {
@@ -2291,15 +2306,7 @@ pub(super) fn disconnect_filter(env: &mut Env<'_>, filter: u32) -> VecDeque<Call
         .unwrap_or_default();
     let mut calls = VecDeque::new();
     for pin in pins {
-        let peer = state(env).pins[&pin].peer;
-        if peer != 0 {
-            if let Some(peer) = host_pin(env, peer) {
-                calls.extend(disconnect_owned(env, peer));
-            } else {
-                calls.push_back(Call(peer, 5, vec![]));
-            }
-        }
-        calls.extend(disconnect_owned(env, pin));
+        calls.extend(disconnect_pair(env, pin));
     }
     calls
 }

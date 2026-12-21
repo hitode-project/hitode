@@ -25,6 +25,7 @@ const IID_IPROPERTYBAG: Iid = guid(
 pub(super) type Hr = Box<dyn FnOnce(&mut Env<'_>, u32) -> Outcome>;
 type Pins = Box<dyn FnOnce(&mut Env<'_>, Vec<u32>) -> Outcome>;
 type Flag = Box<dyn FnOnce(&mut Env<'_>, bool) -> Outcome>;
+type FlagResult = Box<dyn FnOnce(&mut Env<'_>, Result<bool, u32>) -> Outcome>;
 type Types = Box<dyn FnOnce(&mut Env<'_>, u32, Vec<(Iid, Iid)>) -> Outcome>;
 type Finish = Box<dyn FnOnce(&mut Env<'_>) -> Outcome>;
 /// A COM pointer, or 0.
@@ -488,8 +489,10 @@ fn through_sink(
                 env,
                 middle,
                 Box::new(move |env, busy| {
-                    if busy {
-                        return then(env, E_FAIL);
+                    match busy {
+                        Ok(false) => {}
+                        Ok(true) => return then(env, E_FAIL),
+                        Err(hr) => return then(env, hr),
                     }
                     let outcome = filter::connect(env, source, middle, 0);
                     hr_of(
@@ -555,11 +558,22 @@ fn onward(
                 env,
                 pins.into(),
                 Vec::new(),
-                Box::new(move |env, outputs| {
-                    let count = outputs.len();
+                Box::new(move |env, result| {
                     let finish: Hr = Box::new(move |env, hr| {
                         release_all(env, held, Box::new(move |env| then(env, hr)))
                     });
+                    let outputs = match result {
+                        Ok(outputs) => outputs,
+                        Err(hr) => {
+                            return undo(
+                                env,
+                                source,
+                                middle,
+                                Box::new(move |env, _| finish(env, hr)),
+                            );
+                        }
+                    };
+                    let count = outputs.len();
                     let state = Onward {
                         plug,
                         source,
@@ -635,12 +649,17 @@ fn undo(env: &mut Env<'_>, source: u32, middle: u32, then: Hr) -> Outcome {
 
 /// The free output pins quartz plugs onward from: unconnected, and not
 /// named with a leading '~'.
-fn outputs(env: &mut Env<'_>, mut pins: VecDeque<u32>, mut found: Vec<u32>, then: Pins) -> Outcome {
+fn outputs(
+    env: &mut Env<'_>,
+    mut pins: VecDeque<u32>,
+    mut found: Vec<u32>,
+    then: PinResult,
+) -> Outcome {
     let Some(pin) = pins.pop_front() else {
-        return then(env, found);
+        return then(env, Ok(found));
     };
     let Some(scratch) = alloc(env, 264) else {
-        return outputs(env, pins, found, then);
+        return then(env, Err(E_OUTOFMEMORY));
     };
     let _ = env.cpu.write(scratch, &[0; 264]);
     guest_call(env, pin, 8, vec![scratch], move |env, hr| {
@@ -648,19 +667,23 @@ fn outputs(env: &mut Env<'_>, mut pins: VecDeque<u32>, mut found: Vec<u32>, then
         let dir = env.cpu.read_u32(scratch + 4).unwrap_or(INPUT);
         let first = env.cpu.read_u16(scratch + 8).unwrap_or(0);
         free(env, scratch);
-        let candidate = hr == S_OK && dir == OUTPUT && first != u16::from(b'~');
         let check: Finish = Box::new(move |env| {
-            if !candidate {
+            if hr != S_OK {
+                return then(env, Err(if failed(hr) { hr } else { E_FAIL }));
+            }
+            if dir != OUTPUT || first == u16::from(b'~') {
                 return outputs(env, pins, found, then);
             }
             connected(
                 env,
                 pin,
-                Box::new(move |env, busy| {
-                    if !busy {
+                Box::new(move |env, busy| match busy {
+                    Ok(false) => {
                         found.push(pin);
+                        outputs(env, pins, found, then)
                     }
-                    outputs(env, pins, found, then)
+                    Ok(true) => outputs(env, pins, found, then),
+                    Err(hr) => then(env, Err(hr)),
                 }),
             )
         });
@@ -1122,17 +1145,20 @@ fn direction(env: &mut Env<'_>, pin: u32, then: Direction) -> Outcome {
     })
 }
 
-fn connected(env: &mut Env<'_>, pin: u32, then: Flag) -> Outcome {
+fn connected(env: &mut Env<'_>, pin: u32, then: FlagResult) -> Outcome {
     let Some(scratch) = alloc(env, 4) else {
-        return then(env, false);
+        return then(env, Err(E_OUTOFMEMORY));
     };
     let _ = env.cpu.write_u32(scratch, 0);
     guest_call(env, pin, 6, vec![scratch], move |env, hr| {
         let peer = env.cpu.read_u32(scratch).unwrap_or(0);
         free(env, scratch);
-        if hr != S_OK || peer == 0 {
-            return then(env, false);
+        if hr == VFW_E_NOT_CONNECTED {
+            return then(env, Ok(false));
         }
-        guest_call(env, peer, 2, vec![], move |env, _| then(env, true))
+        if hr != S_OK || peer == 0 {
+            return then(env, Err(if failed(hr) { hr } else { E_POINTER }));
+        }
+        guest_call(env, peer, 2, vec![], move |env, _| then(env, Ok(true)))
     })
 }

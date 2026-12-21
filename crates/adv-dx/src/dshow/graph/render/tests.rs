@@ -29,8 +29,11 @@ struct Renderer {
     grabber: bool,
     fail_enum: bool,
     fail_next: bool,
+    fail_pin_info: bool,
+    fail_connected: bool,
     fail_types: bool,
     fail_allocator: bool,
+    negotiated: Option<MediaType>,
     video_attempts: u32,
     guest_attempts: u32,
 }
@@ -121,7 +124,11 @@ fn callback(env: &mut Env<'_>) -> Outcome {
             r(S_OK)
         }
         6 => {
-            if let Some(&peer) = env.ext.get::<Renderer>().connected.get(&this) {
+            let fake = env.ext.get::<Renderer>();
+            if fake.fail_connected && this == PINS[0] {
+                return r(E_FAIL);
+            }
+            if let Some(&peer) = fake.connected.get(&this) {
                 env.cpu.write_u32(env.arg(1), peer).unwrap();
                 return guest_call(env, peer, 1, vec![], |_, _| Outcome::Return(S_OK));
             }
@@ -130,17 +137,27 @@ fn callback(env: &mut Env<'_>) -> Outcome {
         }
         7 => {
             let mt = MediaType::read(env, env.arg(2)).unwrap();
-            if env.ext.get::<Renderer>().audio {
+            let fake = env.ext.get::<Renderer>();
+            if fake.audio {
                 assert_eq!(mt.major, MEDIATYPE_AUDIO);
                 assert_eq!(mt.sub, MEDIASUBTYPE_PCM);
                 assert_eq!(mt.sample_size, 4);
+            } else if fake.grabber {
+                if mt.major != MEDIATYPE_VIDEO || mt.sub != MEDIASUBTYPE_UYVY {
+                    return r(E_FAIL);
+                }
+                assert_eq!(mt.video_geometry(), Some((4, 2, 16)));
             } else {
                 assert_eq!(mt.major, MEDIATYPE_VIDEO);
                 assert_eq!(mt.sub, MEDIASUBTYPE_RGB32);
                 assert_eq!(mt.video_geometry(), Some((3, 2, 32)));
             }
             let output = env.arg(1);
-            env.ext.get_mut::<Renderer>().connected.insert(this, output);
+            let fake = env.ext.get_mut::<Renderer>();
+            if fake.grabber {
+                fake.negotiated = Some(mt);
+            }
+            fake.connected.insert(this, output);
             r(S_OK)
         }
         8 => {
@@ -163,8 +180,12 @@ fn callback(env: &mut Env<'_>) -> Outcome {
         10 => r(S_OK), // JoinFilterGraph
         11 => {
             // QueryPinInfo
+            let fake = env.ext.get::<Renderer>();
+            if fake.fail_pin_info && this == PINS[0] {
+                return r(E_FAIL);
+            }
             let info = env.arg(1);
-            let dir = if env.ext.get::<Renderer>().grabber && this == PINS[0] {
+            let dir = if fake.grabber && this == PINS[0] {
                 OUTPUT
             } else {
                 INPUT
@@ -185,11 +206,14 @@ fn callback(env: &mut Env<'_>) -> Outcome {
             if state(env).filters[&owner].role != Role::VideoRenderer {
                 return r(E_FAIL);
             }
-            env.ext.get_mut::<Renderer>().video_attempts += 1;
-            let fail = env.ext.get::<Renderer>().fail_allocator;
-            MediaType::video_uyvy(4, 2, 333333)
-                .write(env, DATA)
-                .unwrap();
+            let fake = env.ext.get_mut::<Renderer>();
+            fake.video_attempts += 1;
+            let fail = fake.fail_allocator;
+            let mt = fake
+                .negotiated
+                .clone()
+                .unwrap_or_else(|| MediaType::video_uyvy(4, 2, 333333));
+            mt.write(env, DATA).unwrap();
             guest_call(env, input, 4, vec![this, DATA], move |env, hr| {
                 let format = env.cpu.read_u32(DATA + 68).unwrap();
                 adv_os::com::task_free(env, format);
@@ -206,7 +230,9 @@ fn callback(env: &mut Env<'_>) -> Outcome {
             let mt = if fake.audio {
                 MediaType::audio_pcm(48000, 2)
             } else {
-                MediaType::video_uyvy(4, 2, 333333)
+                fake.negotiated
+                    .clone()
+                    .unwrap_or_else(|| MediaType::video_uyvy(4, 2, 333333))
             };
             let faces = crate::dshow::create(
                 env,
@@ -482,6 +508,14 @@ fn render_ex_connects_an_existing_guest_audio_renderer() {
 fn grabber() -> (Machine<JitCpu>, u32, u32) {
     let (mut m, graph, out) = fixture(false);
     m.ext.get_mut::<Renderer>().grabber = true;
+    let source = m
+        .ext
+        .get_mut::<State>()
+        .filters
+        .values_mut()
+        .find_map(|f| f.source.as_mut())
+        .unwrap();
+    source.info.as_mut().unwrap().video.as_mut().unwrap().width = 4;
     crate::dshow::video::set_video_provider(
         &mut m.ext,
         VideoProvider {
@@ -509,13 +543,23 @@ fn render_continues_from_sample_grabber_to_host_video() {
     let fake = m.ext.get::<Renderer>();
     assert!(fake.guest_attempts > 0);
     assert_eq!(fake.video_attempts, 1);
+    let negotiated = fake.negotiated.as_ref().expect("UYVY negotiated");
+    assert_eq!(negotiated.sub, MEDIASUBTYPE_UYVY);
+    assert_eq!(negotiated.video_geometry(), Some((4, 2, 16)));
     let state = m.ext.get::<State>();
     assert_eq!(state.pins[&out].peer, PINS[1]);
-    assert!(
-        state
-            .pins
-            .values()
-            .any(|p| p.peer == PINS[0] && state.filters[&p.filter].role == Role::VideoRenderer)
+    assert_eq!(
+        state.pins[&out].mt.as_ref().map(|mt| mt.sub),
+        Some(MEDIASUBTYPE_UYVY)
+    );
+    let renderer_pin = state
+        .pins
+        .values()
+        .find(|p| p.peer == PINS[0] && state.filters[&p.filter].role == Role::VideoRenderer)
+        .expect("downstream video renderer connected");
+    assert_eq!(
+        renderer_pin.mt.as_ref().map(|mt| (mt.sub, mt.video_geometry())),
+        Some((MEDIASUBTYPE_UYVY, Some((4, 2, 16))))
     );
 }
 
@@ -593,11 +637,10 @@ fn video_fallback_requires_advertised_video_and_permission_to_create() {
 // spec: MEDIA-GRAPH-3, MEDIA-STREAM-1
 #[test]
 fn connected_video_output_lists_negotiated_type_first() {
-    let (mut m, _, out) = fixture(false);
-    let pin = m.ext.get_mut::<State>().pins.get_mut(&out).unwrap();
-    pin.peer = PINS[1];
-    pin.mt = Some(MediaType::video_uyvy(4, 2, 333333));
-    let face = pin.faces[0];
+    let (mut m, graph, out) = grabber();
+    let render = pin(&mut env(&mut m), graph, out);
+    assert_eq!(finish(&mut m, render), S_OK);
+    let face = m.ext.get::<State>().pins[&out].faces[0];
     let result = guest_call(&mut env(&mut m), face, 12, vec![DATA], |_, hr| {
         Outcome::Return(hr)
     });
@@ -608,5 +651,113 @@ fn connected_video_output_lists_negotiated_type_first() {
         panic!()
     };
     assert_eq!(types[0].sub, MEDIASUBTYPE_UYVY);
+    assert_eq!(types[0].video_geometry(), Some((4, 2, 16)));
     assert_eq!(types[1].sub, MEDIASUBTYPE_RGB32);
+}
+
+// spec: MEDIA-GRAPH-3, MEDIA-GRAPH-6
+#[test]
+fn onward_pin_info_or_connected_failure_rolls_back_and_fails() {
+    for (fail_pin_info, fail_connected) in [(true, false), (false, true)] {
+        let (mut m, graph, out) = fixture(false);
+        let source = m
+            .ext
+            .get_mut::<State>()
+            .filters
+            .values_mut()
+            .find_map(|f| f.source.as_mut())
+            .unwrap();
+        source.info.as_mut().unwrap().video.as_mut().unwrap().width = 4;
+        let fake = m.ext.get_mut::<Renderer>();
+        fake.grabber = true;
+        fake.fail_pin_info = fail_pin_info;
+        fake.fail_connected = fail_connected;
+        let result = pin(&mut env(&mut m), graph, out);
+        assert_eq!(finish(&mut m, result), VFW_E_CANNOT_RENDER);
+        let fake = m.ext.get::<Renderer>();
+        assert!(fake.connected.is_empty());
+        assert_eq!(fake.video_attempts, 0);
+        for p in PINS {
+            assert_eq!(fake.refs[&p], 1);
+        }
+        let state = m.ext.get::<State>();
+        assert_eq!(state.pins[&out].peer, 0);
+        assert!(
+            state
+                .filters
+                .values()
+                .all(|f| f.role != Role::VideoRenderer)
+        );
+    }
+}
+
+fn add_two_input_vmr(m: &mut Machine<JitCpu>, graph: u32) -> (u32, [u32; 2]) {
+    let vmr = activate(
+        m,
+        crate::dshow::vmr::CLSID_VIDEO_MIXING_RENDERER,
+        IID_IBASEFILTER,
+    );
+    m.cpu
+        .write(DATA, &crate::dshow::vmr::IID_IVMRFILTERCONFIG)
+        .unwrap();
+    assert_eq!(
+        crate::dshow::tests::method(m, "IBaseFilter::QueryInterface", &[vmr, DATA, DATA + 16]),
+        S_OK
+    );
+    let config = m.cpu.read_u32(DATA + 16).unwrap();
+    assert_eq!(
+        crate::dshow::tests::method(m, "IVMRFilterConfig::SetNumberOfStreams", &[config, 2]),
+        S_OK
+    );
+    let add = super::super::add_filter(&mut env(m), graph, vmr, 0);
+    assert_eq!(finish(m, add), S_OK);
+    let pins = &m.ext.get::<State>().filters[&vmr].pins;
+    assert_eq!(pins.len(), 2);
+    (vmr, [pins[0], pins[1]])
+}
+
+// spec: MEDIA-GRAPH-4, MEDIA-GRAPH-6
+#[test]
+fn reused_multi_input_vmr_failure_preserves_existing_connections() {
+    // Case 1: Input1 connected to host decoder; guest attempt on Input0 fails allocator.
+    {
+        let (mut m, graph, out) = grabber();
+        let (_, [input0, input1]) = add_two_input_vmr(&mut m, graph);
+        connect(&mut env(&mut m), out, input1).unwrap();
+        m.ext.get_mut::<Renderer>().fail_allocator = true;
+        let result = guest_video(
+            &mut env(&mut m),
+            graph,
+            PINS[0],
+            true,
+            Box::new(|_, hr| Outcome::Return(hr)),
+        );
+        assert_eq!(finish(&mut m, result), E_FAIL);
+        let state = m.ext.get::<State>();
+        assert_eq!(state.pins[&input0].peer, 0);
+        assert_eq!(state.pins[&input1].peer, out);
+        assert_eq!(state.pins[&out].peer, input1);
+        let fake = m.ext.get::<Renderer>();
+        assert_eq!(fake.refs[&PINS[0]], 1);
+        assert_eq!(fake.disconnected, 1);
+    }
+
+    // Case 2: Input1 connected to guest output; host system_video on Input0 fails synchronously.
+    {
+        let (mut m, graph, out) = grabber();
+        let (_, [input0, input1]) = add_two_input_vmr(&mut m, graph);
+        let input1_face = m.ext.get::<State>().pins[&input1].faces[0];
+        let conn = filter::connect(&mut env(&mut m), PINS[0], input1_face, 0);
+        assert_eq!(finish(&mut m, conn), S_OK);
+        // Make the host output incompatible so system_video fails without touching Input1.
+        let decoder = m.ext.get::<State>().pins[&out].filter;
+        let state = m.ext.get_mut::<State>();
+        state.filters.get_mut(&decoder).unwrap().role = Role::AudioDecoder;
+        state.pins.get_mut(&out).unwrap().major = MEDIATYPE_AUDIO;
+        let hr = system_video(&mut env(&mut m), graph, out, true);
+        assert_ne!(hr & 0x8000_0000, 0);
+        let state = m.ext.get::<State>();
+        assert_eq!(state.pins[&input0].peer, 0);
+        assert_eq!(state.pins[&input1].peer, PINS[0]);
+    }
 }

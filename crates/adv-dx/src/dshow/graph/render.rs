@@ -735,7 +735,15 @@ impl VideoRenderer {
             return then(env, hr);
         }
         // ReceiveConnection can succeed before the output refuses the allocator.
-        let calls = filter::disconnect_filter(env, self.filter);
+        // Only tear down the whole filter when this attempt created it; a reused
+        // multi-input renderer may already have other connected inputs.
+        let calls = if self.created {
+            filter::disconnect_filter(env, self.filter)
+        } else if state(env).pins[&self.input].peer != 0 {
+            filter::disconnect_pair(env, self.input)
+        } else {
+            VecDeque::new()
+        };
         chain(
             env,
             calls,
