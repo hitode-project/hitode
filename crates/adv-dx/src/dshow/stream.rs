@@ -1679,6 +1679,20 @@ mod tests {
     const OUTPUT: u32 = 0x500000;
 
     #[test]
+    // spec: MEDIA-VIDEO-7
+    fn bgra_to_uyvy_uses_limited_bt601() {
+        let mt = MediaType::video_uyvy(4, 1, 333_333);
+        let pixels = [
+            0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+        // Black/white share neutral chroma; red/red shares chroma 90/240.
+        assert_eq!(
+            convert_bgra(4, 1, &pixels, &mt),
+            [128, 16, 128, 235, 90, 82, 240, 82]
+        );
+    }
+
+    #[test]
     fn uyvy_fallback_rejects_an_odd_negotiated_width() {
         let mt = MediaType::video_uyvy(3, 1, 333_333);
         let mut out = vec![42; 8];

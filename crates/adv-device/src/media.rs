@@ -172,8 +172,8 @@ impl VideoFrame {
         }
     }
 
-    /// Convert directly from decoded YUV planes into a top-down packed UYVY422 buffer.
-    /// Returns `false` when no native YUV planes are retained and callers should fall back.
+    /// Write top-down, limited-range BT.601 UYVY422 when the retained planes match.
+    /// Otherwise return `false`; the caller can convert via [`Self::bgra`].
     pub fn write_uyvy(&self, stride: usize, out: &mut [u8]) -> bool {
         #[cfg(all(feature = "gpu", feature = "media"))]
         {

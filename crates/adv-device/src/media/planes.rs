@@ -385,7 +385,8 @@ fn with_scaler<R>(
                 software::scaling::Flags::BILINEAR,
             )
             .ok()?;
-            configure(&mut context, color, true);
+            // DirectShow UYVY is studio range; all guest RGB outputs are full range.
+            configure(&mut context, color, destination != Pixel::UYVY422);
             *slot = Some(CachedScaler { key, context });
         }
         Some(run(&mut slot.as_mut().unwrap().context))
@@ -479,8 +480,9 @@ pub(crate) fn write_rgb(
     ok
 }
 
-/// Convert retained decoder planes directly into a top-down packed UYVY422 buffer,
-/// reusing the thread-local `SwsContext`.
+/// Pack BT.601 limited-range decoder planes without an intermediate RGB frame.
+/// Other colorimetry must go through the caller's color-aware BGRA fallback:
+/// a YUV-to-YUV repack need not transform the matrix or range.
 pub(crate) fn write_uyvy(
     source: &frame::Video,
     color: YuvColor,
@@ -489,7 +491,8 @@ pub(crate) fn write_uyvy(
 ) -> bool {
     let (width, height) = (source.width(), source.height());
     let min_stride = (width as usize).saturating_mul(2);
-    if width == 0
+    if color != YuvColor::Bt601Limited
+        || width == 0
         || height == 0
         || !width.is_multiple_of(2)
         || stride < min_stride
@@ -648,6 +651,31 @@ mod tests {
 #[cfg(test)]
 mod conversion_tests {
     use super::*;
+    #[test]
+    // spec: MEDIA-VIDEO-7
+    fn guest_uyvy_repackages_limited_601_only() {
+        let mut source = frame::Video::new(Pixel::YUV420P, 32, 8);
+        let mut out = [0xcd; 32 * 8 * 2];
+        for (y, u, v) in [(16, 128, 128), (235, 128, 128), (82, 90, 240)] {
+            for (plane, value) in [y, u, v].into_iter().enumerate() {
+                source.data_mut(plane).fill(value);
+            }
+            assert!(write_uyvy(&source, YuvColor::Bt601Limited, 64, &mut out));
+            for pair in out.chunks_exact(4) {
+                assert_eq!(pair, [u, y, v, y]);
+            }
+        }
+        for color in [
+            YuvColor::Bt601Full,
+            YuvColor::Bt709Limited,
+            YuvColor::Bt709Full,
+        ] {
+            out.fill(0xcd);
+            assert!(!write_uyvy(&source, color, 64, &mut out));
+            assert!(out.iter().all(|&b| b == 0xcd));
+        }
+    }
+
     #[test]
     // spec: MEDIA-VIDEO-7
     fn guest_bgra_matches_swscale_for_both_matrices_and_ranges() {
