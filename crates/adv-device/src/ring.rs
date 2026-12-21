@@ -2,6 +2,8 @@
 //! Playing rings stage up to 30 ms (capped at half the ring) of source-rate PCM
 //! ahead of playback so the write cursor leads the play cursor without exposing
 //! uncommitted guest bytes or rereading guest storage across `SetFrequency`.
+//! Unlock may replace unconsumed staged PCM only if the original half-open
+//! Lock starts ahead of play and excludes play, even when split at ring end.
 use crate::{
     actor::{AudioEvent, Mix, Retired},
     lane::Lane,
@@ -18,6 +20,7 @@ use std::sync::{
 /// handed over at device time `now_us`.
 pub(crate) struct Mark {
     pub committed: bool,
+    pub lock: (u32, u32),
     pub offset: u32,
     pub len: u32,
     pub now_us: u64,
@@ -654,20 +657,21 @@ impl RingVoice {
             self.try_freeze_frame(frame);
         }
     }
+    fn clear_staged_range(&mut self, range: std::ops::Range<u64>) {
+        if self.source.staged.is_empty() {
+            return;
+        }
+        let mask = self.source.staged.len() - 1;
+        for frame in range {
+            let idx = frame as usize & mask;
+            let bit = 1u64 << (idx % 64);
+            self.source.staged_valid[idx / 64] &= !bit;
+            self.source.staged_missing[idx / 64] &= !bit;
+        }
+    }
     fn stage_ahead(&mut self) {
         let play_frame = self.phase >> 32;
-        if !self.source.staged.is_empty() {
-            let mask = self.source.staged.len() - 1;
-            while self.source.staged_start < play_frame
-                && self.source.staged_start < self.source.staged_end
-            {
-                let idx = (self.source.staged_start as usize) & mask;
-                let bit = 1u64 << (idx % 64);
-                self.source.staged_valid[idx / 64] &= !bit;
-                self.source.staged_missing[idx / 64] &= !bit;
-                self.source.staged_start += 1;
-            }
-        }
+        self.clear_staged_range(self.source.staged_start..play_frame.min(self.source.staged_end));
         if self.source.staged_start < play_frame {
             self.source.staged_start = play_frame;
         }
@@ -911,15 +915,7 @@ impl RingVoice {
         if was_playing && self.source.looping != looping && self.source.staged_end > self.frames() {
             let boundary = self.frames().max(self.source.staged_start);
             if looping {
-                if !self.source.staged.is_empty() {
-                    let mask = self.source.staged.len() - 1;
-                    for frame in boundary..self.source.staged_end {
-                        let idx = (frame as usize) & mask;
-                        let bit = 1u64 << (idx % 64);
-                        self.source.staged_valid[idx / 64] &= !bit;
-                        self.source.staged_missing[idx / 64] &= !bit;
-                    }
-                }
+                self.clear_staged_range(boundary..self.source.staged_end);
                 self.source.staged_end = self.source.staged_end.min(boundary);
                 self.converter_frame = self.converter_frame.min(self.source.staged_end);
             } else if !self.source.staged.is_empty() {
@@ -966,6 +962,27 @@ impl RingVoice {
         self.target_gain = gain;
         self.gain_frames = (self.converter.rate / 200).max(1);
     }
+    // An exclusive end at play is allowed. Both pieces use the original Lock.
+    fn future_lock(&self, (offset, len): (u32, u32)) -> bool {
+        let total = self.frames();
+        let start = u64::from(offset / self.align());
+        let dist = (start + total - (self.phase >> 32) % total) % total;
+        self.playing && start < total && dist > 0 && dist + u64::from(len / self.align()) <= total
+    }
+    fn refresh_unlock(&mut self, frame: u64, count: u64, future: bool) {
+        if future {
+            let current = self.phase >> 32;
+            let total = self.frames();
+            let start = current + (frame + total - current % total) % total;
+            self.clear_staged_range(
+                start
+                    .max(self.converter_frame)
+                    .max(self.source.staged_start)
+                    ..(start + count).min(self.source.staged_end),
+            );
+        }
+        self.refresh_staged();
+    }
     #[allow(clippy::too_many_arguments)]
     fn mark_coverage(
         cells: &mut [Coverage],
@@ -980,6 +997,7 @@ impl RingVoice {
         mut frame: u64,
         mut count: u64,
         check_cells: bool,
+        future: bool,
     ) {
         let cur_turn = current / total;
         let cur_rem = current % total;
@@ -1021,7 +1039,7 @@ impl RingVoice {
                         != 0);
                 let is_covered = check_cells
                     && cells[frame as usize / 64].covers(generation, cur_turn as u32, bit);
-                let turn = cur_turn + u64::from(is_valid || is_covered);
+                let turn = cur_turn + u64::from(!future && (is_valid || is_covered));
                 cells[frame as usize / 64].mark(generation, turn as u32, 1u64 << bit);
                 frame += 1;
                 count -= 1;
@@ -1065,7 +1083,9 @@ impl RingVoice {
     /// Take one item, from the lane or sent as a command when it was full.
     pub(crate) fn apply(&mut self, item: RingItem, retired: &mut Producer<Retired>) {
         match item {
-            RingItem::Mark(mark) if mark.committed => self.committed(mark.offset, mark.len),
+            RingItem::Mark(mark) if mark.committed => {
+                self.commit_piece(mark.offset, mark.len, mark.lock)
+            }
             RingItem::Mark(mark) => {
                 if mark.len != 0 {
                     self.lead.refill(mark.now_us);
@@ -1199,6 +1219,7 @@ impl RingVoice {
         let frame = u64::from(offset / self.align());
         let count = u64::from(len / self.align());
         let total = self.frames();
+        let future = self.future_lock((offset, len));
         Self::mark_coverage(
             &mut self.source.written,
             &self.source.staged_valid,
@@ -1212,11 +1233,16 @@ impl RingVoice {
             frame,
             count,
             true,
+            future,
         );
     }
     /// Called at Unlock once guest PCM bytes are written into shared storage,
     /// freezing newly committed frames inside the active staging window.
+    #[cfg(test)]
     pub fn committed(&mut self, offset: u32, len: u32) {
+        self.commit_piece(offset, len, (offset, len));
+    }
+    fn commit_piece(&mut self, offset: u32, len: u32, lock: (u32, u32)) {
         if len == 0 {
             return;
         }
@@ -1227,35 +1253,7 @@ impl RingVoice {
         let count = u64::from(len / self.align());
         let total = self.frames();
         let current = self.phase >> 32;
-        // When a guest explicitly Lock+Unlock's a range strictly ahead of the
-        // play cursor (neither touching nor wrapping across it), any frames
-        // inside the pre-staged lookahead window that the resampler has not
-        // consumed yet belong to the upcoming turn rather than the prior one.
-        // Clearing their staged bits before mark_coverage lets refresh_staged()
-        // adopt the newly unlocked PCM instead of playing stale prior-turn
-        // samples and latching a permanent +1 turn skew across loops.
-        if self.playing && !self.source.staged.is_empty() && count <= total && frame < total {
-            let cur_turn = current / total;
-            let cur_rem = current % total;
-            let dist = (frame + total - cur_rem) % total;
-            if dist > 0 && dist + count <= total {
-                let floor = current
-                    .max(self.converter_frame)
-                    .max(self.source.staged_start);
-                let start = cur_turn * total + cur_rem + dist;
-                let lo = start.max(floor);
-                let hi = (start + count).min(self.source.staged_end);
-                if lo < hi {
-                    let mask = self.source.staged.len() - 1;
-                    for base_frame in lo..hi {
-                        let idx = (base_frame as usize) & mask;
-                        let bit = 1u64 << (idx % 64);
-                        self.source.staged_valid[idx / 64] &= !bit;
-                        self.source.staged_missing[idx / 64] &= !bit;
-                    }
-                }
-            }
-        }
+        let future = self.future_lock(lock);
         Self::mark_coverage(
             &mut self.committed,
             &self.source.staged_valid,
@@ -1269,8 +1267,9 @@ impl RingVoice {
             frame,
             count,
             false,
+            future,
         );
-        self.refresh_staged();
+        self.refresh_unlock(frame, count, future);
     }
     fn render_native(&mut self, out: &mut [f32], channels: u16, missing: &mut [u64]) -> usize {
         self.audible = false;
@@ -1780,19 +1779,17 @@ mod tests {
         assert_eq!(out6[2], 0.0);
     }
 
-    #[test]
-    fn committed_future_unlock_refreshes_prestaged_samples_without_turn_skew() {
-        use std::sync::atomic::{AtomicI16, Ordering};
-        struct MutableRing(Vec<AtomicI16>);
-        impl SharedReadView for MutableRing {
-            fn len(&self) -> usize {
-                self.0.len() * 2
-            }
-            fn load_u8(&self, offset: usize) -> u8 {
-                let sample = self.0[offset / 2].load(Ordering::Relaxed);
-                sample.to_le_bytes()[offset % 2]
-            }
+    use std::sync::atomic::AtomicI16;
+    struct MutableRing(Vec<AtomicI16>);
+    impl SharedReadView for MutableRing {
+        fn len(&self) -> usize {
+            self.0.len() * 2
         }
+        fn load_u8(&self, offset: usize) -> u8 {
+            self.0[offset / 2].load(Ordering::Relaxed).to_le_bytes()[offset % 2]
+        }
+    }
+    fn preloaded(frames_written: u32) -> (Box<RingVoice>, Arc<MutableRing>) {
         let frames = 8192usize;
         let data = Arc::new(MutableRing(
             (0..frames).map(|_| AtomicI16::new(1000)).collect(),
@@ -1808,10 +1805,15 @@ mod tests {
             notifications: vec![(4096, 1), (12288, 1)],
         })
         .unwrap();
-        voice.written(0, (frames * 2) as u32);
-        voice.committed(0, (frames * 2) as u32);
+        voice.written(0, frames_written * 2);
+        voice.committed(0, frames_written * 2);
         voice.play(true);
-
+        (voice, data)
+    }
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn committed_future_unlock_refreshes_prestaged_samples_without_turn_skew() {
+        let (mut voice, data) = preloaded(4512);
         // Advance to frame 3072 so stage_ahead() pre-stages [3072..4512) (416 frames past 4096).
         let mut buf = vec![0.0f32; 3072];
         let mut miss = [0u64; 64];
@@ -1820,10 +1822,13 @@ mod tests {
         assert_eq!(voice.source.staged_end, 4512);
 
         // Guest explicitly unlocks second half [4096..8192) strictly ahead of play_frame 3072.
+        voice.written(4096 * 2, 4096 * 2);
         for slot in &data.0[4096..8192] {
             slot.store(16384, Ordering::Relaxed);
         }
-        voice.written(4096 * 2, 4096 * 2);
+        voice.stage_ahead();
+        assert!(voice.is_staged_valid(4096));
+        assert_eq!(voice.source.read(4096, 8192)[0], 1000.0 / 32768.0);
         voice.committed(4096 * 2, 4096 * 2);
 
         // Write cursor stays monotonic at 4512 frames.
@@ -1846,6 +1851,42 @@ mod tests {
             (next[1440] - expected_new).abs() < 1e-4,
             "frame 4512 mismatch: {}",
             next[1440]
+        );
+
+        assert!(voice.source.streaming);
+        for n in [3584, 4096] {
+            voice.render(&mut vec![0.; n], 1, 48000, &mut miss);
+        }
+        assert_eq!(voice.phase >> 32, 8192 + 4096);
+        assert_eq!(voice.lead_us(), Some(0.));
+        miss.fill(0);
+        next.fill(0.);
+        voice.render(&mut next[..416], 1, 48000, &mut miss);
+        assert!(next[..416].iter().all(|&x| x == 0.));
+        assert!((0..416).all(|i| miss[i / 64] & (1 << (i % 64)) != 0));
+    }
+    // spec: DEV-AUDIO-1, DEV-AUDIO-11
+    #[test]
+    fn split_unlock_covering_play_preserves_staged_next_turn() {
+        let (mut voice, data) = preloaded(8192);
+        let mut miss = [0; 64];
+        for _ in 0..2 {
+            voice.render(&mut [0.; 3584], 1, 48000, &mut miss);
+        }
+        assert_eq!(voice.source.staged_end, 8608);
+        let lock = (7000 * 2, (8192 - 7000 + 512) * 2);
+        voice.written(lock.0, lock.1);
+        for slot in &data.0[..512] {
+            slot.store(16384, Ordering::Relaxed);
+        }
+        voice.commit_piece(lock.0, (8192 - 7000) * 2, lock);
+        voice.commit_piece(0, 512 * 2, lock);
+        let mut out = [0.; 1440];
+        voice.render(&mut out, 1, 48000, &mut miss);
+        assert!(
+            out[1024..]
+                .iter()
+                .all(|&x| (x - 1000. / 32768.).abs() < 1e-4)
         );
     }
 }

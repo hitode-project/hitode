@@ -436,9 +436,9 @@ struct Buffer {
     /// Whether a deferred buffer has its voice, which it reports as
     /// DSBSTATUS_LOCSOFTWARE once AcquireResources or Play allocated it.
     acquired: bool,
-    /// Locked pieces as (offset, length). Like Windows, a buffer holds any
+    /// Locked pieces as (offset, length, original Lock range). A buffer holds any
     /// number of disjoint locks, each unlocked by its start.
-    locks: Vec<(u32, u32)>,
+    locks: Vec<(u32, u32, (u32, u32))>,
     trace_pcm: Option<Vec<u8>>,
     trace_generation: u64,
     trace_chunks: Option<ChunkDump>,
@@ -2331,7 +2331,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     && buf
                         .locks
                         .iter()
-                        .any(|&(other, m)| at < other + m && other < at + n)
+                        .any(|&(other, m, _)| at < other + m && other < at + n)
             };
             if pieces.iter().any(overlaps) {
                 return Ok(INVALID);
@@ -2350,8 +2350,12 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     e.cpu.write_u32(output, value)?;
                 }
             }
-            buf.locks
-                .extend(pieces.into_iter().filter(|&(_, n)| n != 0));
+            buf.locks.extend(
+                pieces
+                    .into_iter()
+                    .filter(|&(_, n)| n != 0)
+                    .map(|(at, n)| (at, n, (offset, len))),
+            );
             let storage_id = storage.id;
             let buf_audio_id = buf.audio_id;
             if s.storage_records
@@ -2379,7 +2383,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             let storage_addr = buf.storage_addr();
             let storage_id = buf.storage.as_ref().map(|storage| storage.id);
             let buf_audio_id = buf.audio_id;
-            let mut ended = [(0u32, 0u32); 2];
+            let mut ended = [(0u32, 0u32, (0, 0)); 2];
             let mut ended_len = 0usize;
             let mut result = 0;
             for (address, size) in [(b, c), (args[3], args[4])] {
@@ -2387,18 +2391,18 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     continue;
                 }
                 let at = address.wrapping_sub(storage_addr);
-                let Some(i) = buf.locks.iter().position(|&(start, _)| start == at) else {
+                let Some(i) = buf.locks.iter().position(|&(start, _, _)| start == at) else {
                     result = INVALID;
                     break;
                 };
-                let (start, n) = buf.locks.swap_remove(i);
-                ended[ended_len] = (start, size.min(n));
+                let (start, n, lock) = buf.locks.swap_remove(i);
+                ended[ended_len] = (start, size.min(n), lock);
                 ended_len += 1;
             }
             let ended = &ended[..ended_len];
             if let Some(dump) = buf.trace_chunks.as_mut() {
                 let file_offset = dump.bytes;
-                for &(start, len) in ended {
+                for &(start, len, _) in ended {
                     if len != 0 {
                         let mut bytes = vec![0; len as usize];
                         e.cpu
@@ -2410,12 +2414,12 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                         dump.bytes += u64::from(len);
                     }
                 }
-                if let (Some(trace), Some(&(start, _))) = (s.trace.as_mut(), ended.first()) {
+                if let (Some(trace), Some(&(start, _, _))) = (s.trace.as_mut(), ended.first()) {
                     let _ = writeln!(
                         trace,
                         "dma-write us={now} id={a:08x} generation={} byte_offset={start} count={} file_offset={file_offset} path={:?}",
                         buf.trace_generation,
-                        ended.iter().map(|&(_, len)| len).sum::<u32>(),
+                        ended.iter().map(|&(_, len, _)| len).sum::<u32>(),
                         dump.path
                     );
                 }
@@ -2425,9 +2429,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     .get(&storage_id)
                     .is_some_and(|record| record.live_buffers <= 1)
                 {
-                    for &(start, len) in ended {
+                    for &(start, len, lock) in ended {
                         if len != 0 {
-                            s.audio.committed(buf_audio_id, start, len);
+                            s.audio.commit_piece(buf_audio_id, start, len, lock);
                         }
                     }
                 } else {
@@ -2438,9 +2442,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                             .and_then(|obj| obj.buffer.as_ref())
                             && other.storage.as_ref().is_some_and(|st| st.id == storage_id)
                         {
-                            for &(start, len) in ended {
+                            for &(start, len, lock) in ended {
                                 if len != 0 {
-                                    s.audio.committed(other.audio_id, start, len);
+                                    s.audio.commit_piece(other.audio_id, start, len, lock);
                                 }
                             }
                         }

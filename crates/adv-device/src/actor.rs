@@ -1117,6 +1117,7 @@ impl AudioControl {
             source,
             Mark {
                 committed: false,
+                lock: (offset, len),
                 offset,
                 len,
                 now_us,
@@ -1124,10 +1125,14 @@ impl AudioControl {
         )
     }
     pub fn committed(&self, source: u64, offset: u32, len: u32) {
+        self.commit_piece(source, offset, len, (offset, len))
+    }
+    pub fn commit_piece(&self, source: u64, offset: u32, len: u32, lock: (u32, u32)) {
         self.mark(
             source,
             Mark {
                 committed: true,
+                lock,
                 offset,
                 len,
                 now_us: 0,
