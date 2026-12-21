@@ -8,9 +8,16 @@ use serde::Serialize;
 use serde_json::Value;
 
 #[derive(Serialize)]
+struct OutputConfig {
+    effort: super::profiles::Effort,
+}
+
+#[derive(Serialize)]
 struct Messages<'a> {
     model: &'a str,
     max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
     stream: bool,
     system: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,7 +40,8 @@ pub(super) fn request(
 ) -> RequestBuilder {
     let body = Messages {
         model: &config.model,
-        max_tokens: 4096,
+        max_tokens: config.max_tokens.unwrap_or(4096),
+        output_config: config.effort.map(|effort| OutputConfig { effort }),
         stream: true,
         system: prompt,
         cache_control: (url.host_str() == Some("api.anthropic.com")).then_some(CacheControl {
@@ -41,14 +49,7 @@ pub(super) fn request(
         }),
         messages: messages(None, context, text),
     };
-    let mut request = client
-        .post(url)
-        .header("anthropic-version", "2023-06-01")
-        .json(&body);
-    if let Some(key) = &config.api_key {
-        request = request.header("x-api-key", key);
-    }
-    request
+    client.post(url).json(&body)
 }
 
 fn append(block: &Value, text: &mut String) -> Result<(), Error> {
@@ -65,6 +66,12 @@ pub(super) fn read(value: &Value, text: &mut String) -> Result<bool, Error> {
     } else {
         &value["stop_reason"]
     };
+    if reason == "refusal" {
+        return Err("filtered");
+    }
+    if reason == "max_tokens" {
+        return Err("truncated");
+    }
     if !reason.is_null() && !matches!(reason.as_str(), Some("end_turn" | "stop_sequence")) {
         return Err("response");
     }

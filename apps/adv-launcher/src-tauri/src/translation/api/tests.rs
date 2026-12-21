@@ -25,7 +25,7 @@ fn chat_events_survive_arbitrary_network_boundaries() {
         .unwrap();
     assert_eq!(
         stream.push(b"data: {\"choices\":[{\"delta\":{\"refusal\":\"blocked\"},\"finish_reason\":\"stop\"}]}\n\n"),
-        Err("response")
+        Err("filtered")
     );
     assert!(!stream.finished);
     let mut stream = Stream::default();
@@ -205,7 +205,7 @@ data: {"type":"message_stop"}"#,
         stream.push(preview.as_bytes()).unwrap();
         assert_eq!(
             stream.push(format!("data: {truncated}\n\n").as_bytes()),
-            Err("response")
+            Err("truncated")
         );
         assert!(!stream.finished);
     }
@@ -240,7 +240,146 @@ fn single_json_responses_filter_thoughts_and_refusals() {
             stream.event().map(|()| (stream.finished, stream.text))
         };
         assert_eq!(parse(reply), Ok((true, "雪".into())));
-        assert_eq!(parse(refused), Err("response"));
+        assert_eq!(parse(refused), Err("filtered"));
         assert_eq!(parse(r#"{"error":{"message":"private"}}"#), Err("server"));
     }
+}
+
+// spec: HOST-OVL-11
+#[test]
+fn prompt_places_each_table_once_without_reinterpreting_entries() {
+    let config = Config {
+        system_prompt: "{target}: {terms} / {names}".into(),
+        ..Default::default()
+    };
+    let instr = Instructions {
+        target: "en".into(),
+        terms: "{names}".into(),
+        names: "B".into(),
+    };
+    assert_eq!(prompt(&config, &instr), "English: {names} / B");
+}
+
+// spec: HOST-OVL-11
+#[test]
+fn gateway_settings_follow_each_wire_format() {
+    let client = client().unwrap();
+    let body = |config: &Config| -> Value {
+        let req = request(&client, config, &Instructions::default(), &[], "test")
+            .unwrap()
+            .build()
+            .unwrap();
+        serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap()
+    };
+    let mut config = Config {
+        base_url: "http://localhost:8080/proxy/v1".into(),
+        model: "sample".into(),
+        max_tokens: Some(777),
+        ..Default::default()
+    };
+    for protocol in [Protocol::OpenAI, Protocol::Claude, Protocol::Gemini] {
+        config.protocol = protocol;
+        let data = body(&config);
+        let mut full = config.clone();
+        full.base_url = endpoint(&config).unwrap().to_string();
+        assert_eq!(models_url(&config).unwrap().path(), "/proxy/v1/models");
+        assert_eq!(models_url(&config).unwrap(), models_url(&full).unwrap());
+        match protocol {
+            Protocol::OpenAI => {
+                assert_eq!(data["reasoning_effort"], "low");
+                assert_eq!(data["max_completion_tokens"], 777);
+            }
+            Protocol::Claude => {
+                assert_eq!(data["output_config"]["effort"], "low");
+                assert_eq!(data["max_tokens"], 777);
+            }
+            Protocol::Gemini => {
+                assert_eq!(
+                    data["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                    "LOW"
+                );
+                assert_eq!(data["generationConfig"]["maxOutputTokens"], 777);
+                let settings = data["safetySettings"].as_array().unwrap();
+                assert_eq!(settings.len(), 4);
+                assert!(settings.iter().all(|s| s["threshold"] == "OFF"));
+            }
+        }
+    }
+    config.model = "gemini-2.5-flash".into();
+    assert_eq!(
+        body(&config)["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        128
+    );
+    config.effort = None;
+    assert!(
+        body(&config)["generationConfig"]
+            .get("thinkingConfig")
+            .is_none()
+    );
+}
+
+// spec: HOST-OVL-11
+#[test]
+fn model_listing_uses_the_gateway_prefix_and_never_posts_a_prompt() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut config = Config {
+        base_url: format!("http://{}/bridge/v1", listener.local_addr().unwrap()),
+        api_key: Some("local".into()),
+        ..Default::default()
+    };
+    let server = std::thread::spawn(move || {
+        for (query, auth, body) in [
+            (
+                "",
+                "authorization: bearer local",
+                r#"{"data":[{"id":"chat"}]}"#,
+            ),
+            (
+                "",
+                "x-api-key: local",
+                r#"{"data":[{"id":"b"}],"has_more":true,"last_id":"b"}"#,
+            ),
+            (
+                "?after_id=b",
+                "x-api-key: local",
+                r#"{"data":[{"id":"a"}]}"#,
+            ),
+            (
+                "",
+                "x-goog-api-key: local",
+                r#"{"models":[{"name":"models/embed","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"a+b"}"#,
+            ),
+            (
+                "?pageToken=a%2Bb",
+                "x-goog-api-key: local",
+                r#"{"models":[{"name":"models/chat"},{"name":"models/chat"}]}"#,
+            ),
+        ] {
+            let mut io = BufReader::new(listener.accept().unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(io.read_line(&mut headers).unwrap(), 0);
+            }
+            assert!(headers.starts_with(&format!("GET /bridge/v1/models{query} ")));
+            assert!(headers.to_lowercase().contains(auth));
+            write!(
+                io.get_mut(),
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    tauri::async_runtime::block_on(async {
+        assert_eq!(models(&config).await.unwrap(), ["chat"]);
+        config.protocol = Protocol::Claude;
+        assert_eq!(models(&config).await.unwrap(), ["a", "b"]);
+        config.protocol = Protocol::Gemini;
+        assert_eq!(models(&config).await.unwrap(), ["chat"]);
+    });
+    server.join().unwrap();
 }

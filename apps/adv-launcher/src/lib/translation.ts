@@ -32,16 +32,27 @@ export interface TranslationConfig {
   model: string;
   target: string;
   contextTurns: number;
+  effort: "low" | "medium" | "high" | null;
+  maxTokens: number | null;
   systemPrompt: string;
   hasKey: boolean;
   revision: number;
 }
 
 export const protocols = [
-  { value: "openai", label: "OpenAI", api: "Chat Completions", base: "https://api.openai.com/v1", example: "gpt-4o-mini" },
-  { value: "gemini", label: "Gemini", api: "GenerateContent", base: "https://generativelanguage.googleapis.com/v1beta", example: "gemini-2.5-flash" },
-  { value: "claude", label: "Claude", api: "Messages", base: "https://api.anthropic.com/v1", example: "claude-haiku-4-5" },
-] satisfies { value: TranslationConfig["protocol"]; label: string; api: string; base: string; example: string }[];
+  {
+    value: "openai", label: "OpenAI", api: "Chat Completions",
+    baseUrl: "https://api.openai.com/v1", model: "gpt-6.3-astra",
+  },
+  {
+    value: "gemini", label: "Gemini", api: "GenerateContent",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-4-neon",
+  },
+  {
+    value: "claude", label: "Claude", api: "Messages",
+    baseUrl: "https://api.anthropic.com/v1", model: "claude-opus-5-5",
+  },
+] satisfies { value: TranslationConfig["protocol"]; label: string; api: string; baseUrl: string; model: string }[];
 
 export interface Vocabulary {
   terms: string;
@@ -52,8 +63,8 @@ export interface Vocabulary {
 export function emptyTranslationConfig(): TranslationConfig {
   return {
     profileId: "", profileName: "", profiles: [],
-    protocol: "openai", baseUrl: protocols[0]!.base, model: "", target: "auto",
-    contextTurns: defaultContextTurns, systemPrompt: "", hasKey: false, revision: 0,
+    protocol: "openai", baseUrl: "", model: "", target: "auto",
+    contextTurns: defaultContextTurns, effort: "low", maxTokens: null, systemPrompt: "", hasKey: false, revision: 0,
   };
 }
 
@@ -83,6 +94,10 @@ export function translationError(reason: unknown): string {
     case "rateLimit": return t("翻译请求过多，请稍后重试。");
     case "timeout": return t("翻译请求超时。");
     case "network": return t("无法连接翻译服务。");
+    case "models": return t("未获取到可用模型，可手动输入模型名称。");
+    case "tokens": return t("最大输出 Token 数必须为正整数。");
+    case "truncated": return t("译文已截断，请提高输出上限或降低思考强度。");
+    case "filtered": return t("模型或服务拒绝翻译这段内容。");
     case "response": return t("翻译服务返回的内容无效或不完整。");
     case "server": return t("翻译服务出错，请检查地址和模型。");
     default: return t("翻译失败。");

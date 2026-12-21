@@ -11,6 +11,18 @@ fn default_context_turns() -> usize {
     4
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+fn default_effort() -> Option<Effort> {
+    Some(Effort::Low)
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Config {
@@ -27,6 +39,9 @@ pub(crate) struct Config {
     pub(super) context_turns: usize,
     #[serde(default)]
     pub(super) system_prompt: String,
+    #[serde(default = "default_effort")]
+    pub(super) effort: Option<Effort>,
+    pub(super) max_tokens: Option<u32>,
     pub(super) api_key: Option<String>,
 }
 
@@ -36,11 +51,13 @@ impl Default for Config {
             profile_id: String::new(),
             profile_name: String::new(),
             protocol: Protocol::OpenAI,
-            base_url: "https://api.openai.com/v1".into(),
+            base_url: String::new(),
             model: String::new(),
             target: "auto".into(),
             context_turns: default_context_turns(),
             system_prompt: String::new(),
+            effort: default_effort(),
+            max_tokens: None,
             api_key: None,
         }
     }
@@ -58,6 +75,8 @@ pub(crate) struct Settings {
     target: String,
     context_turns: usize,
     system_prompt: String,
+    effort: Option<Effort>,
+    max_tokens: Option<u32>,
     has_key: bool,
     revision: u64,
 }
@@ -68,6 +87,18 @@ impl Config {
     }
 
     fn prepare(&mut self, previous: &Self) -> Result<(), Error> {
+        self.prepare_service(previous)?;
+        if self
+            .max_tokens
+            .is_some_and(|n| n == 0 || n > i32::MAX as u32)
+        {
+            return Err("tokens");
+        }
+        api::endpoint(self)?;
+        Ok(())
+    }
+
+    fn prepare_service(&mut self, previous: &Self) -> Result<(), Error> {
         if !self.profile_id.is_empty() && self.profile_id != previous.profile_id {
             return Err("profile");
         }
@@ -76,7 +107,6 @@ impl Config {
         self.model = self.model.trim().into();
         self.context_turns = self.context_limit();
         self.system_prompt = self.system_prompt.trim().into();
-        api::endpoint(self)?;
         self.api_key = match self.api_key.take() {
             None if !self.profile_id.is_empty()
                 && self.protocol == previous.protocol
@@ -152,6 +182,8 @@ impl Profiles {
             target: active.target.clone(),
             context_turns: active.context_limit(),
             system_prompt: active.system_prompt.clone(),
+            effort: active.effort,
+            max_tokens: active.max_tokens,
             has_key: active.api_key.is_some(),
             revision,
         }
@@ -249,6 +281,15 @@ pub(crate) async fn delete_translation_profile(
 }
 
 #[tauri::command]
+pub(crate) async fn list_translation_models(
+    state: State<'_, Translations>,
+    mut config: Config,
+) -> Result<Vec<String>, Error> {
+    config.prepare_service(&state.session.lock().unwrap().profiles.active)?;
+    api::models(&config).await
+}
+
+#[tauri::command]
 pub(crate) async fn test_translation_config(
     state: State<'_, Translations>,
     mut config: Config,
@@ -279,11 +320,13 @@ mod tests {
     fn credentials_are_private_and_scoped_to_the_configured_endpoint() {
         let previous = Config {
             profile_id: "one".into(),
+            base_url: "https://example.org/v1".into(),
             api_key: Some("private".into()),
             ..Default::default()
         };
         let mut next = Config {
             profile_id: "one".into(),
+            base_url: previous.base_url.clone(),
             model: "local".into(),
             ..Default::default()
         };
@@ -323,11 +366,14 @@ mod tests {
         assert!(legacy.protocol == Protocol::OpenAI);
         assert_eq!(legacy.target, "zh-CN");
         assert_eq!(legacy.context_turns, 4);
+        assert_eq!(legacy.effort, Some(Effort::Low));
+        assert_eq!(legacy.max_tokens, None);
         assert!(legacy.system_prompt.is_empty());
         assert_eq!(legacy.profiles[0].name, "sample");
 
         profiles
             .save(Config {
+                base_url: legacy.base_url.clone(),
                 model: "other".into(),
                 ..Default::default()
             })
@@ -336,6 +382,8 @@ mod tests {
         assert!(second.api_key.is_none());
         second.api_key = Some("second-key".into());
         second.profile_name = "  B  ".into();
+        second.effort = None;
+        second.max_tokens = Some(777);
         profiles.save(second.clone()).unwrap();
         profiles.select(&legacy.profile_id).unwrap();
         assert_eq!(profiles.save(second.clone()), Err("profile"));
@@ -349,6 +397,8 @@ mod tests {
         restored.select(&second.profile_id).unwrap();
         assert_eq!(restored.active.api_key.as_deref(), Some("second-key"));
         assert_eq!(restored.active.profile_name, "B");
+        assert_eq!(restored.active.effort, None);
+        assert_eq!(restored.active.max_tokens, Some(777));
         restored.delete(&second.profile_id).unwrap();
         assert_eq!(restored.active.profile_id, legacy.profile_id);
         restored.delete(&legacy.profile_id).unwrap();

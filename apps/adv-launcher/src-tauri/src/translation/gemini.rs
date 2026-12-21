@@ -1,5 +1,5 @@
 //! Gemini GenerateContent with server-sent events.
-use super::{Config, Error, Turn};
+use super::{Config, Error, Turn, profiles::Effort};
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Serialize;
 use serde_json::Value;
@@ -42,9 +42,33 @@ struct Content<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct Generation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<Thinking>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Thinking {
+    ThinkingBudget(u32),
+    ThinkingLevel(&'static str),
+}
+
+#[derive(Serialize)]
+struct Safety {
+    category: &'static str,
+    threshold: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Generate<'a> {
     system_instruction: Content<'a>,
     contents: Vec<Content<'a>>,
+    generation_config: Generation,
+    safety_settings: [Safety; 4],
 }
 
 pub(super) fn request(
@@ -65,21 +89,54 @@ pub(super) fn request(
         contents.push(content(Some("model"), output.as_ref()));
     }
     contents.push(content(Some("user"), text));
-    let mut request = client.post(url).json(&Generate {
+    let model = config.model.trim_start_matches("models/");
+    let thinking_config = config.effort.map(|effort| {
+        let (level, budget) = match effort {
+            Effort::Low => ("LOW", 128),
+            Effort::Medium => ("MEDIUM", 1024),
+            Effort::High => ("HIGH", 4096),
+        };
+        if model.starts_with("gemini-2.5-") {
+            Thinking::ThinkingBudget(budget)
+        } else {
+            Thinking::ThinkingLevel(level)
+        }
+    });
+    client.post(url).json(&Generate {
+        generation_config: Generation {
+            max_output_tokens: config.max_tokens,
+            thinking_config,
+        },
+        safety_settings: [
+            "HARM_CATEGORY_HARASSMENT",
+            "HARM_CATEGORY_HATE_SPEECH",
+            "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            "HARM_CATEGORY_DANGEROUS_CONTENT",
+        ]
+        .map(|category| Safety {
+            category,
+            threshold: "OFF",
+        }),
         system_instruction: content(None, prompt),
         contents,
-    });
-    if let Some(key) = &config.api_key {
-        request = request.header("x-goog-api-key", key);
-    }
-    request
+    })
 }
 
 pub(super) fn read(value: &Value, text: &mut String) -> Result<bool, Error> {
     let candidate = &value["candidates"][0];
     let reason = &candidate["finishReason"];
-    if !value["promptFeedback"]["blockReason"].is_null() || (!reason.is_null() && reason != "STOP")
+    if !value["promptFeedback"]["blockReason"].is_null()
+        || matches!(
+            reason.as_str(),
+            Some("SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" | "IMAGE_SAFETY")
+        )
     {
+        return Err("filtered");
+    }
+    if reason == "MAX_TOKENS" {
+        return Err("truncated");
+    }
+    if !reason.is_null() && reason != "STOP" {
         return Err("response");
     }
     if let Some(parts) = candidate["content"]["parts"].as_array() {

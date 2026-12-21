@@ -11,16 +11,17 @@
 </script>
 
 <label class="picker">
-  <select aria-label={t("翻译配置")} {disabled} value={config.profileId}
+  <select aria-label={t("翻译提供方")} {disabled} value={config.profileId}
     onchange={(event) => {
       const id = event.currentTarget.value;
       // Only show a new selection after it has been saved successfully.
       event.currentTarget.value = config.profileId;
       if (id !== config.profileId) onpick(id);
     }}>
-    {#each config.profiles as profile (profile.id)}
+    {#each config.profiles as profile, index (profile.id)}
       {@const format = protocols.find((p) => p.value === profile.protocol)!}
-      <option value={profile.id}>{profile.name} · {format.label}</option>
+      {@const sameName = config.profiles[index - 1]?.name === profile.name || config.profiles[index + 1]?.name === profile.name}
+      <option value={profile.id}>{sameName ? (index + 1) + ". " : ""}{profile.name} · {format.label}</option>
     {/each}
   </select>
   <Icon name="chevron-down" size={14} />
@@ -37,6 +38,7 @@
   }
   select {
     display: block;
+    box-sizing: border-box;
     appearance: none;
     background: var(--field);
     color: var(--fg);
@@ -49,6 +51,8 @@
     text-overflow: ellipsis;
     cursor: pointer;
   }
+  :global([data-panels="cards"]) select { border-radius: 14px; }
+  :global([data-device="phone"]) select { height: 44px; }
   select:disabled { opacity: 0.6; cursor: default; }
   select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 </style>

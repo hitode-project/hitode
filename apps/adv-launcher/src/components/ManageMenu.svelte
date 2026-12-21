@@ -177,7 +177,7 @@
       <span>{t("更换封面")}</span>
     </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}>
-      <span class="ic vndb-tag" aria-hidden="true">VN</span>
+      <span class="ic"><Icon name="search" size={15} /></span>
       <span>{t("搜索／关联资料…")}</span>
     </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onrename}>
@@ -282,15 +282,6 @@
     display: grid;
     place-items: center;
     color: var(--fg2);
-  }
-  .vndb-tag {
-    font-size: 9px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    line-height: 1;
-    padding: 2px 0;
-    border-radius: 3px;
-    border: 1.2px solid currentColor;
   }
   .mi:hover:not(:disabled) {
     background: var(--hover);
