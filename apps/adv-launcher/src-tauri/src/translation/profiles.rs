@@ -1,5 +1,7 @@
 //! Named translation services. Only the selected profile's editable fields
 //! and credential-free labels for the other profiles cross the webview boundary.
+pub(crate) mod recovery;
+
 use super::{Error, Instructions, Protocol, Translations, api};
 use crate::credentials::{CredentialStore, Protection};
 use serde::{Deserialize, Serialize};

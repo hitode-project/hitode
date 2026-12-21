@@ -77,6 +77,15 @@ export function switchTranslationProfile(id: string) {
   return invokeHost<TranslationConfig>("switch_translation_profile", { id });
 }
 
+export function accessTranslationCredentials(
+  config: TranslationConfig,
+  action: { kind: "reveal" | "copy" } | { kind: "export"; password: string },
+) {
+  return invokeHost<string | null>("access_translation_credentials", {
+    id: config.profileId, revision: config.revision, language: locale(), action,
+  });
+}
+
 // Order native command acknowledgements, never the model's response.
 const ordered = commandQueue();
 
@@ -86,6 +95,10 @@ export function clearTranslationContext(revision: number) {
 
 export function translationError(reason: unknown): string {
   switch (reason) {
+    case "verification": return t("未通过系统验证，请检查设备解锁设置后重试。");
+    case "clipboard": return t("无法写入剪贴板。");
+    case "transfer": return t("请检查迁移密码和加密配置。");
+    case "transferSize": return t("加密配置超过 1 MiB。");
     case "profile": return t("翻译配置已变更，请重新选择。");
     case "address": return t("请输入 HTTPS 地址。本机回环地址可使用 HTTP。");
     case "model": return t("请输入模型名称。");

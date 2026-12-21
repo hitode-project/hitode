@@ -8,6 +8,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+pub(crate) mod access;
 #[cfg(all(target_vendor = "apple", not(test)))]
 mod apple;
 pub(crate) mod transfer;

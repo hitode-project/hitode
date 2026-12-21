@@ -2,12 +2,13 @@
   import { onMount } from "svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import { invokeHost } from "../lib/bridge";
-  import { defaultContextTurns, emptyTranslationConfig, protocols, switchTranslationProfile, translationConfig,
+  import { accessTranslationCredentials, defaultContextTurns, emptyTranslationConfig, protocols, switchTranslationProfile, translationConfig,
     translationError, translationTarget, type TranslationConfig } from "../lib/translation";
   import Icon from "../components/Icon.svelte";
   import Subpage from "../components/Subpage.svelte";
   import SubtitleAppearance from "../components/SubtitleAppearance.svelte";
   import SubtitleGlossary from "../components/SubtitleGlossary.svelte";
+  import TranslationTransfer from "../components/TranslationTransfer.svelte";
   import TranslationProfileSelect from "../components/TranslationProfileSelect.svelte";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -34,8 +35,12 @@
   const turnsLabel = $derived(contextTurns === 0 ? t("不发送前文") : contextTurns === 1 ? t("1 轮") : t("{0} 轮", contextTurns));
   let apiKey = $state("");
   let clearKey = $state(false);
+  let transferring = $state(false);
+  let imported = $state(false);
+  let revealed = $state("");
+  let copied = $state(false);
   type Action = "models" | "save" | "test" | "delete" | "switch";
-  let busy = $state<Action>();
+  let busy = $state<Action | "reveal" | "copy">();
   let error = $state("");
   let tested = $state(false);
   const endpoint = $derived(baseUrl.trim().replace(/\/+$/, ""));
@@ -48,7 +53,36 @@
     || effort !== saved?.effort || (maxTokens ?? null) !== saved?.maxTokens
     || contextTurns !== saved?.contextTurns || systemPrompt.trim() !== saved?.systemPrompt || !!apiKey || clearKey);
 
+  function hideKey() {
+    revealed = "";
+    copied = false;
+  }
+
+  $effect(() => {
+    if (!revealed && !copied) return;
+    const timeout = setTimeout(hideKey, revealed ? 15000 : 2500);
+    return () => clearTimeout(timeout);
+  });
+
+  async function accessKey(kind: "reveal" | "copy") {
+    if (!saved || busy) return;
+    if (kind === "reveal" && revealed) return hideKey();
+    busy = kind;
+    resetNotice();
+    try {
+      const value = await accessTranslationCredentials(saved, { kind });
+      if (kind === "copy") copied = true;
+      else if (value && !document.hidden) revealed = value;
+    } catch (reason) {
+      error = translationError(reason);
+    } finally {
+      busy = undefined;
+    }
+  }
+
   function resetNotice() {
+    hideKey();
+    imported = false;
     deleting = false;
     error = "";
     tested = false;
@@ -114,31 +148,52 @@
   }
 </script>
 
+<svelte:window onblur={hideKey} onpagehide={hideKey} />
+<svelte:document onvisibilitychange={() => { if (document.hidden) hideKey(); }} />
+
 <Subpage title={t("字幕与翻译")} backLabel={t("返回设置")} grouped>
   <div class="section-stack">
     <section class="sec" aria-labelledby="subtitle-service">
-      <h2 id="subtitle-service">
-        {t("翻译提供方")}
-        {#if !saved?.profileId || editing}<span>{format.api}</span>{/if}
-      </h2>
-      {#if saved?.plaintextCredentials}
-        <p class="error">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
-      {/if}
-      {#if saved?.profileId && !editing}
-        <div class="profiles">
-          <TranslationProfileSelect config={saved} disabled={!!busy} onpick={(id) => run("switch", id)} />
-          <button class="quiet" disabled={!!busy} aria-label={t("新建提供方")} onclick={() => edit(emptyTranslationConfig(), true)}>
-            <Icon name="plus" />{t("新建")}
-          </button>
-        </div>
-        <div class="profiles">
-          <span>{saved.model} · {translationTarget(saved.target).label}</span>
-          <button class="quiet" disabled={!!busy} onclick={() => saved && edit(saved, true)}>{t("管理")}</button>
-        </div>
-        <small>{t("在游戏暂停菜单中开启字幕和自动翻译。")}</small>
-        {#if error}<p class="error" role="alert">{error}</p>{/if}
+      {#if transferring && saved}
+        <TranslationTransfer config={saved} onclose={() => transferring = false} onimport={(config) => {
+          saved = config;
+          edit(config);
+          imported = true;
+          transferring = false;
+        }} />
       {:else}
-        {@render editor()}
+        <div class="provider-heading">
+          <h2 id="subtitle-service">
+            {t("翻译提供方")}
+            {#if !saved?.profileId || editing}<span>{format.api}</span>{/if}
+          </h2>
+          {#if saved && !editing && !dirty}
+            <button class="icon-btn" aria-label={t("迁移提供方")} title={t("迁移提供方")}
+              disabled={!!busy} onclick={() => transferring = true}>
+              <Icon name="more" size={18} />
+            </button>
+          {/if}
+        </div>
+        {#if imported}<p role="status">{t("已导入")}</p>{/if}
+        {#if saved?.plaintextCredentials}
+          <p class="error">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
+        {/if}
+        {#if saved?.profileId && !editing}
+          <div class="profiles">
+            <TranslationProfileSelect config={saved} disabled={!!busy} onpick={(id) => run("switch", id)} />
+            <button class="quiet" disabled={!!busy} aria-label={t("新建提供方")} onclick={() => edit(emptyTranslationConfig(), true)}>
+              <Icon name="plus" />{t("新建")}
+            </button>
+          </div>
+          <div class="profiles">
+            <span>{saved.model} · {translationTarget(saved.target).label}</span>
+            <button class="quiet" disabled={!!busy} onclick={() => saved && edit(saved, true)}>{t("管理")}</button>
+          </div>
+          <small>{t("在游戏暂停菜单中开启字幕和自动翻译。")}</small>
+          {#if error}<p class="error" role="alert">{error}</p>{/if}
+        {:else}
+          {@render editor()}
+        {/if}
       {/if}
     </section>
   </div>
@@ -220,13 +275,27 @@
     </div>
     <div>
       <label for="translation-key">{t("API 密钥（可选）")}</label>
-      <div class="field input-wrap">
-        <input id="translation-key" type="password" bind:value={apiKey} oninput={() => models = []} autocomplete="off" spellcheck="false"
-          placeholder={hasKey ? clearKey ? t("保存后清除") : t("已保存（留空保持不变）") : ""} />
+      <div class="field input-wrap key">
+        {#if revealed}
+          <input id="translation-key" readonly value={revealed} autocomplete="off" spellcheck="false" />
+        {:else}
+          <input id="translation-key" type="password" bind:value={apiKey} oninput={() => models = []} autocomplete="off" spellcheck="false"
+            placeholder={hasKey ? clearKey ? t("保存后清除") : t("已保存（留空保持不变）") : ""} />
+        {/if}
         {#if hasKey && !apiKey}
+          {#if !clearKey}
+            {@const toggleKey = revealed ? t("隐藏密钥") : t("查看密钥")}
+            <button class="quiet" aria-label={toggleKey} title={toggleKey} onclick={() => accessKey("reveal")}>
+              <Icon name={revealed ? "eye-off" : "eye"} size={17} />
+            </button>
+            <button class="quiet" aria-label={t("复制密钥")} title={t("复制密钥")} onclick={() => accessKey("copy")}>
+              <Icon name={copied ? "check" : "copy"} size={17} />
+            </button>
+          {/if}
           <button class="quiet" onclick={() => { resetNotice(); models = []; clearKey = !clearKey; }}>{clearKey ? t("撤销") : t("清除")}</button>
         {/if}
       </div>
+      {#if revealed || copied}<small role="status">{revealed ? t("15 秒后自动隐藏") : t("已复制")}</small>{/if}
     </div>
     <div>
       <label for="translation-target">{t("目标语言")}</label>
@@ -328,7 +397,10 @@
     min-height: 40px;
   }
   .profiles > span { flex: 1; overflow-wrap: anywhere; color: var(--fg2); font-size: 13px; }
-  h2 + .profiles { margin-top: 12px; }
+  .provider-heading { display: flex; align-items: center; }
+  .provider-heading h2 { flex: 1; }
+  .provider-heading .icon-btn { width: 44px; height: 44px; margin: -13px -12px -13px 0; }
+  .provider-heading + .profiles { margin-top: 12px; }
   .profiles .quiet { display: inline-flex; align-items: center; gap: 4px; min-width: 44px; justify-content: center; }
   .profiles .quiet.delete { color: var(--danger); }
   .profile-name { grid-column: 1 / -1; }
@@ -341,6 +413,9 @@
     gap: 8px;
   }
   .field { margin-top: 6px; }
+  .field.key { gap: 0; padding-right: 4px; min-height: 44px; }
+  .field.key .quiet { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0 5px; }
+  .key + small { margin-top: 4px; }
   input[type="url"]::placeholder { font-size: clamp(11px, 3.8cqi, 14px); }
   .profiles .quiet, .service .quiet { color: var(--accent); flex: none; min-height: 36px; box-sizing: border-box; }
   .advanced { grid-column: 1 / -1; border-top: 1px solid var(--line); }
