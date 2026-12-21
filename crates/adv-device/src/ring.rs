@@ -1035,39 +1035,26 @@ impl RingVoice {
                 count -= run;
                 continue;
             }
-            let base_frame = cur_turn * span.total + frame;
-            if frame < cur_rem {
-                let run = (64 - u64::from(bit))
-                    .min(count)
-                    .min(span.total - frame)
-                    .min(cur_rem - frame);
-                let mask = if run == 64 {
-                    u64::MAX
-                } else {
-                    ((1 << run) - 1) << bit
-                };
-                cells[frame as usize / 64].mark(span.generation, (cur_turn + 1) as u32, mask);
-                frame += run;
-                count -= run;
-            } else if base_frame < horizon {
+            let base_turn = cur_turn + u64::from(frame < cur_rem);
+            let base_frame = base_turn * span.total + frame;
+            if base_frame < horizon {
                 let is_covered = check_cells
-                    && cells[frame as usize / 64].covers(span.generation, cur_turn as u32, bit);
+                    && cells[frame as usize / 64].covers(span.generation, base_turn as u32, bit);
                 let next_turn = !window.can_refresh(base_frame)
-                    && (base_frame < window.converter
-                        || window.is_valid(base_frame)
-                        || is_covered);
-                let turn = cur_turn + u64::from(next_turn);
+                    && (base_frame < window.converter || window.is_valid(base_frame) || is_covered);
+                let turn = base_turn + u64::from(next_turn);
                 cells[frame as usize / 64].mark(span.generation, turn as u32, 1u64 << bit);
                 frame += 1;
                 count -= 1;
             } else {
-                let run = (64 - u64::from(bit)).min(count).min(span.total - frame);
+                let end = if frame < cur_rem { cur_rem } else { span.total };
+                let run = (64 - u64::from(bit)).min(count).min(end - frame);
                 let mask = if run == 64 {
                     u64::MAX
                 } else {
                     ((1 << run) - 1) << bit
                 };
-                cells[frame as usize / 64].mark(span.generation, cur_turn as u32, mask);
+                cells[frame as usize / 64].mark(span.generation, base_turn as u32, mask);
                 frame += run;
                 count -= run;
             }
@@ -1909,6 +1896,21 @@ mod tests {
                 .iter()
                 .all(|&x| (x - 1000. / 32768.).abs() < 1e-4)
         );
+        // Frozen turn-1 frames [0..416) were not refreshed, so their unlock targets turn 2.
+        let generation = voice.source.generation as u32;
+        for frame in 0..416u32 {
+            let cell = frame as usize / 64;
+            let bit = frame % 64;
+            assert!(voice.source.written[cell].covers(generation, 2, bit));
+            assert!(voice.committed[cell].covers(generation, 2, bit));
+        }
+        for frame in 416..512u32 {
+            let cell = frame as usize / 64;
+            let bit = frame % 64;
+            assert!(voice.source.written[cell].covers(generation, 1, bit));
+            assert!(voice.committed[cell].covers(generation, 1, bit));
+            assert!(!voice.committed[cell].covers(generation, 2, bit));
+        }
     }
     // spec: DEV-AUDIO-1
     #[test]
@@ -1951,7 +1953,7 @@ mod tests {
     // spec: DEV-AUDIO-1
     #[test]
     fn resampled_unlock_preserves_next_turn_for_converter_consumed_frames() {
-        let data = Arc::new(SharedPcm(
+        let data = Arc::new(MutableRing(
             (0..8192).map(|_| AtomicI16::new(1000)).collect(),
         ));
         let mut voice = RingVoice::new(RingConfig {
@@ -1987,6 +1989,58 @@ mod tests {
         // Both written and committed coverage must record turn 1 for consumed frames.
         let generation = voice.source.generation as u32;
         for frame in start..start + count {
+            let cell = frame as usize / 64;
+            let bit = frame % 64;
+            assert!(voice.source.written[cell].covers(generation, 1, bit));
+            assert!(voice.committed[cell].covers(generation, 1, bit));
+        }
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn resampled_unlock_across_ring_wrap_preserves_turn_two_for_consumed_frames() {
+        let data = Arc::new(MutableRing(
+            (0..8192).map(|_| AtomicI16::new(1000)).collect(),
+        ));
+        let mut voice = RingVoice::new(RingConfig {
+            view: data.clone(),
+            bytes: 8192 * 2,
+            channels: 1,
+            bits: 16,
+            float: false,
+            frequency: 48000,
+            output_rate: 44100,
+            notifications: vec![(4096, 1), (12288, 1)],
+        })
+        .unwrap();
+        voice.written(0, 8192 * 2);
+        voice.committed(0, 8192 * 2);
+        voice.play(true);
+
+        let mut miss = [0u64; 64];
+        // Advance until play is near the end of turn 0 while converter_frame has crossed 8192.
+        while voice.converter_frame <= 8192 {
+            voice.render(&mut [0.0f32; 8], 1, 44100, &mut miss);
+        }
+        let play = voice.phase >> 32;
+        assert!(play < 8192);
+        let wrapped_consumed = (voice.converter_frame - 8192) as u32;
+        assert!(wrapped_consumed > 0);
+
+        voice.written(0, (wrapped_consumed + 16) * 2);
+        for slot in &data.0[..(wrapped_consumed + 16) as usize] {
+            slot.store(16384, Ordering::Relaxed);
+        }
+        voice.committed(0, (wrapped_consumed + 16) * 2);
+
+        let generation = voice.source.generation as u32;
+        for frame in 0..wrapped_consumed {
+            let cell = frame as usize / 64;
+            let bit = frame % 64;
+            assert!(voice.source.written[cell].covers(generation, 2, bit));
+            assert!(voice.committed[cell].covers(generation, 2, bit));
+        }
+        for frame in wrapped_consumed..wrapped_consumed + 16 {
             let cell = frame as usize / 64;
             let bit = frame % 64;
             assert!(voice.source.written[cell].covers(generation, 1, bit));
